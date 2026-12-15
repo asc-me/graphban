@@ -3927,3 +3927,139 @@ def test_p127_dry_run_proposes_the_paths_its_sections_name(client, auth, monkeyp
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
                  "cli/src/gban/setup.py"):
         assert path in repos, repos
+
+
+# ── GRPH-2514: the same sections on a file-only graph, shaped like the live box's ──
+
+#: Every node a file, every summary prose (the docstring `gban codemap` derives), as box
+#: 2026.12.45 holds them. No member node: the only text naming `repo_url`'s table is the
+#: migration's entry, and nothing names `resolve_project`.
+_BOX_NODES = [
+    _ns("cli/src/gban/setup.py", summary="Enable delegation on a project (GRPH-792, GRPH-825)."),
+    _ns("cli/src/gban/config.py",
+        summary="gban's on-disk facts: gban.json, session.json and supervisor.json."),
+    _ns("cli/src/gban/adopt.py", summary="gban adopt plans and applies."),
+    _ns("cli/tests/test_setup.py", summary="gban setup writes supervisor.json."),
+    _ns("backend/app/models/__init__.py", summary="SQLAlchemy models for Graphban."),
+    _ns("backend/app/models/drain.py",
+        summary="The drain record (GRPH-2394, PRD GRPH-P122 \"Drain record\")."),
+    _ns("backend/app/services/projects.py", summary="Project service."),
+    _ns("backend/alembic/versions/0187_items_reach.py", summary="items.reach."),
+    _ns("backend/alembic/versions/0188_project_repo_url.py",
+        summary="`projects.repo_url` — the repository a project belongs to (GRPH-1365)."),
+]
+
+#: What `gban codemap` sends for `cli/src/gban/setup.py`, whose source holds
+#: `def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> ...`
+#: (cli/tests/test_codemap.py pins that shape): an `owns` edge, never a node.
+_BOX_EDGES = [_es("cli/src/gban/setup.py", "cli/src/gban/setup.py::resolve_project", "owns"),
+              _es("cli/src/gban/adopt.py", "cli/src/gban/setup.py", "imports")]
+
+#: P127's "Several repositories per project", as baselined.
+_P127_REPOS = (
+    "A project carries a list of repositories (normalized remote URLs). `repo_url` stays as "
+    "the first entry for older clients. `resolve_project` matches a checkout whose remote is "
+    "any listed repository. `gban adopt` in a repository that matches no project offers, "
+    "besides \"create project <dir>\", \"add to project <id>\" for projects the person can "
+    "write; `--project <id>` picks it non-interactively. The project settings page lists, "
+    "adds and removes repositories.\n\n"
+    "Items record which repository they build in. A drain pins one repository as today; a "
+    "project with several repositories runs one drain per repository, and a drain claims "
+    "only items for its repository. An item with no repository builds in the project's "
+    "first repository.\n\n"
+    "A second repository added to a project uses that project's existing key: keys stay one "
+    "per project, so adding repository B to project X stores nothing new in "
+    "`supervisor.json` and is idempotent.")
+
+
+def test_a_file_only_graph_places_a_field_through_the_migration_that_names_its_table():
+    """GRPH-2514: no member node, no model entry naming `repo_url`. The migration's entry
+    says `projects.repo_url`; the models package holds `projects`. A reshape adds a
+    migration create. The drain model, a sibling that never names the table, is not it."""
+    out = prd_svc._resolve_named_things(
+        _BOX_NODES, "Heading\nA project carries a list of repositories. `repo_url` stays.")
+    assert _paths(out) == [("backend/app/models/__init__.py", False),
+                           ("backend/alembic/versions/", True)], out
+    assert "projects.repo_url" in out[0][2] and "0188_project_repo_url.py" in out[0][2]
+
+    # No reshape: the model only.
+    out = prd_svc._resolve_named_things(_BOX_NODES, "Heading\nSetup reads `repo_url`.")
+    assert _paths(out) == [("backend/app/models/__init__.py", False)], out
+
+    # A sibling model file whose entry names the table is the one.
+    named = [*_BOX_NODES, _ns("backend/app/models/project.py", summary="The projects table.")]
+    out = prd_svc._resolve_named_things(named, "Heading\nSetup reads `repo_url`.")
+    assert _paths(out) == [("backend/app/models/project.py", False)], out
+
+
+def test_a_file_only_graph_places_a_named_function_through_the_producers_symbol_edges():
+    """GRPH-2514: `resolve_project` has no node and no entry names it; the code map's
+    `owns` edge `setup.py -> setup.py::resolve_project` is the file's symbol list."""
+    out = prd_svc._resolve_named_things(
+        _BOX_NODES, "Heading\n`resolve_project` matches a checkout.", edges=_BOX_EDGES)
+    assert _paths(out) == [("cli/src/gban/setup.py", False)], out
+
+    # A field recorded the same way, `Class.field`, places its model.
+    edges = [_es("backend/app/models/__init__.py",
+                 "backend/app/models/__init__.py::Project.repo_url", "owns")]
+    out = prd_svc._resolve_named_things(_BOX_NODES, "Heading\nSetup reads `repo_url`.",
+                                        edges=edges)
+    assert _paths(out) == [("backend/app/models/__init__.py", False)], out
+
+
+def test_a_named_symbol_nothing_places_is_listed_not_dropped():
+    """GRPH-2514: with no symbol edge, `resolve_project` reaches no file. It is reported
+    to the caller; a plain word and a file name are not symbols and are not listed."""
+    unplaced: list[str] = []
+    out = prd_svc._resolve_named_things(
+        _BOX_NODES, "Heading\n`resolve_project` reads `question` from `nothing.py`.",
+        unplaced=unplaced)
+    assert "cli/src/gban/setup.py" not in [p for p, _c in _paths(out)]
+    assert unplaced == ["resolve_project"], unplaced
+
+
+_P127_BOX = f"""\
+# Several repositories
+
+## Problem
+A project names one repository.
+
+## Several repositories per project
+{_P127_REPOS}
+
+## Acceptance
+- `resolve_project` matches a checkout whose remote is the second listed repository
+- a migration adds the repositories list, backfilled from `repo_url`
+"""
+
+
+def test_p127_repos_section_on_a_file_only_graph_proposes_model_migration_and_setup(
+        client, auth, monkeypatch):
+    """GRPH-2514 end to end: the dry run of P127's real section, on the box's graph shape,
+    adds the model, a migration create and `setup.py` beside what it proposed before."""
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P127 box", "body": _P127_BOX},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_NODES],
+              [dict(src=e.src, dst=e.dst, type=e.type) for e in _BOX_EDGES])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
+    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
+                 "cli/src/gban/setup.py", "cli/src/gban/config.py"):
+        assert path in repos["touchpoints"], repos["touchpoints"]
+    assert "resolve_project" not in repos["unresolved_nouns"], repos["unresolved_nouns"]
+
+
+def test_p127_repos_section_lists_resolve_project_when_the_graph_has_no_symbol_list(
+        client, auth, monkeypatch):
+    """GRPH-2514: a graph mapped before the producer recorded symbols cannot place
+    `resolve_project`. The section still has touchpoints, and the name is listed."""
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P127 old map", "body": _P127_BOX},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_NODES])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
+    assert "backend/app/models/__init__.py" in repos["touchpoints"], repos["touchpoints"]
+    assert "cli/src/gban/setup.py" not in repos["touchpoints"]
+    assert "resolve_project" in repos["unresolved_nouns"], repos["unresolved_nouns"]
