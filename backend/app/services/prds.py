@@ -6656,9 +6656,83 @@ def _data_file_owner(token: str, described: list[tuple[str, str]], edges) -> str
     return next(iter(owners)) if len(owners) == 1 else ""
 
 
+#: A name a section uses as code, not English: `resolve_project`, `repoUrl`, `Project.repo_url`.
+_SYMBOL_NAME = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$")
+
+
+def _is_symbol_name(token: str) -> bool:
+    """Whether `token` reads as a function, class or field name rather than a word or a file."""
+    if not _SYMBOL_NAME.match(token) or _PLAIN_WORD.fullmatch(token):
+        return False
+    tail = token.rsplit(".", 1)[-1]
+    if "." in token and tail.lower() in _DATA_FILE_EXT | _SOURCE_EXT:
+        return False
+    return "_" in tail or any(c.isupper() for c in tail[1:]) or "." in token
+
+
+#: Extensions of a source file: `setup.py` is a file name, never a member `py` of `setup`.
+_SOURCE_EXT = frozenset({"py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "rs", "rb",
+                         "java", "kt", "cs", "php", "sh", "sql", "html", "css"})
+
+
+def _edge_symbols(edges) -> list[tuple[str, str]]:
+    """`(file, name)` for each `file::name` an edge holds at either end (GRPH-2514).
+
+    The code map producer records each Python file's top-level functions and classes, and
+    each class's fields, as `owns` edges `file -> file::name` (`gban codemap`). No symbol
+    node is described for them, so a graph of file nodes still says which file defines
+    `resolve_project` and which holds `Project.repo_url`.
+    """
+    out: list[tuple[str, str]] = []
+    for e in edges or ():
+        for end in (getattr(e, "src", "") or "", getattr(e, "dst", "") or ""):
+            file, sep, name = end.partition("::")
+            if sep and file and name.strip():
+                out.append((file, name.strip()))
+    return out
+
+
+def _migration_tables(described: list[tuple[str, str]], field: str) -> dict[str, str]:
+    """`{table: migration}` for each migration whose entry names `table.field` (GRPH-2514).
+
+    The live graph describes `backend/alembic/versions/0188_project_repo_url.py` as
+    "`projects.repo_url` — the repository a project belongs to": the one place a
+    file-only graph says which table holds `repo_url`.
+    """
+    pattern = re.compile(rf"(?<![\w.])([a-z_][a-z0-9_]*)\.{re.escape(field)}(?![a-z0-9_])")
+    out: dict[str, str] = {}
+    for path, entry in described:
+        if _MIGRATION_PATH.search(path):
+            for match in pattern.finditer(entry):
+                out.setdefault(match.group(1), path)
+    return out
+
+
+def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
+    """The model file that defines `table`'s model, or "" when the graph cannot say.
+
+    A model file whose entry names the table (`projects`) or its singular (`project`) is
+    it. Otherwise the models package's own module (`models/__init__.py`, `models.py`),
+    when there is exactly one: a model kept in a sibling module (`models/drain.py`) is one
+    whose entry says so.
+    """
+    models = sorted({p for p, _e in described if _is_model_path(p)})
+    names = {table, table[:-1] if table.endswith("s") else table}
+    naming = [p for p, entry in described
+              if p in models and any(_whole_token(entry, n) for n in names)]
+    if len(naming) == 1:
+        return naming[0]
+    if naming:
+        return ""
+    package = [p for p in models
+               if p.rsplit("/", 1)[-1] == "__init__.py" or _node_stem(p) == "models"]
+    return package[0] if len(package) == 1 else ""
+
+
 def _resolve_named_things(nodes, text: str, edges=None,
                           creates: dict[str, str] | None = None,
                           qualifiers: dict[str, str] | None = None,
+                          unplaced: list[str] | None = None,
                           ) -> list[tuple[int, str, str, bool]]:
     """`(order, path, evidence, create)` for the names in `text` the graph can place.
 
@@ -6671,6 +6745,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
 
     `creates`, when given, is filled with `{path: "program sub"}` for each command create,
     so the caller can say which command a created path is for (GRPH-1957).
+
+    `unplaced`, when given, is filled with each function, class or field name nothing in
+    the graph could place (GRPH-2514), so the reply can list it rather than drop it.
 
     GRPH-1980, from P104. A `module.name` resolves to that module's file, preferring the
     services directory (`links.link_endpoints` → `backend/app/services/links.py`), and a
@@ -6707,6 +6784,38 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 stems.setdefault(key, []).append(path)
         described.append((path, f" {getattr(n, 'name', '') or ''} "
                                 f"{getattr(n, 'summary', '') or ''} ".lower()))
+    # GRPH-2514. The producer's `owns` edges are the graph's symbol list for a file. Kept
+    # apart from the symbol nodes: a node is one an agent described on purpose, and this
+    # list is every public name in the repository, a dozen files' `status` among them.
+    defined: dict[str, list[str]] = {}
+    for file, name in _edge_symbols(edges):
+        low_name = name.lower()
+        if file not in defined.setdefault(low_name, []):
+            defined[low_name].append(file)
+        tail = low_name.rsplit(".", 1)[-1]
+        if "." in low_name and file not in members.setdefault(tail, []):
+            members[tail].append(file)
+    #: Symbol nodes and listed names together, for a name that is never a plain word
+    #: (`cmd_stack`) or one the section ties to its module itself (`delegation.tier`).
+    listed = {name: [*symbols.get(name, []), *defined.get(name, [])]
+              for name in {*symbols, *defined}}
+
+    def defined_in(low: str, plain: bool) -> list[str]:
+        """The files the symbol list says define `low`, when that says where the work goes.
+
+        A plain word is English before it is a name (GRPH-2028): "an item whose `status`
+        is review" asks for no change to any of the files that define a `status`, and "the
+        agent's `heartbeat`" none to the one file that defines `heartbeat`. It places a
+        file only when one source file defines it and the section also names that file's
+        home. `resolve_project` is not a word, so its definer is where the work goes.
+        """
+        files = defined.get(low, [])
+        if not plain:
+            return files
+        source = [p for p in files if not _definition_rank(p)]
+        if len(source) == 1 and _names_home_of(text, source[0], low):
+            return source
+        return []
 
     def best(paths: list[str]) -> str:
         return min(paths, key=lambda p: (_definition_rank(p), len(p), p))
@@ -6732,7 +6841,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None
-            if not plain and not symbols.get(low):
+            if not plain and not listed.get(low):
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
                 fields = sorted({p for p in members.get(low, []) if _is_model_path(p)})
@@ -6758,7 +6867,19 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     f"the section names `{token}`; the code graph's entry "
                                     "for this model file names it")
                         continue
-            tier, hits = 0, symbols.get(low, []) or [
+                    tables = _migration_tables(described, low)
+                    homes = {t: _table_model_file(described, t) for t in tables}
+                    if len(tables) == 1 and all(homes.values()):
+                        # GRPH-2514. A file-only graph: no member node and no model entry
+                        # names the field, but a migration's entry says which table holds
+                        # it (`projects.repo_url`), and the table's model lives here.
+                        (table, migration), = tables.items()
+                        model_field(token, homes[table],
+                                    f"the section names `{token}`; the code graph's entry "
+                                    f"for `{migration}` names `{table}.{low}`, a column of "
+                                    "the model this file defines")
+                        continue
+            tier, hits = 0, symbols.get(low, []) or defined_in(low, plain) or [
                 p for p in members.get(low, []) if not plain]
             if not hits:
                 tier, hits = 1, sorted(set(stems.get(low, [])))
@@ -6787,7 +6908,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 path = _module_file(stems, module) if module else ""
                 member = dotted.group(2) if dotted else token
                 if path and _PLAIN_WORD.fullmatch(member) \
-                        and path not in symbols.get(member.lower(), []):
+                        and path not in listed.get(member.lower(), []):
                     # GRPH-2024. `delegation.tier` is a role name, a quoted value: a plain
                     # word after the dot says nothing about the module unless the graph
                     # holds that symbol in it. `links.link_endpoints` is not a plain word.
@@ -6812,6 +6933,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     depends = _dependency_map(edges)
                 found = _definition_of_mention(token, mentioners, depends)
                 if not found:
+                    if unplaced is not None and _is_symbol_name(token) \
+                            and token not in unplaced:
+                        unplaced.append(token)
                     continue
                 path, via = found
                 out.append((2, path, (f"the section names `{token}`; the code graph's entry "
@@ -6850,7 +6974,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                             f"the section names the command `{token}`, which this file "
                             f"defines{also}", False))
                 continue
-            registered = _registered_command(program, sub, dirs, symbols, described)
+            registered = _registered_command(program, sub, dirs, listed, described)
             if registered:
                 # GRPH-2182. `gban stack map` lives in `stackmap.py`, registered in
                 # `cli.py`: no module is named for the subcommand, and none is missing.
@@ -7441,6 +7565,21 @@ def _graph_for(db: Session, project_id: str):
     if run is not None:
         run.graph[project_id] = (all_nodes, edges)
     return all_nodes, edges
+
+
+def unplaced_names(db: Session, prd: Prd, section: str, body: str) -> list[str]:
+    """The function, class and field names a section uses that the code graph places nowhere.
+
+    GRPH-2514. A section with touchpoints used to report `unresolved_nouns: []` even when
+    one of the names it builds on (`resolve_project`) reached no file: the planner read a
+    clean list and the builder found the function missing from the item's touchpoints.
+    """
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    nodes, _gone = _live_nodes(all_nodes)
+    out: list[str] = []
+    _resolve_named_things(nodes, f"{section}\n{body}", edges, None,
+                          module_qualifiers(getattr(prd, "body", "") or ""), unplaced=out)
+    return out[:_UNRESOLVED_MAX]
 
 
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[dict]:
@@ -9460,7 +9599,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         no_tp = not tps
         if no_tp:
             no_touchpoints.append(p["section"])
-        unplaced_nouns = unresolved_nouns(body) if no_tp else []
+        unplaced_nouns = (unresolved_nouns(body) if no_tp
+                          else unplaced_names(db, prd, p["section"], body))
         blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
         if unplaced_nouns:
             blocker = (f"{blocker}\nthe code graph placed none of: "
@@ -9783,7 +9923,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
             # GRPH-2105. What the section names that the graph placed nowhere, so the
-            # planner can pass `touchpoints`. [] when the section has touchpoints.
+            # planner can pass `touchpoints`. A section with touchpoints lists only the
+            # function, class and field names nothing placed (GRPH-2514).
             "unresolved_nouns": unplaced_nouns,
             # A split refused for having no pieces blocks: nobody can do a wall of text as
             # one child. One refused because its pieces partition nothing is offered whole

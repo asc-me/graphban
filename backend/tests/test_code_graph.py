@@ -387,6 +387,22 @@ def test_redescribing_a_changed_file_replaces_its_import_edges(client, auth):
     assert not {e for e in _edge_set() if e[0] == A}
 
 
+def test_a_changed_file_replaces_its_symbol_list_but_not_hand_made_owns_edges(client, auth):
+    """GRPH-2514: `owns` edges `file -> file::name` are the producer's symbol list, derived
+    from content like imports. A renamed function leaves the list; an `owns` edge to another
+    file is a hand-made claim and stays."""
+    _describe(nodes=[{"path": A, "content_hash": "h1"}],
+              edges=[{"src": A, "dst": f"{A}::old_name", "type": "owns"},
+                     {"src": A, "dst": f"{A}::kept", "type": "owns"},
+                     {"src": A, "dst": B, "type": "owns"}], revision="r1")
+    _describe(nodes=[{"path": A, "content_hash": "h2"}],
+              edges=[{"src": A, "dst": f"{A}::kept", "type": "owns"},
+                     {"src": A, "dst": f"{A}::new_name", "type": "owns"}], revision="r2")
+    edges = {e for e in _edge_set() if e[0] == A}
+    assert edges == {(A, f"{A}::kept", "owns"), (A, f"{A}::new_name", "owns"),
+                     (A, B, "owns")}, edges
+
+
 def test_an_unchanged_restamp_keeps_import_edges(client, auth):
     """The incremental map restamps every unchanged file at the new revision with no edges.
     Those files' imports did not change, so they must survive."""

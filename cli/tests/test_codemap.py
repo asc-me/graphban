@@ -107,6 +107,33 @@ def test_python_and_ts_edges(tmp_path):
     assert ("web/src/a.ts", "web/src/b.ts", "imports") in graph.edges
 
 
+def test_python_symbols_are_sent_as_owns_edges(tmp_path):
+    """GRPH-2514: the graph is file nodes only, so a file's public functions, classes and
+    class fields go up as `owns` edges `file -> file::name` for decompose to place names by."""
+    repo = _repo(tmp_path)
+    (repo / "pkg/src/mypkg/setup.py").write_text(
+        '"""Setup."""\n'
+        "def resolve_project(client, here: Path, asked: str = \"\", stored: str = \"\""
+        ") -> tuple[str, str]:\n    return asked, stored\n\n"
+        "def _private():\n    pass\n\n"
+        "class Project:\n    __tablename__ = 'projects'\n"
+        "    repo_url: str = ''\n    name = 'x'\n"
+        "    def method(self):\n        pass\n",
+        encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "setup")
+    graph = FakeGraph()
+    _run(repo, graph)
+    owns = {dst for src, dst, kind in graph.edges
+            if kind == "owns" and src == "pkg/src/mypkg/setup.py"}
+    base = "pkg/src/mypkg/setup.py::"
+    assert owns == {base + "resolve_project", base + "Project", base + "Project.repo_url",
+                    base + "Project.name"}, owns
+    # Never a node: nothing new to embed.
+    assert not any("::" in p for p in graph.nodes)
+    assert not any(kind == "owns" for src, _d, kind in graph.edges if src.endswith(".ts"))
+
+
 def test_rerun_keeps_existing_summary_byte_for_byte(tmp_path):
     repo = _repo(tmp_path)
     graph = FakeGraph()
