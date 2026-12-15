@@ -24,12 +24,15 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import getpass
 import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,7 +56,17 @@ RULE_ITEMS_DONE = "release.requires_items_done"
 #: GRPH-2519: refuse a tag that already exists on the remote.
 RULE_TAG_FREE = "release.requires_tag_free"
 #: Every named rule and its default. Absent from the file means the default, nothing else.
-RULE_DEFAULTS = {RULE_SCANS_CLEAN: False, RULE_ITEMS_DONE: True, RULE_TAG_FREE: True}
+#: GRPH-2519: one session cuts at a time — publish takes a lock on the remote and refuses
+#: while another holder's lock is live, naming that holder (fleet 0.18.72 was tagged by one
+#: session while another was cutting it).
+RULE_LOCK = "release.requires_lock"
+RULE_DEFAULTS = {RULE_SCANS_CLEAN: False, RULE_ITEMS_DONE: True, RULE_TAG_FREE: True,
+                 RULE_LOCK: True}
+#: The lock is a ref on origin pointing at an empty-tree commit whose message names the
+#: holder and expiry. Pushing it with --force-with-lease is the compare-and-swap: two
+#: sessions racing for an absent lock cannot both win.
+LOCK_REF = "refs/graphban/release-lock"
+LOCK_TTL_SECONDS = 30 * 60
 _VERSION_PY_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.M)
 _PYPROJECT_VER_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.M)
 _PACKAGE_VER_RE = re.compile(r'"version"\s*:\s*"([^"]+)"')
@@ -462,7 +475,7 @@ def server_item_states(ids: list[str], *, config=server_config,
                 body = json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                continue
+                continue  # absent from the result; unfinished_items refuses on it
             raise KindsUnreadable(f"{base} answered {e.code} for {item}") from e
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise KindsUnreadable(f"{base} unreachable for {item}: {e}") from e
@@ -477,7 +490,8 @@ def unfinished_items(repo: pathlib.Path, version: str, sha: str, *, git_run=None
                      items=server_item_states) -> list[str]:
     """Refusal lines for items in the release range that are partial or not done.
 
-    Raises KindsUnreadable when the ledger cannot be read: unknown is not done.
+    Raises KindsUnreadable when the ledger cannot be read: unknown is not done. An item the
+    ledger answers it does not have is refused too — a release cannot vouch for it.
     """
     run = git_run or git
     prev = previous_tag(version, existing_tags(repo, git_run=run))
@@ -491,6 +505,7 @@ def unfinished_items(repo: pathlib.Path, version: str, sha: str, *, git_run=None
     bad = []
     for item in ids:
         if item not in states:
+            bad.append(f"{item} is not in the ledger")
             continue
         status, partial = states[item]
         if partial:
@@ -498,6 +513,107 @@ def unfinished_items(repo: pathlib.Path, version: str, sha: str, *, git_run=None
         elif status != "done":
             bad.append(f"{item} is {status or 'not done'}, not done")
     return bad
+
+
+def remote_tag_commit(repo: pathlib.Path, version: str, *, git_run=None) -> str:
+    """The commit `refs/tags/<version>` on origin points at (peeled), or "" when absent."""
+    run = git_run or git
+    proc = run(repo, "ls-remote", "--tags", "origin", f"refs/tags/{version}",
+               f"refs/tags/{version}^{{}}", check=False)
+    plain = peeled = ""
+    for line in (proc.stdout or "").splitlines():
+        sha, _, name = line.partition("\t")
+        if name.strip().endswith("^{}"):
+            peeled = sha.strip()
+        else:
+            plain = sha.strip()
+    return peeled or plain
+
+
+def default_holder() -> str:
+    """`GRAPHBAN_RELEASE_HOLDER`, else user@host:pid — one session, not one machine."""
+    env = (os.environ.get("GRAPHBAN_RELEASE_HOLDER") or "").strip()
+    if env:
+        return env
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 — no login name is not a reason to refuse
+        user = "unknown"
+    return f"{user}@{socket.gethostname()}:{os.getpid()}"
+
+
+def read_lock(repo: pathlib.Path, *, git_run=None) -> tuple[str, str, float] | None:
+    """(sha, holder, expires_epoch) of the lock on origin, or None when there is none.
+
+    Raises RuntimeError when origin cannot be read: an unread lock is not a free one.
+    """
+    run = git_run or git
+    listed = run(repo, "ls-remote", "origin", LOCK_REF, check=False)
+    if listed.returncode != 0:
+        raise RuntimeError(f"could not read {LOCK_REF} on origin: "
+                           f"{(listed.stderr or listed.stdout).strip()}")
+    sha = ""
+    for line in (listed.stdout or "").splitlines():
+        if line.rstrip().endswith(LOCK_REF):
+            sha = line.split()[0]
+    if not sha:
+        return None
+    fetched = run(repo, "fetch", "-q", "origin", f"+{LOCK_REF}:{LOCK_REF}", check=False)
+    body = run(repo, "log", "-1", "--format=%B", sha, check=False)
+    if fetched.returncode != 0 or body.returncode != 0:
+        raise RuntimeError(f"could not read the lock commit {sha[:12]} at {LOCK_REF}")
+    holder, expires = "", 0.0
+    for line in (body.stdout or "").splitlines():
+        key, _, val = line.partition(":")
+        if key.strip() == "holder":
+            holder = val.strip()
+        elif key.strip() == "expires":
+            try:
+                expires = float(val.strip())
+            except ValueError:
+                expires = 0.0
+    return sha, holder or "(unnamed holder)", expires
+
+
+def acquire_lock(repo: pathlib.Path, version: str, holder: str, *, git_run=None,
+                 now=time.time, ttl: float = LOCK_TTL_SECONDS) -> tuple[str | None, str]:
+    """(lock_sha, message). lock_sha None is a refusal; the message names the holder."""
+    run = git_run or git
+    current = read_lock(repo, git_run=run)
+    expect = ""
+    if current is not None:
+        sha, other, expires = current
+        if other != holder and expires > now():
+            when = dt.datetime.fromtimestamp(expires, dt.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%SZ")
+            return None, (f"{other} holds the release lock until {when} — wait for it to "
+                          f"finish, or ask {other}; a lock left by a dead session can be "
+                          f"cleared with `git push origin :{LOCK_REF}`")
+        expect = sha
+    empty_tree = run(repo, "hash-object", "-t", "tree", "-w", "/dev/null").stdout.strip()
+    msg = (f"graphban release lock\n\nholder: {holder}\nversion: {version}\n"
+           f"expires: {now() + ttl:.0f}\n")
+    made = run(repo, "-c", "user.name=graphban-release", "-c",
+               "user.email=release@graphban.invalid", "commit-tree", empty_tree, "-m", msg)
+    mine = made.stdout.strip()
+    pushed = run(repo, "push", "-q", f"--force-with-lease={LOCK_REF}:{expect}", "origin",
+                 f"{mine}:{LOCK_REF}", check=False)
+    if pushed.returncode != 0:
+        again = read_lock(repo, git_run=run)
+        other = again[1] if again else "another session"
+        return None, (f"{other} took the release lock first — wait for it to finish, "
+                      f"or ask {other}")
+    return mine, f"release lock taken by {holder}"
+
+
+def release_lock(repo: pathlib.Path, mine: str, *, git_run=None) -> None:
+    """Drop the lock if it is still ours. A failure is reported, never raised."""
+    run = git_run or git
+    proc = run(repo, "push", "-q", f"--force-with-lease={LOCK_REF}:{mine}", "origin",
+               f":{LOCK_REF}", check=False)
+    if proc.returncode != 0:
+        print(f"release: could not drop {LOCK_REF} — it expires on its own, or clear it "
+              f"with `git push origin :{LOCK_REF}`", file=sys.stderr)
 
 
 def tag_changes(repo: pathlib.Path, landings: list[tuple[str, str, str]], *,
@@ -768,7 +884,8 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
-                scan=scan_release_tree, items=server_item_states) -> int:
+                scan=scan_release_tree, items=server_item_states,
+                lock_now=time.time) -> int:
     """Tag + pack + GitHub Release. Does not merge and does not apply."""
     run = git_run or git
     if fetch:
@@ -803,10 +920,53 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
     rules, where = release_rules(repo, sha, git_run=run)
     if rules is None:
         return _fail(f"release rules: unreadable — {where}. Not publishing")
+    holder = default_holder()
+    mine: str | None = None
+    if rules[RULE_LOCK]:
+        try:
+            if dry_run:
+                current = read_lock(repo, git_run=run)
+                if current and current[1] != holder and current[2] > lock_now():
+                    return _fail(f"rule {RULE_LOCK}: {current[1]} holds the release lock "
+                                 "— publish would refuse")
+                print(f"rule {RULE_LOCK}: on ({where}) — no live lock held by another")
+            else:
+                mine, said = acquire_lock(repo, version, holder, git_run=run, now=lock_now)
+                if mine is None:
+                    return _fail(f"rule {RULE_LOCK}: {said}. Not publishing")
+                print(f"rule {RULE_LOCK}: {said}")
+        except RuntimeError as e:
+            return _fail(f"rule {RULE_LOCK}: {e} — not publishing")
+    else:
+        print(f"rule {RULE_LOCK}: off ({where})")
+    try:
+        return _publish_ruled(repo, version, ref=ref, sha=sha, short=short, want=want,
+                              tarball=tarball, out=out, existing=existing, rules=rules,
+                              where=where, api_only=api_only, dry_run=dry_run, run=run,
+                              pack=pack, gh_run=gh_run, scan=scan, items=items)
+    finally:
+        if mine:
+            release_lock(repo, mine, git_run=run)
+
+
+def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, short: str,
+                   want: str, tarball: pathlib.Path, out: pathlib.Path, existing,
+                   rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
+                   run, pack, gh_run, scan, items) -> int:
+    """`cmd_publish` under the release lock: the remaining rules, then pack and release.
+
+    The tag check runs here, not before the lock, so two sessions cannot both see the tag
+    free and both cut it.
+    """
     if rules[RULE_TAG_FREE]:
-        if version in existing_tags(repo, git_run=run):
-            return _fail(f"rule {RULE_TAG_FREE}: tag {version} already exists — pick the "
-                         "next version (`next`), or fetch and inspect that tag")
+        # An asset-less GitHub Release already made its tag (`gh release create` does): that
+        # is the resume path, allowed only when the tag is this same commit.
+        tagged = remote_tag_commit(repo, version, git_run=run)
+        resuming = isinstance(existing, dict) and tagged == sha
+        if tagged and not resuming:
+            return _fail(f"rule {RULE_TAG_FREE}: tag {version} already exists on origin "
+                         f"at {tagged[:12]}, not {short} — pick the next version "
+                         "(`next`), or fetch and inspect that tag")
     else:
         print(f"rule {RULE_TAG_FREE}: off ({where})")
     if rules[RULE_ITEMS_DONE]:
