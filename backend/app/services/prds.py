@@ -6708,6 +6708,19 @@ def _migration_tables(described: list[tuple[str, str]], field: str) -> dict[str,
     return out
 
 
+def _one_per_package(paths, among=None) -> list[str]:
+    """`paths`, sorted, with a package directory and its own `__init__.py` counted once.
+
+    GRPH-2515. The live graph holds the module node `backend/app/models` beside the file
+    `backend/app/models/__init__.py`: one package, two nodes. Wherever a models-package
+    fallback counts candidates, the directory gives way to its `__init__.py` when `among`
+    (default: `paths` itself) holds one, so a package reads as the file that defines it.
+    """
+    have = set(paths)
+    files = have if among is None else set(among) | have
+    return sorted({f"{p}/__init__.py" if f"{p}/__init__.py" in files else p for p in have})
+
+
 def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
     """The model file that defines `table`'s model, or "" when the graph cannot say.
 
@@ -6716,10 +6729,11 @@ def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
     when there is exactly one: a model kept in a sibling module (`models/drain.py`) is one
     whose entry says so.
     """
-    models = sorted({p for p, _e in described if _is_model_path(p)})
+    models = _one_per_package(p for p, _e in described if _is_model_path(p))
     names = {table, table[:-1] if table.endswith("s") else table}
-    naming = [p for p, entry in described
-              if p in models and any(_whole_token(entry, n) for n in names)]
+    naming = _one_per_package((p for p, entry in described
+                               if _is_model_path(p) and any(_whole_token(entry, n) for n in names)),
+                              among=models)
     if len(naming) == 1:
         return naming[0]
     if naming:
@@ -6860,8 +6874,10 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     f"the section names `{token}`; the code graph's entry "
                                     "for this file says it defines it", False))
                         continue
-                    model_files = sorted({p for p, entry in described
-                                          if _is_model_path(p) and _whole_token(entry, low)})
+                    model_files = _one_per_package(
+                        (p for p, entry in described
+                         if _is_model_path(p) and _whole_token(entry, low)),
+                        among=(p for p, _e in described if _is_model_path(p)))
                     if len(model_files) == 1 and "_" in low:
                         model_field(token, model_files[0],
                                     f"the section names `{token}`; the code graph's entry "

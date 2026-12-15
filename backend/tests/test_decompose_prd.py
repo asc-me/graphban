@@ -4112,3 +4112,64 @@ def test_p127_repos_section_lists_resolve_project_when_the_graph_has_no_symbol_l
     assert "backend/app/models/__init__.py" in repos["touchpoints"], repos["touchpoints"]
     assert "cli/src/gban/setup.py" not in repos["touchpoints"]
     assert "resolve_project" in repos["unresolved_nouns"], repos["unresolved_nouns"]
+
+
+# ── GRPH-2515: the live graph holds the models package twice ──
+
+#: Box 2026.12.46: the module node `backend/app/models` beside its own `__init__.py`.
+#: Neither model entry names `projects`; the migration does.
+_BOX_PACKAGE_NODES = [
+    _ns("backend/app/models", kind="module", name="models",
+        summary="SQLAlchemy models. Ids are frozen at creation."),
+    _ns("backend/app/models/__init__.py",
+        summary="SQLAlchemy models. CiPullNote (ci_pull_notes) records a pull note."),
+    *[n for n in _BOX_NODES if n.path != "backend/app/models/__init__.py"],
+]
+
+
+def test_a_package_module_node_beside_its_init_is_one_models_package():
+    """GRPH-2515: `backend/app/models` (module) and `backend/app/models/__init__.py` are one
+    package, so the fallback finds one home and `repo_url` places through its migration."""
+    text = "Heading\nA project carries a list of repositories, not one `repo_url`."
+    unplaced: list[str] = []
+    out = prd_svc._resolve_named_things(_BOX_PACKAGE_NODES, text, unplaced=unplaced)
+    assert _paths(out) == [("backend/app/models/__init__.py", False),
+                           ("backend/alembic/versions/", True)], out
+    assert unplaced == [], unplaced
+
+    described = [(n.path, n.summary) for n in _BOX_PACKAGE_NODES]
+    assert prd_svc._table_model_file(described, "projects") == "backend/app/models/__init__.py"
+    # Only the module node's entry naming the table still reads as its `__init__.py`.
+    named = [(p, "The projects table." if p == "backend/app/models" else e)
+             for p, e in described]
+    assert prd_svc._table_model_file(named, "projects") == "backend/app/models/__init__.py"
+    # A package and a second package-level module are still two homes.
+    two = [*described, ("backend/app/legacy/models.py", "Old models.")]
+    assert prd_svc._table_model_file(two, "projects") == ""
+
+
+def test_one_per_package_counts_a_directory_and_its_init_once():
+    """GRPH-2515: the directory gives way to its `__init__.py`; other paths stay."""
+    paths = ["backend/app/models", "backend/app/models/__init__.py",
+             "backend/app/models/drain.py"]
+    assert prd_svc._one_per_package(paths) == ["backend/app/models/__init__.py",
+                                               "backend/app/models/drain.py"]
+    assert prd_svc._one_per_package(["backend/app/models"],
+                                    among=paths) == ["backend/app/models/__init__.py"]
+    assert prd_svc._one_per_package(["backend/app/models"]) == ["backend/app/models"]
+
+
+def test_p127_repos_section_places_repo_url_when_the_package_is_also_a_module_node(
+        client, auth, monkeypatch):
+    """GRPH-2515 end to end: P127's section, on the box's graph with the package module
+    node, proposes the model and a migration create and does not list `repo_url`."""
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P127 package", "body": _P127_BOX},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_PACKAGE_NODES],
+              [dict(src=e.src, dst=e.dst, type=e.type) for e in _BOX_EDGES])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
+    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/"):
+        assert path in repos["touchpoints"], repos["touchpoints"]
+    assert "repo_url" not in repos["unresolved_nouns"], repos["unresolved_nouns"]
