@@ -1,0 +1,238 @@
+{
+  "commands": {
+    "": [
+      "--help",
+      "--json",
+      "--project",
+      "--server",
+      "-h"
+    ],
+    "adopt": [
+      "--all",
+      "--apply",
+      "--delete-project",
+      "--export",
+      "--help",
+      "--no-install",
+      "--no-permissions",
+      "--no-report",
+      "--scope",
+      "--undo",
+      "--verbose",
+      "--yes",
+      "-h"
+    ],
+    "agents": [
+      "--help",
+      "-h"
+    ],
+    "agents role": [
+      "--help",
+      "--reason",
+      "-h"
+    ],
+    "clean": [
+      "--apply",
+      "--backup-dir",
+      "--base",
+      "--help",
+      "--repo",
+      "-h"
+    ],
+    "code": [
+      "--help",
+      "-h"
+    ],
+    "code map": [
+      "--dry-run",
+      "--help",
+      "--repo",
+      "--since",
+      "-h"
+    ],
+    "code map service": [
+      "--help",
+      "-h"
+    ],
+    "code map service install": [
+      "--help",
+      "--hourly-at",
+      "--nightly-at",
+      "--repo",
+      "-h"
+    ],
+    "code map service run": [
+      "--help",
+      "--hourly-at",
+      "--nightly-at",
+      "--repo",
+      "-h"
+    ],
+    "code map service status": [
+      "--help",
+      "--repo",
+      "-h"
+    ],
+    "code map service uninstall": [
+      "--help",
+      "--repo",
+      "-h"
+    ],
+    "doctor": [
+      "--help",
+      "--no-report",
+      "-h"
+    ],
+    "fleet": [],
+    "harness": [
+      "--help",
+      "-h"
+    ],
+    "harness install": [
+      "--help",
+      "--host",
+      "--port",
+      "-h"
+    ],
+    "harness serve": [
+      "--help",
+      "--host",
+      "--port",
+      "-h"
+    ],
+    "harness status": [
+      "--help",
+      "-h"
+    ],
+    "harness uninstall": [
+      "--help",
+      "-h"
+    ],
+    "keys": [
+      "--help",
+      "-h"
+    ],
+    "keys mint": [
+      "--help",
+      "--label",
+      "--role",
+      "--wave",
+      "-h"
+    ],
+    "login": [
+      "--email",
+      "--help",
+      "--pair",
+      "-h"
+    ],
+    "logout": [
+      "--help",
+      "-h"
+    ],
+    "rules": [
+      "--help",
+      "-h"
+    ],
+    "rules import": [
+      "--branch",
+      "--ci-template",
+      "--help",
+      "--prose",
+      "--repo",
+      "-h"
+    ],
+    "scan": [
+      "--dry-run",
+      "--help",
+      "--repo",
+      "--sha",
+      "--timeout",
+      "-h"
+    ],
+    "seats": [
+      "--help",
+      "-h"
+    ],
+    "seats issue": [
+      "--help",
+      "--wave",
+      "-h"
+    ],
+    "seats revoke-unused": [
+      "--help",
+      "--wave",
+      "-h"
+    ],
+    "server": [
+      "--help",
+      "-h"
+    ],
+    "server install": [
+      "--api-port",
+      "--help",
+      "--https-port",
+      "--lan",
+      "--version",
+      "--web-port",
+      "-h"
+    ],
+    "server start": [
+      "--help",
+      "-h"
+    ],
+    "server status": [
+      "--help",
+      "-h"
+    ],
+    "server stop": [
+      "--help",
+      "-h"
+    ],
+    "server uninstall": [
+      "--delete-data",
+      "--help",
+      "--yes",
+      "-h"
+    ],
+    "setup": [
+      "--auto",
+      "--help",
+      "--no-install",
+      "--no-permissions",
+      "--no-report",
+      "--scope",
+      "-h"
+    ],
+    "stack": [
+      "--help",
+      "-h"
+    ],
+    "stack map": [
+      "--dry-run",
+      "--help",
+      "--repo",
+      "-h"
+    ],
+    "swamp": [
+      "--help",
+      "-h"
+    ],
+    "swamp setup": [
+      "--adapter",
+      "--help",
+      "--no-init",
+      "--replace",
+      "-h"
+    ],
+    "update": [
+      "--help",
+      "-h"
+    ],
+    "whoami": [
+      "--help",
+      "-h"
+    ]
+  },
+  "major": 0,
+  "package": "graphban-cli"
+}
