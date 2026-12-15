@@ -159,6 +159,7 @@ def publish(src, tmp_path, *, dry_run=False, **kw):
         return 0
 
     gh = FakeGH()
+    kw.setdefault("items", lambda ids: {})
     rc = rel.cmd_publish(src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
                          api_only=True, dry_run=dry_run, pack=pack, gh_run=gh, **kw)
     return rc, packed, gh
@@ -192,7 +193,7 @@ def test_off_dry_run_says_the_rule_is_off_and_packs_nothing(tmp_path, capsys):
 def test_this_repo_ships_the_rule_on():
     """GRPH-1119 turned the checked-in file on. Absent file is still the code default, off."""
     data = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
-    assert data == {RULE: True}
+    assert data == {RULE: True, rel.RULE_ITEMS_DONE: True, rel.RULE_TAG_FREE: True}
     assert rel.RULE_DEFAULTS[RULE] is False
 
 
@@ -442,3 +443,46 @@ def test_server_kinds_reads_item_kind_and_treats_404_as_no_kind(monkeypatch):
     monkeypatch.setattr(rel.urllib.request, "urlopen", refused)
     with pytest.raises(rel.KindsUnreadable, match="401"):
         rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+# ---- GRPH-2519: guardrails are release rules ------------------------------------------
+
+def _tag_prev_and_land(src, subject):
+    _git(src, "tag", "2026.10.2")
+    _land(src, subject, {"web/package.json": "{}\n"})
+    _git(src, "push", "-q", "origin", "main")
+
+
+@pytest.mark.parametrize("states, ok, why", [
+    ({"GRPH-9": ("done", True)}, False, "GRPH-9 is marked partial"),
+    ({"GRPH-9": ("review", False)}, False, "GRPH-9 is review"),
+    ({"GRPH-9": ("done", False)}, True, ""),
+], ids=["partial", "not-done", "all-done"])
+def test_items_in_range_must_be_done_and_not_partial(tmp_path, capsys, states, ok, why):
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                             items=lambda ids: states)
+    assert (rc == 0) is ok
+    if not ok:
+        err = capsys.readouterr().err
+        assert why in err and rel.RULE_ITEMS_DONE in err
+        assert not gh.created()
+
+
+def test_items_rule_off_lets_a_partial_item_through(tmp_path):
+    src = make_repo(tmp_path, {RULE: False, rel.RULE_ITEMS_DONE: False})
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, items=lambda ids: {"GRPH-9": ("done", True)})
+    assert rc == 0
+
+
+def test_a_tag_that_exists_on_the_remote_is_refused(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    _git(src, "tag", "-d", VER)
+    rc, packed, gh = publish(src, tmp_path)
+    assert rc == 1 and not gh.created() and packed == []
+    err = capsys.readouterr().err
+    assert rel.RULE_TAG_FREE in err and VER in err
