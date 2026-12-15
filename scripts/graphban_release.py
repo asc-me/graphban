@@ -823,8 +823,13 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
     """(ok, message). Refuses a `fleet-v*` tag whose range has backend changes in no CalVer.
 
     The range is the previous fleet tag to `ref`. The newest backend-touching commit in it must
-    be contained by some published CalVer tag (local or remote); if not, the refusal names the
-    CalVer to publish first, so the fix is in the message.
+    be contained by some published CalVer tag; if not, the refusal names the CalVer to publish
+    first, so the fix is in the message. Which CalVer that is depends on the stamp AT `ref`:
+
+    - stamped but not yet tagged (the state between the stamp PR merging and `publish`, the one
+      the 2026-12-13 fleet tag raced): that version, and the fix is `publish`.
+    - otherwise the next one, and the fix is stamp, merge, then publish — `publish` refuses a
+      ref that does not carry the version.
     """
     run = git_run or git
     if parse_fleet_tag(tag) is None:
@@ -847,11 +852,27 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
                        if parse_calver(t))
     if published:
         return True, f"{tag}: backend changes are in published CalVer {published[0]}"
+    why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
+           f"CalVer contains.")
     tags = existing_tags(repo, git_run=run)
-    nxt = next_calver(read_stamped(repo), today, tags)
-    return False, (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
-                   f"CalVer contains. Publish CalVer {nxt} first "
-                   f"(python3 scripts/graphban_release.py publish {nxt}), then tag {tag}")
+    # `--contains` above only sees tags this clone has. A CalVer that exists on origin and not
+    # here may already carry the change, so naming a new cut would be a guess.
+    local = {normalize_tag(t) for t in
+             (run(repo, "tag", "--list", "20*", check=False).stdout or "").split()}
+    unfetched = sorted(tags - local, key=parse_calver)
+    if unfetched:
+        return False, (f"{why} CalVer {', '.join(unfetched)} is on origin and not in this "
+                       f"clone, so it is unmeasured: git fetch --tags origin, then rerun")
+    # The stamp at `ref`, not cwd: `--ref` and the message must talk about the same commit.
+    stamped = read_stamped_at(repo, ref, git_run=run)
+    if parse_calver(stamped) and stamped not in PLACEHOLDERS and stamped not in tags:
+        return False, (f"{why} {ref} is stamped {stamped}, which is not published. "
+                       f"Publish CalVer {stamped} first "
+                       f"(python3 scripts/graphban_release.py publish {stamped}), then tag {tag}")
+    nxt = next_calver(stamped, today, tags)
+    return False, (f"{why} Publish CalVer {nxt} first: stamp it "
+                   f"(python3 scripts/graphban_release.py stamp {nxt}), merge the stamp, "
+                   f"python3 scripts/graphban_release.py publish {nxt}, then tag {tag}")
 
 
 def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.date,
