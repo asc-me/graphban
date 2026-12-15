@@ -80,6 +80,8 @@ MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
     (".github/workflows/stale-base.yml", "backend/"),
+    # The release workflows run scripts/graphban_release.py (GRPH-2518) — scanned with it.
+    (".github/workflows/release-*.yml", "backend/"),
     ("scripts/**", "backend/"),
     ("docs/**", "backend/"),
     ("AGENTS.md", "backend/"),

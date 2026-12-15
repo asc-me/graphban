@@ -73,6 +73,9 @@ jobs:
               - 'backend/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/stale-base.yml'
+              # The release workflows call scripts/graphban_release.py, whose guards the
+              # backend suite tests; scripts/scan_ci.py maps them to backend/ to match.
+              - '.github/workflows/release-*.yml'
               # The backend suite reads these, so a PR touching only them must still run
               # it — otherwise the guards that exist to keep them honest never fire, and
               # the filter silently turns a doc edit into an untested one.
