@@ -47,8 +47,13 @@ PACK_SCRIPT = pathlib.Path(__file__).resolve().parent / "graphban_pack.py"
 #: The release rules, read at the commit being cut (GRPH-1114). See `release_rules`.
 RULES_FILE = pathlib.Path("scripts/release_rules.json")
 RULE_SCANS_CLEAN = "release.requires_scans_clean"
+#: GRPH-2519: refuse while a merged PR in the range belongs to an item the ledger marks
+#: partial or not done.
+RULE_ITEMS_DONE = "release.requires_items_done"
+#: GRPH-2519: refuse a tag that already exists on the remote.
+RULE_TAG_FREE = "release.requires_tag_free"
 #: Every named rule and its default. Absent from the file means the default, nothing else.
-RULE_DEFAULTS = {RULE_SCANS_CLEAN: False}
+RULE_DEFAULTS = {RULE_SCANS_CLEAN: False, RULE_ITEMS_DONE: True, RULE_TAG_FREE: True}
 _VERSION_PY_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.M)
 _PYPROJECT_VER_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.M)
 _PACKAGE_VER_RE = re.compile(r'"version"\s*:\s*"([^"]+)"')
@@ -435,6 +440,66 @@ def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -
     return kinds
 
 
+def server_item_states(ids: list[str], *, config=server_config,
+                       timeout: float = 10) -> dict[str, tuple[str, bool]]:
+    """{item_id: (status, partial)} from `GET /api/items/{id}`. Raises KindsUnreadable.
+
+    `partial` is the ledger's mark: the item carries a `partial` tag. An item the server
+    does not have (404) is absent from the result; the caller decides what that means.
+    """
+    url, key = config()
+    if not url:
+        raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
+    if not key:
+        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+    base = url[:-4] if url.endswith("/api") else url
+    states: dict[str, tuple[str, bool]] = {}
+    for item in ids:
+        req = urllib.request.Request(f"{base}/api/items/{urllib.parse.quote(item)}",
+                                     headers={"X-API-Key": key, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue
+            raise KindsUnreadable(f"{base} answered {e.code} for {item}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise KindsUnreadable(f"{base} unreachable for {item}: {e}") from e
+        if isinstance(body, dict):
+            tags = [str(t).lower() for t in (body.get("tags") or [])]
+            states[item] = (str(body.get("status") or ""),
+                            bool(body.get("partial")) or "partial" in tags)
+    return states
+
+
+def unfinished_items(repo: pathlib.Path, version: str, sha: str, *, git_run=None,
+                     items=server_item_states) -> list[str]:
+    """Refusal lines for items in the release range that are partial or not done.
+
+    Raises KindsUnreadable when the ledger cannot be read: unknown is not done.
+    """
+    run = git_run or git
+    prev = previous_tag(version, existing_tags(repo, git_run=run))
+    if prev is None:
+        return []
+    landings = list_landings(repo, prev, sha, git_run=run)
+    if landings is None:
+        raise KindsUnreadable(f"could not list changes {prev}..{sha[:12]}")
+    ids = list(dict.fromkeys(i for _, _, title in landings for i in item_ids(title)))
+    states = items(ids) if ids else {}
+    bad = []
+    for item in ids:
+        if item not in states:
+            continue
+        status, partial = states[item]
+        if partial:
+            bad.append(f"{item} is marked partial")
+        elif status != "done":
+            bad.append(f"{item} is {status or 'not done'}, not done")
+    return bad
+
+
 def tag_changes(repo: pathlib.Path, landings: list[tuple[str, str, str]], *,
                 git_run=None, kinds=server_kinds) -> tuple[list[tuple[str, str, str]], str | None]:
     """([(pr, title, tag)], why_features_unread). tag is "" for an ordinary change.
@@ -703,7 +768,7 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
-                scan=scan_release_tree) -> int:
+                scan=scan_release_tree, items=server_item_states) -> int:
     """Tag + pack + GitHub Release. Does not merge and does not apply."""
     run = git_run or git
     if fetch:
@@ -735,11 +800,29 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
     if isinstance(existing, dict) and want in release_assets(existing):
         return _fail(f"GitHub already has {version} with {want} — not republishing")
 
-    # Before pack and before `gh release create`, which is what makes the tag: a refusal
-    # here leaves nothing on GitHub. Dry-run scans too, so it says what publish would do.
     rules, where = release_rules(repo, sha, git_run=run)
     if rules is None:
-        return _fail(f"rule {RULE_SCANS_CLEAN}: unreadable — {where}. Not publishing")
+        return _fail(f"release rules: unreadable — {where}. Not publishing")
+    if rules[RULE_TAG_FREE]:
+        if version in existing_tags(repo, git_run=run):
+            return _fail(f"rule {RULE_TAG_FREE}: tag {version} already exists — pick the "
+                         "next version (`next`), or fetch and inspect that tag")
+    else:
+        print(f"rule {RULE_TAG_FREE}: off ({where})")
+    if rules[RULE_ITEMS_DONE]:
+        try:
+            bad = unfinished_items(repo, version, sha, git_run=run, items=items)
+        except KindsUnreadable as e:
+            return _fail(f"rule {RULE_ITEMS_DONE}: the ledger could not be read ({e}) — "
+                         "not publishing")
+        if bad:
+            return _fail(f"rule {RULE_ITEMS_DONE}: " + "; ".join(bad)
+                         + " — finish or drop them from the range")
+    else:
+        print(f"rule {RULE_ITEMS_DONE}: off ({where})")
+
+    # Before pack and before `gh release create`, which is what makes the tag: a refusal
+    # here leaves nothing on GitHub. Dry-run scans too, so it says what publish would do.
     if not rules[RULE_SCANS_CLEAN]:
         print(f"rule {RULE_SCANS_CLEAN}: off ({where})")
     else:

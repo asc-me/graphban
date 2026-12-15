@@ -1,3 +1,5 @@
 {
-  "release.requires_scans_clean": true
+  "release.requires_scans_clean": true,
+  "release.requires_items_done": true,
+  "release.requires_tag_free": true
 }
