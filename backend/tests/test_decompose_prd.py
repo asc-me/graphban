@@ -4028,14 +4028,21 @@ def test_a_plain_word_in_the_symbol_list_is_still_english_before_it_is_a_name():
     """GRPH-2514 rework: the producer lists every public name, and a plain word that
     happens to be one (`status`, `heartbeat`) is English first (GRPH-2028). Several
     definers place nothing; one definer places nothing unless the section names its home."""
-    for text in ("Heading\nAn item whose `status` is review.",
-                 "Heading\nThe agent's `heartbeat`.",
-                 # Two files define `status`: naming one's home does not say which.
-                 "Heading\nThe push `status` in the services."):
-        assert prd_svc._resolve_named_things(_WORD_NODES, text, edges=_WORD_EDGES) == [], text
-        unplaced: list[str] = []
-        prd_svc._resolve_named_things(_WORD_NODES, text, edges=_WORD_EDGES, unplaced=unplaced)
-        assert unplaced == [], unplaced
+    # Both edge orders: which of two definers the graph lists first must not matter, or
+    # "in the services" places `push.py` only when its edge happens to come first.
+    for edges in (_WORD_EDGES, list(reversed(_WORD_EDGES))):
+        for text in ("Heading\nAn item whose `status` is review.",
+                     "Heading\nThe agent's `heartbeat`.",
+                     # Two files define `status`: naming one's home does not say which,
+                     "Heading\nThe push `status` in the services.",
+                     "Heading\nThe webhook `status` in the routers.",
+                     # and naming both homes says it no better.
+                     "Heading\nThe `status` of the services and the routers."):
+            assert prd_svc._resolve_named_things(_WORD_NODES, text, edges=edges) == [], \
+                (text, edges[0].dst)
+            unplaced: list[str] = []
+            prd_svc._resolve_named_things(_WORD_NODES, text, edges=edges, unplaced=unplaced)
+            assert unplaced == [], unplaced
 
     # One source definer (the test file's helper is not one) and the section names its home.
     out = prd_svc._resolve_named_things(
