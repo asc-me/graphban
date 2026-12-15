@@ -6588,6 +6588,74 @@ def _registered_command(program: str, sub: str, dirs: list[str],
     return None
 
 
+#: A bare program, the first word of a command: `gbfleet`, `gban`.
+_PROGRAM_TOKEN = re.compile(r"^[A-Za-z][\w.-]*$")
+
+
+def _program_named_commands(text: str) -> dict[str, str]:
+    """`{command: noun}` for each `program sub` the section also calls by its program alone.
+
+    GRPH-2513, from P127's "Directory-resolved agent config": "The `gbfleet` entry drops
+    `--repo` and `--project`", and its owner fold says "the `gbfleet mcp` entry". The
+    first names the program alone and the second says which of its commands that entry
+    is. A backticked program followed by a noun, and a backticked `program sub` followed
+    by the same noun, are one thing, so the bare phrase is about that command even where
+    each mention, read alone, only says which thing.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    alone: dict[str, set[str]] = {}
+    commands: dict[str, tuple[str, str]] = {}
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = " ".join(span.group(1).split())
+        end = _PHRASE_SENTENCE_END.search(body, span.end())
+        after = _NOUN_AFTER.match(body[span.end():end.start() if end else len(body)])
+        if not after or after.group(1).lower() in _NOT_A_NOUN:
+            continue
+        noun = after.group(1).lower()
+        if _CLI_COMMAND.match(token):
+            commands.setdefault(token.lower(), (token.split()[0].lower(), noun))
+        elif _PROGRAM_TOKEN.match(token) and "." not in token:
+            alone.setdefault(token.lower(), set()).add(noun)
+    return {cmd: noun for cmd, (program, noun) in commands.items()
+            if noun in alone.get(program, ())}
+
+
+#: Extensions of a file a program reads or writes at run time: `supervisor.json`.
+_DATA_FILE_EXT = frozenset({"json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf",
+                            "env", "lock", "csv", "db", "sqlite", "log", "txt", "md"})
+#: An entry saying its file defines a name: "defines `resolve_project`", "def resolve_project".
+_DEFINES_CUE = r"(?:defines?|def|declares?|implements?|provides?)"
+#: A section saying a field changes shape: "A project carries a list of repositories".
+_SHAPE_CHANGE = re.compile(
+    r"\b(?:carr(?:y|ies)|holds?|becomes?|turns?\s+into|changes?\s+(?:to|into)|is\s+now|"
+    r"stores?)\s+(?:a|an)\s+(?:list|array|set|map|table|json)\b"
+    r"|\b(?:renames?|renaming|drops?|widens?|splits?)\s+(?:the\s+)?`",
+    re.IGNORECASE)
+
+
+def _is_model_path(path: str) -> bool:
+    """A file under a `models` directory, or a `models` module: where a model's fields live."""
+    return not _definition_rank(path) and (
+        "models" in _dir_of(path).split("/") or _node_stem(path) == "models")
+
+
+def _data_file_owner(token: str, described: list[tuple[str, str]], edges) -> str:
+    """The one source file the code graph shows reading or writing the file `token`.
+
+    GRPH-2513. P127 names `supervisor.json` twice, and `cli/src/gban/config.py` is the
+    file whose entry says it holds it. The graph has no node for a file a program writes
+    at run time, so the name places nothing on its own. A test that names it is not the
+    owner, and two source files that name it leave the owner unsaid: "" then.
+    """
+    low = token.lower()
+    owners = {p for p, entry in described if not _definition_rank(p) and _whole_token(entry, low)}
+    for e in edges or ():
+        src, dst = getattr(e, "src", "") or "", (getattr(e, "dst", "") or "").lower()
+        if src and not _definition_rank(src) and (dst == low or dst.endswith("/" + low)):
+            owners.add(src.split("::", 1)[0])
+    return next(iter(owners)) if len(owners) == 1 else ""
+
+
 def _resolve_named_things(nodes, text: str, edges=None,
                           creates: dict[str, str] | None = None,
                           qualifiers: dict[str, str] | None = None,
@@ -6614,6 +6682,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
     of two same-named files in different trees (`heartbeat`).
     """
     symbols: dict[str, list[str]] = {}
+    members: dict[str, list[str]] = {}
     stems: dict[str, list[str]] = {}
     described: list[tuple[str, str]] = []
     packages: set[str] = set()
@@ -6625,6 +6694,14 @@ def _resolve_named_things(nodes, text: str, edges=None,
             packages.add(path)
         if (getattr(n, "kind", "") or "") == "symbol" and (getattr(n, "name", "") or "").strip():
             symbols.setdefault(n.name.strip().lower(), []).append(path)
+        if (getattr(n, "kind", "") or "") == "symbol":
+            # GRPH-2513. `Project.repo_url`, or a node at `models/__init__.py::Project.repo_url`
+            # with no name: the field `repo_url` is a member of that file.
+            for full in ((getattr(n, "name", "") or "").strip(),
+                         (getattr(n, "path", "") or "").partition("::")[2]):
+                tail = full.rsplit(".", 1)[-1].lower() if full else ""
+                if tail and path not in members.setdefault(tail, []):
+                    members[tail].append(path)
         for key in (_node_stem(path).lower(), path.rsplit("/", 1)[-1].lower()):
             if key:
                 stems.setdefault(key, []).append(path)
@@ -6636,11 +6713,53 @@ def _resolve_named_things(nodes, text: str, edges=None,
 
     depends: dict[str, set[str]] | None = None
     out: list[tuple[int, str, str, bool]] = []
+    program_named = _program_named_commands(text)
+
+    def model_field(token: str, path: str, why: str) -> None:
+        """Place the model file for a field, and a migration when the section reshapes it."""
+        out.append((0, path, why, False))
+        if not _SHAPE_CHANGE.search(_FENCED_BLOCK.sub(" ", text or "")):
+            return
+        directory = _home_dir(nodes, ("versions", "migrations"), _dir_of(path))
+        if directory.rsplit("/", 1)[-1] == "versions" and "alembic" not in directory:
+            directory = ""
+        if directory:
+            out.append((1, f"{directory}/",
+                        f"create: the section changes the shape of `{token}`, a field of "
+                        f"`{path}`; its migration goes in `{directory}/`", True))
+
     for token, kind in _named_things(text):
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None
-            tier, hits = 0, symbols.get(low, [])
+            if not plain and not symbols.get(low):
+                # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
+                # `Project`), or a function an entry says its file defines.
+                fields = sorted({p for p in members.get(low, []) if _is_model_path(p)})
+                if fields:
+                    model_field(token, fields[0],
+                                f"the section names `{token}`, a field of a model this "
+                                "file defines")
+                    continue
+                if "." not in token:
+                    cue = re.compile(rf"\b{_DEFINES_CUE}\s+(?:the\s+|a\s+)?(?:function\s+|"
+                                     rf"helper\s+|method\s+)?`?{re.escape(low)}(?![a-z0-9_])")
+                    definers = sorted({p for p, entry in described
+                                       if not _definition_rank(p) and cue.search(entry)})
+                    if len(definers) == 1:
+                        out.append((0, definers[0],
+                                    f"the section names `{token}`; the code graph's entry "
+                                    "for this file says it defines it", False))
+                        continue
+                    model_files = sorted({p for p, entry in described
+                                          if _is_model_path(p) and _whole_token(entry, low)})
+                    if len(model_files) == 1 and "_" in low:
+                        model_field(token, model_files[0],
+                                    f"the section names `{token}`; the code graph's entry "
+                                    "for this model file names it")
+                        continue
+            tier, hits = 0, symbols.get(low, []) or [
+                p for p in members.get(low, []) if not plain]
             if not hits:
                 tier, hits = 1, sorted(set(stems.get(low, [])))
                 if plain and len({_dir_of(p) for p in hits if not _definition_rank(p)}) > 1:
@@ -6651,6 +6770,17 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     # that file lives, its directory or package. A package named by its own
                     # name (`app` for `backend/app`) is that package.
                     hits = [p for p in hits if p in packages or _names_home_of(text, p, low)]
+            if not hits and "." in token \
+                    and token.rsplit(".", 1)[1].lower() in _DATA_FILE_EXT:
+                # GRPH-2513. `supervisor.json` is a file a program writes at run time: the
+                # graph has no node for it, and the one source file whose entry names it
+                # is its owner. Not `supervisor.py` through `_MODULE_SYMBOL`.
+                owner = _data_file_owner(token, described, edges)
+                if owner:
+                    out.append((1, owner, f"the section names `{token}`; the code graph shows "
+                                          "this file, and no other source file, reading or "
+                                          "writing it", False))
+                continue
             if not hits:
                 dotted = _MODULE_SYMBOL.match(token)
                 module = dotted.group(1) if dotted else (qualifiers or {}).get(low, "")
@@ -6699,10 +6829,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
             program, sub = match.group(1), match.group(2)
-            if _passing_mention(text, token):
+            # GRPH-2513. "The `gbfleet` entry drops …" beside "the `gbfleet mcp` entry":
+            # the program-plus-noun phrase is this command's, so it is not a passing one.
+            by_program = program_named.get(token.lower(), "")
+            passing = _passing_mention(text, token)
+            if passing and not by_program:
                 # GRPH-2105. "The `graphban init` operator account" says which account;
                 # it asks for no change to the command.
                 continue
+            also = (f"; the section's `{program}` {by_program} is this command's"
+                    if by_program else "")
             # A product command's subcommand never lives in an editor's or agent
             # harness's dot-directory: `.cursor/plugins/graphban` is a plugin folder.
             dirs = [d for d in _sibling_dirs(nodes, program) if not _is_dot_path(d)]
@@ -6712,7 +6848,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if existing:
                 out.append((3, best(existing),
                             f"the section names the command `{token}`, which this file "
-                            "defines", False))
+                            f"defines{also}", False))
                 continue
             registered = _registered_command(program, sub, dirs, symbols, described)
             if registered:
@@ -6721,7 +6857,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 # A command the graph says is registered is an edit, never a create.
                 path, how = registered
                 out.append((3, path, f"the section names the command `{token}`, which "
-                                     f"this file {how}", False))
+                                     f"this file {how}{also}", False))
                 continue
             directory = dirs[0]
             # GRPH-2247. `gbfleet bench run` beside an existing `bench/` package is that
@@ -6737,8 +6873,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 said = {"member": "which this module of its package implements",
                         "package": "whose package this is",
                         "module": "which this file defines"}[what]
-                out.append((3, path, f"the section names the command `{token}`, {said}",
+                out.append((3, path, f"the section names the command `{token}`, {said}{also}",
                             False))
+                continue
+            if passing:
+                # Named only through its program: an existing module is placed, never a
+                # create the section did not ask for.
                 continue
             created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
             if creates is not None:

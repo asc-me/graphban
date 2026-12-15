@@ -3768,3 +3768,162 @@ def test_a_one_paragraph_wall_of_text_with_one_clause_is_still_refused(
     _out, p = _trial_decompose(prd["id"])
     assert p["split_refused"].endswith(_NO_PIECE), p["split_refused"]
     assert p["blocked"] is True
+
+
+# ── GRPH-2513: P127's sections name a program alone, a run-time file, a field, a function ──
+
+#: The files P127's two sections are about, as the live graph describes them on 2026.12.44
+#: (summaries trimmed): `config.py`'s entry names `supervisor.json`; the model field and the
+#: function are symbol nodes, and the migrations directory holds revisions.
+_P127_NODES = [
+    _ns("cli/src/gban/cli.py", name="gban.cli",
+        summary="gban verbs. cmd_fleet and cmd_doctor both resolve the supervisor key."),
+    _ns("cli/src/gban/setup.py", name="gban setup",
+        summary="verify reuses a configured key only when the verdict is PASS."),
+    _ns("cli/src/gban/setup.py::resolve_project", kind="symbol", name="resolve_project"),
+    _ns("cli/src/gban/config.py", name="gban.config",
+        summary="gban's on-disk facts: gban.json (url/project), session.json (refresh token "
+                "only), and supervisor.json (project-scoped gb_sk_ keys minted by setup)."),
+    _ns("cli/src/gban/adopt.py", name="gban.adopt", summary="gban adopt plans and applies."),
+    _ns("cli/tests/test_setup.py", summary="gban setup writes supervisor.json."),
+    _ns("fleet/src/gbfleet/mcp.py", name="gbfleet.mcp",
+        summary="The gbfleet MCP server the harness config launches."),
+    _ns("fleet/src/gbfleet/supervisor.py", name="gbfleet.supervisor", summary="Supervises."),
+    _ns("fleet/src/gbfleet/until.py", name="gbfleet.until", summary="Drains a PRD."),
+    _ns("backend/app/models/__init__.py", name="app.models", summary="SQLAlchemy models."),
+    _ns("backend/app/models/__init__.py::Project.repo_url", kind="symbol",
+        name="Project.repo_url"),
+    _ns("backend/app/services/projects.py", summary="Project service."),
+    _ns("backend/alembic/versions/0001_init.py", summary="Initial schema."),
+    _ns("backend/alembic/versions/0002_projects.py", summary="Projects."),
+]
+
+
+def _paths(out):
+    return [(path, create) for _o, path, _e, create in out]
+
+
+def test_a_program_named_alone_beside_its_command_places_that_commands_module():
+    """GRPH-2513: "The `gbfleet` entry drops …" and "the `gbfleet mcp` entry" are one entry.
+
+    Read alone each is a passing mention (GRPH-2105), so nothing placed
+    `fleet/src/gbfleet/mcp.py`. The controls: the command's phrase without the bare program
+    still places nothing, and a bare program with a different noun ties to no command.
+    """
+    text = ("Directory-resolved agent config\n"
+            "The `gbfleet` entry drops `--repo` and `--project`. The owner fold names "
+            "the `gbfleet mcp` entry.")
+    out = prd_svc._resolve_named_things(_P127_NODES, text)
+    assert ("fleet/src/gbfleet/mcp.py", False) in _paths(out), out
+    evidence = {path: why for _o, path, why, _c in out}["fleet/src/gbfleet/mcp.py"]
+    assert "`gbfleet mcp`" in evidence and "`gbfleet` entry" in evidence, evidence
+
+    alone = "Heading\nThe owner fold names the `gbfleet mcp` entry."
+    assert "fleet/src/gbfleet/mcp.py" not in [p for p, _c in _paths(
+        prd_svc._resolve_named_things(_P127_NODES, alone))]
+    other = ("Heading\nThe `gbfleet` binary is installed. The owner fold names the "
+             "`gbfleet mcp` entry.")
+    assert "fleet/src/gbfleet/mcp.py" not in [p for p, _c in _paths(
+        prd_svc._resolve_named_things(_P127_NODES, other))]
+    # Named only through its program, a command with no module is not a create.
+    nothing = ("Heading\nThe `gbfleet` entry drops `--repo`. The fold names the "
+               "`gbfleet nope` entry.")
+    assert [p for p, c in _paths(prd_svc._resolve_named_things(_P127_NODES, nothing))
+            if c] == []
+
+
+def test_a_run_time_file_name_places_the_one_source_file_that_holds_it():
+    """GRPH-2513: `supervisor.json` has no node; `config.py`'s entry names it and a test's
+    does too. The source file is the owner — not `supervisor.py` through the dot, and not
+    the test. Two source files naming it leave it unplaced."""
+    out = prd_svc._resolve_named_things(_P127_NODES, "Heading\nIt reads `supervisor.json`.")
+    assert _paths(out) == [("cli/src/gban/config.py", False)], out
+    assert "`supervisor.json`" in out[0][2]
+
+    two = [*_P127_NODES, _ns("cli/src/gban/doctor.py", summary="Checks supervisor.json.")]
+    assert prd_svc._resolve_named_things(two, "Heading\nIt reads `supervisor.json`.") == []
+
+    # An edge to the file says the same as an entry that names it.
+    edged = [n for n in _P127_NODES if n.path != "cli/src/gban/config.py"]
+    out = prd_svc._resolve_named_things(
+        edged, "Heading\n`fleet.toml` moves.",
+        edges=[_es("fleet/src/gbfleet/until.py", "fleet.toml", "references")])
+    assert _paths(out) == [("fleet/src/gbfleet/until.py", False)], out
+
+
+def test_a_model_field_places_its_model_and_a_reshape_adds_a_migration():
+    """GRPH-2513: `repo_url` is a field of `Project` in `backend/app/models/`. A section
+    that says the field carries a list also needs a migration under alembic/versions."""
+    out = prd_svc._resolve_named_things(
+        _P127_NODES, "Heading\nSetup matches the remote against `repo_url`.")
+    assert _paths(out) == [("backend/app/models/__init__.py", False)], out
+
+    out = prd_svc._resolve_named_things(
+        _P127_NODES, "Heading\nA project carries a list of repositories, not one `repo_url`.")
+    assert _paths(out) == [("backend/app/models/__init__.py", False),
+                           ("backend/alembic/versions/", True)], out
+    assert "migration" in out[1][2]
+
+    # Without a symbol node, a model file whose entry names the field is its home.
+    bare = [n for n in _P127_NODES if "::" not in n.path] + [
+        _ns("backend/app/models/core.py", summary="Project: name, repo_url, archived.")]
+    out = prd_svc._resolve_named_things(
+        bare, "Heading\nA project carries a list of repositories, not one `repo_url`.")
+    assert _paths(out) == [("backend/app/models/core.py", False),
+                           ("backend/alembic/versions/", True)], out
+
+
+def test_a_named_function_places_the_file_that_defines_it():
+    """GRPH-2513: `resolve_project` is defined in `setup.py`, as a symbol node or as an
+    entry that says it defines it."""
+    out = prd_svc._resolve_named_things(_P127_NODES, "Heading\n`resolve_project` picks it.")
+    assert _paths(out) == [("cli/src/gban/setup.py", False)], out
+
+    bare = [n for n in _P127_NODES if "::" not in n.path] + [
+        _ns("cli/src/gban/adopt.py", summary="Calls resolve_project for each checkout."),
+        _ns("cli/src/gban/project.py", summary="Defines `resolve_project`, the directory "
+                                               "match.")]
+    out = prd_svc._resolve_named_things(bare, "Heading\n`resolve_project` picks it.")
+    assert ("cli/src/gban/project.py", False) in _paths(out), out
+    assert "cli/src/gban/adopt.py" not in [p for p, _c in _paths(out)]
+
+
+_P127_SHAPE = """\
+# Several repositories, one directory-resolved config
+
+## Problem
+Agent config names one repository.
+
+## Directory-resolved agent config
+The harness config stops naming a repository. The `gbfleet` entry drops `--repo` and
+`--project`; the project comes from the directory. `gban setup` writes it, and the key
+stays in `supervisor.json`. Owner accepted: only the harness entry changes, and the owner
+fold names the `gbfleet mcp` entry.
+
+## Several repositories per project
+A project carries a list of repositories instead of one `repo_url`. `resolve_project`
+matches a checkout against every one of them.
+
+## Acceptance
+- the `gbfleet` entry has no `--repo`
+- a project lists several repositories
+"""
+
+
+def test_p127_dry_run_proposes_the_paths_its_sections_name(client, auth, monkeypatch):
+    """GRPH-2513 end to end: the dry run on P127's two sections proposes the gbfleet MCP
+    module, the config that holds `supervisor.json`, the model, a migration and the file
+    that defines `resolve_project`."""
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P127 shape", "body": _P127_SHAPE},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _P127_NODES])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p["touchpoints"] for p in dry["proposals"]}
+    config = by["Directory-resolved agent config"]
+    assert "fleet/src/gbfleet/mcp.py" in config, config
+    assert "cli/src/gban/config.py" in config, config
+    repos = by["Several repositories per project"]
+    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
+                 "cli/src/gban/setup.py"):
+        assert path in repos, repos
