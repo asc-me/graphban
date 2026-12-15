@@ -35,7 +35,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the guard reads the range since the previous fleet tag
       - uses: astral-sh/setup-uv@v5
+
+      - name: Refuse a fleet tag whose backend changes are in no published CalVer
+        run: python3 scripts/graphban_release.py check-fleet-tag "$GITHUB_REF_NAME" --ref "$GITHUB_SHA"
 
       - name: Check the tag and fleet/pyproject.toml agree
         env:
