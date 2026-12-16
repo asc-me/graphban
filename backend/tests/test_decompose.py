@@ -349,6 +349,10 @@ def test_a_job_whose_worker_died_reads_lost_and_a_resend_claims_the_call(
 
     second = client.post(url, headers=auth).json()
     assert second["pending"] is True and second["job"] != job
+    # `calls.append` runs on the worker, inside the patched decompose. The POST
+    # returns when INLINE_SECONDS elapses, which on a loaded shard is before
+    # that thread has entered (GRPH-2568). Wait for the entry; it is the work.
+    assert _until(lambda: len(calls) >= 2)
     assert calls == [False, False]
     assert _job_row(job).status == "lost" and _job_row(job).live_key is None
 
