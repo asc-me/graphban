@@ -2617,9 +2617,10 @@ class SpecPublish(Base):
     #: Empty until a protocol 2 console answered for the spec.
     held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    #: Spec sync protocol 2 (GRPH-2532): when a protocol 2 pull first came back without this
-    #: spec — it was purged in the console. The box keeps its PRD and does not push it again
-    #: by itself. NULL = on the console as far as the box knows; cleared when a pull serves it.
+    #: Spec sync protocol 2: when this spec is not on the console. Set when a pull came back
+    #: without it (GRPH-2532) or a push was refused `unknown_parent` (GRPH-2536) — the console
+    #: purged it or never held that parent. The box keeps its PRD and does not push it again
+    #: by itself. NULL = on the console as far as the box knows; a pull that serves it clears it.
     not_on_console_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
 

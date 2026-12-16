@@ -48,6 +48,13 @@ not create is edited with `edit_pulled_prd` and pushed from that queue. The push
 the console's current `grill_state`: this box does not hold the grill, and omitting the
 field is read as a change (`grill_not_held`). Provisional ids and renaming a clash are
 GRPH-2537.
+
+A push the console refuses `409 unknown_parent` (GRPH-2536, contract sections 3 and 5) means
+the console purged that spec or never held the parent. The box keeps the PRD, marks the same
+`not_on_console_at` so it does not push the spec again by itself, and names `unknown_parent`
+on the sync result. Any other refusal is still retried. A repeat of a `base_hash` the console
+already holds answers `200` with `stored: false` and is recorded as landed, so a push whose
+answer was lost is safe to send again.
 """
 from __future__ import annotations
 
@@ -70,6 +77,8 @@ SPECS_FEATURE = "specs"
 SPEC_PROTOCOL_HEADER = "X-Spec-Protocol"
 SPEC_PROTOCOL = "2"
 PURGE_IN_CONSOLE = "purge_in_console"
+#: Contract section 5: the parent this push names is not a version the console holds.
+UNKNOWN_PARENT = "unknown_parent"
 
 
 class NotServed(Exception):
@@ -227,7 +236,13 @@ def _answered_hash(resp: httpx.Response, sent: str) -> str:
 
 
 def _accepted(resp: httpx.Response) -> bool:
-    """2xx is accepted. A 404 is not a refusal but "specs not served" (see NotServed)."""
+    """2xx is landed. A 404 is not a refusal but "specs not served" (see NotServed).
+
+    `stored: false` on a 200 (contract section 5) means the console already holds this
+    `base_hash`. That still counts as landed: the box records the version, so a push whose
+    answer was lost is retried and then stops. A 200 that does not say `stored` is a
+    protocol 1 accept and lands the same way.
+    """
     return 200 <= resp.status_code < 300
 
 
@@ -348,6 +363,8 @@ def _publish_queued_specs(db: Session, *, base: str, api_key: str) -> tuple[list
 def publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
     """Publish changed PRDs and purge withdrawn ones. One failure never stops the rest:
     it is reported, nothing is recorded for it, and the next sync tries again.
+    `unknown_parent` is the exception: the PRD is kept, the reason is named, and that
+    spec is not pushed again.
 
     None when the console does not serve specs (not advertised, or a 404 from the ingest)."""
     try:
@@ -379,6 +396,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     purged: list[str] = []
     kept: list[str] = []
     not_on_console: list[str] = []
+    refused: list[dict] = []
     failed: list[dict] = []
 
     for prd_id, row in sorted(recorded.items()):
@@ -418,8 +436,8 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         if row is not None and row.base_hash == current:
             continue
         if row is not None and row.not_on_console_at is not None:
-            # Contract section 7: purged in the console. The box keeps its copy and does not
-            # push it again by itself, however the PRD changes here.
+            # Not on the console: a pull came back without it, or a push was refused
+            # unknown_parent. The box keeps its copy and does not push it again by itself.
             not_on_console.append(prd_id)
             continue
         parent = (row.held_hash or None) if row is not None else None
@@ -435,6 +453,17 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             continue
         if resp.status_code == 404:
             raise NotServed()
+        if speaks_protocol_2(resp) and _detail(resp) == UNKNOWN_PARENT:
+            # The console purged this spec or never held the parent. The PRD stays; the same
+            # mark a pull uses for a purged spec stops the next sync from pushing it again.
+            # The reason is named here, which is what the person is told. A `stale_base_hash`
+            # ("behind") is not this: it stays in `failed` and is retried.
+            _mark_not_on_console(db, prd, project, row, body["project"])
+            not_on_console.append(prd_id)
+            refused.append({"prd_id": prd_id, "reason": UNKNOWN_PARENT})
+            logger.warning("console refused the spec %s: unknown_parent; kept locally, "
+                           "not pushed again", prd_id)
+            continue
         if not _accepted(resp):
             logger.warning("console refused the spec %s: %s", prd_id, resp.status_code)
             failed.append({"prd_id": prd_id, "op": "publish", "status": resp.status_code})
@@ -467,6 +496,26 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         out["kept"] = kept
     if not_on_console:
         out["not_on_console"] = not_on_console
+    if refused:
+        out["refused"] = refused
     if failed:
         out["failed"] = failed
     return out
+
+
+def _mark_not_on_console(db: Session, prd: Prd, project: Project, row: SpecPublish | None,
+                         project_name: str) -> None:
+    """Remember that the console does not hold this spec, without dropping the PRD.
+
+    `base_hash` stays the last version that landed, so this refusal is not recorded as a
+    publish. A row is created when the box has none yet: the mark has to outlive this sync
+    or the next one would push again.
+    """
+    if row is None:
+        row = SpecPublish(prd_id=prd.id, project_id=project.id)
+        db.add(row)
+    row.project_id = project.id
+    row.project_name = project_name
+    if row.not_on_console_at is None:
+        row.not_on_console_at = utcnow()
+    db.commit()

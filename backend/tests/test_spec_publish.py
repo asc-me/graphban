@@ -21,9 +21,10 @@ def db(client):
 
 
 class _Resp:
-    def __init__(self, status=200, body=None):
+    def __init__(self, status=200, body=None, headers=None):
         self.status_code = status
         self._body = body
+        self.headers = headers or {}
 
     def json(self):
         return self._body
@@ -42,7 +43,7 @@ def console(monkeypatch):
     def post(url, json=None, headers=None, timeout=None):
         assert url == f"{URL}/api/sync/specs"
         calls.append(("POST", json, headers))
-        return _Resp(state["status"])
+        return _Resp(state["status"], state.get("answer"), state.get("headers"))
 
     def request(method, url, json=None, headers=None, timeout=None):
         assert method == "DELETE" and url == f"{URL}/api/sync/specs"
@@ -385,3 +386,144 @@ def test_a_linked_box_that_did_not_create_a_prd_pushes_its_edit(
     assert db.get(SyncOutbox, (project["id"], "spec", _DOC_2535)) is None
     spec = fake.specs.spec(_CLOUD_2535, _DOC_2535)
     assert spec.latest.body == edited and spec.latest.parent_hash == parent
+
+
+def test_an_unknown_parent_without_the_protocol_marker_is_still_retried(
+        client, auth, db, console):
+    """A 409 that does not speak protocol 2 is not the contract's refusal: it is retried."""
+    _, prd = _setup(client, auth)
+    console.status["status"] = 409
+    console.status["answer"] = {"detail": "unknown_parent"}
+    out = _sync(db)
+    assert any(f["prd_id"] == prd["id"] and f["status"] == 409 for f in out["failed"])
+    assert "refused" not in out and "not_on_console" not in out
+    assert db.get(SpecPublish, prd["id"]) is None
+    console.status["status"] = 200
+    console.status.pop("answer", None)
+    console.clear()
+    _sync(db)
+    assert [op for op, _, _ in console.mine()] == ["POST"]
+
+
+# ---- GRPH-2536: unknown_parent is kept and not retried; a stored:false repeat lands -------
+
+_TOKEN_2536 = "gb_sync_PINNED_KEY_2536"
+
+
+def _p2(client, auth, db, monkeypatch, *, name="Refusal One"):
+    """A protocol 2 contract fake, one mapped project, and every other project not publishing."""
+    from app.models import SyncProject
+    from tests.project_sync_fake import FakeConsole
+
+    fake = FakeConsole()
+    fake.features["specs"] = True
+    fake.add_deployment(_TOKEN_2536, engineer="eng-r", label="box-r")
+    fake.specs.reach("cp_2536", _TOKEN_2536)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(code_sync, "link_status", lambda _db: {"linked": True})
+    p, prd = _setup(client, auth, name)
+    db.add(SyncProject(local_project_id=p["id"], cloud_project_id="cp_2536"))
+    for other in client.get("/api/projects", headers=auth).json():
+        if other["id"] == p["id"]:
+            continue
+        client.put(f"/api/projects/{other['id']}/publish-to-org", headers=auth,
+                   json={"specs": False})
+        cloud = f"cp_seed_{other['id']}"
+        db.add(SyncProject(local_project_id=other["id"], cloud_project_id=cloud))
+        fake.specs.reach(cloud, _TOKEN_2536)
+    db.commit()
+    return fake, p, prd
+
+
+def _publish(db):
+    db.expire_all()
+    return spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2536)
+
+
+def _posts(fake, prd_id):
+    return [b for b in fake.specs.bodies if prd_id.encode() in b]
+
+
+def _edit(db, prd_id, extra):
+    row = db.get(Prd, prd_id)
+    row.body = (row.body or "") + extra
+    db.commit()
+    return row.body
+
+
+def test_unknown_parent_keeps_the_copy_tells_the_person_and_is_not_pushed_again(
+        client, auth, db, monkeypatch):
+    fake, _, prd = _p2(client, auth, db, monkeypatch)
+    assert prd["id"] in _publish(db)["published"]
+    kept = _edit(db, prd["id"], "\n\n## Local\nstill mine\n")
+    fake.specs.console_purge("cp_2536", prd["id"])
+    before = len(_posts(fake, prd["id"]))
+
+    out = _publish(db)
+    assert out["refused"] == [{"prd_id": prd["id"], "reason": "unknown_parent"}]
+    assert out["not_on_console"] == [prd["id"]]
+    assert "failed" not in out and out["published"] == []
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == kept
+    row = db.get(SpecPublish, prd["id"])
+    assert row is not None and row.not_on_console_at is not None
+    assert fake.specs.spec("cp_2536", prd["id"]) is None
+    assert len(_posts(fake, prd["id"])) == before + 1
+
+    _edit(db, prd["id"], "\n\n## Again\nstill not pushed\n")
+    again = _publish(db)
+    assert again["published"] == [] and again["not_on_console"] == [prd["id"]]
+    assert "refused" not in again and "failed" not in again
+    assert len(_posts(fake, prd["id"])) == before + 1
+    assert "still mine" in db.get(Prd, prd["id"]).body
+    assert "still not pushed" in db.get(Prd, prd["id"]).body
+
+
+def test_a_repeat_of_a_held_base_hash_with_stored_false_counts_as_landed(
+        client, auth, db, monkeypatch):
+    """The console already stored this version and the answer was lost. The retry's
+    `200 stored: false` is landed, so the box does not keep sending it."""
+    fake, _, prd = _p2(client, auth, db, monkeypatch)
+    first = _publish(db)
+    assert prd["id"] in first["published"]
+    spec = fake.specs.spec("cp_2536", prd["id"])
+    assert len(spec.versions) == 1 and spec.versions[0].base_hash
+    db.delete(db.get(SpecPublish, prd["id"]))
+    db.commit()
+
+    out = _publish(db)
+    assert prd["id"] in out["published"] and "failed" not in out and "refused" not in out
+    assert len(fake.specs.spec("cp_2536", prd["id"]).versions) == 1
+    db.expire_all()
+    assert db.get(SpecPublish, prd["id"]) is not None
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is None
+    sent = len(_posts(fake, prd["id"]))
+    assert _publish(db)["published"] == []
+    assert len(_posts(fake, prd["id"])) == sent
+
+
+def test_a_behind_refusal_is_not_treated_as_unknown_parent(client, auth, db, monkeypatch):
+    """`stale_base_hash` names a newer console version. It stays a retry, not a mark."""
+    fake, _, prd = _p2(client, auth, db, monkeypatch)
+    _publish(db)
+    parent = db.get(SpecPublish, prd["id"]).held_hash
+    _edit(db, prd["id"], "\n\n## Second\nlanded\n")
+    assert prd["id"] in _publish(db)["published"]
+    db.expire_all()
+    row = db.get(SpecPublish, prd["id"])
+    row.held_hash = parent
+    db.commit()
+    _edit(db, prd["id"], "\n\n## Third\nlocal only\n")
+    before = len(_posts(fake, prd["id"]))
+
+    out = _publish(db)
+    assert any(f["prd_id"] == prd["id"] and f["status"] == 409 for f in out["failed"])
+    assert "refused" not in out and "not_on_console" not in out
+    db.expire_all()
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is None
+    assert len(_posts(fake, prd["id"])) == before + 1
+    assert fake.specs.refusals[-1][3]["detail"] == "stale_base_hash"
+
+    retried = _publish(db)
+    assert any(f["prd_id"] == prd["id"] for f in retried["failed"])
+    assert len(_posts(fake, prd["id"])) == before + 2
