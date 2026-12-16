@@ -35,6 +35,11 @@ the box holds (`SpecPublish.held_hash`), and the next push of that spec names it
 new version and not a repeat. A protocol 2 purge is refused `purge_in_console` (section 10):
 deleting is a console action, so the box stops asking and reports the spec under `kept`.
 Until a protocol 2 console has answered for a spec the push is the protocol 1 body.
+
+A spec a protocol 2 pull came back without was purged in the console (GRPH-2532, contract
+section 7): `spec_pull` marks its row `not_on_console_at`, and from then on this box neither
+pushes that PRD nor asks the console to purge it. The mark is cleared only by a pull that
+serves the spec again.
 """
 from __future__ import annotations
 
@@ -224,10 +229,18 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     published: list[str] = []
     purged: list[str] = []
     kept: list[str] = []
+    not_on_console: list[str] = []
     failed: list[dict] = []
 
     for prd_id, row in sorted(recorded.items()):
         if prd_id in wanted:
+            continue
+        if row.not_on_console_at is not None:
+            # Purged in the console already: there is nothing to ask it to delete. The mark
+            # stays while the PRD does, so turning publishing back on does not push it again.
+            if db.get(Prd, prd_id) is None:
+                db.delete(row)
+                db.commit()
             continue
         try:
             resp = _delete(base, api_key, row, cloud_project_of(db, row.project_id))
@@ -254,6 +267,11 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         current = prd_svc.body_hash(prd.body or "")
         row = recorded.get(prd_id)
         if row is not None and row.base_hash == current:
+            continue
+        if row is not None and row.not_on_console_at is not None:
+            # Contract section 7: purged in the console. The box keeps its copy and does not
+            # push it again by itself, however the PRD changes here.
+            not_on_console.append(prd_id)
             continue
         parent = (row.held_hash or None) if row is not None else None
         body = spec_payload(db, prd, project, parent_hash=parent)
@@ -289,6 +307,8 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     out: dict = {"published": published, "purged": purged}
     if kept:
         out["kept"] = kept
+    if not_on_console:
+        out["not_on_console"] = not_on_console
     if failed:
         out["failed"] = failed
     return out
