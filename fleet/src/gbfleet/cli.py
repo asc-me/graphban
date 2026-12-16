@@ -21,6 +21,7 @@ from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, resolve
 from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import doctor
+from . import server_compat
 from . import drain as drain_mod
 from . import service as service_mod
 from . import surface as surface_mod
@@ -1261,6 +1262,11 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
     return 0
 
 
+#: GRPH-2552. Seconds `until --dry-run` waits for its read-only plan before it says the plan did
+#: not return and exits non-zero. Only the dry run has a deadline.
+DRY_RUN_DEADLINE_S = 120.0
+
+
 def _until(args) -> int:
     """Planner loop. Two clients, one key: minting never goes through ALLOWED_TOOLS."""
     api_key = os.environ.get(API_KEY_ENV)
@@ -1350,24 +1356,53 @@ def _until(args) -> int:
         # GRPH-1348. A real run refuses this key in `_preflight_observations`. A dry run
         # used to say nothing, so `service install` stored a key that cannot record a cut.
         # The warning does not change the exit: the plan is still the answer.
-        _print_observations_warning(until_mod.observations_role_warning(supervisor))
+        #
+        # GRPH-2552. Every read below runs on a daemon thread with a deadline. An unscoped plan
+        # once held one connection to the ledger for twelve minutes and printed nothing. Past
+        # the deadline the command says the plan did not return and exits non-zero; the
+        # abandoned thread is a daemon, so it does not keep the process alive. A real `until`
+        # has no such deadline: only this read-only plan is cut off.
+        outcome: dict = {}
+
+        def _read_plan() -> None:
+            try:
+                _print_observations_warning(until_mod.observations_role_warning(supervisor))
+                # GRPH-950: the base the loop would measure dependencies against, resolved the
+                # way the loop resolves it but without the fetch — a dry run changes nothing,
+                # refs too.
+                repo = Path(args.repo)
+                remote = remote_for(repo)
+                base = ""
+                if args.base and remote:
+                    from .worktree import resolve_base, BaseBranchNotFound
+                    try:
+                        base = resolve_base(repo, remote, args.base)
+                    except BaseBranchNotFound:
+                        base = ""
+                elif remote:
+                    base = default_ref(repo, remote)
+                outcome["base"] = base
+                outcome["plan"] = until_mod.plan(planner, args.prd or None, args.max_workers,
+                                                 repo=repo, base=base, line=args.line,
+                                                 acknowledge_reach=acknowledge)
+            except BaseException as exc:  # noqa: BLE001 — re-raised on the main thread below
+                outcome["error"] = exc
+
+        import threading
+        reader = threading.Thread(target=_read_plan, name="gbfleet-dry-run-plan", daemon=True)
+        reader.start()
+        reader.join(DRY_RUN_DEADLINE_S)
+        if reader.is_alive():
+            print(f"gbfleet until --dry-run: the plan did not return within "
+                  f"{DRY_RUN_DEADLINE_S:g}s and was abandoned; nothing was locked, minted or "
+                  f"spawned. Scope the plan with --prd or --line and try again.",
+                  file=sys.stderr)
+            return 1
         try:
-            # GRPH-950: the base the loop would measure dependencies against, resolved the way
-            # the loop resolves it but without the fetch — a dry run changes nothing, refs too.
-            repo = Path(args.repo)
-            remote = remote_for(repo)
-            dry_base = ""
-            if args.base and remote:
-                from .worktree import resolve_base, BaseBranchNotFound
-                try:
-                    dry_base = resolve_base(repo, remote, args.base)
-                except BaseBranchNotFound:
-                    dry_base = ""
-            elif remote:
-                dry_base = default_ref(repo, remote)
-            got = until_mod.plan(planner, args.prd or None, args.max_workers,
-                                 repo=repo, base=dry_base, line=args.line,
-                                 acknowledge_reach=acknowledge)
+            if "error" in outcome:
+                raise outcome["error"]
+            got = outcome["plan"]
+            dry_base = outcome["base"]
         except until_mod.ConfigError as exc:
             print(f"gbfleet until --dry-run: {exc}", file=sys.stderr)
             return 2
@@ -2716,6 +2751,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                           allowed=SPAWN_READS | MERGE_TOOLS, project_id=args.project)
     else:
         client = Graphban(base_url=args.server, api_key=api_key, allowed=SPAWN_READS, project_id=args.project)
+    # GRPH-2522: never against a box older than the CalVer this gbfleet was released with.
+    box = server_compat.check(client)
+    if box.refused:
+        print(f"gbfleet up: {box.detail}", file=sys.stderr)
+        client.close()
+        return 2
+    if box.outcome == server_compat.UNKNOWN:
+        print(f"gbfleet up: {box.detail}", file=sys.stderr)
     try:
         try:
             chosen = resolve_wave_base(repo, client, base_branch=args.base or "")

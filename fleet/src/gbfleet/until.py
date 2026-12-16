@@ -59,6 +59,7 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
+from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of, DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger,
@@ -98,6 +99,7 @@ from .until_review import (
     review_needs_person, review_held_for_ci, CI_HELD_MARK, ci_held_line, review_hold_withheld,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
+    forget_review_reads, REVIEW_REFUSED,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -136,6 +138,7 @@ from .until_delegate import (
     _release_delegated, _adopt_holds, _resume_holds, _rework_line, _keep_for_rework,
     _recheck_holds, _touchpoints_of, _outside, _UNREAD, _base_tree, _touchpoint_present,
     _outside_repo, _note_outside, _settle_outside, _holds_sentence, _live_builder, _delegate_next,
+    _follow_batch,
     _refusal_print, _record_refusal_on_item, _PINNED_UNTIL_RE, _RESERVED_UNTIL_RE,
     _bounce_pin_stamp, _named_pin_exit, GATED_MAX, _bound_claim_detail, _bound_refusal_retries,
     _refusal_label, _unavailable_reason, _remember_refused, _forget_refused, _note_refused,
@@ -368,6 +371,14 @@ def run(
                 "--max-workers 0 cannot be combined with pre-minted seats: every child this "
                 "supervisor spawns is a reviewer, and only the server can mint a seat that may "
                 "review but not claim. Drop --seats and let the loop mint review-only seats")
+        # GRPH-2522. Fleet N runs against the box CalVer it was released with or any later
+        # one, never an older box. Inside the try, so the refusal is the same
+        # `{"ok": false, "reason": "config"}` (exit 2) every other startup refusal is, and it
+        # names both versions. A box whose version cannot be read is said as that and run.
+        box = server_compat.check(planner)
+        if box.refused:
+            raise ConfigError(box.detail)
+        observe.emit("box", detail=box.detail)
         # GRPH-1190. An old key after a retag, a legacy key, or the frozen internal id all
         # name the same PRD to the server, but a review row's `prd_id` is its CURRENT key.
         # Resolved once here and used for every comparison below, so the PRD's own rows are
@@ -1389,6 +1400,9 @@ def _loop(
                         wave, children, occupied, persist, seat, launching,
                         repo, workspace, wave_name, supervisor, limits, planner, debug,
                         base=base, ledger=planner,
+                        # GRPH-2447: the seed's rework, read before its delegation. A
+                        # review spawn has no seed, and `flags` may not exist yet.
+                        rework=flags.get("rework") if seed else None,
                     )
                     if seed and len(children) > before:
                         child = children[-1]
@@ -1406,6 +1420,10 @@ def _loop(
                                 delegated.discard(seed)
                             return "unstaffed"
                         owners[seed] = child
+                        # GRPH-2454. The batch's other items are this child's too: a mate
+                        # sent back on red CI is not seated on a second child while this
+                        # one runs, and is released with the seed when it exits.
+                        _follow_batch(child, seat, flags, owners)
                         _forget_refused(wave, seed)
                         # GRPH-1849. Present only when this seed jumped a backlog member.
                         # An absent reason is the old walk: first ready member by id.
@@ -1596,6 +1614,8 @@ def _loop(
                     review_fails = 0
                 elif unheld_at_reap and not child.held_items:
                     review_fails += 1
+                    # GRPH-2499. Its refusal is read again before another reviewer starts.
+                    forget_review_reads(review_refused)
                 elif child.held_items:
                     review_fails = 0
             # READ THE EXIT RECORD BEFORE DROPPING THE CHILD (GRPH-834). `watch_tick` reports
@@ -1962,7 +1982,8 @@ def _loop(
                 empty = 0
                 seat = Seat(shared=dict(shared or {}),
                             code=code, server_url=server, api_key=api_key, role="worker",
-                            item=seed, bound_only=bool(flags.get("bound_only")))
+                            item=seed, bound_only=bool(flags.get("bound_only")),
+                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()))
                 minted += 1
                 factory = launch_factory
                 chosen = (adapter, "")
@@ -2132,6 +2153,10 @@ def _loop(
         # whole build (GRPH-1342). What still blocks is a live REVIEW spawn of this branch —
         # it has not claimed yet, so a second would stack reviewers on the same rows — and,
         # when anything is live, the memory gate and child cap like every other spawn.
+        # GRPH-2494. Poll again before the review rows are matched against `live`: a review
+        # spawn that exited since the top of this pass claimed nothing and holds nothing, so
+        # its rows get a new reviewer now. The next pass's `finished` reaps and records it.
+        live = [c for c in live if c.running]
         review_busy = _review_busy(live, review_spawned)
         # GRPH-1392: CI is read only when this branch would spawn — one `gh pr view` per row,
         # not paid on a poll where `need` or a live review spawn decides nothing spawns.
@@ -2636,11 +2661,19 @@ def _stop_children_holding_nothing(
     _reap_all(wave, gone, client=planner, base_branch=base)
 
 
-def emit(report: Report, out=None) -> None:
-    """Human lines, then one JSON object. Machines key on the JSON."""
+def emit(report: Report, out=None, *, now: Callable[[], datetime] | None = None) -> None:
+    """Human lines, then one JSON object. Machines key on the JSON.
+
+    GRPH-2546. The object carries `at`: when the pass ended, ISO-8601 UTC to the second.
+    Without it a reader of the drain log (`graphban_release.py v1-ready`) could only date
+    a pass by the log's last write, which never ages while the drain keeps writing. Stamped
+    here, at the one place a summary is printed, so no exit path can leave it off.
+    """
     import sys
     out = sys.stdout if out is None else out
     if report.wave is not None:
         from .cli import report as wave_report
         wave_report(report.wave, out=out)
-    print(json.dumps(report.as_json()), file=out)
+    ended = (now or (lambda: datetime.now(timezone.utc)))().astimezone(timezone.utc)
+    payload = {**report.as_json(), "at": ended.isoformat(timespec="seconds")}
+    print(json.dumps(payload), file=out)

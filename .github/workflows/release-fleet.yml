@@ -17,6 +17,10 @@
 # the file does not carry is the ordinary release mistake and it is unrecoverable in the way
 # that matters: a version on PyPI can never be reused, so a wrong one published once is
 # published forever and the only remedy is another number.
+#
+# A MAJOR BUMP IS HELD TO ITS RELEASE NOTES (GRPH-2524): docs/release-notes/<tag>.md in the
+# tagged commit must link docs/stability.md for the 1.0 cut and carry `## Breaking` for every
+# major after it. docs/releasing.md has the table.
 name: Release graphban-fleet
 
 on:
@@ -35,7 +39,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the guard reads the range since the previous fleet tag
       - uses: astral-sh/setup-uv@v5
+
+      - name: Refuse a fleet tag whose backend changes are in no published CalVer
+        run: python3 scripts/graphban_release.py check-fleet-tag "$GITHUB_REF_NAME" --ref "$GITHUB_SHA"
+
+      - name: Refuse a major bump whose release notes do not say what breaks
+        run: python3 scripts/graphban_release.py check-major-bump "$GITHUB_REF_NAME" --ref "$GITHUB_SHA"
 
       - name: Check the tag and fleet/pyproject.toml agree
         env:

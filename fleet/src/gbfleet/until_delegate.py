@@ -20,6 +20,8 @@ from . import drain_outcome as outcome_mod
 from . import observe
 from . import watchdog as watchdog_mod
 from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from . import seat as seat_mod
+from . import worktree as wt_mod
 from .seat import Seat
 from .tiers import TierTable
 from . import matrix as matrix_mod
@@ -28,6 +30,7 @@ from . import heartbeat as heartbeat_mod
 from .heartbeat import lapsed_under_live
 from . import spend as spend_mod
 from . import touchpoints as tp_mod
+from . import warm as warm_mod
 from .spawn import LaunchFailed, VendorLimit
 from .adapters import AdapterError
 from .headroom import Headroom
@@ -82,15 +85,8 @@ def session_to_resume(client, item_id: str | None, adapter: str) -> str | None:
     """
     brief = _item_brief(client, item_id)
     session = brief.get("session") if isinstance(brief, dict) else None
-    if not isinstance(session, dict):
-        return None
-    sid = session.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return None
-    recorded = session.get("adapter")
-    if recorded and adapter and recorded.partition(":")[0] != adapter.partition(":")[0]:
-        return None
-    return sid
+    # One rule for "may this adapter resume that session", shared with the spawn (GRPH-2447).
+    return warm_mod.session_id_for(session, adapter)
 
 
 def _skip_exhausted(wave: Wave, check):
@@ -522,6 +518,84 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
         return False
 
 
+def batch_trunk(repo: Path, base: str) -> str:
+    """The ref a batch's branches are cut from and merged with: `--base`, else the remote's
+    default branch, else "" (a repository with no remote, cut from the worktree's base)."""
+    if base:
+        return base
+    try:
+        remote = wt_mod.remote_for(repo)
+        return wt_mod.default_ref(repo, remote) if remote else ""
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+        return ""
+
+
+def batch_factory(inner, seat: Seat, repo: Path, base: str = "", *,
+                  post: Callable[..., object] | None = None,
+                  subagents: int | None = None, cut: list | None = None):
+    """`inner`, cutting a branch per batch item before the launch is built (GRPH-2453).
+
+    `inner` is returned untouched for a seat that is not a batch. For a batch seat, the
+    moment its worktree exists and before its child starts:
+
+    - every item after the first gets a branch of its own, cut from the trunk
+      (`worktree.cut_batch_branches`). The first item keeps the worktree's branch.
+    - the instruction file is written again with those branches and the trunk named, so the
+      child registers each item's seat with that item's branch and switches to it to build.
+    - `post` (the drain's `post_observation`) records `cut_from` on each item whose branch
+      was cut here, the fact `_start` records for the first item: `sign_off` compares a
+      reviewed commit against it. A refused post is said and stops nothing.
+
+    The same shape as `warm.factory`, and outside it: the file is rewritten BEFORE `inner`
+    runs, so a warm resume that quotes the instruction quotes this one. `cut`, when given,
+    receives the `worktree.BatchBranch` rows, for the caller and for a test.
+    """
+    batch = seat_mod.batch_of(seat)
+    if not batch:
+        return inner
+
+    def wrapped(seat_, tree, instruction_file, debug_file=None):
+        if seat_mod.batch_of(seat_) != batch:
+            return inner(seat_, tree, instruction_file, debug_file)
+        trunk = batch_trunk(repo, base)
+        rows = wt_mod.cut_batch_branches(repo, tree.branch, trunk or tree.base,
+                                         [i for i, _ in batch])
+        if cut is not None:
+            cut.extend(rows)
+        for row in rows[1:]:
+            if row.reason:
+                observe.emit("batch_branch_uncut", item=row.item, branch=row.branch,
+                             detail=f"{row.item}: no branch cut for it ({row.reason}); "
+                                    "its worker is told to cut it")
+                continue
+            observe.emit("batch_branch", item=row.item, branch=row.branch, commit=row.base,
+                         detail=f"{row.item}: built on {row.branch}, "
+                                + (f"cut from {trunk or 'the base'} at {row.base[:12]}"
+                                   if row.cut else "which was already there and is kept"))
+            if not (row.cut and post is not None and row.base):
+                continue
+            try:
+                post(item_id=row.item, kind="cut_from", branch=row.branch, base=row.base)
+            except Exception as exc:  # noqa: BLE001 — a lost receipt stops no child
+                observe.emit("batch_branch_unrecorded", item=row.item, branch=row.branch,
+                             detail=f"{row.item}: base not recorded: {exc}")
+        text = seat_mod.instruction_for(
+            seat_, tree.path, tree.branch,
+            behind_ref=str(getattr(tree, "behind_ref", "") or ""),
+            conflicts=list(getattr(tree, "behind_conflicts", None) or []),
+            subagents=subagents,
+            batch_branches={row.item: row.branch for row in rows}, trunk=trunk)
+        with open(instruction_file, "w", encoding="utf-8") as handle:
+            # Rewritten in place: the file keeps the owner-only mode `_instruction_file` set.
+            handle.write(text)
+        return inner(seat_, tree, instruction_file, debug_file)
+
+    for name in ("binary_version",):
+        if hasattr(inner, name):
+            setattr(wrapped, name, getattr(inner, name))
+    return wrapped
+
+
 def _spawn_one(
     wave: Wave,
     children: list[Child],
@@ -538,20 +612,70 @@ def _spawn_one(
     debug: bool,
     base: str = "",
     ledger: Graphban | None = None,
+    rework: "warm_mod.Rework | None" = None,
 ) -> None:
     before = len(wave.spawned)
+    had = len(children)
     blocked_before = len(wave.resume_blocked)
     wave.slots_exhausted = {}
-    # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides how
-    # many seats to run in one go; this loop asks `_no_room` BEFORE minting, because a seat
-    # minted into a full machine is a consumed enrolment nothing registers on. Passing one
-    # here would gate the same spawn twice and count the refusal as a reviewer failure.
-    _start(
-        wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
-        limits, debug=debug, occupied=occupied, items=_declared_into(wave,
-                                                                     item_status(planner)),
-        into=children, persist=persist, base=base, ledger=ledger,
-    )
+    # GRPH-2447 (P125 Warm rework). A bounced item's child resumes the builder's own adapter
+    # session when it can; `rework` is what the ledger held before this spawn's launch post.
+    warm = warm_mod.Applied()
+    if rework is not None and rework.item == seat.item:
+        launch_factory = warm_mod.factory(launch_factory, rework, post=planner.post_attempt,
+                                          applied=warm)
+    # GRPH-2453 (P125 Batched hotspots). A batch seat's items each get a branch of their own,
+    # cut from the trunk when the worktree exists. Outside the warm wrapper, so a resume turn
+    # that quotes the instruction quotes the one that names those branches.
+    launch_factory = batch_factory(launch_factory, seat, repo, base,
+                                   post=getattr(planner, "post_observation", None),
+                                   subagents=limits.subagents)
+    mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats,
+            dict(wave.adapters.streak), dict(wave.adapters.dead))
+
+    def start() -> None:
+        # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides
+        # how many seats to run in one go; this loop asks `_no_room` BEFORE minting, because
+        # a seat minted into a full machine is a consumed enrolment nothing registers on.
+        # Passing one here would gate the same spawn twice and count the refusal as a
+        # reviewer failure.
+        _start(
+            wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
+            limits, debug=debug, occupied=occupied,
+            items=_declared_into(wave, item_status(planner)),
+            into=children, persist=persist, base=base, ledger=ledger,
+        )
+
+    start()
+    if (warm.resumed and len(wave.spawned) == before
+            and len(wave.resume_blocked) == blocked_before
+            and len(wave.failures) > mark[0]):
+        # The resume started nothing: the child exited, or was stopped at its window,
+        # without registering. GRPH-2450 (part 9): that is one of two things and never a
+        # third. The adapter's own module says whether what the child printed is its exact
+        # "context full" signature; every other failure, an unknown or changed error
+        # included, is "session gone". Both mean a fresh child on the SAME seat, which was
+        # never redeemed. The failed launch is not counted against the adapter: a session
+        # it no longer holds, or one that is full, is not a broken adapter.
+        said = wave.failures[-1]
+        outcome, why = warm_mod.resume_failed(warm.adapter, warm.resumed, said)
+        observe.emit("warm_resume_failed", item=seat.item or "", adapter=warm.adapter,
+                     session=warm.resumed, outcome=outcome,
+                     detail=f"{seat.item}: the resume of {warm.adapter} session "
+                            f"{warm.resumed} started no child ({said.splitlines()[0][:200]}); "
+                            f"read as {outcome.replace('_', ' ')}, starting a fresh child "
+                            "with the notes")
+        del wave.failures[mark[0]:]
+        del wave.unredeemed[mark[1]:]
+        wave.unused_seats = mark[2]
+        wave.adapters.streak = dict(mark[3])
+        wave.adapters.dead = dict(mark[4])
+        warm.force_fresh = why
+        warm.resumed = ""
+        start()
+    if warm.resumed and len(children) > had:
+        # GRPH-2454. Which session this child is running in, for `_session_holder`.
+        children[-1].resumed_session = warm.resumed
     occupied.update(c.branch for c in children)
     persist()
     if len(wave.spawned) == before and len(wave.resume_blocked) > blocked_before:
@@ -1272,6 +1396,270 @@ def _live_builder(item_id: str, details: dict, live: list | None,
     return None
 
 
+#: Batched hotspots (GRPH-2451, GRPH-P125). The most items one worker is handed from one
+#: collision cluster, seed included. 1 is batching OFF: one child per item, as before.
+#:
+#: 3 is the PRD's default, in force since GRPH-2453 gave every batch item a branch of its
+#: own, cut from the trunk (`batch_factory`, `worktree.cut_batch_branches`): the worker
+#: registers each item's seat with that item's branch, so the item's `branch` field, and the
+#: PR, CI run and review that read it, are the item's alone. Before that a batch was built
+#: on ONE branch, and the second item's commits would have landed in the first item's PR
+#: while it was in review (the GRPH-948 shape), which is why this stood at 1.
+#: The server holds a batch worker's registrations to one call tree itself (GRPH-2495):
+#: every mate's seat is minted with `batch_of=<the seed's delegation>`.
+#: The drain follows each mate's seat the way it follows the seed's (GRPH-2454,
+#: `_follow_batch`): red CI on one batch item sends that item back and no other, and its
+#: rework goes to the same worker's session once that worker's process has exited.
+#:
+#: Read when `_delegate_next` and `batch_mates` are CALLED, never as a parameter default: a
+#: default is bound when the function is defined, so changing this constant would have
+#: changed nothing the drain does. This one name sets the cap, for the loop and for a test.
+BATCH_CAP = 3
+
+
+def _brief_of(details: dict) -> dict:
+    brief = details.get("brief")
+    return brief if isinstance(brief, dict) else {}
+
+
+def _tier_for(details: dict, request: str | None) -> str:
+    """The tier the drain asks for this item: `--tier`, else the brief's suggestion, and a
+    bounce that named the tier it needs outranks both (GRPH-933). Same rule as the seed's."""
+    suggested = _brief_of(details).get("tier")
+    suggested = suggested if isinstance(suggested, dict) else {}
+    want = str(request or suggested.get("value") or "cheap")
+    if suggested.get("basis") == "needs_tier" and suggested.get("value"):
+        want = str(suggested["value"])
+    return want
+
+
+def _reach_of(details: dict) -> str:
+    reach = _brief_of(details).get("reach")
+    return str((reach.get("value") if isinstance(reach, dict) else reach) or "")
+
+
+def _in_scope(details: dict, scope: str) -> bool:
+    """Is this item on the PRD or line `scope` names, by the item's own `prd_id`/`line_id`."""
+    return scope in (str(details.get("prd_id") or ""), str(details.get("line_id") or ""))
+
+
+def _carries_prior_work(details: dict,
+                        prior: "Callable[[dict], bool] | None" = None) -> bool:
+    """Does this item have a branch of its own to continue from (GRPH-2453)?
+
+    A bounced item with a recorded branch (`worktree.bounce_branch_of`), or one whose
+    recorded branch `prior` finds commits on (`worktree.prior_branch_of`, which needs the
+    repository and so is the caller's to supply). Such an item is resumed on THAT branch by
+    a seat of its own. As a batch mate it would be built on a new branch cut from the trunk:
+    reviewed work rebuilt from nothing and a second PR opened for it (GRPH-1031).
+    """
+    if wt_mod.bounce_branch_of(details):
+        return True
+    return bool(prior is not None and prior(details))
+
+
+def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
+                request: str | None, cap: int | None = None,
+                scope: str | None = None,
+                prior: "Callable[[dict], bool] | None" = None) -> list[str]:
+    """The other ready members of the seed's cluster that go to the seed's seat (GRPH-2451).
+
+    `ranked` is the cluster's clean ready members in the drain's order — the same list the
+    seed was picked from, so every member here has passed the dependency, in-base, live-child
+    and outside-repo checks. A mate shares a declared touchpoint with the seed (one cluster is
+    joined by transitivity; a member that only reaches the seed through a third item is not
+    the seed's hotspot) and runs at the same tier and reach: a cheap item does not ride on a
+    frontier seat, and repo work does not ride with deployment work. At most `cap - 1`;
+    `cap=None` is `BATCH_CAP` as it stands at this call.
+
+    `scope` is the scope the seed's seat is bound under in a multi-scope drain. There the
+    divvy is project-wide, so one cluster can hold items of two PRDs, and a mate's seat is
+    minted with the seed's `scope`: a member that is not on that scope is not a mate. An item
+    that does not say which PRD or line it is on is left out too ("cannot tell" is not "same
+    scope"). None on a one-scope or unscoped wave, whose seats all carry the wave's scope.
+
+    GRPH-2453. A mate is built on a new branch cut from the trunk, so a member that already
+    has a branch of its own to continue from (`_carries_prior_work`; `prior` is the check
+    that needs the repository) is not a mate: it keeps its own seat, which resumes it.
+    """
+    cap = BATCH_CAP if cap is None else cap
+    if cap <= 1 or seed not in details_for:
+        return []
+    mine = _touchpoints_of(details_for[seed])
+    if not mine:
+        # Declared nothing: collides with everything, shares nothing in particular.
+        return []
+    key = (_tier_for(details_for[seed], request), _reach_of(details_for[seed]))
+    mates: list[str] = []
+    for other in ranked:
+        if other == seed or other not in details_for:
+            continue
+        theirs = _touchpoints_of(details_for[other])
+        if not theirs or not tp_mod.collide(theirs, mine):
+            continue
+        if scope and not _in_scope(details_for[other], scope):
+            observe.emit("batch_skipped", item=other,
+                         detail=f"{other}: shares files with {seed} but is not on {scope}, "
+                                "the scope its seat is bound under; not batched with it")
+            continue
+        if (_tier_for(details_for[other], request), _reach_of(details_for[other])) != key:
+            observe.emit("batch_skipped", item=other,
+                         detail=f"{other}: shares files with {seed} but not its tier and "
+                                "reach; not batched with it")
+            continue
+        if _carries_prior_work(details_for[other], prior):
+            observe.emit("batch_skipped", item=other,
+                         detail=f"{other}: shares files with {seed} but has a branch of its "
+                                "own to continue from; not batched, so its own seat "
+                                "resumes it")
+            continue
+        mates.append(other)
+        if len(mates) >= cap - 1:
+            break
+    return mates
+
+
+def _prior_work_check(repo: Path | None, base: str) -> "Callable[[dict], bool] | None":
+    """`batch_mates`' `prior`: does this item's recorded branch carry commits beyond the base?
+
+    None without a repository and a base to measure against, where only a bounce's recorded
+    branch is read. Unreadable is "no prior work": the item is then a mate, as it was
+    before this check existed.
+    """
+    if repo is None or not base:
+        return None
+
+    def prior(details: dict) -> bool:
+        try:
+            return bool(wt_mod.prior_branch_of(repo, details, base))
+        except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+            return False
+
+    return prior
+
+
+def _grouped_on_a_guess(cluster: dict) -> bool:
+    """Did the server group this cluster on inferred touch areas (GRPH-2452)?
+
+    `collision_clusters` marks a cluster `predicted: true` when any member declared no
+    touchpoints and its areas were inferred. Such a cluster is never batched: a wrong guess
+    would put unrelated work on one worker, in one worktree. Its items go one at a time,
+    which is what the drain did before batching.
+
+    The flag is the server's, read off the cluster as the drain received it; `_clusters`,
+    the review-hold lift and the scheduler all copy a cluster's other fields through. A
+    cluster that carries no flag is judged on its items alone: `batch_mates` already
+    refuses a seed or a mate that declares no touchpoints, from each item's own record.
+    """
+    return bool(cluster.get("predicted"))
+
+
+def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[str],
+                    details_for: dict[str, dict], base_args: dict,
+                    delegated: set[str], seed_delegation: str,
+                    delegations: dict[str, str] | None = None) -> list[tuple[str, str]]:
+    """A bound seat for each mate, handed to the seed's worker (GRPH-2451).
+
+    One server seat binds one item, and registering on it is the claim the server accepts
+    for a named item: `claim_next` refuses a caller that already holds one, and it does not
+    take an id. So every item of the batch gets its own bound seat and the ONE child redeems
+    them all (`seat.BATCH_INSTRUCTION`). The server refuses a mate's seat when its areas are
+    reserved by somebody else, the same check the seed's seat passed.
+
+    Every mate's seat is minted with `batch_of=seed_delegation` (GRPH-2495), so the server
+    reads the worker's registrations as one process: none of them is handed another's item
+    to review, and the child declares no parent.
+
+    A refused mate, or one the server answered without a seat, is left out and not marked
+    delegated: the next pass offers it to its own worker. Returns `(item, code)` for the seed
+    and every mate that got a seat, in build order.
+
+    GRPH-2454. `delegations` is filled with `{mate: its delegation id}` for every mate that
+    got a seat. The id is how the drain addresses that item's attempt record when the worker
+    exits (`supervisor._report_batch_sessions`): a seat's code is spent once it is redeemed.
+    """
+    batch = [(seed, seed_code)]
+    for mate in mates:
+        args = {k: v for k, v in base_args.items() if k not in ("id", "lane",
+                                                                "acknowledge_reach")}
+        lane = str(((_brief_of(details_for[mate]).get("lane") or {}).get("value"))
+                   or "backend")
+        try:
+            reply = planner.call("delegate", id=mate, lane=lane, batch_of=seed_delegation,
+                                 **args)
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            observe.emit("batch_member_refused", item=mate,
+                         detail=f"{mate}: not batched with {seed}: {exc}")
+            continue
+        got = reply.get("enrolment_code") if isinstance(reply, dict) else None
+        if not got or (isinstance(reply, dict) and reply.get("bound_only")):
+            # No seat, so nothing the seed's worker can claim it through; and a bound-only
+            # seat is refused every claim once its own item leaves in_progress.
+            observe.emit("batch_member_refused", item=mate,
+                         detail=f"{mate}: not batched with {seed}: the server gave it no "
+                                "bound seat the worker can redeem")
+            continue
+        delegated.add(mate)
+        batch.append((mate, str(got)))
+        if delegations is not None:
+            delegations[mate] = str(reply.get("delegation_id") or "")
+    if len(batch) > 1:
+        observe.emit("batched", item=seed,
+                     detail=f"{', '.join(i for i, _ in batch)} share files; one worker "
+                            "builds them in order")
+    return batch
+
+
+def _follow_batch(child: object, seat: Seat, flags: dict | None,
+                  owners: dict[str, object]) -> list[str]:
+    """Tie the OTHER items of a batch seat to the child that was started on it.
+
+    GRPH-2454 (P125 Batched hotspots: "if CI fails on one item in a batch, only that item
+    goes back, to the same worker if its session is still warm"). The loop follows a seed
+    through `owners[seed] = child`. A mate had no such row, so nothing tied it to the worker
+    that holds it: sent back on red CI while that worker was still building the next item,
+    it was released at any other child's exit and seated on a second child, and its rework
+    could not name the worker's session, which was only ever recorded on the seed.
+
+    Every mate goes in `owners`, so it is not delegated again while this child runs and is
+    released, like the seed, when it exits (`_release_delegated`). `child.batch` carries
+    `(item, delegation id)` for every item of the batch, seed first, for the exit report,
+    which records the worker's session on each one it claimed
+    (`supervisor._report_batch_sessions`). `flags` is the `bound_out` of the `_delegate_next`
+    call that made the seat. Returns the mates; nothing is touched for a seat that is not a
+    batch.
+    """
+    pairs = seat_mod.batch_of(seat)
+    if not pairs:
+        return []
+    ids = (flags or {}).get("batch_delegations") or {}
+    child.batch = tuple((item, str(ids.get(item) or "")) for item, _code in pairs)
+    mates = [item for item, _code in pairs[1:]]
+    for item in mates:
+        owners[item] = child
+    return mates
+
+
+def _session_holder(details: dict, live: list | None) -> object | None:
+    """A running child that was started to resume the session a rework of this item would
+    resume, else None (GRPH-2454).
+
+    One batch worker's session is recorded on every item it built. Two of them sent back at
+    different times would otherwise each resume it: the second while the first rework is
+    still running in it. An item that was not sent back resumes nothing and is never held.
+    """
+    if not str(details.get("bounce_reason") or "").strip():
+        return None
+    session = _brief_of(details).get("session")
+    sid = str(session.get("session_id") or "") if isinstance(session, dict) else ""
+    if not sid:
+        return None
+    for child in live or []:
+        if getattr(child, "running", False) and getattr(child, "resumed_session", "") == sid:
+            return child
+    return None
+
+
 def _delegate_next(
     planner: Graphban,
     agent_id: str,
@@ -1298,8 +1686,22 @@ def _delegate_next(
     leased: dict | None = None,
     leases: "heartbeat_mod.DrainLeases | None" = None,
     refused_text: dict[str, str] | None = None,
+    batch_cap: int | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
+
+    GRPH-2451. Up to `batch_cap - 1` of the seed's cluster mates that share its files, tier
+    and reach are handed to the seed's worker (`batch_mates`), each through a bound seat of
+    its own; `bound_out["batch"]` is the `(item, code)` list, seed first, for the worker's
+    `Seat`. Absent when nothing was batched, which is every call at the default cap of 1. A
+    bound-only seat is never batched: the server refuses it every claim once its bound item
+    leaves in_progress. `batch_cap=None`, which is what the loop sends, is `BATCH_CAP` as it
+    stands at this call. In a multi-scope drain a mate is on the scope the seed was seated
+    under: its seat is minted with that scope.
+
+    GRPH-2452. Only a cluster grouped on DECLARED touchpoints is batched. One the server
+    marked `predicted: true` gets the seed's seat and nothing else, and its other members are
+    left undelegated for seats of their own on later passes (`_grouped_on_a_guess`).
 
     GRPH-2396. With `scopes` (a multi-scope drain) the clusters are the drain's, in the
     drain's order (blocking line fix, scope priority, oldest ready), with any whose scopes
@@ -1473,6 +1875,13 @@ def _delegate_next(
                              detail=f"{candidate}: child {getattr(builder, 'branch', '?')} is still "
                                     "running on it; not delegated again")
                 continue
+            # GRPH-2454. Not marked delegated either: offered again when that child exits.
+            if (holder := _session_holder(details, live)) is not None:
+                observe.emit("redelegate_skipped_live_session", item=candidate,
+                             detail=f"{candidate}: its builder's session is being resumed by "
+                                    f"child {getattr(holder, 'branch', '?')}, which is still "
+                                    "running; not delegated until that child exits")
+                continue
             # GRPH-798. A child branches from `base`, so an item whose finished dependency is not
             # THERE would be built without it. SKIPPED, not fatal: the rest of the wave is still
             # buildable, and stopping would turn one unmerged branch into an idle fleet.
@@ -1499,7 +1908,8 @@ def _delegate_next(
         # Server order, so a later stable sort keeps first-ready-by-id within one status.
         prepared.append({"clean": list(clean), "details_for": details_for,
                          "seat_scope": str(cluster.get("seat_scope") or ""),
-                         "items": list(items)})
+                         "items": list(items),
+                         "predicted": _grouped_on_a_guess(cluster)})
     old_first: str | None = None
     old_details: dict | None = None
     for row in prepared:
@@ -1547,6 +1957,7 @@ def _delegate_next(
                 want = str(suggested["value"])
             note = f"gbfleet until, wave {wave_name}"
             code: str | None = None
+            seed_delegation = ""
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
             # way the MCP argument is. Only the items named on `--acknowledge-reach` get
             # it; every other call stays the call it was, with the argument absent.
@@ -1575,6 +1986,8 @@ def _delegate_next(
                 reply = planner.call("delegate", **delegate_args)
                 if bound_out is not None and isinstance(reply, dict):
                     bound_out["bound_only"] = bool(reply.get("bound_only"))
+                seed_delegation = str((reply.get("delegation_id") if isinstance(reply, dict)
+                                       else None) or "")
                 got_code = reply.get("enrolment_code") if isinstance(reply, dict) else None
                 code = str(got_code) if got_code else None
             except ToolFailed as exc:
@@ -1614,6 +2027,37 @@ def _delegate_next(
                 observe.emit("delegate_refused", item=candidate, detail=str(exc))
                 continue
             seed = candidate
+            if bound_out is not None:
+                # GRPH-2447. What a rework of this item needs, from the details read above —
+                # before the spawn's launch post, after which the server answers "no session".
+                bound_out["rework"] = warm_mod.read(candidate, details)
+            if code and bound_out is not None and not bound_out.get("bound_only"):
+                mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
+                                    scope=row["seat_scope"] if scopes is not None else None,
+                                    prior=_prior_work_check(repo, base))
+                if mates and row["predicted"]:
+                    # GRPH-2452. Said, so "not batched" does not read as "nothing to batch".
+                    observe.emit("batch_skipped", item=seed,
+                                 detail=f"{seed}: its cluster is grouped on inferred touch "
+                                        f"areas (predicted); {', '.join(mates)} not batched "
+                                        "with it, one item at a time")
+                    mates = []
+                if mates and not seed_delegation:
+                    # GRPH-2495. A mate's seat names the seed's delegation, which is what
+                    # makes the worker's registrations one process to the server. With no
+                    # id to name, a batch would rest on nothing: one item at a time.
+                    observe.emit("batch_skipped", item=seed,
+                                 detail=f"{seed}: the server returned no delegation id to "
+                                        f"batch under; {', '.join(mates)} not batched with it")
+                    mates = []
+                batch_delegations: dict[str, str] = {seed: seed_delegation}
+                batch = _delegate_batch(planner, seed, code, mates, details_for,
+                                        delegate_args, delegated,
+                                        seed_delegation, batch_delegations) if mates else []
+                if len(batch) > 1:
+                    bound_out["batch"] = batch
+                    # GRPH-2454. How each item's attempt record is addressed at exit.
+                    bound_out["batch_delegations"] = batch_delegations
             # Marked delegated before the child exists so two ticks cannot mint two
             # seats for it. The "delegated" event waits until the child has actually
             # claimed: a bound seat that registers and is told `taken` is not staffed

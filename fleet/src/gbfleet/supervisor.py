@@ -59,6 +59,7 @@ from .spawn import (
     await_registration, build_holdings, review_holdings,
     spawn, stop,
 )
+from .spawn import _resolved
 from .worktree import Reaped, Worktree
 
 #: Defaults chosen to be boring. PRD-22's own risk table keeps `max_workers` at 4 on
@@ -1234,7 +1235,7 @@ def resolve_wave_base(repo: Path, client=None, *, base_branch: str = "",
 
 
 def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
-              base: str = "") -> Worktree:
+              base: str = "", listed: wt_mod.TakenNames | None = None) -> Worktree:
     """One worktree on its own branch.
 
     D-g names the branch `gb/<wave>-<agent-short-id>`, and the agent id does not exist
@@ -1247,7 +1248,8 @@ def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
     here with one resolved by `resolve_wave_base` (GRPH-1012) — so it is a fetched remote
     ref whenever this repository has a remote, and never the checkout's HEAD by accident.
     Empty means HEAD (the default `wt_mod.create` behaviour), which is what a repository
-    with no remote falls back to.
+    with no remote falls back to. `listed` is the walk's one read of the taken names, passed
+    through to `wt_mod.create` (GRPH-2498).
     """
     try:
         workspace.mkdir(parents=True, exist_ok=True)
@@ -1262,7 +1264,7 @@ def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
         ) from exc
     try:
         return wt_mod.create(repo, workspace / f"{wave_name}-{slot}", wave_name, slot,
-                             base=base or "HEAD")
+                             base=base or "HEAD", listed=listed)
     except wt_mod.GitError as exc:
         text = str(exc).lower()
         if "operation not permitted" in text or "permission denied" in text:
@@ -1723,19 +1725,31 @@ def _start(
                     except wt_mod.ResumeFailed as exc:
                         # Do not abort. Spawn from HEAD; leave the leftover ref listed.
                         _resume_miss_once(wave, str(exc), branch=orphan.branch)
+            # GRPH-2496. The taken names are read ONCE per cut, not asked about one at a time:
+            # a cut that walked hundreds of taken names made a claim push and a read for each.
+            # A failed read is not "nothing taken"; those names are asked one by one, as before.
+            # GRPH-2498: the one read lists slot claims too, and a name it shows taken gets
+            # no claim push and no release push.
+            listed = (wt_mod.taken_wave_names(repo, wave_name) if tree is None
+                      else wt_mod.TakenNames(frozenset()))
             while tree is None:
                 slot = str(slot_n)
                 slot_n += 1
                 agent_slot = f"{wave_name}-{slot}"
                 branch = wt_mod.branch_name(wave_name, slot)
-                if branch in taken or wt_mod.branch_exists(repo, branch):
+                if (branch in listed.names or branch in taken
+                        or wt_mod.branch_exists(repo, branch)):
+                    said = listed.heads.get(branch) or listed.claims.get(branch)
+                    if said and branch not in taken:
+                        wave.remote_taken.append(said)
                     taken.add(branch)
-                    local_taken.add(branch)
+                    (remote_taken if branch in listed.names else local_taken).add(branch)
                     if slot_n > 1000:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 try:
-                    tree = _tree_for(repo, workspace, wave_name, slot, base=base)
+                    tree = _tree_for(repo, workspace, wave_name, slot, base=base,
+                                     listed=listed)
                 except wt_mod.BranchExists as exc:
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):
@@ -2345,6 +2359,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             target, why = wave.diverted.get(tree.branch, (tree.branch, ""))
             _note_salvage(wave, client, tree.repo, target, held, reaped.siblings,
                           commit or "", base=tree.base, reason=why)
+        else:
+            _note_batch_salvage(wave, client, tree, reaped)
         _record_build_outcome(wave, client, tree, held, reaped)
         _record_reaped(wave, child, reaped)
 
@@ -4006,6 +4022,23 @@ def _note_salvage(wave: Wave, client: Graphban | None, repo: Path, branch: str,
         _record_salvage_receipt(wave, client, [item], name, sha or "", reason=why)
 
 
+def _note_batch_salvage(wave: Wave, client: Graphban | None, tree: Worktree,
+                        reaped: wt_mod.Reaped) -> None:
+    """A batch worker stopped on a LATER item's own branch (GRPH-2453): publish and receipt
+    that item's salvage on that branch.
+
+    `worktree.reap_held` committed it there, named for that item, and reported the first
+    item's branch as it is. Nothing is recorded on the first item: its branch carries none
+    of it. Nothing to do for any other reap, whose `siblings` are a salvage's.
+    """
+    if reaped.salvage is not None:
+        return
+    for item, name in reaped.siblings or ():
+        _publish_item_branch(wave, tree.repo, name, tree.base)
+        _record_salvage_receipt(wave, client, [item], name,
+                                _branch_head(tree.repo, name) or "")
+
+
 def publish_salvaged(wave: Wave, repo: Path, salvaged: list, *,
                      client: Graphban | None, base_branch: str = "") -> None:
     """Push what a takeover recovered, and say on the item that it exists (GRPH-830).
@@ -4390,6 +4423,17 @@ class Merger:
                     self._verified[item_id] = receipt
                     self._save_verified()
                 continue
+            # GRPH-2511: a PR found MERGED at a head the sign-off does not cover was written
+            # on the item once. Re-asking GitHub cannot change it, so it is read from the row:
+            # the wave report still names the skip, and nothing is emitted again.
+            if propose_mod.uncovered_merge(row):
+                self._seen.add(item_id)
+                self.watching.pop(item_id, None)
+                if wave is not None:
+                    got = self._recorded_uncovered(item_id, row)
+                    wave.merged[item_id] = got
+                    self.said[item_id] = self._said_key(got)
+                continue
             # Check for fleet.sign_off attestation naming a commit.
             if not propose_mod.reviewed_commit(row):
                 continue
@@ -4407,6 +4451,33 @@ class Merger:
             item=item_id, selector=selector or propose_mod.pr_selector(item) or "",
             skipped=True, checked=("merge-receipt",),
             reason=f"already merged and recorded ({receipt})")
+
+    def _recorded_uncovered(self, item_id: str, item: dict,
+                            selector: str = "") -> "propose_mod.Merged":
+        """The final skip for an item whose PR merged at an unreviewed head, as recorded on
+        the item (GRPH-2511). Not a merge: `ok` stays False and no commit is claimed."""
+        return propose_mod.Merged(
+            item=item_id, selector=selector or propose_mod.pr_selector(item) or "",
+            skipped=True, uncovered=True, checked=("uncovered-merge-recorded",),
+            reason=propose_mod.uncovered_merge(item))
+
+    def _record_uncovered(self, wave: Wave, got: "propose_mod.Merged") -> None:
+        """Write the uncovered-merge skip on the item once (GRPH-2511): a `note` naming the
+        PR, the merged head and the reviewed commit. Not a `url` receipt — nothing here says
+        the merge is covered by review — and the item's status is left alone."""
+        pr = got.url or got.selector or "the PR"
+        try:
+            self.client.call("update_item", id=got.item, evidence=[{
+                "kind": "note",
+                "detail": f"{propose_mod.UNCOVERED_MERGE_PREFIX} {pr}: {got.reason}",
+                "url": got.url,
+            }])
+        except NotPermitted as exc:
+            self._disable(f"cannot record the uncovered merge of {got.item}: {exc}")
+        except (ToolFailed, ServerUnreachable) as exc:
+            # Unrecorded is the old behaviour: the next process asks again. Said, not fatal.
+            observe.emit("merge_unread", item=got.item,
+                         detail=f"uncovered merge not recorded: {exc}")
 
     def _hold_merge_lease(self) -> bool:
         """May this host merge now? True only when it holds its drain's merger lease, or when
@@ -4501,6 +4572,10 @@ class Merger:
             # Skipped, which is final: the item leaves `watching` and no later tick re-asks.
             self.watching.pop(item_id, None)
             return self._recorded_skip(item_id, item, selector)
+        if propose_mod.uncovered_merge(item):
+            # GRPH-2511: already found merged at an unreviewed head and written down.
+            self.watching.pop(item_id, None)
+            return self._recorded_uncovered(item_id, item, selector)
         got = propose_mod.merge(
             self.repo, item_id, selector,
             reviewed=propose_mod.reviewed_commit(item),
@@ -4529,6 +4604,8 @@ class Merger:
             got = self._require_on_default(got)
         if got.ok and got.commit:
             got = self._record(wave, got)
+        if got.uncovered and got.skipped and not got.ok:
+            self._record_uncovered(wave, got)
         if got.conflicts or got.rereview:
             self._bounce(wave, item_id, got)
         elif _should_leave_done(got):
@@ -4811,8 +4888,12 @@ class Merger:
         except OSError:
             return
 
+    @staticmethod
+    def _said_key(got: "propose_mod.Merged") -> str:
+        return f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
+
     def _say(self, item_id: str, got: "propose_mod.Merged") -> None:
-        key = f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
+        key = self._said_key(got)
         if self.said.get(item_id) == key:
             return
         self.said[item_id] = key
@@ -4922,6 +5003,78 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             **facts,
             **_session_post(child),
         )
+        _report_batch_sessions(child, client)
+
+
+def _report_batch_sessions(child: Child, client: Graphban) -> None:
+    """The batch worker's session, on the attempt record of every OTHER item it claimed.
+
+    GRPH-2454 (P125 Batched hotspots). The exit post above lands on the seat this child's
+    roster row names, which is one item's. The server reads a rework's session off the item's
+    own latest attempt record, so another item of the batch sent back on red CI found none
+    and went to a fresh child. This posts the same session and last-turn time under each
+    other item's delegation, so that item's rework resumes the worker that built it.
+
+    Only the session: the run's cost, turns and exit are this child's once, on its own row.
+    Only an item THIS child claimed, read from the roster rows registered from its worktree:
+    a seat the child never redeemed, or one told `taken`, gets no record of a session that
+    never worked on its item. A roster that cannot be read posts nothing, and those items'
+    reworks start fresh, which is what every rework did before.
+
+    Which item the exit post already covered is read from this child's own roster row, not
+    assumed to be the seed: the roster matches a child on its worktree, and every seat of
+    the batch registered from that one worktree.
+    """
+    batch = [(str(i), str(d or "")) for i, d in (getattr(child, "batch", None) or ()) if i]
+    if not batch:
+        return
+    session = _session_post(child)
+    if not session:
+        return
+    names = ", ".join(i for i, _ in batch)
+    try:
+        roster = client.fleet_status()
+    except (NotPermitted, ToolFailed, ServerUnreachable, ProtocolError) as exc:
+        observe.emit("batch_session_unrecorded", branch=child.branch,
+                     detail=f"{child.branch}: the roster could not be read ({exc}); its "
+                            f"session is recorded on one item of {names} only")
+        return
+    here = _resolved(str(child.worktree))
+    claimed: set[str] = set()
+    own = ""
+    for agent in (roster.get("agents") if isinstance(roster, dict) else None) or []:
+        if not isinstance(agent, dict) or _resolved(str(agent.get("worktree") or "")) != here:
+            continue
+        got = agent.get("assigned")
+        if not isinstance(got, dict) or not got.get("item"):
+            continue
+        if child.agent_id and agent.get("id") == child.agent_id:
+            own = str(got["item"])
+        if got.get("state") == "claimed":
+            claimed.add(str(got["item"]))
+    if not own:
+        got = getattr(child, "assigned", None)
+        own = str(got.get("item") or "") if isinstance(got, dict) else ""
+    # A roster that names no item for this child: the seat it was started on is the seed's.
+    own = own or batch[0][0]
+    for item, delegation in batch:
+        if item == own:
+            continue
+        if not delegation:
+            observe.emit("batch_session_unrecorded", item=item, branch=child.branch,
+                         detail=f"{item}: the server returned no delegation id for its "
+                                "seat; the session is not recorded on it")
+            continue
+        if item not in claimed:
+            observe.emit("batch_session_unrecorded", item=item, branch=child.branch,
+                         detail=f"{item}: no registration from {child.branch}'s worktree "
+                                "claimed it; the session is not recorded on it")
+            continue
+        client.post_attempt(delegation_id=delegation, adapter=child.adapter, **session)
+        observe.emit("batch_session_recorded", item=item, branch=child.branch,
+                     session=session.get("session_id"),
+                     detail=f"{item}: built in {child.branch}'s {child.adapter} session "
+                            f"{session.get('session_id')}; recorded on its attempt record")
 
 
 def _session_post(child: Child) -> dict:
@@ -4934,7 +5087,13 @@ def _session_post(child: Child) -> dict:
     found = adapters.session_facts(child.adapter, child.stdout_text())
     if not found:
         return {}
-    return {**found, "last_turn_at": datetime.now(timezone.utc).isoformat()}
+    post = {**found, "last_turn_at": datetime.now(timezone.utc).isoformat()}
+    # GRPH-2447. The adapter's OWN "context is full" signal, read by its module off what the
+    # CLI printed. Posted only when it said so: the rework after it starts fresh. Absent is
+    # "no signal", which leaves the resume cap as the only limit.
+    if adapters.context_full(child.adapter, child.stdout_text(), child.tail(lines=200)):
+        post["context_full"] = True
+    return post
 
 
 def _exit_meaning(child: Child, code: int | None, *,
@@ -5273,6 +5432,8 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             target, why = wave.diverted.get(tree.branch, (tree.branch, ""))
             _note_salvage(wave, client, tree.repo, target, held, reaped.siblings,
                           commit or "", base=tree.base, reason=why)
+        else:
+            _note_batch_salvage(wave, client, tree, reaped)
         _record_build_outcome(wave, client, tree, held, reaped)
         if not _inside(child.seat_path, child.worktree):
             seat_mod.remove(child.seat_path)

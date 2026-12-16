@@ -1,0 +1,299 @@
+{
+  "commands": {
+    "": [
+      "--help",
+      "--version",
+      "-h"
+    ],
+    "bench": [
+      "--help",
+      "-h"
+    ],
+    "bench adopt": [
+      "--capability",
+      "--expected-version",
+      "--help",
+      "--project",
+      "--repo",
+      "--server",
+      "-h"
+    ],
+    "bench compare": [
+      "--help",
+      "--project",
+      "--server",
+      "-h"
+    ],
+    "bench harvest": [
+      "--branch",
+      "--help",
+      "--limit",
+      "--repo",
+      "--sabotage-items",
+      "--since",
+      "-h"
+    ],
+    "bench list": [
+      "--help",
+      "-h"
+    ],
+    "bench run": [
+      "--adapter",
+      "--binary",
+      "--child-wall-clock",
+      "--dry-run",
+      "--help",
+      "--project",
+      "--quick",
+      "--registration-window",
+      "--repo",
+      "--server",
+      "--suite",
+      "--task",
+      "--turns",
+      "--window",
+      "--workspace",
+      "-h"
+    ],
+    "bench validate": [
+      "--help",
+      "--repo",
+      "-h"
+    ],
+    "check-touchpoints": [
+      "--declared",
+      "--help",
+      "--item",
+      "--path",
+      "-h"
+    ],
+    "decompose": [
+      "--help",
+      "--json",
+      "--preview",
+      "--project",
+      "--server",
+      "-h"
+    ],
+    "doctor": [
+      "--adapter",
+      "--help",
+      "--matrix",
+      "--project",
+      "--repo",
+      "--seats-file",
+      "--server",
+      "--workspace",
+      "-h"
+    ],
+    "drain": [
+      "--help",
+      "-h"
+    ],
+    "drain create": [
+      "--adapter",
+      "--allow",
+      "--dry-run",
+      "--every",
+      "--help",
+      "--like",
+      "--max-workers",
+      "--merge",
+      "--name",
+      "--prd",
+      "--project",
+      "--repo",
+      "--server",
+      "--tier",
+      "-h"
+    ],
+    "drain rekey": [
+      "--help",
+      "-h"
+    ],
+    "drain remove": [
+      "--help",
+      "-h"
+    ],
+    "entitlement": [
+      "--help",
+      "-h"
+    ],
+    "entitlement add": [
+      "--handle",
+      "--help",
+      "--json",
+      "--kind",
+      "--name",
+      "--vendor",
+      "-h"
+    ],
+    "entitlement list": [
+      "--help",
+      "-h"
+    ],
+    "entitlement remove": [
+      "--help",
+      "-h"
+    ],
+    "fleet-status": [
+      "--help",
+      "--json",
+      "--project",
+      "--server",
+      "-h"
+    ],
+    "gc": [
+      "--help",
+      "-h"
+    ],
+    "harness": [
+      "--help",
+      "-h"
+    ],
+    "harness grid": [
+      "--help",
+      "--project",
+      "--server",
+      "-h"
+    ],
+    "mcp": [
+      "--allow",
+      "--child-wall-clock",
+      "--deny",
+      "--help",
+      "--matrix",
+      "--max-workers",
+      "--mcp-server",
+      "--project",
+      "--registration-window",
+      "--repo",
+      "--server",
+      "--tier",
+      "--workspace",
+      "-h"
+    ],
+    "prd-coverage": [
+      "--help",
+      "--json",
+      "--project",
+      "--server",
+      "-h"
+    ],
+    "recover": [
+      "--base",
+      "--branch",
+      "--dry-run",
+      "--help",
+      "--item",
+      "--repo",
+      "-h"
+    ],
+    "service": [
+      "--help",
+      "-h"
+    ],
+    "service clear-spend": [
+      "--help",
+      "--name",
+      "-h"
+    ],
+    "service install": [
+      "--credential",
+      "--drain",
+      "--dry-run",
+      "--every",
+      "--name",
+      "--on-notify"
+    ],
+    "service status": [
+      "--help",
+      "--name",
+      "-h"
+    ],
+    "service uninstall": [
+      "--help",
+      "--name",
+      "-h"
+    ],
+    "surface": [
+      "--help",
+      "--project",
+      "--repo",
+      "--server",
+      "-h"
+    ],
+    "teardown": [
+      "--dry-run",
+      "--help",
+      "--keep-clone",
+      "--name",
+      "--prd",
+      "-h"
+    ],
+    "until": [
+      "--acknowledge-reach",
+      "--adapter",
+      "--allow",
+      "--base",
+      "--binary",
+      "--budget",
+      "--cap",
+      "--child-wall-clock",
+      "--debug",
+      "--deny",
+      "--drain",
+      "--dry-run",
+      "--entitlement",
+      "--help",
+      "--line",
+      "--matrix",
+      "--max-children",
+      "--max-workers",
+      "--mcp-server",
+      "--merge",
+      "--on",
+      "--on-notify",
+      "--prd",
+      "--project",
+      "--quiet-after",
+      "--registration-window",
+      "--repo",
+      "--request",
+      "--seats-file",
+      "--server",
+      "--stall-after",
+      "--subagents",
+      "--tier",
+      "--wave",
+      "--workspace",
+      "-h"
+    ],
+    "up": [
+      "--adapter",
+      "--allow",
+      "--base",
+      "--binary",
+      "--child-wall-clock",
+      "--debug",
+      "--deny",
+      "--help",
+      "--max-children",
+      "--max-workers",
+      "--mcp-server",
+      "--merge",
+      "--model",
+      "--project",
+      "--quiet-after",
+      "--registration-window",
+      "--repo",
+      "--seats-file",
+      "--server",
+      "--wave",
+      "--workspace",
+      "-h"
+    ]
+  },
+  "major": 0,
+  "package": "graphban-fleet"
+}

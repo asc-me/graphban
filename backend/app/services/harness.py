@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from dataclasses import dataclass
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -775,7 +775,8 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
 def record_launch(db: Session, *, target: Target, winner: str | None,
                   runner_up: str | None = None, source: str | None = None,
                   adapter: str | None = None,
-                  resolution: dict | None = None) -> AttemptTelemetry:
+                  resolution: dict | None = None,
+                  resumed_session: str | None = None) -> AttemptTelemetry:
     """What the supervisor resolved, posted before the child starts.
 
     Keyed by the SEAT, because at launch there is no delegation to key on: the planner minted
@@ -797,6 +798,8 @@ def record_launch(db: Session, *, target: Target, winner: str | None,
     _merge(row, {"chosen_winner": winner, "chosen_runner_up": runner_up,
                  "chosen_source": source, "adapter_launched": adapter,
                  "resolution": resolution,
+                 # GRPH-2447: the session this child was started to resume, or nothing.
+                 "resumed_session": (resumed_session or "").strip() or None,
                  "project_id": seat.project_id, "item_id": seat.item_id})
     row.report_count = (row.report_count or 0) + 1
     row.reported_at = _now()
@@ -888,7 +891,27 @@ def session_for(db: Session, item_id: str) -> dict | None:
         "adapter": row.adapter_launched,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()
                          if row.last_turn_at is not None else None),
+        # GRPH-2447 (part 6): how many of this item's attempts resumed a session, counted
+        # from its attempt records so a drain restart does not reset it. The drain starts a
+        # fresh child once this reaches its cap.
+        "resumes": resume_count(db, item_id),
+        # GRPH-2447 (part 8): the adapter said this session's context is full. The drain
+        # starts a fresh child; it computes no token heuristic of its own.
+        "context_full": bool(row.context_full),
     }
+
+
+def resume_count(db: Session, item_id: str) -> int:
+    """How many attempts on this item were started by resuming an adapter session (GRPH-2447).
+
+    Counted from the attempt records, per item and not per session: a fresh child's new
+    session does not earn the item another two resumes. An item with no such row, including
+    every item in flight when this shipped, counts zero.
+    """
+    return int(db.scalar(
+        select(func.count()).select_from(AttemptTelemetry)
+        .where(AttemptTelemetry.item_id == item_id,
+               AttemptTelemetry.resumed_session.is_not(None))) or 0)
 
 
 def published_now() -> datetime:
@@ -981,6 +1004,8 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "session_id": row.session_id,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()
                          if row.last_turn_at is not None else None),
+        "resumed_session": row.resumed_session,
+        "context_full": row.context_full,
         "derived": row.derived_at is not None,
         "reported": row.reported_at is not None,
         "branch_published": row.branch_published_at is not None,

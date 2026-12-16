@@ -264,3 +264,18 @@ def test_custom_rules_stop_holding_and_observations_stop_recording(client, auth,
         assert rule_proposals.adopted_for_stage(db, walk["pid"], "build", 5) == []
     finally:
         db.close()
+
+
+def test_a_project_made_after_an_archive_gets_a_different_tag(client, auth, walk):
+    """GRPH-2500: archive keeps the tag the project's own, so a re-created project of the same
+    name is issued a different tag and id — `TAG-1` keeps naming the archived project's item."""
+    assert _archive(client, auth, walk["pid"]).status_code == 200
+    r = client.post("/api/projects", json={"name": "P91 walk"}, headers=auth)
+    assert r.status_code == 201, r.text
+    assert r.json()["tag"] != walk["tag"] and r.json()["id"] != walk["pid"]
+    db = _db()
+    try:
+        ok, why = projects_svc.tag_available(db, walk["tag"])
+    finally:
+        db.close()
+    assert not ok, why

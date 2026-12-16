@@ -5187,20 +5187,31 @@ _SSH_TIMEOUT = (
 
 
 def _origin_times_out_once(monkeypatch) -> dict:
-    """The first `git ls-remote --heads` times out the way ssh does; every later one is real."""
+    """One whole cut's `git ls-remote` calls time out the way ssh does; every later one is
+    real.
+
+    One cut is, in order: the one-read pre-read of the taken names (GRPH-2496, not retried:
+    a failed read falls back to per-name asks), then the first ask and each retry
+    `worktree.create` makes of a connection that was never answered (GRPH-2491), with the
+    pauses between them taken out. The pre-read lists heads and slot claims together and
+    carries no `--heads` (GRPH-2498), so the match is on `ls-remote` alone; `--get-url`
+    asks nothing of the remote and is left real.
+    """
     from gbfleet import worktree as wt_mod
 
     real = wt_mod._bounded_git
+    asks = 2 + len(wt_mod.REMOTE_RETRY_DELAYS)
     seen = {"ls_remote": 0}
 
     def fake(cmd, *args, **kwargs):
-        if list(cmd[:3]) == ["git", "ls-remote", "--heads"]:
+        if list(cmd[:2]) == ["git", "ls-remote"] and "--get-url" not in cmd:
             seen["ls_remote"] += 1
-            if seen["ls_remote"] == 1:
+            if seen["ls_remote"] <= asks:
                 return subprocess.CompletedProcess(cmd, 128, stdout="", stderr=_SSH_TIMEOUT)
         return real(cmd, *args, **kwargs)
 
     monkeypatch.setattr(wt_mod, "_bounded_git", fake)
+    monkeypatch.setattr(wt_mod, "_pause", lambda _seconds: None)
     return seen
 
 
@@ -5256,7 +5267,8 @@ def test_a_transient_spawn_failure_is_delegated_again_while_another_child_runs(
         base_branch="main",
     )
     summary = result.as_json()
-    assert seen["ls_remote"] >= 2, seen
+    # The whole first cut timed out (its retries too), and a later cut was answered.
+    assert seen["ls_remote"] >= 5, seen
     failed = [f for name, f in events if name == "spawn_failed"]
     assert failed and failed[0].get("item") == "GRPH-A", failed
     assert "timed out" in failed[0]["detail"], failed
@@ -5320,6 +5332,66 @@ def test_a_config_spawn_failure_is_not_retried_while_other_work_runs_and_is_name
     assert "oauth token cannot be rendered" in left["GRPH-C"], left
     said = [f for name, f in events if name == "spawn_left"]
     assert len(said) == 1 and said[0]["item"] == "GRPH-C", said
+
+
+# GRPH-2546: every pass summary carries `at`, when the pass ended.
+
+def _summary_line(report: Report, **kw) -> dict:
+    import io
+
+    from gbfleet.until import emit
+
+    out = io.StringIO()
+    emit(report, out=out, **kw)
+    last = [ln for ln in out.getvalue().splitlines() if ln.startswith("{")][-1]
+    return json.loads(last)
+
+
+@pytest.mark.parametrize("ok,reason,code", [(True, "done", 0), (False, "stall", 1)])
+def test_pass_summary_carries_when_the_pass_ended(ok, reason, code):
+    from datetime import datetime, timezone
+
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    doc = _summary_line(Report(ok=ok, reason=reason, exit=code))
+    after = datetime.now(timezone.utc)
+    assert doc["reason"] == reason and doc["exit"] == code
+    at = datetime.fromisoformat(doc["at"])
+    assert at.utcoffset().total_seconds() == 0, "UTC, said so in the string"
+    assert before <= at <= after
+
+
+def test_pass_summary_stamp_is_the_clock_it_is_given_in_utc():
+    from datetime import datetime, timedelta, timezone
+
+    local = datetime(2026, 12, 1, 9, 30, 5, 123456, tzinfo=timezone(timedelta(hours=-5)))
+    doc = _summary_line(Report(ok=False, reason="stall", exit=1), now=lambda: local)
+    assert doc["at"] == "2026-12-01T14:30:05+00:00"
+
+
+def test_a_stamped_stall_ages_in_a_log_written_today(tmp_path):
+    """A 20-day-old `stall` in a log touched today reads as 20 days, not 0 (the bug)."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    doc = _summary_line(Report(ok=False, reason="stall", exit=1),
+                        now=lambda: now - timedelta(days=20))
+    log = tmp_path / "GBC-L1.log"
+    log.write_text("event line\n" + json.dumps(doc) + "\nlater event line\n")
+    read = json.loads([ln for ln in log.read_text().splitlines() if ln.startswith("{")][-1])
+    ended = datetime.fromisoformat(read["at"])
+    assert round((now - ended).total_seconds() / 86400, 1) == 20.0
+    assert now.timestamp() - log.stat().st_mtime < 60, "the file itself is fresh"
+
+
+def test_service_readers_ignore_the_stamp(tmp_path, monkeypatch):
+    from gbfleet import service
+
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    (tmp_path / "logs").mkdir()
+    doc = _summary_line(Report(ok=False, reason="stalled", exit=1))
+    (tmp_path / "logs" / "d.log").write_text(json.dumps(doc) + "\n")
+    assert service._newest_summary("d")["at"] == doc["at"]
+    assert service.last_run("d") == ("stalled", 0, service._stall_phrase(doc.get("refused")))
 
 
 # --- GRPH-2483: a red job that names no failing test carries what its log does say ---------

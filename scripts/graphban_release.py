@@ -10,9 +10,13 @@ that tag — compose via the host helper, native via `graphban_host.py upgrade`.
     python3 scripts/graphban_release.py stamp          # writes the three version files
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
+    python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
+    python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
+    python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
-and does not stamp fleet (that distribution stays 0.1.0 until it has its own cut).
+and `stamp` does not touch fleet: that package has its own version and its own command,
+`fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds are
@@ -24,12 +28,15 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import getpass
 import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,8 +54,23 @@ PACK_SCRIPT = pathlib.Path(__file__).resolve().parent / "graphban_pack.py"
 #: The release rules, read at the commit being cut (GRPH-1114). See `release_rules`.
 RULES_FILE = pathlib.Path("scripts/release_rules.json")
 RULE_SCANS_CLEAN = "release.requires_scans_clean"
+#: GRPH-2519: refuse while a merged PR in the range belongs to an item the ledger marks
+#: partial or not done.
+RULE_ITEMS_DONE = "release.requires_items_done"
+#: GRPH-2519: refuse a tag that already exists on the remote.
+RULE_TAG_FREE = "release.requires_tag_free"
 #: Every named rule and its default. Absent from the file means the default, nothing else.
-RULE_DEFAULTS = {RULE_SCANS_CLEAN: False}
+#: GRPH-2519: one session cuts at a time — publish takes a lock on the remote and refuses
+#: while another holder's lock is live, naming that holder (fleet 0.18.72 was tagged by one
+#: session while another was cutting it).
+RULE_LOCK = "release.requires_lock"
+RULE_DEFAULTS = {RULE_SCANS_CLEAN: False, RULE_ITEMS_DONE: True, RULE_TAG_FREE: True,
+                 RULE_LOCK: True}
+#: The lock is a ref on origin pointing at an empty-tree commit whose message names the
+#: holder and expiry. Pushing it with --force-with-lease is the compare-and-swap: two
+#: sessions racing for an absent lock cannot both win.
+LOCK_REF = "refs/graphban/release-lock"
+LOCK_TTL_SECONDS = 30 * 60
 _VERSION_PY_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.M)
 _PYPROJECT_VER_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.M)
 _PACKAGE_VER_RE = re.compile(r'"version"\s*:\s*"([^"]+)"')
@@ -317,13 +339,16 @@ def parse_change_note(subject: str, body: str) -> tuple[str, str] | None:
 
 
 def list_landings(repo: pathlib.Path, previous: str, until: str, *,
-                  git_run=None) -> list[tuple[str, str, str]] | None:
-    """`list_changes` with each landing's commit: (sha, pr_number, title), oldest first."""
+                  git_run=None, paths: tuple[str, ...] = ()) -> list[tuple[str, str, str]] | None:
+    """`list_changes` with each landing's commit: (sha, pr_number, title), oldest first.
+
+    `paths` are git pathspecs: only landings that changed one of them are listed.
+    """
     run = git_run or git
     proc = run(
         repo, "log", "--first-parent", "--reverse",
         f"--format=%H{_FIELD_SEP}%s{_FIELD_SEP}%b{_RECORD_SEP}",
-        f"{previous}..{until}",
+        f"{previous}..{until}", *(("--", *paths) if paths else ()),
         check=False,
     )
     if proc.returncode != 0:
@@ -433,6 +458,169 @@ def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -
             raise KindsUnreadable(f"{base} unreachable for {item}: {e}") from e
         kinds[item] = str(body.get("kind") or "") if isinstance(body, dict) else ""
     return kinds
+
+
+def server_item_states(ids: list[str], *, config=server_config,
+                       timeout: float = 10) -> dict[str, tuple[str, bool]]:
+    """{item_id: (status, partial)} from `GET /api/items/{id}`. Raises KindsUnreadable.
+
+    `partial` is the ledger's mark: the item carries a `partial` tag. An item the server
+    does not have (404) is absent from the result; the caller decides what that means.
+    """
+    url, key = config()
+    if not url:
+        raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
+    if not key:
+        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+    base = url[:-4] if url.endswith("/api") else url
+    states: dict[str, tuple[str, bool]] = {}
+    for item in ids:
+        req = urllib.request.Request(f"{base}/api/items/{urllib.parse.quote(item)}",
+                                     headers={"X-API-Key": key, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue  # absent from the result; unfinished_items refuses on it
+            raise KindsUnreadable(f"{base} answered {e.code} for {item}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise KindsUnreadable(f"{base} unreachable for {item}: {e}") from e
+        if isinstance(body, dict):
+            tags = [str(t).lower() for t in (body.get("tags") or [])]
+            states[item] = (str(body.get("status") or ""),
+                            bool(body.get("partial")) or "partial" in tags)
+    return states
+
+
+def unfinished_items(repo: pathlib.Path, version: str, sha: str, *, git_run=None,
+                     items=server_item_states) -> list[str]:
+    """Refusal lines for items in the release range that are partial or not done.
+
+    Raises KindsUnreadable when the ledger cannot be read: unknown is not done. An item the
+    ledger answers it does not have is refused too — a release cannot vouch for it.
+    """
+    run = git_run or git
+    prev = previous_tag(version, existing_tags(repo, git_run=run))
+    if prev is None:
+        return []
+    landings = list_landings(repo, prev, sha, git_run=run)
+    if landings is None:
+        raise KindsUnreadable(f"could not list changes {prev}..{sha[:12]}")
+    ids = list(dict.fromkeys(i for _, _, title in landings for i in item_ids(title)))
+    states = items(ids) if ids else {}
+    bad = []
+    for item in ids:
+        if item not in states:
+            bad.append(f"{item} is not in the ledger")
+            continue
+        status, partial = states[item]
+        if partial:
+            bad.append(f"{item} is marked partial")
+        elif status != "done":
+            bad.append(f"{item} is {status or 'not done'}, not done")
+    return bad
+
+
+def remote_tag_commit(repo: pathlib.Path, version: str, *, git_run=None) -> str:
+    """The commit `refs/tags/<version>` on origin points at (peeled), or "" when absent."""
+    run = git_run or git
+    proc = run(repo, "ls-remote", "--tags", "origin", f"refs/tags/{version}",
+               f"refs/tags/{version}^{{}}", check=False)
+    plain = peeled = ""
+    for line in (proc.stdout or "").splitlines():
+        sha, _, name = line.partition("\t")
+        if name.strip().endswith("^{}"):
+            peeled = sha.strip()
+        else:
+            plain = sha.strip()
+    return peeled or plain
+
+
+def default_holder() -> str:
+    """`GRAPHBAN_RELEASE_HOLDER`, else user@host:pid — one session, not one machine."""
+    env = (os.environ.get("GRAPHBAN_RELEASE_HOLDER") or "").strip()
+    if env:
+        return env
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 — no login name is not a reason to refuse
+        user = "unknown"
+    return f"{user}@{socket.gethostname()}:{os.getpid()}"
+
+
+def read_lock(repo: pathlib.Path, *, git_run=None) -> tuple[str, str, float] | None:
+    """(sha, holder, expires_epoch) of the lock on origin, or None when there is none.
+
+    Raises RuntimeError when origin cannot be read: an unread lock is not a free one.
+    """
+    run = git_run or git
+    listed = run(repo, "ls-remote", "origin", LOCK_REF, check=False)
+    if listed.returncode != 0:
+        raise RuntimeError(f"could not read {LOCK_REF} on origin: "
+                           f"{(listed.stderr or listed.stdout).strip()}")
+    sha = ""
+    for line in (listed.stdout or "").splitlines():
+        if line.rstrip().endswith(LOCK_REF):
+            sha = line.split()[0]
+    if not sha:
+        return None
+    fetched = run(repo, "fetch", "-q", "origin", f"+{LOCK_REF}:{LOCK_REF}", check=False)
+    body = run(repo, "log", "-1", "--format=%B", sha, check=False)
+    if fetched.returncode != 0 or body.returncode != 0:
+        raise RuntimeError(f"could not read the lock commit {sha[:12]} at {LOCK_REF}")
+    holder, expires = "", 0.0
+    for line in (body.stdout or "").splitlines():
+        key, _, val = line.partition(":")
+        if key.strip() == "holder":
+            holder = val.strip()
+        elif key.strip() == "expires":
+            try:
+                expires = float(val.strip())
+            except ValueError:
+                expires = 0.0
+    return sha, holder or "(unnamed holder)", expires
+
+
+def acquire_lock(repo: pathlib.Path, version: str, holder: str, *, git_run=None,
+                 now=time.time, ttl: float = LOCK_TTL_SECONDS) -> tuple[str | None, str]:
+    """(lock_sha, message). lock_sha None is a refusal; the message names the holder."""
+    run = git_run or git
+    current = read_lock(repo, git_run=run)
+    expect = ""
+    if current is not None:
+        sha, other, expires = current
+        if other != holder and expires > now():
+            when = dt.datetime.fromtimestamp(expires, dt.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%SZ")
+            return None, (f"{other} holds the release lock until {when} — wait for it to "
+                          f"finish, or ask {other}; a lock left by a dead session can be "
+                          f"cleared with `git push origin :{LOCK_REF}`")
+        expect = sha
+    empty_tree = run(repo, "hash-object", "-t", "tree", "-w", "/dev/null").stdout.strip()
+    msg = (f"graphban release lock\n\nholder: {holder}\nversion: {version}\n"
+           f"expires: {now() + ttl:.0f}\n")
+    made = run(repo, "-c", "user.name=graphban-release", "-c",
+               "user.email=release@graphban.invalid", "commit-tree", empty_tree, "-m", msg)
+    mine = made.stdout.strip()
+    pushed = run(repo, "push", "-q", f"--force-with-lease={LOCK_REF}:{expect}", "origin",
+                 f"{mine}:{LOCK_REF}", check=False)
+    if pushed.returncode != 0:
+        again = read_lock(repo, git_run=run)
+        other = again[1] if again else "another session"
+        return None, (f"{other} took the release lock first — wait for it to finish, "
+                      f"or ask {other}")
+    return mine, f"release lock taken by {holder}"
+
+
+def release_lock(repo: pathlib.Path, mine: str, *, git_run=None) -> None:
+    """Drop the lock if it is still ours. A failure is reported, never raised."""
+    run = git_run or git
+    proc = run(repo, "push", "-q", f"--force-with-lease={LOCK_REF}:{mine}", "origin",
+               f":{LOCK_REF}", check=False)
+    if proc.returncode != 0:
+        print(f"release: could not drop {LOCK_REF} — it expires on its own, or clear it "
+              f"with `git push origin :{LOCK_REF}`", file=sys.stderr)
 
 
 def tag_changes(repo: pathlib.Path, landings: list[tuple[str, str, str]], *,
@@ -703,7 +891,8 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
-                scan=scan_release_tree) -> int:
+                scan=scan_release_tree, items=server_item_states,
+                lock_now=time.time) -> int:
     """Tag + pack + GitHub Release. Does not merge and does not apply."""
     run = git_run or git
     if fetch:
@@ -735,11 +924,81 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
     if isinstance(existing, dict) and want in release_assets(existing):
         return _fail(f"GitHub already has {version} with {want} — not republishing")
 
-    # Before pack and before `gh release create`, which is what makes the tag: a refusal
-    # here leaves nothing on GitHub. Dry-run scans too, so it says what publish would do.
     rules, where = release_rules(repo, sha, git_run=run)
     if rules is None:
-        return _fail(f"rule {RULE_SCANS_CLEAN}: unreadable — {where}. Not publishing")
+        return _fail(f"release rules: unreadable — {where}. Not publishing")
+    holder = default_holder()
+    mine: str | None = None
+    if rules[RULE_LOCK]:
+        try:
+            if dry_run:
+                current = read_lock(repo, git_run=run)
+                if current and current[1] != holder and current[2] > lock_now():
+                    return _fail(f"rule {RULE_LOCK}: {current[1]} holds the release lock "
+                                 "— publish would refuse")
+                print(f"rule {RULE_LOCK}: on ({where}) — no live lock held by another")
+            else:
+                mine, said = acquire_lock(repo, version, holder, git_run=run, now=lock_now)
+                if mine is None:
+                    return _fail(f"rule {RULE_LOCK}: {said}. Not publishing")
+                print(f"rule {RULE_LOCK}: {said}")
+        except RuntimeError as e:
+            return _fail(f"rule {RULE_LOCK}: {e} — not publishing")
+    else:
+        print(f"rule {RULE_LOCK}: off ({where})")
+    try:
+        return _publish_ruled(repo, version, ref=ref, sha=sha, short=short, want=want,
+                              tarball=tarball, out=out, existing=existing, rules=rules,
+                              where=where, api_only=api_only, dry_run=dry_run, run=run,
+                              pack=pack, gh_run=gh_run, scan=scan, items=items)
+    finally:
+        if mine:
+            release_lock(repo, mine, git_run=run)
+
+
+def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, short: str,
+                   want: str, tarball: pathlib.Path, out: pathlib.Path, existing,
+                   rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
+                   run, pack, gh_run, scan, items) -> int:
+    """`cmd_publish` under the release lock: the remaining rules, then pack and release.
+
+    The tag check runs here, not before the lock, so two sessions cannot both see the tag
+    free and both cut it.
+    """
+    if rules[RULE_TAG_FREE]:
+        # An asset-less GitHub Release already made its tag (`gh release create` does): that
+        # is the resume path, allowed only when the tag is this same commit.
+        tagged = remote_tag_commit(repo, version, git_run=run)
+        resuming = isinstance(existing, dict) and tagged == sha
+        if tagged == sha and not resuming:
+            # GRPH-2528: the tag is this very commit and no GitHub Release carries it — a
+            # cut that tagged and stopped. The next version is not the fix; the Release is.
+            return _fail(f"rule {RULE_TAG_FREE}: tag {version} is already on origin at this "
+                         f"commit ({short}), with no GitHub Release — an earlier cut tagged "
+                         f"and stopped. Create the Release on that tag "
+                         f"(`gh release create {version} --verify-tag --title {version} "
+                         f"--notes \"$(python3 scripts/graphban_release.py notes {version})\"`), "
+                         f"then rerun publish, which uploads {want} onto it")
+        if tagged and not resuming:
+            return _fail(f"rule {RULE_TAG_FREE}: tag {version} already exists on origin "
+                         f"at {tagged[:12]}, not {short} — pick the next version "
+                         "(`next`), or fetch and inspect that tag")
+    else:
+        print(f"rule {RULE_TAG_FREE}: off ({where})")
+    if rules[RULE_ITEMS_DONE]:
+        try:
+            bad = unfinished_items(repo, version, sha, git_run=run, items=items)
+        except KindsUnreadable as e:
+            return _fail(f"rule {RULE_ITEMS_DONE}: the ledger could not be read ({e}) — "
+                         "not publishing")
+        if bad:
+            return _fail(f"rule {RULE_ITEMS_DONE}: " + "; ".join(bad)
+                         + " — finish or drop them from the range")
+    else:
+        print(f"rule {RULE_ITEMS_DONE}: off ({where})")
+
+    # Before pack and before `gh release create`, which is what makes the tag: a refusal
+    # here leaves nothing on GitHub. Dry-run scans too, so it says what publish would do.
     if not rules[RULE_SCANS_CLEAN]:
         print(f"rule {RULE_SCANS_CLEAN}: off ({where})")
     else:
@@ -807,6 +1066,776 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
     return 0
 
 
+FLEET_TAG_RE = re.compile(r"^fleet-v(\d+)\.(\d+)\.(\d+)$")
+#: Paths whose change means the box's server half moved. A fleet release over these before a
+#: CalVer carries them ships a fleet that talks to a server nobody can install (GRPH-2498).
+BACKEND_PATHS = ("backend/",)
+
+
+def parse_fleet_tag(raw: str) -> tuple[int, int, int] | None:
+    m = FLEET_TAG_RE.fullmatch((raw or "").strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+#: GRPH-2526: the box CalVer a gbfleet refuses to run below (GRPH-2522). Moved forward by
+#: `fleet-bump` in the same change as the fleet version, checked by `check-fleet-tag`.
+SERVER_COMPAT = pathlib.Path("fleet/src/gbfleet/server_compat.py")
+FLEET_LOCK = pathlib.Path("fleet/uv.lock")
+_RELEASED_WITH_RE = re.compile(r'^(RELEASED_WITH\s*=\s*")([^"]*)(")', re.M)
+_FLEET_LOCK_VER_RE = re.compile(r'(?<=\[\[package\]\]\nname = "graphban-fleet"\nversion = ")([^"]+)')
+_FLEET_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def _fleet_range(repo: pathlib.Path, want: tuple[int, int, int], ref: str, run) -> str:
+    """`<previous fleet tag>..<ref>`, or `ref` alone when no fleet tag is older than `want`."""
+    listed = run(repo, "tag", "--list", "fleet-v*", check=False)
+    earlier = sorted(
+        (p, t) for t in (listed.stdout or "").split()
+        if (p := parse_fleet_tag(t)) is not None and p < want
+    )
+    return f"{earlier[-1][1]}..{ref}" if earlier else ref
+
+
+def _calver_key(tag: str) -> tuple[int, int, int]:
+    return parse_calver(tag) or (0, 0, 0)
+
+
+def carrying_calver(repo: pathlib.Path, want: tuple[int, int, int], ref: str, *,
+                    git_run=None) -> tuple[str, str, str]:
+    """(calver, last_backend_sha, range) for a fleet release `want` cut at `ref`.
+
+    `calver` is the first published CalVer that contains the newest backend change in the
+    fleet range — the oldest box that carries every server half this fleet can lean on. ""
+    with a sha: no published CalVer contains it. "" with no sha: the range has no backend
+    change. Raises RuntimeError when the range cannot be read.
+    """
+    run = git_run or git
+    rng = _fleet_range(repo, want, ref, run)
+    log = run(repo, "log", "-1", "--format=%H", rng, "--", *BACKEND_PATHS, check=False)
+    if log.returncode != 0:
+        raise RuntimeError(f"could not read the range {rng}: the interval is unmeasured")
+    last = (log.stdout or "").strip()
+    if not last:
+        return "", "", rng
+    contains = run(repo, "tag", "--contains", last, check=False)
+    published = sorted((t for t in (normalize_tag(x) for x in (contains.stdout or "").split())
+                        if parse_calver(t)), key=_calver_key)
+    return (published[0] if published else ""), last, rng
+
+
+def released_with_at(repo: pathlib.Path, ref: str, *, git_run=None) -> str | None:
+    """`RELEASED_WITH` in `SERVER_COMPAT` at `ref`; "" when the file is not there (a fleet
+    older than the check); None when the file is there and the constant cannot be read."""
+    run = git_run or git
+    proc = run(repo, "show", f"{ref}:{SERVER_COMPAT.as_posix()}", check=False)
+    if proc.returncode != 0:
+        return ""
+    m = _RELEASED_WITH_RE.search(proc.stdout or "")
+    return m.group(2) if m and parse_calver(m.group(2)) else None
+
+
+def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: dt.date,
+                    git_run=None) -> tuple[bool, str]:
+    """(ok, message). Refuses a `fleet-v*` tag whose range has backend changes in no CalVer.
+
+    The range is the previous fleet tag to `ref`. The newest backend-touching commit in it must
+    be contained by some published CalVer tag; if not, the refusal names the CalVer to publish
+    first, so the fix is in the message. Which CalVer that is depends on the stamp AT `ref`:
+
+    - stamped but not yet tagged (the state between the stamp PR merging and `publish`, the one
+      the 2026-12-13 fleet tag raced): that version, and the fix is `publish`.
+    - otherwise the next one, and the fix is stamp, merge, then publish — `publish` refuses a
+      ref that does not carry the version.
+    """
+    run = git_run or git
+    want = parse_fleet_tag(tag)
+    if want is None:
+        return False, f"{tag!r} is not a fleet tag (fleet-vX.Y.Z)"
+    try:
+        carrying, last, rng = carrying_calver(repo, want, ref, git_run=run)
+    except RuntimeError as e:
+        return False, str(e)
+    if not last:
+        return True, f"{tag}: no backend changes in {rng}"
+    if carrying:
+        # GRPH-2526: the fleet must refuse a box below the one that carries its server half.
+        stamped_with = released_with_at(repo, ref, git_run=run)
+        if stamped_with is None:
+            return False, (f"{tag}: {SERVER_COMPAT.as_posix()} at {ref} has no readable "
+                           f"RELEASED_WITH; it must be {carrying} or later")
+        if stamped_with and _calver_key(stamped_with) < _calver_key(carrying):
+            return False, (f"{tag}: RELEASED_WITH is {stamped_with}, older than {carrying}, "
+                           f"the published CalVer that carries this fleet's backend changes "
+                           f"— a box on {stamped_with} would not be refused and would stall. "
+                           f"Run python3 scripts/graphban_release.py fleet-bump "
+                           f"{tag.removeprefix('fleet-v')}, merge it, then tag {tag}")
+        return True, (f"{tag}: backend changes are in published CalVer {carrying}"
+                      + (f"; RELEASED_WITH {stamped_with}" if stamped_with else ""))
+    why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
+           f"CalVer contains.")
+    tags = existing_tags(repo, git_run=run)
+    # `--contains` above only sees tags this clone has. A CalVer that exists on origin and not
+    # here may already carry the change, so naming a new cut would be a guess.
+    local = {normalize_tag(t) for t in
+             (run(repo, "tag", "--list", "20*", check=False).stdout or "").split()}
+    unfetched = sorted(tags - local, key=parse_calver)
+    if unfetched:
+        return False, (f"{why} CalVer {', '.join(unfetched)} is on origin and not in this "
+                       f"clone, so it is unmeasured: git fetch --tags origin, then rerun")
+    # The stamp at `ref`, not cwd: `--ref` and the message must talk about the same commit.
+    stamped = read_stamped_at(repo, ref, git_run=run)
+    if parse_calver(stamped) and stamped not in PLACEHOLDERS and stamped not in tags:
+        return False, (f"{why} {ref} is stamped {stamped}, which is not published. "
+                       f"Publish CalVer {stamped} first "
+                       f"(python3 scripts/graphban_release.py publish {stamped}), then tag {tag}")
+    nxt = next_calver(stamped, today, tags)
+    return False, (f"{why} Publish CalVer {nxt} first: stamp it "
+                   f"(python3 scripts/graphban_release.py stamp {nxt}), merge the stamp, "
+                   f"python3 scripts/graphban_release.py publish {nxt}, then tag {tag}")
+
+
+def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.date,
+                        git_run=None) -> int:
+    ok, msg = check_fleet_tag(repo, tag, ref=ref, today=today, git_run=git_run)
+    if not ok:
+        return _fail(msg)
+    print(msg)
+    return 0
+
+
+#: A package release tag: `fleet-v1.2.3` / `cli-v1.2.3` (the release-*.yml triggers).
+PACKAGE_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)$")
+_BREAKING_RE = re.compile(r"^##\s+Breaking\b[^\n]*\n(?P<body>.*?)(?=^#{1,2}\s|\Z)", re.M | re.S)
+#: Where a package release's notes live: `docs/release-notes/<tag>.md`, read at the tagged
+#: commit (GRPH-2524). A file, not the annotated tag's message: `git tag -a -F notes.md`
+#: strips every line that starts with `#` — measured, it deletes the `## Breaking` heading
+#: this rule looks for — and a file goes through a PR like the change it describes.
+PACKAGE_NOTES_DIR = pathlib.Path("docs/release-notes")
+STABILITY_DOC = "docs/stability.md"
+#: A markdown link whose target is stability.md, or the repo path written out.
+_STABILITY_LINK_RE = re.compile(r"\]\([^)\s]*stability\.md|docs/stability\.md")
+
+
+def parse_package_tag(raw: str) -> tuple[str, tuple[int, int, int]] | None:
+    m = PACKAGE_TAG_RE.fullmatch((raw or "").strip())
+    if not m:
+        return None
+    return m.group(1), (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+
+
+def package_notes_path(tag: str) -> pathlib.Path:
+    return PACKAGE_NOTES_DIR / f"{tag}.md"
+
+
+def read_package_notes(repo: pathlib.Path, tag: str, ref: str, *, git_run=None) -> str | None:
+    """`docs/release-notes/<tag>.md` at `ref`. None when that commit has no such file.
+
+    At the commit, not cwd, for the reason `read_stamped_at` is: the notes a release is held
+    to are the ones that were merged with it, not an edit made beside the tag.
+    """
+    run = git_run or git
+    proc = run(repo, "show", f"{ref}:{package_notes_path(tag).as_posix()}", check=False)
+    return (proc.stdout or "") if proc.returncode == 0 else None
+
+
+def previous_package_tag(repo: pathlib.Path, tag: str, *, git_run=None) -> str | None:
+    """Highest `<package>-v*` tag strictly before `tag`, local or on origin. None: none seen."""
+    parsed = parse_package_tag(tag)
+    if parsed is None:
+        return None
+    package, want = parsed
+    run = git_run or git
+    names = set((run(repo, "tag", "--list", f"{package}-v*", check=False).stdout or "").split())
+    remote = run(repo, "ls-remote", "--tags", "origin", f"{package}-v*", check=False)
+    for line in (remote.stdout or "").splitlines():
+        if "refs/tags/" in line:
+            names.add(line.split("refs/tags/", 1)[1].strip().removesuffix("^{}"))
+    earlier = sorted((p[1], t) for t in names
+                     if (p := parse_package_tag(t)) and p[0] == package and p[1] < want)
+    return earlier[-1][1] if earlier else None
+
+
+def has_breaking_section(notes: str) -> bool:
+    """A `## Breaking` heading with at least one non-blank line before the next heading."""
+    m = _BREAKING_RE.search(notes or "")
+    return bool(m and m.group("body").strip())
+
+
+def check_major_bump(tag: str, previous: str | None,
+                     notes: str | None) -> tuple[bool, str]:
+    """(ok, message). A major bump is held to its release notes (GRPH-2524).
+
+    `notes` is the text of `docs/release-notes/<tag>.md`, or None when there is no such file.
+
+    - Not a major bump over `previous`: passes, notes or not.
+    - A major bump lands on the next `N.0.0` and nowhere else. `0.18.74 -> 2.0.0` is not the
+      1.0 cut and `1.4.2 -> 2.1.0` is not 2.0.0; a version on PyPI can never be reused, so the
+      number is refused before the upload rather than explained after it.
+    - `0.x -> 1.0.0` is the 1.0 cut. It freezes the surface rather than breaking one, so it is
+      held to notes that link docs/stability.md, not to `## Breaking`.
+    - Every later major needs a `## Breaking` section with something in it.
+    - No earlier tag in sight for a 1.x-or-later tag is unmeasured, not a first release.
+    """
+    parsed = parse_package_tag(tag)
+    if parsed is None:
+        return False, f"{tag!r} is not a package tag (fleet-vX.Y.Z or cli-vX.Y.Z)"
+    package, want = parsed
+    path = package_notes_path(tag).as_posix()
+    prev = parse_package_tag(previous or "")
+    if prev is None:
+        if want[0] < 1:
+            return True, f"{tag}: first {package} tag, no major bump to check"
+        return False, (f"{tag}: no earlier {package}-v* tag is visible here or on origin, so "
+                       "whether this is a major bump is unmeasured, not no. Run "
+                       "`git fetch --tags origin` and check again")
+    old = prev[1]
+    if want[0] <= old[0]:
+        return True, f"{tag}: not a major bump over {previous}"
+    nxt = f"{package}-v{old[0] + 1}.0.0"
+    if want != (old[0] + 1, 0, 0):
+        what = "the 1.0 cut" if old[0] < 1 else "the next major"
+        return False, (f"{tag} is a major bump over {previous} but is not {what}, which is "
+                       f"{nxt}. Tag {nxt}, or a {old[0]}.x version if nothing breaks")
+    where = f"its release notes ({path})" if notes is not None else \
+        f"it has no release notes: {path} is not in the tagged commit"
+    if old[0] < 1:
+        if notes is not None and _STABILITY_LINK_RE.search(notes):
+            return True, f"{tag}: the 1.0 cut over {previous}, notes link {STABILITY_DOC}"
+        missing = f"{where} do not link {STABILITY_DOC}" if notes is not None else where
+        return False, (f"{tag} is the 1.0 cut over {previous} and {missing}. Add {path} "
+                       f"with a link to {STABILITY_DOC} (what 1.0 freezes), merge it, then tag")
+    if notes is not None and has_breaking_section(notes):
+        return True, f"{tag}: major bump over {previous}, notes carry ## Breaking"
+    missing = f"{where} have no `## Breaking` section" if notes is not None else where
+    return False, (f"{tag} is a major bump over {previous} and {missing}. Add {path} with a "
+                   f"`## Breaking` section listing each breaking change ({STABILITY_DOC} says "
+                   f"what counts), merge it, then tag — or release a {old[0]}.x version instead")
+
+
+def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
+                         notes_path: str | None = None, git_run=None) -> int:
+    """`notes_path` (a file, or `-` for stdin) is for trying notes before they are merged; the
+    release workflows pass none and are held to the file in the tagged commit."""
+    if notes_path:
+        try:
+            notes: str | None = sys.stdin.read() if notes_path == "-" else \
+                pathlib.Path(notes_path).read_text(encoding="utf-8")
+        except OSError as e:
+            return _fail(f"could not read release notes {notes_path}: {e}")
+    else:
+        notes = read_package_notes(repo, tag, ref, git_run=git_run)
+    ok, msg = check_major_bump(tag, previous_package_tag(repo, tag, git_run=git_run), notes)
+    if not ok:
+        return _fail(msg)
+    print(msg)
+    return 0
+
+
+#: The adapter matrix quotes the fleet version in gbagent's row ("exactly `X.Y.Z`" — gbagent is
+#: pinned to the fleet it ships in), and `fleet/tests/test_adapters.py` fails when the row and
+#: the package disagree. So the bump writes that row too, and only that row.
+FLEET_MATRIX = pathlib.Path("docs/fleet-adapters.md")
+_GBAGENT_ROW_RE = re.compile(r"^\| `gbagent` \|.*$", re.M)
+
+
+def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
+               git_run=None) -> tuple[list[pathlib.Path], str]:
+    """Write fleet `version` and the box CalVer it ships with, in one change (GRPH-2526).
+
+    `fleet/pyproject.toml`, `fleet/uv.lock` and gbagent's row in the adapter matrix take the
+    version; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
+    backend changes — never moving back, so a range with no backend change keeps what the
+    last release required. Raises ValueError, naming why, when no published CalVer carries
+    those changes yet, or when `version` is before the one the tree already carries.
+
+    Every new text is worked out before any file is written: a refusal leaves the tree as it
+    was, never a version in one file and not the next. The same version again is allowed —
+    that is how a stale `RELEASED_WITH` is moved after `check-fleet-tag` refused the tag.
+    """
+    if not _FLEET_VER_RE.fullmatch(version):
+        raise ValueError(f"{version!r} is not a fleet version (X.Y.Z, no prefix)")
+    want = tuple(int(g) for g in version.split("."))
+    before = fleet_version(repo)
+    if _FLEET_VER_RE.fullmatch(before) and want < tuple(int(g) for g in before.split(".")):
+        raise ValueError(f"{version} is before the fleet version in this tree, {before}")
+    try:
+        carrying, last, rng = carrying_calver(repo, want, ref, git_run=git_run)  # type: ignore[arg-type]
+    except RuntimeError as e:
+        raise ValueError(str(e)) from e
+    if last and not carrying:
+        raise ValueError(f"{rng} has backend changes (newest {last[:12]}) that no published "
+                         "CalVer contains: publish that CalVer first, then bump fleet "
+                         f"(check-fleet-tag fleet-v{version} names it)")
+    texts: dict[pathlib.Path, str] = {}
+    for rel, pat, val in ((FLEET_PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"'),
+                          (FLEET_LOCK, _FLEET_LOCK_VER_RE, version)):
+        try:
+            text = (repo / rel).read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
+        text, count = pat.subn(val, text, count=1)
+        if count != 1:
+            raise ValueError(f"{rel.as_posix()} has no graphban-fleet version to write")
+        texts[rel] = text
+    try:
+        compat = (repo / SERVER_COMPAT).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ValueError(f"could not read {SERVER_COMPAT.as_posix()}: {e}") from e
+    current = _RELEASED_WITH_RE.search(compat)
+    if not current or not parse_calver(current.group(2)):
+        raise ValueError(f"{SERVER_COMPAT.as_posix()} has no readable RELEASED_WITH")
+    box = max(current.group(2), carrying or current.group(2), key=_calver_key)
+    texts[SERVER_COMPAT] = _RELEASED_WITH_RE.sub(
+        lambda m: f"{m.group(1)}{box}{m.group(3)}", compat, count=1)
+    said = []
+    if before and before != version and (repo / FLEET_MATRIX).is_file():
+        matrix = (repo / FLEET_MATRIX).read_text(encoding="utf-8")
+        row = _GBAGENT_ROW_RE.search(matrix)
+        if row and before in row.group(0):
+            texts[FLEET_MATRIX] = (matrix[:row.start()] + row.group(0).replace(before, version)
+                                   + matrix[row.end():])
+        else:
+            said.append(f"{FLEET_MATRIX.as_posix()}: gbagent's row does not quote {before}, "
+                        "left as it is — check it by hand")
+    for rel, text in texts.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    why = (f"carries {rng}'s backend changes" if carrying
+           else f"no backend change in {rng}; unchanged")
+    said.insert(0, f"RELEASED_WITH {box} ({why})")
+    return list(texts), "; ".join(said)
+
+
+def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
+    version = normalize_tag(version.strip().removeprefix("fleet-v"))
+    try:
+        written, said = fleet_bump(repo, version, ref=ref, git_run=git_run)
+    except ValueError as e:
+        return _fail(str(e))
+    print(f"graphban-fleet {version}; {said}")
+    for rel in written:
+        print(f"  {rel.as_posix()}")
+    print()
+    print(f"Commit, open a PR, merge to main, then: git tag fleet-v{version} && "
+          f"git push origin fleet-v{version}")
+    return 0
+
+
+# ---- GRPH-2523: `v1-ready` — do the 1.0 exit criteria hold today? ----
+
+#: The quiet period: this many days with no drain stall and no rolled-back or hotfixed release.
+QUIET_DAYS = 14
+#: A release whose package ships a fix in another release within this window counts as
+#: hotfixed (`last_hotfixed_release`).
+HOTFIX_WINDOW_SECONDS = 48 * 3600
+#: Where every gbfleet drain on this machine writes its `until` output (`service.CONFIG_DIR`).
+DRAIN_LOG_DIR = pathlib.Path.home() / ".config" / "gbfleet" / "logs"
+#: The `until` exits that are a pass ending in a stall, and only these two:
+#: `stall` is the watchdog's exit (no progress for the stall window, `until.py`), the exit every
+#: drain took under fleet 0.18.71; `stalled` is a ready item whose delegation stayed refused
+#: (GRPH-1643). The fleet's notice classifier (`gbfleet.drain_outcome._STALLED_REASONS`) also
+#: calls `stuck`, `review-unsigned`, `review-needs-person` and `adapter-dead` a stalled DRAIN,
+#: and those are left out on purpose. They are passes that ran to the end and found nothing
+#: they could move: the work waits on a person, on a reviewer, or on a vendor CLI that is
+#: gone. A PRD parked on its owner writes `stuck` every cycle (7,663 such summaries on the
+#: machine this was written on), so counting them would measure the owner's inbox and no
+#: quiet period could ever be met. The defect they can hide, a review the fleet refused, is
+#: read where it is recorded: the ledger criterion below names a refused review.
+STALL_REASONS = frozenset({"stalled", "stall"})
+#: `loop_silent` is the watchdog's word for a drain loop that stopped writing
+#: (`service._drain_log`).
+STALL_EVENTS = frozenset({"stalled", "loop_silent"})
+#: A summary line may carry when it was written. Today's `until` writes none, so a stall with
+#: no stamp is dated by its log's last write — the latest it can have happened, which can only
+#: make the quiet period shorter, never longer.
+_STAMP_KEYS = ("at", "ts", "time", "ended_at", "finished_at")
+#: The packages whose releases are watched, and the pathspecs for what a release of each
+#: ships. GRPH-P128 takes graphban-fleet and graphban-cli to 1.0; the product keeps its CalVer
+#: and its stamps are not releases of either. Tests are left out: a fix that only touches
+#: tests changes nothing anybody installed.
+PACKAGE_SHIPPED = {"fleet": ("fleet/", ":(exclude)fleet/tests/"),
+                   "cli": ("cli/", ":(exclude)cli/tests/")}
+#: The maintenance line whose fixes count, and what makes one a drain-stopping defect.
+V1_LINE = "GRPH-L1"
+_DRAIN_STOP_RE = re.compile(
+    r"\bstall(?:s|ed|ing)?\b|drain(?:s)?\s+(?:stop|stops|stopped|halt|halted|hang|hung)"
+    r"|stop(?:s|ped)?\s+(?:the\s+|every\s+|a\s+)?drains?"
+    r"|refus\w*\s+(?:the\s+|a\s+)?reviews?|reviews?\s+(?:was\s+|is\s+)?refused", re.I)
+#: What must be on main for the contract check and the release guardrails to be present.
+CONTRACT_TESTS = ("backend/tests/test_mcp_contract_snapshot.py",
+                  "fleet/tests/test_contract_snapshot.py",
+                  "cli/tests/test_contract_snapshot.py")
+GUARDRAIL_RULES = (RULE_ITEMS_DONE, RULE_TAG_FREE, RULE_LOCK)
+FLEET_WORKFLOW = pathlib.Path(".github/workflows/release-fleet.yml")
+#: The check run whose conclusion is main's verdict: `ci.yml`'s aggregate job.
+CI_CHECK_NAME = "ci"
+
+
+class Criterion:
+    """One exit criterion. `met` None is "not measured", which counts as unmet."""
+
+    __slots__ = ("name", "met", "evidence")
+
+    def __init__(self, name: str, met: bool | None, evidence: str):
+        self.name, self.met, self.evidence = name, met, evidence
+
+    def line(self) -> str:
+        if self.met is None:
+            return f"UNMET  {self.name} — not measured: {self.evidence}"
+        return f"{'MET  ' if self.met else 'UNMET'}  {self.name} — {self.evidence}"
+
+
+def _stamp_of(doc: dict) -> float | None:
+    for key in _STAMP_KEYS:
+        val = doc.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+        if isinstance(val, str) and val.strip():
+            try:
+                when = dt.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=dt.timezone.utc)
+            return when.timestamp()
+    return None
+
+
+def _is_stall(doc: dict) -> bool:
+    return (str(doc.get("reason") or "") in STALL_REASONS
+            or str(doc.get("event") or "") in STALL_EVENTS)
+
+
+def last_drain_stall(paths: list[pathlib.Path]) -> tuple[float | None, bool, str]:
+    """(when, dated, where) of the newest stall across `paths`. Raises OSError on any unread
+    log: one log nobody could read is a drain nobody measured.
+
+    `when` None means no log holds a stall. `dated` False means the newest stall carried no
+    stamp and `when` is its log's last write.
+    """
+    best: tuple[float, bool, str] | None = None
+    for path in paths:
+        mtime = path.stat().st_mtime
+        with path.open("rb") as fh:
+            for raw in fh:
+                if b"stall" not in raw and b"loop_silent" not in raw:
+                    continue
+                text = raw.decode("utf-8", "replace").strip()
+                if not text.startswith("{"):
+                    continue
+                try:
+                    doc = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(doc, dict) or not _is_stall(doc):
+                    continue
+                stamp = _stamp_of(doc)
+                found = (stamp, True, path.name) if stamp is not None else (mtime, False,
+                                                                            path.name)
+                if best is None or found[0] > best[0]:
+                    best = found
+    if best is None:
+        return None, True, ""
+    return best
+
+
+def drain_logs(log_dir: pathlib.Path, named: list[pathlib.Path] | None = None
+               ) -> tuple[list[pathlib.Path] | None, str]:
+    """(paths, why). None is "not measured": no log directory, no logs, or a named log missing."""
+    if named:
+        missing = [str(p) for p in named if not p.is_file()]
+        if missing:
+            return None, f"drain log {', '.join(missing)} is missing"
+        return list(named), ""
+    if not log_dir.is_dir():
+        return None, f"no drain log directory at {log_dir}"
+    paths = sorted(p for p in log_dir.glob("*.log") if not p.name.endswith(".err.log"))
+    if not paths:
+        return None, f"no drain logs in {log_dir}"
+    return paths, ""
+
+
+def _days(seconds: float) -> float:
+    return max(0.0, seconds) / 86400
+
+
+def check_drain_stalls(paths: list[pathlib.Path] | None, why: str, *, now: float) -> Criterion:
+    name = f"no drain stall for {QUIET_DAYS} days"
+    if paths is None:
+        return Criterion(name, None, why)
+    try:
+        when, dated, where = last_drain_stall(paths)
+    except OSError as e:
+        return Criterion(name, None, f"a drain log could not be read ({e})")
+    if when is None:
+        return Criterion(name, True, f"no pass ended in a stall in {len(paths)} drain log(s)")
+    days = _days(now - when)
+    stamp = dt.datetime.fromtimestamp(when, dt.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    how = "" if dated else " (undated stall; its log's last write, the latest it can be)"
+    return Criterion(name, days >= QUIET_DAYS,
+                     f"{days:.1f} days since the last stall, in {where} at {stamp}{how}; "
+                     f"target {QUIET_DAYS}")
+
+
+def package_release_tags(repo: pathlib.Path, *, git_run=None
+                         ) -> dict[str, list[tuple[tuple[int, int, int], str, float]]]:
+    """{package: [(version, tag, tagged_at)], lowest version first}. Raises RuntimeError.
+
+    `tagged_at` is when the tag was made (an annotated tag's own date), which is when the
+    release went out, not when its bump commit landed.
+    """
+    run = git_run or git
+    tags = run(repo, "for-each-ref", "--format=%(refname:short)\t%(creatordate:unix)",
+               "refs/tags", check=False)
+    if tags.returncode != 0:
+        raise RuntimeError("could not list release tags")
+    found: dict[str, list[tuple[tuple[int, int, int], str, float]]] = {}
+    for line in (tags.stdout or "").splitlines():
+        name, _, when = line.partition("\t")
+        parsed = parse_package_tag(name.strip())
+        if parsed and when.strip().isdigit():
+            found.setdefault(parsed[0], []).append((parsed[1], name.strip(), float(when)))
+    if not found:
+        raise RuntimeError("no fleet-v* or cli-v* release tags in this clone "
+                           "(git fetch --tags origin)")
+    for rels in found.values():
+        rels.sort()
+    return found
+
+
+def last_hotfixed_release(repo: pathlib.Path, *, kinds=server_kinds, git_run=None
+                          ) -> tuple[dict | None, int, int]:
+    """(newest hotfixed release | None, releases seen, pairs read).
+
+    A package release is hotfixed when the next release of the same package is tagged within
+    `HOTFIX_WINDOW_SECONDS` of it and the landings between the two tags that changed what
+    the package ships include an item whose ledger kind is `fix`. That is read from what this
+    repository writes: landings here are squashes titled `GRPH-N: …`, so no subject says
+    "hotfix" or "revert", and the kind is the ledger's.
+
+    A rollback by hand (`uv tool install graphban-fleet==<older>`) writes nothing here. What
+    it leaves is the fix release that follows, and that is how it is seen: fleet 0.18.71 was
+    rolled back to 0.18.70 and reads as hotfixed by 0.18.72, which landed GRPH-2498 a day
+    later. A rolled-back release whose fix takes longer than the window to ship is not seen
+    by this criterion; the stall it caused and its open fix are, by the other two.
+
+    The hit is {tag, at, by, by_at, fix, title}. Pairs are read newest release first and the
+    read stops at the first hit, so a quiet history costs no ledger reads past it.
+
+    Raises RuntimeError when the tags or a range cannot be read, or when a pair has no fix
+    but lands a change whose kind nobody can read (it names no item, or the ledger has no
+    such item): unknown is not "not a fix". Raises KindsUnreadable when the ledger is.
+    """
+    run = git_run or git
+    by_package = package_release_tags(repo, git_run=run)
+    pairs = []
+    for package, rels in by_package.items():
+        for (_, tag, at), (_, later, later_at) in zip(rels, rels[1:]):
+            if later_at - at <= HOTFIX_WINDOW_SECONDS:
+                pairs.append((at, package, tag, later, later_at))
+    pairs.sort(reverse=True)
+    seen = sum(len(rels) for rels in by_package.values())
+    known: dict[str, str] = {}
+    for read, (at, package, tag, later, later_at) in enumerate(pairs, 1):
+        landings = list_landings(repo, tag, later, git_run=run,
+                                 paths=PACKAGE_SHIPPED[package])
+        if landings is None:
+            raise RuntimeError(f"could not list the changes in {tag}..{later}")
+        titled = [(sha, title, item_ids(title)) for sha, _pr, title in landings]
+        wanted = [i for _, _, ids in titled for i in ids if i not in known]
+        if wanted:
+            known.update(kinds(list(dict.fromkeys(wanted))))
+        unread = ""
+        for sha, title, ids in titled:
+            fixes = [i for i in ids if known.get(i) == "fix"]
+            if fixes:
+                return ({"tag": tag, "at": at, "by": later, "by_at": later_at,
+                         "fix": fixes[0], "title": title}, seen, read)
+            absent = [i for i in ids if not known.get(i)]
+            if absent:
+                unread = unread or f"{absent[0]}, which the ledger has no kind for"
+            elif not ids and not package_releases(repo, sha, git_run=run):
+                unread = unread or f"{title[:80]!r}, which names no item"
+        if unread:
+            raise RuntimeError(f"{tag}..{later} lands {unread}, so whether {later} is a "
+                               "hotfix cannot be read")
+    return None, seen, len(pairs)
+
+
+def check_releases(repo: pathlib.Path, *, now: float, kinds=server_kinds,
+                   git_run=None) -> Criterion:
+    name = f"no rolled-back or hotfixed release for {QUIET_DAYS} days"
+    try:
+        hit, seen, read = last_hotfixed_release(repo, kinds=kinds, git_run=git_run)
+    except RuntimeError as e:
+        return Criterion(name, None, str(e))
+    except KindsUnreadable as e:
+        return Criterion(name, None, f"the ledger's item kinds could not be read ({e})")
+    hours = HOTFIX_WINDOW_SECONDS // 3600
+    if hit is None:
+        return Criterion(name, True,
+                         f"none of {seen} fleet and cli release(s) was followed within {hours} "
+                         f"hours by a release of the same package that lands a fix "
+                         f"({read} such pair(s) read)")
+    days = _days(now - hit["at"])
+    after = max(0.0, hit["by_at"] - hit["at"]) / 3600
+    what = re.sub(rf"^{re.escape(hit['fix'])}\b[^:]*:\s*", "", hit["title"])
+    what = what if len(what) <= 110 else what[:109].rstrip() + "…"
+    return Criterion(name, days >= QUIET_DAYS,
+                     f"{days:.1f} days since {hit['tag']}, hotfixed {after:.1f} hours later by "
+                     f"{hit['by']}, which lands fix {hit['fix']} ({what}); target {QUIET_DAYS}")
+
+
+def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30):
+    url, key = config()
+    if not url:
+        raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
+    if not key:
+        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+    base = url[:-4] if url.endswith("/api") else url
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": tool, "arguments": arguments}}).encode()
+    req = urllib.request.Request(f"{base}/api/mcp", data=body, method="POST",
+                                 headers={"X-API-Key": key, "Accept": "application/json",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            got = json.loads(r.read() or b"{}")
+        result = got["result"]
+        if result.get("isError"):
+            raise KindsUnreadable(f"{tool} refused: {result['content'][0]['text'][:200]}")
+        return json.loads(result["content"][0]["text"])
+    except urllib.error.HTTPError as e:
+        raise KindsUnreadable(f"{base} answered {e.code} for {tool}") from e
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        raise KindsUnreadable(f"{base} did not answer {tool} readably: {e}") from e
+
+
+_OPEN_STATUSES = ("backlog", "next", "in_progress", "review", "blocked")
+
+
+def ledger_line_fixes(line: str, *, project: str = "", call=_mcp_call) -> list[dict]:
+    """Open fix items on `line`: [{id, title, found_during}]. Raises KindsUnreadable.
+
+    `found_during` is the text that says where it was found: the item's found-during link
+    and every description line that says "found".
+    """
+    scope = {"project_id": project} if project else {}
+    rows: list[dict] = []
+    for status in _OPEN_STATUSES:
+        offset = 0
+        while True:
+            page = call("search_items", {"query": "", "status": status, "fields": "full",
+                                         "limit": 100, "offset": offset, **scope})
+            got = page.get("results") or []
+            rows += [r for r in got if r.get("line_id") == line and r.get("kind") == "fix"]
+            if not page.get("has_more") or not got:
+                break
+            offset += len(got)
+    out = []
+    for row in rows:
+        detail = call("get_item_details", {"id": row["id"]})
+        found = [str(ln.get("b") or "") + " " + str(ln.get("reason") or "")
+                 for ln in (detail.get("links") or [])
+                 if ln.get("type") == "found_during" and ln.get("a") == row["id"]]
+        found += [ln for ln in str(detail.get("description") or "").splitlines()
+                  if re.search(r"\bfound\b", ln, re.I)]
+        out.append({"id": row["id"], "title": str(row.get("title") or ""),
+                    "found_during": "\n".join(found)})
+    return out
+
+
+def check_line_fixes(*, line: str = V1_LINE, project: str = "", fixes=None) -> Criterion:
+    name = f"no open {line} fix names a drain stop, stall or refused review"
+    try:
+        rows = fixes(line) if fixes else ledger_line_fixes(line, project=project)
+    except KindsUnreadable as e:
+        return Criterion(name, None, f"the ledger could not be read ({e})")
+    hits = [r["id"] for r in rows
+            if _DRAIN_STOP_RE.search(r.get("title") or "")
+            or _DRAIN_STOP_RE.search(r.get("found_during") or "")]
+    if hits:
+        return Criterion(name, False, f"{len(hits)} open: {', '.join(hits)}; target 0")
+    return Criterion(name, True, f"0 of {len(rows)} open {line} fix(es); target 0")
+
+
+def main_check_conclusion(sha: str, *, gh_run=None) -> str:
+    """`ci`'s conclusion on `sha` from GitHub, or raises RuntimeError when unreadable."""
+    proc = (gh_run or gh)(["api", f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs"
+                                  f"?check_name={CI_CHECK_NAME}", "--jq",
+                           "[.check_runs[] | {status, conclusion}]"])
+    runs = _gh_json(proc)
+    if not isinstance(runs, list):
+        raise RuntimeError(f"gh could not read the {CI_CHECK_NAME!r} check on {sha[:12]}")
+    if not runs:
+        raise RuntimeError(f"no {CI_CHECK_NAME!r} check has run on {sha[:12]}")
+    run = runs[0]
+    if run.get("status") != "completed":
+        return str(run.get("status") or "pending")
+    return str(run.get("conclusion") or "")
+
+
+def check_contract_and_guardrails(repo: pathlib.Path, ref: str, *, git_run=None,
+                                  conclusion=main_check_conclusion) -> Criterion:
+    name = "contract check and release guardrails present and green on main"
+    run = git_run or git
+    resolved = run(repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
+    if resolved.returncode != 0 or not (resolved.stdout or "").strip():
+        return Criterion(name, None, f"could not resolve {ref}")
+    sha = resolved.stdout.strip()
+    absent = [p for p in CONTRACT_TESTS
+              if run(repo, "cat-file", "-e", f"{sha}:{p}", check=False).returncode != 0]
+    rules, where = release_rules(repo, sha, git_run=run)
+    if rules is None:
+        return Criterion(name, None, f"release rules unreadable — {where}")
+    off = [r for r in GUARDRAIL_RULES if not rules[r]]
+    wf = run(repo, "show", f"{sha}:{FLEET_WORKFLOW.as_posix()}", check=False)
+    if wf.returncode != 0 or "check-fleet-tag" not in (wf.stdout or ""):
+        absent.append(f"check-fleet-tag in {FLEET_WORKFLOW.as_posix()}")
+    if absent or off:
+        said = [f"missing {', '.join(absent)}"] if absent else []
+        said += [f"off: {', '.join(off)}"] if off else []
+        return Criterion(name, False, f"at {sha[:12]}: " + "; ".join(said))
+    try:
+        verdict = conclusion(sha)
+    except RuntimeError as e:
+        return Criterion(name, None, f"present at {sha[:12]}, but {e}")
+    return Criterion(name, verdict == "success",
+                     f"present at {sha[:12]}; {CI_CHECK_NAME} is {verdict or 'unknown'}")
+
+
+def v1_ready(repo: pathlib.Path, *, ref: str, now: float, log_dir: pathlib.Path = DRAIN_LOG_DIR,
+             named_logs: list[pathlib.Path] | None = None, line: str = V1_LINE,
+             project: str = "", git_run=None, fixes=None, kinds=server_kinds,
+             conclusion=main_check_conclusion) -> list[Criterion]:
+    """Every exit criterion, computed fresh from the logs and the ledger as they stand."""
+    paths, why = drain_logs(log_dir, named_logs)
+    return [
+        check_drain_stalls(paths, why, now=now),
+        check_releases(repo, now=now, kinds=kinds, git_run=git_run),
+        check_line_fixes(line=line, project=project, fixes=fixes),
+        check_contract_and_guardrails(repo, ref, git_run=git_run, conclusion=conclusion),
+    ]
+
+
+def cmd_v1_ready(repo: pathlib.Path, *, ref: str, fetch: bool, now: float, **kw) -> int:
+    run = kw.get("git_run") or git
+    if fetch:
+        fetched = run(repo, "fetch", "--tags", "origin", "main", check=False)
+        if fetched.returncode != 0:
+            print("v1-ready: could not fetch origin — reading the local clone as it stands",
+                  file=sys.stderr)
+    criteria = v1_ready(repo, ref=ref, now=now, **kw)
+    for c in criteria:
+        print(c.line())
+    unmet = [c for c in criteria if c.met is not True]
+    print()
+    if unmet:
+        print(f"not ready: {len(unmet)} of {len(criteria)} criteria unmet")
+        return 1
+    print(f"ready: all {len(criteria)} criteria met")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Stamp / publish a Graphban CalVer cut. Does not apply.")
@@ -824,6 +1853,35 @@ def main(argv: list[str] | None = None) -> int:
     p_notes.add_argument("version", nargs="?", default="")
     p_notes.add_argument("--ref", default="origin/main")
     p_notes.add_argument("--no-fetch", action="store_true")
+
+    p_fleet = sub.add_parser("check-fleet-tag",
+                             help="refuse a fleet-v* tag whose backend changes are in no CalVer")
+    p_fleet.add_argument("tag")
+    p_fleet.add_argument("--ref", default="HEAD")
+
+    p_major = sub.add_parser(
+        "check-major-bump",
+        help="refuse a major fleet-v*/cli-v* tag whose release notes do not say what breaks")
+    p_major.add_argument("tag", help="fleet-vX.Y.Z or cli-vX.Y.Z")
+    p_major.add_argument("--ref", default="HEAD",
+                         help="commit whose docs/release-notes/<tag>.md is read (default HEAD)")
+    p_major.add_argument("--notes", default="",
+                         help="read these notes instead (a file, or - for stdin): a dry run "
+                              "before the notes are merged")
+
+    p_fbump = sub.add_parser("fleet-bump",
+                             help="write the fleet version and the box CalVer it ships with")
+    p_fbump.add_argument("version")
+    p_fbump.add_argument("--ref", default="HEAD")
+
+    p_v1 = sub.add_parser("v1-ready",
+                          help="print each 1.0 exit criterion as met or unmet, with evidence")
+    p_v1.add_argument("--ref", default="origin/main")
+    p_v1.add_argument("--no-fetch", action="store_true")
+    p_v1.add_argument("--drain-log", action="append", default=[], type=pathlib.Path,
+                      help="read this drain log instead of every one on the machine")
+    p_v1.add_argument("--line", default=V1_LINE)
+    p_v1.add_argument("--project", default="")
 
     p_pub = sub.add_parser("publish",
                            help="pack + GitHub Release for the stamped ref")
@@ -848,6 +1906,17 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_next(repo, today=today)
     if args.cmd == "stamp":
         return cmd_stamp(repo, args.version or None, today=today)
+    if args.cmd == "check-fleet-tag":
+        return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
+    if args.cmd == "check-major-bump":
+        return cmd_check_major_bump(repo, args.tag, ref=args.ref,
+                                    notes_path=args.notes or None)
+    if args.cmd == "fleet-bump":
+        return cmd_fleet_bump(repo, args.version, ref=args.ref)
+    if args.cmd == "v1-ready":
+        return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
+                            named_logs=args.drain_log or None, line=args.line,
+                            project=args.project)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,

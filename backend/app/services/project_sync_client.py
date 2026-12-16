@@ -15,6 +15,7 @@ not written to the log. Unlink and device-sign-in relink are not calls here; see
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -400,4 +401,306 @@ def _proposals(data: dict | None) -> list[dict] | None:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             return None
         out.append({key: row.get(key) for key in _PROPOSAL_KEYS})
+    return out
+
+
+# ---- spec sync, protocol 2 (GRPH-P129) --------------------------------------------------
+#
+# graphban-control ``docs/spec-sync-contract.md`` (protocol 2, GBC-595). Where GRPH-P129 and
+# that file differ, the file wins. The routes are ``/api/sync/specs*``; every call sends
+# ``X-Spec-Protocol: 2`` and checks the answer for the same header. An answer without it
+# came from a console that predates protocol 2: the result is ``unknown`` with
+# ``served=False`` and reason ``spec_protocol_not_served``, and the caller keeps protocol 1
+# behaviour for that console (contract section 2). The marker is the console's word, so a
+# refusal without it is not read as a protocol 2 refusal either.
+#
+# Hashes (contract section 4): ``base_hash`` names the version pushed, ``parent_hash`` the
+# version the change was made from (``None`` only for a spec the box holds no console
+# version of). A pulled version's ``base_hash`` is the console's and is returned verbatim:
+# nothing here recomputes it, and ``derive_base_hash`` is only for a version the box writes.
+
+SPEC_PROTOCOL = "2"
+SPEC_PROTOCOL_HEADER = "X-Spec-Protocol"
+#: kind -> format (contract section 1).
+SPEC_KINDS = {"prd": "markdown", "intent": "markdown", "strategy": "markdown", "board": "yaml"}
+#: The singleton kinds and the one id each may live under.
+SPEC_SINGLETONS = {"intent": "INTENT", "strategy": "STRATEGY"}
+#: The ``detail`` codes the contract names (section 3). The box branches on these.
+SPEC_REFUSALS = ("stale_base_hash", "unknown_parent", "singleton_exists", "grill_held",
+                 "grill_not_held", "spec_frozen", "purge_in_console")
+SPEC_NOT_SERVED = "spec_protocol_not_served"
+
+#: The version fields a pull row's ``latest`` and the version read carry.
+_SPEC_VERSION_KEYS = ("base_hash", "parent_hash", "title", "body", "body_markdown",
+                      "grill_state", "frozen", "note", "version", "published_at", "source")
+_SPEC_ROW_KEYS = ("doc_id", "prd_id", "kind", "format", "title", "rules", "grill_state",
+                  "grill_applies", "frozen", "grill_hold", "home")
+
+
+@dataclass
+class SpecResult:
+    """One protocol 2 spec call. ``status`` is ``ok``, ``refused`` or ``unknown``.
+
+    ``served`` is whether the answer carried ``X-Spec-Protocol: 2``. On a refusal
+    ``reason`` is the console's ``detail`` and the contract's sibling facts are lifted
+    out: ``current_hash`` (``stale_base_hash``, ``spec_frozen``), ``doc_id``
+    (``singleton_exists``), ``by`` (``grill_held``) and ``field`` (``422``).
+    """
+
+    status: str
+    served: bool = False
+    reason: str | None = None
+    field: str | None = None
+    retry_after: int | None = None
+    current_hash: str | None = None
+    by: dict | None = None
+    doc_id: str | None = None
+    was: str | None = None
+    base_hash: str | None = None
+    stored: bool | None = None
+    renumbered: bool = False
+    specs: list[dict] = dc_field(default_factory=list)
+    revisions: list[dict] = dc_field(default_factory=list)
+    version: dict | None = None
+    recorded: int | None = None
+    held: bool | None = None
+    since: str | None = None
+
+
+def derive_base_hash(body: str, parent_hash: str | None) -> str:
+    """A ``base_hash`` for a version the box writes. ``parent_hash`` is mixed in (contract
+    section 4) so a change that restores earlier text is a new version, not a repeat of the
+    old one. Never used on a pulled version: that hash is the console's."""
+    seed = json.dumps([parent_hash, body], separators=(",", ":")).encode()
+    return hashlib.sha256(seed).hexdigest()[:32]
+
+
+def push_spec(db: Session, *, project: str, doc_id: str, base_hash: str,
+              parent_hash: str | None, body: str, kind: str = "prd", title: str | None = None,
+              grill_state: str | None = None, note: str | None = None,
+              version: str | None = None,
+              transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``POST /api/sync/specs`` (contract section 5).
+
+    ``base_hash`` and ``parent_hash`` are both required keywords: every push names the
+    version pushed and the version it was made from, and ``parent_hash=None`` has to be
+    said, not defaulted. ``ok`` carries ``doc_id``, ``base_hash`` and ``stored``; a clash
+    at link time carries ``renumbered`` and ``was`` (the id pushed), and the box renames its
+    spec to ``doc_id``. Refusals are the contract's ``detail`` codes (``SPEC_REFUSALS``).
+    """
+    if kind not in SPEC_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(SPEC_KINDS)}")
+    if not isinstance(base_hash, str) or not base_hash:
+        raise ValueError("base_hash names the version pushed and is required")
+    payload: dict = {"doc_id": doc_id, "kind": kind, "format": SPEC_KINDS[kind],
+                     "base_hash": base_hash, "parent_hash": parent_hash, "body": body}
+    if title is not None:
+        payload["title"] = title
+    if kind == "prd":
+        payload["grill_state"] = grill_state
+    if note is not None:
+        payload["note"] = note
+    if version:
+        payload["version"] = version
+    result, data = _spec_call(db, "POST", "/api/sync/specs", project=project,
+                              json_body=payload, transport=transport)
+    if result is not None:
+        return result
+    answered, stored = data.get("doc_id"), data.get("stored")
+    answered_hash = data.get("base_hash")
+    if not isinstance(answered, str) or not answered or not isinstance(stored, bool) \
+            or not isinstance(answered_hash, str):
+        return SpecResult(status="unknown", served=True,
+                          reason="the console answered without doc_id, base_hash and stored")
+    renumbered = data.get("renumbered") is True
+    was = data.get("was") if isinstance(data.get("was"), str) else None
+    return SpecResult(status="ok", served=True, doc_id=answered, base_hash=answered_hash,
+                      stored=stored, renumbered=renumbered, was=was)
+
+
+def pull_specs(db: Session, *, project: str,
+               transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``GET /api/sync/specs?project=`` (contract section 7): every spec of every kind.
+
+    Each row keeps the console's fields; ``latest.base_hash`` is the console's hash for
+    that version, returned as served. A body with ``protocol`` other than 2 is ``unknown``.
+    """
+    result, data = _spec_call(db, "GET", "/api/sync/specs", project=project,
+                              params={"project": project}, transport=transport)
+    if result is not None:
+        return result
+    rows, revisions = data.get("specs"), data.get("revisions", [])
+    if data.get("protocol") != int(SPEC_PROTOCOL) or not isinstance(rows, list) \
+            or not isinstance(revisions, list):
+        return SpecResult(status="unknown", served=True,
+                          reason="the console answered without a protocol 2 spec list")
+    specs = []
+    for row in rows:
+        parsed = _spec_row(row)
+        if parsed is None:
+            return SpecResult(status="unknown", served=True,
+                              reason="the console answered a spec row without doc_id and latest")
+        specs.append(parsed)
+    return SpecResult(status="ok", served=True, specs=specs,
+                      revisions=[r for r in revisions if isinstance(r, dict)])
+
+
+def get_spec_version(db: Session, *, project: str, doc_id: str, base_hash: str,
+                     transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``GET /api/sync/specs/version`` — one stored version, or ``refused`` (404) when the
+    console does not hold it."""
+    result, data = _spec_call(db, "GET", "/api/sync/specs/version", project=project,
+                              params={"project": project, "doc_id": doc_id,
+                                      "base_hash": base_hash},
+                              transport=transport)
+    if result is not None:
+        return result
+    version = _spec_version(data, extra=("doc_id", "kind", "format"))
+    if version is None:
+        return SpecResult(status="unknown", served=True,
+                          reason="the console answered without a version")
+    return SpecResult(status="ok", served=True, version=version,
+                      doc_id=version.get("doc_id"), base_hash=version["base_hash"])
+
+
+def report_held_specs(db: Session, *, project: str, specs: list[dict],
+                      transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``POST /api/sync/specs/held`` ``{specs: [{doc_id, base_hash}]}``. Replaces this
+    deployment's report whole; ``ok`` carries ``recorded``."""
+    rows = [{"doc_id": s["doc_id"], "base_hash": s["base_hash"]} for s in specs]
+    result, data = _spec_call(db, "POST", "/api/sync/specs/held", project=project,
+                              json_body={"specs": rows}, transport=transport)
+    if result is not None:
+        return result
+    recorded = data.get("recorded")
+    if not _is_int(recorded):
+        return SpecResult(status="unknown", served=True,
+                          reason="the console answered without a recorded count")
+    return SpecResult(status="ok", served=True, recorded=recorded)
+
+
+def take_grill_hold(db: Session, *, project: str, doc_id: str,
+                    transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``POST /api/sync/specs/grill-hold {doc_id}``. Another holder is ``refused``
+    ``grill_held`` with ``by``."""
+    result, data = _spec_call(db, "POST", "/api/sync/specs/grill-hold", project=project,
+                              json_body={"doc_id": doc_id}, transport=transport)
+    if result is not None:
+        return result
+    return _hold_answer(data, want=True)
+
+
+def release_grill_hold(db: Session, *, project: str, doc_id: str,
+                       transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``DELETE /api/sync/specs/grill-hold?doc_id=``. ``ok`` also when nothing was held."""
+    result, data = _spec_call(db, "DELETE", "/api/sync/specs/grill-hold", project=project,
+                              params={"doc_id": doc_id}, transport=transport)
+    if result is not None:
+        return result
+    return _hold_answer(data, want=False)
+
+
+def allocate_spec_id(db: Session, *, project: str, kind: str,
+                     transport: httpx.BaseTransport | None = None) -> SpecResult:
+    """``POST /api/sync/specs/ids {kind}`` → ``{doc_id}`` (contract section 9)."""
+    if kind not in SPEC_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(SPEC_KINDS)}")
+    result, data = _spec_call(db, "POST", "/api/sync/specs/ids", project=project,
+                              json_body={"kind": kind}, transport=transport)
+    if result is not None:
+        return result
+    answered = data.get("doc_id")
+    if not isinstance(answered, str) or not answered:
+        return SpecResult(status="unknown", served=True,
+                          reason="the console answered without a doc_id")
+    return SpecResult(status="ok", served=True, doc_id=answered)
+
+
+def _hold_answer(data: dict, *, want: bool) -> SpecResult:
+    held = data.get("held")
+    if held is not want or not isinstance(data.get("doc_id"), str):
+        return SpecResult(status="unknown", served=True,
+                          reason="the console answered without the hold")
+    since = data.get("since") if isinstance(data.get("since"), str) else None
+    return SpecResult(status="ok", served=True, doc_id=data["doc_id"], held=held, since=since)
+
+
+def _spec_call(db: Session, method: str, path: str, *, project: str,
+               json_body: dict | None = None, params: dict | None = None,
+               transport: httpx.BaseTransport | None = None,
+               ) -> tuple[SpecResult | None, dict]:
+    """Send one protocol 2 call. ``(result, {})`` is finished; ``(None, body)`` is a 2xx
+    protocol 2 body the caller still has to read."""
+    try:
+        base, auth = _console_auth(db)
+    except NotLinked:
+        _logged(method, path, "unknown")
+        return SpecResult(status="unknown", reason="not_linked"), {}
+    headers = {**auth, SPEC_PROTOCOL_HEADER: SPEC_PROTOCOL, "X-Cloud-Project": project}
+    url = f"{base.rstrip('/')}{path}"
+    try:
+        with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=False) as client:
+            resp = client.request(method, url, headers=headers, params=params, json=json_body)
+    except (httpx.HTTPError, OSError) as e:
+        _logged(method, path, "unknown")
+        return SpecResult(status="unknown",
+                          reason=f"could not reach the console: {type(e).__name__}"), {}
+    code = resp.status_code
+    if code == 429:
+        raw = (resp.headers.get("retry-after") or "").strip()
+        _logged(method, path, "unknown")
+        return SpecResult(status="unknown", reason="rate_limited",
+                          retry_after=int(raw) if raw.isdigit() else None), {}
+    if code >= 500 or code in (408, 425):
+        _logged(method, path, "unknown")
+        return SpecResult(status="unknown", reason=f"the console answered {code}"), {}
+    served = (resp.headers.get(SPEC_PROTOCOL_HEADER) or "").strip() == SPEC_PROTOCOL
+    if not served:
+        _logged(method, path, "unknown")
+        return SpecResult(status="unknown", reason=SPEC_NOT_SERVED), {}
+    data = _object(resp)
+    if 200 <= code < 300:
+        if data is None:
+            _logged(method, path, "unknown")
+            return SpecResult(status="unknown", served=True,
+                              reason="the console answered a body that is not JSON"), {}
+        _logged(method, path, "ok")
+        return None, data
+    _logged(method, path, "refused")
+    return _spec_refusal(data, code), {}
+
+
+def _spec_refusal(data: dict | None, code: int) -> SpecResult:
+    data = data if isinstance(data, dict) else {}
+    detail = data.get("detail")
+    reason = detail if isinstance(detail, str) and detail else f"http_{code}"
+
+    def text(key: str) -> str | None:
+        value = data.get(key)
+        return value if isinstance(value, str) and value else None
+
+    by = data.get("by")
+    if isinstance(by, dict):
+        by = {k: by.get(k) for k in ("deployment_id", "label", "since")}
+    else:
+        by = None
+    return SpecResult(status="refused", served=True, reason=reason, field=text("field"),
+                      current_hash=text("current_hash"), doc_id=text("doc_id"), by=by)
+
+
+def _spec_version(data: object, *, extra: tuple[str, ...] = ()) -> dict | None:
+    if not isinstance(data, dict) or not isinstance(data.get("base_hash"), str) \
+            or not data["base_hash"]:
+        return None
+    return {key: data.get(key) for key in (*extra, *_SPEC_VERSION_KEYS) if key in data}
+
+
+def _spec_row(row: object) -> dict | None:
+    if not isinstance(row, dict) or not isinstance(row.get("doc_id"), str):
+        return None
+    latest = _spec_version(row.get("latest"))
+    if latest is None:
+        return None
+    out = {key: row.get(key) for key in _SPEC_ROW_KEYS}
+    out["latest"] = latest
     return out

@@ -176,6 +176,25 @@ The ledger is the other half: the Live page shows the children registering, clai
 heartbeating. A drain that reports `idle between runs` forever while the backlog is not empty is
 not idle — read `.err.log`, and look at whether the items are actually `next`.
 
+### Check the machine in: `gbfleet doctor` does not
+
+**`gbfleet doctor` does not check the machine in.** It reports the harness surface to the
+server with the planner key, and Settings → Machines stays empty. The machine row is written
+only by `gban doctor` and `gban setup`, which POST `/api/machines/report` as a logged-in
+person. That route refuses the planner key: it is a different credential. To check the box in,
+sign `gban` in as yourself and run either one:
+
+```bash
+gban login --pair            # prints a code; approve it in the browser where you are signed in
+gban doctor                  # or: gban setup
+```
+
+The report lists each harness CLI it finds on PATH (`claude`, `grok`, `codex`, `gbagent`,
+`qwen`). A box with none of them still checks in, with an empty harness list. Outposts is a
+separate signal: a host appears there once a child calls `register_agent`
+(see [`docs/outposts.md`](outposts.md)), and "No host has checked in" means nothing has
+registered yet.
+
 ## 7. Rolling it back
 
 ```bash

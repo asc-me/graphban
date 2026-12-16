@@ -68,6 +68,7 @@ from typing import Callable, TextIO
 from . import client as client_mod
 from . import lock as lock_mod
 from . import service
+from . import worktree
 from .adapters import ADAPTERS
 
 #: Written into a checkout `create` cloned, naming the drain that owns it (grill decision 4).
@@ -206,7 +207,7 @@ def until_args_for(opts: Options, copied: list[str], repo: Path) -> list[str]:
 def _git(cwd: Path, *args: str) -> tuple[int, str]:
     try:
         done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                              timeout=120)
+                              timeout=120, env=worktree.git_env(cwd))
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, str(exc)
     return done.returncode, (done.stdout if done.returncode == 0 else done.stderr).strip()
@@ -1160,8 +1161,10 @@ def _ask_server(repo: Path, verb: str, args: list[str], timeout: float
     GIT_TERMINAL_PROMPT=0, no stdin and no controlling terminal (its own session), so a remote
     that wants credentials fails instead of hanging, and `timeout` kills the WHOLE process
     group (git and its ssh / credential helpers) if it still does."""
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
-           "SSH_ASKPASS_REQUIRE": "never"}
+    # One shared ssh connection for the run, as every supervisor git call (GRPH-2491).
+    env = worktree.git_env(repo, {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+                                  "GCM_INTERACTIVE": "never",
+                                  "SSH_ASKPASS_REQUIRE": "never"})
     posix = os.name != "nt"
     try:
         proc = subprocess.Popen(["git", *args], cwd=repo, env=env,

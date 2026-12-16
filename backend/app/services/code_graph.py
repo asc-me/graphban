@@ -292,8 +292,9 @@ def mark_paths_stale(db: Session, project_id: str, paths: list[str]) -> int:
 
 def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, str]] | None = None) -> int:
     """Delete the outgoing `imports` edges of `srcs`, except the (src, dst) pairs in `keep`
-    (GRPH-2173). Only `imports`: those are derived from a file's content, so they are the
-    producer's to replace. Every other edge type is a hand-made claim and is never touched.
+    (GRPH-2173). Only `imports`, and the `owns` edges naming a file's own symbols
+    (`file -> file::name`, GRPH-2514): those are derived from a file's content, so they are
+    the producer's to replace. Every other edge is a hand-made claim and is never touched.
 
     Edges used to be add-only, so a removed import or a deleted file left its edge in the graph
     for good, and neighbour and impact queries reported dependencies that no longer existed.
@@ -310,6 +311,15 @@ def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, s
         )
     ).all()
     n = 0
+    # GRPH-2514. A file's symbol list, `owns` edges `file -> file::name`, is derived from its
+    # content the same way, so a renamed or deleted function does not stay listed.
+    rows = [*rows, *(e for e in db.scalars(
+        select(CodeEdge).where(
+            CodeEdge.project_id == project_id,
+            CodeEdge.type == "owns",
+            CodeEdge.src.in_(srcs),
+        )
+    ).all() if e.dst.startswith(f"{e.src}::"))]
     for edge in rows:
         if (edge.src, edge.dst) not in keep:
             db.delete(edge)
@@ -440,7 +450,7 @@ def describe_code(
     if replace_imports:
         new_imports = {
             (str(e.get("src", "")).strip(), str(e.get("dst", "")).strip())
-            for e in edges if str(e.get("type", "imports")) == "imports"
+            for e in edges if str(e.get("type", "imports")) in ("imports", "owns")
         }
         drop_imports_from(db, project_id, replace_imports, keep=new_imports)
 

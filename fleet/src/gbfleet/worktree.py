@@ -26,6 +26,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from . import hostos
+
 BRANCH_PREFIX = "gb/"
 
 #: Bound on every git command that can talk to a remote, and on `_git` (push goes
@@ -159,6 +161,118 @@ def _note_git_timeout(args: list[str]) -> None:
     )
 
 
+#: Where the supervisor's shared ssh connections live (GRPH-2491). `None` is
+#: `~/.config/gbfleet/ssh`. A directory too deep for a unix socket path is not used, and
+#: git opens its own connections as before (`_SOCKET_NAME_ROOM`).
+SSH_CONTROL_DIR: Path | None = None
+
+#: How long a shared connection outlives its last git call. Long enough to span the gap
+#: between two drain passes, short enough that a stopped supervisor leaves nothing behind
+#: for long.
+SSH_CONTROL_PERSIST = "300"
+
+#: The longest unix socket path the kernel takes, short of its NUL: `sun_path` is 104
+#: bytes on macOS (108 on Linux; the smaller one is used everywhere).
+_SOCKET_PATH_MAX = 103
+
+#: What ssh puts after the directory: `/`, the 40-character `%C` hash, and the
+#: `.<16 random characters>` it binds the master socket under before renaming it into
+#: place. Leaving the suffix out of the sum lets through a directory whose socket ssh
+#: then refuses ("path too long for Unix domain socket"); ssh carries on without the
+#: shared connection, with that line in every git call's stderr.
+_SOCKET_NAME_ROOM = 1 + 40 + 17
+_ssh_command_cache: dict[str, str | None] = {}
+
+
+def _ssh_url(url: str) -> bool:
+    """True for `ssh://…`, `git+ssh://…` and scp-like `user@host:path`. Not a local path."""
+    url = url.strip()
+    if "://" in url:
+        return url.split("://", 1)[0].lower() in ("ssh", "git+ssh", "ssh+git")
+    if not url or url.startswith(("/", ".", "~")):
+        return False
+    head, colon, _ = url.partition(":")
+    # A Windows drive (`C:\…`) is one letter; an scp host is not.
+    return bool(colon) and "/" not in head and len(head) > 1
+
+
+def shared_ssh_command(cwd: Path | str) -> str | None:
+    """The `GIT_SSH_COMMAND` that shares one ssh connection for `cwd`'s remote, or None.
+
+    GRPH-2491. One cut opened a fresh ssh connection for the slot claim, another for the
+    `ls-remote`, then more for the push and the release; with several drains cutting at
+    once github.com stopped answering new connections ("banner exchange" timeouts). A
+    ControlMaster under the supervisor's state dir lets every git call in the run ride
+    one connection. None — leave git alone — when the user set `GIT_SSH_COMMAND`,
+    `GIT_SSH` or `core.sshCommand` themselves, or the remote is not ssh.
+
+    None on Windows too. A shared connection is a unix-domain socket: Win32-OpenSSH has
+    no ControlMaster, and the ssh bundled with Git for Windows fails or hangs on one. The
+    options there would turn a remote that sometimes times out into one that fails on
+    every claim, read, push and release, so git keeps its own connections as before.
+    """
+    if hostos.WINDOWS:
+        return None
+    if os.environ.get("GIT_SSH_COMMAND") or os.environ.get("GIT_SSH"):
+        return None
+    key = str(cwd)
+    if key in _ssh_command_cache:
+        return _ssh_command_cache[key]
+    command: str | None = None
+    try:
+        configured = subprocess.run(
+            ["git", "config", "--get", "core.sshCommand"], cwd=key,
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        url = subprocess.run(
+            ["git", "ls-remote", "--get-url"], cwd=key,
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        configured, url = "", ""
+    if not configured and _ssh_url(url):
+        command = _control_master_command()
+    _ssh_command_cache[key] = command
+    return command
+
+
+def _control_master_command() -> str | None:
+    import shlex
+
+    if SSH_CONTROL_DIR is not None:
+        directory = Path(SSH_CONTROL_DIR)
+    else:
+        from .service import CONFIG_DIR
+
+        directory = CONFIG_DIR / "ssh"
+    if len(os.fsencode(str(directory))) + _SOCKET_NAME_ROOM > _SOCKET_PATH_MAX:
+        return None
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        return None
+    return (
+        "ssh -o ControlMaster=auto "
+        f"-o ControlPersist={SSH_CONTROL_PERSIST} "
+        f"-o ControlPath={shlex.quote(str(directory / '%C'))}"
+    )
+
+
+def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, str] | None:
+    """The environment for a git call that may talk to `cwd`'s remote.
+
+    `base` (default: this process's environment) with the shared ssh connection added
+    when `shared_ssh_command` gives one. None when there is nothing to add and no `base`,
+    so `subprocess` inherits the environment as it always has.
+    """
+    command = shared_ssh_command(cwd)
+    if command is None:
+        return base
+    env = dict(os.environ if base is None else base)
+    env["GIT_SSH_COMMAND"] = command
+    return env
+
+
 def _bounded_git(args: list[str], cwd: Path | str) -> subprocess.CompletedProcess[str]:
     """Run `args` and return. A timeout is a finished process with code 124, plus a log line.
 
@@ -171,7 +285,7 @@ def _bounded_git(args: list[str], cwd: Path | str) -> subprocess.CompletedProces
     try:
         return subprocess.run(
             args, cwd=str(cwd), capture_output=True, text=True,
-            timeout=GIT_NETWORK_TIMEOUT,
+            timeout=GIT_NETWORK_TIMEOUT, env=git_env(cwd),
         )
     except subprocess.TimeoutExpired:
         _note_git_timeout(args)
@@ -219,6 +333,14 @@ def agent_slug(agent_id: str) -> str:
     return cleaned
 
 
+def wave_prefix(wave: str) -> str:
+    """`gb/<wave>-`: the prefix every `branch_name(wave, ...)` carries."""
+    wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
+    if not wave_part:
+        raise ValueError(f"wave {wave!r} has nothing usable in it")
+    return f"{BRANCH_PREFIX}{wave_part}-"
+
+
 def branch_name(wave: str, agent_id: str) -> str:
     """`gb/<wave>-<agent-short-id>`.
 
@@ -226,10 +348,7 @@ def branch_name(wave: str, agent_id: str) -> str:
     single item, so an item-derived name would stop being true the moment the cluster
     changed underneath it. Deterministic and collision-free by construction.
     """
-    wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
-    if not wave_part:
-        raise ValueError(f"wave {wave!r} has nothing usable in it")
-    return f"{BRANCH_PREFIX}{wave_part}-{agent_slug(agent_id)}"
+    return f"{wave_prefix(wave)}{agent_slug(agent_id)}"
 
 
 @dataclass(frozen=True)
@@ -247,6 +366,9 @@ class Worktree:
     merged_ref_sha: str = ""
     behind_ref: str = ""
     behind_conflicts: list[str] = field(default_factory=list)
+    #: GRPH-2448. Set by `resume_bounced`: the branch's head BEFORE the base was merged in,
+    #: which is where `trunk_seen_at` starts looking for what a session last held.
+    resumed_head: str = ""
 
 
 def branch_exists(repo: Path, branch: str) -> bool:
@@ -259,9 +381,146 @@ def branch_exists(repo: Path, branch: str) -> bool:
     return proc.returncode == 0
 
 
+@dataclass(frozen=True)
+class TakenNames:
+    """The `gb/<wave>-*` names a cut should not walk into (GRPH-2496, GRPH-2498).
+
+    `names` is the SKIP list: every head the remote has under the wave's prefix, and every
+    slot claim (`refs/gbfleet/slots/`) another clone holds and has not yet given up. A
+    name in it is never claimed and never released, so it costs no network call at all.
+    `heads` and `claims` map the names the remote answered for to the refusal text the
+    slot loop records for each. A claim older than `SLOT_CLAIM_TTL` is NOT skipped: it is
+    left to `create`, which takes it over (GRPH-2479), and a claim whose age could not be
+    read is skipped as live. A name missing from `names` is not thereby free: `create`
+    claims it with a compare-and-swap, and that stays the arbiter.
+
+    `read` is False when the remote was asked and did not answer: then `names` holds only
+    what this clone already knows, and `create` asks about each name itself. A failed read
+    is never "nothing is taken". `read_at` is the `time.monotonic()` of a successful read,
+    which `create` uses to decide whether the read still stands in for its own (0: never).
+    """
+
+    names: frozenset[str]
+    heads: dict[str, str] = field(default_factory=dict)
+    read: bool = True
+    claims: dict[str, str] = field(default_factory=dict)
+    read_at: float = 0.0
+
+
+#: How long a successful `taken_wave_names` read stands in for `create`'s own read of the
+#: name it claims (GRPH-2498). The read covered heads AND claims, so a name it showed free
+#: can only have a head by now if another clone claimed, cut, pushed and released it inside
+#: this window. Past it, `create` asks again — one more call, never one per name.
+LISTING_FRESH_SECONDS = 120.0
+
+
+def taken_wave_names(repo: Path | str, wave: str) -> TakenNames:
+    """The `gb/<wave>-*` names already taken, from ONE remote read (GRPH-2496, GRPH-2498).
+
+    One `git ls-remote` with two patterns: the wave's heads and the wave's slot claims.
+    When it succeeds its answer is the whole skip set. When any claims are listed, one
+    `git fetch` of those claims reads their ages, so an abandoned one is left for `create`
+    to take over rather than skipped for good; that fetch failing skips every claim. The
+    clone's remote-tracking heads (`refs/remotes/<remote>/gb/<wave>-*`) are used ONLY when
+    the read fails, as the best this clone knows. They are never pruned, so after a
+    success they would keep skipping a head somebody deleted on the remote.
+
+    A cut used to make a claim push, a per-name read and a release push for every taken
+    name, about 3 s apiece: 260 old `gb/line-N` heads cost one spawn eight minutes and
+    every drain its watchdog.
+    """
+    prefix = wave_prefix(wave)
+    remote = remote_for(repo)
+    if not remote:
+        # No remote: nothing can be taken elsewhere.
+        return TakenNames(frozenset(), read_at=time.monotonic())
+    tracking = _ref_names(repo, f"refs/remotes/{remote}/{prefix}*", f"refs/remotes/{remote}/")
+    slots = f"{SLOT_REF_PREFIX}{prefix}"
+    proc = _bounded_git(
+        ["git", "ls-remote", remote, f"{slots}*", f"refs/heads/{prefix}*"], repo,
+    )
+    if proc.returncode != 0:
+        # Not "nothing taken": `create` asks each name, one at a time, as before.
+        return TakenNames(frozenset(tracking), read=False)
+    read_at = time.monotonic()
+    heads: dict[str, str] = {}
+    claimed: dict[str, str] = {}
+    want = "refs/heads/"
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0], parts[1]
+        if ref.startswith(want + prefix):
+            name = ref[len(want):]
+            heads[name] = (
+                f"{name} exists on {remote} at {sha[:12]}; refusing to cut onto a "
+                "branch the remote already has"
+            )
+        elif ref.startswith(slots):
+            claimed[ref[len(SLOT_REF_PREFIX):]] = sha
+    mine = {name for name in claimed
+            if _git(repo, "rev-parse", "--verify", "--quiet", slot_ref(name),
+                    check=False).strip() == claimed[name]}
+    abandoned = _abandoned_claims(repo, remote,
+                                  {n: s for n, s in claimed.items() if n not in mine})
+    claims = {
+        name: (f"{name} is claimed on {remote} by another clone that has not pushed it "
+               f"yet ({sha[:12]}); taking the next name")
+        for name, sha in claimed.items()
+        if name not in abandoned and name not in mine and name not in heads
+    }
+    # The fresh read is authoritative for heads. Tracking refs are never pruned here
+    # (fetch.prune is off), so a head deleted on the remote would stay skipped forever.
+    # This clone's OWN leftover claim is not skipped: `reserve_remote_name` drops it first.
+    return TakenNames(frozenset(heads) | frozenset(claims), heads=heads, read=True,
+                      claims=claims, read_at=read_at)
+
+
+def _abandoned_claims(repo: Path | str, remote: str, claimed: dict[str, str]) -> set[str]:
+    """The names in `claimed` whose claim is older than `SLOT_CLAIM_TTL`. Never raises.
+
+    One fetch for all of them, stored nowhere but the object database: a claim under
+    `refs/gbfleet/slots/` in this clone means THIS clone wrote it. Anything that could
+    not be read is not abandoned — an unread claim is a live one.
+    """
+    if not claimed:
+        return set()
+    try:
+        refs = [slot_ref(name) for name in sorted(claimed)]
+        if _bounded_git(["git", "fetch", "-q", "--no-tags", "--no-write-fetch-head", remote,
+                         *refs], repo).returncode != 0:
+            return set()
+        out = _git(repo, "log", "--no-walk=unsorted", "--format=%H %ct",
+                   *sorted(set(claimed.values())), check=False)
+    except (OSError, subprocess.SubprocessError, GitError):
+        return set()
+    stamps = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            stamps[parts[0]] = int(parts[1])
+    now = time.time()
+    return {name for name, sha in claimed.items()
+            if sha in stamps and now - stamps[sha] > SLOT_CLAIM_TTL}
+
+
+def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
+    """Branch names of the local refs matching `pattern`, with `strip` removed. Never raises."""
+    out = _git(repo, "for-each-ref", "--format=%(refname)", pattern, check=False)
+    return {ref[len(strip):] for ref in out.splitlines() if ref.startswith(strip)}
+
+
 def create(
-    repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD"
+    repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
+    listed: TakenNames | None = None,
 ) -> Worktree:
+    """Cut `gb/<wave>-<agent_id>` from `base` into `path`, claiming the name first.
+
+    `listed` (GRPH-2498) is the caller's `taken_wave_names` for this wave. When it read the
+    remote successfully, under `LISTING_FRESH_SECONDS` ago, and does not list this name,
+    it stands in for the per-name read after the claim: a cut is then one claim push.
+    """
     branch = branch_name(wave, agent_id)
     if branch_exists(repo, branch):
         raise BranchExists(
@@ -295,13 +554,18 @@ def create(
     # second clone's claim is refused. The claim comes BEFORE the read on purpose. The
     # holder drops it only once its branch is on the remote, so a clone that gets the
     # claim and then reads the heads sees every branch an earlier holder published.
-    reserve_remote_name(repo, branch, base_sha)
     try:
+        reserve_remote_name(repo, branch, base_sha)
         # A name the remote already has is an earlier run's branch (GRPH-1088). Cutting
         # it and pushing later fast-forwards that ref when the old tip is an ancestor —
         # `push_branch` is right to allow that for a branch this process just published,
-        # so the refusal is choosing a different name.
-        named = remote_name(repo, branch)
+        # so the refusal is choosing a different name. A fresh listing that read heads and
+        # claims together already answered this (GRPH-2498): a head published since would
+        # need a claim made, used and dropped inside the window, and our claim just landed.
+        if _listing_answers(listed, branch):
+            named = RemoteName(known=True, exists=False)
+        else:
+            named = _read_remote_name(repo, branch)
         if not named.known:
             raise GitError(
                 f"could not ask {named.remote} whether {branch} already exists "
@@ -314,10 +578,92 @@ def create(
             )
         _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base_sha)
     except BaseException:
-        # Nothing was cut under the name, so nothing holds it.
+        # Nothing was cut under the name, so nothing holds it. A refused claim left no
+        # record in this clone and this makes no network call; a claim whose answer never
+        # arrived did (`reserve_remote_name`), and is dropped if it landed.
         release_remote_name(repo, branch)
         raise
     return Worktree(path=Path(path), branch=branch, repo=Path(repo), base=base_sha)
+
+
+def _listing_answers(listed: TakenNames | None, branch: str) -> bool:
+    """True when `listed` is a successful, fresh read that showed `branch` free."""
+    return (listed is not None and listed.read and listed.read_at > 0
+            and time.monotonic() - listed.read_at <= LISTING_FRESH_SECONDS
+            and branch not in listed.names)
+
+
+#: What ssh prints when a connection never got as far as the remote answering
+#: (GRPH-2491). A banner-exchange timeout is github.com not answering a NEW connection
+#: — not a refusal — and asking again a moment later usually gets an answer.
+_CONNECTION_MARKERS = (
+    "kex_exchange_identification", "banner exchange", "connection timed out",
+    "operation timed out", "connection reset", "connection closed by remote host",
+    "ssh_exchange_identification",
+)
+
+#: Sleeps between attempts at a remote read or claim in `create`: three retries,
+#: growing. A test sets it to zeros.
+REMOTE_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
+
+
+def connection_failed(text: str) -> bool:
+    """True when `text` is ssh failing to reach the remote, never the remote refusing.
+
+    A refusal (`[rejected]`, `already exists`, permission denied) is an answer, and asking
+    again gets the same one; only a connection that was never answered is worth retrying.
+    """
+    low = (text or "").lower()
+    if push_rejected(low) or "permission denied" in low:
+        return False
+    return any(marker in low for marker in _CONNECTION_MARKERS)
+
+
+def _pause(seconds: float) -> None:
+    from . import observe
+
+    observe.touch_loop()
+    time.sleep(seconds)
+
+
+def _note_retry(branch: str, attempt: int, why: str) -> None:
+    from . import observe
+
+    observe.emit("git_remote_retry", branch=branch, attempt=attempt,
+                 detail=f"{branch}: remote did not answer ({why[:160]}); asking again")
+
+
+def _claim_remote_ref(repo: Path | str, remote: str, ref: str, claim: str,
+                      branch: str) -> tuple[bool, str]:
+    """`_create_remote_ref` for a slot claim, pushed again while the connection fails.
+
+    The SAME `claim` commit every time, never a fresh one. A connection that drops after
+    the push was sent (`Connection reset`, `closed by remote host`) can leave the claim
+    on the remote with no answer. Pushing that commit again is answered "up to date" —
+    git sends nothing for a ref that already has the sha, and no other clone can have
+    made this one — so the retry reads the claim as held. A fresh commit there would be
+    refused by this clone's own claim and read as another clone's: the name skipped, and
+    the slot held until `SLOT_CLAIM_TTL` with nobody to drop it. A refusal (`[rejected]`,
+    permission denied) is returned on the first answer.
+    """
+    for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
+        ok, err = _create_remote_ref(repo, remote, ref, claim)
+        if ok or delay is None or not connection_failed(err):
+            return ok, err
+        _note_retry(branch, attempt, err)
+        _pause(delay)
+    return ok, err  # pragma: no cover — the loop always returns
+
+
+def _read_remote_name(repo: Path | str, branch: str) -> RemoteName:
+    """`remote_name`, asked again while the answer is a connection that never got one."""
+    for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
+        named = remote_name(repo, branch)
+        if named.known or delay is None or not connection_failed(named.reason):
+            return named
+        _note_retry(branch, attempt, named.reason)
+        _pause(delay)
+    return named  # pragma: no cover — the loop always returns
 
 
 #: Where a slot name is claimed on the remote before its branch exists there (GRPH-2479).
@@ -425,13 +771,24 @@ def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
     Any other failure raises `GitError`: whether the name is free is unknown, and cutting
     a name that might be taken is the defect this closes. The claim is kept under the
     same ref name in this clone, which is how `release_remote_name` knows it is ours.
+
+    A connection that was never answered is tried again (`_claim_remote_ref`, GRPH-2491).
+    When it is still unanswered after the last try, whether the claim landed is unknown:
+    it is kept in this clone too, so the caller's `release_remote_name` drops it from the
+    remote if it did land, and it raises `GitError` as before. A record still here on the
+    next claim of the name (that release went unanswered as well) is dropped first.
     """
     remote = remote_for(repo)
     if not remote:
         return
     ref = slot_ref(branch)
+    if _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).strip():
+        # This clone's own earlier claim on the name, from a cut whose claim and whose
+        # release both went unanswered. Left on the remote it would refuse the claim
+        # below as if another clone held the name.
+        release_remote_name(repo, branch)
     claim = _claim_commit(repo, branch, sha)
-    ok, err = _create_remote_ref(repo, remote, ref, claim)
+    ok, err = _claim_remote_ref(repo, remote, ref, claim, branch)
     if not ok and push_rejected(err):
         old = _abandoned_claim(repo, remote, branch)
         if old:
@@ -455,6 +812,8 @@ def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
             f"{branch} is claimed on {remote} by another clone that has not pushed it "
             f"yet ({err[:160]}); taking the next name"
         )
+    if connection_failed(err):
+        _git(repo, "update-ref", ref, claim, check=False)
     raise GitError(
         f"could not ask {remote} to claim {branch} ({err}); not cutting a name another "
         "clone might be cutting too"
@@ -1348,6 +1707,101 @@ def item_branch(branch: str, item: str) -> str:
     return f"{branch}{ITEM_BRANCH_SEP}{item}"
 
 
+# ---- a branch per batch item (GRPH-2453, GRPH-P125 Batched hotspots) --------------------------
+#
+# One worker builds several items that share files, one after another, in ONE worktree. The
+# author chose "PR per item, from main": every item has a branch of its own, cut from the
+# trunk, and so a pull request, a CI run and a review of its own. The first item keeps the
+# worktree's branch. Each later one gets `item_branch(<that branch>, <item>)`, cut here before
+# the child starts, and the child switches to it before it builds that item.
+#
+# Cut from the TRUNK and never from the worktree's head. A resumed worktree's head carries the
+# first item's earlier commits, and a branch cut there would put them in the next item's PR,
+# which is the GRPH-948 shape this section exists to avoid. What an earlier item changes
+# reaches a later one through the trunk, once it has merged: the worker merges the trunk into
+# the next item's branch (`seat.batch_step_commands`).
+
+#: How many alternative names `cut_batch_branches` tries when the first is checked out
+#: somewhere else.
+BATCH_NAME_TRIES = 9
+
+
+@dataclass(frozen=True)
+class BatchBranch:
+    """The branch one batch item is built on (GRPH-2453)."""
+
+    item: str
+    branch: str
+    #: The commit the branch stood at when the child was started: the trunk commit it was
+    #: cut from, or the head of a branch that was already there. "" when it could not be read.
+    base: str = ""
+    #: True when this call created the branch. False for the first item (the worktree's own
+    #: branch) and for a branch that already existed, which is never moved.
+    cut: bool = False
+    #: Why no branch could be made for this item, or "". The child is then told to cut it.
+    reason: str = ""
+
+
+def cut_batch_branches(repo: Path | str, branch: str, trunk: str,
+                       items) -> list[BatchBranch]:
+    """A branch for every item of a batch, the first on `branch`, the rest cut from `trunk`.
+
+    `branch` is the worktree's own branch and stays the first item's. `trunk` is a commit
+    (or a ref naming one). Every later item gets `item_branch(branch, item)` at that commit.
+
+    Never moved, never forced. A branch already there under the item's name is that item's
+    earlier work and is kept as it stands; the worker merges the trunk into it before it
+    builds. One that another checkout has checked out cannot be switched to from this
+    worktree, so the next free `<name>-N` is cut instead. A branch git refuses to create is
+    returned with the reason, so the caller can say so and the child can cut it itself.
+    """
+    repo = Path(repo)
+    held = [i for i in dict.fromkeys(items) if i]
+    if not held:
+        return []
+    rows = [BatchBranch(item=held[0], branch=branch, base=_commit_sha(repo, branch))]
+    cut_at = _commit_sha(repo, trunk)
+    for item in held[1:]:
+        want = item_branch(branch, item)
+        if not cut_at:
+            rows.append(BatchBranch(item=item, branch=want,
+                                    reason=f"{trunk or 'the trunk'} names no commit here"))
+            continue
+        row = None
+        names = [want] + [f"{want}-{n}" for n in range(2, BATCH_NAME_TRIES + 1)]
+        for name in names:
+            if not branch_exists(repo, name):
+                try:
+                    _git(repo, "branch", name, cut_at)
+                except GitError as exc:
+                    row = BatchBranch(item=item, branch=name, reason=str(exc)[:200])
+                else:
+                    row = BatchBranch(item=item, branch=name, base=cut_at, cut=True)
+                break
+            if worktree_holding(repo, name) is None:
+                row = BatchBranch(item=item, branch=name, base=_commit_sha(repo, name))
+                break
+        rows.append(row or BatchBranch(
+            item=item, branch=want,
+            reason=f"{want} and {BATCH_NAME_TRIES - 1} names after it are checked out "
+                   "in other worktrees"))
+    return rows
+
+
+def batch_item_on(branch: str, checked_out: str) -> str:
+    """The batch item `checked_out` belongs to, when it was cut off `branch`, else "".
+
+    `gb/w-1--GRPH-8` (or `gb/w-1--GRPH-8-2`) off `gb/w-1` is GRPH-8's. Read from the name
+    because that is the only record: the supervisor knows a batch worker by its first
+    registration, and so by its first item's branch.
+    """
+    prefix = f"{branch}{ITEM_BRANCH_SEP}"
+    if not branch or not (checked_out or "").startswith(prefix):
+        return ""
+    found = _ITEM_ID.match(checked_out[len(prefix):])
+    return f"{found.group(1)}-{found.group(2)}" if found else ""
+
+
 # ---- which item a commit belongs to (GRPH-1407) -----------------------------------------------
 #
 # A bound worker builds its item, moves it to review, and keeps going. When it claimed and built
@@ -1480,8 +1934,28 @@ def reap_held(wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (
     which item is not something the supervisor can know, and guessing is how work is lost.
     Each item resumes from all of it; what it no longer does is share a commit, and so a PR,
     with the others.
+
+    A batch worker's worktree may be on a later item's own branch (GRPH-2453). Then there is
+    one salvage, on that branch and for that item, and `siblings` names it; see below.
     """
     held = [i for i in dict.fromkeys(items) if i]
+    on = _git(wt.path, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+    later = batch_item_on(wt.branch, on)
+    if later:
+        # GRPH-2453. A batch worker stopped while its worktree was on a LATER item's branch.
+        # What is uncommitted there is that item's: the salvage lands on that branch (it is
+        # the one checked out) and names that item, so `choose_resume` and a reader find it
+        # under the right one. `wt.branch`, the first item's, carries no salvage and is
+        # reported as it is; the later item is returned as a sibling for the caller to
+        # publish and receipt. Named for the first item, this was a salvage for one item
+        # sitting on another item's branch, with a receipt pointing at a branch without it.
+        reaped = reap(wt, message=salvage_message(adapter, [later]))
+        if not (reaped.salvage and reaped.salvage.committed):
+            return reaped
+        return replace(
+            reaped, salvage=None, siblings=((later, on),),
+            disposition=(Disposition.CLEAN if reaped.disposition is Disposition.SALVAGED
+                         else reaped.disposition))
     reaped = reap(wt, message=salvage_message(adapter, held[:1]))
     commit = reaped.salvage.commit if reaped.salvage and reaped.salvage.committed else None
     if not commit or len(held) < 2:
@@ -1733,10 +2207,13 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
     # GRPH-1440. A resumed branch carries the AGENTS.md, skills and docs of the day it was
     # cut. Merge the base in before the child starts. Where the merge would conflict, do not
     # attempt it: the child starts on the branch as it stands and is told which files clash.
+    head = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+                check=False).strip()
     conflicts = conflicted_paths(repo, base_sha, branch)
     if conflicts:
         return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
-                        behind_ref=merge_from, behind_conflicts=conflicts)
+                        behind_ref=merge_from, behind_conflicts=conflicts,
+                        resumed_head=head)
     # Anything but a clean merge is git failing to answer, and still must not fall through
     # to a sibling cut from the base.
     proc = subprocess.run(
@@ -1750,7 +2227,7 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
     return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
-                    merged_ref=merge_from, merged_ref_sha=base_sha)
+                    merged_ref=merge_from, merged_ref_sha=base_sha, resumed_head=head)
 
 
 def choose_resume(
@@ -1945,6 +2422,32 @@ def changed_paths(repo: Path | str, old: str, new: str) -> list[str] | None:
     if proc.returncode != 0:
         return None
     return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def trunk_seen_at(repo: Path | str, head: str, trunk: str, when: float) -> str:
+    """The commit of `trunk` that the branch at `head` held at `when`, or "" (GRPH-2448).
+
+    `when` is unix seconds: the last turn of the session that worked on the branch. What
+    that session had of the trunk is the merge base of the trunk and the branch AS IT STOOD
+    THEN, not as it stands now. The drain merges the trunk into a branch before proposing
+    it, after the session's last turn, so today's merge base would hide every file that
+    merge brought in. The branch as it stood then is its newest first-parent commit
+    committed at or before `when`: the session's own commits and merges are older than its
+    last turn, and a merge the drain made afterwards is newer. First-parent, because a trunk
+    commit that such a merge brought in is older than `when` and was still never in the
+    session's tree.
+
+    "" when git cannot answer. `changed_paths(repo, <this>, trunk)` is then what the trunk
+    changed since: a net tree diff, so paths only and no file changed and changed back.
+    """
+    head, trunk = (head or "").strip(), (trunk or "").strip()
+    if not head or not trunk or not when or when <= 0:
+        return ""
+    then = _git(repo, "rev-list", "-1", "--first-parent", f"--before={int(when)}", head,
+                check=False).strip()
+    if not then:
+        return ""
+    return _git(repo, "merge-base", then, trunk, check=False).strip()
 
 
 def shared_with_missed(repo: Path | str, base: str, ref: str, branch: str) -> list[str] | None:

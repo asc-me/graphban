@@ -41,6 +41,22 @@ manifest. Run elsewhere, it ends by naming the next step, `cd <your repo> && gba
 each `.gitignore` line, each `~/.claude.json` / `~/.grok/config.toml` / `~/.codex/config.toml`
 entry, each service and the credential it mints in `.graphban/adopt/<UTC time>/manifest.json`.
 
+Several repositories at once, from the directory that holds them (or from inside one):
+
+```bash
+gban adopt --all             # one plan: a row per git checkout here, in it or beside it — use, unarchive, create or skipped
+gban adopt --all --apply     # adopts each in turn, each with its own manifest in that repo's .graphban/adopt/
+```
+
+Each checkout is resolved as a single `gban adopt` would resolve it (git remote, then
+directory name, then an archived match, else a new project named after the directory). One
+already adopted is listed as skipped; an ambiguous one is refused and named. The server offer,
+the sign-in, the supervisor and the harness bridge happen once for the batch. One checkout
+failing does not stop the others: the summary says how many of how many were adopted, names
+each failure, and exits non-zero. Because each repo has its own manifest, `gban adopt --undo`
+in one repo reverses that repo alone. After a single `gban adopt --apply`, when unadopted
+checkouts sit beside it, the adopt says so and names `gban adopt --all`.
+
 To back out:
 
 ```bash
@@ -54,7 +70,7 @@ or delete, each home entry it would restore or remove, each service it would uni
 credential it would revoke and what happens to the project. Without a terminal it only
 previews; `--undo --apply` (or `--yes`) undoes. A file you changed since the adopt is left
 alone and named, with the hash the adopt wrote and the one it has now. `--undo --delete-project` also
-deletes the server project, after a confirmation. To run Graphban another way — Docker
+archives the server project, after a confirmation; `gban adopt` here again brings it back. To run Graphban another way — Docker
 Compose from a clone, a native service, or a deployment — see [Run it from a clone](#run-it-from-a-clone-docker-compose) below and
 [Native install](native-install.md).
 

@@ -260,6 +260,19 @@ class Adapter:
         """
         return asked == answered
 
+    def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
+        """The line `resolve` raises when `version` is outside `support` (GRPH-2549).
+
+        Overridden where a banner carries more than one version (grok) or where the binary
+        under this adapter's name can turn out to be a different product (cursor-agent), so
+        the refusal names what was printed and what was compared rather than a bare number.
+        `version` is still `parse_version(reported)`: the first dotted run, for every adapter.
+        """
+        return (
+            f"adapter {self.name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
+            f"and this adapter supports {self.support.describe()}. Refusing to spawn."
+        )
+
     def stream_touched(self, text: str) -> list[str]:
         """Paths this vendor's stdout says the run wrote. Default: the stream is silent.
 
@@ -395,6 +408,37 @@ class Adapter:
     ) -> Launch:
         raise NotImplementedError
 
+    #: GRPH-2447 (P125 Warm rework). True when this vendor can continue a session it
+    #: reported: `session_facts` names the id at a child's exit and `resume` turns a fresh
+    #: launch into one that continues it. False means a rework always starts a fresh child.
+    resumes: ClassVar[bool] = False
+
+    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+        """`launch`, changed to continue `session_id` with `cwd` as its working root, or None.
+
+        None is "start fresh", never an error: an adapter with no resume, or a launch whose
+        argv this adapter no longer recognises, falls back to a fresh child, which costs only
+        the warm context. The instruction still arrives the way `launch` delivers it — it is
+        the session's next turn.
+        """
+        return None
+
+    def context_full(self, stdout: str, stderr: str) -> str:
+        """What this vendor's CLI said when its context was full, or "" (GRPH-2447).
+
+        The adapter's OWN signal — an error or exit reason its CLI reports — read here and
+        nowhere else: the drain computes no token heuristic. The base class matches NOTHING,
+        for the reason `account_limit` gives: a guess that fired on the word "context" would
+        throw away sessions that were fine. An adapter with no such signal relies on the
+        resume cap. A non-empty answer makes the next rework a fresh child with the notes.
+
+        GRPH-2450 (part 9): a module that overrides this names the EXACT signature it
+        matches as its `CONTEXT_FULL`, measured off its CLI and pinned by
+        `tests/test_warm_rework_signature.py`. Anything else a failed resume printed is
+        "session gone" (`warm.resume_failed`), which starts a fresh child just the same.
+        """
+        return ""
+
     def exit_meaning(self, code: int) -> str:
         """What a non-zero exit means for THIS vendor.
 
@@ -476,6 +520,42 @@ def session_facts(adapter: str, stdout: str) -> dict:
         return {}
     sid = found.get("session_id")
     return {"session_id": sid.strip()} if isinstance(sid, str) and sid.strip() else {}
+
+
+def supports_resume(adapter: str) -> bool:
+    """Can a rework on this adapter resume the builder's own session? (GRPH-2447)"""
+    impl = ADAPTERS.get(adapter.partition(":")[0]) if adapter else None
+    return impl is not None and bool(getattr(impl, "resumes", False))
+
+
+def resume_launch(adapter: str, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+    """`launch` changed to continue `session_id`, or None to start fresh (GRPH-2447).
+
+    None for an adapter without resume, an empty session id, and an adapter whose `resume`
+    raised: a launch built on a guess would write to nobody's session, or to the wrong one.
+    """
+    if not session_id or not supports_resume(adapter):
+        return None
+    try:
+        return ADAPTERS[adapter.partition(":")[0]].resume(launch, session_id, Path(cwd))
+    except Exception:  # noqa: BLE001 — an adapter that cannot resume starts fresh
+        return None
+
+
+def context_full(adapter: str, stdout: str, stderr: str = "") -> str:
+    """What `adapter`'s CLI said when its context was full, or "" (GRPH-2447).
+
+    "" for an unknown adapter, one with no such signal, and a reader that raised.
+    """
+    impl = ADAPTERS.get(adapter.partition(":")[0]) if adapter else None
+    reader = getattr(impl, "context_full", None) if impl is not None else None
+    if reader is None:
+        return ""
+    try:
+        said = reader(stdout or "", stderr or "")
+    except Exception:  # noqa: BLE001 — a vendor's malformed output is not this process's crash
+        return ""
+    return said.strip() if isinstance(said, str) else ""
 
 
 def result_record(stdout: str) -> dict | None:
@@ -665,11 +745,7 @@ def resolve(
     reported = _run_version(found, adapter.version_argv)
     version = parse_version(reported)
     if not adapter.support.permits(version):
-        raise VersionUnsupported(
-            f"adapter {name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
-            f"and this adapter supports {adapter.support.describe()}. Refusing to spawn.",
-            parsed=version,
-        )
+        raise VersionUnsupported(adapter.version_refusal(found, reported, version), parsed=version)
 
     asked = (tuning or Tuning()).named()
     if unsupported := asked - adapter.tuning:
@@ -866,5 +942,8 @@ __all__ = [
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
     "session_facts",
+    "supports_resume",
+    "resume_launch",
+    "context_full",
     "result_record", "result_record_span", "same_model", "usage_facts",
 ]

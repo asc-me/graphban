@@ -280,11 +280,21 @@ def _require_archive_admin(db: Session, user: User, project_id: str) -> Project:
 
 
 def _require_delete_admin(db: Session, user: User, project_id: str) -> Project:
+    """Permanent delete is an admin's act (GRPH-2500): the project's owner who is not one is
+    refused and pointed at archive, which keeps the id and tag the project's own."""
     authz.require_writable(db, user.id, project_id)  # 404 for another tenant's project
     if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
         raise Refused(403, "deleting a project requires its owner or an admin",
                       rule_id="project.delete_needs_admin")
-    return _load_project(db, project_id)
+    project = _load_project(db, project_id)
+    # A seat on the project is not enough: the deployment's (or org's) admin, too.
+    if not projects_svc.may_delete_permanently(db, user, project):
+        raise Refused(403, "permanently deleting a project is an admin's act: it wipes the data "
+                      "and lets its id and tag be issued again. Archive the project instead — "
+                      "it is reversible and the tag stays its own",
+                      rule_id="project.delete_needs_admin",
+                      hint=f"POST /api/projects/{project_id}/archive, or Settings → Archive")
+    return project
 
 
 @router.post("/{project_id}/archive", response_model=ProjectOut)
@@ -322,9 +332,11 @@ def unarchive_project(project_id: str, db: Session = Depends(get_db),
 @router.delete("/{project_id}")
 def delete_project(project_id: str, db: Session = Depends(get_db),
                    user: User = Depends(get_person)):
-    """Delete a project and everything scoped to it (GRPH-2421): a person's act, for the
-    project's owner or an admin. Not reversible, unlike archive. The event is recorded on no
-    project, since the project it is about is gone.
+    """Permanently delete a project and everything scoped to it (GRPH-2421): a person's act,
+    for an admin only (GRPH-2500) — the project's owner who is not one archives instead. The
+    data is wiped, not reversible unlike archive, and the project's id and tag can be issued
+    again to a new project. The event is recorded on no project, since the project it is about
+    is gone.
 
     `cloud_project_id` is null for a project that was never mapped to a linked console. When it
     is set, the console still holds its copy: the delete is local and does not reach it."""

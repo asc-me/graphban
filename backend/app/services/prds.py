@@ -685,7 +685,110 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     )
 
 
-def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
+class GrillHeld(ValueError):
+    """Another box holds this PRD's grill on the console (`409 grill_held`, GRPH-P129).
+
+    The message names the holder; `by` is the console's `{deployment_id, label, since}`.
+    The box does not retry the hold: the grill does not start and the person can start it
+    again later.
+    """
+
+    def __init__(self, doc_id: str, by: dict | None):
+        self.doc_id, self.by = doc_id, by or {}
+        who = self.by.get("label") or self.by.get("deployment_id") or "another box"
+        since = f" since {self.by['since']}" if self.by.get("since") else ""
+        super().__init__(
+            f"{doc_id}'s grill is held by {who}{since}. It was not started; "
+            "start the grill again once they finish or the hold is released in the console.")
+
+
+def _console_project(db: Session, prd: Prd) -> str | None:
+    """The console project this PRD syncs to, or None when the box does not sync it."""
+    from app.models import SyncProject
+
+    row = db.get(SyncProject, prd.project_id)
+    return (row.cloud_project_id or None) if row is not None else None
+
+
+def take_grill_hold(db: Session, prd: Prd, *, transport=None) -> None:
+    """Take the console's grill hold for a synced PRD before grilling it (GRPH-P129).
+
+    One call, never retried. `409 grill_held` raises `GrillHeld` naming the holder. Any
+    other answer (not linked, console unreachable, protocol 1 console) leaves the grill
+    to run as it does on an unsynced box: a console that cannot be asked cannot hold it.
+    """
+    from app.services import project_sync_client as psc
+
+    project = _console_project(db, prd)
+    if project is None:
+        return
+    result = psc.take_grill_hold(db, project=project, doc_id=prd.id, transport=transport)
+    if result.status == "refused" and result.reason == "grill_held":
+        raise GrillHeld(prd.id, result.by)
+
+
+def release_grill_hold(db: Session, prd: Prd, *, transport=None) -> None:
+    """Release the console hold when the grill completes or the person abandons it.
+    Best effort: a release that cannot be sent is left for the console's owner/admin."""
+    from app.services import project_sync_client as psc
+
+    project = _console_project(db, prd)
+    if project is not None:
+        psc.release_grill_hold(db, project=project, doc_id=prd.id, transport=transport)
+
+
+def grill_hold_lost(row: dict) -> bool:
+    """Did a pulled spec row say this box no longer holds the PRD's grill (GRPH-P129 §8)?
+
+    `grill_hold` is null when nobody holds it (released in the console, or never taken) and
+    names the holder otherwise; `is_you` is whether that is this box. Either way the box
+    takes the hold again (`take_grill_hold`) before it continues the grill. A frozen spec
+    is never "lost": its grill is complete and nobody holds it.
+    """
+    if row.get("grill_applies") is False or row.get("frozen"):
+        return False
+    hold = row.get("grill_hold")
+    return not (isinstance(hold, dict) and hold.get("is_you") is True)
+
+
+def push_grill(db: Session, prd: Prd, *, base_hash: str, parent_hash: str | None, body: str,
+               grill_state: str, title: str | None = None, transport=None):
+    """Push a synced PRD's grill change to the console (GRPH-P129 §8). Returns the
+    `SpecResult`, or None when the PRD does not sync.
+
+    Nothing local is written here, so no refusal can lose the local change: the caller
+    still holds `body` and `grill_state` and may push them again.
+
+    - `409 grill_not_held`: the hold was released (in the console, or never taken). The
+      box takes it again and repeats the same push once. If another box took it in the
+      meantime, `GrillHeld` names that box and nothing is pushed.
+    - `409 grill_held`: another box holds it; `GrillHeld` names it.
+    - `409 spec_frozen`: the grill is complete on the console. The box does not hold a
+      frozen spec's grill, so it does not take the hold; the refusal is returned.
+    - `grill_state: "complete"` from the holder freezes the spec and releases the hold on
+      the console; there is nothing to release here.
+    """
+    from app.services import project_sync_client as psc
+
+    project = _console_project(db, prd)
+    if project is None:
+        return None
+
+    def push():
+        return psc.push_spec(db, project=project, doc_id=prd.id, base_hash=base_hash,
+                             parent_hash=parent_hash, body=body, title=title,
+                             grill_state=grill_state, transport=transport)
+
+    result = push()
+    if result.status == "refused" and result.reason == "grill_not_held":
+        take_grill_hold(db, prd, transport=transport)
+        result = push()
+    if result.status == "refused" and result.reason == "grill_held":
+        raise GrillHeld(prd.id, result.by)
+    return result
+
+
+def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, bool]:
     """The next grill questions. This is the call `grill_prd` makes.
 
     It reads the current interrogation the stream already uses — `grill_history`
@@ -698,7 +801,10 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
         raise ValueError(f"prd not found: {prd_id}")
     # A finished grill is told so, not asked a fresh round (GRPH-2357).
     if completion(db, prd.id)["complete"]:
+        release_grill_hold(db, prd, transport=transport)
         return _GRILL_STOP, False
+    # A synced PRD is grilled by one box at a time; GrillHeld says who has it (GRPH-P129).
+    take_grill_hold(db, prd, transport=transport)
     history = grill_history(db, prd.id, since=grill_window(db, prd.id))
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
@@ -3854,6 +3960,7 @@ def rebaseline_added_sections(db: Session, prd: Prd, body: str | None = None) ->
 
 def request_rebaseline(
     db: Session, prd: Prd, *, reason_type: str, reason: str, requested_by: str,
+    transport=None,
 ) -> Prd:
     """Ask for new frozen intent. Does NOT create a baseline — it re-opens the grill.
 
@@ -3882,6 +3989,10 @@ def request_rebaseline(
         raise PrdClosed("a closed PRD can never be rebaselined; open a successor PRD instead")
     if baseline_of(db, prd.id) is None:
         raise ValueError("this PRD has no baseline to supersede; it has never been approved")
+    # A rebaseline re-opens a frozen PRD's grill, so a synced PRD takes the console's
+    # grill hold first; `GrillHeld` names the box that has it and nothing is changed
+    # (GRPH-P129 §8).
+    take_grill_hold(db, prd, transport=transport)
 
     prd.pending_rebaseline = {
         "reason_type": reason_type,
@@ -6588,9 +6699,165 @@ def _registered_command(program: str, sub: str, dirs: list[str],
     return None
 
 
+#: A bare program, the first word of a command: `gbfleet`, `gban`.
+_PROGRAM_TOKEN = re.compile(r"^[A-Za-z][\w.-]*$")
+
+
+def _program_named_commands(text: str) -> dict[str, str]:
+    """`{command: noun}` for each `program sub` the section also calls by its program alone.
+
+    GRPH-2513, from P127's "Directory-resolved agent config": "The `gbfleet` entry drops
+    `--repo` and `--project`", and its owner fold says "the `gbfleet mcp` entry". The
+    first names the program alone and the second says which of its commands that entry
+    is. A backticked program followed by a noun, and a backticked `program sub` followed
+    by the same noun, are one thing, so the bare phrase is about that command even where
+    each mention, read alone, only says which thing.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    alone: dict[str, set[str]] = {}
+    commands: dict[str, tuple[str, str]] = {}
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = " ".join(span.group(1).split())
+        end = _PHRASE_SENTENCE_END.search(body, span.end())
+        after = _NOUN_AFTER.match(body[span.end():end.start() if end else len(body)])
+        if not after or after.group(1).lower() in _NOT_A_NOUN:
+            continue
+        noun = after.group(1).lower()
+        if _CLI_COMMAND.match(token):
+            commands.setdefault(token.lower(), (token.split()[0].lower(), noun))
+        elif _PROGRAM_TOKEN.match(token) and "." not in token:
+            alone.setdefault(token.lower(), set()).add(noun)
+    return {cmd: noun for cmd, (program, noun) in commands.items()
+            if noun in alone.get(program, ())}
+
+
+#: Extensions of a file a program reads or writes at run time: `supervisor.json`.
+_DATA_FILE_EXT = frozenset({"json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf",
+                            "env", "lock", "csv", "db", "sqlite", "log", "txt", "md"})
+#: An entry saying its file defines a name: "defines `resolve_project`", "def resolve_project".
+_DEFINES_CUE = r"(?:defines?|def|declares?|implements?|provides?)"
+#: A section saying a field changes shape: "A project carries a list of repositories".
+_SHAPE_CHANGE = re.compile(
+    r"\b(?:carr(?:y|ies)|holds?|becomes?|turns?\s+into|changes?\s+(?:to|into)|is\s+now|"
+    r"stores?)\s+(?:a|an)\s+(?:list|array|set|map|table|json)\b"
+    r"|\b(?:renames?|renaming|drops?|widens?|splits?)\s+(?:the\s+)?`",
+    re.IGNORECASE)
+
+
+def _is_model_path(path: str) -> bool:
+    """A file under a `models` directory, or a `models` module: where a model's fields live."""
+    return not _definition_rank(path) and (
+        "models" in _dir_of(path).split("/") or _node_stem(path) == "models")
+
+
+def _data_file_owner(token: str, described: list[tuple[str, str]], edges) -> str:
+    """The one source file the code graph shows reading or writing the file `token`.
+
+    GRPH-2513. P127 names `supervisor.json` twice, and `cli/src/gban/config.py` is the
+    file whose entry says it holds it. The graph has no node for a file a program writes
+    at run time, so the name places nothing on its own. A test that names it is not the
+    owner, and two source files that name it leave the owner unsaid: "" then.
+    """
+    low = token.lower()
+    owners = {p for p, entry in described if not _definition_rank(p) and _whole_token(entry, low)}
+    for e in edges or ():
+        src, dst = getattr(e, "src", "") or "", (getattr(e, "dst", "") or "").lower()
+        if src and not _definition_rank(src) and (dst == low or dst.endswith("/" + low)):
+            owners.add(src.split("::", 1)[0])
+    return next(iter(owners)) if len(owners) == 1 else ""
+
+
+#: A name a section uses as code, not English: `resolve_project`, `repoUrl`, `Project.repo_url`.
+_SYMBOL_NAME = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$")
+
+
+def _is_symbol_name(token: str) -> bool:
+    """Whether `token` reads as a function, class or field name rather than a word or a file."""
+    if not _SYMBOL_NAME.match(token) or _PLAIN_WORD.fullmatch(token):
+        return False
+    tail = token.rsplit(".", 1)[-1]
+    if "." in token and tail.lower() in _DATA_FILE_EXT | _SOURCE_EXT:
+        return False
+    return "_" in tail or any(c.isupper() for c in tail[1:]) or "." in token
+
+
+#: Extensions of a source file: `setup.py` is a file name, never a member `py` of `setup`.
+_SOURCE_EXT = frozenset({"py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "rs", "rb",
+                         "java", "kt", "cs", "php", "sh", "sql", "html", "css"})
+
+
+def _edge_symbols(edges) -> list[tuple[str, str]]:
+    """`(file, name)` for each `file::name` an edge holds at either end (GRPH-2514).
+
+    The code map producer records each Python file's top-level functions and classes, and
+    each class's fields, as `owns` edges `file -> file::name` (`gban codemap`). No symbol
+    node is described for them, so a graph of file nodes still says which file defines
+    `resolve_project` and which holds `Project.repo_url`.
+    """
+    out: list[tuple[str, str]] = []
+    for e in edges or ():
+        for end in (getattr(e, "src", "") or "", getattr(e, "dst", "") or ""):
+            file, sep, name = end.partition("::")
+            if sep and file and name.strip():
+                out.append((file, name.strip()))
+    return out
+
+
+def _migration_tables(described: list[tuple[str, str]], field: str) -> dict[str, str]:
+    """`{table: migration}` for each migration whose entry names `table.field` (GRPH-2514).
+
+    The live graph describes `backend/alembic/versions/0188_project_repo_url.py` as
+    "`projects.repo_url` — the repository a project belongs to": the one place a
+    file-only graph says which table holds `repo_url`.
+    """
+    pattern = re.compile(rf"(?<![\w.])([a-z_][a-z0-9_]*)\.{re.escape(field)}(?![a-z0-9_])")
+    out: dict[str, str] = {}
+    for path, entry in described:
+        if _MIGRATION_PATH.search(path):
+            for match in pattern.finditer(entry):
+                out.setdefault(match.group(1), path)
+    return out
+
+
+def _one_per_package(paths, among=None) -> list[str]:
+    """`paths`, sorted, with a package directory and its own `__init__.py` counted once.
+
+    GRPH-2515. The live graph holds the module node `backend/app/models` beside the file
+    `backend/app/models/__init__.py`: one package, two nodes. Wherever a models-package
+    fallback counts candidates, the directory gives way to its `__init__.py` when `among`
+    (default: `paths` itself) holds one, so a package reads as the file that defines it.
+    """
+    have = set(paths)
+    files = have if among is None else set(among) | have
+    return sorted({f"{p}/__init__.py" if f"{p}/__init__.py" in files else p for p in have})
+
+
+def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
+    """The model file that defines `table`'s model, or "" when the graph cannot say.
+
+    A model file whose entry names the table (`projects`) or its singular (`project`) is
+    it. Otherwise the models package's own module (`models/__init__.py`, `models.py`),
+    when there is exactly one: a model kept in a sibling module (`models/drain.py`) is one
+    whose entry says so.
+    """
+    models = _one_per_package(p for p, _e in described if _is_model_path(p))
+    names = {table, table[:-1] if table.endswith("s") else table}
+    naming = _one_per_package((p for p, entry in described
+                               if _is_model_path(p) and any(_whole_token(entry, n) for n in names)),
+                              among=models)
+    if len(naming) == 1:
+        return naming[0]
+    if naming:
+        return ""
+    package = [p for p in models
+               if p.rsplit("/", 1)[-1] == "__init__.py" or _node_stem(p) == "models"]
+    return package[0] if len(package) == 1 else ""
+
+
 def _resolve_named_things(nodes, text: str, edges=None,
                           creates: dict[str, str] | None = None,
                           qualifiers: dict[str, str] | None = None,
+                          unplaced: list[str] | None = None,
                           ) -> list[tuple[int, str, str, bool]]:
     """`(order, path, evidence, create)` for the names in `text` the graph can place.
 
@@ -6604,6 +6871,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
     `creates`, when given, is filled with `{path: "program sub"}` for each command create,
     so the caller can say which command a created path is for (GRPH-1957).
 
+    `unplaced`, when given, is filled with each function, class or field name nothing in
+    the graph could place (GRPH-2514), so the reply can list it rather than drop it.
+
     GRPH-1980, from P104. A `module.name` resolves to that module's file, preferring the
     services directory (`links.link_endpoints` → `backend/app/services/links.py`), and a
     bare name the PRD qualifies elsewhere (`qualifiers`, from `module_qualifiers`) resolves
@@ -6614,6 +6884,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
     of two same-named files in different trees (`heartbeat`).
     """
     symbols: dict[str, list[str]] = {}
+    members: dict[str, list[str]] = {}
     stems: dict[str, list[str]] = {}
     described: list[tuple[str, str]] = []
     packages: set[str] = set()
@@ -6625,22 +6896,118 @@ def _resolve_named_things(nodes, text: str, edges=None,
             packages.add(path)
         if (getattr(n, "kind", "") or "") == "symbol" and (getattr(n, "name", "") or "").strip():
             symbols.setdefault(n.name.strip().lower(), []).append(path)
+        if (getattr(n, "kind", "") or "") == "symbol":
+            # GRPH-2513. `Project.repo_url`, or a node at `models/__init__.py::Project.repo_url`
+            # with no name: the field `repo_url` is a member of that file.
+            for full in ((getattr(n, "name", "") or "").strip(),
+                         (getattr(n, "path", "") or "").partition("::")[2]):
+                tail = full.rsplit(".", 1)[-1].lower() if full else ""
+                if tail and path not in members.setdefault(tail, []):
+                    members[tail].append(path)
         for key in (_node_stem(path).lower(), path.rsplit("/", 1)[-1].lower()):
             if key:
                 stems.setdefault(key, []).append(path)
         described.append((path, f" {getattr(n, 'name', '') or ''} "
                                 f"{getattr(n, 'summary', '') or ''} ".lower()))
+    # GRPH-2514. The producer's `owns` edges are the graph's symbol list for a file. Kept
+    # apart from the symbol nodes: a node is one an agent described on purpose, and this
+    # list is every public name in the repository, a dozen files' `status` among them.
+    defined: dict[str, list[str]] = {}
+    for file, name in _edge_symbols(edges):
+        low_name = name.lower()
+        if file not in defined.setdefault(low_name, []):
+            defined[low_name].append(file)
+        tail = low_name.rsplit(".", 1)[-1]
+        if "." in low_name and file not in members.setdefault(tail, []):
+            members[tail].append(file)
+    #: Symbol nodes and listed names together, for a name that is never a plain word
+    #: (`cmd_stack`) or one the section ties to its module itself (`delegation.tier`).
+    listed = {name: [*symbols.get(name, []), *defined.get(name, [])]
+              for name in {*symbols, *defined}}
+
+    def defined_in(low: str, plain: bool) -> list[str]:
+        """The files the symbol list says define `low`, when that says where the work goes.
+
+        A plain word is English before it is a name (GRPH-2028): "an item whose `status`
+        is review" asks for no change to any of the files that define a `status`, and "the
+        agent's `heartbeat`" none to the one file that defines `heartbeat`. It places a
+        file only when one source file defines it and the section also names that file's
+        home. `resolve_project` is not a word, so its definer is where the work goes.
+        """
+        files = defined.get(low, [])
+        if not plain:
+            return files
+        source = [p for p in files if not _definition_rank(p)]
+        if len(source) == 1 and _names_home_of(text, source[0], low):
+            return source
+        return []
 
     def best(paths: list[str]) -> str:
         return min(paths, key=lambda p: (_definition_rank(p), len(p), p))
 
     depends: dict[str, set[str]] | None = None
     out: list[tuple[int, str, str, bool]] = []
+    program_named = _program_named_commands(text)
+
+    def model_field(token: str, path: str, why: str) -> None:
+        """Place the model file for a field, and a migration when the section reshapes it."""
+        out.append((0, path, why, False))
+        if not _SHAPE_CHANGE.search(_FENCED_BLOCK.sub(" ", text or "")):
+            return
+        directory = _home_dir(nodes, ("versions", "migrations"), _dir_of(path))
+        if directory.rsplit("/", 1)[-1] == "versions" and "alembic" not in directory:
+            directory = ""
+        if directory:
+            out.append((1, f"{directory}/",
+                        f"create: the section changes the shape of `{token}`, a field of "
+                        f"`{path}`; its migration goes in `{directory}/`", True))
+
     for token, kind in _named_things(text):
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None
-            tier, hits = 0, symbols.get(low, [])
+            if not plain and not listed.get(low):
+                # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
+                # `Project`), or a function an entry says its file defines.
+                fields = sorted({p for p in members.get(low, []) if _is_model_path(p)})
+                if fields:
+                    model_field(token, fields[0],
+                                f"the section names `{token}`, a field of a model this "
+                                "file defines")
+                    continue
+                if "." not in token:
+                    cue = re.compile(rf"\b{_DEFINES_CUE}\s+(?:the\s+|a\s+)?(?:function\s+|"
+                                     rf"helper\s+|method\s+)?`?{re.escape(low)}(?![a-z0-9_])")
+                    definers = sorted({p for p, entry in described
+                                       if not _definition_rank(p) and cue.search(entry)})
+                    if len(definers) == 1:
+                        out.append((0, definers[0],
+                                    f"the section names `{token}`; the code graph's entry "
+                                    "for this file says it defines it", False))
+                        continue
+                    model_files = _one_per_package(
+                        (p for p, entry in described
+                         if _is_model_path(p) and _whole_token(entry, low)),
+                        among=(p for p, _e in described if _is_model_path(p)))
+                    if len(model_files) == 1 and "_" in low:
+                        model_field(token, model_files[0],
+                                    f"the section names `{token}`; the code graph's entry "
+                                    "for this model file names it")
+                        continue
+                    tables = _migration_tables(described, low)
+                    homes = {t: _table_model_file(described, t) for t in tables}
+                    if len(tables) == 1 and all(homes.values()):
+                        # GRPH-2514. A file-only graph: no member node and no model entry
+                        # names the field, but a migration's entry says which table holds
+                        # it (`projects.repo_url`), and the table's model lives here.
+                        (table, migration), = tables.items()
+                        model_field(token, homes[table],
+                                    f"the section names `{token}`; the code graph's entry "
+                                    f"for `{migration}` names `{table}.{low}`, a column of "
+                                    "the model this file defines")
+                        continue
+            tier, hits = 0, symbols.get(low, []) or defined_in(low, plain) or [
+                p for p in members.get(low, []) if not plain]
             if not hits:
                 tier, hits = 1, sorted(set(stems.get(low, [])))
                 if plain and len({_dir_of(p) for p in hits if not _definition_rank(p)}) > 1:
@@ -6651,13 +7018,24 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     # that file lives, its directory or package. A package named by its own
                     # name (`app` for `backend/app`) is that package.
                     hits = [p for p in hits if p in packages or _names_home_of(text, p, low)]
+            if not hits and "." in token \
+                    and token.rsplit(".", 1)[1].lower() in _DATA_FILE_EXT:
+                # GRPH-2513. `supervisor.json` is a file a program writes at run time: the
+                # graph has no node for it, and the one source file whose entry names it
+                # is its owner. Not `supervisor.py` through `_MODULE_SYMBOL`.
+                owner = _data_file_owner(token, described, edges)
+                if owner:
+                    out.append((1, owner, f"the section names `{token}`; the code graph shows "
+                                          "this file, and no other source file, reading or "
+                                          "writing it", False))
+                continue
             if not hits:
                 dotted = _MODULE_SYMBOL.match(token)
                 module = dotted.group(1) if dotted else (qualifiers or {}).get(low, "")
                 path = _module_file(stems, module) if module else ""
                 member = dotted.group(2) if dotted else token
                 if path and _PLAIN_WORD.fullmatch(member) \
-                        and path not in symbols.get(member.lower(), []):
+                        and path not in listed.get(member.lower(), []):
                     # GRPH-2024. `delegation.tier` is a role name, a quoted value: a plain
                     # word after the dot says nothing about the module unless the graph
                     # holds that symbol in it. `links.link_endpoints` is not a plain word.
@@ -6682,6 +7060,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     depends = _dependency_map(edges)
                 found = _definition_of_mention(token, mentioners, depends)
                 if not found:
+                    if unplaced is not None and _is_symbol_name(token) \
+                            and token not in unplaced:
+                        unplaced.append(token)
                     continue
                 path, via = found
                 out.append((2, path, (f"the section names `{token}`; the code graph's entry "
@@ -6699,10 +7080,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
             program, sub = match.group(1), match.group(2)
-            if _passing_mention(text, token):
+            # GRPH-2513. "The `gbfleet` entry drops …" beside "the `gbfleet mcp` entry":
+            # the program-plus-noun phrase is this command's, so it is not a passing one.
+            by_program = program_named.get(token.lower(), "")
+            passing = _passing_mention(text, token)
+            if passing and not by_program:
                 # GRPH-2105. "The `graphban init` operator account" says which account;
                 # it asks for no change to the command.
                 continue
+            also = (f"; the section's `{program}` {by_program} is this command's"
+                    if by_program else "")
             # A product command's subcommand never lives in an editor's or agent
             # harness's dot-directory: `.cursor/plugins/graphban` is a plugin folder.
             dirs = [d for d in _sibling_dirs(nodes, program) if not _is_dot_path(d)]
@@ -6712,16 +7099,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if existing:
                 out.append((3, best(existing),
                             f"the section names the command `{token}`, which this file "
-                            "defines", False))
+                            f"defines{also}", False))
                 continue
-            registered = _registered_command(program, sub, dirs, symbols, described)
+            registered = _registered_command(program, sub, dirs, listed, described)
             if registered:
                 # GRPH-2182. `gban stack map` lives in `stackmap.py`, registered in
                 # `cli.py`: no module is named for the subcommand, and none is missing.
                 # A command the graph says is registered is an edit, never a create.
                 path, how = registered
                 out.append((3, path, f"the section names the command `{token}`, which "
-                                     f"this file {how}", False))
+                                     f"this file {how}{also}", False))
                 continue
             directory = dirs[0]
             # GRPH-2247. `gbfleet bench run` beside an existing `bench/` package is that
@@ -6737,8 +7124,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 said = {"member": "which this module of its package implements",
                         "package": "whose package this is",
                         "module": "which this file defines"}[what]
-                out.append((3, path, f"the section names the command `{token}`, {said}",
+                out.append((3, path, f"the section names the command `{token}`, {said}{also}",
                             False))
+                continue
+            if passing:
+                # Named only through its program: an existing module is placed, never a
+                # create the section did not ask for.
                 continue
             created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
             if creates is not None:
@@ -7303,7 +7694,175 @@ def _graph_for(db: Session, project_id: str):
     return all_nodes, edges
 
 
-def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[dict]:
+def unplaced_names(db: Session, prd: Prd, section: str, body: str) -> list[str]:
+    """The function, class and field names a section uses that the code graph places nowhere.
+
+    GRPH-2514. A section with touchpoints used to report `unresolved_nouns: []` even when
+    one of the names it builds on (`resolve_project`) reached no file: the planner read a
+    clean list and the builder found the function missing from the item's touchpoints.
+    """
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    nodes, _gone = _live_nodes(all_nodes)
+    out: list[str] = []
+    _resolve_named_things(nodes, f"{section}\n{body}", edges, None,
+                          module_qualifiers(getattr(prd, "body", "") or ""), unplaced=out)
+    return out[:_UNRESOLVED_MAX]
+
+
+#: What makes a path the section names one it has to make (GRPH-2529).
+_CREATE_PATH_CUE = re.compile(
+    r"\b(?:new|creates?|creating|introduces?|introducing|adds?|adding)\b", re.IGNORECASE)
+#: Between the cue and the path, these make the path where the new thing GOES or what it
+#: follows ("adds a field to `x.py`", "a new fake against `docs/contract.md`"), so the
+#: path is not the thing being made.
+_CREATE_INTO = re.compile(
+    r"\b(?:to|into|onto|from|against|per|following|matching)\b", re.IGNORECASE)
+#: Said after the path: "`x.py` (new)", "`x.py` is new", "`x.py` does not exist yet".
+_CREATE_AFTER = re.compile(
+    r"^[`'\")\s]*(?:\(new\b|,\s*(?:a\s+)?new\b|is\s+(?:a\s+)?new\b|"
+    r"(?:is|gets)\s+(?:created|added|introduced)\b|does\s+not\s+exist\b)", re.IGNORECASE)
+#: A test file: the build writes the test an acceptance clause names.
+_TEST_FILE = re.compile(
+    r"(?:^|/)(?:tests?/|test_[^/]*$|[^/]*_test\.[^/]+$|[^/]*\.(?:test|spec)\.[^/]+$)")
+#: The reason a named path that is not here is listed as unresolved.
+NOT_IN_REPO = "not in this repository"
+
+# What `gban codemap` never describes (`skipped` in cli/src/gban/codemap.py). The server
+# cannot import the CLI, so the rule is mirrored here and
+# `test_the_mapper_skip_rule_matches_the_cli` holds the two together. A tracked lockfile or
+# image has no node however well its directory is described, so the graph says nothing
+# about whether it exists.
+MAPPER_SKIP_PREFIXES = ("dist-release/",)
+MAPPER_LOCKFILES = frozenset({
+    "uv.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "Cargo.lock", "Gemfile.lock", "bun.lockb", "composer.lock", "go.sum",
+})
+MAPPER_BINARY_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".bmp", ".pdf", ".zip",
+    ".gz", ".tgz", ".tar", ".whl", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3",
+    ".mp4", ".mov", ".wasm", ".so", ".dylib", ".pyc", ".sqlite", ".db", ".bin", ".jar",
+})
+
+
+def _mapper_skips(path: str) -> bool:
+    """Whether `gban codemap` leaves `path` undescribed by its name alone (GRPH-2529)."""
+    name = path.rsplit("/", 1)[-1]
+    suffix = name[name.rfind("."):].lower() if "." in name else ""
+    return (path.startswith(MAPPER_SKIP_PREFIXES) or name in MAPPER_LOCKFILES
+            or suffix in MAPPER_BINARY_SUFFIXES)
+
+
+def _says_to_create(raw: str, path: str) -> bool:
+    """Whether a sentence naming `path` says the section makes it (GRPH-2529).
+
+    Asked only of a path the graph shows is not here (`_not_in_repo`), so a file that
+    exists is never a create. A test file counts: the section names the test its builder
+    writes. Otherwise the sentence has to make the PATH the new thing: "a new
+    `docs/x.md`", "create the migration in `…/0042_x.py`", "`x.py` (new)". "Adds a field
+    to `x.py`" makes the field, and `x.py` is somewhere it goes.
+    """
+    if _TEST_FILE.search(path.rstrip("/")):
+        return True
+    low = raw.lower()
+    needle = path.lower()
+    start = 0
+    while (i := low.find(needle, start)) >= 0:
+        end = i + len(needle)
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(raw, 0, i)]
+        nxt = _PHRASE_SENTENCE_END.search(raw, end)
+        before = raw[ends[-1] if ends else 0:i]
+        after = raw[end:nxt.start() if nxt else len(raw)]
+        cues = list(_CREATE_PATH_CUE.finditer(before))
+        if cues and not _CREATE_INTO.search(before, cues[-1].end()):
+            return True
+        if _CREATE_AFTER.match(after):
+            return True
+        start = end
+    return False
+
+
+def _not_in_repo(token: str, live_files: set[str], walked: set[str], edges) -> bool:
+    """Whether the graph shows a path it does not describe is absent here (GRPH-2529).
+
+    The server holds no checkout, so the graph is its view of the tree. A path counts as
+    absent only when the describe pass walked its directory (a live file sits beside it)
+    and nothing places it: no node at or under it, and no edge to or from it. A directory
+    the graph never described says nothing, so a path in it is still proposed.
+    GRPH-P129 named another repository's `docs/contract.md`; this repo's `docs/` is
+    described and has no such file.
+
+    The graph also says nothing about a path the mapper never describes: a lockfile, a
+    binary (`backend/uv.lock`, `docs/design/**/*.png` are tracked here with no node), or a
+    directory written with its `/`, which may hold only such files. Those are never absent.
+    """
+    if token.endswith("/") or _mapper_skips(token):
+        return False
+    path = token.rstrip("/")
+    if _dir_of(path) not in walked:
+        return False
+    if path in live_files or any(f.startswith(path + "/") for f in live_files):
+        return False
+    for e in edges or []:
+        if path in ((getattr(e, "src", "") or "").split("::", 1)[0],
+                    (getattr(e, "dst", "") or "").split("::", 1)[0]):
+            return False
+    return True
+
+
+def _outright_paths(raw: str, all_nodes, nodes, gone: set[str], edges):
+    """`(outright, creates, absent)` for the repository paths a section writes out.
+
+    `outright` maps each path to its evidence, `creates` is those the section makes, and
+    `absent` the named paths the graph shows are not in this repository and that the
+    section does not make (GRPH-2529), which are left out of `outright`.
+    """
+    roots = _path_roots(all_nodes)
+    known = {_node_file(n).rstrip("/"): _node_file(n) for n in all_nodes if _node_file(n)}
+    absent: list[str] = []
+    outright: dict[str, str] = {}
+    outright_creates: set[str] = set()
+    live_files = {_node_file(n) for n in nodes} - {""}
+    walked = {_dir_of(f) for f in live_files}
+    for token in [*_named_repo_paths(raw, roots, _inner_dirs(all_nodes)),
+                  *_named_root_files(raw, all_nodes)]:
+        path = known.get(token.rstrip("/"), token)
+        if path in outright or _names_as_former(raw, token):
+            continue
+        if path in gone:
+            note = "; the code graph marks it stale"
+        elif token.rstrip("/") not in known:
+            note = "; the code graph does not describe it"
+            # GRPH-2529. Only a path the graph shows is not here is a create or a miss; one
+            # it cannot speak for is proposed as written, `create: false`, as before.
+            if _not_in_repo(token, live_files, walked, edges):
+                if not _says_to_create(raw, token):
+                    # Another repository's file (P129's `docs/contract.md`): an item filed
+                    # with it would reserve a path nobody can edit here.
+                    if token not in absent:
+                        absent.append(token)
+                    continue
+                # A file the section makes has no node yet.
+                outright_creates.add(path)
+                note += "; the section creates it"
+        else:
+            note = ""
+        outright[path] = f"path `{token}` named in the section{note}"
+    return outright, outright_creates, absent
+
+
+def absent_named_paths(db: Session, prd: Prd, section: str, body: str) -> list[str]:
+    """Paths the section names that are not in this repository and that it does not create.
+
+    `propose_touchpoints` leaves these out; decompose lists each under the proposal's
+    `unresolved_nouns` as `NOT_IN_REPO` (GRPH-2529).
+    """
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    nodes, gone = _live_nodes(all_nodes)
+    return _outright_paths(f"{section}\n{body}", all_nodes, nodes, gone, edges)[2]
+
+
+def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
+                        absent: list[str] | None = None) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
 
     A path named only as input to read ("reads `AGENTS.md`") is not a write
@@ -7327,6 +7886,9 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
 
     Each entry carries `create`: True on a path the section has to make, which does not
     exist yet, so a caller that reads only `path` would look for a file that is not there.
+
+    A path the section names that the graph shows is not in this repository, and that the
+    section does not say to create, is not proposed (GRPH-2529); `absent` collects it.
     """
     from app.services import code_graph
 
@@ -7357,21 +7919,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
     # GRPH-2024. A repository path the section backticks is proposed as written, first,
     # whether or not the graph holds a fresh node for it: a subtree-only prune stales every
     # node outside the subtree, and a file the section creates has no node at all. Only a
-    # path the section says something used to live in stays out (GRPH-2012).
-    known = {_node_file(n).rstrip("/"): _node_file(n) for n in all_nodes if _node_file(n)}
-    outright: dict[str, str] = {}
-    for token in [*_named_repo_paths(raw, roots, _inner_dirs(all_nodes)),
-                  *_named_root_files(raw, all_nodes)]:
-        path = known.get(token.rstrip("/"), token)
-        if path in outright or _names_as_former(raw, token):
-            continue
-        if path in gone:
-            note = "; the code graph marks it stale"
-        elif token.rstrip("/") not in known:
-            note = "; the code graph does not describe it"
-        else:
-            note = ""
-        outright[path] = f"path `{token}` named in the section{note}"
+    # path the section says something used to live in stays out (GRPH-2012), and so does
+    # one the graph shows is not in this repository at all (GRPH-2529).
+    outright, outright_creates, missing = _outright_paths(raw, all_nodes, nodes, gone, edges)
+    if absent is not None:
+        absent.extend(m for m in missing if m not in absent)
     named: dict[str, str] = dict(outright)
     for n in nodes:
         path = _node_file(n)
@@ -7391,7 +7943,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
     matched = list(named)
     for path, evidence in named.items():
         if not _shadowed_directory(path, text, matched):
-            add(path, evidence, outright=path in outright)
+            add(path, evidence, create=path in outright_creates, outright=path in outright)
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers):
@@ -8010,7 +8562,36 @@ def _piece_given(piece_text: str, given: list[str]) -> list[str]:
     copy this exists to stop (GRPH-1910). A path the preamble alone names is reported
     in `unassigned_touchpoints` for the caller to place with `_piece_override`.
     """
-    return [t for t in given if _text_names_path(piece_text, t)]
+    return [t for t in given if _text_names_path(_without_touches(piece_text), t)]
+
+
+def _without_touches(text: str) -> str:
+    """`text` minus any `Touches:` line (GRPH-2512).
+
+    The section's `Touches:` line lands in the text of the piece it follows (GRPH-2380),
+    but it is the section's list, not that piece naming those paths: read as the piece's
+    own, the last piece claimed every path on it.
+    """
+    return "\n".join(line for line in (text or "").splitlines()
+                     if not _TOUCHES_LINE.match(line.strip()))
+
+
+def _inherited_blocker(paths: list[str]) -> str:
+    """Why a piece that borrowed its section's paths is filed blocked (GRPH-2512).
+
+    Borrowed paths over-reserve, the safe direction for the collision divvy, but a piece
+    filed with them read exactly like one that resolved its own: GRPH-P127's pieces went
+    to backlog carrying their section's list and nothing said so. The paths are named so
+    whoever clears the blocker confirms them, or replaces them with the piece's own.
+    """
+    return ("touchpoints inherited from the section, not named by this piece: "
+            f"{', '.join(paths)}. Confirm them or set the piece's own `touchpoints`, "
+            "then clear this blocker.")
+
+
+def _inherited_note(paths: list[str]) -> str:
+    """The evidence note a filed piece carries for the paths it borrowed (GRPH-2512)."""
+    return f"decompose: touchpoints inherited from the section: {', '.join(paths)}"
 
 
 #: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
@@ -8210,6 +8791,11 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
         )
         item.blocker = _SPLIT_HOLD
         item.prd_section_hash = section_fingerprint(prd.body or "", section)
+        inherited = sub.get("touchpoints_inherited_paths") or []
+        if inherited:
+            # GRPH-2512. Borrowed paths leave a trace on the item, not only in the reply.
+            item.evidence = items_svc.append_evidence(
+                item.evidence, [{"kind": "note", "detail": _inherited_note(inherited)}])
         made.append((item, sub.get("blocker") or ""))
     if len(made) >= 2:
         first = made[0][0]
@@ -9286,7 +9872,16 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         no_tp = not tps
         if no_tp:
             no_touchpoints.append(p["section"])
-        unplaced_nouns = unresolved_nouns(body) if no_tp else []
+        unplaced_nouns = (unresolved_nouns(body) if no_tp
+                          else unplaced_names(db, prd, p["section"], body))
+        # GRPH-2529. A named path not in this repository is listed with that reason.
+        absent_paths = absent_named_paths(db, prd, p["section"], body)
+        if absent_paths:
+            unplaced_nouns = [
+                *(f"{a} ({NOT_IN_REPO})" for a in absent_paths),
+                *(n for n in unplaced_nouns if n not in absent_paths
+                  and n.rstrip("/") not in {a.rstrip("/") for a in absent_paths}),
+            ][:_UNRESOLVED_MAX]
         blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
         if unplaced_nouns:
             blocker = (f"{blocker}\nthe code graph placed none of: "
@@ -9351,17 +9946,33 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     sub_tps = listed
                 elif given:
                     sub_tps = _piece_given(f"{heading}\n{gbody}", given)
-                    # GRPH-2123. A piece whose text names none of the caller's paths
-                    # inherits the section's list, as it would the inferred one below
-                    # (GRPH-1906). Left empty, passing touchpoints made a piece worse
-                    # than passing none: no touchpoints means no PR.
+                    # GRPH-2510. The caller's list is the SECTION's: a piece names files
+                    # it never lists (P127's `gbfleet mcp` paragraph under a section given
+                    # only cli/ paths), so the piece's own text is proposed on too. Its
+                    # own text only, not the preamble every piece shares, which would hand
+                    # all of them the same paths again (GRPH-1910).
+                    with _phase("touchpoints"):
+                        own_found = [e["path"] for e in propose_touchpoints(
+                            db, prd, f"{p['section']} {heading}", _without_touches(gbody))]
+                    sub_tps = list(dict.fromkeys([*sub_tps, *own_found]))
+                    # GRPH-2123. A piece whose text names none of the caller's paths and
+                    # places nothing of its own inherits the section's list, as it would
+                    # the inferred one below (GRPH-1906). Left empty, passing touchpoints
+                    # made a piece worse than passing none: no touchpoints means no PR.
+                    # GRPH-2512. Only the given paths no sibling names: a path another
+                    # piece named is that piece's, and handing it on too is the copy
+                    # GRPH-1910 stopped. All of them only when siblings named every one.
                     inherited = not sub_tps
                     if inherited:
-                        sub_tps = list(given)
+                        named_elsewhere = {
+                            t for h2, b2 in real if h2 != heading
+                            for t in _piece_given(f"{h2}\n{b2}", given)}
+                        sub_tps = ([t for t in given if t not in named_elsewhere]
+                                   or list(given))
                 else:
                     with _phase("touchpoints"):
                         sub_tps = [e["path"] for e in propose_touchpoints(
-                            db, prd, f"{p['section']} {heading}", piece)]
+                            db, prd, f"{p['section']} {heading}", _without_touches(piece))]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
                     # "nobody knows where this work lands" — the section does. The
@@ -9376,6 +9987,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 drafts.append({"heading": heading, "gbody": gbody, "own": own,
                                "acceptance": own + inline,
                                "tps": sub_tps, "inherited": inherited,
+                               "inherited_tps": list(sub_tps) if inherited else [],
                                # A path of its own: resolved from its text, or typed for
                                # it. Borrowed from the section, or none, is not its own.
                                "own_tp": bool(sub_tps) and not inherited})
@@ -9420,11 +10032,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             split_framing = "\n\n".join(part for part in (preamble, framing) if part)
             for d in kept:
                 heading, gbody, sub_clauses, sub_tps = d["heading"], d["gbody"], d["own"], d["tps"]
-                piece = "\n\n".join(part for part in (split_framing, gbody) if part)
-                claimed_by_pieces.append(list(sub_tps))
+                # GRPH-2512. A borrowed path is not claimed: a given path no piece named is
+                # reported in `unassigned_touchpoints`, whichever piece carries it.
+                claimed_by_pieces.append([t for t in sub_tps if t not in d["inherited_tps"]])
+                inherited_tps = list(d["inherited_tps"])
                 if split_ui:
                     sub_tps = [t for t in sub_tps if not _is_web_touchpoint(t)]
+                    inherited_tps = [t for t in inherited_tps if not _is_web_touchpoint(t)]
                 sub_no_clause = not sub_clauses and not parse_acceptance(gbody)[0]
+                # GRPH-2510. The piece's own text under its own heading, so the body says
+                # which part it is. Framing alone carried a folded piece's `### part 3`
+                # heading on the item titled part 4.
+                own_text = f"### {heading}" + (f"\n{gbody}" if gbody else "")
+                piece = "\n\n".join(part for part in (split_framing, own_text) if part)
                 sub_items.append({
                     "heading": heading,
                     "title": f"Implement: {p['section']} — {heading}",
@@ -9434,6 +10054,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     "acceptance": list(d["acceptance"]),
                     "touchpoints": sub_tps,
                     "touchpoints_inherited": d["inherited"],
+                    # GRPH-2512. The paths it borrowed from its section, filed as an
+                    # evidence note and a blocker naming them. [] for a piece that
+                    # resolved its own.
+                    "touchpoints_inherited_paths": inherited_tps,
                     "description": _compose_task(
                         prd, piece, sub_clauses, context, gate_text, design_text),
                     "blocker": _piece_blocker(
@@ -9495,8 +10119,27 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if sub_items and touches:
             extra = [t for t in touches if not (split_ui and _is_web_touchpoint(t))]
             for sub in sub_items:
+                # GRPH-2512. A `Touches:` path the piece did not have and its own text does
+                # not name is borrowed from the section, as the fallback paths are.
+                if not sub.get("remainder"):
+                    own_text = _without_touches(f"{sub['heading']}\n{sub.get('_gbody') or ''}")
+                    borrowed = [t for t in extra
+                                if t not in sub["touchpoints"]
+                                or t in sub.get("touchpoints_inherited_paths", [])]
+                    borrowed = [t for t in borrowed if not _text_names_path(own_text, t)]
+                    if borrowed:
+                        sub["touchpoints_inherited"] = True
+                        sub["touchpoints_inherited_paths"] = list(dict.fromkeys(
+                            [*sub.get("touchpoints_inherited_paths", []), *borrowed]))
                 sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *extra]))
             claimed_by_pieces = [list(dict.fromkeys([*c, *touches])) for c in claimed_by_pieces]
+        # GRPH-2512. A piece that borrowed paths is filed blocked naming them, so it is
+        # never mistaken for one that resolved its own.
+        for sub in sub_items:
+            if sub.get("touchpoints_inherited_paths") and not sub.get("remainder"):
+                sub["blocker"] = (f"{sub['blocker']}\n"
+                                  f"{_inherited_blocker(sub['touchpoints_inherited_paths'])}"
+                                  ).strip()
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own
@@ -9561,7 +10204,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
             # GRPH-2105. What the section names that the graph placed nowhere, so the
-            # planner can pass `touchpoints`. [] when the section has touchpoints.
+            # planner can pass `touchpoints`. A section with touchpoints lists only the
+            # function, class and field names nothing placed (GRPH-2514).
             "unresolved_nouns": unplaced_nouns,
             # A split refused for having no pieces blocks: nobody can do a wall of text as
             # one child. One refused because its pieces partition nothing is offered whole
@@ -9590,6 +10234,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "supersedes": [it.key for it in resplit.get(p["section"], [])],
             "size": size["size"],
             "sub_items": sub_items,
+            # GRPH-2510. Pieces whose own text placed no path and that borrowed the
+            # section's touchpoints instead, by heading: named, so a split whose parts
+            # all carry the section's list does not read as one proposed per part. Null
+            # when the section was not split; the remainder is not listed (it carries the
+            # section's paths by design).
+            "touchpoints_inherited_pieces": (
+                [s["heading"] for s in sub_items
+                 if s.get("touchpoints_inherited") and not s.get("remainder")]
+                if sub_items else None),
             # Given paths no piece claimed, so the caller can key them to one. Null when
             # the section was not split — nothing was distributed, which is not the same
             # answer as "distributed and nothing was left over".

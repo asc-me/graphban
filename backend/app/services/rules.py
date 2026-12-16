@@ -188,9 +188,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Archiving or unarchiving a project is done by its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "_require_archive_admin"), "code",
          risk="standard"),
-    Rule("project.delete_needs_admin", "build", "Deleting a project needs a project admin",
-         "Deleting a project is done by its owner or an admin, not by any member. An agent API "
-         "key is refused before that, under project.archive_person_only.",
+    Rule("project.delete_needs_admin", "build", "Deleting a project needs an admin",
+         "Permanently deleting a project wipes it and frees its id and tag for reuse, so it is "
+         "an admin's act: the caller holds owner or admin on the project and is an admin of "
+         "the deployment (an org admin when hosted, the box admin on self-host). An owner who "
+         "is not one archives instead. An agent API key is refused before that, under "
+         "project.archive_person_only.",
          "enforced", _src("app/routers/projects.py", "_require_delete_admin"), "code",
          risk="standard"),
     Rule("project.archived_refuses_writes", "build", "An archived project refuses work writes",
@@ -214,6 +217,19 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "link_items, heartbeat) only that PRD's items and never moves an item to another "
          "PRD, and it may not act as an agent registered on another key.",
          "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code",
+         risk="standard"),
+    Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
+         "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
+         "agent, through the same gates as claim_item, or is refused. It never leaves an "
+         "in_progress item with no holder (GRPH-2497).",
+         "enforced", _src("app/services/items.py", "claim_for_in_progress"), "code",
+         risk="standard"),
+    Rule("fleet.touchpoints_respect_held_areas", "build",
+         "A touchpoint add does not take an area another agent holds",
+         "Adding touchpoints to your own claimed item is refused, naming the holder, when a new "
+         "path collides with another agent's live area reservation. The claim stands "
+         "(GRPH-2497).",
+         "enforced", _src("app/services/items.py", "refuse_held_touchpoints"), "code",
          risk="standard"),
     Rule("prd_links.one_org", "plan", "A PRD link joins two PRDs of one organization",
          "A link request to a PRD in another organization, one the caller cannot read, or one "

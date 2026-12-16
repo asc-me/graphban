@@ -347,6 +347,43 @@ def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -
     return python_imports(path, text, roots, known)[0]
 
 
+def python_symbols(text: str) -> list[str]:
+    """The public names a Python file defines: top-level functions and classes, and each
+    class's fields as `Class.field` (GRPH-2514).
+
+    Sent as `owns` edges `file -> file::name`, never as nodes: the server's decompose reads
+    them as the file's symbol list, so `resolve_project` places `cli/src/gban/setup.py` and
+    `repo_url` places the model holding `Project.repo_url`, with nothing extra to embed.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    out: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                or node.name.startswith("_"):
+            continue
+        out.append(node.name)
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for member in node.body:
+            targets = ([member.target] if isinstance(member, ast.AnnAssign)
+                       else member.targets if isinstance(member, ast.Assign) else [])
+            for target in targets:
+                if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                    out.append(f"{node.name}.{target.id}")
+    return list(dict.fromkeys(out))
+
+
+def symbol_edges(path: str, text: str) -> list[dict]:
+    """`owns` edges from `path` to each name it defines; [] for a non-Python file."""
+    if posixpath.splitext(path)[1].lower() != ".py":
+        return []
+    return [{"src": path, "dst": f"{path}::{name}", "type": "owns"}
+            for name in python_symbols(text)]
+
+
 def strip_jsonc(text: str) -> str:
     """JSON with comments and trailing commas (tsconfig) -> JSON."""
     out: list[str] = []
@@ -934,6 +971,7 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
+        edges.extend(symbol_edges(path, text))
     return {"revision": rev, "tracked": len(rows), "paths": [p for p, _ in rows],
             "texts": texts, "large": large, "edges": edges, "unresolved": unresolved}
 
@@ -1262,6 +1300,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
+        edges.extend(symbol_edges(path, text))
     gone_set = set(gone)
     stamps = restamp_nodes(existing, set(nodes) | gone_set) if restamp else []
     out = {"nodes": stamps + [nodes[p] for p in sorted(nodes)], "edges": edges,

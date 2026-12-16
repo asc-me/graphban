@@ -12,9 +12,15 @@ This file is in the backend suite because the backend paths-filter already inclu
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -512,3 +518,234 @@ def test_no_ci_step_pushes():
     pushing = [f"{name}: {step.get('name') or step['run'][:40]}" for name, step in steps
                if "git push" in (step.get("run") or "")]
     assert pushing == [], pushing
+
+
+def test_a_windows_fleet_leg_that_dies_without_a_summary_says_so():
+    """GRPH-2484: a leg ended from outside (0xC000013A, a console Ctrl-Break) printed only
+    `Process completed with exit code -1073741510.` — no FAILED line, no summary — so the
+    CI-red note had nothing to quote and no test was named.
+
+    The suite step keeps pytest's output and exit status and sets the per-test trail; a
+    separate `if: failure()` step (a fresh shell, since the event can end the first one)
+    names the exit, says no test reported a failure, and lists the tests in flight.
+    Sabotage: drop the `failure()` step, the `shard-exit.txt` record, or the trail env.
+    """
+    steps = _workflow()["jobs"]["windows-fleet"]["steps"]
+    suite = next(
+        s for s in steps
+        if "-m pytest" in str(s.get("run", "")) and "-n auto" in str(s.get("run", ""))
+    )
+    run = suite["run"]
+    assert "GBFLEET_TEST_TRAIL=" in run, "the leg leaves no per-test trail to read"
+    assert "tee shard-suite.log" in run, "the leg keeps no copy of pytest's output"
+    assert "PIPESTATUS[0]" in run and "shard-exit.txt" in run, (
+        "the leg does not record pytest's own exit status (tee's would hide it)"
+    )
+    after = steps[steps.index(suite) + 1:]
+    namer = [s for s in after if s.get("if") == "failure()" and "shard-exit.txt" in str(s.get("run", ""))]
+    assert namer, "no failure() step names the exit when pytest printed no summary"
+    body = namer[0]["run"]
+    assert "no test reported a failure" in body
+    assert "test-trail" in body, "the failure step does not list the tests in flight"
+    assert namer[0].get("shell") == "bash"
+
+
+def _exit_namer() -> str:
+    steps = _workflow()["jobs"]["windows-fleet"]["steps"]
+    return next(
+        s["run"] for s in steps
+        if s.get("if") == "failure()" and "shard-exit.txt" in str(s.get("run", ""))
+    )
+
+
+def _run_exit_namer(leg: Path) -> str:
+    """Run the step's own script the way Actions' `shell: bash` does, in `leg`."""
+    done = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", _exit_namer()],
+        cwd=leg, capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stderr == "", done.stderr
+    return done.stdout
+
+
+_RED_AND_GREEN = "def test_green():\n    assert True\n\n\ndef test_red():\n    assert 1 == 2\n"
+# After the session's last test, pytest's clock is moved on 75 seconds, so pytest itself
+# prints the duration a real Windows shard has: from a minute up it adds ` (h:mm:ss)`.
+# `time` is what pytest 8.3 measures the session with, `perf_counter` what 8.4 on does.
+_A_CLOCK_MOVED_ON = (
+    "import _pytest.timing as timing\n\n\n"
+    "def pytest_sessionfinish(session):\n"
+    "    for name in ('time', 'perf_counter'):\n"
+    "        real = getattr(timing, name)\n"
+    "        setattr(timing, name, lambda real=real: real() + 75)\n"
+)
+
+# shape -> (the sample's files, pytest's flags, its exit status, its last line).
+# The last line is what pytest printed, colour codes off; `S` stands for the seconds.
+_SUMMARY_SHAPES: dict[str, tuple[dict[str, str], list[str], int, str]] = {
+    # `-q` as the leg runs it; with the CRLF line ends Windows Python writes; with colour
+    # forced; and unquiet, where the line has its `====` border.
+    "quiet": ({"test_sample.py": _RED_AND_GREEN}, ["-q"], 1, "1 failed, 1 passed in S"),
+    "quiet-crlf": ({"test_sample.py": _RED_AND_GREEN}, ["-q"], 1, "1 failed, 1 passed in S"),
+    "quiet-colour": (
+        {"test_sample.py": _RED_AND_GREEN}, ["-q", "--color=yes"], 1, "1 failed, 1 passed in S"),
+    "bordered": ({"test_sample.py": _RED_AND_GREEN}, [], 1, "=+ 1 failed, 1 passed in S =+"),
+    # ONE category, so ` in ` follows it directly: a shard where every selected test
+    # is red, alone and as xdist prints it, plain and coloured.
+    "only-red": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q"], 1, "1 failed in S"),
+    "only-red-xdist": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q", "-n", "2"], 1,
+        "1 failed in S"),
+    "only-red-colour": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q", "--color=yes"], 1,
+        "1 failed in S"),
+    # A module that does not import: under xdist, as the leg runs, pytest exits 1; serial,
+    # it stops at collection and exits 2. Either way the summary is `1 error in`.
+    "import-error-xdist": (
+        {"test_sample.py": "import no_such_module_grph_2484\n\n\ndef test_x():\n    pass\n"},
+        ["-q", "-n", "2"], 1, "1 error in S"),
+    "import-error": (
+        {"test_sample.py": "import no_such_module_grph_2484\n\n\ndef test_x():\n    pass\n"},
+        ["-q"], 2, "1 error in S"),
+    # Nothing collected: exit 5, and a summary with no count in it.
+    "no-tests": ({"test_sample.py": "X = 1\n"}, ["-q"], 5, "no tests ran in S"),
+    # Every part pytest can put after the first, a singular `warning` among them.
+    "many-parts": (
+        {"test_sample.py": (
+            "import warnings\n\nimport pytest\n\n\n"
+            "def test_green():\n    warnings.warn('w')\n\n\n"
+            "def test_red():\n    assert 1 == 2\n\n\n"
+            "@pytest.mark.skip\ndef test_skipped():\n    pass\n\n\n"
+            "@pytest.mark.xfail\ndef test_xfailed():\n    assert 0\n"
+        )}, ["-q"], 1, "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 warning in S"),
+    # A run of a minute or more, which every real shard is: ` (0:01:15)` after the seconds.
+    "over-a-minute": (
+        {"test_sample.py": _RED_AND_GREEN, "conftest.py": _A_CLOCK_MOVED_ON}, ["-q"], 1,
+        r"1 failed, 1 passed in S \(0:01:15\)"),
+    "over-a-minute-bordered": (
+        {"test_sample.py": _RED_AND_GREEN, "conftest.py": _A_CLOCK_MOVED_ON}, [], 1,
+        r"=+ 1 failed, 1 passed in S \(0:01:15\) =+"),
+}
+
+
+def _real_pytest_run(where: Path, files: dict[str, str], *flags: str) -> tuple[int, str]:
+    """What `pytest <flags> --durations=25` really prints for the sample in `files`.
+
+    Real output, not a remembered line: the first build of this step matched a `====`
+    border that `-q` does not print, and the second a `, ` after the first category that
+    a one-category summary does not have. A hand-written sample agreed with both.
+    """
+    where.mkdir()
+    (where / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    for name, body in files.items():
+        (where / name).write_text(body, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "PY_COLORS", "FORCE_COLOR"))}
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", *flags, "--durations=25", "-p", "no:cacheprovider",
+         "-c", "pytest.ini", "test_sample.py"],
+        cwd=where, env=env, capture_output=True, text=True, timeout=120,
+    )
+    return done.returncode, done.stdout + done.stderr
+
+
+_needs_bash = pytest.mark.skipif(
+    shutil.which("bash") is None or sys.platform == "win32",
+    reason="runs the step's bash script; the backend suite's CI hosts have bash",
+)
+
+
+@_needs_bash
+@pytest.mark.parametrize("shape", sorted(_SUMMARY_SHAPES))
+def test_a_run_that_printed_its_summary_is_not_reported_as_a_summaryless_death(tmp_path, shape):
+    """GRPH-2484, both bounces: the step asks "did pytest print a summary" and twice
+    answered no to a line pytest really prints. First the pattern required the `====`
+    border, and the leg runs `pytest -q`, whose last line is bare. Then it required a
+    `, ` or a space after the first category AND a space before `in`, so a summary with
+    ONE category (`1 failed in 0.01s`, `1 error in 0.30s`) had no space left to match.
+    Each time an ordinary red leg was annotated `::error::The test run printed no summary
+    line ... 0xC000013A` — false, and the line the CI-red note quotes.
+
+    Every shape in `_SUMMARY_SHAPES` is real pytest output, checked to be the shape it
+    claims before the step reads it. The step must quote that line whole and annotate
+    nothing.
+    Sabotage: put `[, ].*` back after the first category, put `^=+ ` back at the front,
+    drop the `( \\([0-9:]+\\))?`, or drop the `tr -d '\\r'`.
+    """
+    files, flags, exit_status, last_line = _SUMMARY_SHAPES[shape]
+    status, out = _real_pytest_run(tmp_path / "sample", files, *flags)
+    raw_last = out.rstrip().splitlines()[-1]
+    last = re.sub(r"\x1b\[[0-9;]*m", "", raw_last)
+    # Each shape is the shape it claims to be, or the case proves nothing.
+    assert status == exit_status, out
+    assert re.fullmatch(last_line.replace("S", r"[0-9]+\.[0-9]{2}s"), last), out
+    assert ("\x1b[" in raw_last) == shape.endswith("-colour"), raw_last
+    if shape == "quiet-crlf":
+        out = out.replace("\n", "\r\n")
+    leg = tmp_path / "fleet"
+    leg.mkdir()
+    (leg / "shard-suite.log").write_bytes(out.encode("utf-8"))
+    recorded = f"{status}\r\n" if shape == "quiet-crlf" else f"{status}\n"
+    (leg / "shard-exit.txt").write_bytes(recorded.encode("utf-8"))
+
+    said = _run_exit_namer(leg)
+    assert "::error::" not in said, said
+    assert "0xC000013A" not in said and "no test reported a failure" not in said, said
+    assert said == f"The suite ran to its summary line (exit {status}): {last}\n", said
+
+
+@_needs_bash
+@pytest.mark.parametrize("recorded, names", [
+    (None, "left no exit code"),
+    ("-1073741510", "exited -1073741510. That is the Ctrl-C exit"),
+    ("3221225786", "exited 3221225786. That is the Ctrl-C exit"),
+])
+def test_a_leg_ended_mid_run_names_the_exit_and_the_tests_in_flight(tmp_path, recorded, names):
+    """Acceptance 4: dots and no summary. One `::error::` line names the exit code, says
+    no test reported a failure, and the tests still running are listed under it — whether
+    the step's shell lived to record the exit status or was ended by the same event."""
+    leg = tmp_path / "fleet"
+    (leg / "test-trail").mkdir(parents=True)
+    (leg / "shard-suite.log").write_bytes(
+        b"........................................................................ [ 12%]\r\n"
+        b"........................................................................ [ 25%]\r\n"
+        b"....................................."
+    )
+    if recorded is not None:
+        (leg / "shard-exit.txt").write_text(recorded + "\n", encoding="utf-8")
+    (leg / "test-trail" / "gw0.txt").write_bytes(
+        b"start\ttests/a.py::done\r\nend\ttests/a.py::done\r\nstart\ttests/b.py::running\r\n"
+    )
+    (leg / "test-trail" / "gw1.txt").write_bytes(b"start\ttests/c.py::also\r\nend\ttests/c.py::also\r\n")
+
+    said = _run_exit_namer(leg)
+    errors = [line for line in said.splitlines() if line.startswith("::error::")]
+    assert len(errors) == 1, said
+    assert "printed no summary line; no test reported a failure" in errors[0]
+    assert names in errors[0] and "0xC000013A" in errors[0], errors[0]
+    after = said.split("Tests started and not finished when it ended:\n", 1)[1]
+    assert after.split() == ["tests/b.py::running"], said
+
+
+@_needs_bash
+def test_the_exit_namer_claims_no_ctrl_c_it_cannot_see(tmp_path):
+    """The step runs after ANY failed step in the job. A leg whose install failed never
+    ran pytest, and a pytest that stopped on its own (a usage error is exit 4, no summary)
+    was not ended by a console event: neither may be annotated as the 0xC000013A death."""
+    never = tmp_path / "never" / "fleet"
+    never.mkdir(parents=True)
+    said = _run_exit_namer(never)
+    assert "::error::" not in said and "never started" in said, said
+
+    usage = tmp_path / "usage" / "fleet"
+    usage.mkdir(parents=True)
+    (usage / "shard-suite.log").write_text(
+        "ERROR: usage: __main__.py [options] [file_or_dir] [file_or_dir] [...]\n"
+        "__main__.py: error: unrecognized arguments: --nope\n", encoding="utf-8")
+    (usage / "shard-exit.txt").write_text("4\n", encoding="utf-8")
+    said = _run_exit_namer(usage)
+    error = next(line for line in said.splitlines() if line.startswith("::error::"))
+    assert "exited 4, not a code this step reads as the Ctrl-C exit" in error, error
+    assert "ended the process" not in error and "does to every process" not in error, error
+    assert "(none recorded in test-trail/)" in said, said

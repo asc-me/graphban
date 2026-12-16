@@ -1175,6 +1175,12 @@ class Enrolment(Base):
     #: and meaningless without `item_id`; both combinations are refused at mint.
     bound_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                              nullable=False)
+    #: The BATCH this seat belongs to (GRPH-2495): the id of the batch's first seat, the one
+    #: bound to the seed item. NULL on the seed itself and on every seat that is not a batch
+    #: mate. A batch is one worker redeeming several bound seats, so its agent rows are ONE
+    #: process: `fleet.independent` answers False for two agents whose seats share a batch,
+    #: without either declaring a parent. Written by the server from `delegate(batch_of=)`.
+    batch_of: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     #: The run this seat belongs to (GRPH-2214). NULL on seats minted before runs.
     run_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -2600,6 +2606,11 @@ class SpecPublish(Base):
     project_id: Mapped[str] = mapped_column(String, index=True)
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: Spec sync protocol 2 (GRPH-2531): the console's `base_hash` for the version this box
+    #: holds — the `parent_hash` of its next push. `base_hash` above is then the hash of the
+    #: body as it was at the last sync, so a body that hashes differently is an unpushed change.
+    #: Empty until a protocol 2 console answered for the spec.
+    held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -3401,6 +3412,14 @@ class AttemptTelemetry(Base):
     #: adapter reported none — that attempt cannot be resumed and the rework starts fresh.
     session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_turn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: GRPH-2447 (P125 Warm rework): the adapter session this attempt RESUMED, posted when the
+    #: supervisor starts a child with the adapter's resume. NULL means it started fresh. The
+    #: item's resume count is the number of its rows where this is set — kept here so a drain
+    #: restart does not reset it.
+    resumed_session: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: GRPH-2447: the adapter's own "context is full" signal for this attempt, posted at
+    #: child exit. NULL means the adapter reported none; the rework after a true one is fresh.
+    context_full: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     derived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

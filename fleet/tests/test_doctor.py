@@ -718,3 +718,55 @@ def test_a_doctor_test_that_starts_an_installed_vendor_cli_fails(
     assert len(vendor_binary_sentinel) == 1 and "--list-models" in vendor_binary_sentinel[0]
     # Emptied on purpose: left in place, the fixture's teardown fails this test too.
     vendor_binary_sentinel.clear()
+
+
+# --- the claude login is its own line, whatever the sandbox says (GRPH-2548) ---------
+
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_claude_with_no_token_is_logged_out_whatever_the_sandbox_answer(
+        git_repo: Path, monkeypatch, no_claude_token, answer):
+    """ms-s1-ubt: claude 2.1.348 logged out, no token set, the sandbox answer UNKNOWN on
+    Linux — and the doctor said PASS, because the token was only asked about inside a
+    sandbox answer of true. Sabotage: gate check_claude_login on `hostos.sandboxed()` and
+    the None and False cases fail here."""
+    _sandboxed(monkeypatch, answer)
+    report = _run(git_repo, adapter="claude")
+    login = next(f for f in report.findings if f.name == "claude login")
+    assert login.status == FAIL
+    assert "logged out" in login.detail
+    for var in doctor.CLAUDE_TOKEN_ENVS:
+        assert var in login.detail and var in login.remedy
+    assert _status(report, "kernel sandbox") in (PASS, FAIL, UNKNOWN)
+    assert sum(f.name == "kernel sandbox" for f in report.findings) == 1
+
+
+@pytest.mark.parametrize("var", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"])
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_claude_with_either_token_is_not_logged_out(
+        git_repo: Path, monkeypatch, no_claude_token, var, answer):
+    _sandboxed(monkeypatch, answer)
+    monkeypatch.setenv(var, "sk-ant-not-a-real-secret")
+    report = _run(git_repo, adapter="claude")
+    login = next(f for f in report.findings if f.name == "claude login")
+    assert login.status == PASS
+    for finding in report.findings:
+        assert "not-a-real-secret" not in finding.detail + finding.remedy
+    assert sum(f.name == "kernel sandbox" for f in report.findings) == 1
+
+
+def test_the_claude_version_line_is_separate_from_the_login_line(
+        git_repo: Path, monkeypatch, no_claude_token):
+    """A version inside the supported range passes on its own line; the login line is
+    another. Stub resolve so the test does not depend on claude being installed."""
+    class _Found:
+        binary, version = "/usr/bin/claude", "2.1.348"
+    monkeypatch.setattr(doctor, "resolve", lambda name: _Found())
+    _sandboxed(monkeypatch, None)
+    report = _run(git_repo, adapter="claude")
+    assert _status(report, "adapter claude") == PASS
+    assert _status(report, "claude login") == FAIL
+
+
+def test_other_adapters_get_no_claude_login_line(git_repo: Path, monkeypatch, no_claude_token):
+    report = _run(git_repo, adapter="grok")
+    assert all(f.name != "claude login" for f in report.findings)

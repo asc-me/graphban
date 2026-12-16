@@ -13,11 +13,13 @@ deployment: it closes that deployment's open proposals as ``refused: box unlinke
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import httpx
+import yaml
 
 from app.services.project_sync_client import (
     CONTRACT, ENTITY_TYPES, MAX_ENTITY_BYTES, OUTCOME_STATUSES,
@@ -112,6 +114,8 @@ class FakeConsole:
         self.people: dict = {}
         #: Every body the console accepted (digest rows and entities), for leak checks.
         self.accepted_bodies: list = []
+        #: GRPH-P129: the spec-sync console, protocol 2 (``SpecConsole`` below).
+        self.specs = SpecConsole(self)
 
     def add_deployment(self, token: str, *, engineer: str, label: str,
                        revoked: bool = False) -> None:
@@ -257,6 +261,10 @@ class FakeConsole:
             return self._respond(200, json={"features": dict(self.features)})
         token, missing = self._token(request)
         if missing is not None:
+            if self.specs.marks(request):
+                # Section 2: a protocol 2 console marks every answer on these routes,
+                # its auth refusals included.
+                missing.headers["X-Spec-Protocol"] = "2"
             return missing
         # The legacy-key routes the box posts without X-Sync-Contract.
         if path == "/api/sync/item-digests" and request.method == "POST":
@@ -269,6 +277,9 @@ class FakeConsole:
             return self._respond(200, json={"capabilities": list(self.receipt_capabilities)})
         if path == "/api/sync/projects" and request.method == "GET":
             return self._projects(token)
+        # GRPH-P129: spec sync is selected by X-Spec-Protocol, not X-Sync-Contract.
+        if path == "/api/sync/specs" or path.startswith("/api/sync/specs/"):
+            return self.specs.handle(request, token)
         refused = self._contract_header(request)
         if refused is not None:
             return refused
@@ -671,3 +682,578 @@ class FakeConsole:
             path = self.requests[-1]["path"] if self.requests else ""
             self.refusals.append((path, status, detail, extra.get("field")))
         return self._respond(status, json={"detail": detail, **extra})
+
+
+# ---- spec sync, protocol 2 (GRPH-P129) ---------------------------------------------------
+#
+# graphban-control ``docs/spec-sync-contract.md``, protocol 2 (PR #614, GBC-595). The shapes
+# here are that file's, not the box's: field names, status codes, ``detail`` strings and their
+# sibling fields. GRPH-1842 and GRPH-1927 passed against a box-shaped fake and never worked
+# against the real console; a box shape the console would refuse must fail here too.
+#
+# Section numbers in comments are the contract's.
+
+SPEC_KINDS = {"prd": "markdown", "intent": "markdown", "strategy": "markdown", "board": "yaml"}
+SPEC_SINGLETONS = {"intent": "INTENT", "strategy": "STRATEGY"}
+SPEC_ID_PREFIX = {"prd": "PRD", "board": "BOARD"}
+SPEC_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass
+class _SpecVersion:
+    base_hash: str
+    parent_hash: str | None
+    title: str
+    body: str
+    grill_state: str | None
+    note: str | None
+    version: str | None
+    published_at: str
+    source: dict  # {kind, id, label} plus the token for ``is_you``; the token never leaves
+
+
+@dataclass
+class _Spec:
+    doc_id: str
+    kind: str
+    format: str
+    versions: list = field(default_factory=list)  # oldest first; the last is the reference
+    rules: str = "reference"
+    home_token: str | None = None  # ``home`` rules only (section 12)
+    hold: tuple | None = None  # (token, since)
+
+    @property
+    def latest(self) -> _SpecVersion:
+        return self.versions[-1]
+
+    def held(self, base_hash: str) -> _SpecVersion | None:
+        return next((v for v in self.versions if v.base_hash == base_hash), None)
+
+    @property
+    def frozen(self) -> bool:
+        return self.kind == "prd" and self.latest.grill_state == "complete"
+
+
+@dataclass
+class _SpecProject:
+    project: str
+    specs: dict = field(default_factory=dict)  # doc_id -> _Spec
+    next_id: dict = field(default_factory=lambda: {"prd": 0, "board": 0})
+    #: (pushed doc_id, base_hash) -> the id a clash was stored under (section 5 step 5).
+    renumbered: dict = field(default_factory=dict)
+    #: token -> [{doc_id, base_hash}] from ``POST /api/sync/specs/held``.
+    held_reports: dict = field(default_factory=dict)
+
+
+class SpecConsole:
+    """The console's half of spec sync, protocol 2, inside ``FakeConsole``.
+
+    A deployment reaches a project when it was ``reach``-ed here or is home or a member of
+    a replica with that cloud id. ``served=False`` is a console that predates protocol 2: no
+    marker in any answer, and every call is protocol 1 (section 2).
+
+    Protocol 1 is modelled only as far as section 12 needs it: ``prd`` only, ``home`` rules
+    for a spec only protocol 1 boxes touched, ``403 not_home`` for any protocol 1 write to a
+    ``reference`` spec. Pending console revisions (``/applied``) are not modelled.
+    """
+
+    def __init__(self, console: FakeConsole):
+        self.console = console
+        self.served = True
+        #: GRPH-2531: refuse every spec call that does not carry ``X-Spec-Protocol: 2``
+        #: (``400 spec_protocol_required``), so a test proves the box marks every call.
+        self.require_marker = False
+        self._projects: dict[str, _SpecProject] = {}
+        self._reach: dict[str, set] = {}
+        #: Every ``stale_base_hash`` the console recorded (section 5 step 8): token, doc_id,
+        #: behind (the parent pushed), current, at, landed. Never the refused body.
+        self.stale_refusals: list[dict] = []
+        #: Every renumbering the console recorded (section 9): token, was, doc_id, base_hash.
+        self.renumberings: list[dict] = []
+        #: Every protocol 2 push body as sent (raw bytes), to check what the box put on the wire.
+        self.bodies: list[bytes] = []
+        #: Every spec refusal answered: (method, path, status, body).
+        self.refusals: list[tuple[str, str, int, dict]] = []
+
+    # ---- setup (not wire calls) ---------------------------------------------------------
+
+    def reach(self, project: str, *tokens: str) -> None:
+        """``tokens`` reach ``project`` for spec sync."""
+        self._reach.setdefault(project, set()).update(tokens)
+        self._project(project)
+
+    def console_edit(self, project: str, doc_id: str, *, body: str, label: str = "Pat",
+                     title: str | None = None, note: str | None = None,
+                     grill_state: str | None = None) -> str:
+        """A person saves a version in the console. The console assigns its ``base_hash``
+        (section 4), deliberately not a content hash the box could recompute."""
+        spec = self._project(project).specs[doc_id]
+        latest = spec.latest
+        assigned = "cv_" + hashlib.sha256(
+            f"{project}:{doc_id}:{len(spec.versions)}:{body}".encode()).hexdigest()[:20]
+        spec.versions.append(_SpecVersion(
+            base_hash=assigned, parent_hash=latest.base_hash,
+            title=title if title is not None else latest.title, body=body,
+            grill_state=grill_state if grill_state is not None else latest.grill_state,
+            note=note, version=None, published_at=_now(),
+            source={"kind": "console", "id": "console-person", "label": label, "token": None}))
+        spec.rules = "reference"
+        return assigned
+
+    def console_purge(self, project: str, doc_id: str) -> None:
+        """An owner or admin deletes the spec in the console (section 10)."""
+        self._project(project).specs.pop(doc_id, None)
+
+    def admin_release(self, project: str, doc_id: str) -> None:
+        """An owner or admin releases the grill hold in the console (section 8)."""
+        self._project(project).specs[doc_id].hold = None
+
+    def spec(self, project: str, doc_id: str) -> _Spec | None:
+        return self._project(project).specs.get(doc_id)
+
+    def held_report(self, project: str, token: str) -> list[dict] | None:
+        return self._project(project).held_reports.get(token)
+
+    # ---- wire ---------------------------------------------------------------------------
+
+    def marks(self, request: httpx.Request) -> bool:
+        """Does this console answer ``request`` as protocol 2 (section 2)?"""
+        path = request.url.path
+        return (self.served and request.headers.get("x-spec-protocol") == "2"
+                and (path == "/api/sync/specs" or path.startswith("/api/sync/specs/")))
+
+    def handle(self, request: httpx.Request, token: str) -> httpx.Response:
+        path, method = request.url.path, request.method
+        p2 = self.served and request.headers.get("x-spec-protocol") == "2"
+        if self.require_marker and request.headers.get("x-spec-protocol") != "2":
+            return self._answer(False, 400, {"detail": "spec_protocol_required",
+                                             "field": "X-Spec-Protocol"}, request)
+        if len(request.content or b"") > SPEC_MAX_BYTES:
+            return self._answer(p2, 413, {"detail": "too_large"}, request)
+        project, problem = self._project_for(request, token, p2)
+        if problem is not None:
+            return problem
+        if not p2:
+            return self._protocol1(request, token, project)
+        if path == "/api/sync/specs" and method == "GET":
+            return self._pull(request, token, project)
+        if path == "/api/sync/specs" and method == "POST":
+            return self._push(request, token, project)
+        if path == "/api/sync/specs" and method == "DELETE":
+            return self._refuse(request, 403, "purge_in_console")
+        if path == "/api/sync/specs/version" and method == "GET":
+            return self._version(request, project)
+        if path == "/api/sync/specs/held" and method == "POST":
+            return self._held(request, token, project)
+        if path == "/api/sync/specs/grill-hold" and method == "POST":
+            return self._take_hold(request, token, project)
+        if path == "/api/sync/specs/grill-hold" and method == "DELETE":
+            return self._release_hold(request, token, project)
+        if path == "/api/sync/specs/ids" and method == "POST":
+            return self._ids(request, project)
+        return self._answer(True, 404, {"detail": "not_found"}, request)
+
+    # ---- section 5: push ----------------------------------------------------------------
+
+    def _push(self, request: httpx.Request, token: str, sp: _SpecProject) -> httpx.Response:
+        self.bodies.append(request.content)
+        body, bad = self._json(request)
+        if bad is not None:
+            return bad
+        v, bad = self._validate(request, body)
+        if bad is not None:
+            return bad
+        doc_id, kind, base, parent = v["doc_id"], v["kind"], v["base_hash"], v["parent_hash"]
+        spec = sp.specs.get(doc_id)
+        # 2. Repeat: before the singleton refusal and before "behind".
+        if spec is not None and spec.held(base) is not None:
+            return self._ok(request, doc_id, base, stored=False)
+        if (doc_id, base) in sp.renumbered:
+            new = sp.renumbered[(doc_id, base)]
+            return self._ok(request, new, base, stored=False, was=doc_id)
+        # 3. Singleton: never renumbered.
+        if kind in SPEC_SINGLETONS:
+            canonical = SPEC_SINGLETONS[kind]
+            existing = next((s for s in sp.specs.values() if s.kind == kind), None)
+            if doc_id != canonical:
+                return self._refuse(request, 409, "singleton_exists",
+                                    doc_id=existing.doc_id if existing else canonical)
+            if existing is not None and parent is None:
+                return self._refuse(request, 409, "singleton_exists", doc_id=existing.doc_id)
+        if spec is not None and spec.kind != kind:
+            return self._refuse(request, 422, f"kind does not match {doc_id}", field="kind")
+        # 4. New id.
+        if spec is None:
+            if parent is not None:
+                return self._refuse(request, 409, "unknown_parent")
+            spec = _Spec(doc_id=doc_id, kind=kind, format=v["format"])
+            sp.specs[doc_id] = spec
+            self._bump_ids(sp, doc_id, kind)
+            self._store(sp, spec, v, token, kind)
+            return self._ok(request, doc_id, base, stored=True)
+        # 5. Id clash at link time.
+        if parent is None:
+            new = self._next_id(sp, kind)
+            clash = _Spec(doc_id=new, kind=kind, format=v["format"])
+            sp.specs[new] = clash
+            sp.renumbered[(doc_id, base)] = new
+            self.renumberings.append({"token": token, "was": doc_id, "doc_id": new,
+                                      "base_hash": base})
+            self._store(sp, clash, v, token, kind)
+            return self._ok(request, new, base, stored=True, was=doc_id)
+        # 6. A parent the console does not hold for this id.
+        if spec.held(parent) is None:
+            return self._refuse(request, 409, "unknown_parent")
+        # 7. Grill (section 8), prd only.
+        if kind == "prd":
+            holder = spec.hold[0] if spec.hold else None
+            if holder is not None and holder != token:
+                return self._refuse(request, 409, "grill_held", by=self._by(spec.hold))
+            if holder != token:
+                if v["grill_state"] != spec.latest.grill_state:
+                    return self._refuse(request, 409, "grill_not_held")
+                if spec.frozen:
+                    return self._refuse(request, 409, "spec_frozen",
+                                        current_hash=spec.latest.base_hash)
+        # 8. Behind: judged on parent_hash. Nothing is stored; the refusal is recorded.
+        if parent != spec.latest.base_hash:
+            current = spec.latest.base_hash
+            self.stale_refusals.append({"token": token, "doc_id": doc_id, "behind": parent,
+                                        "current": current, "at": _now(), "landed": False})
+            return self._refuse(request, 409, "stale_base_hash", current_hash=current)
+        # 9. Stored.
+        self._store(sp, spec, v, token, kind)
+        for row in self.stale_refusals:
+            if row["token"] == token and row["doc_id"] == doc_id:
+                row["landed"] = True
+        if kind == "prd" and spec.hold and spec.hold[0] == token \
+                and v["grill_state"] == "complete":
+            spec.hold = None
+        return self._ok(request, doc_id, base, stored=True)
+
+    def _validate(self, request: httpx.Request, body: dict) -> tuple[dict, httpx.Response | None]:
+        def bad(name: str, why: str):
+            return {}, self._refuse(request, 422, why, field=name)
+
+        doc_id, prd_id = body.get("doc_id"), body.get("prd_id")
+        if doc_id is not None and prd_id is not None and doc_id != prd_id:
+            return bad("doc_id", "doc_id and prd_id disagree")
+        doc_id = doc_id if doc_id is not None else prd_id
+        if not isinstance(doc_id, str) or not doc_id.strip():
+            return bad("doc_id", "doc_id is required")
+        kind = body.get("kind", "prd")
+        if kind not in SPEC_KINDS:
+            return bad("kind", "kind is prd, intent, strategy or board")
+        fmt = body.get("format", "markdown")
+        if fmt != SPEC_KINDS[kind]:
+            return bad("format", f"a {kind} is {SPEC_KINDS[kind]}")
+        base = body.get("base_hash")
+        if not isinstance(base, str) or not base:
+            return bad("base_hash", "base_hash is required")
+        parent = body.get("parent_hash")
+        if parent is not None and (not isinstance(parent, str) or not parent):
+            return bad("parent_hash", "parent_hash is a version hash or null")
+        text, md = body.get("body"), body.get("body_markdown")
+        if text is not None and md is not None and text != md:
+            return bad("body", "body and body_markdown disagree")
+        text = text if text is not None else md
+        if not isinstance(text, str):
+            return bad("body", "body is required")
+        if kind == "board":
+            try:
+                parsed = yaml.safe_load(text)
+            except yaml.YAMLError:
+                return bad("body", "a board body is YAML")
+            if not isinstance(parsed, dict):
+                return bad("body", "a board body is a YAML mapping")
+            if parsed.get("kind") != "board":
+                return bad("kind", "a board body carries kind: board")
+            for name in ("id", "title", "state"):
+                if name not in parsed:
+                    return bad(name, f"a board body carries {name}")
+        title = body.get("title")
+        if title is not None and not isinstance(title, str):
+            return bad("title", "title is a string")
+        grill = body.get("grill_state")
+        if grill is not None and not isinstance(grill, str):
+            return bad("grill_state", "grill_state is a string or null")
+        note = body.get("note")
+        if note is not None and not isinstance(note, str):
+            return bad("note", "note is a string")
+        if kind in SPEC_SINGLETONS and parent is not None and not (note or "").strip():
+            return bad("note", f"every {SPEC_SINGLETONS[kind]} version after the first has a note")
+        version = body.get("version")
+        if version is not None and not isinstance(version, str):
+            return bad("version", "version is a string")
+        return {"doc_id": doc_id, "kind": kind, "format": fmt, "base_hash": base,
+                "parent_hash": parent, "body": text, "title": title or "",
+                "grill_state": grill if kind == "prd" else None, "note": note,
+                "version": version}, None
+
+    def _store(self, sp: _SpecProject, spec: _Spec, v: dict, token: str, kind: str) -> None:
+        dep = self.console._deployments[token]
+        spec.versions.append(_SpecVersion(
+            base_hash=v["base_hash"], parent_hash=v["parent_hash"], title=v["title"],
+            body=v["body"], grill_state=v["grill_state"] if kind == "prd" else None,
+            note=v["note"], version=v["version"], published_at=_now(),
+            source={"kind": "deployment", "id": self._dep_id(token), "label": dep.label,
+                    "token": token}))
+        spec.rules = "reference"
+        spec.home_token = None
+
+    def _ok(self, request: httpx.Request, doc_id: str, base: str, *, stored: bool,
+            was: str | None = None) -> httpx.Response:
+        out = {"doc_id": doc_id, "prd_id": doc_id, "base_hash": base, "stored": stored}
+        if was is not None:
+            out.update(was=was, renumbered=True)
+        return self._answer(True, 200, out, request)
+
+    # ---- section 7: pull, version read, held report -------------------------------------
+
+    def _pull(self, request: httpx.Request, token: str, sp: _SpecProject) -> httpx.Response:
+        rows = [self._row(spec, token) for _, spec in sorted(sp.specs.items())]
+        return self._answer(True, 200, {"project": sp.project, "protocol": 2,
+                                        "specs": rows, "revisions": []}, request)
+
+    def _row(self, spec: _Spec, token: str) -> dict:
+        prd = spec.kind == "prd"
+        latest = self._version_json(spec, spec.latest, token)
+        latest.pop("doc_id"), latest.pop("kind"), latest.pop("format")
+        latest["frozen"] = spec.frozen
+        latest["grill_state"] = spec.latest.grill_state if prd else None
+        if spec.format == "markdown":
+            latest["body_markdown"] = spec.latest.body
+        if spec.rules == "home":
+            home_dep = self.console._deployments.get(spec.home_token)
+            home = {"kind": "deployment", "id": self._dep_id(spec.home_token),
+                    "label": home_dep.label if home_dep else "", "is_you": spec.home_token == token}
+        else:
+            home = {"kind": "console", "id": "console", "label": "Cloud console", "is_you": False}
+        hold = None
+        if prd and spec.hold:
+            hold = {**self._by(spec.hold), "is_you": spec.hold[0] == token,
+                    "unlinked": self._revoked(spec.hold[0])}
+        return {"doc_id": spec.doc_id, "prd_id": spec.doc_id, "kind": spec.kind,
+                "format": spec.format, "title": spec.latest.title, "rules": spec.rules,
+                "grill_state": spec.latest.grill_state if prd else None,
+                "grill_applies": prd, "frozen": spec.frozen, "grill_hold": hold,
+                "home": home, "latest": latest}
+
+    def _version_json(self, spec: _Spec, v: _SpecVersion, token: str) -> dict:
+        source = {k: v.source[k] for k in ("kind", "id", "label")}
+        source["is_you"] = v.source.get("token") == token and token is not None
+        return {"doc_id": spec.doc_id, "kind": spec.kind, "format": spec.format,
+                "base_hash": v.base_hash, "parent_hash": v.parent_hash, "title": v.title,
+                "body": v.body, "note": v.note, "version": v.version,
+                "published_at": v.published_at, "source": source}
+
+    def _version(self, request: httpx.Request, sp: _SpecProject) -> httpx.Response:
+        params = request.url.params
+        for name in ("doc_id", "base_hash"):
+            if not params.get(name):
+                return self._refuse(request, 422, f"{name} is required", field=name)
+        spec = sp.specs.get(params["doc_id"])
+        held = spec.held(params["base_hash"]) if spec else None
+        if held is None:
+            return self._answer(True, 404, {"detail": "not_found"}, request)
+        token, _ = self.console._token(request)
+        return self._answer(True, 200, self._version_json(spec, held, token), request)
+
+    def _held(self, request: httpx.Request, token: str, sp: _SpecProject) -> httpx.Response:
+        body, bad = self._json(request)
+        if bad is not None:
+            return bad
+        rows = body.get("specs")
+        if not isinstance(rows, list):
+            return self._refuse(request, 422, "specs is required", field="specs")
+        clean = []
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"doc_id", "base_hash"}:
+                return self._refuse(request, 422, "each spec is {doc_id, base_hash}",
+                                    field="specs")
+            spec = sp.specs.get(row["doc_id"]) if isinstance(row["doc_id"], str) else None
+            if spec is None:
+                return self._refuse(request, 422, f"{row['doc_id']} is not held",
+                                    field="doc_id")
+            if not isinstance(row["base_hash"], str) or spec.held(row["base_hash"]) is None:
+                return self._refuse(request, 422, f"{row['base_hash']} is not held for "
+                                    f"{row['doc_id']}", field="base_hash")
+            clean.append(dict(row))
+        sp.held_reports[token] = clean
+        return self._answer(True, 200, {"recorded": len(clean)}, request)
+
+    # ---- section 8: grill hold ----------------------------------------------------------
+
+    def _hold_target(self, request: httpx.Request, sp: _SpecProject, doc_id: object):
+        if not isinstance(doc_id, str) or not doc_id:
+            return None, self._refuse(request, 422, "doc_id is required", field="doc_id")
+        spec = sp.specs.get(doc_id)
+        if spec is None or spec.kind != "prd":
+            return None, self._refuse(request, 422, "a grill hold is on a prd", field="doc_id")
+        return spec, None
+
+    def _take_hold(self, request: httpx.Request, token: str, sp: _SpecProject) -> httpx.Response:
+        body, bad = self._json(request)
+        if bad is not None:
+            return bad
+        spec, bad = self._hold_target(request, sp, body.get("doc_id"))
+        if bad is not None:
+            return bad
+        if spec.hold and spec.hold[0] != token:
+            return self._refuse(request, 409, "grill_held", by=self._by(spec.hold))
+        if not spec.hold:
+            spec.hold = (token, _now())
+        return self._answer(True, 200, {"doc_id": spec.doc_id, "held": True,
+                                        "since": spec.hold[1]}, request)
+
+    def _release_hold(self, request: httpx.Request, token: str,
+                      sp: _SpecProject) -> httpx.Response:
+        spec, bad = self._hold_target(request, sp, request.url.params.get("doc_id"))
+        if bad is not None:
+            return bad
+        if spec.hold and spec.hold[0] == token:
+            spec.hold = None
+        return self._answer(True, 200, {"doc_id": spec.doc_id, "held": False}, request)
+
+    # ---- section 9: ids -----------------------------------------------------------------
+
+    def _ids(self, request: httpx.Request, sp: _SpecProject) -> httpx.Response:
+        body, bad = self._json(request)
+        if bad is not None:
+            return bad
+        kind = body.get("kind")
+        if kind not in SPEC_KINDS:
+            return self._refuse(request, 422, "kind is prd, intent, strategy or board",
+                                field="kind")
+        if kind in SPEC_SINGLETONS:
+            return self._answer(True, 200, {"doc_id": SPEC_SINGLETONS[kind]}, request)
+        return self._answer(True, 200, {"doc_id": self._next_id(sp, kind)}, request)
+
+    def _next_id(self, sp: _SpecProject, kind: str) -> str:
+        while True:
+            sp.next_id[kind] += 1
+            candidate = f"{SPEC_ID_PREFIX[kind]}-{sp.next_id[kind]}"
+            if candidate not in sp.specs:
+                return candidate
+
+    def _bump_ids(self, sp: _SpecProject, doc_id: str, kind: str) -> None:
+        prefix = SPEC_ID_PREFIX.get(kind)
+        if prefix and doc_id.startswith(prefix + "-") and doc_id[len(prefix) + 1:].isdigit():
+            sp.next_id[kind] = max(sp.next_id[kind], int(doc_id[len(prefix) + 1:]))
+
+    # ---- section 12: protocol 1 ---------------------------------------------------------
+
+    def _protocol1(self, request: httpx.Request, token: str, sp: _SpecProject) -> httpx.Response:
+        path, method = request.url.path, request.method
+        if path == "/api/sync/specs" and method == "GET":
+            rows = []
+            for _, spec in sorted(sp.specs.items()):
+                if spec.kind != "prd":
+                    continue
+                row = self._row(spec, token)
+                rows.append({"prd_id": spec.doc_id, "title": row["title"], "home": row["home"],
+                             "latest": {k: row["latest"].get(k) for k in (
+                                 "base_hash", "title", "body_markdown", "grill_state",
+                                 "frozen", "published_at")},
+                             "grill_state": row["grill_state"], "frozen": row["frozen"]})
+            return self._answer(False, 200, {"project": sp.project, "specs": rows,
+                                             "revisions": []}, request)
+        if path == "/api/sync/specs" and method in ("POST", "DELETE"):
+            body, bad = self._json(request, p2=False)
+            if bad is not None:
+                return bad
+            prd_id = body.get("prd_id") or request.url.params.get("prd_id")
+            if not isinstance(prd_id, str) or not prd_id:
+                return self._answer(False, 422, {"detail": "prd_id is required",
+                                                 "field": "prd_id"}, request)
+            spec = sp.specs.get(prd_id)
+            if spec is not None and (spec.rules == "reference" or spec.home_token != token):
+                return self._answer(False, 403, {"detail": "not_home"}, request)
+            if method == "DELETE":
+                count = len(spec.versions) if spec else 0
+                sp.specs.pop(prd_id, None)
+                return self._answer(False, 200, {"prd_id": prd_id, "versions_deleted": count,
+                                                 "revisions_deleted": 0}, request)
+            base = body.get("base_hash")
+            if not isinstance(base, str) or not base:
+                return self._answer(False, 422, {"detail": "base_hash is required",
+                                                 "field": "base_hash"}, request)
+            if spec is not None and spec.held(base) is not None:
+                return self._answer(False, 200, {"prd_id": prd_id, "base_hash": base,
+                                                 "stored": False}, request)
+            if spec is None:
+                spec = _Spec(doc_id=prd_id, kind="prd", format="markdown", rules="home",
+                             home_token=token)
+                sp.specs[prd_id] = spec
+                self._bump_ids(sp, prd_id, "prd")
+            dep = self.console._deployments[token]
+            spec.versions.append(_SpecVersion(
+                base_hash=base, parent_hash=None, title=str(body.get("title") or ""),
+                body=str(body.get("body_markdown") or ""),
+                grill_state=body.get("grill_state") or "unknown", note=None,
+                version=body.get("version"), published_at=_now(),
+                source={"kind": "deployment", "id": self._dep_id(token), "label": dep.label,
+                        "token": token}))
+            return self._answer(False, 200, {"prd_id": prd_id, "base_hash": base,
+                                             "stored": True}, request)
+        return self._answer(False, 404, {"detail": "not_found"}, request)
+
+    # ---- plumbing -----------------------------------------------------------------------
+
+    def _project(self, project: str) -> _SpecProject:
+        if project not in self._projects:
+            self._projects[project] = _SpecProject(project=project)
+        return self._projects[project]
+
+    def _project_for(self, request: httpx.Request, token: str, p2: bool):
+        project = request.headers.get("x-cloud-project") or (
+            request.url.params.get("project") if request.method == "GET" else None)
+        if not project:
+            return None, self._answer(p2, 422, {"detail": "project is required",
+                                                "field": "project"}, request)
+        replica = self.console._by_id.get(project)
+        reaches = token in self._reach.get(project, set()) or (
+            replica is not None and (replica.home_token == token or token in replica.members))
+        if not reaches:
+            return None, self._answer(p2, 403, {"detail": "no_project_access"}, request)
+        return self._project(project), None
+
+    def _json(self, request: httpx.Request, *, p2: bool = True):
+        if not request.content:
+            return {}, None
+        try:
+            body = json.loads(request.content)
+        except ValueError:
+            return None, self._answer(p2, 422, {"detail": "body is not JSON", "field": "body"},
+                                      request)
+        if not isinstance(body, dict):
+            return None, self._answer(p2, 422, {"detail": "body is an object", "field": "body"},
+                                      request)
+        return body, None
+
+    def _by(self, hold: tuple) -> dict:
+        dep = self.console._deployments.get(hold[0])
+        return {"deployment_id": self._dep_id(hold[0]), "label": dep.label if dep else "",
+                "since": hold[1]}
+
+    def _revoked(self, token: str) -> bool:
+        dep = self.console._deployments.get(token)
+        return bool(dep and dep.revoked)
+
+    @staticmethod
+    def _dep_id(token: str | None) -> str:
+        # A stable id that is not the token: the token is a credential and never leaves.
+        return "dep_" + hashlib.sha256((token or "").encode()).hexdigest()[:12]
+
+    def _refuse(self, request: httpx.Request, status: int, detail: str, **facts) -> httpx.Response:
+        return self._answer(True, status, {"detail": detail, **facts}, request)
+
+    def _answer(self, p2: bool, status: int, body: dict, request: httpx.Request) -> httpx.Response:
+        if status >= 400:
+            self.refusals.append((request.method, request.url.path, status, dict(body)))
+        headers = {"X-Spec-Protocol": "2"} if p2 else None
+        return self.console._respond(status, json=body, headers=headers)

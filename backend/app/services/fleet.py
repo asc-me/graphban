@@ -2303,7 +2303,23 @@ def independent(reviewer: Agent, author: Agent | None) -> bool:
     # BOTH must be enrolled. An enrolled agent and an un-enrolled one on one credential tell us
     # nothing: the un-enrolled one could be any process at all, including the same one twice.
     if reviewer.enrolment_id and author.enrolment_id:
-        return reviewer.enrolment_id != author.enrolment_id
+        if reviewer.enrolment_id == author.enrolment_id:
+            return False
+        # GRPH-2495. Two seats of ONE BATCH are one worker: the drain handed a single child
+        # every seat of the batch and it registered once per seat. The server recorded that
+        # when the seats were minted (`delegate(batch_of=)`), so no declaration is needed.
+        return not same_batch(reviewer, author)
+    # GRPH-2499. A SEATED reviewer of an UN-ENROLLED author, on one credential. The seat says
+    # nothing about the author, so the seat alone is not enough. Time says more: if the
+    # author's session had ENDED (presence lapsed) before this reviewer existed, the
+    # reviewer cannot be that session, and the seat is a server-issued identity nobody
+    # asserted for themselves. Both stamps are the server's. A live author still falls
+    # through to the declared discriminators, as before. Without this, an item built by an
+    # un-enrolled agent on a drain's credential could never be reviewed by any reviewer
+    # that drain starts: GRPH-2408 burned eight in one pass.
+    if reviewer.enrolment_id and not author.enrolment_id and session_ended_before(author,
+                                                                                    reviewer):
+        return True
     # Otherwise: independence must be EARNED by declaring something that differs, and
     # **absence is restrictive** — the polarity matters and used to be backwards. Treating an
     # undeclared host as "different" meant an agent that honestly reported its host disabled
@@ -2315,6 +2331,65 @@ def independent(reviewer: Agent, author: Agent | None) -> bool:
         if a is not None and b is not None and a != b:
             return True
     return False
+
+
+def session_ended_before(author: Agent, reviewer: Agent) -> bool:
+    """Had `author`'s presence lapsed before `reviewer` registered (GRPH-2499)?
+
+    Read from two server stamps: the author's `last_seen_at` plus the presence TTL, against
+    the reviewer's `registered_at`. Either stamp missing answers False: unknown is not ended.
+    """
+    seen = _aware(author.last_seen_at)
+    born = _aware(reviewer.registered_at)
+    if seen is None or born is None:
+        return False
+    return seen + timedelta(seconds=presence_ttl_seconds()) < born
+
+
+def seat_review_refusal(db: Session, item: Item, api_key_id: str | None) -> str:
+    """Would a NEW review seat on this credential be refused `item` as not independent?
+
+    "" when it would not, or when the question does not apply (not in review, no
+    credential). Otherwise `not independent of <author>`. A drain reads this before it
+    starts a reviewer (GRPH-2499): every reviewer it starts is a fresh seat on its own
+    credential, so this is the exact answer each of them would get at `claim_review`, asked
+    once instead of paid for once per child. The rule is `independent_of_built_by` itself,
+    run against a reviewer shaped like the one a drain would seat.
+    """
+    if item.status != "review" or not api_key_id or not item.built_by:
+        return ""
+    probe = Agent(id="(new seat)", api_key_id=api_key_id, enrolment_id="(new seat)",
+                  capabilities={}, registered_at=datetime.now(timezone.utc))
+    if independent_of_built_by(db, probe, item.built_by):
+        return ""
+    return f"not independent of {item.built_by}"
+
+
+def batch_key(db: Session, enrolment_id: str | None) -> str | None:
+    """The batch a seat belongs to: its `batch_of`, or its own id (a seed heads its batch)."""
+    if not enrolment_id:
+        return None
+    seat = db.get(Enrolment, enrolment_id)
+    if seat is None:
+        return None
+    return seat.batch_of or seat.id
+
+
+def same_batch(a: Agent, b: Agent) -> bool:
+    """Are these two agents on seats of one batch (GRPH-2495)?
+
+    Read from the seats, which the server wrote: a mate's `batch_of` names the seed's seat,
+    and the seed's batch is its own id. Two seats that are not batch mates have different
+    keys by construction, since their ids differ and neither names the other. An agent with
+    no session to read its seat from answers False, which leaves the enrolment rule as it was.
+    """
+    if not (a.enrolment_id and b.enrolment_id):
+        return False
+    db = object_session(a) or object_session(b)
+    if db is None:
+        return False
+    ka, kb = batch_key(db, a.enrolment_id), batch_key(db, b.enrolment_id)
+    return ka is not None and ka == kb
 
 
 NOT_INDEPENDENT = ("the only work in review was built by an agent you are not distinguishable "
@@ -6420,7 +6495,8 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
                     prd_id: str | None = None,
                     line_id: str | None = None,
                     review_only: bool = False,
-                    bound_only: bool = False) -> tuple[Enrolment, str]:
+                    bound_only: bool = False,
+                    batch_of: str | None = None) -> tuple[Enrolment, str]:
     """Mint one SEAT and return (row, plaintext). The code is shown once.
 
     One seat per agent, never one per role: two agents redeeming the same code would share an
@@ -6477,6 +6553,9 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
         # GRPH-1089. Stored, not inferred from item_id: a bound seat that may still review
         # other items is the default, and a crash must not be what turns it off or on.
         bound_only=bool(bound_only),
+        # GRPH-2495. The batch's first seat, so `independent` can tell one worker's
+        # registrations apart from two sessions without the worker declaring a parent.
+        batch_of=batch_of or None,
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=ENROLMENT_TTL_MINUTES),
     )
     from app.services import runs as runs_svc
@@ -6496,7 +6575,8 @@ def mint_enrolment_as(db: Session, *, minter_id: str, project_id: str, role: str
                       prd_id: str | None = None,
                       line_id: str | None = None,
                       review_only: bool = False,
-                      bound_only: bool = False) -> tuple[Enrolment, str]:
+                      bound_only: bool = False,
+                      batch_of: str | None = None) -> tuple[Enrolment, str]:
     """A planner mints a seat for an agent it is about to spawn (PRD-19 E7 / D-g).
 
     An orchestrator cannot paste a code out of a UI, so the capability has to exist for an
@@ -6527,7 +6607,8 @@ def mint_enrolment_as(db: Session, *, minter_id: str, project_id: str, role: str
     return issue_enrolment(db, project_id=project_id, role=role, wave=wave, minted_by=minter_id,
                            item_id=item_id, delegation_id=delegation_id, prd_id=prd_id,
                            line_id=line_id,
-                           review_only=review_only, bound_only=bound_only)
+                           review_only=review_only, bound_only=bound_only,
+                           batch_of=batch_of)
 
 
 UNSTICK_WAVE_PREFIX = "unstick:"
@@ -6624,7 +6705,18 @@ def reissue_enrolment(db: Session, *, enrolment_id: str) -> tuple[Enrolment, str
                            # is the power the flag exists to remove.
                            bound_only=bool(old.bound_only),
                            item_id=old.item_id if old.bound_only else None,
-                           delegation_id=old.delegation_id if old.bound_only else None)
+                           delegation_id=old.delegation_id if old.bound_only else None,
+                           # GRPH-2495. A batch mate's replacement is still that worker's
+                           # seat. A SEED's replacement joins the batch the old seed heads,
+                           # so its mates keep naming one batch; a seat that headed nothing
+                           # stays outside every batch.
+                           batch_of=old.batch_of or (old.id if _heads_a_batch(db, old.id)
+                                                     else None))
+
+
+def _heads_a_batch(db: Session, enrolment_id: str) -> bool:
+    return db.scalars(select(Enrolment.id).where(Enrolment.batch_of == enrolment_id)
+                      .limit(1)).first() is not None
 
 
 def enrolment_state(row: Enrolment, *, now: datetime | None = None) -> str:

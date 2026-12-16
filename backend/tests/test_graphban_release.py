@@ -11,6 +11,7 @@ stubbed verdict, and treating it as clean would pass the cut.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import pathlib
@@ -143,13 +144,16 @@ class FakeGH:
                 "tagName": args[2], "isDraft": False, "isPrerelease": False,
                 "assets": [{"name": pathlib.Path(args[3]).name}]}
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["release", "upload"] and args[2] in self.releases:
+            self.releases[args[2]]["assets"].append({"name": pathlib.Path(args[3]).name})
+            return subprocess.CompletedProcess(args, 0, "", "")
         return subprocess.CompletedProcess(args, 1, "", "unexpected")
 
     def created(self) -> bool:
         return any(c[:2] == ["release", "create"] for c in self.calls)
 
 
-def publish(src, tmp_path, *, dry_run=False, **kw):
+def publish(src, tmp_path, *, dry_run=False, gh=None, **kw):
     packed: list[str] = []
 
     def pack(ref, dest, api_only=False):
@@ -158,7 +162,8 @@ def publish(src, tmp_path, *, dry_run=False, **kw):
         (dest / rel.asset_name(VER)).write_bytes(b"tarball")
         return 0
 
-    gh = FakeGH()
+    gh = gh or FakeGH()
+    kw.setdefault("items", lambda ids: {})
     rc = rel.cmd_publish(src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
                          api_only=True, dry_run=dry_run, pack=pack, gh_run=gh, **kw)
     return rc, packed, gh
@@ -192,7 +197,8 @@ def test_off_dry_run_says_the_rule_is_off_and_packs_nothing(tmp_path, capsys):
 def test_this_repo_ships_the_rule_on():
     """GRPH-1119 turned the checked-in file on. Absent file is still the code default, off."""
     data = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
-    assert data == {RULE: True}
+    assert data == {RULE: True, rel.RULE_ITEMS_DONE: True, rel.RULE_TAG_FREE: True,
+                    rel.RULE_LOCK: True}
     assert rel.RULE_DEFAULTS[RULE] is False
 
 
@@ -442,3 +448,604 @@ def test_server_kinds_reads_item_kind_and_treats_404_as_no_kind(monkeypatch):
     monkeypatch.setattr(rel.urllib.request, "urlopen", refused)
     with pytest.raises(rel.KindsUnreadable, match="401"):
         rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+# ---- GRPH-2519: guardrails are release rules ------------------------------------------
+
+def _tag_prev_and_land(src, subject):
+    _git(src, "tag", "2026.10.2")
+    _land(src, subject, {"web/package.json": "{}\n"})
+    _git(src, "push", "-q", "origin", "main")
+
+
+@pytest.mark.parametrize("states, ok, why", [
+    ({"GRPH-9": ("done", True)}, False, "GRPH-9 is marked partial"),
+    ({"GRPH-9": ("review", False)}, False, "GRPH-9 is review"),
+    ({"GRPH-9": ("done", False)}, True, ""),
+    ({}, False, "GRPH-9 is not in the ledger"),
+], ids=["partial", "not-done", "all-done", "absent-from-ledger"])
+def test_items_in_range_must_be_done_and_not_partial(tmp_path, capsys, states, ok, why):
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                             items=lambda ids: states)
+    assert (rc == 0) is ok
+    if not ok:
+        err = capsys.readouterr().err
+        assert why in err and rel.RULE_ITEMS_DONE in err
+        assert not gh.created()
+
+
+def test_items_rule_off_lets_a_partial_item_through(tmp_path):
+    src = make_repo(tmp_path, {RULE: False, rel.RULE_ITEMS_DONE: False})
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, items=lambda ids: {"GRPH-9": ("done", True)})
+    assert rc == 0
+
+
+def test_a_tag_that_exists_on_the_remote_is_refused(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    _git(src, "tag", "-d", VER)
+    rc, packed, gh = publish(src, tmp_path)
+    assert rc == 1 and not gh.created() and packed == []
+    err = capsys.readouterr().err
+    assert rel.RULE_TAG_FREE in err and VER in err
+
+
+def test_an_asset_less_release_at_the_same_commit_resumes_with_upload(tmp_path, capsys):
+    """`gh release create` made the tag, then the asset failed: the resume must still work."""
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": False, "assets": []}
+    rc, packed, gh = publish(src, tmp_path, gh=gh)
+    assert rc == 0, capsys.readouterr().err
+    assert any(c[:2] == ["release", "upload"] for c in gh.calls)
+    assert not gh.created()
+
+
+def test_an_asset_less_release_whose_tag_is_another_commit_is_refused(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    _land(src, "GRPH-9: later (#9)", {"web/package.json": "{}\n"})
+    _git(src, "push", "-q", "origin", "main")
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": False, "assets": []}
+    rc, packed, gh = publish(src, tmp_path, gh=gh, items=lambda ids: {"GRPH-9": ("done", False)})
+    assert rc == 1 and packed == []
+    assert rel.RULE_TAG_FREE in capsys.readouterr().err
+
+
+# ---- the release lock ------------------------------------------------------------------
+
+def _plant_lock(src, holder, expires):
+    tree = _git(src, "hash-object", "-t", "tree", "-w", "/dev/null")
+    sha = _git(src, "commit-tree", tree, "-m",
+               f"graphban release lock\n\nholder: {holder}\nversion: {VER}\n"
+               f"expires: {expires}\n")
+    _git(src, "push", "-q", "origin", f"{sha}:{rel.LOCK_REF}")
+    return sha
+
+
+def _remote_lock(src):
+    return _git(src, "ls-remote", "origin", rel.LOCK_REF)
+
+
+def test_a_live_lock_held_by_another_session_refuses_and_names_the_holder(tmp_path, capsys,
+                                                                          monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: False})
+    _plant_lock(src, "other-session@box", 2_000_000_000)
+    rc, packed, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
+    assert rc == 1 and packed == [] and not gh.created()
+    err = capsys.readouterr().err
+    assert rel.RULE_LOCK in err and "other-session@box" in err
+    assert _remote_lock(src)  # not ours to drop
+
+
+def test_dry_run_says_publish_would_refuse_under_a_live_lock(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: False})
+    _plant_lock(src, "other-session@box", 2_000_000_000)
+    rc, _, _ = publish(src, tmp_path, dry_run=True, lock_now=lambda: 1_900_000_000)
+    assert rc == 1
+    assert "other-session@box" in capsys.readouterr().err
+
+
+def test_an_expired_lock_is_taken_over_and_dropped_after_publish(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: False})
+    _plant_lock(src, "dead-session@box", 1_000)
+    rc, packed, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
+    assert rc == 0 and gh.created()
+    assert _remote_lock(src) == ""
+
+
+def test_publish_takes_the_lock_while_it_works_and_drops_it_on_refusal(tmp_path,
+                                                                        monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: True})
+    seen = []
+
+    def scan(repo, sha):
+        seen.append(rel.read_lock(src))
+        return False, "findings"
+
+    rc, _, _ = publish(src, tmp_path, scan=scan)
+    assert rc == 1
+    assert seen and seen[0][1] == "me@here"
+    assert _remote_lock(src) == ""
+
+
+def test_a_lost_race_for_an_absent_lock_refuses(tmp_path, monkeypatch):
+    """The push is a compare-and-swap: a lock that appears after the read wins."""
+    src = make_repo(tmp_path, {RULE: False})
+    real_read = rel.read_lock
+    calls = []
+
+    def racing_read(repo, git_run=None):
+        calls.append(1)
+        if len(calls) == 1:
+            _plant_lock(src, "racer@box", 2_000_000_000)
+            return None
+        return real_read(repo, git_run=git_run)
+
+    monkeypatch.setattr(rel, "read_lock", racing_read)
+    mine, said = rel.acquire_lock(src, VER, "me@here", now=lambda: 1_900_000_000)
+    assert mine is None and "racer@box" in said
+
+
+def test_lock_rule_off_says_so_and_takes_nothing(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False, rel.RULE_LOCK: False})
+    _plant_lock(src, "other-session@box", 2_000_000_000)
+    rc, _, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
+    assert rc == 0 and gh.created()
+    assert f"rule {rel.RULE_LOCK}: off" in capsys.readouterr().out
+
+
+# ---- GRPH-2528: docs/release.md describes every rule; the same-commit tag refusal ----
+
+_RUNBOOK = REPO / "docs/release.md"
+
+
+def test_every_rule_in_RULE_DEFAULTS_has_its_own_section_in_the_runbook():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    missing = [r for r in rel.RULE_DEFAULTS if f"### Rule: `{r}`" not in text]
+    assert not missing, f"docs/release.md has no section for {missing}"
+
+
+def test_the_runbook_shows_the_checked_in_rules_file():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    shown = None
+    for block in text.split("```json")[1:]:
+        body = block.split("```", 1)[0]
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and set(doc) & set(rel.RULE_DEFAULTS):
+            shown = doc
+            break
+    actual = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
+    assert shown == actual, "the rules file shown in docs/release.md is not the checked-in one"
+
+
+def test_the_runbook_says_which_rules_are_on_with_no_file_and_how_partial_is_marked():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    assert "default (off)" not in text  # the pre-GRPH-2519 claim
+    on = [r for r, v in rel.RULE_DEFAULTS.items() if v]
+    para = text[text.index("With **no file**"):][:600]
+    assert all(r in para for r in on), para
+    assert "the tag `partial`" in text
+    assert "GRAPHBAN_API_KEY" in text and "GRAPHBAN_URL" in text
+    assert f"git push origin :{rel.LOCK_REF}" in text
+    assert "GRAPHBAN_RELEASE_HOLDER" in text and "30 minutes" in text
+
+
+def test_a_tag_at_this_commit_with_no_release_says_so_and_names_the_fix(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    rc, packed, gh = publish(src, tmp_path)
+    assert rc == 1 and not gh.created() and packed == []
+    err = capsys.readouterr().err
+    assert f"tag {VER} is already on origin at this commit" in err
+    assert "with no GitHub Release" in err
+    assert f"gh release create {VER} --verify-tag" in err
+    assert "pick the next version" not in err
+
+
+# ---- GRPH-2524: a major package bump is held to its release notes -------------------------
+#
+# Notes live in docs/release-notes/<tag>.md at the tagged commit. The pure rule first, then
+# the command as the release workflows run it, then the workflows themselves: a rule nothing
+# calls refuses nothing.
+
+BREAKING = "## Breaking\n- `gbfleet until --old` is gone\n\n## Changes\n- x\n"
+
+
+def test_major_bump_after_1_0_without_breaking_is_refused():
+    ok, msg = rel.check_major_bump("fleet-v2.0.0", "fleet-v1.4.2", "## Changes\n- x\n")
+    assert not ok
+    assert "## Breaking" in msg and "fleet-v1.4.2" in msg
+    assert "docs/release-notes/fleet-v2.0.0.md" in msg
+
+
+def test_major_bump_with_no_notes_file_is_refused_and_names_the_file():
+    ok, msg = rel.check_major_bump("cli-v2.0.0", "cli-v1.3.0", None)
+    assert not ok
+    assert "docs/release-notes/cli-v2.0.0.md is not in the tagged commit" in msg
+
+
+def test_major_bump_with_an_empty_breaking_heading_is_refused():
+    ok, _ = rel.check_major_bump("cli-v2.0.0", "cli-v1.0.0", "## Breaking\n\n## Changes\n- x\n")
+    assert not ok
+
+
+def test_major_bump_with_breaking_passes():
+    ok, _ = rel.check_major_bump("cli-v2.0.0", "cli-v1.3.0", BREAKING)
+    assert ok
+
+
+@pytest.mark.parametrize("tag,prev", [("fleet-v1.5.0", "fleet-v1.4.9"),
+                                      ("fleet-v0.19.0", "fleet-v0.18.74"),
+                                      ("cli-v0.1.0", None)])
+def test_minors_and_a_first_0_x_tag_need_no_notes(tag, prev):
+    assert rel.check_major_bump(tag, prev, None)[0]
+
+
+def test_the_1_0_cut_needs_notes_that_link_the_stability_doc():
+    """0.x -> 1.0.0 breaks nothing, so it is not held to ## Breaking — it is held to saying
+    what it freezes."""
+    cut = ("fleet-v1.0.0", "fleet-v0.18.74")
+    ok, msg = rel.check_major_bump(*cut, "Fleet 1.0.\n")
+    assert not ok and "the 1.0 cut" in msg and "docs/stability.md" in msg
+    ok, msg = rel.check_major_bump(*cut, None)
+    assert not ok and "docs/release-notes/fleet-v1.0.0.md is not in the tagged commit" in msg
+    assert rel.check_major_bump(*cut, "See [what 1.0 freezes](../stability.md).\n")[0]
+    assert rel.check_major_bump(*cut, "Frozen surfaces: docs/stability.md\n")[0]
+
+
+@pytest.mark.parametrize("tag,prev,names", [
+    # The bounce: against this repo's tags this printed "the 1.0 cut over fleet-v0.18.74".
+    ("fleet-v2.0.0", "fleet-v0.18.74", "fleet-v1.0.0"),
+    ("fleet-v1.1.0", "fleet-v0.18.74", "fleet-v1.0.0"),
+    ("cli-v3.0.0", "cli-v1.2.0", "cli-v2.0.0"),
+    ("cli-v2.1.0", "cli-v1.2.0", "cli-v2.0.0"),
+])
+def test_a_major_bump_that_is_not_the_next_n_0_0_is_refused_and_names_it(tag, prev, names):
+    """Good notes do not rescue a wrong number: a version on PyPI is never reused."""
+    ok, msg = rel.check_major_bump(tag, prev, BREAKING + "docs/stability.md\n")
+    assert not ok and f"Tag {names}" in msg
+    assert ("the 1.0 cut" in msg) == prev.split("-v")[1].startswith("0.")
+
+
+def test_no_earlier_tag_in_sight_for_a_1_x_tag_is_unmeasured_not_a_pass():
+    """Sabotage: treat "no previous tag" as a first release, and a checkout that fetched no
+    tags waves every major through."""
+    ok, msg = rel.check_major_bump("fleet-v2.0.0", None, BREAKING)
+    assert not ok and "unmeasured" in msg and "git fetch --tags origin" in msg
+
+
+def _tagged_repo(tmp_path: pathlib.Path, *tags: str) -> pathlib.Path:
+    repo = tmp_path / "pkgrepo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    (repo / "f").write_text("x")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "x")
+    for t in tags:
+        _git(repo, "tag", t)
+    return repo
+
+
+def _commit_notes(repo: pathlib.Path, tag: str, text: str) -> None:
+    path = repo / rel.package_notes_path(tag)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", f"notes for {tag}")
+
+
+def test_previous_package_tag_reads_only_that_package(tmp_path):
+    repo = _tagged_repo(tmp_path, "fleet-v1.9.0", "fleet-v1.10.0", "cli-v1.20.0", "fleet-v2.1.0")
+    assert rel.previous_package_tag(repo, "fleet-v2.0.0") == "fleet-v1.10.0"
+
+
+def test_the_command_refuses_then_passes_on_the_notes_in_the_commit(tmp_path, monkeypatch,
+                                                                    capsys):
+    """`main()` as release-*.yml runs it: argparse, the previous-tag lookup, the notes read
+    from the commit, the exit code. Sabotage: make the dispatch `return 0`, and the refusals
+    here pass a 2.0.0 with nothing in its notes."""
+    repo = _tagged_repo(tmp_path, "fleet-v1.3.0", "fleet-v1.4.0", "cli-v0.9.0")
+    monkeypatch.chdir(repo)
+    cmd = ["check-major-bump", "fleet-v2.0.0"]
+
+    assert rel.main(cmd) == 1                       # no notes file at all
+    assert "docs/release-notes/fleet-v2.0.0.md is not in the tagged commit" in \
+        capsys.readouterr().err
+
+    _commit_notes(repo, "fleet-v2.0.0", "## Changes\n- x\n")
+    assert rel.main(cmd) == 1                       # notes, no ## Breaking
+    err = capsys.readouterr().err
+    assert "major bump over fleet-v1.4.0" in err and "## Breaking" in err
+
+    _commit_notes(repo, "fleet-v2.0.0", BREAKING)
+    assert rel.main(cmd) == 0
+    assert "notes carry ## Breaking" in capsys.readouterr().out
+    assert rel.main(["check-major-bump", "fleet-v1.5.0"]) == 0     # a minor needs no notes
+    assert rel.main(["check-major-bump", "fleet-v3.0.0"]) == 1     # skips 2.0.0
+    assert "Tag fleet-v2.0.0" in capsys.readouterr().err
+
+
+def test_the_command_reads_the_notes_at_the_ref_not_the_working_tree(tmp_path, monkeypatch):
+    repo = _tagged_repo(tmp_path, "cli-v1.0.0")
+    _commit_notes(repo, "cli-v2.0.0", "## Changes\n- x\n")
+    without = _git(repo, "rev-parse", "HEAD")
+    _commit_notes(repo, "cli-v2.0.0", BREAKING)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-major-bump", "cli-v2.0.0"]) == 0
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--ref", without]) == 1
+    # An edit beside the tag is not the release's notes.
+    _git(repo, "checkout", "-q", without)
+    (repo / rel.package_notes_path("cli-v2.0.0")).write_text(BREAKING)
+    assert rel.main(["check-major-bump", "cli-v2.0.0"]) == 1
+
+
+def test_the_notes_flag_tries_a_file_before_it_is_merged(tmp_path, monkeypatch):
+    repo = _tagged_repo(tmp_path, "cli-v1.0.0")
+    draft = tmp_path / "draft.md"
+    draft.write_text(BREAKING)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--notes", str(draft)]) == 0
+    draft.write_text("## Changes\n- x\n")
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--notes", str(draft)]) == 1
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--notes", str(tmp_path / "no")]) == 1
+
+
+@pytest.mark.parametrize("workflow", ["release-fleet.yml", "release-cli.yml"])
+def test_both_release_workflows_run_the_check_before_anything_is_published(workflow):
+    """A package release IS a tag push, so the workflow is the only release path there is.
+    Sabotage: drop the step, and `git push origin fleet-v2.0.0` publishes unchecked."""
+    import yaml
+    steps = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text())[
+        "jobs"]["publish"]["steps"]
+    runs = [str(s.get("run") or "") for s in steps]
+    check = next((i for i, r in enumerate(runs) if "check-major-bump" in r), None)
+    assert check is not None, f"{workflow} never runs check-major-bump"
+    assert runs[check].strip() == ('python3 scripts/graphban_release.py check-major-bump '
+                                   '"$GITHUB_REF_NAME" --ref "$GITHUB_SHA"')
+    assert "--notes" not in runs[check]            # held to the committed file, no override
+    publish = next(i for i, s in enumerate(steps)
+                   if str(s.get("uses") or "").startswith("pypa/gh-action-pypi-publish"))
+    build = next(i for i, r in enumerate(runs) if r.startswith("uv build"))
+    assert check < build < publish
+    checkout = next(s for s in steps if str(s.get("uses") or "").startswith("actions/checkout"))
+    assert checkout["with"]["fetch-depth"] == 0     # the earlier tags are what it compares to
+
+
+# ---- GRPH-2526: a fleet release stamps RELEASED_WITH with the box CalVer it ships with ----
+
+_COMPAT = ('"""compat"""\nRELEASED_WITH = "{v}"\n'
+           'COMPATIBLE = "compatible"\n')
+_FLEET_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+               '[[package]]\nname = "graphban-fleet"\nversion = "{v}"\n')
+
+
+def _fg(repo, *a):
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                           *a], check=True, capture_output=True, text=True).stdout
+
+
+def _fcommit(repo, edits, msg):
+    for path, text in edits.items():
+        p = repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    _fg(repo, "add", "-A")
+    _fg(repo, "commit", "-q", "-m", msg)
+
+
+_MATRIX = ("# Adapters\n\ngbfleet 0.18.1 was the first to ship gbagent.\n\n## The matrix\n\n"
+           "| Vendor | Verified | Range |\n| --- | --- | --- |\n"
+           "| `claude` | `claude 0.18.1` | any |\n"
+           "| `gbagent` | `gbagent 0.18.1` | **exactly `0.18.1`** — a pin, not a range |\n")
+
+
+def _fleet_repo(tmp_path, *, released_with="2026.12.1"):
+    repo = tmp_path / "fleet-repo"
+    repo.mkdir()
+    _fg(repo, "init", "-q")
+    _fcommit(repo, {
+        "docs/fleet-adapters.md": _MATRIX,
+        "backend/app/version.py": '__version__ = "2026.12.1"\n',
+        "fleet/pyproject.toml": '[project]\nname = "graphban-fleet"\nversion = "0.18.1"\n',
+        "fleet/uv.lock": _FLEET_LOCK.format(v="0.18.1"),
+        "fleet/src/gbfleet/server_compat.py": _COMPAT.format(v=released_with),
+    }, "base")
+    _fg(repo, "tag", "2026.12.1")
+    _fg(repo, "tag", "fleet-v0.18.1")
+    return repo
+
+
+def _ship_backend_in(repo, calver):
+    """A backend change, then the CalVer that publishes it."""
+    _fcommit(repo, {"backend/app/x.py": f"# {calver}\n"}, f"backend change for {calver}")
+    _fcommit(repo, {"backend/app/version.py": f'__version__ = "{calver}"\n'},
+             f"Stamp product version {calver}")
+    _fg(repo, "tag", calver)
+
+
+def test_THE_CALL_fleet_bump_stamps_released_with_in_the_same_change(tmp_path, capsys,
+                                                                     monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.9")
+    _ship_backend_in(repo, "2026.12.10")  # compared as numbers: .10 is after .9
+    _fcommit(repo, {"fleet/src/gbfleet/x.py": "x = 1\n"}, "fleet change")
+    rc = rel.cmd_fleet_bump(repo, "0.18.2", ref="HEAD")
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert 'RELEASED_WITH = "2026.12.10"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
+    lock = (repo / "fleet/uv.lock").read_text()
+    assert 'name = "graphban-fleet"\nversion = "0.18.2"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    assert "RELEASED_WITH 2026.12.10" in out and "fleet/src/gbfleet/server_compat.py" in out
+    # The stamped tree passes the tag guard once merged.
+    _fg(repo, "commit", "-q", "-am", "Bump fleet")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+
+
+def test_fleet_bump_picks_the_first_calver_that_carries_the_newest_backend_change(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.5")
+    _fcommit(repo, {"README": "x\n"}, "docs only")
+    _fg(repo, "tag", "2026.12.6")  # later CalVer, no new backend: not required
+    written, said = rel.fleet_bump(repo, "0.18.2")
+    assert rel.SERVER_COMPAT in written
+    assert 'RELEASED_WITH = "2026.12.5"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+def test_fleet_bump_with_no_backend_change_keeps_released_with(tmp_path):
+    repo = _fleet_repo(tmp_path, released_with="2026.12.1")
+    _fcommit(repo, {"fleet/src/gbfleet/x.py": "x = 1\n"}, "fleet only")
+    _, said = rel.fleet_bump(repo, "0.18.2")
+    assert 'RELEASED_WITH = "2026.12.1"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert "unchanged" in said
+
+
+def test_fleet_bump_refuses_while_the_backend_change_is_in_no_calver(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    _fcommit(repo, {"backend/app/x.py": "y = 2\n"}, "unpublished backend")
+    rc = rel.cmd_fleet_bump(repo, "0.18.2", ref="HEAD")
+    assert rc == 1
+    assert "no published CalVer contains" in capsys.readouterr().err
+    assert 'version = "0.18.1"' in (repo / "fleet/pyproject.toml").read_text()
+
+
+def test_check_fleet_tag_refuses_a_stale_released_with_naming_both_versions(tmp_path):
+    repo = _fleet_repo(tmp_path, released_with="2026.12.1")
+    _ship_backend_in(repo, "2026.12.4")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok
+    assert "RELEASED_WITH is 2026.12.1, older than 2026.12.4" in msg
+    assert "fleet-bump 0.18.2" in msg
+
+
+def test_check_fleet_tag_passes_a_current_released_with(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": _COMPAT.format(v="2026.12.4")},
+             "Bump fleet")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+    assert "RELEASED_WITH 2026.12.4" in msg
+
+
+def test_check_fleet_tag_refuses_an_unreadable_released_with(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": "RELEASED_WITH = SOMETHING\n"}, "x")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "no readable RELEASED_WITH" in msg
+
+
+def test_this_repos_released_with_is_readable_by_the_release_script():
+    text = (REPO / rel.SERVER_COMPAT).read_text()
+    m = rel._RELEASED_WITH_RE.search(text)
+    assert m and rel.parse_calver(m.group(2)), "fleet-bump could not stamp RELEASED_WITH"
+    assert rel._FLEET_LOCK_VER_RE.search((REPO / rel.FLEET_LOCK).read_text())
+
+
+def test_fleet_bump_writes_the_gbagent_row_of_the_adapter_matrix_and_no_other(tmp_path):
+    """`fleet/tests/test_adapters.py` fails when gbagent's row and the package disagree, so a
+    bump that left the row behind would be red in CI and finished by hand."""
+    repo = _fleet_repo(tmp_path)
+    written, _ = rel.fleet_bump(repo, "0.18.2")
+    matrix = (repo / rel.FLEET_MATRIX).read_text()
+    assert "| `gbagent` | `gbagent 0.18.2` | **exactly `0.18.2`** — a pin" in matrix
+    assert "| `claude` | `claude 0.18.1` | any |" in matrix          # another vendor's row
+    assert "gbfleet 0.18.1 was the first to ship gbagent." in matrix  # prose, not the row
+    assert rel.FLEET_MATRIX in written
+
+
+def test_fleet_bump_says_when_the_gbagent_row_does_not_quote_the_old_version(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    (repo / rel.FLEET_MATRIX).write_text("| `gbagent` | `gbagent 0.17.0` | pinned |\n")
+    written, said = rel.fleet_bump(repo, "0.18.2")
+    assert rel.FLEET_MATRIX not in written
+    assert "gbagent's row does not quote 0.18.1" in said and "by hand" in said
+
+
+def test_fleet_bump_refuses_a_version_before_the_one_in_the_tree(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    assert rel.cmd_fleet_bump(repo, "0.17.9", ref="HEAD") == 1
+    assert "0.17.9 is before the fleet version in this tree, 0.18.1" in capsys.readouterr().err
+
+
+def test_a_refused_fleet_bump_writes_nothing(tmp_path):
+    """Every text is worked out before any file is written: no version in one file and not
+    the next."""
+    repo = _fleet_repo(tmp_path)
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": "RELEASED_WITH = SOMETHING\n"}, "x")
+    with pytest.raises(ValueError, match="no readable RELEASED_WITH"):
+        rel.fleet_bump(repo, "0.18.2")
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+def test_the_same_fleet_version_again_moves_a_stale_released_with(tmp_path):
+    """What `check-fleet-tag`'s refusal tells the operator to run: the version is already
+    bumped, the constant is behind."""
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    _fcommit(repo, {"fleet/pyproject.toml":
+                    '[project]\nname = "graphban-fleet"\nversion = "0.18.2"\n'}, "hand bump")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "fleet-bump 0.18.2" in msg
+    rel.fleet_bump(repo, "0.18.2")
+    _fg(repo, "commit", "-q", "-am", "stamp")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+
+
+def test_the_fleet_bump_subcommand_is_wired_and_takes_a_tag_or_a_version(tmp_path, capsys,
+                                                                         monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "fleet-v0.18.2"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("graphban-fleet 0.18.2; RELEASED_WITH 2026.12.1")
+    assert "git tag fleet-v0.18.2" in out
+    assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
+
+
+def test_this_repos_adapter_matrix_has_the_row_fleet_bump_writes():
+    row = rel._GBAGENT_ROW_RE.search((REPO / rel.FLEET_MATRIX).read_text(encoding="utf-8"))
+    assert row and rel.fleet_version(REPO) in row.group(0)
+
+
+def test_the_package_runbook_names_fleet_bump_and_what_it_writes():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "graphban_release.py fleet-bump" in text
+    assert "RELEASED_WITH" in text and rel.SERVER_COMPAT.as_posix() in text
+
+
+def test_the_carrying_calver_is_picked_by_number_not_by_string(tmp_path):
+    """Two CalVers contain the newest backend change: 2026.12.9, which shipped it, and
+    2026.12.10 after it. As strings ".10" sorts first and the fleet would require a box
+    newer than it needs; as numbers it is .9."""
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.9")
+    _fcommit(repo, {"README": "x\n"}, "docs only")
+    _fg(repo, "tag", "2026.12.10")
+    carrying, last, _ = rel.carrying_calver(repo, (0, 18, 2), "HEAD")
+    assert last and carrying == "2026.12.9"
+    rel.fleet_bump(repo, "0.18.2")
+    assert 'RELEASED_WITH = "2026.12.9"' in (repo / rel.SERVER_COMPAT).read_text()

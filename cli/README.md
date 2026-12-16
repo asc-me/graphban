@@ -170,7 +170,7 @@ gban adopt                          # the plan: every file, home-config entry an
 gban adopt --apply                  # make those changes, snapshotted first in one manifest
 gban adopt --undo                   # preview what the undo restores, deletes and leaves
 gban adopt --undo --apply           # undo without asking; the server project is kept
-gban adopt --undo --delete-project  # …and delete the server project too, after a confirmation
+gban adopt --undo --delete-project  # …and archive the server project too, after a confirmation
 gban adopt --undo --export          # first write the project's rules into AGENTS.md (else CLAUDE.md)
 ```
 
@@ -214,7 +214,10 @@ intent and before anything else is written — so a create the server refuses st
 the repo and home configs untouched, and `gban adopt --undo` removes the manifest. A name
 already held by a project you cannot read stops with `--project` as the fix; no other name is
 tried. `gban adopt --undo` names a project the adopt created and, at a terminal, asks whether
-to delete it too (default no); without one it is kept unless `--delete-project --yes`.
+to archive it too (default no); without one it is kept unless `--delete-project --yes`.
+`gban adopt` in a repo whose only match is an archived project plans `project: unarchive <id>`
+and `--apply` brings it back — same id and tag, no new project; a live match wins over an
+archived one.
 
 **`gban adopt --undo` previews first.** Alone it prints what the undo would do and changes
 nothing: each repo file it would restore, delete or trim (`.gitignore` loses only the adopt's
@@ -226,8 +229,10 @@ previews. `--undo --apply` (or `--yes`) undoes without asking. The preview and t
 the same decision per file and entry (`adopt.decide_files` / `decide_entries`), so they cannot
 disagree. `--undo --export` first writes the project's rules in plain words into a marked
 section of `AGENTS.md` (else `CLAUDE.md`, else a new `AGENTS.md`), so a repo leaving Graphban
-keeps them; `--undo --delete-project` also deletes the server project, after a confirmation
-(`--yes` confirms it for a script).
+keeps them; `--undo --delete-project` also archives the server project, after a confirmation
+(`--yes` confirms it for a script). It never deletes it: a delete frees the project's id and
+tag to be issued again, so `TAG-1` could come to name another project's item. A permanent
+delete is an admin's act on the server (`DELETE /api/projects/{id}`, GRPH-2500).
 
 ## Enabling delegation on a project
 
@@ -288,10 +293,11 @@ Three properties worth knowing, each of which is a bug this command exists to no
   repository, so writing it from a scratch repo repointed the main one. When `--scope user`
   replaces a user-level `gbfleet` entry pointing at a different repository or project, the
   file is first saved as `<file>.bak-<timestamp>` and the line names the old and new targets.
-- **`--auto` matches, and says so.** A project carries no repository link — no remote, no
-  path — so `--auto` compares your project ids and names against this directory, what is in
-  it, and its siblings. One level, never a recursive walk. Two directories answering to one
-  project, or one directory answering to two, are **refused rather than guessed**: a
+- **`--auto` matches, and says so.** It looks at this directory, what is in it, and its
+  siblings — one level, never a recursive walk — and matches each checkout by git remote
+  first (a project whose `repo_url` is one of its remotes), then, for a checkout no project
+  claims by remote, by your project ids and names. Two checkouts answering to one project,
+  or one checkout answering to two, by remote or by name, are **refused rather than guessed**: a
   credential minted into the wrong repository is not a mistake anybody notices quickly.
 - **It refuses to write a key into a file git tracks.** `--scope project` on a tracked
   `.mcp.json` or `.grok/config.toml` is refused rather than warned about, because a warning

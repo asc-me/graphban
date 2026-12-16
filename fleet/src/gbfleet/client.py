@@ -714,6 +714,22 @@ class Graphban:
         tools = self._rpc("tools/list", {}, label="tools/list").get("tools")
         return list(tools) if isinstance(tools, list) else []
 
+    def server_info(self) -> dict:
+        """The box's `serverInfo` from an MCP `initialize` — its name and CalVer (GRPH-2522).
+
+        Not a tool call, so like `list_tools` it does not consult `allowed`: every MCP client
+        sends `initialize` before it has a role at all. `server_compat` judges the version;
+        this only fetches it. `{}` when the reply carries no `serverInfo` object (an older
+        box), which the judge reads as unknown, not as compatible.
+        """
+        result = self._rpc("initialize", {
+            "protocolVersion": SHARED_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "gbfleet", "version": __version__},
+        }, label="initialize")
+        info = result.get("serverInfo")
+        return dict(info) if isinstance(info, dict) else {}
+
     def _rpc(self, method: str, params: dict, *, label: str) -> dict:
         """The single outbound request. `call` checks the allowlist before reaching here."""
         request_id = next(self._ids)

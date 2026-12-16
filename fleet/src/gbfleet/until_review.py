@@ -158,6 +158,7 @@ def _review_waits_on_live(wave: Wave, unheld: list, live: list, *,
             observe.emit("review_waits_on_live_child", review=rid,
                          pid=pid, item=item, gate=gate or "")
 
+    live = [c for c in live if not _exited(c)]
     for row in unheld:
         rid = str(row["id"])
         named = False
@@ -183,7 +184,16 @@ def _review_busy(live: list, review_spawned: list | tuple) -> bool:
     out of the next spawn's reach, and the rows nobody holds should not wait the 15-30
     minutes its review takes. The memory gate and child cap still apply to every spawn.
     """
-    return any(c in review_spawned and not _has_claimed(c) for c in live)
+    return any(c in review_spawned and not _has_claimed(c) and not _exited(c) for c in live)
+
+
+def _exited(child) -> bool:
+    """Polled now: the child's process has exited (GRPH-2494). `live` is read at the top of
+    a pass and the review branch runs many server reads later, so a reviewer that died in
+    between, or one adopted as a zombie, must not hold the rows it never claimed. The next
+    pass's `finished` reaps it and records its outcome."""
+    poll = getattr(getattr(child, "process", None), "poll", None)
+    return callable(poll) and poll() is not None
 
 
 def _has_claimed(child) -> bool:
@@ -491,6 +501,21 @@ def needs_person_line(row: dict) -> str:
 REVIEW_REFUSED_DEPENDENCY = "dependencies_open"
 
 
+#: GRPH-2499. A row `claim_review` refuses every seat on this credential, as not independent
+#: of its builder. The pass records `review_refused: <id>: not independent of <author>`.
+REVIEW_REFUSED = "review_refused"
+
+
+def forget_review_reads(memo: dict) -> None:
+    """Drop every remembered `review_refusal` read, so the next cycle asks again (GRPH-2499).
+
+    Called when a reviewer exits holding nothing. Its refusal may be the server's answer that
+    the read made before it was spawned did not yet carry, and the memo would otherwise let
+    the next reviewer start inside HOLD_RECHECK_SECONDS on the old, empty answer.
+    """
+    memo.clear()
+
+
 def review_refusal(details: dict) -> str:
     """Why `claim_review` withholds this in-review row from EVERY reviewer, or "" (GRPH-2426).
 
@@ -505,6 +530,13 @@ def review_refusal(details: dict) -> str:
         return ""
     if review_held(details):
         return ""
+    # GRPH-2499. The server's answer to "would a review seat on this drain's credential be
+    # refused this row as not independent of its builder?". Every reviewer this drain starts
+    # is such a seat, so each would call `claim_review` once and exit: GRPH-2408 was handed
+    # to eight of them in one pass.
+    refused = " ".join(str(details.get("review_refused") or "").split())
+    if refused:
+        return f"{REVIEW_REFUSED}: {details.get('id') or '(item)'}: {refused}"
     brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
     deps = [str(d).strip() for d in brief.get("blocked_by") or [] if str(d or "").strip()]
     if deps:

@@ -393,7 +393,7 @@ function SetUpThisMachineSection() {
       tool: "gban",
       h: "Log in",
       b: "Stores the session where gbfleet can read it. Name this machine when you register — there is no host-set command; Outposts groups by register_agent(label=\"<model> @ <host>\").",
-      cmd: `gban login --server ${origin}`,
+      cmd: `gban --server ${origin} login`,
       optional: "",
       out: "",
     },
