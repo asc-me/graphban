@@ -1781,6 +1781,10 @@ OPEN_TOOLS: dict[str, str] = {
     "unlink_code": "the inverse of link_code and gated the same",
     "report_graphban_issue": "feedback about Graphban itself, to its maintainers. It touches "
                              "no project data, so no project role bears on it",
+    "create_project_link": "records a one-way link on a project the caller can already "
+                           "write; it grants no membership and no write on the target. "
+                           "The planner-only refusal is GRPH-2576, so this call stays "
+                           "open to every role until that item",
 
     # ---- open, and NOBODY HAS ARGUED IT (GRPH-516) ---------------------------------------
     # Each of these is a candidate the ticket names and none is obvious. They are recorded as
