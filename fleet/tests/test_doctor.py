@@ -801,6 +801,24 @@ def test_runbook_says_two_deploy_keys_need_two_ssh_host_aliases():
     assert "IdentitiesOnly yes" in doc
 
 
+def test_runbook_read_rejects_the_windows_default_codec(monkeypatch):
+    """The runbook's left arrow is UTF-8 byte 0x90. A bare read_text() on Windows uses
+    cp1252 and raises before the assertions (Fleet tests Windows, charmap at that byte).
+    Force that default and call the runbook test. Sabotage: drop encoding="utf-8" from
+    its read_text() and this fails on every OS, not only Windows.
+    """
+    real = Path.read_text
+
+    def as_windows(self, encoding=None, errors=None):
+        # 3.12 Path.read_text has no newline argument; do not forward one.
+        if encoding is None:
+            encoding = "cp1252"
+        return real(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", as_windows)
+    test_runbook_says_two_deploy_keys_need_two_ssh_host_aliases()
+
+
 # --- the claude login is its own line, whatever the sandbox says (GRPH-2548) ---------
 
 @pytest.mark.parametrize("answer", [True, False, None])
