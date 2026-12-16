@@ -37,6 +37,9 @@ LOCAL_TOOLS = {
     # linked box would create the link on the cloud — a different deployment. Project
     # links exist only between projects on this one.
     "create_project_link",
+    # Same deployment, both directions of the record (GRPH-2576). Proxying would
+    # remove or list the cloud's links, which are not this box's.
+    "remove_project_link", "list_project_links",
     # Both names, because the proxy decides local-vs-remote BEFORE the dispatcher
     # normalizes aliases — a retired name must not start proxying to the cloud (AL-262).
     "report_graphban_issue", "report_agentledger_issue",

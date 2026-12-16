@@ -187,6 +187,18 @@ def require_readable(db: Session, user_id: str, project_id: str | None, what: st
         raise HTTPException(404, f"{what} not found")
 
 
+def require_write_membership(db: Session, user_id: str, project_id: str) -> None:
+    """The person who minted the calling key must be able to write this project.
+
+    A key never outranks its minter (GRPH-2576). The target project has already
+    been found, so this is a membership refusal and names the project — not a
+    404, which would hide a project the caller was allowed to name.
+    """
+    if can_write(db, user_id, project_id):
+        return
+    raise Forbidden(f"missing membership: write on project {project_id}")
+
+
 def require_writable(db: Session, user_id: str, project_id: str | None, what: str = "project") -> None:
     """REST guard for mutations. 404 hides existence; a read-only member gets the
     honest 403 (they can already see the resource)."""

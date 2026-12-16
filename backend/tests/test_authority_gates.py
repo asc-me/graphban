@@ -109,6 +109,10 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # consults the row. The membership check that the minter can write the target
         # is GRPH-2576.
         "create_project_link",
+        # GRPH-2576. QUALITY, not a new authority grant. Remove does not delete
+        # the row or the items already filed, and it grants no membership. List
+        # is a read of that same row, including one whose filing says it is gone.
+        "remove_project_link", "list_project_links",
         "update_item", "search_items", "add_memory", "search_memory",
         # GRPH-1681. Quality, not authority: opens the project's one maintenance line, and
         # is planner-only by `fleet.TOOL_ROLES` (a person has the same act through REST).

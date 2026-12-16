@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.errors import Validation
-from app.models import Event
+from app.models import Event, Membership
 from app.services import mcp_proxy, project_links as project_links_svc
 
 
@@ -53,12 +53,12 @@ def _err(client, key, name, args):
     return res["structuredContent"]["error"]["code"], res["content"][0]["text"]
 
 
-def _events(project_id):
+def _events(project_id, action="create_project_link"):
     s = SessionLocal()
     try:
         rows = s.scalars(
             select(Event).where(
-                Event.action == "create_project_link",
+                Event.action == action,
                 Event.project_id == project_id,
             )
         ).all()
@@ -79,6 +79,8 @@ def _events(project_id):
 
 def test_create_project_link_stays_local():
     assert "create_project_link" in mcp_proxy.LOCAL_TOOLS
+    assert "remove_project_link" in mcp_proxy.LOCAL_TOOLS
+    assert "list_project_links" in mcp_proxy.LOCAL_TOOLS
 
 
 def test_a_link_records_who_created_it(client):
@@ -118,8 +120,11 @@ def test_mcp_create_writes_both_ledgers(client, auth):
     assert {
         "id", "from_project_id", "to_project_id", "created_by_agent_id",
         "created_by_key_id", "created_by_user_id", "created_at",
-        "rule_spec_ids", "contract_spec_ids",
+        "removed_at", "removed_by_agent_id", "removed_by_key_id", "removed_by_user_id",
+        "rule_spec_ids", "contract_spec_ids", "filing",
     } <= set(link)
+    assert link["filing"] == "open"
+    assert link["removed_at"] is None
 
     for project_id in (source, target):
         rows = _events(project_id)
@@ -135,7 +140,9 @@ def test_mcp_create_writes_both_ledgers(client, auth):
         assert row["meta"]["created_by_agent_id"] == agent["agent_id"]
         assert "principal" in row["meta"]
 
-    again = _ok(client, plaintext, "create_project_link", {"to_project_id": target})
+    again = _ok(client, plaintext, "create_project_link", {
+        "to_project_id": target, "agent_id": agent["agent_id"],
+    })
     assert again["id"] == link["id"]
     assert again["created_by_agent_id"] == agent["agent_id"]
     assert len(_events(source)) == 1
@@ -246,3 +253,213 @@ def test_self_link_and_missing_target_and_a_stranger(client, auth):
     )
     assert refused.status_code == 404
     assert _events(source) == []
+
+
+def _planner(client, plaintext):
+    agent = _ok(client, plaintext, "register_agent", {
+        "role_hint": "planner",
+        "label": "planner-link",
+        "capabilities": {"model": "grok-4.7", "tier": "frontier", "vendor": "xai"},
+    })
+    assert agent["active_role"] == "planner"
+    return agent["agent_id"]
+
+
+def _register(client, name, email, handle):
+    stranger = client.post(
+        "/api/auth/register",
+        json={"accept_license": True, "name": name, "email": email,
+              "handle": handle, "password": "pw123456"},
+    )
+    assert stranger.status_code == 201, stranger.text
+    return {"Authorization": f"Bearer {stranger.json()['access_token']}"}
+
+
+def test_a_worker_cannot_create_or_remove_and_the_refusal_names_planner(client, auth):
+    source = _project(client, auth, "Worker Source")
+    target = _project(client, auth, "Worker Target")
+    plaintext, _key_id = _key(client, auth, source)
+    worker = _ok(client, plaintext, "register_agent", {
+        "role_hint": "worker",
+        "label": "worker-link",
+        "capabilities": {"model": "grok-4.7", "tier": "frontier", "vendor": "xai"},
+    })
+    assert worker["active_role"] == "worker"
+    for tool in ("create_project_link", "remove_project_link"):
+        code, text = _err(client, plaintext, tool, {
+            "to_project_id": target, "agent_id": worker["agent_id"],
+        })
+        assert code == "unauthorized", text
+        assert "planner" in text
+        assert "worker" in text
+    assert _events(source) == []
+
+
+def test_a_link_is_refused_when_the_minter_cannot_write_the_target(client, auth):
+    source = _project(client, auth, "Member Source")
+    other = _register(client, "Quinn Lee", "quinn-links@example.com", "quinnlinks")
+    target = _project(client, other, "Member Target")
+    plaintext, _key_id = _key(client, auth, source)
+    planner = _planner(client, plaintext)
+
+    code, text = _err(client, plaintext, "create_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    assert code == "unauthorized", text
+    assert f"missing membership: write on project {target}" in text
+    assert _events(source) == []
+
+    rest = client.post(
+        f"/api/projects/{source}/links", json={"to_project_id": target}, headers=auth,
+    )
+    assert rest.status_code == 403
+    assert f"missing membership: write on project {target}" in rest.text
+    assert _events(source) == []
+
+
+def test_remove_stops_filing_keeps_the_item_and_names_the_gone_link(client, auth):
+    source = _project(client, auth, "Remove Source")
+    target = _project(client, auth, "Remove Target")
+    plaintext, key_id = _key(client, auth, source)
+    planner = _planner(client, plaintext)
+    link = _ok(client, plaintext, "create_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    filed = client.post(
+        "/api/items", json={"title": "already in B", "project_id": target}, headers=auth,
+    )
+    assert filed.status_code == 201, filed.text
+    item_id = filed.json()["id"]
+
+    s = SessionLocal()
+    try:
+        assert project_links_svc.filing_block(s, source, target) is None
+        assert project_links_svc.filing_block(s, source, "no-such") == (
+            f"no link from {source} to no-such"
+        )
+    finally:
+        s.close()
+
+    # A planner registered on the target does not remove the source's outgoing link.
+    target_key, _target_key_id = _key(client, auth, target)
+    target_planner = _planner(client, target_key)
+    code, text = _err(client, target_key, "remove_project_link", {
+        "to_project_id": source, "agent_id": target_planner,
+    })
+    assert code == "not_found", text
+    assert f"no link from {target} to {source}" in text
+
+    gone = _ok(client, plaintext, "remove_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    assert gone["id"] == link["id"]
+    assert gone["removed_at"]
+    assert gone["removed_by_agent_id"] == planner
+    assert gone["removed_by_key_id"] == key_id
+    assert "is gone" in gone["filing"]
+    assert f"the link from {source} to {target} is gone" == gone["filing"]
+
+    again = _ok(client, plaintext, "remove_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    assert again["id"] == link["id"]
+    for project_id in (source, target):
+        rows = _events(project_id, "remove_project_link")
+        assert len(rows) == 1, rows
+        assert rows[0]["actor_type"] == "apikey"
+        assert rows[0]["surface"] == "mcp"
+        assert rows[0]["target_id"] == link["id"]
+        assert rows[0]["meta"]["from_project_id"] == source
+        assert rows[0]["meta"]["to_project_id"] == target
+
+    s = SessionLocal()
+    try:
+        assert project_links_svc.reaches(s, source) == []
+        assert project_links_svc.filing_block(s, source, target) == (
+            f"the link from {source} to {target} is gone"
+        )
+    finally:
+        s.close()
+
+    listed = _ok(client, plaintext, "list_project_links", {"agent_id": planner})
+    assert len(listed["results"]) == 1
+    assert listed["results"][0]["filing"] == f"the link from {source} to {target} is gone"
+    assert listed["results"][0]["direction"] == "out"
+
+    stayed = client.get(f"/api/items/{item_id}", headers=auth)
+    assert stayed.status_code == 200, stayed.text
+    assert stayed.json()["project_id"] == target
+
+    # A direct write into B is not filing through the link, and still works.
+    direct = client.post(
+        "/api/items", json={"title": "written straight into B", "project_id": target},
+        headers=auth,
+    )
+    assert direct.status_code == 201, direct.text
+
+
+def test_a_person_on_either_project_can_remove_and_a_stranger_cannot(client, auth):
+    source = _project(client, auth, "Person Source")
+    target = _project(client, auth, "Person Target")
+    created = client.post(
+        f"/api/projects/{source}/links", json={"to_project_id": target}, headers=auth,
+    )
+    assert created.status_code == 201, created.text
+    link_id = created.json()["id"]
+
+    reader = _register(client, "Riley Lee", "riley-links@example.com", "rileylinks")
+    me = client.get("/api/auth/me", headers=reader).json()["id"]
+    s = SessionLocal()
+    try:
+        s.add(Membership(user_id=me, project_id=target, role="member", access="read"))
+        s.commit()
+    finally:
+        s.close()
+
+    stranger = _register(client, "Sam Lee", "sam-links@example.com", "samlinks")
+    assert client.delete(
+        f"/api/projects/{target}/links/{link_id}", headers=stranger,
+    ).status_code == 404
+    other = _project(client, auth, "Person Other")
+    assert client.delete(
+        f"/api/projects/{other}/links/{link_id}", headers=auth,
+    ).status_code == 404
+
+    removed = client.delete(f"/api/projects/{target}/links/{link_id}", headers=reader)
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["filing"] == f"the link from {source} to {target} is gone"
+    repeat = client.delete(f"/api/projects/{source}/links/{link_id}", headers=auth)
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json()["id"] == link_id
+    for project_id in (source, target):
+        assert len(_events(project_id, "remove_project_link")) == 1
+
+    listed = client.get(f"/api/projects/{source}/links", headers=auth).json()["results"]
+    assert listed[0]["filing"] == f"the link from {source} to {target} is gone"
+    assert listed[0]["direction"] == "out"
+
+
+def test_reopening_a_removed_link_writes_the_create_again(client, auth):
+    source = _project(client, auth, "Reopen Source")
+    target = _project(client, auth, "Reopen Target")
+    plaintext, _key_id = _key(client, auth, source)
+    planner = _planner(client, plaintext)
+    first = _ok(client, plaintext, "create_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    _ok(client, plaintext, "remove_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    again = _ok(client, plaintext, "create_project_link", {
+        "to_project_id": target, "agent_id": planner,
+    })
+    assert again["id"] == first["id"]
+    assert again["filing"] == "open"
+    assert again["removed_at"] is None
+    assert len(_events(source)) == 2
+    s = SessionLocal()
+    try:
+        assert project_links_svc.reaches(s, source) == [target]
+        assert project_links_svc.filing_block(s, source, target) is None
+    finally:
+        s.close()
