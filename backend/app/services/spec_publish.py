@@ -41,6 +41,14 @@ section 7): `spec_pull` marks its row `not_on_console_at`, and from then on this
 pushes that PRD nor asks the console to purge it. The mark is cleared only by a pull that
 serves the spec again.
 
+An unpushed spec version is queued (GRPH-2535) as one outbox row whose hash is the
+`base_hash` waiting to go out. A push that does not land leaves the row and the local
+body where they are, and the next sync sends the same version. A pulled PRD this box did
+not create is edited with `edit_pulled_prd` and pushed from that queue. The push echoes
+the console's current `grill_state`: this box does not hold the grill, and omitting the
+field is read as a change (`grill_not_held`). Provisional ids and renaming a clash are
+GRPH-2537.
+
 A push the console refuses `409 unknown_parent` (GRPH-2536, contract sections 3 and 5) means
 the console purged that spec or never held the parent. The box keeps the PRD, marks the same
 `not_on_console_at` so it does not push the spec again by itself, and names `unknown_parent`
@@ -70,7 +78,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Item, Prd, Project, SpecPublish, utcnow
+from app.models import Item, Prd, Project, RemoteSpec, SpecPublish, SyncOutbox, utcnow
 
 logger = logging.getLogger("graphban.spec_publish")
 
@@ -169,6 +177,32 @@ def spec_payload(db: Session, prd: Prd, project: Project,
     if parent_hash:
         payload["parent_hash"] = parent_hash
     return payload
+
+
+def edit_pulled_prd(db: Session, doc_id: str, body: str) -> dict:
+    """Edit a PRD this box holds only as a pull, and queue that version for the next sync.
+
+    The console's hash stays on the remote row until the push is accepted: it is the
+    `parent_hash` of the version being queued. The local body changes now and is not
+    discarded when the console cannot be reached. A board, an intent, a strategy, or a
+    spec the console purged is not a PRD this box may push.
+    """
+    from app.services import project_sync_outbox as outbox
+    from app.services import spec_pull
+
+    row = db.get(RemoteSpec, doc_id)
+    if row is None or not spec_pull.is_prd_copy(row):
+        raise ValueError(f"{doc_id} is not a pulled PRD on this box")
+    if row.not_on_console_at is not None:
+        raise ValueError(f"{doc_id} is not on the console; the box does not push it")
+    parent = row.base_hash or ""
+    if not parent:
+        raise ValueError(f"{doc_id} has no console version to edit from")
+    row.body = body
+    base_hash = push_hash(body, parent)
+    outbox.queue_spec(db, project_id=row.project_id, doc_id=doc_id, base_hash=base_hash)
+    db.commit()
+    return {"prd_id": doc_id, "base_hash": base_hash, "parent_hash": parent}
 
 
 # A heading line outside a fence. The key is the exact remainder of the line after `##`,
@@ -520,6 +554,120 @@ def _on_stale(db: Session, *, base: str, api_key: str, prd: Prd, project: Projec
     return {"failed": {"status": 409, "detail": "stale_base_hash", "current_hash": seen}}
 
 
+def _current_grill_state(base: str, api_key: str, *, project_name: str,
+                         cloud_project: str | None, doc_id: str) -> tuple[str | None, dict | None]:
+    """The `grill_state` on the console's current version of `doc_id`.
+
+    A box that did not create the PRD does not hold its grill, so the push has to send
+    the console's state unchanged (contract section 8). Omitting the field is a different
+    state, and the console refuses `grill_not_held`. `(state, None)` when the current row
+    was read — `state` is None when the console holds none. `(None, failure)` when it was
+    not, and the caller leaves the edit queued.
+    """
+    try:
+        resp = httpx.get(f"{base}{_PATH}", params={"project": project_name},
+                         headers=spec_headers(api_key, cloud_project), timeout=_TIMEOUT)
+    except (httpx.HTTPError, OSError) as e:
+        return None, {"prd_id": doc_id, "op": "publish", "error": type(e).__name__}
+    if resp.status_code == 404:
+        raise NotServed()
+    if not _accepted(resp) or not speaks_protocol_2(resp):
+        return None, {"prd_id": doc_id, "op": "publish", "status": resp.status_code,
+                      "detail": _detail(resp)}
+    record = resp.json()
+    specs = record.get("specs") if isinstance(record, dict) else None
+    if not isinstance(specs, list):
+        return None, {"prd_id": doc_id, "op": "publish", "error": "version unreadable"}
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        if str(spec.get("doc_id") or spec.get("prd_id") or "") != doc_id:
+            continue
+        latest = spec.get("latest") if isinstance(spec.get("latest"), dict) else {}
+        grill = latest.get("grill_state") if "grill_state" in latest else spec.get("grill_state")
+        if grill is not None and not isinstance(grill, str):
+            return None, {"prd_id": doc_id, "op": "publish", "error": "version unreadable"}
+        return grill, None
+    return None, {"prd_id": doc_id, "op": "publish", "error": "version unreadable"}
+
+
+def _publish_queued_specs(db: Session, *, base: str, api_key: str) -> tuple[list[str], list[dict]]:
+    """Push pulled PRDs this box did not create. A local PRD is the other loop's.
+
+    The queue row stays until the console accepts the version. A refusal, including one
+    this box cannot retry (a clash to rename is GRPH-2537), leaves the edit in place.
+    `grill_state` is the console's current one, read just before the push: this box does
+    not hold the grill and must not change it.
+    """
+    from app.services import box_push
+    from app.services import project_sync_outbox as outbox
+    from app.services import spec_pull
+
+    published: list[str] = []
+    failed: list[dict] = []
+    rows = list(db.scalars(
+        select(SyncOutbox).where(SyncOutbox.entity_type == outbox.SPEC_ENTITY)))
+    for queued in rows:
+        doc_id = queued.entity_id
+        if db.get(Prd, doc_id) is not None:
+            continue
+        remote = db.get(RemoteSpec, doc_id)
+        if remote is None or remote.project_id != queued.project_id:
+            continue
+        if remote.not_on_console_at is not None:
+            continue
+        if not box_push.publish_enabled(db, remote.project_id, "specs"):
+            continue
+        project = db.get(Project, remote.project_id)
+        parent = remote.base_hash or None
+        text = remote.body or ""
+        base_hash = push_hash(text, parent)
+        if queued.hash != base_hash:
+            queued.hash = base_hash
+            db.commit()
+        name = (project.name if project is not None and project.name else remote.project_name) or ""
+        name = name.strip()
+        cloud_project = cloud_project_of(db, remote.project_id)
+        grill, problem = _current_grill_state(
+            base, api_key, project_name=name, cloud_project=cloud_project,
+            doc_id=spec_pull.doc_id_of(remote))
+        if problem is not None:
+            failed.append(problem)
+            continue
+        payload = {
+            "project": name,
+            "prd_id": spec_pull.doc_id_of(remote),
+            "title": remote.title or "",
+            "status": "draft",
+            "body_markdown": text,
+            "base_hash": base_hash,
+            "grill_state": grill,
+        }
+        if parent:
+            payload["parent_hash"] = parent
+        try:
+            resp = _post(base, api_key, payload, cloud_project)
+        except (httpx.HTTPError, OSError) as e:
+            failed.append({"prd_id": doc_id, "op": "publish", "error": type(e).__name__})
+            continue
+        if resp.status_code == 404:
+            raise NotServed()
+        if not _accepted(resp):
+            failed.append({"prd_id": doc_id, "op": "publish", "status": resp.status_code,
+                           "detail": _detail(resp)})
+            continue
+        renamed = _renumbered_to(resp)
+        if speaks_protocol_2(resp) and renamed not in (None, doc_id):
+            failed.append({"prd_id": doc_id, "op": "publish", "renumbered_to": renamed})
+            continue
+        if speaks_protocol_2(resp):
+            remote.base_hash = _answered_hash(resp, base_hash)
+        outbox.drop_spec(db, project_id=remote.project_id, doc_id=doc_id)
+        db.commit()
+        published.append(doc_id)
+    return published, failed
+
+
 def publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
     """Publish changed PRDs and purge withdrawn ones. One failure never stops the rest:
     it is reported, nothing is recorded for it, and the next sync tries again.
@@ -538,6 +686,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     from app.services import box_push, code_sync
     from app.services import prds as prd_svc
     from app.services import project_sync_lifecycle as lifecycle
+    from app.services import project_sync_outbox as outbox
 
     if code_sync.link_status(db)["linked"] is not True:
         return {"published": [], "purged": [], "reason": "not linked"}
@@ -603,6 +752,10 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             continue
         parent = lifecycle.held_parent_hash(db, prd_id)
         body = spec_payload(db, prd, project, parent_hash=parent)
+        # Queued before the call: a crash or a refusal leaves the version here, and the
+        # body on the PRD, so the next sync sends it again.
+        outbox.queue_spec(db, project_id=project.id, doc_id=prd_id, base_hash=body["base_hash"])
+        db.commit()
         try:
             resp = _post(base, api_key, body, cloud_project_of(db, project.id))
         except (httpx.HTTPError, OSError) as e:
@@ -628,6 +781,10 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
                     db, base=base, api_key=api_key, prd=prd, project=project, parent=parent,
                     resp=resp, cloud_project=cloud_project_of(db, project.id), row=row)
             if settled == "published":
+                # The reapplied body landed. The queue row is the version that was
+                # refused as stale; leaving it would read as an edit still waiting.
+                outbox.drop_spec(db, project_id=project.id, doc_id=prd_id)
+                db.commit()
                 published.append(prd_id)
                 continue
             if isinstance(settled, dict) and settled.get("refused"):
@@ -667,8 +824,13 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         if speaks_protocol_2(resp):
             row.held_hash = _answered_hash(resp, body["base_hash"])
         row.published_at = utcnow()
+        outbox.drop_spec(db, project_id=project.id, doc_id=prd_id)
         db.commit()
         published.append(prd_id)
+
+    queued_published, queued_failed = _publish_queued_specs(db, base=base, api_key=api_key)
+    published.extend(queued_published)
+    failed.extend(queued_failed)
 
     out: dict = {"published": published, "purged": purged}
     if kept:
