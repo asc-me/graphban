@@ -753,6 +753,10 @@ def test_a_dead_reviewer_releases_the_item_it_was_reviewing(client, agent_key, d
     assert took["item"]["id"] == item_key
     row = db.query(Item).filter(Item.review_claimed_by == r1["agent_id"]).one()
     row.review_claimed_at = utcnow() - timedelta(seconds=fleet.DEFAULT_LEASE_SECONDS + 60)
+    # DEAD, not merely slow: a reviewer still heartbeating keeps its hold past the lease
+    # (GRPH-2564). Silence is what releases it before the ceiling.
+    db.get(Agent, r1["agent_id"]).last_seen_at = utcnow() - timedelta(
+        seconds=fleet.presence_ttl_seconds() + 60)
     db.commit()
 
     r2 = _register(client, agent_key, "reviewer", label="R2")
