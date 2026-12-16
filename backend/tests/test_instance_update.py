@@ -546,24 +546,50 @@ def test_stalled_feed_returns_unknown_within_the_deadline(monkeypatch):
 
 def test_stalled_name_lookup_is_bounded_by_the_deadline(monkeypatch):
     """httpx's timeout does not cover getaddrinfo. Stall it and the real fetch_latest
-    path must still come back as unknown inside CHECK_DEADLINE."""
+    path must still come back as unknown inside CHECK_DEADLINE.
+
+    `_run_concurrently` abandons that fetch at the deadline. The thread has to
+    leave this stub before the test returns: monkeypatch then puts the guarded
+    resolver back, and a getaddrinfo for api.github.com that lands later is
+    charged to whichever test runs next on the worker (GRPH-2571)."""
     monkeypatch.setattr(svc, "CHECK_DEADLINE", 0.3)
     release = _threading.Event()
+    entered = _threading.Event()
+    left = _threading.Event()
 
     def slow_dns(host, *a, **k):
         # Stall, then fail as an absent resolver would — never a real lookup (GRPH-2387).
-        release.wait(5)
-        raise _socket.gaierror(_socket.EAI_NONAME, f"{host}: stalled lookup (test)")
+        entered.set()
+        try:
+            release.wait(5)
+            raise _socket.gaierror(_socket.EAI_NONAME, f"{host}: stalled lookup (test)")
+        finally:
+            left.set()
 
     monkeypatch.setattr(_socket, "getaddrinfo", slow_dns)
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
+    # Thread objects, not idents: an ident is handed to the next thread as soon as
+    # its owner exits, and the fetch left by the test before this one exits about now.
+    before = set(_threading.enumerate())
     t0 = _time.monotonic()
     got = svc.check(run={"version": "2026.10.27", "git_sha": "x"}, hosted=False)
     took = _time.monotonic() - t0
-    release.set()
+    spawned = [t for t in _threading.enumerate() if t not in before]
     assert took < 1.0, took
     assert got["state"] == "unknown"
     assert "did not answer within" in got["feed_error"]
+    # The deadline won while the lookup was still stalled: the stub has not returned.
+    assert not left.is_set()
+    release.set()
+    # Join is the wait for the thread to finish the stub, not a budget. It has to
+    # happen before this function returns, while `slow_dns` is still installed.
+    for t in spawned:
+        t.join(10)
+    still = [t.name for t in spawned if t.is_alive()]
+    assert spawned, "the stalled fetch thread was not visible to join"
+    assert not still, still
+    assert entered.is_set()
+    assert left.is_set()
 
 
 def test_slow_running_notes_do_not_hold_up_state(monkeypatch):

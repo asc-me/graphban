@@ -134,7 +134,7 @@ Settings → API keys. `fleet.mint` gives a planner credential the `fleet` tier 
 operator can restore the pre-tiering manifest for a whole deployment with
 `MCP_DEFAULT_TOOL_TIERS=prd,codegraph,fleet,misc` — see [configuration.md](configuration.md).
 
-## The 90 tools
+## The 91 tools
 
 The manifest you receive is gated twice. **By scope** (AL-78): a key without `write` is not
 shipped the mutating tools it would only be refused on. **By role** (PRD-17 D-b): a key whose
@@ -172,8 +172,8 @@ them as `outstanding_questions`. Only a key that can write the PRD's project lea
 The one-shot editor command (`POST /api/prds/{id}/ai` with `command=grill`) stays on the
 body-only prompt, which has no transcript and cannot know when to stop.
 
-**Every tool argues its role gate** (GRPH-516). 32 of the 90 tools are role-gated; the other
-58 are callable by every role. That was a *default* rather than a decision — `TOOLS` has had a
+**Every tool argues its role gate** (GRPH-516). 32 of the 91 tools are role-gated; the other
+59 are callable by every role. That was a *default* rather than a decision — `TOOLS` has had a
 completeness guard forcing each new tool to be classified as a quality gate or an authority
 one, and `TOOL_ROLES` had no equivalent, so forty tools arrived at "open to everyone" without
 anyone arguing for one of them. Some are certainly right; nobody could tell which from the
@@ -334,6 +334,7 @@ enforcement point — a manifest can only fail to mention a tool, while the gate
 | `get_context` | — | Orient: the key's project, scopes, project/tool counts, and **gitops** (base branch, push-to-base, naming, reviewer bar). Unset gitops fields are **unmeasured** — not `main` and not "no requirements". `gitops.control` is present when the box is linked (`linked_set` / `linked_unset` / `linked_unreachable`). Call this first. |
 | `list_projects` | `include_archived?` | All projects (`id`, `name`, `tag`, `accent`, `description`, `archived`) — ids for the `project_id` override; `tag` is the short prefix its item/request/PRD keys render with. Archived projects (GRPH-1955) are left out unless `include_archived` |
 | `create_project` | `name`, `tag`, `description` | Create a project so `setup_project` has somewhere to bootstrap. **Self-host only, and only while unlinked** — refused in hosted mode and once the instance is linked to a cloud org, since a project created here would reach that org's tenant (AL-284) |
+| `create_project_link` | `to_project_id`, `project_id` | Link this project to another on this deployment, one way (GRPH-2575). Records both projects, the creator (agent and key) and the time, and writes one audit event on each project's ledger. A repeat of the same direction returns the existing row and writes no second event. A self-link is `validation`; a missing target is `not_found`. `rule_spec_ids` and `contract_spec_ids` come back as lists — empty means none attached. Reach is that one target, not what the target links to. `misc` tier. The planner-only refusal is a later item |
 | `setup_project` | `project_id` | **First-run bootstrap** — an ordered, resumable checklist (confirm project → build graph → load memories → propose items), each step `done`/`pending`/`unknown` — the same id and status the quick-start dialog shows (`GET /api/projects/{id}/setup`). Read-only; call it when `get_context` reports an empty project |
 | `next_cluster` | `agent_id`, `max_items`, `project_id` | **Claim a code-neighborhood at once** — the best ready item plus its related ready items, all assigned to you. |
 | `related_work` | `id` | Items related to a task by shared touchpoints + typed links, best-first (read-only) |
