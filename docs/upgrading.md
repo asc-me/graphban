@@ -5,12 +5,15 @@ The exact commands to move **graphban-fleet** (`gbfleet`, `gbagent`), **graphban
 (GRPH-P128, *Upgrade and rollback*).
 
 Every command here is one you can paste. `<version>` is the only placeholder: a release
-number such as `0.18.70`, taken from the package's PyPI release history or from the
-`gbfleet --version` / `gban --version` you were on before.
+number such as `0.18.70`, taken from the package's PyPI release history or from what the
+version check printed before you upgraded — `gbfleet --version` for fleet, `uv tool list` or
+`brew list --versions gban` for the cli.
 
 `fleet/tests/test_upgrading_doc.py` runs the fleet commands in this file, as written,
 against a scratch `uv` tool directory and checks the installed version after each one. Edit
-a command here and that test runs the edited command.
+a command here and that test runs the edited command. It also parses every `gbfleet …` and
+`gban …` line in a command block against the real command parsers, so a flag that does not
+exist cannot be documented here.
 
 ## Fleet (graphban-fleet)
 
@@ -77,15 +80,18 @@ second is refused with `RepoLocked` until the first has exited.
 
 ```bash
 uv tool install graphban-cli@latest
-gban --version
+uv tool list
 ```
 
 To roll back:
 
 ```bash
 uv tool install "graphban-cli==<version>"
-gban --version
+uv tool list
 ```
+
+The check is the installer's own record: among the tools uv installed, `uv tool list` prints
+a `graphban-cli v<version>` line with `- gban` beneath it.
 
 The same rule as fleet applies: `install …@latest` leaves a pin, `uv tool upgrade` does not.
 `gban` and `gbfleet` are two packages and are moved separately; `uv tool upgrade --all` moves
@@ -96,8 +102,10 @@ both only when neither is pinned.
 ```bash
 brew update
 brew upgrade asc-me/tap/gban
-gban --version
+brew list --versions gban
 ```
+
+`brew list --versions gban` prints `gban <version>`.
 
 The tap ships the current release only — there is no versioned formula to go back to. To roll
 back, swap the Homebrew copy for a pinned `uv` one:
@@ -105,7 +113,7 @@ back, swap the Homebrew copy for a pinned `uv` one:
 ```bash
 brew uninstall gban
 uv tool install "graphban-cli==<version>"
-gban --version
+uv tool list
 ```
 
 `brew install asc-me/tap/gban` (after `uv tool uninstall graphban-cli`) returns to the tap

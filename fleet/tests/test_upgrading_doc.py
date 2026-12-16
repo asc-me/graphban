@@ -17,11 +17,19 @@ that is under test, not the contents of the wheel.
 An INDEX, not `--no-index --find-links`: measured on uv 0.10.9, `install …@latest` against
 find-links alone answers "Audited 1 package" and leaves the older version installed, so a
 find-links harness would report the documented upgrade as broken when it is not.
+
+The stand-in cannot say whether a `gbfleet …` or `gban …` line in the doc is a command that
+exists — the first attempt documented `gban --version`, which the cli has never had, as the
+check after every cli procedure. So every such line in a ```bash block is also parsed against
+the REAL parsers (`gbfleet.cli.build_parser`, and `gban.cli._parser` read from the checkout:
+the cli is stdlib-only, the same way `test_gban_pack_reload.py` reads it).
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import io
 import os
 import re
 import shlex
@@ -33,12 +41,19 @@ from pathlib import Path
 
 import pytest
 
-DOC = Path(__file__).resolve().parents[2] / "docs" / "upgrading.md"
+from gbfleet.cli import build_parser as _gbfleet_parser
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "cli" / "src"))
+from gban.cli import _parser as _gban_parser  # noqa: E402  (stdlib-only, read from the checkout)
+
+DOC = REPO / "docs" / "upgrading.md"
 
 OLD = "0.0.1"
 NEW = "0.0.2"
 
-pytestmark = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not on PATH")
+# Only the test that runs `uv` needs it; the ones that read the doc run everywhere.
+needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not on PATH")
 
 
 # --- reading the doc --------------------------------------------------------------------
@@ -77,6 +92,24 @@ def _installs(heading: str) -> list[str]:
     cmds = [c for c in _commands(_section(_fleet(), heading)) if c.startswith("uv tool")]
     assert cmds, f"no `uv tool` command under {heading!r} in docs/upgrading.md"
     return cmds
+
+
+def _parses(line: str) -> str:
+    """'' when `line` is a command its real parser accepts, else what the parser said.
+
+    `<version>` is the doc's one placeholder and stands for a release number. An `action=
+    "version"` flag prints and exits 0, which is a command that exists; argparse exits 2 on
+    anything it does not know."""
+    argv = shlex.split(line.replace("<version>", "0.0.0"))
+    parser = {"gbfleet": _gbfleet_parser, "gban": _gban_parser}[argv[0]]()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            parser.parse_args(argv[1:])
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            return err.getvalue().strip() or f"exit {exc.code}"
+    return ""
 
 
 # --- a stand-in graphban-fleet ----------------------------------------------------------
@@ -180,6 +213,28 @@ def test_the_doc_names_the_commands_this_test_runs():
     assert not any(c.startswith("uv tool upgrade") for c in _commands(_fleet()))
 
 
+def test_every_gbfleet_and_gban_line_in_the_doc_is_a_command_that_exists():
+    """Whole doc, not only the fleet section: the defect this was written for sat in the cli
+    section, where the stand-in wheel never looks."""
+    lines = [c for c in _commands(DOC.read_text(encoding="utf-8"))
+             if c.split()[0] in ("gbfleet", "gban")]
+    assert "gbfleet --version" in lines, "the doc lost the fleet version check"
+    refused = {line: said for line in lines if (said := _parses(line))}
+    assert not refused, f"docs/upgrading.md documents commands the parsers refuse: {refused}"
+
+
+def test_the_guard_refuses_a_flag_that_does_not_exist():
+    """The guard can fail, on both parsers. Made-up names rather than `gban --version` (the
+    line that was documented without existing), so the day the cli grows that flag this
+    test does not turn a legitimate change red."""
+    assert _parses("gbfleet --version") == ""
+    assert _parses("gbfleet service status") == ""
+    assert "no-such-verb" in _parses("gbfleet no-such-verb")
+    assert "no-such-verb" in _parses("gban no-such-verb")
+    assert _parses("gban --no-such-flag")
+
+
+@needs_uv
 def test_documented_upgrade_then_rollback_then_upgrade(scratch):
     """Install the older release, then run the doc's commands in the order an operator would
     and read the installed version after each."""
@@ -202,3 +257,7 @@ def test_documented_upgrade_then_rollback_then_upgrade(scratch):
     for cmd in _installs("Upgrade"):
         _doc_command(cmd, scratch)
     assert _installed_version(scratch) == NEW
+
+    # The cli's documented check, `uv tool list`, names a tool as `<package> v<version>`.
+    listed = _run([shutil.which("uv"), "tool", "list"], scratch).stdout.splitlines()
+    assert f"graphban-fleet v{NEW}" in listed, listed
