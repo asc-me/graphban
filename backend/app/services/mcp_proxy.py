@@ -33,6 +33,10 @@ LOCAL_TOOLS = {
     # would forward this to the cloud and create the project in the org's tenant space —
     # exactly the authority action the gate refuses. Kept local, the refusal fires.
     "create_project",
+    # Same reason, one deployment over (GRPH-2575). Proxying runs before dispatch, so a
+    # linked box would create the link on the cloud — a different deployment. Project
+    # links exist only between projects on this one.
+    "create_project_link",
     # Both names, because the proxy decides local-vs-remote BEFORE the dispatcher
     # normalizes aliases — a retired name must not start proxying to the cloud (AL-262).
     "report_graphban_issue", "report_agentledger_issue",
