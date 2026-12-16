@@ -764,6 +764,9 @@ class SpecConsole:
     def __init__(self, console: FakeConsole):
         self.console = console
         self.served = True
+        #: GRPH-2531: refuse every spec call that does not carry ``X-Spec-Protocol: 2``
+        #: (``400 spec_protocol_required``), so a test proves the box marks every call.
+        self.require_marker = False
         self._projects: dict[str, _SpecProject] = {}
         self._reach: dict[str, set] = {}
         #: Every ``stale_base_hash`` the console recorded (section 5 step 8): token, doc_id,
@@ -826,6 +829,9 @@ class SpecConsole:
     def handle(self, request: httpx.Request, token: str) -> httpx.Response:
         path, method = request.url.path, request.method
         p2 = self.served and request.headers.get("x-spec-protocol") == "2"
+        if self.require_marker and request.headers.get("x-spec-protocol") != "2":
+            return self._answer(False, 400, {"detail": "spec_protocol_required",
+                                             "field": "X-Spec-Protocol"}, request)
         if len(request.content or b"") > SPEC_MAX_BYTES:
             return self._answer(p2, 413, {"detail": "too_large"}, request)
         project, problem = self._project_for(request, token, p2)

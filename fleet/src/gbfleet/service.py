@@ -1931,7 +1931,13 @@ def _path_in(unit: Path, kind: str) -> str:
 
 def _running_systemd(name: str) -> tuple[bool | None, str, int | None]:
     code, out = _run(["systemctl", "--user", "is-active", unit_name(name)])
-    if out in ("active", "activating"):
+    if out == "activating":
+        # GRPH-2555. `activating` is also the RestartSec wait after the main process
+        # exited: SubState=auto-restart, no process in the cgroup, for the whole
+        # `--every` gap. That is a drain between runs (exit 0) or a dead one (non-zero),
+        # never a running one. Only a main PID is proof a gbfleet process is up.
+        return _activating_systemd(name)
+    if out == "active":
         return True, out, None
     if out in ("inactive", "failed", "deactivating"):
         # `inactive` is also what systemd prints for a unit file it has never
@@ -1942,6 +1948,55 @@ def _running_systemd(name: str) -> tuple[bool | None, str, int | None]:
             return False, _NOT_LOADED, None
         return False, out, _last_exit_systemd(name)
     return None, out or f"systemctl said nothing (exit {code})", None
+
+
+#: The SubState systemd holds a unit in while it waits RestartSec to start it again.
+_SYSTEMD_AUTO_RESTART = "auto-restart"
+#: Detail for a unit in that wait. Not running; the exit that put it there is `last_exit`.
+_WAITING_TO_RESTART = "waiting to restart (auto-restart)"
+
+
+def _systemd_show(name: str, *props: str) -> dict[str, str] | None:
+    """`systemctl --user show` for `props` as a dict, or None when systemd will not say."""
+    code, out = _run(["systemctl", "--user", "show", unit_name(name),
+                      *(f"--property={p}" for p in props)])
+    if code != 0 or "=" not in out:
+        return None
+    fields: dict[str, str] = {}
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip()
+    return fields
+
+
+def _activating_systemd(name: str) -> tuple[bool | None, str, int | None]:
+    """Read an `is-active` of `activating` from SubState and MainPID (GRPH-2555).
+
+    `auto-restart` is the wait between runs: not running, and ExecMainStatus is the exit
+    that ended the last run, so status can say idle (0) or name the failure (non-zero).
+    Any other activating SubState is running only with a main PID. When systemd will not
+    say, running is unknown — `activating` alone is not proof.
+    """
+    fields = _systemd_show(name, "ActiveState", "SubState", "MainPID", "ExecMainStatus")
+    if fields is None:
+        return None, "activating; systemctl show would not say whether a process is up", None
+    sub = fields.get("SubState", "")
+    last: int | None
+    try:
+        last = int(fields.get("ExecMainStatus", ""))
+    except ValueError:
+        last = None
+    if sub == _SYSTEMD_AUTO_RESTART:
+        return False, _WAITING_TO_RESTART, last
+    try:
+        pid = int(fields.get("MainPID", "0") or 0)
+    except ValueError:
+        pid = 0
+    if pid > 0:
+        return True, f"activating ({sub or 'unknown'}), pid {pid}", None
+    return None, f"activating ({sub or 'unknown'}) with no main process", None
 
 
 def _systemd_job_loaded(name: str) -> bool | None:

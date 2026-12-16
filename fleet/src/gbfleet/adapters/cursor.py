@@ -23,6 +23,7 @@ from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
 from . import Adapter, Support, Tuning
+from .grok import is_grok_banner
 from .claude import POINTER
 from .cursor_stream import touched as stream_touched_paths
 
@@ -60,6 +61,22 @@ class CursorAgent(Adapter):
         }
         names = {n for n in names if n and not n.endswith(":")}
         return frozenset(names) or None
+
+    def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
+        """A `cursor-agent` that prints grok's banner is grok, not an old cursor-agent.
+
+        Seen on ms-s1-ubt (GRPH-2549): the binary named `cursor-agent` printed
+        `grok 2.0.21 (...)`. Calling that cursor-agent's version out of range describes the
+        wrong product, so the line says whose banner it was and that no Cursor version was read.
+        """
+        if Path(found).stem == "cursor-agent" and is_grok_banner(reported):
+            return (
+                f"adapter {self.name!r}: the binary {found} printed Grok's banner "
+                f"({reported!r}), not a Cursor Agent version — it is not cursor-agent, so "
+                "no Cursor version was read. Point --binary at the real cursor-agent. "
+                "Refusing to spawn."
+            )
+        return super().version_refusal(found, reported, version)
 
     def seat_path(self, worktree: Path) -> Path:
         return Path(worktree) / ".cursor" / "mcp.json"
