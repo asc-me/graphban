@@ -831,3 +831,96 @@ def test_a_reapply_that_adds_a_section_during_rebaseline_is_not_pushed(
     assert db.get(Prd, prd["id"]).body == local
     assert fake.specs.spec("cp_2533", prd["id"]).latest.body == console_body
     assert len(fake.specs.bodies) == before + 1
+
+
+# ---- GRPH-2534: match a section by the heading it had in the base version ----------
+
+
+def test_heading_text_changes_match_the_base_section_they_came_from():
+    """A heading's text is the section it had in the base, not a new section.
+
+    Renaming two different base sections, even to the same new text, merges, in base
+    order. Renaming one base section on both sides asks, and the label is that base
+    heading, not either of the new ones.
+    """
+    base = "## Problem\nold problem\n\n## Goals\nship it\n"
+    merged, shared = spec_publish.merge_headings(
+        base,
+        "## Notes\nold problem\n\n## Goals\nship it\n",
+        "## Problem\nold problem\n\n## Notes\nship it\n",
+    )
+    assert shared == []
+    assert merged == "## Notes\nold problem\n\n## Notes\nship it\n"
+
+    merged, shared = spec_publish.merge_headings(
+        base,
+        "## Problems\nold problem\n\n## Goals\nship it\n",
+        "## Problem\nold problem\n\n## Objectives\nship it\n",
+    )
+    assert shared == []
+    assert merged == "## Problems\nold problem\n\n## Objectives\nship it\n"
+
+    merged, shared = spec_publish.merge_headings(
+        base,
+        "## Problem\nold problem\n\n## Goalz\nship it\n",
+        "## Problem\nold problem\n\n## Goals!\nship it\n",
+    )
+    assert merged is None and shared == ["## Goals"]
+
+
+def test_a_one_character_heading_change_on_both_sides_asks():
+    """Capitalization or a trailing space, on both sides and with the body untouched,
+    is a change to that base section. A person is asked; the new spellings are not."""
+    base = "## Goals\nship it\n"
+    merged, shared = spec_publish.merge_headings(
+        base, "## goals\nship it\n", "## GOALS\nship it\n")
+    assert merged is None and shared == ["## Goals"]
+    merged, shared = spec_publish.merge_headings(
+        base, "## Goals \nship it\n", "##  Goals\nship it\n")
+    assert merged is None and shared == ["## Goals"]
+
+
+def test_a_heading_rename_merges_with_a_different_sections_edit(
+        client, auth, db, monkeypatch):
+    """The box renamed Goals and the console edited Problem. Those are different base
+    sections, so the box reapplies, pushes the console's version as parent, and drops
+    neither side. The folded body is a version."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    assert _publish_2533(db)["published"] == [prd["id"]]
+    current = fake.specs.console_edit(
+        "cp_2533", prd["id"], body="## Problem\nconsole problem\n\n## Goals\nold goals\n")
+    local = "## Problem\nold problem\n\n## Goalz\nold goals\n"
+    _set_body(db, prd["id"], local)
+
+    out = _publish_2533(db)
+    assert out["published"] == [prd["id"]] and "behind" not in out
+    merged = "## Problem\nconsole problem\n\n## Goalz\nold goals\n"
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == merged
+    latest = fake.specs.spec("cp_2533", prd["id"]).latest
+    assert latest.body == merged and latest.parent_hash == current
+    assert f"Reapplied onto console {current}." in _notes(db, prd["id"])
+
+
+def test_renames_of_different_base_sections_publish_even_with_the_same_new_text(
+        client, auth, db, monkeypatch):
+    """Problem renamed to Notes on the box, Goals renamed to Notes on the console.
+    Those are two base sections, so the new heading string is not a conflict. The
+    push keeps both bodies, in base order, and overwrites neither side's text."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    assert _publish_2533(db)["published"] == [prd["id"]]
+    current = fake.specs.console_edit(
+        "cp_2533", prd["id"],
+        body="## Problem\nold problem\n\n## Notes\nold goals\n")
+    local = "## Notes\nold problem\n\n## Goals\nold goals\n"
+    _set_body(db, prd["id"], local)
+    before = len(fake.specs.bodies)
+
+    out = _publish_2533(db)
+    assert out["published"] == [prd["id"]] and "behind" not in out
+    merged = "## Notes\nold problem\n\n## Notes\nold goals\n"
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == merged
+    latest = fake.specs.spec("cp_2533", prd["id"]).latest
+    assert latest.body == merged and latest.parent_hash == current
+    assert len(fake.specs.bodies) == before + 2  # the stale push, then the reapply
