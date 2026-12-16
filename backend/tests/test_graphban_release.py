@@ -604,3 +604,174 @@ def test_lock_rule_off_says_so_and_takes_nothing(tmp_path, capsys):
     rc, _, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
     assert rc == 0 and gh.created()
     assert f"rule {rel.RULE_LOCK}: off" in capsys.readouterr().out
+
+
+# ---- GRPH-2524: a major package bump is held to its release notes -------------------------
+#
+# Notes live in docs/release-notes/<tag>.md at the tagged commit. The pure rule first, then
+# the command as the release workflows run it, then the workflows themselves: a rule nothing
+# calls refuses nothing.
+
+BREAKING = "## Breaking\n- `gbfleet until --old` is gone\n\n## Changes\n- x\n"
+
+
+def test_major_bump_after_1_0_without_breaking_is_refused():
+    ok, msg = rel.check_major_bump("fleet-v2.0.0", "fleet-v1.4.2", "## Changes\n- x\n")
+    assert not ok
+    assert "## Breaking" in msg and "fleet-v1.4.2" in msg
+    assert "docs/release-notes/fleet-v2.0.0.md" in msg
+
+
+def test_major_bump_with_no_notes_file_is_refused_and_names_the_file():
+    ok, msg = rel.check_major_bump("cli-v2.0.0", "cli-v1.3.0", None)
+    assert not ok
+    assert "docs/release-notes/cli-v2.0.0.md is not in the tagged commit" in msg
+
+
+def test_major_bump_with_an_empty_breaking_heading_is_refused():
+    ok, _ = rel.check_major_bump("cli-v2.0.0", "cli-v1.0.0", "## Breaking\n\n## Changes\n- x\n")
+    assert not ok
+
+
+def test_major_bump_with_breaking_passes():
+    ok, _ = rel.check_major_bump("cli-v2.0.0", "cli-v1.3.0", BREAKING)
+    assert ok
+
+
+@pytest.mark.parametrize("tag,prev", [("fleet-v1.5.0", "fleet-v1.4.9"),
+                                      ("fleet-v0.19.0", "fleet-v0.18.74"),
+                                      ("cli-v0.1.0", None)])
+def test_minors_and_a_first_0_x_tag_need_no_notes(tag, prev):
+    assert rel.check_major_bump(tag, prev, None)[0]
+
+
+def test_the_1_0_cut_needs_notes_that_link_the_stability_doc():
+    """0.x -> 1.0.0 breaks nothing, so it is not held to ## Breaking — it is held to saying
+    what it freezes."""
+    cut = ("fleet-v1.0.0", "fleet-v0.18.74")
+    ok, msg = rel.check_major_bump(*cut, "Fleet 1.0.\n")
+    assert not ok and "the 1.0 cut" in msg and "docs/stability.md" in msg
+    ok, msg = rel.check_major_bump(*cut, None)
+    assert not ok and "docs/release-notes/fleet-v1.0.0.md is not in the tagged commit" in msg
+    assert rel.check_major_bump(*cut, "See [what 1.0 freezes](../stability.md).\n")[0]
+    assert rel.check_major_bump(*cut, "Frozen surfaces: docs/stability.md\n")[0]
+
+
+@pytest.mark.parametrize("tag,prev,names", [
+    # The bounce: against this repo's tags this printed "the 1.0 cut over fleet-v0.18.74".
+    ("fleet-v2.0.0", "fleet-v0.18.74", "fleet-v1.0.0"),
+    ("fleet-v1.1.0", "fleet-v0.18.74", "fleet-v1.0.0"),
+    ("cli-v3.0.0", "cli-v1.2.0", "cli-v2.0.0"),
+    ("cli-v2.1.0", "cli-v1.2.0", "cli-v2.0.0"),
+])
+def test_a_major_bump_that_is_not_the_next_n_0_0_is_refused_and_names_it(tag, prev, names):
+    """Good notes do not rescue a wrong number: a version on PyPI is never reused."""
+    ok, msg = rel.check_major_bump(tag, prev, BREAKING + "docs/stability.md\n")
+    assert not ok and f"Tag {names}" in msg
+    assert ("the 1.0 cut" in msg) == prev.split("-v")[1].startswith("0.")
+
+
+def test_no_earlier_tag_in_sight_for_a_1_x_tag_is_unmeasured_not_a_pass():
+    """Sabotage: treat "no previous tag" as a first release, and a checkout that fetched no
+    tags waves every major through."""
+    ok, msg = rel.check_major_bump("fleet-v2.0.0", None, BREAKING)
+    assert not ok and "unmeasured" in msg and "git fetch --tags origin" in msg
+
+
+def _tagged_repo(tmp_path: pathlib.Path, *tags: str) -> pathlib.Path:
+    repo = tmp_path / "pkgrepo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    (repo / "f").write_text("x")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "x")
+    for t in tags:
+        _git(repo, "tag", t)
+    return repo
+
+
+def _commit_notes(repo: pathlib.Path, tag: str, text: str) -> None:
+    path = repo / rel.package_notes_path(tag)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", f"notes for {tag}")
+
+
+def test_previous_package_tag_reads_only_that_package(tmp_path):
+    repo = _tagged_repo(tmp_path, "fleet-v1.9.0", "fleet-v1.10.0", "cli-v1.20.0", "fleet-v2.1.0")
+    assert rel.previous_package_tag(repo, "fleet-v2.0.0") == "fleet-v1.10.0"
+
+
+def test_the_command_refuses_then_passes_on_the_notes_in_the_commit(tmp_path, monkeypatch,
+                                                                    capsys):
+    """`main()` as release-*.yml runs it: argparse, the previous-tag lookup, the notes read
+    from the commit, the exit code. Sabotage: make the dispatch `return 0`, and the refusals
+    here pass a 2.0.0 with nothing in its notes."""
+    repo = _tagged_repo(tmp_path, "fleet-v1.3.0", "fleet-v1.4.0", "cli-v0.9.0")
+    monkeypatch.chdir(repo)
+    cmd = ["check-major-bump", "fleet-v2.0.0"]
+
+    assert rel.main(cmd) == 1                       # no notes file at all
+    assert "docs/release-notes/fleet-v2.0.0.md is not in the tagged commit" in \
+        capsys.readouterr().err
+
+    _commit_notes(repo, "fleet-v2.0.0", "## Changes\n- x\n")
+    assert rel.main(cmd) == 1                       # notes, no ## Breaking
+    err = capsys.readouterr().err
+    assert "major bump over fleet-v1.4.0" in err and "## Breaking" in err
+
+    _commit_notes(repo, "fleet-v2.0.0", BREAKING)
+    assert rel.main(cmd) == 0
+    assert "notes carry ## Breaking" in capsys.readouterr().out
+    assert rel.main(["check-major-bump", "fleet-v1.5.0"]) == 0     # a minor needs no notes
+    assert rel.main(["check-major-bump", "fleet-v3.0.0"]) == 1     # skips 2.0.0
+    assert "Tag fleet-v2.0.0" in capsys.readouterr().err
+
+
+def test_the_command_reads_the_notes_at_the_ref_not_the_working_tree(tmp_path, monkeypatch):
+    repo = _tagged_repo(tmp_path, "cli-v1.0.0")
+    _commit_notes(repo, "cli-v2.0.0", "## Changes\n- x\n")
+    without = _git(repo, "rev-parse", "HEAD")
+    _commit_notes(repo, "cli-v2.0.0", BREAKING)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-major-bump", "cli-v2.0.0"]) == 0
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--ref", without]) == 1
+    # An edit beside the tag is not the release's notes.
+    _git(repo, "checkout", "-q", without)
+    (repo / rel.package_notes_path("cli-v2.0.0")).write_text(BREAKING)
+    assert rel.main(["check-major-bump", "cli-v2.0.0"]) == 1
+
+
+def test_the_notes_flag_tries_a_file_before_it_is_merged(tmp_path, monkeypatch):
+    repo = _tagged_repo(tmp_path, "cli-v1.0.0")
+    draft = tmp_path / "draft.md"
+    draft.write_text(BREAKING)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--notes", str(draft)]) == 0
+    draft.write_text("## Changes\n- x\n")
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--notes", str(draft)]) == 1
+    assert rel.main(["check-major-bump", "cli-v2.0.0", "--notes", str(tmp_path / "no")]) == 1
+
+
+@pytest.mark.parametrize("workflow", ["release-fleet.yml", "release-cli.yml"])
+def test_both_release_workflows_run_the_check_before_anything_is_published(workflow):
+    """A package release IS a tag push, so the workflow is the only release path there is.
+    Sabotage: drop the step, and `git push origin fleet-v2.0.0` publishes unchecked."""
+    import yaml
+    steps = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text())[
+        "jobs"]["publish"]["steps"]
+    runs = [str(s.get("run") or "") for s in steps]
+    check = next((i for i, r in enumerate(runs) if "check-major-bump" in r), None)
+    assert check is not None, f"{workflow} never runs check-major-bump"
+    assert runs[check].strip() == ('python3 scripts/graphban_release.py check-major-bump '
+                                   '"$GITHUB_REF_NAME" --ref "$GITHUB_SHA"')
+    assert "--notes" not in runs[check]            # held to the committed file, no override
+    publish = next(i for i, s in enumerate(steps)
+                   if str(s.get("uses") or "").startswith("pypa/gh-action-pypi-publish"))
+    build = next(i for i, r in enumerate(runs) if r.startswith("uv build"))
+    assert check < build < publish
+    checkout = next(s for s in steps if str(s.get("uses") or "").startswith("actions/checkout"))
+    assert checkout["with"]["fetch-depth"] == 0     # the earlier tags are what it compares to
