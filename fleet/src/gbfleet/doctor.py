@@ -299,6 +299,50 @@ def check_repository(report: Report, repo: Path) -> Path | None:
     return root
 
 
+_PUSH_TIMEOUT = 30
+
+
+def classify_push(returncode: int, text: str) -> tuple[str, str]:
+    """(status, detail) for a `git push --dry-run`. Fixed sentences only: git's own text can
+    carry a remote URL with a credential in it, so none of it is echoed."""
+    if returncode == 0:
+        return PASS, "git push --dry-run succeeded"
+    low = text.lower()
+    if "permission denied" in low or "publickey" in low or "could not read from remote" in low \
+            or "authentication failed" in low or "403" in low:
+        return FAIL, "the remote rejected the key (permission denied)"
+    if "fetch first" in low or "non-fast-forward" in low or "[rejected]" in low:
+        return FAIL, "the remote is ahead of this clone (fetch first); authentication succeeded"
+    return UNKNOWN, "git push --dry-run failed for a reason doctor does not classify"
+
+
+def check_push(report: Report, root: Path | None) -> None:
+    if root is None:
+        return
+    name = "git push --dry-run"
+    try:
+        remotes = subprocess.run(
+            ["git", "remote"], cwd=root, capture_output=True, text=True, timeout=_PUSH_TIMEOUT
+        )
+        if remotes.returncode != 0 or not remotes.stdout.strip():
+            return
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        proc = subprocess.run(
+            ["git", "push", "--dry-run"], cwd=root, capture_output=True, text=True,
+            timeout=_PUSH_TIMEOUT, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        report.add(name, UNKNOWN, type(exc).__name__)
+        return
+    status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
+    remedy = ""
+    if status == FAIL and "key" in detail:
+        remedy = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
+    elif status == FAIL:
+        remedy = "git pull --rebase in the clone, then run doctor again"
+    report.add(name, status, detail, remedy)
+
+
 def check_state_and_lock(report: Report, repo: Path | None) -> None:
     try:
         root = state_root()
@@ -645,6 +689,7 @@ def run(
     check_credential_protection(report)
     root = check_repository(report, repo)
     check_state_and_lock(report, root)
+    check_push(report, root)
     check_workspace(
         report,
         Path(workspace) if workspace
