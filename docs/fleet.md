@@ -322,9 +322,12 @@ another drain is left there, and a `--drain` unit's removal never touches the re
 The record of a one-off `until --prd X` (no service) is named after X and is released by
 hand the same way.
 
-An old unit that is still installed after its scope moved does not take the scope back and
-does not stop: its log says the scope is in another drain, that two supervisors now drain it,
-and to uninstall the unit.
+A unit whose scope is already in another drain record (an old unit still installed after its
+scope moved, or a second host's new unit whose name differs from the first host's record) does
+not take the scope back and does not stop: its log names the record that holds the scope and
+says `until --drain <that name>` is how this host joins it. It does not tell you to uninstall
+the unit, because on a second host that is the unit you just installed. An old unit left after
+a move is yours to remove.
 
 ## Harness config
 
