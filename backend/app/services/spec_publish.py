@@ -537,6 +537,7 @@ def publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
 def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     from app.services import box_push, code_sync
     from app.services import prds as prd_svc
+    from app.services import project_sync_lifecycle as lifecycle
 
     if code_sync.link_status(db)["linked"] is not True:
         return {"published": [], "purged": [], "reason": "not linked"}
@@ -600,7 +601,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             # unknown_parent. The box keeps its copy and does not push it again by itself.
             not_on_console.append(prd_id)
             continue
-        parent = (row.held_hash or None) if row is not None else None
+        parent = lifecycle.held_parent_hash(db, prd_id)
         body = spec_payload(db, prd, project, parent_hash=parent)
         try:
             resp = _post(base, api_key, body, cloud_project_of(db, project.id))

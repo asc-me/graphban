@@ -19,8 +19,8 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.models import (Prd, PrdVersion, Project, RemoteSpec, SyncManifest, SyncOutbox,
-                        SyncProject, User)
+from app.models import (Prd, PrdVersion, Project, RemoteSpec, SpecPublish, SyncManifest,
+                        SyncOutbox, SyncProject, User)
 from app.services import project_sync_client as client
 from app.services import project_sync_outbox as outbox
 from app.services import project_sync_payload as payload
@@ -289,6 +289,22 @@ def holders_on(mapping: SyncProject | None) -> bool:
     """
     return (mapping is not None and effective_sync(mapping) == EFFECTIVE_FULL
             and mapping.reported_sync == EFFECTIVE_FULL)
+
+
+def held_parent_hash(db: Session, prd_id: str) -> str | None:
+    """The console's protocol-2 version of ``prd_id``: the ``parent_hash`` a push sends.
+
+    ``SpecPublish.held_hash`` is the ``base_hash`` the console assigned on the last push or
+    pull (GRPH-2531). It is not ``base_hash`` on that row, which is the box's protocol-1
+    hash of the body. Unlink leaves the row where it is (contract section 11), so a box
+    that links again pushes a spec the console still holds as an ordinary push on this
+    hash, behind-retries included. ``None`` is a spec the box holds no console version of;
+    only that push goes out with no parent and can be renumbered.
+    """
+    row = db.get(SpecPublish, prd_id)
+    if row is None:
+        return None
+    return row.held_hash or None
 
 
 def keep_last_copy(db: Session) -> list[str]:
