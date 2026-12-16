@@ -65,7 +65,7 @@ from .supervisor import (
     _declared_into, unreaped as unreaped_of, DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger,
     ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, item_status,
     publish_salvaged, reap_stragglers, record_server_error, resolve_wave_base, seats_refusal,
-    seats_unrecordable, server_failed, watch_tick,
+    seats_unrecordable, server_failed, watch_tick, clear_stale_blockers, removed_link_status,
 )
 
 # The loop's concerns live in their own modules (GRPH-2455). Every name they define is
@@ -210,6 +210,9 @@ PLANNER_TOOLS: frozenset[str] = frozenset({
     # GRPH-2399: a `--drain` run takes a finished PRD scope out of its own record, the way a
     # single-PRD service unloads its unit. Planner-gated on the server, like `add_to_drain`.
     "remove_from_drain",
+    # GRPH-2576. The drain says when a link is gone. A read, like search_items.
+    # Without it the call is NotPermitted and link_status stays "not read".
+    "list_project_links",
 })
 
 EMPTY_TICKS = 3
@@ -219,6 +222,53 @@ MINT_BUDGET_S = 30.0
 #: until stops trying. Re-keyed off the fact it measures (a child exited and the
 #: review rows are still unheld) rather than off a role that no longer exists.
 REVIEWER_FAILS = 3
+
+
+def drain_link_status(rows) -> str | None:
+    """What a drain should say about the links it was shown.
+
+    None means the read did not happen (`rows is None`) — not the same as
+    looking and finding none gone, which is "". One gone row is the sentence.
+    """
+    if rows is None:
+        return None
+    for row in rows:
+        if removed_link_status(row):
+            return "the link is gone"
+    return ""
+
+
+def note_removed_links(wave, client) -> None:
+    """Read this project's links and record when one is gone (GRPH-2576).
+
+    A client that cannot call `list_project_links` leaves `link_status` as
+    None: that is not looked, which is not "none are gone". Only the tool
+    error is swallowed. A bug in reading the payload still raises.
+    """
+    allowed = getattr(client, "allowed", ())
+    if "list_project_links" not in allowed:
+        return
+    try:
+        got = client.call("list_project_links")
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("link_status_unread", detail=str(exc))
+        return
+    rows = got.get("results") if isinstance(got, dict) else None
+    if isinstance(rows, list):
+        wave.link_status = drain_link_status(rows)
+
+
+def settle_removed_link(client, link_rows) -> dict:
+    """Clear blockers that name only done items, and report a gone link.
+
+    A gone link does not skip the clear. A dependency hold stays put even
+    when the named item is done: done is not merged, and clearing that hold
+    is GRPH-2579, which this does not do.
+    """
+    return {
+        "cleared": clear_stale_blockers(client),
+        "link_status": drain_link_status(link_rows),
+    }
 
 
 def run(
@@ -859,6 +909,7 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
                        base_branch=base)
         except (ToolFailed, ServerUnreachable, NotPermitted) as exc:
             observe.emit("drain_retry", detail=str(exc))
+        note_removed_links(wave, planner)
         finished = [c for c in children if not c.running]
         if finished:
             _report_exits(finished, supervisor, wave, ledger=planner)
@@ -1576,6 +1627,7 @@ def _loop(
         # then logged "PR opened but not recorded" on every item.
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
                    base_branch=base, scope_prd=prd)
+        note_removed_links(wave, planner)
         # GRPH-834: checked HERE, right after the tick that reads the exit records, and before
         # anything else this pass can spawn. `_cap_children` guards `--max-children` at the
         # spawn site, and that is the wrong shape for a budget: a wave whose last child has

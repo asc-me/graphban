@@ -299,6 +299,50 @@ def check_repository(report: Report, repo: Path) -> Path | None:
     return root
 
 
+_PUSH_TIMEOUT = 30
+
+
+def classify_push(returncode: int, text: str) -> tuple[str, str]:
+    """(status, detail) for a `git push --dry-run`. Fixed sentences only: git's own text can
+    carry a remote URL with a credential in it, so none of it is echoed."""
+    if returncode == 0:
+        return PASS, "git push --dry-run succeeded"
+    low = text.lower()
+    if "permission denied" in low or "publickey" in low or "could not read from remote" in low \
+            or "authentication failed" in low or "403" in low:
+        return FAIL, "the remote rejected the key (permission denied)"
+    if "fetch first" in low or "non-fast-forward" in low or "[rejected]" in low:
+        return FAIL, "the remote is ahead of this clone (fetch first); authentication succeeded"
+    return UNKNOWN, "git push --dry-run failed for a reason doctor does not classify"
+
+
+def check_push(report: Report, root: Path | None) -> None:
+    if root is None:
+        return
+    name = "git push --dry-run"
+    try:
+        remotes = subprocess.run(
+            ["git", "remote"], cwd=root, capture_output=True, text=True, timeout=_PUSH_TIMEOUT
+        )
+        if remotes.returncode != 0 or not remotes.stdout.strip():
+            return
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        proc = subprocess.run(
+            ["git", "push", "--dry-run"], cwd=root, capture_output=True, text=True,
+            timeout=_PUSH_TIMEOUT, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        report.add(name, UNKNOWN, type(exc).__name__)
+        return
+    status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
+    remedy = ""
+    if status == FAIL and "key" in detail:
+        remedy = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
+    elif status == FAIL:
+        remedy = "git pull --rebase in the clone, then run doctor again"
+    report.add(name, status, detail, remedy)
+
+
 def check_state_and_lock(report: Report, repo: Path | None) -> None:
     try:
         root = state_root()
@@ -645,6 +689,7 @@ def run(
     check_credential_protection(report)
     root = check_repository(report, repo)
     check_state_and_lock(report, root)
+    check_push(report, root)
     check_workspace(
         report,
         Path(workspace) if workspace
@@ -711,6 +756,30 @@ def _package_digest(root: Path) -> str | None:
     return h.hexdigest()
 
 
+def _checkout_version(repo: Path) -> str | None:
+    """`[project].version` of `<repo>/fleet/pyproject.toml`, or None if it cannot be read.
+
+    None is "could not say", and the caller treats it as a version that does not match.
+    """
+    import tomllib
+
+    try:
+        with open(repo / "fleet" / "pyproject.toml", "rb") as fh:
+            version = tomllib.load(fh).get("project", {}).get("version")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return version if isinstance(version, str) and version else None
+
+
+def _installed_is_wheel_copy(installed: Path) -> bool:
+    """Is the running package a copy inside site-packages, i.e. NOT an editable install?
+
+    An editable install runs from the source tree it points at, which is never under a
+    `site-packages`/`dist-packages` directory; a wheel install always is.
+    """
+    return any(part in ("site-packages", "dist-packages") for part in installed.parts)
+
+
 def check_installed_matches_checkout(report: Report, repo: Path | str | None) -> None:
     """Is the gbfleet RUNNING here the gbfleet in the checkout it supervises? (GRPH-984)
 
@@ -733,6 +802,10 @@ def check_installed_matches_checkout(report: Report, repo: Path | str | None) ->
     The remedy names `uv tool install graphban-fleet@latest`, not `uv tool upgrade`: upgrade is
     a NO-OP on a pinned install and exits saying "Nothing to upgrade", which reads as
     confirmation that you are current.
+
+    One difference is UNKNOWN, not FAIL (GRPH-2550): a wheel in site-packages that says the
+    same version as this tree. That is a product clone between releases, which no published
+    wheel can equal, so `@latest` is not a remedy there.
     """
     # This module lives inside the package that is RUNNING, whatever installed it.
     installed = Path(__file__).resolve().parent
@@ -756,6 +829,28 @@ def check_installed_matches_checkout(report: Report, repo: Path | str | None) ->
     if mine == theirs:
         report.add("installed matches checkout", PASS,
                    f"{__version__} installed at {installed} matches the checkout")
+        return
+    # GRPH-2550. A wheel copied into site-packages, saying the same version as this tree, and
+    # differing in bytes: on a product clone that is every day between releases, because `main`
+    # moves without a version bump and a published wheel cannot equal it. `@latest` cannot
+    # repair it, so FAIL there was a remedy that could not succeed and a red exit that hid any
+    # real failure beside it. It is still NOT agreement (GRPH-984) — the trees were compared
+    # and differ — so it is UNKNOWN, and it says that, not PASS.
+    #
+    # Only that exact shape. An editable install of a DIFFERENT tree is code the operator can
+    # point here, and a version string that differs (or cannot be read) is a reinstall that can
+    # succeed: both stay FAIL.
+    checkout_version = _checkout_version(Path(repo).resolve())
+    if (_installed_is_wheel_copy(installed) and checkout_version is not None
+            and checkout_version == __version__):
+        report.add(
+            "installed matches checkout", UNKNOWN,
+            f"the published wheel ({__version__} at {installed}) and this tree ({checkout}) "
+            f"differ in bytes; both say {__version__}, so this tree carries changes that were "
+            "never released and no published wheel can be the same code",
+            "to run this tree's code, install it editable: "
+            f"uv tool install --editable {Path(repo).resolve() / 'fleet'}",
+        )
         return
     # Which side is AHEAD cannot be answered: the version strings are equal in the case this
     # exists for, and file contents carry no order. Saying so is the honest answer — inventing

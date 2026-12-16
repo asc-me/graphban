@@ -177,14 +177,34 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_project_link",
         "description": (
-            "Link this project to another on this deployment, one way. Records both "
-            "projects, the creator and the time, and writes both audit ledgers."
+            "Link this project to another, one way. Planner-only. The minter needs "
+            "write on the target. Records who and writes both audit ledgers."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {"to_project_id": {"type": "string"}},
             "required": ["to_project_id"],
         },
+    },
+    {
+        "name": "remove_project_link",
+        "description": (
+            "Remove this project's link to another. Planner-only and idempotent. "
+            "New filing stops; items already there stay. Writes both audit ledgers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"to_project_id": {"type": "string"}},
+            "required": ["to_project_id"],
+        },
+    },
+    {
+        "name": "list_project_links",
+        "description": (
+            "Links this project is an end of, including a removed one. `filing` is "
+            "`open`, or says the link is gone. Not transitive."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "setup_project",
@@ -1722,6 +1742,7 @@ _PROJECT_SCOPED = {
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
     "tier_savings", "add_to_drain", "remove_from_drain", "create_project_link",
+    "remove_project_link", "list_project_links",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1748,7 +1769,7 @@ _IDEMPOTENT_CREATES = {"create_item", "add_memory", "link_items"}
 # Writes that are idempotent by their own natural key (no idempotency token needed).
 _IDEMPOTENT_WRITES = {
     "describe_code", "link_code", "review_recommendation", "record_scan",
-    "create_project_link",
+    "create_project_link", "remove_project_link",
 }
 # Paged reads accept limit + offset and return {results, total, limit, offset, has_more}.
 _PAGED = {"search_items", "get_backlog"}
@@ -1780,6 +1801,8 @@ _READ_ONLY = {
     "list_threads",
     # GRPH-P117: the savings rollup `GET /api/harness/savings` reads; it writes nothing.
     "tier_savings",
+    # GRPH-2576: a drain reads whether a link is open or gone. It writes nothing.
+    "list_project_links",
 }
 
 _PAGE_META = {  # shared output shape for paged reads (#9)
@@ -1901,8 +1924,38 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "created_by_key_id": _NULLABLE_STR,
             "created_by_user_id": _NULLABLE_STR,
             "created_at": _STR,
+            "removed_at": _NULLABLE_STR,
+            "removed_by_agent_id": _NULLABLE_STR,
+            "removed_by_key_id": _NULLABLE_STR,
+            "removed_by_user_id": _NULLABLE_STR,
             "rule_spec_ids": {"type": "array", "items": _STR},
             "contract_spec_ids": {"type": "array", "items": _STR},
+            "filing": _STR,
+        },
+    },
+    "remove_project_link": {
+        "type": "object",
+        "properties": {
+            "id": _STR,
+            "from_project_id": _STR,
+            "to_project_id": _STR,
+            "created_by_agent_id": _NULLABLE_STR,
+            "created_by_key_id": _NULLABLE_STR,
+            "created_by_user_id": _NULLABLE_STR,
+            "created_at": _STR,
+            "removed_at": _NULLABLE_STR,
+            "removed_by_agent_id": _NULLABLE_STR,
+            "removed_by_key_id": _NULLABLE_STR,
+            "removed_by_user_id": _NULLABLE_STR,
+            "rule_spec_ids": {"type": "array", "items": _STR},
+            "contract_spec_ids": {"type": "array", "items": _STR},
+            "filing": _STR,
+        },
+    },
+    "list_project_links": {
+        "type": "object",
+        "properties": {
+            "results": {"type": "array", "items": {"type": "object"}},
         },
     },
     "add_memory": _SHARD_SCHEMA,
@@ -2743,7 +2796,7 @@ _FILTER_READS = frozenset({
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
-    "tier_savings",
+    "tier_savings", "list_project_links",
 })
 
 
@@ -3522,10 +3575,14 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                        "bootstrapping into it",
         }
     if name == "create_project_link":
+        # Ends before membership: a self-link or a missing project is not a
+        # membership the caller was never going to be asked about.
+        to_id = project_links_svc.assert_ends(db, pid, args["to_project_id"])
+        authz.require_write_membership(db, key.user_id, to_id)
         # Snapshot before the audit. record() commits, and a failed audit rolls
         # the session back; the dict the caller already holds is unaffected.
         link, created = project_links_svc.create(
-            db, from_project_id=pid, to_project_id=args["to_project_id"],
+            db, from_project_id=pid, to_project_id=to_id,
             agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
         )
         payload = project_links_svc.as_dict(link)
@@ -3537,6 +3594,32 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 project_ids=(link.from_project_id, link.to_project_id),
             )
         return payload
+    if name == "remove_project_link":
+        # The key's project is the source. A planner on the target does not
+        # remove this direction: there is no link from the target back, and
+        # that is `not_found`, not a removal of someone else's outgoing link.
+        to_id = (args.get("to_project_id") or "").strip()
+        if pid == to_id:
+            raise errors.Validation("a project cannot link to itself")
+        found = project_links_svc.find(db, pid, to_id)
+        if found is None:
+            raise errors.NotFound(f"no link from {pid} to {to_id}")
+        authz.require_write_membership(db, key.user_id, found.to_project_id)
+        link, removed = project_links_svc.remove(
+            db, from_project_id=pid, to_project_id=to_id,
+            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        )
+        payload = project_links_svc.as_dict(link)
+        if removed:
+            events_svc.record_project_link(
+                db, link, surface="mcp", key=key, action="remove_project_link",
+                project_ids=(link.from_project_id, link.to_project_id),
+            )
+        return payload
+    if name == "list_project_links":
+        if db.get(Project, pid) is None:
+            raise errors.NotFound(f"project {pid!r} not found")
+        return {"results": project_links_svc.list_touching(db, pid)}
     if name == "setup_project":
         return setup_svc.agent_view(db, pid)
     if name == "list_projects":

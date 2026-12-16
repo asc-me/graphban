@@ -207,4 +207,9 @@ def test_the_saving_is_real_and_measured(client, auth, proj):
     # asks, and gated to the planner — the role that adds a scope to a drain is the one that
     # mints its seats. So the planner pays for them and the worker does not. Measured on this
     # tree: planner 6.90%, worker 12.4%. The floor moves 7% -> 6.5% for those two and no further.
-    assert len(planner) < len(full) * 0.935, "a planner key should still save >6.5%"
+    # GRPH-2576: `create_project_link` and `remove_project_link` are gated to the planner.
+    # `list_project_links` is open, because every role that files or waits across a link has
+    # to see whether it is gone. The planner pays for the two gated tools. Measured on this
+    # tree: planner 6.40%, worker 14.68%. The floor moves 6.5% -> 6% for those two and no
+    # further.
+    assert len(planner) < len(full) * 0.94, "a planner key should still save >6%"

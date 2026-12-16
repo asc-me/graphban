@@ -147,6 +147,10 @@ class Report:
                if self.wave and self.wave.review_waits else {}),
             **({"lease_lapsed_live": list(self.wave.lease_lapsed_live)}
                if self.wave and self.wave.lease_lapsed_live else {}),
+            # GRPH-2576. Absent when the drain did not read links. "" means it
+            # read and none are gone; the sentence means one filing says gone.
+            **({"link_status": self.wave.link_status}
+               if self.wave and self.wave.link_status is not None else {}),
             "review": list(self.review),
             # GRPH-1188: with `--prd`, items in review that belong to another PRD or to none.
             # Informational only — this run neither spawns for them nor fails on them, since
