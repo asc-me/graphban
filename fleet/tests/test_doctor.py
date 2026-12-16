@@ -314,7 +314,8 @@ def test_a_directory_that_cannot_be_written_fails(git_repo: Path, tmp_path: Path
 
 # --- the exit code -------------------------------------------------------------------
 
-def test_the_command_exits_non_zero_only_on_a_real_failure(git_repo: Path, capsys):
+def test_the_command_exits_non_zero_only_on_a_real_failure(git_repo: Path, capsys, monkeypatch):
+    monkeypatch.setattr(doctor, "check_gh_login", lambda report: None)  # host's gh login is not under test
     assert main(["doctor", "--repo", str(git_repo)]) == 0
     captured = capsys.readouterr().out
     assert "UNKNOWN" in captured, "a run with no server or adapter claimed to know everything"
@@ -770,3 +771,86 @@ def test_the_claude_version_line_is_separate_from_the_login_line(
 def test_other_adapters_get_no_claude_login_line(git_repo: Path, monkeypatch, no_claude_token):
     report = _run(git_repo, adapter="grok")
     assert all(f.name != "claude login" for f in report.findings)
+
+
+def _host_report(fn, *a):
+    r = Report()
+    fn(r, *a)
+    return r
+
+
+def test_setup_executable_missing_fails_and_never_runs(tmp_path, monkeypatch):
+    marker = tmp_path / "ran"
+    (tmp_path / ".gbagent.toml").write_text(
+        # a TOML literal string: a Windows path's backslashes are not escapes in it
+        f"[setup]\ncommands = [\"nosuchexe-xyz install\", [\"touch\", '{marker}']]\n")
+    r = _host_report(doctor.check_setup_executables, tmp_path)
+    assert [f.status for f in r.findings] == [FAIL]
+    assert "nosuchexe-xyz" in r.findings[0].detail
+    assert not marker.exists()
+
+
+def test_no_config_adds_no_lines(tmp_path):
+    assert _host_report(doctor.check_setup_executables, tmp_path).findings == []
+    assert _host_report(doctor.check_required_servers, tmp_path).findings == []
+
+
+def test_required_server_absent_fails_optional_does_not(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text('{"mcpServers": {"other": {"secret": "tok"}}}')
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / ".gbfleet").mkdir()
+    (tmp_path / ".gbfleet" / "servers").write_text("context7\nnice?\n")
+    r = _host_report(doctor.check_required_servers, tmp_path)
+    assert [f.status for f in r.findings] == [FAIL]
+    assert "context7" in r.findings[0].detail and "nice" not in r.findings[0].detail
+    assert "tok" not in r.findings[0].line()
+
+
+def test_gh_not_logged_in_is_its_own_fail(monkeypatch):
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: "/bin/gh")
+    monkeypatch.setattr(
+        doctor.subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "not logged in"))
+    r = _host_report(doctor.check_gh_login)
+    assert r.findings[0].name == "gh login" and r.findings[0].status == FAIL
+
+
+def test_run_reports_the_three_host_gaps(git_repo, monkeypatch, tmp_path):
+    """doctor.run is what prints the report. Calling the checks only from a unit
+    test would stay green if run() stopped consulting them."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text('{"mcpServers": {"other": {"secret": "tok"}}}')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (git_repo / ".gbagent.toml").write_text(
+        '[setup]\ncommands = ["nosuchexe-xyz install"]\n', encoding="utf-8")
+    (git_repo / ".gbfleet").mkdir()
+    (git_repo / ".gbfleet" / "servers").write_text("context7\nnice?\n", encoding="utf-8")
+
+    real_which = doctor.shutil.which
+
+    def which(name, *args, **kwargs):
+        if name == "gh":
+            return "/bin/gh"
+        return real_which(name, *args, **kwargs)
+
+    real_run = doctor.subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) == ["gh", "auth", "status"]:
+            return subprocess.CompletedProcess(list(argv), 1, "", "not logged in")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(doctor.shutil, "which", which)
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    report = _run(git_repo)
+    setup = next(f for f in report.findings if f.name == "setup executables")
+    servers = next(f for f in report.findings if f.name == "required mcp servers")
+    gh = next(f for f in report.findings if f.name == "gh login")
+    assert setup.status == FAIL and "nosuchexe-xyz" in setup.detail
+    assert servers.status == FAIL and "context7" in servers.detail and "nice" not in servers.detail
+    assert "tok" not in servers.line()
+    assert gh.status == FAIL
