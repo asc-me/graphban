@@ -454,8 +454,7 @@ def test_a_new_box_holds_every_spec_of_the_project_after_its_first_sync(
     # ... and are held, listed and reported under the id the console serves.
     held = {spec_pull.doc_id_of(r): r for r in rows}
     assert {k: r.base_hash for k, r in held.items()} == hashes
-    assert [r["id"] for r in spec_pull.list_remote(db, p["id"])] == [
-        "OTHER-P1", "OTHER-P2", "BOARD-1", "INTENT", "STRATEGY"]
+    assert [r["id"] for r in spec_pull.list_remote(db, p["id"])] == sorted(hashes)
     assert held["OTHER-P2"].body == "## Problem\nedited\n"
     assert held["BOARD-1"].body == _BOARD_2532 and held["INTENT"].body == "# Why\n"
     assert all(r.not_on_console_at is None for r in held.values())

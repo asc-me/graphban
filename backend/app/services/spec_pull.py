@@ -154,10 +154,13 @@ def project_direction(db: Session, project_id: str) -> dict[str, str | None]:
 
 
 def list_remote(db: Session, project_id: str) -> list[dict]:
-    rows = db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id)
-                      .order_by(RemoteSpec.prd_id))
+    """The project's pulled copies, in doc id order. Sorted here, not by the row key in SQL:
+    a scoped key starts with the project id, and where that sorts against a PRD id depends
+    on the database's collation."""
+    rows = db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id))
     return [{"id": doc_id_of(r), "title": r.title, "home": r.home, "version": r.base_hash,
-             "read_only": True, "on_console": r.not_on_console_at is None} for r in rows]
+             "read_only": True, "on_console": r.not_on_console_at is None}
+            for r in sorted(rows, key=doc_id_of)]
 
 
 def spec_doc_id(db: Session, *, project: str, kind: str, transport=None) -> str:
