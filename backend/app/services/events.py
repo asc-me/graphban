@@ -92,6 +92,36 @@ def record_user(db: Session, user: User, *, action: str, target_type: str = "",
     )
 
 
+def record_project_link(db: Session, link, *, surface: str, project_ids,
+                        key: ApiKey | None = None, user: User | None = None) -> None:
+    """One `create_project_link` event on each project the caller names.
+
+    The ledger is read per project, so a link that is written only on the source
+    is absent from the target's Activity. `project_ids` is the caller's pair:
+    dropping one side writes that side nothing. `surface` selects the actor —
+    `mcp` with the key, `rest` with the user. Neither actor writes nothing.
+    """
+    meta = {
+        "from_project_id": link.from_project_id,
+        "to_project_id": link.to_project_id,
+        "created_by_agent_id": link.created_by_agent_id,
+        "created_by_key_id": link.created_by_key_id,
+        "created_by_user_id": link.created_by_user_id,
+    }
+    target_id = link.id
+    for project_id in project_ids:
+        if surface == "mcp" and key is not None:
+            record_key(
+                db, key, action="create_project_link", target_type="project_link",
+                target_id=target_id, project_id=project_id, meta=meta,
+            )
+        elif surface == "rest" and user is not None:
+            record_user(
+                db, user, action="create_project_link", target_type="project_link",
+                target_id=target_id, project_id=project_id, meta=meta,
+            )
+
+
 PRD_LINK_ACTIONS = ("prd_link_request", "prd_link_accept", "prd_link_decline", "prd_link_unlink",
                     "prd_link_message", "prd_link_suggestion_filed", "prd_link_suggestion_declined",
                     "prd_link_suggestion_withdrawn", "prd_link_stale_alert")

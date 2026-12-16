@@ -1628,7 +1628,14 @@ def _start(
                 bounced = wt_mod.prior_branch_of(repo, row, base)
                 if bounced:
                     observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
-            if bounced and bounced not in taken:
+            if bounced and bounced in taken:
+                # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
+                # branch has no PR, and the item would go to review naming it, refused to
+                # every reviewer as publish-pending. The item waits for its own branch.
+                holder = wt_mod.worktree_holding(repo, bounced)
+                raise ResumeBlocked(seat.item or "", bounced,
+                                    "" if holder is None else str(holder))
+            if bounced:
                 slot = bounced.rsplit("-", 1)[-1] or slot
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
@@ -1926,6 +1933,8 @@ def _logs(workspace: Path, slot: str) -> Path:
 # Same key grammar and the same person/decision words as items.record_blocker_dependencies
 # (GRPH-1530). The server clears a blocker when the named item reaches done; this pass
 # clears one whose items were already done, which that transition will not see again.
+# `done` is sign-off. Under `--merge` the PR is still open then, so a named item is
+# not enough until its work is on the base (GRPH-2572).
 _BLOCKER_KEY = re.compile(
     r"(?<![\w/.-])([A-Za-z][A-Za-z0-9]{1,3}-[RrPpAaLl]?\d+)(?![\w/.-])"
 )
@@ -2041,7 +2050,64 @@ def _search_status_pages(client: Graphban, status: str, *,
     return rows
 
 
-def _named_status(client: Graphban, key: str, cache: dict[str, str | None]) -> str | None:
+# The two markers until_merge._is_pr_url reads: the forges a drain can merge on.
+# Spelled here because until_merge imports this module.
+_PR_URL_MARKERS = ("/pull/", "/merge_requests/")
+
+
+def _pull_url(value) -> str:
+    """A pull/merge-request URL inside `value`, or "". A string or a `{url}` dict."""
+    if isinstance(value, dict):
+        value = value.get("url")
+    text = str(value or "")
+    if any(marker in text.lower() for marker in _PR_URL_MARKERS):
+        return text.strip()
+    return ""
+
+
+def _owner_closed_on_base(item: dict) -> bool:
+    """An `owner.close` attestation with a passed `on_base` predicate (GRPH-1908).
+
+    The owner is saying the work is already on the base, including a merge this
+    drain did not record. A Verified close writes `walk_verified` and is not this.
+    """
+    for entry in item.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "attestation":
+            continue
+        if str(entry.get("adapter") or "") != "owner.close":
+            continue
+        for pred in entry.get("predicates") or []:
+            if (isinstance(pred, dict) and pred.get("name") == "on_base"
+                    and pred.get("passed") is True):
+                return True
+    return False
+
+
+def _names_open_pr(item: dict) -> bool:
+    """A PR is recorded on the item. The caller already counted a landed merge."""
+    if _pull_url(item.get("pr")) or _pull_url(item.get("github_url")):
+        return True
+    for entry in item.get("evidence") or []:
+        if isinstance(entry, dict) and entry.get("kind") == "url" and _pull_url(entry.get("url")):
+            return True
+    return False
+
+
+def _dependency_landed(item: dict) -> bool:
+    """Whether a done item's work is on the base (GRPH-2572).
+
+    Ledger `done` is the sign-off. A `--merge` drain writes it while the PR is
+    still open, and clearing a blocker then cuts the dependent from a base that
+    does not contain the work. Landed means a merge receipt, an owner close that
+    records `on_base`, or no PR at all — a resolution, or a merge that never
+    recorded a PR. An open PR with neither receipt stays put.
+    """
+    if propose_mod.merge_receipt(item) or _owner_closed_on_base(item):
+        return True
+    return not _names_open_pr(item)
+
+
+def _named_item(client: Graphban, key: str, cache: dict[str, dict | None]) -> dict | None:
     if key in cache:
         return cache[key]
     try:
@@ -2049,18 +2115,21 @@ def _named_status(client: Graphban, key: str, cache: dict[str, str | None]) -> s
     except (ToolFailed, NotPermitted, ServerUnreachable):
         cache[key] = None
         return None
-    status = str(got.get("status") or "") if isinstance(got, dict) else ""
-    cache[key] = status or None
+    cache[key] = got if isinstance(got, dict) else None
     return cache[key]
 
 
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:
-    """Clear blockers that name only done items. Report is the caller's.
+    """Clear blockers whose named items are done and on the base. Report is the caller's.
 
     A planner drain holds `update_item`. A supervisor allowlist does not, and
     this returns without reading: a client that cannot write must not look like
     it checked. A blocker that names a person, a decision, or a dependency hold
     is left alone. `prd` keeps the read inside the wave (GRPH-1645).
+
+    `done` is not enough when the named item still has an open PR (GRPH-2572).
+    The blocker stays until a merge receipt or an owner-close `on_base` says the
+    work is on the base. A done item with no PR still clears, as before.
     """
     allowed = getattr(client, "allowed", ())
     if "update_item" not in allowed or "search_items" not in allowed:
@@ -2069,7 +2138,7 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
         return []
     cleared: list[str] = []
     seen: set[str] = set()
-    statuses: dict[str, str | None] = {}
+    named_items: dict[str, dict | None] = {}
     for status in _STALE_BLOCKER_STATUSES:
         for row in _search_status(client, status, prd=prd):
             item_id = str(row.get("id") or "")
@@ -2084,8 +2153,15 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
             keys = blocker_item_keys(text)
             if not keys:
                 continue
-            named = [_named_status(client, key, statuses) for key in keys]
-            if any(state != "done" for state in named):
+            named = [_named_item(client, key, named_items) for key in keys]
+            # An open PR is not on the base. Clearing on `done` alone is how a
+            # dependent was rebuilt from a commit that lacked the work (GRPH-2572).
+            if any(
+                dep is None
+                or str(dep.get("status") or "") != "done"
+                or not _dependency_landed(dep)
+                for dep in named
+            ):
                 continue
             fields: dict = {
                 "id": item_id,
@@ -2361,7 +2437,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
                           commit or "", base=tree.base, reason=why)
         else:
             _note_batch_salvage(wave, client, tree, reaped)
-        _record_build_outcome(wave, client, tree, held, reaped)
+        _record_build_outcome(wave, client, tree, held, reaped,
+                              batch=_batch_mate_branches(child, tree.repo))
         _record_reaped(wave, child, reaped)
 
 
@@ -2679,35 +2756,49 @@ def _note_touchpoints(wave: Wave, child: Child, client: Graphban | None = None) 
     if unread:
         wave.declared_unread[child.branch] = "; ".join(unread)
     if declared:
-        missing = tp_mod.undeclared(measured, declared)
-        configured, observing, _unread = _generated_rule(client)
-        # GRPH-1778: an observing loosening applies the pre-rule list, and says what the
-        # configured one would have let through. `_unread` is for check-touchpoints, which
-        # has to say the rule was not read; the hold already logged that inside the read.
-        allowed = DEFAULT_GENERATED if observing else configured
-        if observing:
-            would = [f for f in missing if is_generated(f, configured)
-                     and not is_generated(f, allowed)]
-            if would:
-                _post_would_have(wave, client, _branch_items(child), GENERATED_RULE,
-                                 "would_allow", child,
-                                 "would have let through: " + ", ".join(would[:8]))
-        generated = [f for f in missing if is_generated(f, allowed)]
-        if generated:
-            # GRPH-1352: the repo's own generators rewrite these on any migration or test
-            # change. They are mechanical, so they warn and do not block the proposal.
-            observe.emit("generated_files_allowed", branch=child.branch,
-                         detail=", ".join(generated))
-        missing = [f for f in missing if not is_generated(f, allowed)]
-        if missing:
-            wave.undeclared[child.branch] = missing
-            # A wait naming the files, so the planner can widen the touchpoints.
-            observe.emit("wait", branch=child.branch, kind="proposal_held_undeclared",
-                         detail="held back from a PR: changed file(s) outside every "
-                                "declared touchpoint: " + ", ".join(missing[:8]))
+        _undeclared_on(wave, client, child, child.branch, measured, declared,
+                       _branch_items(child))
     # Recomputed over every branch measured so far, so the last reap holds the whole wave's
     # answer — a pairwise check at each reap would miss the pair reaped either side of it.
     wave.collided = tp_mod.overlaps(wave.touched)
+
+
+def _undeclared_on(wave: Wave, client: Graphban | None, child, branch: str,
+                   measured: list[str], declared: list[str], items: list[str]) -> list[str]:
+    """The files `branch` changed outside `declared`, the generated ones let through.
+
+    Recorded in `wave.undeclared[branch]` and returned. `_note_touchpoints` asks it for the
+    child's own branch against every item that can be on it; `_gate_batch_mates` asks it
+    for a later batch item's own branch against that item alone (GRPH-2562).
+    """
+    missing = tp_mod.undeclared(measured, declared)
+    configured, observing, _unread = _generated_rule(client)
+    # GRPH-1778: an observing loosening applies the pre-rule list, and says what the
+    # configured one would have let through. `_unread` is for check-touchpoints, which
+    # has to say the rule was not read; the hold already logged that inside the read.
+    allowed = DEFAULT_GENERATED if observing else configured
+    if observing:
+        would = [f for f in missing if is_generated(f, configured)
+                 and not is_generated(f, allowed)]
+        if would:
+            _post_would_have(wave, client, items, GENERATED_RULE,
+                             "would_allow", child,
+                             "would have let through: " + ", ".join(would[:8]),
+                             branch=branch)
+    generated = [f for f in missing if is_generated(f, allowed)]
+    if generated:
+        # GRPH-1352: the repo's own generators rewrite these on any migration or test
+        # change. They are mechanical, so they warn and do not block the proposal.
+        observe.emit("generated_files_allowed", branch=branch,
+                     detail=", ".join(generated))
+    missing = [f for f in missing if not is_generated(f, allowed)]
+    if missing:
+        wave.undeclared[branch] = missing
+        # A wait naming the files, so the planner can widen the touchpoints.
+        observe.emit("wait", branch=branch, kind="proposal_held_undeclared",
+                     detail="held back from a PR: changed file(s) outside every "
+                            "declared touchpoint: " + ", ".join(missing[:8]))
+    return missing
 
 
 #: Files the repo's generators rewrite on any migration, test or AGENTS.md change (GRPH-1352,
@@ -2740,17 +2831,19 @@ def _is_observing(toggle: dict) -> bool:
 
 
 def _post_would_have(wave: Wave, client: Graphban | None, items: list[str], rule_id: str,
-                     outcome: str, child, reason: str) -> None:
+                     outcome: str, child, reason: str, *, branch: str = "") -> None:
     """GRPH-1778 (P91 D5): an observing supervisor rule applied the pre-rule behaviour; post
-    what it would have done, per item, with the branch head. Never fatal."""
+    what it would have done, per item, with the branch head. Never fatal. `branch` is the
+    branch judged when it is not the child's own (a later batch item's, GRPH-2562)."""
+    branch = branch or child.branch
     commit = ""
     wt = getattr(child, "worktree", None)
     if wt:
-        commit = _branch_head(Path(wt), child.branch)
+        commit = _branch_head(Path(wt), branch)
     for item_id in items:
         _observe(wave, client, item_id, "would-have outcome not recorded",
                  kind="rule_would_have", rule_id=rule_id, outcome=outcome,
-                 branch=child.branch, commit=commit or None, reason=reason)
+                 branch=branch, commit=commit or None, reason=reason)
 
 
 def _generated_rule(client: Graphban | None) -> tuple[tuple[str, ...], bool, str]:
@@ -3168,6 +3261,20 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
                if c.running and c.base and c.branch and c.worktree is not None]
     if not pending:
         return
+    # GRPH-2562: a batch worker's later items are on branches of their own, and are gated
+    # there (`_gate_batch_mates`), never against the first item's branch.
+    mates: dict[str, dict[str, str]] = {}
+    mates_due = False
+    for child in pending:
+        try:
+            own = _batch_mate_branches(child, _repo_of(child))
+        except Exception:  # noqa: BLE001 — an unreadable repo is reported below
+            own = {}
+        if own:
+            mates[child.branch] = own
+            mates_due = mates_due or any(
+                (head := _branch_head(_repo_of(child), b))
+                and wave.review_publish_tried.get(b) != head for b in own.values())
     unpublished = []
     for child in pending:
         try:
@@ -3184,7 +3291,7 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
         if not head or wave.review_publish_tried.get(child.branch) == head:
             continue
         unpublished.append((child, repo, head))
-    if not unpublished:
+    if not unpublished and not mates_due:
         return
 
     in_review = _ids_in_review(client)
@@ -3196,8 +3303,13 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
     if not in_review:
         return
 
+    for child in pending:
+        if child.branch in mates:
+            _gate_batch_mates(wave, child, _repo_of(child), mates[child.branch],
+                              in_review, client)
     for child, repo, head in unpublished:
-        items = [i for i in (child.held_items or []) if i and i in in_review]
+        own = mates.get(child.branch) or {}
+        items = [i for i in (child.held_items or []) if i and i in in_review and i not in own]
         if not items:
             continue
         if _held_for_undeclared(wave, child, repo, items, client):
@@ -3273,6 +3385,112 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+
+
+def _batch_mate_branches(child, repo: Path) -> dict[str, str]:
+    """Each LATER item of a batch child -> the branch it is built on (GRPH-2562).
+
+    A batch worker is known to the supervisor by its first item, so `child.branch` is that
+    item's. Every later item was cut its own branch off it (`worktree.cut_batch_branches`):
+    `item_branch(child.branch, item)`, or the next free `-N` name when that one was checked
+    out elsewhere. The canonical ref still exists in that case — another worktree holds it —
+    so a name another checkout holds is not this worker's. The local refs are read for the
+    name actually cut; when none is free the canonical name is returned, which is the one
+    the worker was told to cut.
+    Empty for a child that is not a batch.
+    """
+    later = [str(i) for i, _ in tuple(getattr(child, "batch", None) or ())[1:] if i]
+    if not later or not child.branch:
+        return {}
+    try:
+        refs = wt_mod._git(repo, "for-each-ref", "--format=%(refname:short)",
+                           f"refs/heads/{child.branch}{wt_mod.ITEM_BRANCH_SEP}*").split()
+    except Exception:  # noqa: BLE001 — unreadable refs fall back to the canonical names
+        refs = []
+    out: dict[str, str] = {}
+    for item in later:
+        want = wt_mod.item_branch(child.branch, item)
+        # The canonical name, when this worker can use it. One another checkout holds was
+        # left alone by `cut_batch_branches`, which cut `<want>-N` instead.
+        if want in refs and _branch_free_for(repo, child, want):
+            out[item] = want
+            continue
+        cut = sorted(
+            r for r in refs
+            if r != want and wt_mod.batch_item_on(child.branch, r) == item
+            and _branch_free_for(repo, child, r))
+        out[item] = cut[0] if cut else want
+    return out
+
+
+def _branch_free_for(repo: Path, child, name: str) -> bool:
+    """True when `name` is not checked out in a worktree other than this child's.
+
+    `cut_batch_branches` will not send a worker onto a branch another checkout holds, and
+    cuts `<name>-N` instead. That held ref is still in `for-each-ref`, so treating "the
+    ref exists" as "this is the branch" records the later item on somebody else's checkout.
+    Unreadable worktree state does not hide a name: the caller then keeps the canonical one.
+    """
+    try:
+        holder = wt_mod.worktree_holding(repo, name)
+    except Exception:  # noqa: BLE001 — an unreadable list must not drop the canonical name
+        return True
+    if holder is None:
+        return True
+    wt = getattr(child, "worktree", None)
+    if wt is None:
+        return False
+    try:
+        return holder.resolve() == Path(wt).resolve()
+    except OSError:
+        return False
+
+
+def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
+                      in_review: set[str], client: Graphban | None) -> None:
+    """The touchpoint gate for a batch child's later items in `review`, each on ITS branch.
+
+    GRPH-2562. The gate used to run on the child's own branch — the first item's — for every
+    item the child held, so a later item was held for files only the first item changed,
+    and the `undeclared_held` it posted pointed the item's `branch` at the first item's.
+    No PR opened for the later item's own branch and the drain waited on nothing.
+
+    Here each later item's branch is measured on its own and compared with that item's
+    declaration alone. A refusal is posted on that item with ITS branch. A pass posts
+    nothing: the item's branch is the one it registered with, and the drain opens its PR
+    from there (`until_merge._pr_opened`).
+    """
+    mode, observing = _undeclared_rule(client)
+    for item, branch in own.items():
+        if item not in in_review:
+            continue
+        head = _branch_head(repo, branch)
+        if not head or wave.review_publish_tried.get(branch) == head:
+            continue
+        tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
+        try:
+            measured = tp_mod.measure(tree)
+        except (ValueError, OSError) as exc:
+            _note_once(wave, f"{branch}: touchpoints not measured before review ({exc})")
+            continue
+        wave.touched[branch] = measured
+        wave.undeclared.pop(branch, None)
+        declared, why = _declared_now(client, item)
+        if declared is None:
+            wave.declared_unread[branch] = f"{item}: {why}"
+            declared = list(wave.declared.get(item) or [])
+        missing = (_undeclared_on(wave, client, child, branch, measured, declared, [item])
+                   if declared else [])
+        if missing and observing:
+            if mode == "hold":
+                _post_would_have(wave, client, [item], UNDECLARED_RULE, "would_hold",
+                                 child, "would have held: " + _shown(missing), branch=branch)
+            missing = []
+        if missing and _undeclared_mode(client) != "warn":
+            # Not marked tried: the builder fixes the branch and moves the item again.
+            _hold_undeclared(wave, client, [item], branch, missing, in_review={item})
+            continue
+        wave.review_publish_tried[branch] = head
 
 
 def _move_if_rejected(wave: Wave, client: Graphban | None, repo: Path, branch: str,
@@ -5434,7 +5652,8 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
                           commit or "", base=tree.base, reason=why)
         else:
             _note_batch_salvage(wave, client, tree, reaped)
-        _record_build_outcome(wave, client, tree, held, reaped)
+        _record_build_outcome(wave, client, tree, held, reaped,
+                              batch=_batch_mate_branches(child, tree.repo))
         if not _inside(child.seat_path, child.worktree):
             seat_mod.remove(child.seat_path)
 
@@ -5508,7 +5727,8 @@ def build_outcome(tree: Worktree, reaped: Reaped) -> tuple[str, str]:
 
 
 def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
-                          held: list[str], reaped: Reaped) -> None:
+                          held: list[str], reaped: Reaped, *,
+                          batch: dict[str, str] | None = None) -> None:
     """Put the build outcome on each held item, not only in the reap disposition (GRPH-1021).
 
     Three endings read the same from the board before this — committed and merged,
@@ -5521,9 +5741,16 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
     Only a salvage is split per item; otherwise every held item was built on the child's
     one branch and carries it. A salvaged sibling whose branch was not cut is a wave
     failure, never a silent skip — an item with no note is the ambiguity this removes.
+
+    `batch` maps a batch child's later items to their own branches (GRPH-2562,
+    `_batch_mate_branches`). Each is recorded on that branch, with the outcome measured
+    there, whether or not the roster still read the child holding it: none of its work is
+    on the first item's branch, and naming that branch on it is the defect.
     """
     if not held:
         return
+    batch = dict(batch or {})
+    held = list(held) + [i for i in batch if i not in held]
     outcome, why = build_outcome(tree, reaped)
     if not outcome:
         wave.failures.append(f"{tree.branch}: build outcome not measured ({why})")
@@ -5531,20 +5758,35 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
     target, divert = wave.diverted.get(tree.branch, (tree.branch, ""))
     sibling = dict(reaped.siblings or ())
     for index, item in enumerate(held):
+        item_outcome, item_why = outcome, why
         if index == 0:
             branch = target
+        elif item in sibling:
+            branch = sibling[item]
+            if reaped.disposition is not wt_mod.Disposition.SALVAGED:
+                # A batch worker stopped on this item's own branch, and only this item's
+                # work was salvaged there (`_note_batch_salvage`).
+                item_outcome, item_why = "stranded", "salvaged by gbfleet"
+        elif item in batch:
+            branch = batch[item]
+            item_outcome, item_why = build_outcome(
+                replace(tree, branch=branch),
+                wt_mod.Reaped(disposition=wt_mod.Disposition.CLEAN, branch=branch))
+            if not item_outcome:
+                wave.failures.append(f"{branch}: build outcome not measured ({item_why})")
+                continue
         elif reaped.disposition is wt_mod.Disposition.SALVAGED:
-            branch = sibling.get(item, "")
+            branch = ""
         else:
             branch = target
         if not branch:
             wave.failures.append(
                 f"{item}: build outcome not recorded; its salvage branch was not cut")
             continue
-        commit = _branch_head(tree.repo, branch) if outcome != "nothing" else ""
-        reason = "; ".join(r for r in (why, divert if index == 0 else "") if r)
+        commit = _branch_head(tree.repo, branch) if item_outcome != "nothing" else ""
+        reason = "; ".join(r for r in (item_why, divert if index == 0 else "") if r)
         _observe(wave, client, item, "build outcome not recorded",
-                 kind="build_outcome", branch=branch, outcome=outcome,
+                 kind="build_outcome", branch=branch, outcome=item_outcome,
                  commit=commit or None, reason=reason or None)
 
 
