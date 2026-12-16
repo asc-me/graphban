@@ -208,6 +208,11 @@ class Project(Base):
     watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # Spec sync protocol 2 (GRPH-2532): a digest of the last held-versions report the console
+    # acknowledged for this project (`POST /api/sync/specs/held`). The box reports again when
+    # what it holds hashes differently. Empty = never reported, which the console reads as
+    # unavailable, so the first protocol 2 sync always reports.
+    spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
 
     @property
     def publish_to_org(self) -> dict:
@@ -2606,7 +2611,18 @@ class SpecPublish(Base):
     project_id: Mapped[str] = mapped_column(String, index=True)
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: Spec sync protocol 2 (GRPH-2531): the console's `base_hash` for the version this box
+    #: holds — the `parent_hash` of its next push. `base_hash` above is then the hash of the
+    #: body as it was at the last sync, so a body that hashes differently is an unpushed change.
+    #: Empty until a protocol 2 console answered for the spec.
+    held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Spec sync protocol 2: when this spec is not on the console. Set when a pull came back
+    #: without it (GRPH-2532) or a push was refused `unknown_parent` (GRPH-2536) — the console
+    #: purged it or never held that parent. The box keeps its PRD and does not push it again
+    #: by itself. NULL = on the console as far as the box knows; a pull that serves it clears it.
+    not_on_console_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class RemoteSpec(Base):
@@ -2614,7 +2630,9 @@ class RemoteSpec(Base):
 
     Read-only on this box: never a `Prd` row, so nothing here can be edited, approved or
     decomposed. `home` names the deployment that owns it and `base_hash` is the version it
-    published. Replaced whole on each pull; a spec the console stops serving is dropped."""
+    published. Replaced whole on each pull. Against a protocol 1 console a spec it stops
+    serving is dropped; against a protocol 2 console (GRPH-2532) the copy is kept and
+    `not_on_console_at` says when the pull first came back without it."""
 
     __tablename__ = "remote_spec"
 
@@ -2626,6 +2644,8 @@ class RemoteSpec(Base):
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     body: Mapped[str] = mapped_column(Text, default="", server_default="")
     pulled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    not_on_console_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class SyncProject(Base):

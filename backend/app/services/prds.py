@@ -627,10 +627,23 @@ def _transcript(history: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def grill_context(prd: Prd, history: list[dict]) -> str:
+def _direction_block(direction: dict | None) -> list[str]:
+    """The project's intent and strategy for the grill; says so when either is absent."""
+    if direction is None:
+        return []
+    parts: list[str] = []
+    for kind in ("intent", "strategy"):
+        text = (direction.get(kind) or "").strip()
+        parts += [f"Project {kind}:", text if text else f"(this project has no {kind} yet)", ""]
+    return parts
+
+
+def grill_context(prd: Prd, history: list[dict], direction: dict | None = None) -> str:
     """Light-context grounding for a grill: the PRD itself + the conversation so far.
+    On a linked box `direction` is the project's intent and strategy (GRPH-P129).
     Deliberately does NOT pull memory/code (that's the heavy-context code-chat path)."""
-    parts = [f"PRD under review — {prd.title} ({prd.status}):", prd.body or "(empty)"]
+    parts = _direction_block(direction)
+    parts += [f"PRD under review — {prd.title} ({prd.status}):", prd.body or "(empty)"]
     t = _transcript(history)
     if t:
         parts += ["", "Conversation so far:", t]
@@ -685,6 +698,17 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     )
 
 
+def _grill_direction(db: Session, prd: Prd) -> dict | None:
+    """Intent and strategy for a PRD whose project is linked to a console; None when the
+    box is unlinked, which grills as it always has."""
+    from app.models import SyncProject
+    from app.services import spec_pull
+
+    if db.get(SyncProject, prd.project_id) is None:
+        return None
+    return spec_pull.project_direction(db, prd.project_id)
+
+
 class GrillHeld(ValueError):
     """Another box holds this PRD's grill on the console (`409 grill_held`, GRPH-P129).
 
@@ -737,6 +761,57 @@ def release_grill_hold(db: Session, prd: Prd, *, transport=None) -> None:
         psc.release_grill_hold(db, project=project, doc_id=prd.id, transport=transport)
 
 
+def grill_hold_lost(row: dict) -> bool:
+    """Did a pulled spec row say this box no longer holds the PRD's grill (GRPH-P129 §8)?
+
+    `grill_hold` is null when nobody holds it (released in the console, or never taken) and
+    names the holder otherwise; `is_you` is whether that is this box. Either way the box
+    takes the hold again (`take_grill_hold`) before it continues the grill. A frozen spec
+    is never "lost": its grill is complete and nobody holds it.
+    """
+    if row.get("grill_applies") is False or row.get("frozen"):
+        return False
+    hold = row.get("grill_hold")
+    return not (isinstance(hold, dict) and hold.get("is_you") is True)
+
+
+def push_grill(db: Session, prd: Prd, *, base_hash: str, parent_hash: str | None, body: str,
+               grill_state: str, title: str | None = None, transport=None):
+    """Push a synced PRD's grill change to the console (GRPH-P129 §8). Returns the
+    `SpecResult`, or None when the PRD does not sync.
+
+    Nothing local is written here, so no refusal can lose the local change: the caller
+    still holds `body` and `grill_state` and may push them again.
+
+    - `409 grill_not_held`: the hold was released (in the console, or never taken). The
+      box takes it again and repeats the same push once. If another box took it in the
+      meantime, `GrillHeld` names that box and nothing is pushed.
+    - `409 grill_held`: another box holds it; `GrillHeld` names it.
+    - `409 spec_frozen`: the grill is complete on the console. The box does not hold a
+      frozen spec's grill, so it does not take the hold; the refusal is returned.
+    - `grill_state: "complete"` from the holder freezes the spec and releases the hold on
+      the console; there is nothing to release here.
+    """
+    from app.services import project_sync_client as psc
+
+    project = _console_project(db, prd)
+    if project is None:
+        return None
+
+    def push():
+        return psc.push_spec(db, project=project, doc_id=prd.id, base_hash=base_hash,
+                             parent_hash=parent_hash, body=body, title=title,
+                             grill_state=grill_state, transport=transport)
+
+    result = push()
+    if result.status == "refused" and result.reason == "grill_not_held":
+        take_grill_hold(db, prd, transport=transport)
+        result = push()
+    if result.status == "refused" and result.reason == "grill_held":
+        raise GrillHeld(prd.id, result.by)
+    return result
+
+
 def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, bool]:
     """The next grill questions. This is the call `grill_prd` makes.
 
@@ -763,7 +838,7 @@ def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, b
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
         system=GRILL_CHAT_SYSTEM,
-        context=grill_context(prd, history),
+        context=grill_context(prd, history, _grill_direction(db, prd)),
         question=_grill_question(history),
     )
     # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
@@ -3909,6 +3984,7 @@ def rebaseline_added_sections(db: Session, prd: Prd, body: str | None = None) ->
 
 def request_rebaseline(
     db: Session, prd: Prd, *, reason_type: str, reason: str, requested_by: str,
+    transport=None,
 ) -> Prd:
     """Ask for new frozen intent. Does NOT create a baseline — it re-opens the grill.
 
@@ -3937,6 +4013,10 @@ def request_rebaseline(
         raise PrdClosed("a closed PRD can never be rebaselined; open a successor PRD instead")
     if baseline_of(db, prd.id) is None:
         raise ValueError("this PRD has no baseline to supersede; it has never been approved")
+    # A rebaseline re-opens a frozen PRD's grill, so a synced PRD takes the console's
+    # grill hold first; `GrillHeld` names the box that has it and nothing is changed
+    # (GRPH-P129 §8).
+    take_grill_hold(db, prd, transport=transport)
 
     prd.pending_rebaseline = {
         "reason_type": reason_type,

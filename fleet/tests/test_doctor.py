@@ -314,7 +314,8 @@ def test_a_directory_that_cannot_be_written_fails(git_repo: Path, tmp_path: Path
 
 # --- the exit code -------------------------------------------------------------------
 
-def test_the_command_exits_non_zero_only_on_a_real_failure(git_repo: Path, capsys):
+def test_the_command_exits_non_zero_only_on_a_real_failure(git_repo: Path, capsys, monkeypatch):
+    monkeypatch.setattr(doctor, "check_gh_login", lambda report: None)  # host's gh login is not under test
     assert main(["doctor", "--repo", str(git_repo)]) == 0
     captured = capsys.readouterr().out
     assert "UNKNOWN" in captured, "a run with no server or adapter claimed to know everything"
@@ -729,3 +730,202 @@ def test_push_dry_run_lines_differ_for_denied_and_ahead():
     assert ahead[0] == doctor.FAIL and "ahead" in ahead[1]
     assert denied[1] != ahead[1]
     assert doctor.classify_push(0, "")[0] == doctor.PASS
+
+
+def test_run_with_a_remote_dry_runs_the_push_and_does_not_print_the_remote_text(
+        git_repo: Path, monkeypatch):
+    """GRPH-2554. `classify_push` can be right while `run` never calls it, and the report
+    then has no line at all — a clean doctor that never tried to push.
+
+    A repo with a remote runs `git push --dry-run`. Permission denied and fetch-first are
+    different sentences. Git's own text can carry a key, so none of it is printed.
+
+    Sabotage: delete `check_push(report, root)` from `run` and the finding is absent.
+    """
+    _git(git_repo, "remote", "add", "origin", "git@github.com:example/graphban.git")
+    secret = "BEGIN-OPENSSH-PRIVATE-KEY-not-real"
+    answers = {
+        "denied": (128, "git@github.com: Permission denied (publickey).\n" + secret),
+        "ahead": (1, "! [rejected] main -> main (fetch first)\n" + secret),
+    }
+    pushed: list[tuple[list[str], Path, str | None]] = []
+    real_run = doctor.subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        cmd = list(argv)
+        if cmd[:2] == ["git", "push"]:
+            env = kwargs.get("env") or {}
+            pushed.append((cmd, Path(kwargs["cwd"]), env.get("GIT_TERMINAL_PROMPT")))
+            code, text = answers[fake_run.case]
+            return subprocess.CompletedProcess(cmd, code, "", text)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+
+    def once(case: str) -> tuple[Report, str]:
+        fake_run.case = case
+        out = io.StringIO()
+        return doctor.run(repo=git_repo, out=out), out.getvalue()
+
+    denied, denied_text = once("denied")
+    ahead, ahead_text = once("ahead")
+
+    assert [(cmd, cwd.resolve(), prompt) for cmd, cwd, prompt in pushed] == [
+        (["git", "push", "--dry-run"], git_repo.resolve(), "0"),
+        (["git", "push", "--dry-run"], git_repo.resolve(), "0"),
+    ]
+    denied_line = next(f for f in denied.findings if f.name == "git push --dry-run")
+    ahead_line = next(f for f in ahead.findings if f.name == "git push --dry-run")
+    assert sum(f.name == "git push --dry-run" for f in denied.findings) == 1
+    assert sum(f.name == "git push --dry-run" for f in ahead.findings) == 1
+    assert denied_line.status == FAIL and "rejected the key" in denied_line.detail
+    assert ahead_line.status == FAIL and "the remote is ahead" in ahead_line.detail
+    assert denied_line.detail != ahead_line.detail
+    for blob in (denied_text, ahead_text, denied_line.line(), ahead_line.line(),
+                 denied_line.remedy, ahead_line.remedy):
+        assert secret not in blob
+
+
+def test_runbook_says_two_deploy_keys_need_two_ssh_host_aliases():
+    """GRPH-2554. One GitHub deploy key cannot be attached to two repositories, and the
+    runbook is where an operator reads that. Sabotage: delete the sentence."""
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "fleet-remote.md").read_text()
+    assert "One GitHub deploy key cannot be attached to two repositories." in doc
+    assert "two SSH `Host` aliases" in doc
+    assert "HostName github.com" in doc
+    assert "IdentitiesOnly yes" in doc
+
+
+# --- the claude login is its own line, whatever the sandbox says (GRPH-2548) ---------
+
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_claude_with_no_token_is_logged_out_whatever_the_sandbox_answer(
+        git_repo: Path, monkeypatch, no_claude_token, answer):
+    """ms-s1-ubt: claude 2.1.348 logged out, no token set, the sandbox answer UNKNOWN on
+    Linux — and the doctor said PASS, because the token was only asked about inside a
+    sandbox answer of true. Sabotage: gate check_claude_login on `hostos.sandboxed()` and
+    the None and False cases fail here."""
+    _sandboxed(monkeypatch, answer)
+    report = _run(git_repo, adapter="claude")
+    login = next(f for f in report.findings if f.name == "claude login")
+    assert login.status == FAIL
+    assert "logged out" in login.detail
+    for var in doctor.CLAUDE_TOKEN_ENVS:
+        assert var in login.detail and var in login.remedy
+    assert _status(report, "kernel sandbox") in (PASS, FAIL, UNKNOWN)
+    assert sum(f.name == "kernel sandbox" for f in report.findings) == 1
+
+
+@pytest.mark.parametrize("var", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"])
+@pytest.mark.parametrize("answer", [True, False, None])
+def test_claude_with_either_token_is_not_logged_out(
+        git_repo: Path, monkeypatch, no_claude_token, var, answer):
+    _sandboxed(monkeypatch, answer)
+    monkeypatch.setenv(var, "sk-ant-not-a-real-secret")
+    report = _run(git_repo, adapter="claude")
+    login = next(f for f in report.findings if f.name == "claude login")
+    assert login.status == PASS
+    for finding in report.findings:
+        assert "not-a-real-secret" not in finding.detail + finding.remedy
+    assert sum(f.name == "kernel sandbox" for f in report.findings) == 1
+
+
+def test_the_claude_version_line_is_separate_from_the_login_line(
+        git_repo: Path, monkeypatch, no_claude_token):
+    """A version inside the supported range passes on its own line; the login line is
+    another. Stub resolve so the test does not depend on claude being installed."""
+    class _Found:
+        binary, version = "/usr/bin/claude", "2.1.348"
+    monkeypatch.setattr(doctor, "resolve", lambda name: _Found())
+    _sandboxed(monkeypatch, None)
+    report = _run(git_repo, adapter="claude")
+    assert _status(report, "adapter claude") == PASS
+    assert _status(report, "claude login") == FAIL
+
+
+def test_other_adapters_get_no_claude_login_line(git_repo: Path, monkeypatch, no_claude_token):
+    report = _run(git_repo, adapter="grok")
+    assert all(f.name != "claude login" for f in report.findings)
+
+
+def _host_report(fn, *a):
+    r = Report()
+    fn(r, *a)
+    return r
+
+
+def test_setup_executable_missing_fails_and_never_runs(tmp_path, monkeypatch):
+    marker = tmp_path / "ran"
+    (tmp_path / ".gbagent.toml").write_text(
+        # a TOML literal string: a Windows path's backslashes are not escapes in it
+        f"[setup]\ncommands = [\"nosuchexe-xyz install\", [\"touch\", '{marker}']]\n")
+    r = _host_report(doctor.check_setup_executables, tmp_path)
+    assert [f.status for f in r.findings] == [FAIL]
+    assert "nosuchexe-xyz" in r.findings[0].detail
+    assert not marker.exists()
+
+
+def test_no_config_adds_no_lines(tmp_path):
+    assert _host_report(doctor.check_setup_executables, tmp_path).findings == []
+    assert _host_report(doctor.check_required_servers, tmp_path).findings == []
+
+
+def test_required_server_absent_fails_optional_does_not(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text('{"mcpServers": {"other": {"secret": "tok"}}}')
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / ".gbfleet").mkdir()
+    (tmp_path / ".gbfleet" / "servers").write_text("context7\nnice?\n")
+    r = _host_report(doctor.check_required_servers, tmp_path)
+    assert [f.status for f in r.findings] == [FAIL]
+    assert "context7" in r.findings[0].detail and "nice" not in r.findings[0].detail
+    assert "tok" not in r.findings[0].line()
+
+
+def test_gh_not_logged_in_is_its_own_fail(monkeypatch):
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: "/bin/gh")
+    monkeypatch.setattr(
+        doctor.subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "not logged in"))
+    r = _host_report(doctor.check_gh_login)
+    assert r.findings[0].name == "gh login" and r.findings[0].status == FAIL
+
+
+def test_run_reports_the_three_host_gaps(git_repo, monkeypatch, tmp_path):
+    """doctor.run is what prints the report. Calling the checks only from a unit
+    test would stay green if run() stopped consulting them."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text('{"mcpServers": {"other": {"secret": "tok"}}}')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (git_repo / ".gbagent.toml").write_text(
+        '[setup]\ncommands = ["nosuchexe-xyz install"]\n', encoding="utf-8")
+    (git_repo / ".gbfleet").mkdir()
+    (git_repo / ".gbfleet" / "servers").write_text("context7\nnice?\n", encoding="utf-8")
+
+    real_which = doctor.shutil.which
+
+    def which(name, *args, **kwargs):
+        if name == "gh":
+            return "/bin/gh"
+        return real_which(name, *args, **kwargs)
+
+    real_run = doctor.subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) == ["gh", "auth", "status"]:
+            return subprocess.CompletedProcess(list(argv), 1, "", "not logged in")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(doctor.shutil, "which", which)
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    report = _run(git_repo)
+    setup = next(f for f in report.findings if f.name == "setup executables")
+    servers = next(f for f in report.findings if f.name == "required mcp servers")
+    gh = next(f for f in report.findings if f.name == "gh login")
+    assert setup.status == FAIL and "nosuchexe-xyz" in setup.detail
+    assert servers.status == FAIL and "context7" in servers.detail and "nice" not in servers.detail
+    assert "tok" not in servers.line()
+    assert gh.status == FAIL

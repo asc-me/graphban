@@ -39,6 +39,7 @@ from app.services import galaxy as galaxy_svc
 from app.services import gitops
 from app.services import link_device
 from app.services import project_sync_admin as project_admin
+from app.services import project_sync_lifecycle
 from app.services import project_sync_flush as project_flush
 from app.services import sync_storage as sync_storage_svc
 
@@ -305,13 +306,16 @@ def link_instance(
 
 @router.delete("/link", response_model=SyncStatusOut)
 def unlink_instance(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Unlink — stops all sync. Local data is untouched; cloud items remain (AL-141). Box
-    admins only (GRPH-1223)."""
+    """Unlink — stops all sync. Local data is untouched; cloud items remain (AL-141). The
+    console's last copy of every spec is kept as a local PRD and this box is the reference
+    again. Spec ids are not re-allocated, and the console version each spec holds stays, so
+    a relink pushes on those hashes (contract section 11). Box admins only (GRPH-1223)."""
     refuse_unless_box_admin(db, user, "unlink")
     link_device.clear(db)
     code_sync.clear_link(db)
+    kept = project_sync_lifecycle.keep_last_copy(db)
     events_svc.record_user(db, user, action="unlink_cloud_sync", target_type="instance",
-                           target_id="sync_link")
+                           target_id="sync_link", meta={"specs_kept": kept})
     return _status(db, user)
 
 

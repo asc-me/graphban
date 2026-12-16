@@ -63,7 +63,9 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0272"]
+    assert script.get_heads() == ["0274"]
+    assert script.get_revision("0274").down_revision == "0273"  # GRPH-2532, not on console
+    assert script.get_revision("0273").down_revision == "0272"  # GRPH-2531, spec held_hash
     assert script.get_revision("0272").down_revision == "0271"  # GRPH-2495, seat batch_of
     assert script.get_revision("0271").down_revision == "0270"  # GRPH-2447, attempt resume
     assert script.get_revision("0268").down_revision == "0267"  # GRPH-2400, drain scope spend cap
@@ -274,6 +276,20 @@ def test_due_honours_debounce_max_delay_and_priority(db):
 
     assert [r.entity_id for r in outbox.due(db, T0 + timedelta(seconds=60))] == [
         "GRPH-1", "GRPH-S", "GRPH-P9", "GRPH-E2", "GRPH-E", "GRPH-H"]
+
+
+def test_a_queued_spec_stays_out_of_the_replica_flush(db):
+    """A spec row shares the outbox table and is not a replica entity. `due` is what the
+    entity flush drains, and that flush raises on a type it does not know. `publish_specs`
+    drains the spec row itself."""
+    _mapping(db)
+    outbox.queue_spec(db, project_id="core", doc_id="OX-P3", base_hash="abc", now=T0)
+    outbox.capture(
+        db, project_id="core", entity_type="item", entity_id="GRPH-1",
+        change_class=outbox.CHANGE_EDIT, now=T0)
+    db.commit()
+    assert outbox.queued_spec(db, "core", "OX-P3") is not None
+    assert [r.entity_type for r in outbox.due(db, T0 + timedelta(seconds=60))] == ["item"]
 
 
 def test_capture_does_not_clear_a_parked_reason(db):

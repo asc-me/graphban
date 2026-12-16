@@ -222,3 +222,15 @@ def test_unresolvable_gateway_name_changes_nothing(monkeypatch):
     from app.services import machines as svc
     _stub_docker_names(monkeypatch, svc, {"host.docker.internal": ["192.168.65.254"]})
     assert svc._host_addresses() == {"192.168.65.254"}
+
+
+def test_an_api_key_cannot_check_a_machine_in_only_a_logged_in_person_can(client, auth):
+    """GRPH-2547: the planner key `gbfleet` holds is a different credential; the machine row is
+    written by `gban doctor` / `gban setup` as a logged-in person, never by a project key."""
+    key = client.post("/api/api-keys", json={"name": "planner", "project_id": "core",
+                                             "scopes": ["read", "write"]},
+                      headers=auth).json()["plaintext"]
+    r = _report(client, {"Authorization": f"Bearer {key}"})
+    assert r.status_code == 401, r.text
+    assert client.get("/api/machines", headers=auth).json() == []
+    assert _report(client, auth).status_code == 200

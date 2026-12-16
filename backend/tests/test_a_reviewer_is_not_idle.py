@@ -10,8 +10,9 @@ It was not. A review claim is not an item lease: the lease is `claimed_by`, the 
 the roster had one word for "between tasks" and "reviewing right now".
 
 The ticket's own first direction — expire a review hold on AGE — turned out to exist already:
-`review_claim_holder` lapses after `DEFAULT_LEASE_SECONDS` whether the holder is alive or not.
-The message telling reviewers otherwise is fixed here too.
+`review_claim_holder` lapsed after `DEFAULT_LEASE_SECONDS` whether the holder was alive or not.
+The message telling reviewers otherwise is fixed here too. Since GRPH-2564 a live holder keeps
+the hold up to `review_hold_ceiling_seconds`; the age tests below drive that ceiling.
 """
 from __future__ import annotations
 
@@ -126,7 +127,7 @@ def test_an_expired_hold_does_not_keep_an_agent_looking_busy(client, key, proj, 
 
     row = db.get(Item, item_id)
     row.review_claimed_at = (datetime.now(timezone.utc)
-                             - timedelta(seconds=DEFAULT_LEASE_SECONDS + 60))
+                             - timedelta(seconds=fleet_svc.review_hold_ceiling_seconds() + 60))
     db.commit()
 
     assert _ok(_mcp(client, key, "heartbeat", {"agent_id": reviewer}))["state"] == "idle"
@@ -173,7 +174,9 @@ def test_the_reason_names_the_clock_not_silence(client, key, proj, db):
 
     reason = fleet_svc.review_block_reason(db, agent_id=second, project_id=proj)
     assert "silent" not in reason, "it lapses on a clock, held or not"
-    assert f"{DEFAULT_LEASE_SECONDS // 60} minutes" in reason
+    # GRPH-2564: both exits — the heartbeat and the ceiling — not the lease alone.
+    assert "stops heartbeating" in reason
+    assert f"{fleet_svc.review_hold_ceiling_seconds() // 60} minutes" in reason
 
 
 # ---- the deployed verification of the above found the rest of it ------------------------------
@@ -223,7 +226,7 @@ def test_a_hold_lapses_on_its_own_age_and_the_item_is_offered_to_somebody_else(
 
     row = db.get(Item, item_id)
     row.review_claimed_at = datetime.now(timezone.utc) - timedelta(
-        seconds=DEFAULT_LEASE_SECONDS + 30)
+        seconds=fleet_svc.review_hold_ceiling_seconds() + 30)
     db.commit()
 
     taken = _ok(_mcp(client, key, "claim_review", {"project_id": proj, "agent_id": other}))
@@ -248,7 +251,7 @@ def test_a_loop_that_re_takes_what_it_let_lapse_is_counted(client, auth, key, pr
         _ok(_mcp(client, key, "claim_review", {"project_id": proj, "agent_id": stuck}))
         row = db.get(Item, item_id)
         row.review_claimed_at = datetime.now(timezone.utc) - timedelta(
-            seconds=DEFAULT_LEASE_SECONDS + 30)
+            seconds=fleet_svc.review_hold_ceiling_seconds() + 30)
         db.commit()
 
     queue = client.get(f"/api/fleet?project_id={proj}", headers=auth).json()["review_queue"]
@@ -325,7 +328,7 @@ def test_taking_over_a_lapsed_hold_starts_a_fresh_clock(client, key, proj, db):
 
     row = db.get(Item, item_id)
     row.review_claimed_at = datetime.now(timezone.utc) - timedelta(
-        seconds=DEFAULT_LEASE_SECONDS + 30)
+        seconds=fleet_svc.review_hold_ceiling_seconds() + 30)
     db.commit()
 
     _ok(_mcp(client, key, "claim_review", {"project_id": proj, "agent_id": second}))
@@ -617,7 +620,7 @@ def test_whatever_lapsed_the_hold_the_queue_still_names_who_held_it(
             db.commit()
     elif reason == "age":
         row.review_claimed_at = datetime.now(timezone.utc) - timedelta(
-            seconds=DEFAULT_LEASE_SECONDS + 30)
+            seconds=fleet_svc.review_hold_ceiling_seconds() + 30)
         db.commit()
     elif reason == "untimed":
         row.review_claimed_at = None
