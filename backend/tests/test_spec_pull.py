@@ -230,12 +230,17 @@ def _p2_console(client, auth, db, monkeypatch, *, name="Marker One"):
     p, prd = _prd(client, auth, name=name)
     db.add(SyncProject(local_project_id=p["id"], cloud_project_id="cp_2531"))
     db.commit()
-    # The seeded projects are not mapped: they publish nothing and pull by name.
+    # The seeded projects publish nothing. Each is mapped to a console project of its own:
+    # a POST names its project in X-Cloud-Project (contract section 3), so the held report
+    # of an unmapped project could not say which project it is for.
     for other in client.get("/api/projects", headers=auth).json():
         if other["id"] != p["id"]:
             client.put(f"/api/projects/{other['id']}/publish-to-org", headers=auth,
                        json={"specs": False})
-            fake.specs.reach(other["name"].strip(), _TOKEN_2531)
+            db.add(SyncProject(local_project_id=other["id"],
+                               cloud_project_id=f"cp_seed_{other['id']}"))
+            fake.specs.reach(f"cp_seed_{other['id']}", _TOKEN_2531)
+    db.commit()
     return fake, p, prd
 
 
@@ -377,3 +382,414 @@ def test_a_board_is_read_only_and_replaced_only_when_the_served_hash_differs():
     assert spec_pull.board_replaced("h1", row) is True
     assert spec_pull.board_replaced("h2", row) is False
     assert spec_pull.board_replaced(None, row) is True
+
+
+# ---- GRPH-2532: the first sync holds every spec, the held report, absent specs, protocol 1 --
+
+_OTHER_2532 = "gb_dep_OTHER_BOX_TOKEN_2532"
+_BOARD_2532 = "kind: board\nid: BOARD-1\ntitle: Roadmap\nstate: open\n"
+
+
+def _other_box(fake, *projects):
+    fake.add_deployment(_OTHER_2532, engineer="eng-o", label="box-o")
+    for project in ("cp_2531", *projects):
+        fake.specs.reach(project, _OTHER_2532)
+
+
+def _other_push(doc_id, body, *, kind="prd", title="Theirs", project="cp_2531"):
+    """Another box pushes a first version straight at the console (a protocol 2 wire call)."""
+    import httpx
+    from app.services import project_sync_client as psc
+
+    base = psc.derive_base_hash(body, None)
+    r = httpx.post(f"{URL}/api/sync/specs", headers={
+        "X-API-Key": _OTHER_2532, "X-Spec-Protocol": "2", "X-Cloud-Project": project}, json={
+        "doc_id": doc_id, "kind": kind, "format": psc.SPEC_KINDS[kind], "base_hash": base,
+        "parent_hash": None, "title": title, "body": body})
+    assert r.status_code == 200 and r.json()["stored"] is True, r.text
+    return base
+
+
+def _sync(db):
+    """One sync, in the order `code_sync._sync_tail` runs it: publish, then pull."""
+    return _publish(db), _pull2(db)
+
+
+def _held_posts(fake, project="cp_2531"):
+    return [r for r in fake.requests if r["path"] == "/api/sync/specs/held"
+            and r["headers"].get("x-cloud-project") == project]
+
+
+def _report(fake, project="cp_2531"):
+    got = fake.specs.held_report(project, _TOKEN_2531)
+    return None if got is None else {r["doc_id"]: r["base_hash"] for r in got}
+
+
+def test_a_new_box_holds_every_spec_of_the_project_after_its_first_sync(
+        client, auth, db, monkeypatch):
+    from app.models import SpecPublish
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    fake.specs.require_marker = True
+    _other_box(fake)
+    hashes = {
+        "OTHER-P1": _other_push("OTHER-P1", "## Problem\none\n"),
+        "OTHER-P2": _other_push("OTHER-P2", "## Problem\ntwo\n"),
+        "INTENT": _other_push("INTENT", "# Why\n", kind="intent", title="Intent"),
+        "STRATEGY": _other_push("STRATEGY", "# How\n", kind="strategy", title="Strategy"),
+        "BOARD-1": _other_push("BOARD-1", _BOARD_2532, kind="board", title="Roadmap"),
+    }
+    # A version written in the console carries a hash the box could not derive.
+    hashes["OTHER-P2"] = fake.specs.console_edit("cp_2531", "OTHER-P2",
+                                                 body="## Problem\nedited\n")
+    assert _report(fake) is None  # never reported: unavailable, not up to date
+
+    _, pulled = _sync(db)
+    assert "failed" not in pulled and fake.specs.refusals == []
+    assert pulled["remote"] == sorted(hashes)
+    rows = db.query(RemoteSpec).filter_by(project_id=p["id"]).all()
+    # Intent, strategy and boards are stored under the project's own key (GRPH-2540) ...
+    assert {r.prd_id for r in rows} == {
+        "OTHER-P1", "OTHER-P2", *(f"{p['id']}:{d}" for d in ("INTENT", "STRATEGY", "BOARD-1"))}
+    # ... and are held, listed and reported under the id the console serves.
+    held = {spec_pull.doc_id_of(r): r for r in rows}
+    assert {k: r.base_hash for k, r in held.items()} == hashes
+    assert [r["id"] for r in spec_pull.list_remote(db, p["id"])] == sorted(hashes)
+    assert held["OTHER-P2"].body == "## Problem\nedited\n"
+    assert held["BOARD-1"].body == _BOARD_2532 and held["INTENT"].body == "# Why\n"
+    assert all(r.not_on_console_at is None for r in held.values())
+    assert all(r["on_console"] is True for r in spec_pull.list_remote(db, p["id"]))
+    # The box reported every version it holds, its own PRD included, with the console's hashes.
+    mine = db.get(SpecPublish, prd["id"]).held_hash
+    assert mine and _report(fake) == {**hashes, prd["id"]: mine}
+    assert {"project": "Marker One", "specs": 6} in pulled["held_reported"]
+    assert "not_on_console" not in pulled
+
+
+def test_an_intent_held_in_two_linked_projects_is_reported_as_INTENT_and_marked_per_project(
+        client, auth, db, monkeypatch):
+    """Every project has an `INTENT`. The console knows it by that id, never by the box's
+    `<project id>:INTENT` row key, and a purge in one project marks that project's copy only."""
+    from app.models import SpecPublish, SyncProject
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    second = db.query(SyncProject).filter(SyncProject.local_project_id != p["id"]).first()
+    p2, cp2 = second.local_project_id, second.cloud_project_id
+    _other_box(fake, cp2)
+    one = _other_push("INTENT", "# Why one\n", kind="intent", title="Intent")
+    two = _other_push("INTENT", "# Why two\n", kind="intent", title="Intent", project=cp2)
+
+    _, pulled = _sync(db)
+    assert "failed" not in pulled and fake.specs.refusals == []
+    assert db.get(RemoteSpec, f"{p['id']}:INTENT").base_hash == one
+    assert db.get(RemoteSpec, f"{p2}:INTENT").base_hash == two
+    # Reported as `INTENT` in each project: a project-scoped id is one the console refuses.
+    mine = db.get(SpecPublish, prd["id"]).held_hash
+    assert _report(fake) == {"INTENT": one, prd["id"]: mine}
+    assert _report(fake, cp2) == {"INTENT": two}
+    assert spec_pull.held_specs(db, p2) == [{"doc_id": "INTENT", "base_hash": two}]
+    assert spec_pull.project_direction(db, p["id"])["intent"] == "# Why one\n"
+
+    # Purged in the first project's console only.
+    fake.specs.console_purge("cp_2531", "INTENT")
+    _, pulled = _sync(db)
+    assert "failed" not in pulled and fake.specs.refusals == []
+    assert pulled["not_on_console"] == ["INTENT"]  # once: the second project's is still served
+    assert spec_pull.not_on_console(db, p["id"]) == ["INTENT"]
+    assert spec_pull.not_on_console(db, p2) == []
+    kept = db.get(RemoteSpec, f"{p['id']}:INTENT")
+    assert kept.body == "# Why one\n" and kept.not_on_console_at is not None
+    assert db.get(RemoteSpec, f"{p2}:INTENT").not_on_console_at is None
+    assert [(r["id"], r["on_console"]) for r in spec_pull.list_remote(db, p["id"])] == [
+        ("INTENT", False)]
+    assert [(r["id"], r["on_console"]) for r in spec_pull.list_remote(db, p2)] == [
+        ("INTENT", True)]
+    # The marked copy leaves the first project's report; the second project's did not move.
+    assert _report(fake) == {prd["id"]: mine}
+    assert _report(fake, cp2) == {"INTENT": two} and len(_held_posts(fake, cp2)) == 1
+    # The console is the reference: a purged intent is not the project's intent any more.
+    assert spec_pull.project_direction(db, p["id"])["intent"] is None
+    assert spec_pull.project_direction(db, p2)["intent"] == "# Why two\n"
+
+    # Written again in the console: served, so unmarked, held and reported again.
+    again = _other_push("INTENT", "# Why again\n", kind="intent", title="Intent")
+    _, pulled = _sync(db)
+    assert "not_on_console" not in pulled and "failed" not in pulled
+    assert db.get(RemoteSpec, f"{p['id']}:INTENT").not_on_console_at is None
+    assert _report(fake) == {"INTENT": again, prd["id"]: mine}
+    assert spec_pull.project_direction(db, p["id"])["intent"] == "# Why again\n"
+
+
+def test_a_row_the_box_no_longer_holds_under_its_key_is_dropped_not_marked(client, auth, db):
+    """Protocol 2 marks a copy the console stopped listing. A row the console did list but the
+    box does not store, and one left under the bare id of a per-project spec, is not that."""
+    from app.models import Project
+
+    p, prd = _prd(client, auth, name="Stale Keys")
+    project = db.get(Project, p["id"])
+    for key in ("INTENT", "OTHER-P7", "OTHER-P8", prd["id"]):
+        db.add(RemoteSpec(prd_id=key, project_id=p["id"], title=key, body="old", base_hash="h"))
+    db.commit()
+
+    stored = spec_pull._store_remote(db, project, [
+        {"doc_id": "INTENT", "kind": "intent", "title": "Intent", "body_markdown": "# Why\n"},
+        {"doc_id": "OTHER-P7", "kind": "runbook", "title": "Not a kind the box stores"},
+        {"doc_id": prd["id"], "kind": "prd", "title": "The box's own PRD"},
+    ], protocol_2=True)
+
+    assert stored == ["INTENT"]
+    rows = {r.prd_id: r.not_on_console_at for r in db.query(RemoteSpec).filter_by(
+        project_id=p["id"])}
+    # Only the copy the console no longer lists at all is kept and marked.
+    assert set(rows) == {f"{p['id']}:INTENT", "OTHER-P8"}
+    assert rows[f"{p['id']}:INTENT"] is None and rows["OTHER-P8"] is not None
+    assert spec_pull.not_on_console(db, p["id"]) == ["OTHER-P8"]
+
+
+def test_the_held_report_is_sent_whole_after_every_sync_that_changed_what_the_box_holds(
+        client, auth, db, monkeypatch):
+    from app.models import SpecPublish
+
+    fake, _, prd = _p2_console(client, auth, db, monkeypatch)
+    _other_box(fake)
+    one = _other_push("OTHER-P1", "## Problem\none\n")
+    _sync(db)
+    first = db.get(SpecPublish, prd["id"]).held_hash
+    assert _report(fake) == {"OTHER-P1": one, prd["id"]: first}
+    assert len(_held_posts(fake)) == 1
+
+    # A sync that changed nothing reports nothing.
+    _, pulled = _sync(db)
+    assert "held_reported" not in pulled and len(_held_posts(fake)) == 1
+
+    # A pull that replaced a version: the whole report again, not only the row that moved.
+    edited = fake.specs.console_edit("cp_2531", "OTHER-P1", body="## Problem\nedited\n")
+    _, pulled = _sync(db)
+    assert pulled["held_reported"] == [{"project": "Marker One", "specs": 2}]
+    assert _report(fake) == {"OTHER-P1": edited, prd["id"]: first}
+
+    # A push changes what the box holds too, though the pull that follows replaces nothing.
+    _edit_locally(db, prd["id"], "\nbox addition\n")
+    published, pulled = _sync(db)
+    assert published["published"] == [prd["id"]] and "replaced" not in pulled
+    second = db.get(SpecPublish, prd["id"]).held_hash
+    assert second != first and _report(fake) == {"OTHER-P1": edited, prd["id"]: second}
+    assert len(_held_posts(fake)) == 3
+
+
+def test_a_held_report_the_console_did_not_take_is_sent_again_on_the_next_sync(
+        client, auth, db, monkeypatch):
+    import httpx
+
+    fake, _, prd = _p2_console(client, auth, db, monkeypatch)
+    routed = httpx.post
+
+    def post(url, **kwargs):
+        if url.endswith("/api/sync/specs/held") and outage["on"]:
+            raise httpx.ConnectError("console unreachable")
+        return routed(url, **kwargs)
+
+    outage = {"on": True}
+    monkeypatch.setattr(httpx, "post", post)
+    _, pulled = _sync(db)
+    assert {"project": "Marker One", "op": "held", "error": "ConnectError"} in pulled["failed"]
+    assert "held_reported" not in pulled and _report(fake) is None
+
+    outage["on"] = False
+    _, pulled = _sync(db)  # nothing about what the box holds moved; the report is still owed
+    assert "failed" not in pulled
+    assert {"project": "Marker One", "specs": 1} in pulled["held_reported"]
+    assert list(_report(fake)) == [prd["id"]]
+
+
+def test_a_spec_absent_from_the_pull_is_kept_marked_and_not_pushed_again(
+        client, auth, db, monkeypatch):
+    from app.models import Prd, SpecPublish
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    _other_box(fake)
+    kept = _other_push("OTHER-P1", "## Problem\none\n")
+    two = _other_push("OTHER-P2", "## Problem\ntwo\n")
+    _sync(db)
+    mine_body = db.get(Prd, prd["id"]).body
+
+    # An owner deletes two specs in the console: one this box pulled, one it pushed.
+    console = fake.specs._project("cp_2531").specs
+    purged = {doc_id: console[doc_id] for doc_id in ("OTHER-P1", prd["id"])}
+    fake.specs.console_purge("cp_2531", "OTHER-P1")
+    fake.specs.console_purge("cp_2531", prd["id"])
+    _, pulled = _sync(db)
+    assert pulled["not_on_console"] == sorted(["OTHER-P1", prd["id"]])
+    assert "failed" not in pulled and fake.specs.refusals == []
+    db.expire_all()
+    # Kept: the pulled copy with the body and hash it had, and the box's own PRD untouched.
+    gone = db.get(RemoteSpec, "OTHER-P1")
+    assert gone is not None and gone.base_hash == kept and gone.body == "## Problem\none\n"
+    assert gone.not_on_console_at is not None
+    assert db.get(Prd, prd["id"]).body == mine_body
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is not None
+    assert db.get(RemoteSpec, "OTHER-P2").not_on_console_at is None
+    assert spec_pull.not_on_console(db, p["id"]) == sorted(["OTHER-P1", prd["id"]])
+    shown = {r["id"]: r["on_console"] for r in spec_pull.list_remote(db, p["id"])}
+    assert shown == {"OTHER-P1": False, "OTHER-P2": True}
+    # The report names only what the console still holds; it refuses any other id (422).
+    assert _report(fake) == {"OTHER-P2": two}
+
+    # Not pushed again by itself: neither as it is, nor after a local edit.
+    pushes = len(fake.specs.bodies)
+    _edit_locally(db, prd["id"], "\nedited after the purge\n")
+    published, pulled = _sync(db)
+    assert published["published"] == [] and published["not_on_console"] == [prd["id"]]
+    assert "failed" not in published
+    assert len(fake.specs.bodies) == pushes and fake.specs.spec("cp_2531", prd["id"]) is None
+    assert not [r for r in fake.requests if r["method"] == "DELETE"]
+    # The mark is reported on every sync, not only the one that made it.
+    assert pulled["not_on_console"] == sorted(["OTHER-P1", prd["id"]])
+    assert "edited after the purge" in db.get(Prd, prd["id"]).body
+
+    # A pull that serves a marked spec again takes the mark off (the console restored it, or
+    # the answer that left it out was wrong), and the edit held back since is pushed.
+    console.update(purged)
+    published, pulled = _sync(db)
+    assert published["not_on_console"] == [prd["id"]]  # the mark was still on at publish
+    assert "not_on_console" not in pulled and spec_pull.not_on_console(db, p["id"]) == []
+    db.expire_all()
+    assert db.get(RemoteSpec, "OTHER-P1").not_on_console_at is None
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is None
+    assert "failed" not in pulled
+    assert set(_report(fake)) == {"OTHER-P1", "OTHER-P2", prd["id"]}
+    assert _sync(db)[0]["published"] == [prd["id"]]
+    assert "edited after the purge" in fake.specs.spec("cp_2531", prd["id"]).latest.body
+
+
+def test_a_marked_spec_is_never_purged_and_its_mark_outlives_the_publish_flag(
+        client, auth, db, monkeypatch):
+    from app.models import Prd, SpecPublish
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    _sync(db)
+    fake.specs.console_purge("cp_2531", prd["id"])
+    _sync(db)
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is not None
+
+    # The project stops publishing: the console holds nothing to delete, so nothing is asked.
+    client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth, json={"specs": False})
+    published, _ = _sync(db)
+    assert published == {"published": [], "purged": []}
+    assert not [r for r in fake.requests if r["method"] == "DELETE"]
+    # Turning publishing back on is not a person asking for the purged spec to be pushed.
+    client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth, json={"specs": True})
+    _edit_locally(db, prd["id"], "\nedited\n")
+    published, pulled = _sync(db)
+    assert published["published"] == [] and published["not_on_console"] == [prd["id"]]
+    assert pulled["not_on_console"] == [prd["id"]]
+    assert fake.specs.spec("cp_2531", prd["id"]) is None
+
+    # The PRD is deleted here: the record goes with it, still without a call to the console.
+    db.expire_all()
+    db.delete(db.get(Prd, prd["id"]))
+    db.commit()
+    published, pulled = _sync(db)
+    assert published == {"published": [], "purged": []} and "not_on_console" not in pulled
+    assert db.get(SpecPublish, prd["id"]) is None
+    assert not [r for r in fake.requests if r["method"] == "DELETE"]
+
+
+def test_a_prd_the_box_never_pushed_is_not_read_as_purged(client, auth, db, monkeypatch):
+    from app.models import SpecPublish
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth, json={"specs": False})
+    published, pulled = _sync(db)
+    assert published["published"] == [] and db.get(SpecPublish, prd["id"]) is None
+    assert "not_on_console" not in pulled and spec_pull.not_on_console(db, p["id"]) == []
+    # Publishing turned on: it is pushed as a new spec, not held back as purged.
+    client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth, json={"specs": True})
+    assert _sync(db)[0]["published"] == [prd["id"]]
+    assert fake.specs.spec("cp_2531", prd["id"]) is not None
+
+
+def test_a_console_without_the_marker_gets_protocol_1_and_none_of_the_new_fields(
+        client, auth, db, monkeypatch):
+    import httpx
+
+    from app.models import Project, SpecPublish
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    fake.specs.served = False  # a console that predates the contract: it marks no answer
+    _other_box(fake)
+
+    def other_p1_push(doc_id, body):
+        r = httpx.post(f"{URL}/api/sync/specs", headers={
+            "X-API-Key": _OTHER_2532, "X-Cloud-Project": "cp_2531"}, json={
+            "prd_id": doc_id, "title": "Theirs", "base_hash": prd_svc.body_hash(body),
+            "body_markdown": body})
+        assert r.status_code == 200, r.text
+
+    other_p1_push("OTHER-P1", "## Problem\none\n")
+    sent: list[dict] = []
+    routed = httpx.post
+
+    def post(url, **kwargs):
+        if kwargs.get("headers", {}).get("X-API-Key") == _TOKEN_2531:
+            sent.append({"url": url, "json": kwargs.get("json")})
+        return routed(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "post", post)
+    published, pulled = _sync(db)
+    assert published["published"] == [prd["id"]] and pulled["remote"] == ["OTHER-P1"]
+    _edit_locally(db, prd["id"], "\nsecond version\n")
+    assert _sync(db)[0]["published"] == [prd["id"]]
+
+    # None of the new fields went on the wire, and no protocol 2 route was called.
+    assert [c["url"] for c in sent] == [f"{URL}/api/sync/specs"] * 2
+    for call in sent:
+        assert set(call["json"]) <= {"project", "prd_id", "title", "status", "body_markdown",
+                                     "base_hash", "grill", "items", "version"}
+        assert call["json"]["base_hash"] == prd_svc.body_hash(call["json"]["body_markdown"])
+    assert {r["path"] for r in fake.requests} <= {"/api/config", "/api/sync/specs"}
+    assert "held_reported" not in pulled and _report(fake) is None
+    db.expire_all()
+    assert db.get(SpecPublish, prd["id"]).held_hash == ""
+    assert db.get(Project, p["id"]).spec_held_digest == ""
+
+    # Protocol 1 keeps its own rule for a spec the console stops serving: it is dropped,
+    # not kept and marked, and the box's own PRD is never read as purged.
+    fake.specs.console_purge("cp_2531", "OTHER-P1")
+    fake.specs.console_purge("cp_2531", prd["id"])
+    _, pulled = _sync(db)
+    assert db.get(RemoteSpec, "OTHER-P1") is None
+    assert "not_on_console" not in pulled and "held_reported" not in pulled
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is None
+    assert not _held_posts(fake)
+
+
+@pytest.mark.parametrize("missing", ["protocol in the body", "the marker"])
+def test_a_pull_is_protocol_2_only_with_the_marker_and_protocol_2_in_the_body(
+        client, auth, db, monkeypatch, missing):
+    """Contract section 2: the marker AND `protocol: 2` in the pull body. An answer with only
+    one of them lists what an older console lists, so nothing absent from it may be read as
+    purged, and the box sends that console no held report."""
+    import json as jsonlib
+
+    from app.models import SpecPublish
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch)
+    _sync(db)
+    served = fake.specs._pull
+
+    def half_marked(request, token, sp):
+        body = jsonlib.loads(served(request, token, sp).content)
+        body["specs"] = []
+        if missing == "the marker":
+            return fake._respond(200, json=body)
+        body.pop("protocol")
+        return fake._respond(200, json=body, headers={"X-Spec-Protocol": "2"})
+
+    monkeypatch.setattr(fake.specs, "_pull", half_marked)
+    posts = len(_held_posts(fake))
+    _, pulled = _sync(db)
+    assert "not_on_console" not in pulled and "held_reported" not in pulled
+    assert "failed" not in pulled
+    assert db.get(SpecPublish, prd["id"]).not_on_console_at is None
+    assert len(_held_posts(fake)) == posts
