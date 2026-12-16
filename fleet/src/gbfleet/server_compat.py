@@ -24,10 +24,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-#: The box CalVer this gbfleet was released with: `backend/app/version.py` on the commit the
-#: fleet release was cut from. A box older than this is refused. `tests/test_server_compat.py`
-#: fails if this is ever AHEAD of the box source in the same tree — a fleet cannot require a
-#: box nobody has built.
+#: The box CalVer this gbfleet was released with: the first published CalVer that carries the
+#: fleet range's backend changes. A box older than this is refused. Not typed by hand:
+#: `scripts/graphban_release.py fleet-bump X.Y.Z` writes it in the same change as the fleet
+#: version, and `check-fleet-tag` refuses a `fleet-v*` tag while it is older than that CalVer
+#: (GRPH-2526). `tests/test_server_compat.py` fails if this is ever AHEAD of the box source in
+#: the same tree — a fleet cannot require a box nobody has built.
 RELEASED_WITH = "2026.12.47"
 
 COMPATIBLE = "compatible"

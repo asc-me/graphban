@@ -53,6 +53,13 @@ def test_released_with_is_not_ahead_of_the_box_in_this_tree():
         f"RELEASED_WITH {RELEASED_WITH} is ahead of the box source {m.group(1)}")
 
 
+def test_released_with_is_one_line_the_release_script_can_stamp():
+    """GRPH-2526: `graphban_release.py fleet-bump` rewrites the `RELEASED_WITH = "…"` line in
+    place. Exactly one such line, as a plain string literal, or the stamp cannot find it."""
+    text = Path(server_compat.__file__).read_text(encoding="utf-8")
+    lines = re.findall(r'^RELEASED_WITH\s*=\s*"([^"]*)"\s*$', text, re.M)
+    assert lines == [RELEASED_WITH]
+
 def test_an_older_box_is_refused_and_both_versions_are_named():
     verdict = judge("2026.12.3", required="2026.12.47")
     assert verdict.outcome == TOO_OLD and verdict.refused

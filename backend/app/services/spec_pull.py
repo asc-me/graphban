@@ -7,7 +7,11 @@ returns `{"specs": [...], "revisions": [...]}`:
 - `specs`: specs whose home is another deployment (`prd_id, title, home, base_hash,
   body_markdown`). They are stored in `remote_spec`, never as a `Prd`, so they are read-only
   here and `decompose` refuses them with a hint naming the home box. The set is replaced each
-  pull; a spec the console stops serving is dropped.
+  pull; a spec the console stops serving is dropped. A row in the console's contract shape
+  carries its version under `latest` and `home` as `{kind, id, label, is_you}`; the stored
+  `base_hash` is `latest.base_hash` exactly as served (spec-sync contract, protocol 2,
+  section 4: the box never recomputes the hash of a pulled version — a version written in
+  the console has a hash the console assigned, which no hash of the body reproduces).
 - `revisions`: console edits to a spec THIS box is home for (`id, prd_id, base_hash,
   body_markdown, author`). `base_hash` is the version the editor saw. If it equals the PRD's
   current hash the body becomes a new PRD version attributed to the author and is reported
@@ -90,6 +94,29 @@ def _apply_revision(db: Session, rev: dict) -> dict:
     return {**out, "status": "applied", "base_hash": prd_svc.body_hash(prd.body or "")}
 
 
+def _served_version(spec: dict) -> tuple[str, str]:
+    """`(base_hash, body)` of a pulled spec row, as the console served them.
+
+    The console's row carries the version under `latest`; the flat `base_hash` /
+    `body_markdown` is the shape this box read before. The hash is the console's name for
+    that version and is returned untouched: it is never derived from the body here (GRPH-2530).
+    """
+    latest = spec.get("latest")
+    if isinstance(latest, dict):
+        body = latest.get("body_markdown")
+        if not isinstance(body, str):
+            body = latest.get("body")
+        return str(latest.get("base_hash") or ""), body if isinstance(body, str) else ""
+    return str(spec.get("base_hash") or ""), str(spec.get("body_markdown") or "")
+
+
+def _home_label(home: object) -> str:
+    """The console serves `home` as `{kind, id, label, is_you}`; an older row is a name."""
+    if isinstance(home, dict):
+        return str(home.get("label") or "")
+    return str(home or "")
+
+
 def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
     seen: set[str] = set()
     for s in specs:
@@ -100,8 +127,8 @@ def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
             continue
         row = db.get(RemoteSpec, pid) or RemoteSpec(prd_id=pid)
         row.project_id, row.project_name = project.id, (project.name or "").strip()
-        row.title, row.home = str(s.get("title") or ""), str(s.get("home") or "")
-        row.base_hash, row.body = str(s.get("base_hash") or ""), str(s.get("body_markdown") or "")
+        row.title, row.home = str(s.get("title") or ""), _home_label(s.get("home"))
+        row.base_hash, row.body = _served_version(s)
         row.pulled_at = utcnow()
         db.add(row)
         seen.add(pid)
