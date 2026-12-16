@@ -604,3 +604,55 @@ def test_lock_rule_off_says_so_and_takes_nothing(tmp_path, capsys):
     rc, _, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
     assert rc == 0 and gh.created()
     assert f"rule {rel.RULE_LOCK}: off" in capsys.readouterr().out
+
+
+# ---- GRPH-2528: docs/release.md describes every rule; the same-commit tag refusal ----
+
+_RUNBOOK = REPO / "docs/release.md"
+
+
+def test_every_rule_in_RULE_DEFAULTS_has_its_own_section_in_the_runbook():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    missing = [r for r in rel.RULE_DEFAULTS if f"### Rule: `{r}`" not in text]
+    assert not missing, f"docs/release.md has no section for {missing}"
+
+
+def test_the_runbook_shows_the_checked_in_rules_file():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    shown = None
+    for block in text.split("```json")[1:]:
+        body = block.split("```", 1)[0]
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and set(doc) & set(rel.RULE_DEFAULTS):
+            shown = doc
+            break
+    actual = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
+    assert shown == actual, "the rules file shown in docs/release.md is not the checked-in one"
+
+
+def test_the_runbook_says_which_rules_are_on_with_no_file_and_how_partial_is_marked():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    assert "default (off)" not in text  # the pre-GRPH-2519 claim
+    on = [r for r, v in rel.RULE_DEFAULTS.items() if v]
+    para = text[text.index("With **no file**"):][:600]
+    assert all(r in para for r in on), para
+    assert "the tag `partial`" in text
+    assert "GRAPHBAN_API_KEY" in text and "GRAPHBAN_URL" in text
+    assert f"git push origin :{rel.LOCK_REF}" in text
+    assert "GRAPHBAN_RELEASE_HOLDER" in text and "30 minutes" in text
+
+
+def test_a_tag_at_this_commit_with_no_release_says_so_and_names_the_fix(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    rc, packed, gh = publish(src, tmp_path)
+    assert rc == 1 and not gh.created() and packed == []
+    err = capsys.readouterr().err
+    assert f"tag {VER} is already on origin at this commit" in err
+    assert "with no GitHub Release" in err
+    assert f"gh release create {VER} --verify-tag" in err
+    assert "pick the next version" not in err
