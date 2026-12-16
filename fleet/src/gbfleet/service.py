@@ -115,7 +115,8 @@ REASON_NO_OPEN = "no-open-items"
 #: (GRPH-1645). ``merge-pending`` is an exit 0 while a signed-off pull request is
 #: still open (GRPH-1818).
 _NOT_BETWEEN_RUNS = (
-    "", "unready", "stalled", "stuck", "merge-pending", REASON_PRD_CLOSED, REASON_NO_OPEN,
+    "", "unready", "stalled", "stuck", "waiting", "merge-pending",
+    REASON_PRD_CLOSED, REASON_NO_OPEN,
 )
 
 #: Detail from `_running_launchd` / `_running_systemd` when the unit file is on disk
@@ -182,6 +183,16 @@ def last_run(name: str) -> tuple[str, int, str]:
     elif doc["reason"] == "stuck":
         # GRPH-1962: the unfinished PRD items and why, the same clause shape.
         stall = _stall_phrase(doc.get("stuck"))
+    elif doc["reason"] == "waiting":
+        # GRPH-2579. The detail names the other project's item. A list of
+        # sentences is the same fact when the detail was not copied onto the line.
+        detail = doc.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            stall = detail.strip()
+        else:
+            named = doc.get("cross_project_waits")
+            if isinstance(named, list):
+                stall = "; ".join(str(line) for line in named if str(line).strip())
     return doc["reason"], len(un) if isinstance(un, list) else 0, stall
 
 
@@ -1776,6 +1787,11 @@ class Status:
             # and not parked on a person.
             phrase = self.stall or "the PRD has unfinished items"
             return f"{self.name}: stuck: {phrase} ({where}, {self.unit_path})"
+        if self.run_reason == "waiting":
+            # GRPH-2579. Not idle: the only remaining work waits on a linked
+            # project's item, and the phrase names that item.
+            phrase = self.stall or "waiting on a linked project's item"
+            return f"{self.name}: waiting: {phrase} ({where}, {self.unit_path})"
         if self.run_reason == REASON_PRD_CLOSED:
             return (f"{self.name}: PRD closed; not restarting "
                     f"({where}, {self.unit_path})")
