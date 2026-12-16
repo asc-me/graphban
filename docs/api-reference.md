@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 461 of the 461. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 462 of the 462. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -87,6 +87,8 @@ Five public surfaces are mounted on the org host: `/{path_id}/feedback`,
 | --- | --- | --- | --- |
 | GET | `/api/projects` | JWT | List projects (each carries its `tag`) |
 | POST | `/api/projects` | JWT | Create a project. `tag` is optional — derived from `name` when omitted, refused with 422 when taken or malformed |
+| POST | `/api/projects/{id}/links` | JWT (write) | Create a one-way link from this project to another on this deployment (GRPH-2575). Body `{to_project_id}`. 201 with the row (`id` `pjl_…`, both project ids, `created_by_user_id`, null agent and key, `created_at`, `rule_spec_ids` and `contract_spec_ids` as lists — empty means none attached). A repeat of the same direction is 200 with the original row and no second audit. One `create_project_link` event is written on each project's ledger. 422 when the project links to itself or `to_project_id` is blank; 404 when the caller cannot write the source or the target project does not exist. Membership of the target, and who may remove the link, are a later item |
+| GET | `/api/projects/{id}/links` | JWT (read) | `{results}` of links this project is an end of, each the row plus `direction` `out` (this project is the source) or `in`. Not transitive: a link from the target onward is absent. Empty `results` means this project has no links. 404 when the caller cannot read it |
 | GET | `/api/projects/summaries` | JWT | Project switcher rows for every project the caller can read: `item_count`, `agent_count` (roster, dismissed excluded), `live_agents` (heartbeat inside the presence TTL, not quarantined), `default_branch` (gitops `base_branch`; `null` is unset, never `main`) and `last_activity_at` (latest item change or audit event; `null` when there is none). Fixed statement count, whatever the item count. Archived projects are left out unless `?include_archived=true`, and each row carries `archived_at` (GRPH-1955) |
 | GET | `/api/projects/tag-suggestion` | JWT | A free tag derived from a project name (`?name=`). Prefills the creation form |
 | GET | `/api/projects/tag-check` | JWT | `{tag, available, reason}` for live form feedback (`?tag=`) |

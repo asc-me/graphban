@@ -4903,6 +4903,138 @@ def _rebaselined_clauses(prd: Prd, bodies: dict[str, str], sections: list[str],
     return out
 
 
+def _section_acceptance(body: str, sections: list[str], bodies: dict[str, str]
+                        ) -> dict[str, list[str]]:
+    """Acceptance each of `sections` states in `body`, de-duplicated, in body order.
+
+    The same two sources `_rebaselined_clauses` reads: the `## Acceptance` list routed
+    onto the heading, and an `Acceptance:` list the section carries itself.
+    """
+    if not sections:
+        return {}
+    owners = [t for t in bodies if _section_key(t) not in _ACCEPTANCE_SECTION_KEYS]
+    combined, *_rest = claim_subheading_clauses(body, sections, bodies, owners)
+    from app.services.fleet import parse_acceptance
+
+    out: dict[str, list[str]] = {}
+    for s in sections:
+        seen: set[str] = set()
+        clauses: list[str] = []
+        for c in [*combined.get(s, []), *parse_acceptance(bodies.get(s, ""))[0]]:
+            n = _norm_clause(c)
+            if n and n not in seen:
+                seen.add(n)
+                clauses.append(c)
+        out[s] = clauses
+    return out
+
+
+def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list[dict]:
+    """Clauses a rebaseline added under a section every open item still holds (GRPH-2573).
+
+    An open item covers its section, so decompose proposes nothing for it (GRPH-2036)
+    and the description keeps the acceptance the item was filed with. A rebaseline that
+    adds a clause then returns empty `proposals`, `unassigned_clauses`,
+    `unfiled_section_clauses` and `superseded`. The new clause is on no item, and that
+    empty result reads as "nothing to file": a planner leaves it unbuilt, and the drain
+    rebuilds the held item against the old text.
+
+    Reported only when every open item on the section is on an intent hold — each
+    started against an older baseline. A clause that baseline already stated belongs to
+    the item, even when the description does not repeat it. A clause some standing
+    item's description carries is on an item. Anything else is unfiled. `items` names
+    the hold whose own section changed, so the planner can supersede or extend that
+    item; when the hold is on the baseline but the section itself did not move, it
+    names the held items anyway, because a clause with no item to extend is the same
+    hole.
+
+    An open item with no hold still covers the section: it was filed against the
+    current baseline, or the body moved without a rebaseline. Done items are
+    GRPH-2036's follow-up proposal, not this list. A start baseline this process
+    cannot read covers the section — which clauses were added is then unknowable, and
+    reporting every current clause would invent unfiled work.
+    """
+    rows = list(db.scalars(select(Item).where(Item.prd_id == prd.id)).all())
+    _fixes, rows = _split_blocking_fixes(db, rows)
+    by_section: dict[str, list] = {}
+    for it in rows:
+        if it.prd_section and not _is_resolved(it):
+            by_section.setdefault(it.prd_section, []).append(it)
+
+    held: dict[str, list[tuple]] = {}
+    for section, its in by_section.items():
+        if section not in bodies:
+            continue
+        open_items = [it for it in its if it.status != "done"]
+        if not open_items:
+            continue
+        holds: list[tuple] = []
+        for it in open_items:
+            hold = intent_hold(db, it)
+            if hold is None:
+                holds = []
+                break
+            holds.append((it, hold))
+        if holds:
+            held[section] = holds
+    if not held:
+        return []
+
+    chain = {v.version: v for v in baseline_chain(db, prd.id)}
+    order = {s: i for i, s in enumerate(bodies)}
+    current = _section_acceptance(prd.body or "", list(held), bodies)
+    # Per baseline body, so two items that started together share one read.
+    started_cache: dict[tuple[str, str], set[str] | None] = {}
+
+    def started_norms(version: str, section: str) -> set[str] | None:
+        key = (version, section)
+        if key in started_cache:
+            return started_cache[key]
+        prior = chain.get(version)
+        if prior is None:
+            started_cache[key] = None
+            return None
+        old_bodies = section_bodies(prior.body or "")
+        norms = {
+            _norm_clause(c)
+            for c in _section_acceptance(prior.body or "", [section], old_bodies).get(section, [])
+            if _norm_clause(c)
+        }
+        started_cache[key] = norms
+        return norms
+
+    out: list[dict] = []
+    for section in sorted(held, key=lambda s: order.get(s, 10**9)):
+        holds = held[section]
+        # Union: a clause any held item was already filed against is that item's.
+        started: set[str] = set()
+        named: list[str] = []
+        affected: list[str] = []
+        unreadable = False
+        for it, hold in holds:
+            norms = started_norms(it.baseline_at_claim or "", section)
+            if norms is None:
+                unreadable = True
+                break
+            started |= norms
+            named.append(it.key)
+            if hold.get("section_affected"):
+                affected.append(it.key)
+        if unreadable:
+            continue
+        blob = _norm_clause("\n".join(
+            (it.description or "") for it in by_section.get(section, [])))
+        items = sorted(affected or named)
+        seen: set[str] = set()
+        for c in current.get(section, []):
+            n = _norm_clause(c)
+            if not n or n in seen or n in started or n in blob:
+                continue
+            seen.add(n)
+            out.append({"clause": c, "sections": [section], "items": items})
+    return out
+
+
 _LIST_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*?)\s*$")
 
 
@@ -9744,6 +9876,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     ]
     combined, section_level, per_heading, unassigned, unfiled_clauses = (
         claim_subheading_clauses(prd.body or "", wanted, bodies, owners))
+    # GRPH-2573. A section an in-flight item covers is not in `wanted`, so a clause a
+    # rebaseline added to it is owned quietly and every list stays empty. That empty
+    # result is "nothing to file". Name the clause and the held item.
+    _seen_unfiled = {_norm_clause(u.get("clause", "")) for u in unfiled_clauses}
+    for _held in _held_section_clauses(db, prd, bodies):
+        _n = _norm_clause(_held["clause"])
+        if _n and _n not in _seen_unfiled:
+            _seen_unfiled.add(_n)
+            unfiled_clauses.append(_held)
     clock = _lap("clauses", clock)
     no_acceptance: list[str] = []
     no_touchpoints: list[str] = []
@@ -10491,6 +10632,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # are returned and not declared on decompose_prd's outputSchema: the manifest is at its
     # ceiling, and the ratchet checks that declared keys are emitted, not that emitted keys
     # are declared. An empty list means looked and found none.
+    # `unfiled_section_clauses` is two answers in one list (GRPH-2004, GRPH-2573). A clause
+    # led by a section no call will file is `{clause, sections}`. A clause a rebaseline
+    # added to a section an in-flight item still covers also carries `items`: the held
+    # item whose section changed, or the held items when the section itself did not move.
+    # Empty still means every current clause is on an item.
     _strip_split_scratch(proposals)
     return {"prd_id": prd.key, "proposals": proposals, "created": created,
             "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,

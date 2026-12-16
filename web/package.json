@@ -51,6 +51,7 @@
   },
   "pnpm": {
     "overrides": {
+      "semver": "6.3.2",
       "tinypool": "2.2.0",
       "ws": ">=8.23.0"
     },
