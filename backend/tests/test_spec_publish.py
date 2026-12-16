@@ -265,3 +265,165 @@ def test_a_version_change_alone_does_not_resend(client, auth, db, console):
     db.commit()
     _sync(db)
     assert console.mine() == []
+
+
+# ---- GRPH-2533: stale_base_hash, reapply disjoint headings, ask on a shared one ----------
+
+_TOKEN_2533 = "gb_sync_PINNED_KEY_2533"
+_BASE_2533 = "## Problem\nold problem\n\n## Goals\nold goals\n"
+
+
+def _p2_publish(client, auth, db, monkeypatch, *, name="Behind One", body=_BASE_2533):
+    """A protocol 2 contract fake and one local PRD already holding `body`."""
+    from app.models import SyncProject
+    from tests.project_sync_fake import FakeConsole
+
+    fake = FakeConsole()
+    fake.features["specs"] = True
+    fake.add_deployment(_TOKEN_2533, engineer="eng-b", label="box-b")
+    fake.specs.reach("cp_2533", _TOKEN_2533)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(code_sync, "link_status", lambda _db: {"linked": True})
+    p, prd = _setup(client, auth, name)
+    row = db.get(Prd, prd["id"])
+    row.body = body
+    db.add(SyncProject(local_project_id=p["id"], cloud_project_id="cp_2533"))
+    db.commit()
+    for other in client.get("/api/projects", headers=auth).json():
+        if other["id"] != p["id"]:
+            client.put(f"/api/projects/{other['id']}/publish-to-org", headers=auth,
+                       json={"specs": False})
+            db.add(SyncProject(local_project_id=other["id"],
+                               cloud_project_id=f"cp_seed_{other['id']}"))
+            fake.specs.reach(f"cp_seed_{other['id']}", _TOKEN_2533)
+    db.commit()
+    return fake, prd
+
+
+def _publish_2533(db):
+    db.expire_all()
+    return spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2533)
+
+
+def _set_body(db, prd_id, body):
+    db.expire_all()
+    row = db.get(Prd, prd_id)
+    row.body = body
+    db.commit()
+    return body
+
+
+def test_headings_compare_as_exact_strings_and_round_trip():
+    """Capitalization or whitespace in a heading is a change. A fenced `## ` is not one.
+    Splitting and rendering gives the same bytes back, so a merge cannot invent a document."""
+    body = "## Problem\nold problem\n\n## Goals\nold goals\n"
+    pre, sections = spec_publish._split_doc(body)
+    assert spec_publish._render_doc(pre, sections) == body
+
+    base = "## Goals\nship it\n"
+    merged, shared = spec_publish.merge_headings(
+        base, "## goals\nship it\n", "## Goals\nship it\nconsole\n")
+    assert merged is None and shared == ["## Goals"]
+
+    merged, shared = spec_publish.merge_headings(
+        base, "## Goals \nship it\n", "##  Goals\nship it\n")
+    assert merged is None and shared == ["## Goals"]
+
+    fenced = "## Goals\nsee\n\n```\n## Not a heading\n```\n"
+    changed = spec_publish.changed_headings(fenced, fenced.replace("see", "saw"))
+    assert changed == {" Goals"}
+    assert spec_publish.merge_headings(
+        body,
+        "## Problem\nold problem\n\n## Goals\nlocal goals\n",
+        "## Problem\nconsole problem\n\n## Goals\nold goals\n",
+    ) == ("## Problem\nconsole problem\n\n## Goals\nlocal goals\n", [])
+
+
+def test_different_headings_are_reapplied_and_pushed_with_the_consoles_version_as_parent(
+        client, auth, db, monkeypatch):
+    """The box is behind. The console changed Problem and the box changed Goals, so the
+    box reapplies its change onto the console's version and pushes again, naming that
+    version as parent_hash. Neither side's text is dropped."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    assert _publish_2533(db)["published"] == [prd["id"]]
+    current = fake.specs.console_edit(
+        "cp_2533", prd["id"], body="## Problem\nconsole problem\n\n## Goals\nold goals\n")
+    _set_body(db, prd["id"], "## Problem\nold problem\n\n## Goals\nlocal goals\n")
+
+    out = _publish_2533(db)
+    assert out["published"] == [prd["id"]] and "behind" not in out and "failed" not in out
+    db.expire_all()
+    merged = "## Problem\nconsole problem\n\n## Goals\nlocal goals\n"
+    assert db.get(Prd, prd["id"]).body == merged
+    latest = fake.specs.spec("cp_2533", prd["id"]).latest
+    assert latest.body == merged and latest.parent_hash == current
+    assert db.get(SpecPublish, prd["id"]).held_hash == latest.base_hash
+    # The parent was not held locally: the retry read it, and the version it pushed from.
+    paths = [r["path"] for r in fake.requests]
+    assert "/api/sync/specs/version" in paths
+    import json
+    pushed = json.loads(fake.specs.bodies[-1])
+    assert pushed["parent_hash"] == current and pushed["body_markdown"] == merged
+    assert any(row["landed"] for row in fake.specs.stale_refusals)
+
+
+def test_the_same_heading_on_both_sides_asks_and_overwrites_neither_side(
+        client, auth, db, monkeypatch):
+    """Both sides changed Goals. The local PRD stays, the console stays, and the result
+    names the console's newer version and that heading. Nothing is pushed on top."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    _publish_2533(db)
+    local = "## Problem\nold problem\n\n## Goals\nlocal goals\n"
+    console_body = "## Problem\nold problem\n\n## Goals\nconsole goals\n"
+    current = fake.specs.console_edit("cp_2533", prd["id"], body=console_body)
+    _set_body(db, prd["id"], local)
+    before = len(fake.specs.bodies)
+
+    out = _publish_2533(db)
+    assert out["published"] == []
+    assert out["behind"] == [{"prd_id": prd["id"], "current_hash": current,
+                              "headings": ["## Goals"]}]
+    assert out["failed"][0]["status"] == 409
+    assert out["failed"][0]["current_hash"] == current
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == local
+    assert fake.specs.spec("cp_2533", prd["id"]).latest.body == console_body
+    assert len(fake.specs.bodies) == before + 1  # the refused push, and no reapply after it
+
+
+def test_a_heading_text_change_on_both_sides_asks(client, auth, db, monkeypatch):
+    """The heading text alone changed on both sides, to different strings. That is the
+    same base heading, so a person is asked and neither document is overwritten."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch, body="## Goals\nship it\n")
+    _publish_2533(db)
+    local = "## Goalz\nship it\n"
+    console_body = "## Goals!\nship it\n"
+    current = fake.specs.console_edit("cp_2533", prd["id"], body=console_body)
+    _set_body(db, prd["id"], local)
+
+    out = _publish_2533(db)
+    assert out["published"] == []
+    assert out["behind"][0]["current_hash"] == current
+    assert "## Goals" in out["behind"][0]["headings"]
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == local
+    assert fake.specs.spec("cp_2533", prd["id"]).latest.body == console_body
+
+
+def test_an_unreadable_parent_version_is_not_treated_as_no_conflict(
+        client, auth, db, monkeypatch):
+    """A parent the box could not read is not a clean merge and not a quiet success."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    _publish_2533(db)
+    local = "## Problem\nold problem\n\n## Goals\nlocal goals\n"
+    console_body = "## Problem\nconsole problem\n\n## Goals\nold goals\n"
+    fake.specs.console_edit("cp_2533", prd["id"], body=console_body)
+    _set_body(db, prd["id"], local)
+    monkeypatch.setattr(spec_publish, "_read_version", lambda *a, **k: None)
+
+    out = _publish_2533(db)
+    assert "behind" not in out and out["published"] == []
+    assert out["failed"][0]["error"] == "version unreadable"
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == local
+    assert fake.specs.spec("cp_2533", prd["id"]).latest.body == console_body
