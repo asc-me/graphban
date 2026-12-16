@@ -3138,6 +3138,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # catching a caller that quietly skips extraction is the reason they exist.
         run = defer or (lambda fn: fn())
         run(lambda: enrich_completed_item(item.id))
+    elif item.status == "done" and fields.get("evidence"):
+        # GRPH-2574. sign_off already wrote `done` while the PR was open, so the
+        # transition above does not run again when the Merger records the landing,
+        # or when an owner-close `on_base` attestation arrives on a done item.
+        release_when_named_blockers_done(db, item)
     if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)
@@ -4478,21 +4483,34 @@ def _delivered(dep: Item) -> bool:
     return dep.delivered
 
 
+def _on_base(dep: Item) -> bool:
+    """Delivered, and the work is on the base (GRPH-2574).
+
+    `_delivered` is done with no resolution. That is not enough when an open PR has
+    no merge receipt: `sign_off` writes `done` while the PR is still open, and a
+    drain would cut the dependent from a base that lacks the work.
+    """
+    from app.services.fleet import work_on_base
+    return work_on_base(dep)
+
+
 def _wait_label(dep: Item) -> str:
     """How an unmet dependency is named in a refusal: a closure says what it was."""
     if dep.status == "done" and not dep.delivered:
         kind = (dep.resolution or {}).get("kind") or "resolved"
         return (f"{dep.key} (closed {kind} without delivering: re-point the blocker "
                 "at the replacement work)")
+    if dep.delivered and not _on_base(dep):
+        return f"{dep.key} (done, its pull request has not merged)"
     return dep.key
 
 
 def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
-    """Keys this blocker waits on, when every one of them is `done`.
+    """Keys this blocker waits on, when every one of them is on the base.
 
     None means leave the blocker alone: it names a person or a decision, it is a
-    typed wait or a blocking-fix filing, a named token is not a done item, or it
-    names nothing this rule can see.
+    typed wait or a blocking-fix filing, a named token is not a done item, an open
+    PR has not landed, or it names nothing this rule can see.
     """
     text = (item.blocker or "").strip()
     # GRPH-1958. `backlog` too: a planner parks a blocked item there once its
@@ -4521,7 +4539,7 @@ def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
         if dep is None:
             return None
         targets.setdefault(dep.id, dep)
-    if not targets or not all(_delivered(dep) for dep in targets.values()):
+    if not targets or not all(_on_base(dep) for dep in targets.values()):
         return None
     return [dep.key for dep in targets.values()]
 
@@ -4573,7 +4591,7 @@ def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
         if other is None or other.id == item.id or other.id in seen:
             continue
         seen.add(other.id)
-        if not _delivered(other):
+        if not _on_base(other):
             waits.append(_wait_label(other))
     link_ids = db.scalars(select(Link.b).where(
         Link.type == "dependency", Link.a == item.id,
@@ -4582,14 +4600,14 @@ def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
         if dep_id in seen:
             continue
         dep = db.get(Item, dep_id)
-        if dep is not None and not _delivered(dep):
+        if dep is not None and not _on_base(dep):
             seen.add(dep.id)
             waits.append(_wait_label(dep))
     return waits
 
 
 def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
-    """True when `text` names items and every one is `done`: GRPH-1530 clears it."""
+    """True when `text` names items and every one is on the base: GRPH-1530 clears it."""
     text = (text or "").strip()
     if (not text or blocker_names_person_or_decision(text)
             or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX)):
@@ -4603,7 +4621,7 @@ def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
     for token in tokens:
         stored = keys.resolve_item(db, token)
         other = db.get(Item, stored) if stored else None
-        if other is None or not _delivered(other):
+        if other is None or not _on_base(other):
             return False
     return True
 
