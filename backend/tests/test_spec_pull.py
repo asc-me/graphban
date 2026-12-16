@@ -6,6 +6,7 @@ from app.services import code_sync, spec_pull
 from app.services import prds as prd_svc
 
 URL, KEY = "https://console.example", "k"
+_real_link_status = code_sync.link_status
 
 
 @pytest.fixture()
@@ -188,3 +189,33 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     console["record"] = {"project": "cp_2530", "protocol": 2, "specs": rows, "revisions": []}
     assert _pull(db)["remote"] == ["OTHER-P2"]
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
+
+
+def test_unlink_keeps_the_last_copy_and_the_box_is_the_reference_again(
+        client, auth, db, console, monkeypatch):
+    p, mine = _prd(client, auth, name="Unlink Keep")
+    console["only"] = "Unlink Keep"
+    console["record"] = {"specs": [{"prd_id": "OTHER-P7", "title": "Theirs", "home": "box-a",
+                                    "base_hash": "h1", "body_markdown": "# Theirs\nbody"}]}
+    _pull(db)
+    assert db.get(RemoteSpec, "OTHER-P7") is not None
+    monkeypatch.setattr(code_sync, "is_box_admin", lambda _db, _u: True)
+    monkeypatch.setattr(code_sync, "link_status", _real_link_status)
+
+    r = client.delete("/api/sync/link", headers=auth)
+    assert r.status_code == 200, r.text
+
+    db.expire_all()
+    assert db.get(RemoteSpec, "OTHER-P7") is None
+    kept = prd_svc.get_prd(db, "OTHER-P7")
+    assert kept is not None and kept.title == "Theirs" and kept.body == "# Theirs\nbody"
+    assert kept.project_id == p["id"]
+    # Editable locally (no remote-spec refusal) and new PRDs are numbered locally.
+    spec_pull.refuse_if_remote(db, "OTHER-P7")
+    assert client.patch("/api/prds/OTHER-P7", headers=auth,
+                        json={"title": "Edited"}).status_code == 200
+    new = client.post("/api/prds", headers=auth, json={
+        "title": "Next", "project_id": p["id"], "template": "standard"}).json()
+    assert new["id"] not in {mine["id"], "OTHER-P7"}
+    # A second unlink changes nothing.
+    assert client.delete("/api/sync/link", headers=auth).status_code == 200
