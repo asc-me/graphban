@@ -147,6 +147,7 @@ _WRITES = {
     "add_memory", "answer_grill", "answer_wait", "assign_role", "bench", "bounce",
     "claim_cluster", "claim_next", "claim_review", "close_prd", "compile_prompts",
     "confirm_tier", "create_item", "create_line", "create_prd", "create_project",
+    "create_project_link",
     "decompose_prd", "delegate", "describe_code", "extract_lessons", "file_finding",
     "heartbeat", "link_code", "link_items", "mint_enrolment", "next_cluster",
     "open_design", "propose_rule", "publish_memory", "put_canvas", "put_document",
