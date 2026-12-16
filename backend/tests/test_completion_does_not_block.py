@@ -77,20 +77,20 @@ def test_the_service_hands_the_model_calls_to_the_scheduler(client, auth, proj, 
     returns, so an HTTP-level timing test measures the very thing it is trying to prove is off
     the response path. That property is what keeps the extraction tests deterministic, so it is
     worth more than the timing assertion it costs."""
-    slow = _SlowExtractor(2.0)
+    slow = _SlowExtractor(0)
     monkeypatch.setattr(platform_svc, "extractor_for", lambda db, pid: slow)
     item = client.post("/api/items", json={"title": "work", "project_id": proj},
                        headers=auth).json()
     jobs: list = []
 
-    started = time.monotonic()
+    # No wall-clock budget (GRPH-2590): on a loaded Postgres runner the database work alone can
+    # exceed any fixed threshold. What matters is ORDER — the call returned before the model
+    # ran — and that is observable directly: inline, `slow.ran` would already be true here.
     attest.complete(db, item["id"], defer=jobs.append)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 0.5, (
-        f"the completion waited {elapsed:.1f}s on the extractor — with the real model that is "
-        "up to 180s against a 150s presence TTL")
-    assert not slow.ran, "the model must not have been called yet"
+    assert not slow.ran, (
+        "the completion called the extractor inline — with the real model that is up to 180s "
+        "against a 150s presence TTL")
     assert len(jobs) == 1
     jobs[0]()
     assert slow.ran, "and the scheduled job must be the one that does it"
@@ -185,7 +185,7 @@ def test_extract_lessons_hands_the_model_call_to_the_scheduler(client, auth, pro
     """THE regression for the nginx 504, asserted where it is observable. Given a scheduler,
     `_call_tool` returns without running the extractor — the gap that keeps POST /api/mcp
     inside nginx's read timeout."""
-    slow = _SlowExtractor(2.0)
+    slow = _SlowExtractor(0)
     monkeypatch.setattr(platform_svc, "extractor_for", lambda db, pid: slow)
     item = client.post("/api/items", json={"title": "distil me", "project_id": proj},
                        headers=auth).json()
@@ -198,15 +198,13 @@ def test_extract_lessons_hands_the_model_call_to_the_scheduler(client, auth, pro
 
     api_key = db.get(ApiKey, key_row["id"])
     jobs: list = []
-    started = time.monotonic()
+    # Order, not a wall-clock budget (GRPH-2590): inline, `slow.ran` would be true on return.
     result = _call_tool(db, "extract_lessons", {"id": item["id"]}, api_key,
                         defer=jobs.append, scope_out={})
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 0.5, (
-        f"extract_lessons waited {elapsed:.1f}s on the model — that races nginx's read timeout")
     assert result == {"results": [], "scheduled": True, "item_id": item["id"]}
-    assert not slow.ran, "the model must not have been called yet"
+    assert not slow.ran, (
+        "extract_lessons called the model inline — that races nginx's read timeout")
     assert len(jobs) == 1
     jobs[0]()
     assert slow.ran, "and the scheduled job must be the one that does it"
