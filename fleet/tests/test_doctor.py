@@ -815,3 +815,42 @@ def test_gh_not_logged_in_is_its_own_fail(monkeypatch):
         lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "not logged in"))
     r = _host_report(doctor.check_gh_login)
     assert r.findings[0].name == "gh login" and r.findings[0].status == FAIL
+
+
+def test_run_reports_the_three_host_gaps(git_repo, monkeypatch, tmp_path):
+    """doctor.run is what prints the report. Calling the checks only from a unit
+    test would stay green if run() stopped consulting them."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text('{"mcpServers": {"other": {"secret": "tok"}}}')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (git_repo / ".gbagent.toml").write_text(
+        '[setup]\ncommands = ["nosuchexe-xyz install"]\n', encoding="utf-8")
+    (git_repo / ".gbfleet").mkdir()
+    (git_repo / ".gbfleet" / "servers").write_text("context7\nnice?\n", encoding="utf-8")
+
+    real_which = doctor.shutil.which
+
+    def which(name, *args, **kwargs):
+        if name == "gh":
+            return "/bin/gh"
+        return real_which(name, *args, **kwargs)
+
+    real_run = doctor.subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) == ["gh", "auth", "status"]:
+            return subprocess.CompletedProcess(list(argv), 1, "", "not logged in")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(doctor.shutil, "which", which)
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    report = _run(git_repo)
+    setup = next(f for f in report.findings if f.name == "setup executables")
+    servers = next(f for f in report.findings if f.name == "required mcp servers")
+    gh = next(f for f in report.findings if f.name == "gh login")
+    assert setup.status == FAIL and "nosuchexe-xyz" in setup.detail
+    assert servers.status == FAIL and "context7" in servers.detail and "nice" not in servers.detail
+    assert "tok" not in servers.line()
+    assert gh.status == FAIL
