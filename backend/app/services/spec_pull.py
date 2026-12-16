@@ -131,6 +131,31 @@ def list_remote(db: Session, project_id: str) -> list[dict]:
              "read_only": True} for r in rows]
 
 
+def spec_doc_id(db: Session, *, project: str, kind: str, transport=None) -> str:
+    """The id a spec of `kind` lives under on the console (GRPH-P129).
+
+    Intent and strategy are keyed by kind: each is the one `INTENT` / `STRATEGY` document of
+    the project, so they are never given an allocated id and the console is never asked for
+    one. Any other kind takes an id the console allocates.
+    """
+    from app.services import project_sync_client as client
+
+    if kind in client.SPEC_SINGLETONS:
+        return client.SPEC_SINGLETONS[kind]
+    result = client.allocate_spec_id(db, project=project, kind=kind, transport=transport)
+    if result.status != "ok" or not result.doc_id:
+        raise ValueError(f"the console allocated no id for a {kind}: {result.reason}")
+    return result.doc_id
+
+
+def stored_doc_id(kind: str, answered_id: str) -> str:
+    """The id the box keeps after a push. A singleton kind is never renumbered: it keeps its
+    kind key whatever the console answered; any other kind takes the console's id."""
+    from app.services import project_sync_client as client
+
+    return client.SPEC_SINGLETONS.get(kind, answered_id)
+
+
 class BoardReadOnly(ValueError):
     """A board is a pulled copy of the console's; it cannot be edited or pushed from the box."""
 
