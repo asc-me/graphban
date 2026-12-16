@@ -199,6 +199,8 @@ def test_unlink_keeps_the_last_copy_and_the_box_is_the_reference_again(
                                     "base_hash": "h1", "body_markdown": "# Theirs\nbody"}]}
     _pull(db)
     assert db.get(RemoteSpec, "OTHER-P7") is not None
+    db.add(RemoteSpec(prd_id="INTENT", project_id=p["id"], title="Intent", body="# why"))
+    db.commit()
     monkeypatch.setattr(code_sync, "is_box_admin", lambda _db, _u: True)
     monkeypatch.setattr(code_sync, "link_status", _real_link_status)
 
@@ -217,6 +219,8 @@ def test_unlink_keeps_the_last_copy_and_the_box_is_the_reference_again(
     new = client.post("/api/prds", headers=auth, json={
         "title": "Next", "project_id": p["id"], "template": "standard"}).json()
     assert new["id"] not in {mine["id"], "OTHER-P7"}
+    # Intent and strategy are not PRDs and are not made into them.
+    assert prd_svc.get_prd(db, "INTENT") is None
     # A second unlink changes nothing.
     assert client.delete("/api/sync/link", headers=auth).status_code == 200
 

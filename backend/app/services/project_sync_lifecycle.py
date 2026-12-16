@@ -304,6 +304,8 @@ def keep_last_copy(db: Session) -> list[str]:
 
     kept: list[str] = []
     for row in db.scalars(select(RemoteSpec).order_by(RemoteSpec.prd_id)).all():
+        if row.prd_id in ("INTENT", "STRATEGY") or row.prd_id.startswith("BOARD-"):
+            continue  # intent, strategy and boards are not PRDs: left as pulled
         project = db.get(Project, row.project_id)
         if project is not None and db.get(Prd, row.prd_id) is None:
             number = _free_number(db, project.id, row.prd_id)
