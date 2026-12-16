@@ -10,6 +10,7 @@ that tag — compose via the host helper, native via `graphban_host.py upgrade`.
     python3 scripts/graphban_release.py stamp          # writes the three version files
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
+    python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
 and does not stamp fleet (that distribution stays 0.1.0 until it has its own cut).
@@ -1127,6 +1128,354 @@ def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.dat
     return 0
 
 
+# ---- GRPH-2523: `v1-ready` — do the 1.0 exit criteria hold today? ----
+
+#: The quiet period: this many days with no drain stall and no rolled-back or hotfixed release.
+QUIET_DAYS = 14
+#: A release fixed, reverted or rolled back within this window counts as regressed.
+HOTFIX_WINDOW_SECONDS = 48 * 3600
+#: Where every gbfleet drain on this machine writes its `until` output (`service.CONFIG_DIR`).
+DRAIN_LOG_DIR = pathlib.Path.home() / ".config" / "gbfleet" / "logs"
+#: An `until` summary whose `reason` is this ended the pass in a stall; `loop_silent` is the
+#: watchdog's word for a drain loop that stopped writing (`service._drain_log`).
+STALL_REASONS = frozenset({"stalled", "stall"})
+STALL_EVENTS = frozenset({"stalled", "loop_silent"})
+#: A summary line may carry when it was written. Today's `until` writes none, so a stall with
+#: no stamp is dated by its log's last write — the latest it can have happened, which can only
+#: make the quiet period shorter, never longer.
+_STAMP_KEYS = ("at", "ts", "time", "ended_at", "finished_at")
+#: Release tags whose 48 hours are watched.
+_RELEASE_TAG_RE = re.compile(r"^(?:\d{4}\.\d{2}\.\d+|fleet-v\d+\.\d+\.\d+|cli-v\d+\.\d+\.\d+)$")
+#: A commit subject that says a release was undone or patched: a `Revert "…"`, a hotfix, or a
+#: roll back to a version. A subject that merely mentions rollback (docs about the rollback
+#: path) is not one.
+_REGRESS_RE = re.compile(
+    r"^revert\b|\bhotfix(?:ed|es)?\b|\broll(?:ed|s)?[ -]?back\b(?:\s+\S+){0,3}?\s+to\s+v?\d",
+    re.I)
+#: The maintenance line whose fixes count, and what makes one a drain-stopping defect.
+V1_LINE = "GRPH-L1"
+_DRAIN_STOP_RE = re.compile(
+    r"\bstall(?:s|ed|ing)?\b|drain(?:s)?\s+(?:stop|stops|stopped|halt|halted|hang|hung)"
+    r"|stop(?:s|ped)?\s+(?:the\s+|every\s+|a\s+)?drains?"
+    r"|refus\w*\s+(?:the\s+|a\s+)?reviews?|reviews?\s+(?:was\s+|is\s+)?refused", re.I)
+#: What must be on main for the contract check and the release guardrails to be present.
+CONTRACT_TESTS = ("backend/tests/test_mcp_contract_snapshot.py",
+                  "fleet/tests/test_contract_snapshot.py",
+                  "cli/tests/test_contract_snapshot.py")
+GUARDRAIL_RULES = (RULE_ITEMS_DONE, RULE_TAG_FREE, RULE_LOCK)
+FLEET_WORKFLOW = pathlib.Path(".github/workflows/release-fleet.yml")
+#: The check run whose conclusion is main's verdict: `ci.yml`'s aggregate job.
+CI_CHECK_NAME = "ci"
+
+
+class Criterion:
+    """One exit criterion. `met` None is "not measured", which counts as unmet."""
+
+    __slots__ = ("name", "met", "evidence")
+
+    def __init__(self, name: str, met: bool | None, evidence: str):
+        self.name, self.met, self.evidence = name, met, evidence
+
+    def line(self) -> str:
+        if self.met is None:
+            return f"UNMET  {self.name} — not measured: {self.evidence}"
+        return f"{'MET  ' if self.met else 'UNMET'}  {self.name} — {self.evidence}"
+
+
+def _stamp_of(doc: dict) -> float | None:
+    for key in _STAMP_KEYS:
+        val = doc.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+        if isinstance(val, str) and val.strip():
+            try:
+                when = dt.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=dt.timezone.utc)
+            return when.timestamp()
+    return None
+
+
+def _is_stall(doc: dict) -> bool:
+    return (str(doc.get("reason") or "") in STALL_REASONS
+            or str(doc.get("event") or "") in STALL_EVENTS)
+
+
+def last_drain_stall(paths: list[pathlib.Path]) -> tuple[float | None, bool, str]:
+    """(when, dated, where) of the newest stall across `paths`. Raises OSError on any unread
+    log: one log nobody could read is a drain nobody measured.
+
+    `when` None means no log holds a stall. `dated` False means the newest stall carried no
+    stamp and `when` is its log's last write.
+    """
+    best: tuple[float, bool, str] | None = None
+    for path in paths:
+        mtime = path.stat().st_mtime
+        with path.open("rb") as fh:
+            for raw in fh:
+                if b"stall" not in raw and b"loop_silent" not in raw:
+                    continue
+                text = raw.decode("utf-8", "replace").strip()
+                if not text.startswith("{"):
+                    continue
+                try:
+                    doc = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(doc, dict) or not _is_stall(doc):
+                    continue
+                stamp = _stamp_of(doc)
+                found = (stamp, True, path.name) if stamp is not None else (mtime, False,
+                                                                            path.name)
+                if best is None or found[0] > best[0]:
+                    best = found
+    if best is None:
+        return None, True, ""
+    return best
+
+
+def drain_logs(log_dir: pathlib.Path, named: list[pathlib.Path] | None = None
+               ) -> tuple[list[pathlib.Path] | None, str]:
+    """(paths, why). None is "not measured": no log directory, no logs, or a named log missing."""
+    if named:
+        missing = [str(p) for p in named if not p.is_file()]
+        if missing:
+            return None, f"drain log {', '.join(missing)} is missing"
+        return list(named), ""
+    if not log_dir.is_dir():
+        return None, f"no drain log directory at {log_dir}"
+    paths = sorted(p for p in log_dir.glob("*.log") if not p.name.endswith(".err.log"))
+    if not paths:
+        return None, f"no drain logs in {log_dir}"
+    return paths, ""
+
+
+def _days(seconds: float) -> float:
+    return max(0.0, seconds) / 86400
+
+
+def check_drain_stalls(paths: list[pathlib.Path] | None, why: str, *, now: float) -> Criterion:
+    name = f"no drain stall for {QUIET_DAYS} days"
+    if paths is None:
+        return Criterion(name, None, why)
+    try:
+        when, dated, where = last_drain_stall(paths)
+    except OSError as e:
+        return Criterion(name, None, f"a drain log could not be read ({e})")
+    if when is None:
+        return Criterion(name, True, f"no pass ended in a stall in {len(paths)} drain log(s)")
+    days = _days(now - when)
+    stamp = dt.datetime.fromtimestamp(when, dt.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    how = "" if dated else " (undated stall; its log's last write, the latest it can be)"
+    return Criterion(name, days >= QUIET_DAYS,
+                     f"{days:.1f} days since the last stall, in {where} at {stamp}{how}; "
+                     f"target {QUIET_DAYS}")
+
+
+def last_regressed_release(repo: pathlib.Path, ref: str, *, git_run=None
+                           ) -> tuple[tuple[str, float, str] | None, int]:
+    """((tag, tagged_at, fixing_subject) | None, releases_seen). Raises RuntimeError unread.
+
+    A release is regressed when a commit on `ref` within `HOTFIX_WINDOW_SECONDS` after its tag
+    says revert, rollback or hotfix.
+    """
+    run = git_run or git
+    tags = run(repo, "for-each-ref", "--format=%(refname:short)\t%(creatordate:unix)",
+               "refs/tags", check=False)
+    if tags.returncode != 0:
+        raise RuntimeError("could not list release tags")
+    releases = []
+    for line in (tags.stdout or "").splitlines():
+        name, _, when = line.partition("\t")
+        if _RELEASE_TAG_RE.match(name.strip()) and when.strip().isdigit():
+            releases.append((name.strip(), float(when)))
+    if not releases:
+        raise RuntimeError("no release tags in this clone (git fetch --tags origin)")
+    log = run(repo, "log", "--format=%H%x09%ct%x09%s", ref, check=False)
+    if log.returncode != 0:
+        raise RuntimeError(f"could not read the history of {ref}")
+    fixes = []
+    for line in (log.stdout or "").splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[1].isdigit() and _REGRESS_RE.search(parts[2]):
+            fixes.append((float(parts[1]), parts[2]))
+    worst: tuple[str, float, str] | None = None
+    for name, at in releases:
+        hit = [s for t, s in fixes if at < t <= at + HOTFIX_WINDOW_SECONDS]
+        if hit and (worst is None or at > worst[1]):
+            worst = (name, at, hit[0])
+    return worst, len(releases)
+
+
+def check_releases(repo: pathlib.Path, ref: str, *, now: float, git_run=None) -> Criterion:
+    name = f"no rolled-back or hotfixed release for {QUIET_DAYS} days"
+    try:
+        worst, seen = last_regressed_release(repo, ref, git_run=git_run)
+    except RuntimeError as e:
+        return Criterion(name, None, str(e))
+    if worst is None:
+        return Criterion(name, True, f"none of {seen} release(s) was reverted, rolled back or "
+                                     "hotfixed within 48 hours")
+    tag, at, subject = worst
+    days = _days(now - at)
+    return Criterion(name, days >= QUIET_DAYS,
+                     f"{days:.1f} days since {tag}, followed within 48 hours by "
+                     f"{subject!r}; target {QUIET_DAYS}")
+
+
+def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30):
+    url, key = config()
+    if not url:
+        raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
+    if not key:
+        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+    base = url[:-4] if url.endswith("/api") else url
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": tool, "arguments": arguments}}).encode()
+    req = urllib.request.Request(f"{base}/api/mcp", data=body, method="POST",
+                                 headers={"X-API-Key": key, "Accept": "application/json",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            got = json.loads(r.read() or b"{}")
+        result = got["result"]
+        if result.get("isError"):
+            raise KindsUnreadable(f"{tool} refused: {result['content'][0]['text'][:200]}")
+        return json.loads(result["content"][0]["text"])
+    except urllib.error.HTTPError as e:
+        raise KindsUnreadable(f"{base} answered {e.code} for {tool}") from e
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        raise KindsUnreadable(f"{base} did not answer {tool} readably: {e}") from e
+
+
+_OPEN_STATUSES = ("backlog", "next", "in_progress", "review", "blocked")
+
+
+def ledger_line_fixes(line: str, *, project: str = "", call=_mcp_call) -> list[dict]:
+    """Open fix items on `line`: [{id, title, found_during}]. Raises KindsUnreadable.
+
+    `found_during` is the text that says where it was found: the item's found-during link
+    and every description line that says "found".
+    """
+    scope = {"project_id": project} if project else {}
+    rows: list[dict] = []
+    for status in _OPEN_STATUSES:
+        offset = 0
+        while True:
+            page = call("search_items", {"query": "", "status": status, "fields": "full",
+                                         "limit": 100, "offset": offset, **scope})
+            got = page.get("results") or []
+            rows += [r for r in got if r.get("line_id") == line and r.get("kind") == "fix"]
+            if not page.get("has_more") or not got:
+                break
+            offset += len(got)
+    out = []
+    for row in rows:
+        detail = call("get_item_details", {"id": row["id"]})
+        found = [str(ln.get("b") or "") + " " + str(ln.get("reason") or "")
+                 for ln in (detail.get("links") or [])
+                 if ln.get("type") == "found_during" and ln.get("a") == row["id"]]
+        found += [ln for ln in str(detail.get("description") or "").splitlines()
+                  if re.search(r"\bfound\b", ln, re.I)]
+        out.append({"id": row["id"], "title": str(row.get("title") or ""),
+                    "found_during": "\n".join(found)})
+    return out
+
+
+def check_line_fixes(*, line: str = V1_LINE, project: str = "", fixes=None) -> Criterion:
+    name = f"no open {line} fix names a drain stop, stall or refused review"
+    try:
+        rows = fixes(line) if fixes else ledger_line_fixes(line, project=project)
+    except KindsUnreadable as e:
+        return Criterion(name, None, f"the ledger could not be read ({e})")
+    hits = [r["id"] for r in rows
+            if _DRAIN_STOP_RE.search(r.get("title") or "")
+            or _DRAIN_STOP_RE.search(r.get("found_during") or "")]
+    if hits:
+        return Criterion(name, False, f"{len(hits)} open: {', '.join(hits)}; target 0")
+    return Criterion(name, True, f"0 of {len(rows)} open {line} fix(es); target 0")
+
+
+def main_check_conclusion(sha: str, *, gh_run=None) -> str:
+    """`ci`'s conclusion on `sha` from GitHub, or raises RuntimeError when unreadable."""
+    proc = (gh_run or gh)(["api", f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs"
+                                  f"?check_name={CI_CHECK_NAME}", "--jq",
+                           "[.check_runs[] | {status, conclusion}]"])
+    runs = _gh_json(proc)
+    if not isinstance(runs, list):
+        raise RuntimeError(f"gh could not read the {CI_CHECK_NAME!r} check on {sha[:12]}")
+    if not runs:
+        raise RuntimeError(f"no {CI_CHECK_NAME!r} check has run on {sha[:12]}")
+    run = runs[0]
+    if run.get("status") != "completed":
+        return str(run.get("status") or "pending")
+    return str(run.get("conclusion") or "")
+
+
+def check_contract_and_guardrails(repo: pathlib.Path, ref: str, *, git_run=None,
+                                  conclusion=main_check_conclusion) -> Criterion:
+    name = "contract check and release guardrails present and green on main"
+    run = git_run or git
+    resolved = run(repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
+    if resolved.returncode != 0 or not (resolved.stdout or "").strip():
+        return Criterion(name, None, f"could not resolve {ref}")
+    sha = resolved.stdout.strip()
+    absent = [p for p in CONTRACT_TESTS
+              if run(repo, "cat-file", "-e", f"{sha}:{p}", check=False).returncode != 0]
+    rules, where = release_rules(repo, sha, git_run=run)
+    if rules is None:
+        return Criterion(name, None, f"release rules unreadable — {where}")
+    off = [r for r in GUARDRAIL_RULES if not rules[r]]
+    wf = run(repo, "show", f"{sha}:{FLEET_WORKFLOW.as_posix()}", check=False)
+    if wf.returncode != 0 or "check-fleet-tag" not in (wf.stdout or ""):
+        absent.append(f"check-fleet-tag in {FLEET_WORKFLOW.as_posix()}")
+    if absent or off:
+        said = [f"missing {', '.join(absent)}"] if absent else []
+        said += [f"off: {', '.join(off)}"] if off else []
+        return Criterion(name, False, f"at {sha[:12]}: " + "; ".join(said))
+    try:
+        verdict = conclusion(sha)
+    except RuntimeError as e:
+        return Criterion(name, None, f"present at {sha[:12]}, but {e}")
+    return Criterion(name, verdict == "success",
+                     f"present at {sha[:12]}; {CI_CHECK_NAME} is {verdict or 'unknown'}")
+
+
+def v1_ready(repo: pathlib.Path, *, ref: str, now: float, log_dir: pathlib.Path = DRAIN_LOG_DIR,
+             named_logs: list[pathlib.Path] | None = None, line: str = V1_LINE,
+             project: str = "", git_run=None, fixes=None,
+             conclusion=main_check_conclusion) -> list[Criterion]:
+    """Every exit criterion, computed fresh from the logs and the ledger as they stand."""
+    paths, why = drain_logs(log_dir, named_logs)
+    return [
+        check_drain_stalls(paths, why, now=now),
+        check_releases(repo, ref, now=now, git_run=git_run),
+        check_line_fixes(line=line, project=project, fixes=fixes),
+        check_contract_and_guardrails(repo, ref, git_run=git_run, conclusion=conclusion),
+    ]
+
+
+def cmd_v1_ready(repo: pathlib.Path, *, ref: str, fetch: bool, now: float, **kw) -> int:
+    run = kw.get("git_run") or git
+    if fetch:
+        fetched = run(repo, "fetch", "--tags", "origin", "main", check=False)
+        if fetched.returncode != 0:
+            print("v1-ready: could not fetch origin — reading the local clone as it stands",
+                  file=sys.stderr)
+    criteria = v1_ready(repo, ref=ref, now=now, **kw)
+    for c in criteria:
+        print(c.line())
+    unmet = [c for c in criteria if c.met is not True]
+    print()
+    if unmet:
+        print(f"not ready: {len(unmet)} of {len(criteria)} criteria unmet")
+        return 1
+    print(f"ready: all {len(criteria)} criteria met")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Stamp / publish a Graphban CalVer cut. Does not apply.")
@@ -1149,6 +1498,15 @@ def main(argv: list[str] | None = None) -> int:
                              help="refuse a fleet-v* tag whose backend changes are in no CalVer")
     p_fleet.add_argument("tag")
     p_fleet.add_argument("--ref", default="HEAD")
+
+    p_v1 = sub.add_parser("v1-ready",
+                          help="print each 1.0 exit criterion as met or unmet, with evidence")
+    p_v1.add_argument("--ref", default="origin/main")
+    p_v1.add_argument("--no-fetch", action="store_true")
+    p_v1.add_argument("--drain-log", action="append", default=[], type=pathlib.Path,
+                      help="read this drain log instead of every one on the machine")
+    p_v1.add_argument("--line", default=V1_LINE)
+    p_v1.add_argument("--project", default="")
 
     p_pub = sub.add_parser("publish",
                            help="pack + GitHub Release for the stamped ref")
@@ -1175,6 +1533,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stamp(repo, args.version or None, today=today)
     if args.cmd == "check-fleet-tag":
         return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
+    if args.cmd == "v1-ready":
+        return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
+                            named_logs=args.drain_log or None, line=args.line,
+                            project=args.project)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,
