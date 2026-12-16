@@ -1127,6 +1127,80 @@ def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.dat
     return 0
 
 
+#: A package release tag: `fleet-v1.2.3` / `cli-v1.2.3` (the release-*.yml triggers).
+PACKAGE_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)$")
+_BREAKING_RE = re.compile(r"^##\s+Breaking\b[^\n]*\n(?P<body>.*?)(?=^#{1,2}\s|\Z)", re.M | re.S)
+
+
+def parse_package_tag(raw: str) -> tuple[str, tuple[int, int, int]] | None:
+    m = PACKAGE_TAG_RE.fullmatch((raw or "").strip())
+    if not m:
+        return None
+    return m.group(1), (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+
+
+def previous_package_tag(repo: pathlib.Path, tag: str, *, git_run=None) -> str | None:
+    """Highest `<package>-v*` tag strictly before `tag`, local or on origin. None: first cut."""
+    parsed = parse_package_tag(tag)
+    if parsed is None:
+        return None
+    package, want = parsed
+    run = git_run or git
+    names = set((run(repo, "tag", "--list", f"{package}-v*", check=False).stdout or "").split())
+    remote = run(repo, "ls-remote", "--tags", "origin", f"{package}-v*", check=False)
+    for line in (remote.stdout or "").splitlines():
+        if "refs/tags/" in line:
+            names.add(line.split("refs/tags/", 1)[1].strip().removesuffix("^{}"))
+    earlier = sorted((p[1], t) for t in names
+                     if (p := parse_package_tag(t)) and p[0] == package and p[1] < want)
+    return earlier[-1][1] if earlier else None
+
+
+def has_breaking_section(notes: str) -> bool:
+    """A `## Breaking` heading with at least one non-blank line before the next heading."""
+    m = _BREAKING_RE.search(notes or "")
+    return bool(m and m.group("body").strip())
+
+
+def check_major_bump(tag: str, previous: str | None, notes: str) -> tuple[bool, str]:
+    """(ok, message). After 1.0, a major bump must say what breaks (GRPH-2524).
+
+    The 0.x → 1.0.0 cut itself is not held to it — it freezes the surface rather than
+    breaking one, and its notes link docs/stability.md instead. Every later major is.
+    """
+    parsed = parse_package_tag(tag)
+    if parsed is None:
+        return False, f"{tag!r} is not a package tag (fleet-vX.Y.Z or cli-vX.Y.Z)"
+    package, want = parsed
+    prev = parse_package_tag(previous or "")
+    if prev is None:
+        return True, f"{tag}: first {package} tag, no major bump to check"
+    old = prev[1]
+    if want[0] <= old[0]:
+        return True, f"{tag}: not a major bump over {previous}"
+    if old[0] < 1:
+        return True, f"{tag}: the 1.0 cut over {previous} — notes link docs/stability.md"
+    if has_breaking_section(notes):
+        return True, f"{tag}: major bump over {previous}, notes carry ## Breaking"
+    return False, (f"{tag} is a major bump over {previous} and its release notes have no "
+                   "`## Breaking` section. Add one listing each breaking change "
+                   "(docs/stability.md says what counts), or release a minor instead")
+
+
+def cmd_check_major_bump(repo: pathlib.Path, tag: str, notes_path: str, *,
+                         git_run=None) -> int:
+    try:
+        notes = sys.stdin.read() if notes_path == "-" else \
+            pathlib.Path(notes_path).read_text(encoding="utf-8")
+    except OSError as e:
+        return _fail(f"could not read release notes {notes_path}: {e}")
+    ok, msg = check_major_bump(tag, previous_package_tag(repo, tag, git_run=git_run), notes)
+    if not ok:
+        return _fail(msg)
+    print(msg)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Stamp / publish a Graphban CalVer cut. Does not apply.")
@@ -1149,6 +1223,11 @@ def main(argv: list[str] | None = None) -> int:
                              help="refuse a fleet-v* tag whose backend changes are in no CalVer")
     p_fleet.add_argument("tag")
     p_fleet.add_argument("--ref", default="HEAD")
+
+    p_major = sub.add_parser("check-major-bump",
+                             help="refuse a post-1.0 major package tag without ## Breaking notes")
+    p_major.add_argument("tag", help="fleet-vX.Y.Z or cli-vX.Y.Z")
+    p_major.add_argument("--notes", required=True, help="release notes file, or - for stdin")
 
     p_pub = sub.add_parser("publish",
                            help="pack + GitHub Release for the stamped ref")
@@ -1175,6 +1254,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stamp(repo, args.version or None, today=today)
     if args.cmd == "check-fleet-tag":
         return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
+    if args.cmd == "check-major-bump":
+        return cmd_check_major_bump(repo, args.tag, args.notes)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,
