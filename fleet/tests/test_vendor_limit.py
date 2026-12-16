@@ -38,6 +38,14 @@ SEAT = Seat(code="WORKER-7F3K", server_url="https://gb.invalid", api_key="gbk_te
 #: than paraphrasing is the point of the field: the operator wants the clock.
 SAID = "You've hit your session limit · resets 12:20pm (America/New_York)"
 
+#: How long `await_registration` may wait for the child to exit. The deadline is
+#: wall-clock from `child.started_at`, and with `sleep` stubbed the loop spins until
+#: the child is gone or this window ends. The `not child.running` branch returns as
+#: soon as the child exits, so a long window does not slow a prompt child. Half a
+#: second is shorter than interpreter start on a loaded Windows runner, and that
+#: deadline raises NeverRegistered before the vendor line is read (GRPH-2567).
+EXIT_WINDOW = 30
+
 
 def _child_that(scripts, tmp_path: Path, log_dir: Path, body: str, adapter="claude"):
     script = tmp_path / "vendor.py"
@@ -80,7 +88,7 @@ def test_a_limit_on_stdout_is_reported_as_the_account_not_the_adapter(
     )
 
     with pytest.raises(VendorLimit) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        await_registration(child, _no_roster, window=EXIT_WINDOW, poll=0.05, sleep=lambda _: None)
 
     said = str(exc.value)
     assert "out of quota" in said
@@ -97,7 +105,7 @@ def test_a_limit_on_stderr_is_found_too(scripts, tmp_path: Path, log_dir: Path):
     )
 
     with pytest.raises(VendorLimit):
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        await_registration(child, _no_roster, window=EXIT_WINDOW, poll=0.05, sleep=lambda _: None)
 
 
 # ---- 2. a distinguishable type ----------------------------------------------------------
@@ -121,7 +129,7 @@ def test_a_real_crash_is_still_reported_as_a_crash(scripts, tmp_path: Path, log_
     )
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        await_registration(child, _no_roster, window=EXIT_WINDOW, poll=0.05, sleep=lambda _: None)
 
     assert not isinstance(exc.value, VendorLimit), "guessed from the word 'limit'"
 
@@ -136,7 +144,7 @@ def test_both_streams_are_printed_when_it_is_a_crash(scripts, tmp_path: Path, lo
     )
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        await_registration(child, _no_roster, window=EXIT_WINDOW, poll=0.05, sleep=lambda _: None)
 
     said = str(exc.value)
     assert "stdout tail:" in said and "a clue nobody could see" in said
@@ -153,7 +161,7 @@ def test_an_adapter_this_package_does_not_know_is_not_a_limit(
     )
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        await_registration(child, _no_roster, window=EXIT_WINDOW, poll=0.05, sleep=lambda _: None)
 
     assert not isinstance(exc.value, VendorLimit)
 
@@ -173,15 +181,22 @@ def test_every_adapter_answers_the_question_and_the_default_is_silence():
 def test_the_error_quotes_the_whole_measured_line(scripts, tmp_path: Path, log_dir: Path):
     """The measured line, reset clause included, is in the message verbatim.
 
+    The child sleeps a second before it prints. That is longer than the half-second
+    window that lost to interpreter start on Windows (GRPH-2567), so this call only
+    raises VendorLimit when the window outlasts the start.
+
     Sabotage: have `account_limit` return only the matched phrase `session limit` and the
-    reset clause disappears from the message."""
+    reset clause disappears from the message. Putting this call's window back to 0.5
+    with the sleep in place raises NeverRegistered before the line is read."""
     child = _child_that(
         scripts, tmp_path, log_dir,
+        "import time\n"
+        "time.sleep(1)\n"
         f"import sys\nprint({SAID!r})\nsys.exit(1)\n",
     )
 
     with pytest.raises(VendorLimit) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        await_registration(child, _no_roster, window=EXIT_WINDOW, poll=0.05, sleep=lambda _: None)
 
     assert SAID in str(exc.value)
 
