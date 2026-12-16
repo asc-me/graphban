@@ -1,0 +1,204 @@
+"""GRPH-2520 — the fleet upgrade and rollback commands in docs/upgrading.md actually work.
+
+**Accept:** a test runs the documented fleet upgrade and rollback commands against a scratch
+uv tool directory and asserts the installed version after each.
+
+The commands are READ FROM THE DOC, not retyped here: a doc that drifts from what works is the
+defect this guards against, and a copy in the test would drift with it (GRPH-984 was exactly
+that — `uv tool upgrade` documented as the way forward while it is a no-op on a pinned
+install).
+
+What gets installed is a stand-in `graphban-fleet` wheel built in the test: the real package's
+name and console script, two versions, no dependencies, served from a PEP 503 index on disk
+(`UV_DEFAULT_INDEX=file://…`). That keeps the test offline and deterministic, and it is uv's
+resolution of the documented specs — `@latest`, `==<version>`, the pin a rollback leaves —
+that is under test, not the contents of the wheel.
+
+An INDEX, not `--no-index --find-links`: measured on uv 0.10.9, `install …@latest` against
+find-links alone answers "Audited 1 package" and leaves the older version installed, so a
+find-links harness would report the documented upgrade as broken when it is not.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+DOC = Path(__file__).resolve().parents[2] / "docs" / "upgrading.md"
+
+OLD = "0.0.1"
+NEW = "0.0.2"
+
+pytestmark = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not on PATH")
+
+
+# --- reading the doc --------------------------------------------------------------------
+
+
+def _section(text: str, heading: str) -> str:
+    """The body under `heading` (any level), up to the next heading of the same or higher level."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#+) (.*)$", line)
+        if m and m.group(2).strip() == heading:
+            level = len(m.group(1))
+            out = []
+            for rest in lines[i + 1:]:
+                n = re.match(r"^(#+) ", rest)
+                if n and len(n.group(1)) <= level:
+                    break
+                out.append(rest)
+            return "\n".join(out)
+    raise AssertionError(f"docs/upgrading.md has no heading {heading!r}")
+
+
+def _commands(section: str) -> list[str]:
+    """Every line of every ```bash block in `section`, in order."""
+    out: list[str] = []
+    for block in re.findall(r"```bash\n(.*?)```", section, flags=re.S):
+        out.extend(line.strip() for line in block.splitlines() if line.strip())
+    return out
+
+
+def _fleet() -> str:
+    return _section(DOC.read_text(encoding="utf-8"), "Fleet (graphban-fleet)")
+
+
+def _installs(heading: str) -> list[str]:
+    cmds = [c for c in _commands(_section(_fleet(), heading)) if c.startswith("uv tool")]
+    assert cmds, f"no `uv tool` command under {heading!r} in docs/upgrading.md"
+    return cmds
+
+
+# --- a stand-in graphban-fleet ----------------------------------------------------------
+
+
+def _record_line(name: str, data: bytes) -> str:
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+    return f"{name},sha256={digest},{len(data)}"
+
+
+def _wheel(dest: Path, version: str) -> Path:
+    """A minimal, valid `graphban-fleet` wheel whose `gbfleet --version` prints `version`."""
+    dist = f"graphban_fleet-{version}.dist-info"
+    files = {
+        "gbfleet_standin/__init__.py": (
+            "import sys\n"
+            "def main():\n"
+            f"    print('gbfleet {version}')\n"
+            "    return 0\n"
+        ).encode(),
+        f"{dist}/METADATA": (
+            "Metadata-Version: 2.1\n"
+            "Name: graphban-fleet\n"
+            f"Version: {version}\n"
+        ).encode(),
+        f"{dist}/WHEEL": (
+            "Wheel-Version: 1.0\n"
+            "Generator: test_upgrading_doc\n"
+            "Root-Is-Purelib: true\n"
+            "Tag: py3-none-any\n"
+        ).encode(),
+        f"{dist}/entry_points.txt": b"[console_scripts]\ngbfleet = gbfleet_standin:main\n",
+    }
+    record = [_record_line(n, d) for n, d in files.items()] + [f"{dist}/RECORD,,"]
+    files[f"{dist}/RECORD"] = ("\n".join(record) + "\n").encode()
+    path = dest / f"graphban_fleet-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return path
+
+
+@pytest.fixture
+def scratch(tmp_path: Path):
+    """An environment in which `uv tool` touches only tmp_path: its tools, its bin directory,
+    its cache, and an index with nothing in it but the two stand-in releases."""
+    project = tmp_path / "simple" / "graphban-fleet"
+    project.mkdir(parents=True)
+    names = [_wheel(project, v).name for v in (OLD, NEW)]
+    links = "".join(f'<a href="{n}">{n}</a>\n' for n in names)
+    (project / "index.html").write_text(f"<html><body>\n{links}</body></html>\n")
+    env = dict(os.environ)
+    for key in [k for k in env if k.startswith("UV_")]:
+        del env[key]
+    env.update({
+        "UV_TOOL_DIR": str(tmp_path / "tools"),
+        "UV_TOOL_BIN_DIR": str(tmp_path / "bin"),
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_DEFAULT_INDEX": (tmp_path / "simple").as_uri(),
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON": sys.executable,
+        "UV_PYTHON_DOWNLOADS": "never",
+    })
+    return env
+
+
+def _run(argv: list[str], env: dict) -> subprocess.CompletedProcess:
+    proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, f"{argv} exited {proc.returncode}:\n{proc.stdout}\n{proc.stderr}"
+    return proc
+
+
+def _doc_command(line: str, env: dict, *, version: str = "") -> None:
+    if "<version>" in line:
+        assert version, f"{line!r} needs a version and none was given"
+        line = line.replace("<version>", version)
+    argv = shlex.split(line)
+    argv[0] = shutil.which(argv[0]) or argv[0]
+    _run(argv, env)
+
+
+def _installed_version(env: dict) -> str:
+    """What `gbfleet --version` says, run from the scratch tool bin directory."""
+    exe = shutil.which("gbfleet", path=env["UV_TOOL_BIN_DIR"])
+    assert exe, f"no gbfleet in {env['UV_TOOL_BIN_DIR']}"
+    out = _run([exe, "--version"], env).stdout.strip()
+    m = re.fullmatch(r"gbfleet (\S+)", out)
+    assert m, out
+    return m.group(1)
+
+
+# --- the tests --------------------------------------------------------------------------
+
+
+def test_the_doc_names_the_commands_this_test_runs():
+    """The upgrade is `install …@latest` and the rollback pins with `==<version>` — not
+    `uv tool upgrade`, which is the no-op on a pinned install (GRPH-984)."""
+    assert _installs("Upgrade") == ["uv tool install graphban-fleet@latest"]
+    assert _installs("Roll back to a pinned version") == [
+        'uv tool install "graphban-fleet==<version>"']
+    assert not any(c.startswith("uv tool upgrade") for c in _commands(_fleet()))
+
+
+def test_documented_upgrade_then_rollback_then_upgrade(scratch):
+    """Install the older release, then run the doc's commands in the order an operator would
+    and read the installed version after each."""
+    _run([shutil.which("uv"), "tool", "install", f"graphban-fleet=={OLD}"], scratch)
+    assert _installed_version(scratch) == OLD
+
+    for cmd in _installs("Upgrade"):
+        _doc_command(cmd, scratch)
+    assert _installed_version(scratch) == NEW
+
+    for cmd in _installs("Roll back to a pinned version"):
+        _doc_command(cmd, scratch, version=OLD)
+    assert _installed_version(scratch) == OLD
+
+    # The doc's claim about the pin a rollback leaves: `uv tool upgrade` does not move it…
+    _run([shutil.which("uv"), "tool", "upgrade", "graphban-fleet"], scratch)
+    assert _installed_version(scratch) == OLD
+
+    # …and the documented upgrade does.
+    for cmd in _installs("Upgrade"):
+        _doc_command(cmd, scratch)
+    assert _installed_version(scratch) == NEW
