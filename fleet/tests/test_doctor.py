@@ -782,7 +782,8 @@ def _host_report(fn, *a):
 def test_setup_executable_missing_fails_and_never_runs(tmp_path, monkeypatch):
     marker = tmp_path / "ran"
     (tmp_path / ".gbagent.toml").write_text(
-        f'[setup]\ncommands = ["nosuchexe-xyz install", ["touch", "{marker}"]]\n')
+        # a TOML literal string: a Windows path's backslashes are not escapes in it
+        f"[setup]\ncommands = [\"nosuchexe-xyz install\", [\"touch\", '{marker}']]\n")
     r = _host_report(doctor.check_setup_executables, tmp_path)
     assert [f.status for f in r.findings] == [FAIL]
     assert "nosuchexe-xyz" in r.findings[0].detail
