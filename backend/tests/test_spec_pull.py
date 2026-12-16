@@ -835,3 +835,69 @@ def test_a_pull_is_protocol_2_only_with_the_marker_and_protocol_2_in_the_body(
     assert "failed" not in pulled
     assert db.get(SpecPublish, prd["id"]).not_on_console_at is None
     assert len(_held_posts(fake)) == posts
+
+
+def test_a_relinked_box_pushes_on_the_consoles_version_and_is_not_renumbered(
+        client, auth, db, monkeypatch):
+    """Contract section 11. Unlink keeps the id and the console's protocol-2 version.
+    A relink pushes on that hash, so the console accepts it and does not renumber it.
+    A spec the box holds no console version of goes out with no parent and can be renumbered.
+
+    The held hash has to be one the console assigned. After a pull it is ``cv_…``, and
+    ``SpecPublish.base_hash`` is the protocol-1 hash of the body. Pushing the body hash
+    is ``unknown_parent``."""
+    import json
+
+    from app.models import Prd, SpecPublish, SyncProject
+    from app.services import project_sync_lifecycle as lifecycle
+
+    fake, p, prd = _p2_console(client, auth, db, monkeypatch, name="Relink Hold")
+    assert _publish(db)["published"] == [prd["id"]]
+    served = fake.specs.console_edit(
+        "cp_2531", prd["id"], body="## Problem\nconsole text\n")
+    assert _pull2(db)["replaced"] == [prd["id"]]
+    db.expire_all()
+    body_hash = prd_svc.body_hash(db.get(Prd, prd["id"]).body)
+    assert served.startswith("cv_") and served != body_hash
+    assert lifecycle.held_parent_hash(db, prd["id"]) == served
+    assert db.get(SpecPublish, prd["id"]).base_hash == body_hash
+
+    monkeypatch.setattr(code_sync, "link_status", _real_link_status)
+    monkeypatch.setattr(code_sync, "is_box_admin", lambda _db, _u: True)
+    assert client.delete("/api/sync/link", headers=auth).status_code == 200
+
+    db.expire_all()
+    assert prd_svc.get_prd(db, prd["id"]) is not None  # the id was not re-allocated
+    assert lifecycle.held_parent_hash(db, prd["id"]) == served
+    sent = len(fake.specs.bodies)
+    quiet = _publish(db)
+    assert quiet["reason"] == "not linked" and quiet["published"] == []
+    assert len(fake.specs.bodies) == sent  # nothing is pushed while unlinked
+
+    code_sync.set_link(db, cloud_url=URL, api_key=_TOKEN_2531, org="Acme")
+    db.add(SyncProject(local_project_id=p["id"], cloud_project_id="cp_2531"))
+    db.commit()
+    _edit_locally(db, prd["id"], "\nbox, after relink\n")
+    out = _publish(db)
+    assert out["published"] == [prd["id"]] and "failed" not in out and "refused" not in out
+    latest = fake.specs.spec("cp_2531", prd["id"]).latest
+    assert latest.parent_hash == served and "box, after relink" in latest.body
+    assert fake.specs.renumberings == []
+    wire = json.loads(fake.specs.bodies[-1])
+    assert wire["parent_hash"] == served and wire["prd_id"] == prd["id"]
+    db.expire_all()
+    assert lifecycle.held_parent_hash(db, prd["id"]) == latest.base_hash
+
+    # No console version held: the push names no parent, and the console may renumber it.
+    db.delete(db.get(SpecPublish, prd["id"]))
+    db.commit()
+    assert lifecycle.held_parent_hash(db, prd["id"]) is None
+    _edit_locally(db, prd["id"], "\nno parent\n")
+    forgotten = _publish(db)
+    assert forgotten["published"] == []
+    assert forgotten["failed"][0]["renumbered_to"] not in (None, prd["id"])
+    bare = json.loads(fake.specs.bodies[-1])
+    assert "parent_hash" not in bare
+    assert fake.specs.renumberings[-1]["was"] == prd["id"]
+    assert fake.specs.renumberings[-1]["doc_id"] != prd["id"]
+    assert prd_svc.get_prd(db, prd["id"]) is not None

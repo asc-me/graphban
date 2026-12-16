@@ -709,10 +709,10 @@ def test_migrating_a_prd_service_into_a_shared_drain_against_the_one_drain_rule(
     assert [s.key for s in view.scopes] == [P1, P2]
 
 
-def test_an_old_unit_left_installed_after_the_move_says_so_and_takes_nothing_back():
-    """The step people skip. The old `--prd` unit starts again after its PRD moved: it must
-    not pull the scope back into its own record (the shared drain would lose it), must not
-    spam a refused `add_to_drain`, and must say that two supervisors now drain the PRD.
+def test_a_unit_whose_scope_is_in_another_record_names_it_and_takes_nothing_back():
+    """An old `--prd` unit after its PRD moved, or a second host's new unit (GRPH-2556): it
+    must not pull the scope back into its own record (the other drain would lose it), must
+    not spam a refused `add_to_drain`, and must name the record and how to join it.
 
     Sabotage: drop the foreign-drain branch in `ensure_scope_record`; the unit calls
     `add_to_drain` every start and reports only the server's refusal.
@@ -721,8 +721,30 @@ def test_an_old_unit_left_installed_after_the_move_says_so_and_takes_nothing_bac
     before = len(ledger.calls)
     note = until.ensure_scope_record(ledger, prd=P2, name="drain-p2")
     assert ledger.tools("add_to_drain") == [] and ledger.holder(P2) == "main"
-    assert "'main'" in note and "uninstall this unit" in note and "--drain main" in note
+    assert "'main'" in note and "--drain main" in note and "joins" in note
+    assert "still drains" in note
     assert len(ledger.calls) > before  # it did look
+
+
+def test_a_second_hosts_new_line_unit_is_not_told_to_uninstall_itself():
+    """GRPH-2556: on the second host, `grph-l1` starts while the line is already recorded as
+    drain `drain` by the first host. The sentence names `drain` and `--drain drain`, and never
+    tells the operator to uninstall the unit they just installed.
+
+    Sabotage: restore "uninstall this unit" in the foreign-drain sentence; this fails.
+    """
+    ledger = Ledger([_scope(P1)], name="drain")
+    note = until.ensure_scope_record(ledger, prd=P1, name="grph-l1")
+    assert "uninstall" not in note.lower()
+    assert "'drain'" in note and "`until --drain drain`" in note
+    assert ledger.tools("add_to_drain") == [] and ledger.holder(P1) == "drain"
+
+
+def test_a_unit_named_as_its_record_does_not_print_the_join_or_uninstall_sentence():
+    ledger = Ledger([_scope(P1)], name="drain")
+    note = until.ensure_scope_record(ledger, prd=P1, name="drain")
+    assert note == f"{P1} is recorded as drain 'drain'"
+    assert "uninstall" not in note and "--drain" not in note
 
 
 def test_an_old_unit_that_starts_between_the_two_calls_takes_the_scope_back():

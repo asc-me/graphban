@@ -279,6 +279,135 @@ def test_a_transient_pr_failure_still_waits(monkeypatch):
     assert [name for name, _fields in events] == ["review_waits_on_pr"]
 
 
+def _bare_origin(git_repo: Path, tmp_path: Path) -> Path:
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    _git(git_repo, "remote", "add", "origin", str(bare))
+    _git(git_repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    return bare
+
+
+def _ahead_on_remote(git_repo: Path, branch: str) -> str:
+    """One commit on `branch`, pushed, then the local branch put back on main.
+
+    Returns the remote head. The local ref of the same name is main.
+    """
+    _git(git_repo, "checkout", "-q", "-b", branch)
+    (git_repo / "work.txt").write_text("work\n", encoding="utf-8")
+    _git(git_repo, "add", "work.txt")
+    _git(git_repo, "commit", "-qm", "work")
+    head = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    _git(git_repo, "checkout", "-q", "main")
+    _git(git_repo, "branch", "-f", branch, "main")
+    return head
+
+
+def test_a_stale_local_branch_is_not_bounced_when_the_remote_is_ahead(
+        git_repo, tmp_path):
+    """GRPH-2566. This clone's branch sits on main and does not even have the
+    remote commit. The remote's branch of the same name is ahead. No bounce.
+
+    Sabotage: drop the `_remote_is_ahead` check in `_empty_branch_reason` so the
+    local count is the only one. This sends a bounce.
+    """
+    bare = _bare_origin(git_repo, tmp_path)
+    remote_head = _ahead_on_remote(git_repo, "gb/line-79")
+    clone = tmp_path / "drain"
+    subprocess.run(
+        ["git", "clone", "-q", "--no-local", "--single-branch", "--branch", "main",
+         str(bare), str(clone)],
+        check=True,
+    )
+    _git(clone, "branch", "gb/line-79", "main")
+    local = _git(clone, "rev-parse", "gb/line-79")
+    assert local != remote_head
+    assert int(_git(clone, "rev-list", "--count", "main..gb/line-79")) == 0
+    missing = subprocess.run(
+        ["git", "cat-file", "-t", remote_head], cwd=clone, capture_output=True, text=True,
+    )
+    assert missing.returncode != 0, "the drain clone already had the remote commit"
+    row = {"id": "GRPH-2561", "branch": "gb/line-79", "evidence": []}
+    planner = _Recorder()
+    kept = until._release_empty_branches(planner, [row], clone, "main", "GRPH-P1")
+    assert kept == [row]
+    assert planner.calls == []
+    assert until._empty_branch_reason(row, clone, "main") == ""
+    assert _git(clone, "rev-parse", "gb/line-79") == local
+
+
+def test_a_remote_head_already_in_the_base_is_still_empty(git_repo, tmp_path):
+    """A different remote commit that main already contains is still nothing to review."""
+    _bare_origin(git_repo, tmp_path)
+    _git(git_repo, "checkout", "-q", "-b", "gb/old")
+    (git_repo / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(git_repo, "add", "old.txt")
+    _git(git_repo, "commit", "-qm", "old")
+    _git(git_repo, "push", "-q", "origin", "HEAD:refs/heads/gb/old")
+    _git(git_repo, "checkout", "-q", "main")
+    _git(git_repo, "merge", "-q", "--no-ff", "-m", "merge", "gb/old")
+    (git_repo / "later.txt").write_text("later\n", encoding="utf-8")
+    _git(git_repo, "add", "later.txt")
+    _git(git_repo, "commit", "-qm", "later")
+    _git(git_repo, "branch", "-f", "gb/old", "main")
+    assert int(_git(git_repo, "rev-list", "--count", "main..gb/old")) == 0
+    row = {"id": "GRPH-4", "branch": "gb/old", "evidence": []}
+    planner = _Recorder()
+    kept = until._release_empty_branches(planner, [row], git_repo, "main", "GRPH-P1")
+    assert kept == []
+    assert planner.calls and planner.calls[0][0] == "bounce"
+    assert "no commits" in planner.calls[0][1]["reason"]
+
+
+def test_an_unaskable_remote_does_not_bounce_an_empty_local_branch(git_repo, tmp_path):
+    """A remote that does not answer is not 'the local ref is empty'."""
+    _git(git_repo, "remote", "add", "origin", str(tmp_path / "missing.git"))
+    _git(git_repo, "branch", "gb/empty")
+    row = {"id": "GRPH-5", "branch": "gb/empty", "evidence": []}
+    planner = _Recorder()
+    kept = until._release_empty_branches(planner, [row], git_repo, "main", "GRPH-P1")
+    assert kept == [row]
+    assert planner.calls == []
+    assert until._empty_branch_reason(row, git_repo, "main") == ""
+
+
+def test_a_recorded_head_that_is_not_the_local_tip_is_not_bounced(git_repo):
+    """`gbfleet: head is <sha>` has no commit field. A sha that is not the local
+    tip is not bounced on the local ref alone.
+
+    Sabotage: drop the `_head_note_disagrees` check in `_empty_branch_reason`.
+    This reports no commits.
+    """
+    _git(git_repo, "checkout", "-q", "-b", "gb/noted")
+    (git_repo / "noted.txt").write_text("noted\n", encoding="utf-8")
+    _git(git_repo, "add", "noted.txt")
+    _git(git_repo, "commit", "-qm", "noted")
+    head = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "checkout", "-q", "main")
+    _git(git_repo, "branch", "-f", "gb/noted", "main")
+    assert _git(git_repo, "rev-parse", "gb/noted") != head
+    note = (f"gbfleet: build outcome: committed — the child committed its work onto "
+            f"`gb/noted` `{head[:12]}`; gbfleet: head is {head}")
+    row = {"id": "GRPH-2561", "branch": "gb/noted",
+           "evidence": [{"kind": "note", "detail": note}]}
+    planner = _Recorder()
+    kept = until._release_empty_branches(planner, [row], git_repo, "main", "GRPH-P1")
+    assert kept == [row]
+    assert planner.calls == []
+    assert until._empty_branch_reason(row, git_repo, "main") == ""
+
+
+def test_a_recorded_head_that_is_the_local_tip_stays_empty(git_repo):
+    """The note agreeing with the empty local tip does not hold the row."""
+    _git(git_repo, "branch", "gb/empty")
+    tip = _git(git_repo, "rev-parse", "gb/empty")
+    note = (f"gbfleet: build outcome: nothing — `gb/empty` carries no commit beyond "
+            f"its base and the tree held no work; gbfleet: head is {tip}")
+    row = {"id": "GRPH-6", "branch": "gb/empty",
+           "evidence": [{"kind": "note", "detail": note}]}
+    assert "no commits" in until._empty_branch_reason(row, git_repo, "main")
+
+
 def test_a_held_line_item_with_acceptance_is_reported_held_by():
     """Out of the pool only because GRPH-1377 holds the area: held_by, not missing."""
     class _P:
