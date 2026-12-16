@@ -254,6 +254,40 @@ def test_a_blank_version_sends_no_version_key(client, auth, db, console, blank):
     assert "version" not in console.mine()[0][1]
 
 
+_TOKEN_2535 = "gb_sync_PINNED_KEY_2535"
+_OTHER_2535 = "gb_sync_PINNED_KEY_2535B"
+_CLOUD_2535 = "cp_2535"
+_DOC_2535 = "OX-P3"
+
+
+def _linked_box(client, auth, db, monkeypatch, name="Queue One"):
+    """A protocol 2 console and one linked project with the specs flag on."""
+    from app.models import SyncProject
+    from tests.project_sync_fake import FakeConsole
+
+    fake = FakeConsole()
+    fake.features["specs"] = True
+    fake.add_deployment(_TOKEN_2535, engineer="eng-q", label="box-q")
+    fake.add_deployment(_OTHER_2535, engineer="eng-o", label="box-o")
+    fake.specs.reach(_CLOUD_2535, _TOKEN_2535, _OTHER_2535)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(code_sync, "link_status", lambda _db: {"linked": True})
+    p = client.post("/api/projects", headers=auth, json={"name": name}).json()
+    _flag(client, auth, p["id"], True)
+    db.add(SyncProject(local_project_id=p["id"], cloud_project_id=_CLOUD_2535))
+    db.commit()
+    for other in client.get("/api/projects", headers=auth).json():
+        if other["id"] == p["id"]:
+            continue
+        client.put(f"/api/projects/{other['id']}/publish-to-org", headers=auth,
+                   json={"specs": False})
+        db.add(SyncProject(local_project_id=other["id"],
+                           cloud_project_id=f"cp_seed_{other['id']}"))
+        fake.specs.reach(f"cp_seed_{other['id']}", _TOKEN_2535)
+    db.commit()
+    return fake, p
+
+
 def test_a_version_change_alone_does_not_resend(client, auth, db, console):
     _, prd = _setup(client, auth)
     _sync(db)
@@ -266,6 +300,145 @@ def test_a_version_change_alone_does_not_resend(client, auth, db, console):
     db.commit()
     _sync(db)
     assert console.mine() == []
+
+
+def test_an_unreachable_console_keeps_the_local_change_and_the_next_sync_pushes_it(
+        client, auth, db, console, monkeypatch):
+    """A local edit made while the console is down stays, queued with its base_hash, and
+    is pushed once the console answers. Nothing is discarded."""
+    from app.models import SyncOutbox
+
+    p, prd = _setup(client, auth)
+    _flag(client, auth, p["id"], True)
+    assert prd["id"] in _sync(db)["published"]
+    row = db.get(Prd, prd["id"])
+    row.body = (row.body or "") + "\n\n## Later\nkept\n"
+    db.commit()
+    wanted = prd_svc.body_hash(row.body)
+    real = spec_publish.httpx.post
+
+    def down(url, json=None, headers=None, timeout=None):
+        if isinstance(json, dict) and json.get("prd_id") == prd["id"]:
+            raise spec_publish.httpx.ConnectError("down")
+        return real(url, json=json, headers=headers, timeout=timeout)
+
+    monkeypatch.setattr(spec_publish.httpx, "post", down)
+    out = _sync(db)
+    assert any(f["prd_id"] == prd["id"] and f.get("error") == "ConnectError"
+               for f in out["failed"])
+    assert "kept" in (db.get(Prd, prd["id"]).body or "")
+    queued = db.get(SyncOutbox, (p["id"], "spec", prd["id"]))
+    assert queued is not None and queued.hash == wanted
+    monkeypatch.setattr(spec_publish.httpx, "post", real)
+    console.clear()
+    out = _sync(db)
+    assert prd["id"] in out["published"]
+    assert "failed" not in out
+    assert db.get(SyncOutbox, (p["id"], "spec", prd["id"])) is None
+    sent = console.mine()
+    assert len(sent) == 1 and "kept" in sent[0][1]["body_markdown"]
+
+
+def test_a_linked_box_that_did_not_create_a_prd_pushes_its_edit(
+        client, auth, db, monkeypatch):
+    """The PRD was written on another deployment. This box edits the pulled copy, keeps
+    that edit when the console is unreachable, and the next sync lands it."""
+    import httpx
+
+    from app.models import Prd, RemoteSpec, SyncOutbox
+    from app.services import spec_pull
+
+    fake, project = _linked_box(client, auth, db, monkeypatch)
+    created = httpx.post(
+        f"{URL}/api/sync/specs",
+        headers=spec_publish.spec_headers(_OTHER_2535, _CLOUD_2535),
+        json={"doc_id": _DOC_2535, "kind": "prd", "format": "markdown",
+              "base_hash": "c" * 32, "parent_hash": None, "body": "written elsewhere",
+              "title": "From elsewhere", "grill_state": "unknown"})
+    assert created.status_code == 200, created.text
+    parent = created.json()["base_hash"]
+    pulled = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert _DOC_2535 in pulled["remote"]
+    assert db.get(Prd, _DOC_2535) is None
+    edited = "written elsewhere\n\nedited here\n"
+    queued_edit = spec_publish.edit_pulled_prd(db, _DOC_2535, edited)
+    assert queued_edit["parent_hash"] == parent
+    real = spec_publish.httpx.post
+
+    def down(url, json=None, headers=None, timeout=None):
+        if isinstance(json, dict) and json.get("prd_id") == _DOC_2535:
+            raise spec_publish.httpx.ConnectError("down")
+        return real(url, json=json, headers=headers, timeout=timeout)
+
+    monkeypatch.setattr(spec_publish.httpx, "post", down)
+    refused = spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert any(f["prd_id"] == _DOC_2535 and f.get("error") == "ConnectError"
+               for f in refused["failed"])
+    assert db.get(RemoteSpec, _DOC_2535).body == edited
+    queued = db.get(SyncOutbox, (project["id"], "spec", _DOC_2535))
+    assert queued is not None and queued.hash == queued_edit["base_hash"]
+    again = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert "error" not in again
+    assert db.get(RemoteSpec, _DOC_2535).body == edited  # the pull did not discard it
+    monkeypatch.setattr(spec_publish.httpx, "post", real)
+    landed = spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert _DOC_2535 in landed["published"]
+    assert db.get(SyncOutbox, (project["id"], "spec", _DOC_2535)) is None
+    spec = fake.specs.spec(_CLOUD_2535, _DOC_2535)
+    assert spec.latest.body == edited and spec.latest.parent_hash == parent
+
+
+def test_a_purged_pulled_prd_with_a_queued_edit_is_marked_and_not_pushed_again(
+        client, auth, db, monkeypatch):
+    """The console purged a pulled PRD this box has edited. The edit stays on the row,
+    and a protocol 2 pull marks it not on the console so the next publish does not
+    push it again or keep failing to read a version the console no longer holds."""
+    import httpx
+
+    from app.models import RemoteSpec, SyncOutbox
+    from app.services import spec_pull
+
+    fake, project = _linked_box(client, auth, db, monkeypatch, name="Queue Purged")
+    created = httpx.post(
+        f"{URL}/api/sync/specs",
+        headers=spec_publish.spec_headers(_OTHER_2535, _CLOUD_2535),
+        json={"doc_id": _DOC_2535, "kind": "prd", "format": "markdown",
+              "base_hash": "c" * 32, "parent_hash": None, "body": "written elsewhere",
+              "title": "From elsewhere", "grill_state": "unknown"})
+    assert created.status_code == 200, created.text
+    pulled = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert _DOC_2535 in pulled["remote"]
+    edited = "written elsewhere\n\nedited here\n"
+    spec_publish.edit_pulled_prd(db, _DOC_2535, edited)
+    fake.specs.console_purge(_CLOUD_2535, _DOC_2535)
+    posts = len(fake.specs.bodies)
+
+    # Publish runs before the pull, so the first push still cannot read the version.
+    first = spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert any(f.get("prd_id") == _DOC_2535 and f.get("error") == "version unreadable"
+               for f in first["failed"])
+    assert len(fake.specs.bodies) == posts
+
+    marked = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    db.expire_all()
+    row = db.get(RemoteSpec, _DOC_2535)
+    assert row is not None and row.body == edited and row.not_on_console_at is not None
+    assert spec_pull.not_on_console(db, project["id"]) == [_DOC_2535]
+    assert marked["not_on_console"] == [_DOC_2535]
+    assert db.get(SyncOutbox, (project["id"], "spec", _DOC_2535)) is not None
+
+    # The edit is kept and is not pushed again. The person has already been told.
+    again_pub = spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert "failed" not in again_pub and _DOC_2535 not in again_pub["published"]
+    assert len(fake.specs.bodies) == posts
+    again_pull = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    db.expire_all()
+    row = db.get(RemoteSpec, _DOC_2535)
+    assert row.body == edited and row.not_on_console_at is not None
+    assert spec_pull.not_on_console(db, project["id"]) == [_DOC_2535]
+    assert again_pull["not_on_console"] == [_DOC_2535]
+    assert db.get(SyncOutbox, (project["id"], "spec", _DOC_2535)) is not None
+    assert fake.specs.spec(_CLOUD_2535, _DOC_2535) is None
 
 
 def test_an_unknown_parent_without_the_protocol_marker_is_still_retried(
@@ -658,3 +831,96 @@ def test_a_reapply_that_adds_a_section_during_rebaseline_is_not_pushed(
     assert db.get(Prd, prd["id"]).body == local
     assert fake.specs.spec("cp_2533", prd["id"]).latest.body == console_body
     assert len(fake.specs.bodies) == before + 1
+
+
+# ---- GRPH-2534: match a section by the heading it had in the base version ----------
+
+
+def test_heading_text_changes_match_the_base_section_they_came_from():
+    """A heading's text is the section it had in the base, not a new section.
+
+    Renaming two different base sections, even to the same new text, merges, in base
+    order. Renaming one base section on both sides asks, and the label is that base
+    heading, not either of the new ones.
+    """
+    base = "## Problem\nold problem\n\n## Goals\nship it\n"
+    merged, shared = spec_publish.merge_headings(
+        base,
+        "## Notes\nold problem\n\n## Goals\nship it\n",
+        "## Problem\nold problem\n\n## Notes\nship it\n",
+    )
+    assert shared == []
+    assert merged == "## Notes\nold problem\n\n## Notes\nship it\n"
+
+    merged, shared = spec_publish.merge_headings(
+        base,
+        "## Problems\nold problem\n\n## Goals\nship it\n",
+        "## Problem\nold problem\n\n## Objectives\nship it\n",
+    )
+    assert shared == []
+    assert merged == "## Problems\nold problem\n\n## Objectives\nship it\n"
+
+    merged, shared = spec_publish.merge_headings(
+        base,
+        "## Problem\nold problem\n\n## Goalz\nship it\n",
+        "## Problem\nold problem\n\n## Goals!\nship it\n",
+    )
+    assert merged is None and shared == ["## Goals"]
+
+
+def test_a_one_character_heading_change_on_both_sides_asks():
+    """Capitalization or a trailing space, on both sides and with the body untouched,
+    is a change to that base section. A person is asked; the new spellings are not."""
+    base = "## Goals\nship it\n"
+    merged, shared = spec_publish.merge_headings(
+        base, "## goals\nship it\n", "## GOALS\nship it\n")
+    assert merged is None and shared == ["## Goals"]
+    merged, shared = spec_publish.merge_headings(
+        base, "## Goals \nship it\n", "##  Goals\nship it\n")
+    assert merged is None and shared == ["## Goals"]
+
+
+def test_a_heading_rename_merges_with_a_different_sections_edit(
+        client, auth, db, monkeypatch):
+    """The box renamed Goals and the console edited Problem. Those are different base
+    sections, so the box reapplies, pushes the console's version as parent, and drops
+    neither side. The folded body is a version."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    assert _publish_2533(db)["published"] == [prd["id"]]
+    current = fake.specs.console_edit(
+        "cp_2533", prd["id"], body="## Problem\nconsole problem\n\n## Goals\nold goals\n")
+    local = "## Problem\nold problem\n\n## Goalz\nold goals\n"
+    _set_body(db, prd["id"], local)
+
+    out = _publish_2533(db)
+    assert out["published"] == [prd["id"]] and "behind" not in out
+    merged = "## Problem\nconsole problem\n\n## Goalz\nold goals\n"
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == merged
+    latest = fake.specs.spec("cp_2533", prd["id"]).latest
+    assert latest.body == merged and latest.parent_hash == current
+    assert f"Reapplied onto console {current}." in _notes(db, prd["id"])
+
+
+def test_renames_of_different_base_sections_publish_even_with_the_same_new_text(
+        client, auth, db, monkeypatch):
+    """Problem renamed to Notes on the box, Goals renamed to Notes on the console.
+    Those are two base sections, so the new heading string is not a conflict. The
+    push keeps both bodies, in base order, and overwrites neither side's text."""
+    fake, prd = _p2_publish(client, auth, db, monkeypatch)
+    assert _publish_2533(db)["published"] == [prd["id"]]
+    current = fake.specs.console_edit(
+        "cp_2533", prd["id"],
+        body="## Problem\nold problem\n\n## Notes\nold goals\n")
+    local = "## Notes\nold problem\n\n## Goals\nold goals\n"
+    _set_body(db, prd["id"], local)
+    before = len(fake.specs.bodies)
+
+    out = _publish_2533(db)
+    assert out["published"] == [prd["id"]] and "behind" not in out
+    merged = "## Notes\nold problem\n\n## Notes\nold goals\n"
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == merged
+    latest = fake.specs.spec("cp_2533", prd["id"]).latest
+    assert latest.body == merged and latest.parent_hash == current
+    assert len(fake.specs.bodies) == before + 2  # the stale push, then the reapply

@@ -278,6 +278,20 @@ def test_due_honours_debounce_max_delay_and_priority(db):
         "GRPH-1", "GRPH-S", "GRPH-P9", "GRPH-E2", "GRPH-E", "GRPH-H"]
 
 
+def test_a_queued_spec_stays_out_of_the_replica_flush(db):
+    """A spec row shares the outbox table and is not a replica entity. `due` is what the
+    entity flush drains, and that flush raises on a type it does not know. `publish_specs`
+    drains the spec row itself."""
+    _mapping(db)
+    outbox.queue_spec(db, project_id="core", doc_id="OX-P3", base_hash="abc", now=T0)
+    outbox.capture(
+        db, project_id="core", entity_type="item", entity_id="GRPH-1",
+        change_class=outbox.CHANGE_EDIT, now=T0)
+    db.commit()
+    assert outbox.queued_spec(db, "core", "OX-P3") is not None
+    assert [r.entity_type for r in outbox.due(db, T0 + timedelta(seconds=60))] == ["item"]
+
+
 def test_capture_does_not_clear_a_parked_reason(db):
     _mapping(db)
     row = outbox.capture(
