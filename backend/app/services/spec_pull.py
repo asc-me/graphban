@@ -77,6 +77,25 @@ def list_remote(db: Session, project_id: str) -> list[dict]:
              "read_only": True} for r in rows]
 
 
+class BoardReadOnly(ValueError):
+    """A board is a pulled copy of the console's; it cannot be edited or pushed from the box."""
+
+
+def refuse_board_edit(kind: str, doc_id: str = "") -> None:
+    """Raise BoardReadOnly for a board; boards are read-only on the box (GRPH-P129)."""
+    if kind == "board":
+        raise BoardReadOnly(f"{doc_id or 'a board'} is a board pulled from the console. "
+                            "Boards are read-only on the box; edit it in the console.")
+
+
+def board_replaced(held_hash: str | None, row: dict) -> bool:
+    """Whether a pulled board row replaces the box's copy: its `latest.base_hash` differs
+    from the one held (contract section 7). The box never pushes a board, so it holds no
+    parent_hash of its own for one and sends none."""
+    served, _ = _served_version(row)
+    return served != (held_hash or "")
+
+
 def _apply_revision(db: Session, rev: dict) -> dict:
     from app.services import prds as prd_svc
 
