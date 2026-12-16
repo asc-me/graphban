@@ -58,11 +58,13 @@ answer was lost is safe to send again.
 
 On `409 stale_base_hash` (GRPH-2533, contract sections 4 and 6) the box reads the parent
 version and the console's newer version with `GET /api/sync/specs/version` — the parent is
-not held locally, only its hash — and compares `## ` headings as exact strings. Headings
-the two sides changed that do not overlap are reapplied onto the console's version and
-pushed again with `parent_hash` set to `current_hash`. The same heading on both sides is
-not merged: the local PRD stays, the console stays, and the result names that spec `behind`
-with the console's newer version and the headings both sides changed. A merged body that
+not held locally, only its hash — and compares `## ` headings as exact strings. A section
+is the heading it had in that parent (GRPH-2534): a change to the heading text, even one
+character, is a change to that section, as is a new body, a removal, or an added heading.
+Sections both sides changed ask a person. Changes that do not overlap are reapplied onto
+the console's version and pushed again with `parent_hash` set to `current_hash`. The local
+PRD stays, the console stays, and the result names that spec `behind` with the console's
+newer version and the base headings both sides changed. A merged body that
 `update_prd` would refuse — the PRD is approved or closed, or the merge would add a
 section during a rebaseline — is not pushed. That check runs before the POST. Once the
 console accepts the reapply, the body is stored through `update_prd` and a version note
@@ -290,59 +292,128 @@ def _heading_label(key: str) -> str:
     return "##" + key
 
 
-def _occurrences(sections: list[tuple[str, str]]) -> list[tuple[str, int, str]]:
-    seen: dict[str, int] = {}
-    out: list[tuple[str, int, str]] = []
-    for key, content in sections:
-        index = seen.get(key, 0)
-        seen[key] = index + 1
-        out.append((key, index, content))
-    return out
+def _align_to_base(base: list[tuple[str, str]], edit: list[tuple[str, str]]
+                   ) -> tuple[list[int | None], list[int | None]]:
+    """Pair each edited section with the base section it continues, or None if it is new.
+
+    The same heading text is the same section, even if it moved. When the edit still has
+    one section for each base section, a heading that matches none of them is that slot's
+    heading with its text changed — the section it had in the base, not a section that was
+    added. A longer or shorter document added or removed a section instead, and those are
+    not paired with a base heading.
+    """
+    n, m = len(base), len(edit)
+    base_of_edit: list[int | None] = [None] * m
+    for i in range(min(n, m)):
+        if base[i][0] == edit[i][0]:
+            base_of_edit[i] = i
+    used = {b for b in base_of_edit if b is not None}
+    for ei, (key, _content) in enumerate(edit):
+        if base_of_edit[ei] is not None:
+            continue
+        for bj in range(n):
+            if bj in used or base[bj][0] != key:
+                continue
+            base_of_edit[ei] = bj
+            used.add(bj)
+            break
+    if n == m:
+        free_base = [i for i in range(n) if i not in used]
+        free_edit = [i for i, paired in enumerate(base_of_edit) if paired is None]
+        for bj, ei in zip(free_base, free_edit):
+            base_of_edit[ei] = bj
+            used.add(bj)
+    edit_of_base: list[int | None] = [None] * n
+    for ei, bj in enumerate(base_of_edit):
+        if bj is not None:
+            edit_of_base[bj] = ei
+    return edit_of_base, base_of_edit
+
+
+def _base_changes(base: list[tuple[str, str]], edit: list[tuple[str, str]],
+                  edit_of_base: list[int | None]) -> set[int]:
+    """Base sections whose heading text or body differs in `edit`, plus removals."""
+    changed: set[int] = set()
+    for i, (key, content) in enumerate(base):
+        ei = edit_of_base[i]
+        if ei is None or edit[ei][0] != key or edit[ei][1] != content:
+            changed.add(i)
+    return changed
+
+
+def _added_keys(edit: list[tuple[str, str]], base_of_edit: list[int | None]) -> set[str]:
+    return {edit[i][0] for i, paired in enumerate(base_of_edit) if paired is None}
 
 
 def merge_headings(base: str, local: str, console: str) -> tuple[str | None, list[str]]:
-    """Reapply `local`'s heading changes onto `console` when the two sides changed
-    different headings.
+    """Reapply `local` onto `console` when the two sides changed different base sections.
 
-    Returns `(merged, [])` when they did, or `(None, labels)` when the same heading
-    changed on both sides. `None` means do not write either side: the caller keeps the
-    local PRD and does not push.
+    A section is its heading in `base`. Changing that heading's text, even by one
+    character, changes that section; so does a new body or removing it. Adding a heading
+    counts as a section that was not in the base. Both sides changing the same base
+    section, or adding the same new heading, asks a person: `(None, labels)`. `None`
+    means do not write either side. Otherwise `(merged, [])` is the console's document
+    with each section only the local side changed taken from local.
     """
-    local_changed = changed_headings(base, local)
-    shared = local_changed & changed_headings(base, console)
-    if shared:
-        return None, sorted(_heading_label(key) for key in shared)
-    return _reapply(local, console, local_changed), []
-
-
-def _reapply(local: str, console: str, local_changed: set[str]) -> str:
-    """The console's document, with each heading only the local side changed taken from local."""
+    base_pre, base_secs = _split_doc(base)
     local_pre, local_secs = _split_doc(local)
     console_pre, console_secs = _split_doc(console)
-    preamble = local_pre if _PREAMBLE in local_changed else console_pre
-    local_by = {(key, index): content for key, index, content in _occurrences(local_secs)}
-    console_list = _occurrences(console_secs)
-    console_at = {(key, index) for key, index, _content in console_list}
-    result: list[tuple[str, int, str]] = []
-    for key, index, content in console_list:
-        if key in local_changed and (key, index) not in local_by:
+    local_of_base, local_at = _align_to_base(base_secs, local_secs)
+    _console_of_base, console_at = _align_to_base(base_secs, console_secs)
+    shared = _base_changes(base_secs, local_secs, local_of_base) & _base_changes(
+        base_secs, console_secs, _console_of_base)
+    labels = [_heading_label(base_secs[i][0]) for i in shared]
+    labels.extend(_heading_label(key) for key in
+                  _added_keys(local_secs, local_at) & _added_keys(console_secs, console_at))
+    if base_pre != local_pre and base_pre != console_pre:
+        labels.append(_heading_label(_PREAMBLE))
+    if labels:
+        return None, sorted(set(labels))
+    preamble = local_pre if base_pre != local_pre else console_pre
+    local_changed = _base_changes(base_secs, local_secs, local_of_base)
+    return _reapply_base(base_secs, local_secs, console_secs, local_changed, local_of_base,
+                         console_at, local_at, preamble), []
+
+
+def _reapply_base(base_secs: list[tuple[str, str]], local_secs: list[tuple[str, str]],
+                  console_secs: list[tuple[str, str]], local_changed: set[int],
+                  local_of_base: list[int | None], console_at: list[int | None],
+                  local_at: list[int | None], preamble: str) -> str:
+    """Console's sections, local's version dropped in where only the local side changed.
+
+    A local addition is inserted after the base section that precedes it in the local
+    document, which keeps it next to the section the author put it beside.
+    """
+    after: dict[int, list[tuple[str, str]]] = {}
+    for ei, paired in enumerate(local_at):
+        if paired is not None:
             continue
-        if key in local_changed and (key, index) in local_by:
-            content = local_by[(key, index)]
-        result.append((key, index, content))
-    local_list = _occurrences(local_secs)
-    for pos, (key, index, content) in enumerate(local_list):
-        if (key, index) in console_at or key not in local_changed:
-            continue
-        insert_at = len(result)
-        for prev_key, prev_index, _prev in reversed(local_list[:pos]):
-            found = next((i for i, item in enumerate(result)
-                          if item[0] == prev_key and item[1] == prev_index), None)
-            if found is not None:
-                insert_at = found + 1
+        anchor = -1
+        for pj in range(ei - 1, -1, -1):
+            prev = local_at[pj]
+            if prev is not None:
+                anchor = prev
                 break
-        result.insert(insert_at, (key, index, content))
-    return _render_doc(preamble, [(key, content) for key, _index, content in result])
+        after.setdefault(anchor, []).append(local_secs[ei])
+    placed: set[int] = set()
+    result: list[tuple[str, str]] = list(after.get(-1, []))
+    for ei, (key, content) in enumerate(console_secs):
+        bj = console_at[ei]
+        if bj is None:
+            result.append((key, content))
+            continue
+        placed.add(bj)
+        if bj in local_changed:
+            le = local_of_base[bj]
+            if le is not None:
+                result.append(local_secs[le])
+        else:
+            result.append((key, content))
+        result.extend(after.get(bj, []))
+    for bj in range(len(base_secs)):
+        if bj not in placed:
+            result.extend(after.get(bj, []))
+    return _render_doc(preamble, result)
 
 
 def _post(base: str, api_key: str, body: dict, cloud_project: str | None = None
@@ -499,8 +570,8 @@ def _on_stale(db: Session, *, base: str, api_key: str, prd: Prd, project: Projec
     """Settle one `409 stale_base_hash`.
 
     `'published'` once the reapplied change is accepted and stored through `update_prd`
-    plus a version note. `{"behind": ...}` when the same heading changed on both sides —
-    the local body is left as it was and nothing further is pushed. `{"refused": ...,
+    plus a version note. `{"behind": ...}` when the same base section changed on both
+    sides — the local body is left as it was and nothing further is pushed. `{"refused": ...,
     "failed": ...}` when the merged body is one `update_prd` will not hold, so the
     reapply is not posted. `{"failed": ...}` when the versions could not be read or the
     retry was refused for something other than a heading overlap.
@@ -795,9 +866,9 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
                     failed.append({"prd_id": prd_id, "op": "publish", **settled["failed"]})
                 continue
             if isinstance(settled, dict) and settled.get("behind"):
-                # Same heading on both sides: keep the local PRD, leave the console, and
-                # name the refusal so a person can see it. The 409 stays in `failed` so a
-                # sync that did not land is not reported as a clean publish.
+                # Same base section on both sides: keep the local PRD, leave the console,
+                # and name the refusal so a person can see it. The 409 stays in `failed`
+                # so a sync that did not land is not reported as a clean publish.
                 behind.append(settled["behind"])
                 failed.append({"prd_id": prd_id, "op": "publish", "status": 409,
                                "detail": "stale_base_hash",
