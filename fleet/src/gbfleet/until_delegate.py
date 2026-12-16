@@ -596,6 +596,39 @@ def batch_factory(inner, seat: Seat, repo: Path, base: str = "", *,
     return wrapped
 
 
+def release_own_branch(occupied: set[str], children: list, item: str | None,
+                       rows: dict | None) -> str:
+    """Take a seat item's own recorded branch out of `occupied` when no running child is on
+    it, and return that branch ("" when nothing was freed) (GRPH-2563).
+
+    `occupied` gains every child's branch at each spawn and is never emptied for the rest
+    of the run, while `children` drops a child once it exits. So the branch a child built an
+    item on stayed "taken" after that child finished. When the item came back for a rework
+    later in the same run (signed off at A, the head moved to B, sent back), `_start` read
+    its branch as taken, skipped the resume and cut a fresh `gb/<wave>-N` with no PR. The
+    rework child registered that branch on the item, and every reviewer was refused it as
+    publish-pending until a planner pointed the item back at the PR branch.
+
+    The item's own branch is the one its PR follows, so a rework continues on it. A child
+    still running on it keeps it taken, and `_start` then refuses to start the rework on any
+    other branch (`ResumeBlocked`).
+    """
+    if not item:
+        return ""
+    row = (rows or {}).get(item)
+    branch = str(row.get("branch") or "").strip() if isinstance(row, dict) else ""
+    if not branch or branch not in occupied:
+        return ""
+    if any(getattr(c, "branch", None) == branch and getattr(c, "running", False)
+           for c in children or []):
+        return ""
+    occupied.discard(branch)
+    observe.emit("own_branch_released", item=item, branch=branch,
+                 detail=f"{item}: {branch} is this item's own branch and no running child "
+                        "is on it; its rework continues there")
+    return branch
+
+
 def _spawn_one(
     wave: Wave,
     children: list[Child],
@@ -639,10 +672,13 @@ def _spawn_one(
         # a seat minted into a full machine is a consumed enrolment nothing registers on.
         # Passing one here would gate the same spawn twice and count the refusal as a
         # reviewer failure.
+        rows = _declared_into(wave, item_status(planner))
+        # GRPH-2563. The item's own branch, left in `occupied` by a child that has exited,
+        # is the branch its PR is on: free it so `_start` resumes it.
+        release_own_branch(occupied, children, seat.item, rows)
         _start(
             wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
-            limits, debug=debug, occupied=occupied,
-            items=_declared_into(wave, item_status(planner)),
+            limits, debug=debug, occupied=occupied, items=rows,
             into=children, persist=persist, base=base, ledger=ledger,
         )
 

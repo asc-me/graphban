@@ -1628,7 +1628,14 @@ def _start(
                 bounced = wt_mod.prior_branch_of(repo, row, base)
                 if bounced:
                     observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
-            if bounced and bounced not in taken:
+            if bounced and bounced in taken:
+                # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
+                # branch has no PR, and the item would go to review naming it, refused to
+                # every reviewer as publish-pending. The item waits for its own branch.
+                holder = wt_mod.worktree_holding(repo, bounced)
+                raise ResumeBlocked(seat.item or "", bounced,
+                                    "" if holder is None else str(holder))
+            if bounced:
                 slot = bounced.rsplit("-", 1)[-1] or slot
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
