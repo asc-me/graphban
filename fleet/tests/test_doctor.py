@@ -718,3 +718,14 @@ def test_a_doctor_test_that_starts_an_installed_vendor_cli_fails(
     assert len(vendor_binary_sentinel) == 1 and "--list-models" in vendor_binary_sentinel[0]
     # Emptied on purpose: left in place, the fixture's teardown fails this test too.
     vendor_binary_sentinel.clear()
+
+
+def test_push_dry_run_lines_differ_for_denied_and_ahead():
+    from gbfleet import doctor
+
+    denied = doctor.classify_push(128, "git@github.com: Permission denied (publickey).")
+    ahead = doctor.classify_push(1, "! [rejected] main -> main (fetch first)")
+    assert denied[0] == doctor.FAIL and "rejected the key" in denied[1]
+    assert ahead[0] == doctor.FAIL and "ahead" in ahead[1]
+    assert denied[1] != ahead[1]
+    assert doctor.classify_push(0, "")[0] == doctor.PASS
