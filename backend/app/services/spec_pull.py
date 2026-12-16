@@ -187,3 +187,43 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
     if failed:
         out["failed"] = failed
     return out
+
+
+class NoteRequired(ValueError):
+    """An intent or strategy change needs a non-blank note before it can be pushed."""
+
+
+def singleton_text(specs: list[dict], kind: str) -> str | None:
+    """The console's text of `INTENT` / `STRATEGY` in a pull, or None when it is not written.
+
+    No row is "not written" (contract section 7), never empty text."""
+    from app.services import project_sync_client as client
+
+    want = client.SPEC_SINGLETONS[kind]
+    for row in specs:
+        if row.get("doc_id") == want:
+            _, body = _served_version(row)
+            return body
+    return None
+
+
+def push_singleton(db: Session, *, project: str, kind: str, body: str, base_hash: str,
+                   parent_hash: str | None, note: str | None = None, transport=None) -> dict:
+    """Push intent or strategy. Every version after the first needs a non-blank `note`: the
+    box refuses without one and sends nothing. A first push that finds the project already
+    holds one (`singleton_exists`) is reported as `needs_person` with the held doc_id; the
+    box keeps its copy and never renumbers."""
+    from app.services import project_sync_client as client
+
+    if kind not in client.SPEC_SINGLETONS:
+        raise ValueError("kind must be intent or strategy")
+    if parent_hash is not None and not (note or "").strip():
+        raise NoteRequired(f"a change to the {kind} needs a note saying what changed and why")
+    res = client.push_spec(db, project=project, doc_id=client.SPEC_SINGLETONS[kind],
+                           base_hash=base_hash, parent_hash=parent_hash, body=body, kind=kind,
+                           note=note, transport=transport)
+    if res.status == "refused" and res.reason == "singleton_exists":
+        return {"status": "needs_person", "reason": "singleton_exists", "doc_id": res.doc_id}
+    if res.status != "ok":
+        return {"status": res.status, "reason": res.reason}
+    return {"status": "ok", "doc_id": client.SPEC_SINGLETONS[kind], "base_hash": res.base_hash}
