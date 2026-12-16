@@ -58,6 +58,7 @@ an expensive silence, which is what `registration_latency` exists to catch.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from .. import hostos
@@ -65,7 +66,21 @@ from .. import seat as seat_mod
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning, result_record, usage_facts
+from . import Adapter, Support, Tuning, _fmt, result_record, usage_facts
+
+#: `grok 2.0.21 (87734434fd21, public 1.0.112) [unified]` — the second version in a 2.x banner.
+_PUBLIC = re.compile(r"\bpublic\s+(\d+(?:\.\d+)+)")
+
+
+def public_version(reported: str) -> str:
+    """The `public X.Y.Z` token of a grok banner, or "" when the banner has none."""
+    match = _PUBLIC.search(reported or "")
+    return match.group(1) if match else ""
+
+
+def is_grok_banner(reported: str) -> bool:
+    """Does this `--version` output read as grok's (`grok <version> ...`)?"""
+    return bool(re.match(r"\s*grok\s+\d", reported or ""))
 
 
 class Grok(Adapter):
@@ -92,6 +107,26 @@ class Grok(Adapter):
     )
 
     seat_format = seat_mod.TOML
+
+    def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
+        """Quote the whole banner, both of its versions, and the version this was verified on.
+
+        A 2.x banner carries two versions (`grok 2.0.21 (..., public 1.0.112)`). The check
+        compares the FIRST: the ceiling exists because the `--trust` project seat was measured
+        on 1.0.25, and no 2.x build has been re-measured, so the `public` token is named here
+        and deliberately not compared (GRPH-2549).
+        """
+        public = public_version(reported)
+        tokens = (
+            f"version {_fmt(version)} (compared) and public {public} (not compared)"
+            if public else f"version {_fmt(version)} (compared)"
+        )
+        return (
+            f"adapter {self.name!r}: {found} reports {reported!r}: {tokens}. This adapter "
+            f"supports {self.support.describe()} and was verified against "
+            f"{self.support.verified_against}; the --trust project seat has not been "
+            "re-measured outside that range. Refusing to spawn."
+        )
 
     def seat_path(self, worktree: Path) -> Path:
         """`<worktree>/.grok/config.toml` — grok's own project scope.
