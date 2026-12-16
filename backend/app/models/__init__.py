@@ -2606,6 +2606,11 @@ class SpecPublish(Base):
     project_id: Mapped[str] = mapped_column(String, index=True)
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: Spec sync protocol 2 (GRPH-2531): the console's `base_hash` for the version this box
+    #: holds — the `parent_hash` of its next push. `base_hash` above is then the hash of the
+    #: body as it was at the last sync, so a body that hashes differently is an unpushed change.
+    #: Empty until a protocol 2 console answered for the spec.
+    held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
