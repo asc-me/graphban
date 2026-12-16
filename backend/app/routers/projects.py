@@ -135,8 +135,7 @@ def create_project_link(
     authz.require_writable(db, user.id, project_id)
     try:
         to_id = project_links_svc.assert_ends(db, project_id, body.to_project_id)
-        if not authz.can_write(db, user.id, to_id):
-            raise HTTPException(403, f"missing membership: write on project {to_id}")
+        authz.require_write_membership(db, user.id, to_id)
         link, created = project_links_svc.create(
             db, from_project_id=project_id, to_project_id=to_id,
             user_id=user.id,

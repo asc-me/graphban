@@ -28,6 +28,9 @@ from app.errors import Refused
 from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Project
 
 
+WRITE_MEMBERSHIP_RULE = "project_links.write_membership"
+
+
 class Forbidden(Exception):
     """Authenticated but not authorized for the attempted operation.
 
@@ -196,7 +199,10 @@ def require_write_membership(db: Session, user_id: str, project_id: str) -> None
     """
     if can_write(db, user_id, project_id):
         return
-    raise Forbidden(f"missing membership: write on project {project_id}")
+    raise Refused(
+        403, f"missing membership: write on project {project_id}",
+        rule_id=WRITE_MEMBERSHIP_RULE,
+    )
 
 
 def require_writable(db: Session, user_id: str, project_id: str | None, what: str = "project") -> None:
