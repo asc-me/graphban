@@ -3,6 +3,7 @@ import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,7 +11,7 @@ from sqlalchemy.orm import Session
 from app import tagging
 from app.config import settings
 from app.db import get_db
-from app.errors import Refused, Validation
+from app.errors import NotFound, Refused, Validation
 from app.models import Membership, Project, User
 from app.schemas import (
     GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
@@ -23,6 +24,7 @@ from app.services import code_sync
 from app.services import events as events_svc
 from app.services import gitops
 from app.services import memory as memory_svc
+from app.services import project_links as project_links_svc
 from app.services import projects as projects_svc
 from app.services import quotas
 from app.services import setup as setup_svc
@@ -109,6 +111,60 @@ def create_project(
     events_svc.record_user(db, user, action="create_project", target_type="project",
                            target_id=project.id, project_id=project.id, meta={"name": project.name})
     return project
+
+
+class ProjectLinkIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    to_project_id: str
+
+
+@router.post("/{project_id}/links")
+def create_project_link(
+    project_id: str,
+    body: ProjectLinkIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """One-way link from this project to another on this deployment (GRPH-2575).
+
+    Writable on the source first, so a stranger is 404 before the target is looked
+    up. A repeat of the same direction returns the existing row and writes no
+    second audit. Membership of the target is a later item.
+    """
+    authz.require_writable(db, user.id, project_id)
+    try:
+        link, created = project_links_svc.create(
+            db, from_project_id=project_id, to_project_id=body.to_project_id,
+            user_id=user.id,
+        )
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    payload = project_links_svc.as_dict(link)
+    if created:
+        events_svc.record_project_link(
+            db, link, surface="rest", user=user,
+            project_ids=(link.from_project_id, link.to_project_id),
+        )
+    return JSONResponse(payload, status_code=201 if created else 200)
+
+
+@router.get("/{project_id}/links")
+def list_project_links(
+    project_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Links this project is an end of. `direction` is `out` or `in`. Not transitive.
+
+    An empty `results` means this project has no links. A project the caller cannot
+    read is 404, the same answer as a project that is not there.
+    """
+    authz.require_readable(db, user.id, project_id)
+    if db.get(Project, project_id) is None:
+        raise HTTPException(404, "project not found")
+    return {"results": project_links_svc.list_touching(db, project_id)}
 
 
 @router.patch("/{project_id}", response_model=ProjectOut)

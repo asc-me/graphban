@@ -145,6 +145,40 @@ Two things the install prints that are worth reading rather than scrolling past:
   Each cycle registers one planner agent — `register_agent` always creates a row and never
   reuses one by label — so seconds are the wrong unit here. 300 is the default for that reason.
 
+### A standing PRD watcher starts only opted-in PRDs
+
+The unit above drains whatever is ready. `gbfleet until --on prd-approved` is a different job:
+a standing watcher that starts `until --prd` for a PRD, one PRD at a time per clone.
+
+```bash
+gbfleet service install --name grph-prd --every 300 -- \
+    --repo /home/you/drain --server http://localhost:8080 \
+    --project graphban --adapter claude --on prd-approved --cap 50000000
+```
+
+- **`--cap TOKENS` is required with `--on`, and it has no default.** It is the tokens the
+  watcher's children may spend in any rolling 24 hours. Without it `install` and `until` both
+  refuse.
+- **Each cycle starts a drain only for a PRD that is `approved`, has `watcher_opt_in` set, and
+  has tasks filed**, and only when no drain for it is already running. Every other PRD is
+  skipped, one log line each, naming why:
+
+  ```
+  watcher: GRPH-P41 skipped: status is 'review', not approved
+  watcher: GRPH-P57 skipped: not opted in to a standing watcher
+  watcher: GRPH-P60 skipped: no tasks filed
+  ```
+
+  Approval does not opt a PRD in. A person sets it on the PRD, or the project's
+  `watcher_opt_in_on_approval` sets it when the PRD is approved.
+- **A cycle that starts nothing exits 0.** That is not a drain of every approved PRD. A log of
+  nothing but `skipped` lines, followed by exit 0, means the watcher found no PRD it was allowed
+  to start. Read the reasons before reading the exit code.
+- **The exit is the poll gap.** The watcher stays up only while a drain it started is running.
+  Once none is, it returns, and systemd starts it again after `--every` seconds
+  (`RestartSec`). During that wait the unit is not a live process: `status` reads
+  `idle between runs, last exit 0`, and nothing is watching until the next start.
+
 ### Linger, or it dies when you log out
 
 ```bash

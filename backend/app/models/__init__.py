@@ -2617,9 +2617,10 @@ class SpecPublish(Base):
     #: Empty until a protocol 2 console answered for the spec.
     held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    #: Spec sync protocol 2 (GRPH-2532): when a protocol 2 pull first came back without this
-    #: spec — it was purged in the console. The box keeps its PRD and does not push it again
-    #: by itself. NULL = on the console as far as the box knows; cleared when a pull serves it.
+    #: Spec sync protocol 2: when this spec is not on the console. Set when a pull came back
+    #: without it (GRPH-2532) or a push was refused `unknown_parent` (GRPH-2536) — the console
+    #: purged it or never held that parent. The box keeps its PRD and does not push it again
+    #: by itself. NULL = on the console as far as the box knows; a pull that serves it clears it.
     not_on_console_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
 
@@ -5208,6 +5209,35 @@ class PrdLink(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (UniqueConstraint("prd_a_id", "prd_b_id", name="uq_prd_link_pair"),)
+
+
+class ProjectLink(Base):
+    """A one-way link from one project to another on this deployment (GRPH-P130).
+
+    Records both projects, who created it (an agent and key, or a user) and when.
+    `rule_spec_ids` and `contract_spec_ids` are the attachment slots; an empty list
+    means none are attached, not that the field was never written. Reach is the
+    direct `to_project_id` only: A→B does not reach what B links to, and B→A is a
+    second row. Removal is a later item; this row is the record that item acts on.
+    """
+
+    __tablename__ = "project_links"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # pjl_...
+    from_project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    to_project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    created_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    rule_spec_ids: Mapped[list] = mapped_column(JSON, default=list)
+    contract_spec_ids: Mapped[list] = mapped_column(JSON, default=list)
+
+    __table_args__ = (
+        UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
+        CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),
+        Index("ix_project_links_to_project_id", "to_project_id"),
+    )
 
 
 class PrdLinkRead(Base):

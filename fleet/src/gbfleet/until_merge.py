@@ -588,12 +588,123 @@ def _ref_readable(repo: Path, ref: str) -> bool:
     return done.returncode == 0 and bool((done.stdout or "").strip())
 
 
+#: Where a supervisor note names the branch head (GRPH-2429). The build-outcome
+#: receipt is `gbfleet: build outcome: committed — …; gbfleet: head is <sha>` and
+#: carries no `commit` field, so `_work_receipt` does not see it. The same spelling
+#: as `items.HEAD_MARKER`. Fleet does not import the backend, so the marker is repeated.
+_HEAD_IS = re.compile(r"gbfleet: head is ([0-9a-f]{7,40})\b")
+
+
+def _noted_heads(row: dict) -> list[str]:
+    """Shas a `gbfleet: head is` note names, in the order the evidence lists them."""
+    found: list[str] = []
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        detail = str(entry.get("detail") or "").lower()
+        found.extend(_HEAD_IS.findall(detail))
+    return found
+
+
+def _same_tip(a: str, b: str) -> bool:
+    """True when two sha spellings name one commit. A short form is a prefix."""
+    left, right = (a or "").lower(), (b or "").lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    return len(short) >= 7 and long.startswith(short)
+
+
+def _commits_beyond(repo: Path, sha: str, base: str) -> int | None:
+    """Commits `sha` has that `base` does not, or None when git cannot say.
+
+    `commits_beyond_base` turns a failed rev-list into 0. That 0 is a bounce, so a
+    failure here stays None.
+    """
+    done = subprocess.run(
+        ["git", "rev-list", "--count", f"{base}..{sha}"],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    if done.returncode != 0:
+        return None
+    text = (done.stdout or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def _fetch_remote_branch(repo: Path, remote: str, branch: str) -> bool:
+    """Bring `remote`'s `branch` into the object store. No local ref is moved.
+
+    The refspec has a source and no destination, so git writes FETCH_HEAD only.
+    A timeout or a refusal leaves the objects absent; the caller reads that as
+    unknown, not as zero commits.
+    """
+    if not remote or not branch:
+        return False
+    proc = wt_mod._bounded_git(
+        ["git", "fetch", "--no-tags", remote, f"refs/heads/{branch}"], repo,
+    )
+    return proc.returncode == 0
+
+
+def _head_note_disagrees(row: dict, repo: Path, branch: str) -> bool:
+    """The newest `gbfleet: head is` sha is not this clone's tip of `branch`.
+
+    The local ref is then not the branch the supervisor recorded. An empty count
+    of it does not say the item's branch is empty (GRPH-2566).
+    """
+    heads = _noted_heads(row)
+    if not heads:
+        return False
+    local = _tip(repo, f"refs/heads/{branch}")
+    if not local:
+        return True
+    return not _same_tip(heads[-1], local)
+
+
+def _remote_is_ahead(repo: Path, branch: str, base: str) -> bool | None:
+    """Whether the remote's `branch` is a different commit ahead of `base`.
+
+    False when that is known not to be so: no remote, the name is absent, the
+    remote head is this clone's tip, or the commit is here and counts 0 beyond
+    `base`. None when the remote did not answer, or it named a commit this clone
+    cannot measure. None is not empty (GRPH-2566).
+    """
+    answer = wt_mod.remote_name(repo, branch)
+    if not answer.known:
+        return None
+    if not answer.exists:
+        return False
+    remote_sha = (answer.sha or "").strip().lower()
+    if not remote_sha:
+        return None
+    local = _tip(repo, f"refs/heads/{branch}")
+    if local and _same_tip(remote_sha, local):
+        return False
+    if not _ref_readable(repo, remote_sha):
+        if not _fetch_remote_branch(repo, answer.remote, branch):
+            return None
+        if not _ref_readable(repo, remote_sha):
+            return None
+    count = _commits_beyond(repo, remote_sha, base)
+    if count is None:
+        return None
+    return count > 0
+
+
 def _empty_branch_reason(row: dict, repo: Path, base: str) -> str:
     """Why this review row's branch has nothing ahead of `base`, or "".
 
     A ref this checkout cannot see is not empty. `commits_beyond_base` returns 0
     when the rev-list fails, and that 0 would bounce work the supervisor has not
     fetched yet.
+
+    A local branch of this name with nothing beyond the base is not the item's
+    branch when the remote head is a different commit ahead of the base, or when
+    a `gbfleet: head is` note names a different tip (GRPH-2566). `gb/<wave>-<n>`
+    is cut again by each clone. Counting `base..branch` on the local ref bounces
+    the remote's work. A remote that cannot be asked is not empty either.
     """
     branch = str(row.get("branch") or "").strip()
     item = str(row.get("id") or "")
@@ -610,6 +721,11 @@ def _empty_branch_reason(row: dict, repo: Path, base: str) -> str:
     # GRPH-1408 puts a git-merged, unsigned item in review on purpose. Ancestry is
     # necessary, not sufficient: a receipt that work existed on this branch keeps it.
     if _work_receipt(row, repo, branch):
+        return ""
+    if _head_note_disagrees(row, repo, branch):
+        return ""
+    ahead = _remote_is_ahead(repo, branch, trunk)
+    if ahead is None or ahead:
         return ""
     return f"{item}: {branch} has no commits beyond {trunk}"
 

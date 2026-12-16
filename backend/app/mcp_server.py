@@ -69,6 +69,7 @@ from app.services import keys
 from app.services import links as links_svc
 from app.services import mcp_proxy
 from app.services import mcp_stats
+from app.services import project_links as project_links_svc
 from app.services import memory as mem_svc
 from app.services import setup as setup_svc
 from app.services import tool_tiers
@@ -171,6 +172,18 @@ TOOLS: list[dict[str, Any]] = [
                 "pattern": {"type": "string", "enum": list(projects_svc.TILE_PATTERNS)},
             },
             "required": ["name"],
+        },
+    },
+    {
+        "name": "create_project_link",
+        "description": (
+            "Link this project to another on this deployment, one way. Records both "
+            "projects, the creator and the time, and writes both audit ledgers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"to_project_id": {"type": "string"}},
+            "required": ["to_project_id"],
         },
     },
     {
@@ -1708,7 +1721,7 @@ _PROJECT_SCOPED = {
     "open_design", "put_preamble", "put_set_constraints",
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
-    "tier_savings", "add_to_drain", "remove_from_drain",
+    "tier_savings", "add_to_drain", "remove_from_drain", "create_project_link",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1733,7 +1746,10 @@ _TAKES_PROJECT = _PROJECT_SCOPED | {
 # Creates accept an idempotency key so a retried call returns the original resource.
 _IDEMPOTENT_CREATES = {"create_item", "add_memory", "link_items"}
 # Writes that are idempotent by their own natural key (no idempotency token needed).
-_IDEMPOTENT_WRITES = {"describe_code", "link_code", "review_recommendation", "record_scan"}
+_IDEMPOTENT_WRITES = {
+    "describe_code", "link_code", "review_recommendation", "record_scan",
+    "create_project_link",
+}
 # Paged reads accept limit + offset and return {results, total, limit, offset, has_more}.
 _PAGED = {"search_items", "get_backlog"}
 # Item-list reads return a lean row by default (id/title/status) and the full item
@@ -1873,6 +1889,20 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "id": _STR, "name": _STR, "tag": _STR, "description": _STR,
             "accent2": _NULLABLE_STR, "pattern": _STR,
             "usable_by_this_key": {"type": "boolean"}, "confirm": _STR,
+        },
+    },
+    "create_project_link": {
+        "type": "object",
+        "properties": {
+            "id": _STR,
+            "from_project_id": _STR,
+            "to_project_id": _STR,
+            "created_by_agent_id": _NULLABLE_STR,
+            "created_by_key_id": _NULLABLE_STR,
+            "created_by_user_id": _NULLABLE_STR,
+            "created_at": _STR,
+            "rule_spec_ids": {"type": "array", "items": _STR},
+            "contract_spec_ids": {"type": "array", "items": _STR},
         },
     },
     "add_memory": _SHARD_SCHEMA,
@@ -3491,6 +3521,22 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "confirm": "ask a human to confirm this is the right workspace before "
                        "bootstrapping into it",
         }
+    if name == "create_project_link":
+        # Snapshot before the audit. record() commits, and a failed audit rolls
+        # the session back; the dict the caller already holds is unaffected.
+        link, created = project_links_svc.create(
+            db, from_project_id=pid, to_project_id=args["to_project_id"],
+            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        )
+        payload = project_links_svc.as_dict(link)
+        if created:
+            # Both projects: Activity is read per project, so one event on the
+            # source leaves the target's ledger empty.
+            events_svc.record_project_link(
+                db, link, surface="mcp", key=key,
+                project_ids=(link.from_project_id, link.to_project_id),
+            )
+        return payload
     if name == "setup_project":
         return setup_svc.agent_view(db, pid)
     if name == "list_projects":
