@@ -1926,6 +1926,8 @@ def _logs(workspace: Path, slot: str) -> Path:
 # Same key grammar and the same person/decision words as items.record_blocker_dependencies
 # (GRPH-1530). The server clears a blocker when the named item reaches done; this pass
 # clears one whose items were already done, which that transition will not see again.
+# `done` is sign-off. Under `--merge` the PR is still open then, so a named item is
+# not enough until its work is on the base (GRPH-2572).
 _BLOCKER_KEY = re.compile(
     r"(?<![\w/.-])([A-Za-z][A-Za-z0-9]{1,3}-[RrPpAaLl]?\d+)(?![\w/.-])"
 )
@@ -2041,7 +2043,64 @@ def _search_status_pages(client: Graphban, status: str, *,
     return rows
 
 
-def _named_status(client: Graphban, key: str, cache: dict[str, str | None]) -> str | None:
+# The two markers until_merge._is_pr_url reads: the forges a drain can merge on.
+# Spelled here because until_merge imports this module.
+_PR_URL_MARKERS = ("/pull/", "/merge_requests/")
+
+
+def _pull_url(value) -> str:
+    """A pull/merge-request URL inside `value`, or "". A string or a `{url}` dict."""
+    if isinstance(value, dict):
+        value = value.get("url")
+    text = str(value or "")
+    if any(marker in text.lower() for marker in _PR_URL_MARKERS):
+        return text.strip()
+    return ""
+
+
+def _owner_closed_on_base(item: dict) -> bool:
+    """An `owner.close` attestation with a passed `on_base` predicate (GRPH-1908).
+
+    The owner is saying the work is already on the base, including a merge this
+    drain did not record. A Verified close writes `walk_verified` and is not this.
+    """
+    for entry in item.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "attestation":
+            continue
+        if str(entry.get("adapter") or "") != "owner.close":
+            continue
+        for pred in entry.get("predicates") or []:
+            if (isinstance(pred, dict) and pred.get("name") == "on_base"
+                    and pred.get("passed") is True):
+                return True
+    return False
+
+
+def _names_open_pr(item: dict) -> bool:
+    """A PR is recorded on the item. The caller already counted a landed merge."""
+    if _pull_url(item.get("pr")) or _pull_url(item.get("github_url")):
+        return True
+    for entry in item.get("evidence") or []:
+        if isinstance(entry, dict) and entry.get("kind") == "url" and _pull_url(entry.get("url")):
+            return True
+    return False
+
+
+def _dependency_landed(item: dict) -> bool:
+    """Whether a done item's work is on the base (GRPH-2572).
+
+    Ledger `done` is the sign-off. A `--merge` drain writes it while the PR is
+    still open, and clearing a blocker then cuts the dependent from a base that
+    does not contain the work. Landed means a merge receipt, an owner close that
+    records `on_base`, or no PR at all — a resolution, or a merge that never
+    recorded a PR. An open PR with neither receipt stays put.
+    """
+    if propose_mod.merge_receipt(item) or _owner_closed_on_base(item):
+        return True
+    return not _names_open_pr(item)
+
+
+def _named_item(client: Graphban, key: str, cache: dict[str, dict | None]) -> dict | None:
     if key in cache:
         return cache[key]
     try:
@@ -2049,18 +2108,21 @@ def _named_status(client: Graphban, key: str, cache: dict[str, str | None]) -> s
     except (ToolFailed, NotPermitted, ServerUnreachable):
         cache[key] = None
         return None
-    status = str(got.get("status") or "") if isinstance(got, dict) else ""
-    cache[key] = status or None
+    cache[key] = got if isinstance(got, dict) else None
     return cache[key]
 
 
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:
-    """Clear blockers that name only done items. Report is the caller's.
+    """Clear blockers whose named items are done and on the base. Report is the caller's.
 
     A planner drain holds `update_item`. A supervisor allowlist does not, and
     this returns without reading: a client that cannot write must not look like
     it checked. A blocker that names a person, a decision, or a dependency hold
     is left alone. `prd` keeps the read inside the wave (GRPH-1645).
+
+    `done` is not enough when the named item still has an open PR (GRPH-2572).
+    The blocker stays until a merge receipt or an owner-close `on_base` says the
+    work is on the base. A done item with no PR still clears, as before.
     """
     allowed = getattr(client, "allowed", ())
     if "update_item" not in allowed or "search_items" not in allowed:
@@ -2069,7 +2131,7 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
         return []
     cleared: list[str] = []
     seen: set[str] = set()
-    statuses: dict[str, str | None] = {}
+    named_items: dict[str, dict | None] = {}
     for status in _STALE_BLOCKER_STATUSES:
         for row in _search_status(client, status, prd=prd):
             item_id = str(row.get("id") or "")
@@ -2084,8 +2146,15 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
             keys = blocker_item_keys(text)
             if not keys:
                 continue
-            named = [_named_status(client, key, statuses) for key in keys]
-            if any(state != "done" for state in named):
+            named = [_named_item(client, key, named_items) for key in keys]
+            # An open PR is not on the base. Clearing on `done` alone is how a
+            # dependent was rebuilt from a commit that lacked the work (GRPH-2572).
+            if any(
+                dep is None
+                or str(dep.get("status") or "") != "done"
+                or not _dependency_landed(dep)
+                for dep in named
+            ):
                 continue
             fields: dict = {
                 "id": item_id,

@@ -105,6 +105,100 @@ def test_a_row_without_a_blocker_field_is_not_treated_as_clear():
     assert clear_stale_blockers(client) == []
 
 
+_OPEN_PR = "https://github.com/asc-me/graphban/pull/3254"
+_OPENED = {
+    "kind": "url",
+    "detail": "draft PR opened by gbfleet for gb/wave-285",
+    "url": _OPEN_PR,
+}
+_MERGED = {
+    "kind": "url",
+    "commit": "f82023a9abcd",
+    "detail": "merged by gbfleet: squash of #3254 landed as f82023a9abcd",
+    "url": _OPEN_PR,
+}
+
+
+def _blocked_on(dep_id, details):
+    return _Client(
+        rows=[{
+            "id": "GRPH-2534",
+            "status": "blocked",
+            "blocker": f"merge_headings from {dep_id} is not on main",
+            "tags": [],
+        }],
+        details={dep_id: details},
+    )
+
+
+def test_a_done_item_with_an_open_pr_does_not_clear_its_blocker():
+    """Sign-off writes `done` before `--merge` lands the PR (GRPH-2572)."""
+    client = _blocked_on("GRPH-2533", {
+        "id": "GRPH-2533",
+        "status": "done",
+        "pr": {"url": _OPEN_PR},
+        "evidence": [_OPENED],
+    })
+    assert clear_stale_blockers(client) == []
+    assert client.updates == []
+
+
+def test_the_blocker_clears_once_the_merge_receipt_is_recorded():
+    """The first pass after the PR merges: the receipt is on the item, the open
+    receipt is still there too, and the dependent moves to next."""
+    client = _blocked_on("GRPH-2533", {
+        "id": "GRPH-2533",
+        "status": "done",
+        "pr": _OPEN_PR,
+        "evidence": [_OPENED, _MERGED],
+    })
+    assert clear_stale_blockers(client) == ["GRPH-2534"]
+    assert client.updates[0]["status"] == "next"
+    assert client.updates[0]["blocker"] == ""
+
+
+def test_a_done_item_with_no_pr_is_still_cleared():
+    """Closed by resolution, or merged outside the drain with nothing recorded."""
+    client = _blocked_on("GRPH-2533", {
+        "id": "GRPH-2533",
+        "status": "done",
+        "resolution": {"kind": "duplicate", "of": "GRPH-1"},
+    })
+    assert clear_stale_blockers(client) == ["GRPH-2534"]
+
+
+def test_an_owner_close_on_the_base_clears_even_when_the_pr_url_remains():
+    client = _blocked_on("GRPH-2533", {
+        "id": "GRPH-2533",
+        "status": "done",
+        "github_url": _OPEN_PR,
+        "evidence": [{
+            "kind": "attestation",
+            "adapter": "owner.close",
+            "commit": "f82023a9abcd",
+            "predicates": [{"name": "on_base", "passed": True}],
+        }],
+    })
+    assert clear_stale_blockers(client) == ["GRPH-2534"]
+
+
+def test_one_open_pr_among_done_items_keeps_the_blocker():
+    client = _Client(
+        rows=[{
+            "id": "GRPH-2534",
+            "status": "blocked",
+            "blocker": "needs GRPH-2533 and GRPH-9",
+            "tags": [],
+        }],
+        details={
+            "GRPH-9": {"status": "done"},
+            "GRPH-2533": {"status": "done", "evidence": [_OPENED]},
+        },
+    )
+    assert clear_stale_blockers(client) == []
+    assert client.updates == []
+
+
 def test_watch_tick_calls_the_clear():
     """The sweep lives on the drain pass. Deleting the call leaves the function green."""
     tree = ast.parse(inspect.getsource(watch_tick))
