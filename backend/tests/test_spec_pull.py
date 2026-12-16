@@ -188,3 +188,128 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     console["record"] = {"project": "cp_2530", "protocol": 2, "specs": rows, "revisions": []}
     assert _pull(db)["remote"] == ["OTHER-P2"]
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
+
+
+# ---- GRPH-2531: the protocol marker on every spec call, and pull-replace -----------------
+
+_TOKEN_2531 = "gb_sync_PINNED_KEY_2531"
+
+
+def _p2_console(client, auth, db, monkeypatch, *, name="Marker One"):
+    """A protocol 2 contract fake serving specs, the box's sync path routed through it, and
+    one local project mapped to console project `cp_2531` holding one PRD."""
+    from app.models import SyncProject
+    from tests.project_sync_fake import FakeConsole
+
+    fake = FakeConsole()
+    fake.features["specs"] = True
+    fake.add_deployment(_TOKEN_2531, engineer="eng-m", label="box-m")
+    fake.specs.reach("cp_2531", _TOKEN_2531)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(code_sync, "link_status", lambda _db: {"linked": True})
+    p, prd = _prd(client, auth, name=name)
+    db.add(SyncProject(local_project_id=p["id"], cloud_project_id="cp_2531"))
+    db.commit()
+    # The seeded projects are not mapped: they publish nothing and pull by name.
+    for other in client.get("/api/projects", headers=auth).json():
+        if other["id"] != p["id"]:
+            client.put(f"/api/projects/{other['id']}/publish-to-org", headers=auth,
+                       json={"specs": False})
+            fake.specs.reach(other["name"].strip(), _TOKEN_2531)
+    return fake, p, prd
+
+
+def _publish(db):
+    from app.services import spec_publish
+
+    db.expire_all()
+    return spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2531)
+
+
+def _pull2(db):
+    db.expire_all()
+    return spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2531)
+
+
+def _edit_locally(db, prd_id, text):
+    from app.models import Prd
+
+    db.expire_all()
+    row = db.get(Prd, prd_id)
+    row.body = (row.body or "") + text
+    db.commit()
+    return row.body
+
+
+def test_every_spec_call_carries_the_marker_and_the_fake_refuses_one_without_it(
+        client, auth, db, monkeypatch):
+    from app.models import SpecPublish
+
+    fake, _, prd = _p2_console(client, auth, db, monkeypatch)
+    fake.specs.require_marker = True
+    assert _publish(db)["published"] == [prd["id"]]
+    pulled = _pull2(db)
+    assert "failed" not in pulled and pulled["remote"] == []
+    spec_calls = [r for r in fake.requests if r["path"].startswith("/api/sync/specs")]
+    assert {r["method"] for r in spec_calls} == {"GET", "POST"}
+    assert all(r["headers"].get("x-spec-protocol") == "2" for r in spec_calls)
+    assert fake.specs.refusals == []
+    # The console answered with the marker, so the version it stored is the one held.
+    row = db.get(SpecPublish, prd["id"])
+    assert row.held_hash and fake.specs.spec("cp_2531", prd["id"]).latest.base_hash == row.held_hash
+
+    # The fake refuses a spec call without the marker: it is not a lenient double.
+    import httpx
+    bare = httpx.get(f"{URL}/api/sync/specs", params={"project": "cp_2531"},
+                     headers={"X-API-Key": _TOKEN_2531})
+    assert bare.status_code == 400 and bare.json()["detail"] == "spec_protocol_required"
+
+
+def test_a_newer_console_version_replaces_the_local_copy_with_no_unpushed_change(
+        client, auth, db, monkeypatch):
+    from app.models import Prd, SpecPublish
+
+    fake, _, prd = _p2_console(client, auth, db, monkeypatch)
+    _publish(db)
+    served = fake.specs.console_edit("cp_2531", prd["id"], body="## Problem\nconsole text\n")
+    out = _pull2(db)
+    assert out["replaced"] == [prd["id"]] and "pending_push" not in out
+    db.expire_all()
+    got = db.get(Prd, prd["id"])
+    assert got.body == "## Problem\nconsole text\n"
+    row = db.get(SpecPublish, prd["id"])
+    assert row.held_hash == served  # the console's hash, never recomputed
+    assert row.base_hash == prd_svc.body_hash(got.body)
+    # Nothing to push back: the pulled version is not an unpushed change.
+    pushes = len(fake.specs.bodies)
+    assert _publish(db)["published"] == []
+    assert len(fake.specs.bodies) == pushes
+    # A pull with nothing newer replaces nothing.
+    assert "replaced" not in _pull2(db)
+    # The next local edit is pushed on top of the console's version, and lands.
+    _edit_locally(db, prd["id"], "\nbox addition\n")
+    assert _publish(db)["published"] == [prd["id"]]
+    latest = fake.specs.spec("cp_2531", prd["id"]).latest
+    assert latest.parent_hash == served and "box addition" in latest.body
+    assert db.get(SpecPublish, prd["id"]).held_hash == latest.base_hash
+
+
+def test_an_unpushed_local_change_is_never_replaced_by_the_console(
+        client, auth, db, monkeypatch):
+    from app.models import Prd
+
+    fake, _, prd = _p2_console(client, auth, db, monkeypatch)
+    _publish(db)
+    fake.specs.console_edit("cp_2531", prd["id"], body="## Problem\nconsole text\n")
+    mine = _edit_locally(db, prd["id"], "\nlocal, not yet pushed\n")
+    out = _pull2(db)
+    assert out["pending_push"] == [prd["id"]] and "replaced" not in out
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == mine
+    # The push made from the older version is refused by the console (section 6 is the
+    # retry); the local change is still not overwritten by the next pull.
+    pub = _publish(db)
+    assert pub["published"] == [] and pub["failed"][0]["status"] == 409
+    assert _pull2(db)["pending_push"] == [prd["id"]]
+    db.expire_all()
+    assert db.get(Prd, prd["id"]).body == mine
