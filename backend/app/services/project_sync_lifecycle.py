@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.models import Project, SyncManifest, SyncOutbox, SyncProject, User
+from app.models import Project, SpecPublish, SyncManifest, SyncOutbox, SyncProject, User
 from app.services import project_sync_client as client
 from app.services import project_sync_outbox as outbox
 from app.services import project_sync_payload as payload
@@ -288,6 +288,18 @@ def holders_on(mapping: SyncProject | None) -> bool:
     """
     return (mapping is not None and effective_sync(mapping) == EFFECTIVE_FULL
             and mapping.reported_sync == EFFECTIVE_FULL)
+
+
+def held_parent_hash(db: Session, prd_id: str) -> str | None:
+    """The console version this box holds of ``prd_id``: the ``parent_hash`` a push sends.
+
+    Unlink (contract section 11) re-allocates no ids and leaves ``spec_publish`` alone, so a
+    box that links again pushes a spec the console still holds a version of as an ordinary
+    push on that hash, behind-retries included. ``None`` is a spec the box holds no console
+    version of; only that push goes out with ``parent_hash: null`` and can be renumbered.
+    """
+    row = db.get(SpecPublish, prd_id)
+    return (row.base_hash or None) if row is not None else None
 
 
 def non_home(mapping: SyncProject | None) -> bool:

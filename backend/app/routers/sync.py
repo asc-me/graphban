@@ -305,8 +305,9 @@ def link_instance(
 
 @router.delete("/link", response_model=SyncStatusOut)
 def unlink_instance(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Unlink — stops all sync. Local data is untouched; cloud items remain (AL-141). Box
-    admins only (GRPH-1223)."""
+    """Unlink — stops all sync. Local data is untouched; cloud items remain (AL-141). Spec
+    ids are not re-allocated and the console version each spec holds is kept, so a relink
+    pushes on those hashes (contract section 11). Box admins only (GRPH-1223)."""
     refuse_unless_box_admin(db, user, "unlink")
     link_device.clear(db)
     code_sync.clear_link(db)

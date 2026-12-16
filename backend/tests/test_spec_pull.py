@@ -188,3 +188,25 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     console["record"] = {"project": "cp_2530", "protocol": 2, "specs": rows, "revisions": []}
     assert _pull(db)["remote"] == ["OTHER-P2"]
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
+
+
+def test_unlink_keeps_held_console_versions_so_relink_pushes_on_them(
+        client, auth, db, monkeypatch):
+    from app.models import SpecPublish
+    from app.services import project_sync_lifecycle as lifecycle
+
+    p, prd = _prd(client, auth, name="Unlink Hold")
+    db.add(SpecPublish(prd_id=prd["id"], project_id=p["id"], project_name="Unlink Hold",
+                       base_hash="console-h1"))
+    db.commit()
+    monkeypatch.setattr(code_sync, "is_box_admin", lambda _db, _u: True)
+    assert lifecycle.held_parent_hash(db, prd["id"]) == "console-h1"
+
+    assert client.delete("/api/sync/link", headers=auth).status_code == 200
+
+    db.expire_all()
+    # No id was re-allocated and the held version survives: a relink pushes on it.
+    assert prd_svc.get_prd(db, prd["id"]) is not None
+    assert lifecycle.held_parent_hash(db, prd["id"]) == "console-h1"
+    # A spec the box holds no console version of pushes with parent_hash null.
+    assert lifecycle.held_parent_hash(db, "NOPE-P9") is None
