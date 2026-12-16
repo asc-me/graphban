@@ -40,6 +40,9 @@ from .lock import RepoLocked, probe
 from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
+#: `watcher_opt_in_source` when a person set the opt-in by hand (backend `services.prds`,
+#: GRPH-2406). A person's off is never overridden by `--include-unopted` (GRPH-2585).
+OPT_IN_SOURCE_PERSON = "person"
 WAIT_DECISION = "wait-decision"
 STUCK = "stuck"
 REVIEW_READY = "review-ready"
@@ -172,6 +175,7 @@ class ServerView:
                 "status": got.get("status", ""),
                 "watcher_opt_in": bool(got.get("watcher_opt_in")),
                 "watcher_merge": bool(got.get("watcher_merge")),
+                "watcher_opt_in_source": got.get("watcher_opt_in_source") or "",
                 "task_count": count,
             })
         return out
@@ -682,6 +686,9 @@ def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
         name = until_option(name) if name.startswith("--") else name
         if skip:
             skip = False
+        elif name == "--include-unopted":
+            # A watcher's choice of which PRDs to take; the drain it starts has one PRD.
+            continue
         elif name in ("--on", "--cap", "--wave"):
             skip = not eq
         elif name == "--merge":
@@ -946,8 +953,14 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
           log: Callable[[str], None] = print,
           busy: Callable[[], str | None] = lambda: None,
           notify: Callable[[str, str], None] | None = None,
-          gate: Callable[[], str] = lambda: "") -> list[str]:
-    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
+          gate: Callable[[], str] = lambda: "",
+          unopted: bool = False) -> list[str]:
+    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started.
+
+    `unopted` (`--include-unopted`, GRPH-2585) also takes an approved PRD with open work that
+    was never opted in, on the same terms as an opted-in one. A PRD a person turned off
+    (`watcher_opt_in_source` is `person`) stays skipped either way, and the flag never turns
+    on merging: a drain merges only when that PRD's own `watcher_merge` says so."""
     started: list[str] = []
     held: str | None = None
     checked = False
@@ -968,8 +981,13 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
             continue
         if not prd.get("watcher_opt_in"):
-            log(f"watcher: {pid} skipped: not opted in to a standing watcher")
-            continue
+            if prd.get("watcher_opt_in_source") == OPT_IN_SOURCE_PERSON:
+                log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
+                    "a person turned it off")
+                continue
+            if not unopted:
+                log(f"watcher: {pid} skipped: not opted in to a standing watcher")
+                continue
         if not prd.get("task_count"):
             log(f"watcher: {pid} skipped: no tasks filed")
             continue
@@ -1031,7 +1049,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           paused: Callable[[], bool] = lambda: False,
           announce: Callable[[str, str], None] = lambda kind, subject: None,
           report: Callable[[], None] = lambda: None,
-          settle: Callable[[], object] = lambda: None) -> None:
+          settle: Callable[[], object] = lambda: None,
+          unopted: bool = False) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -1043,7 +1062,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     server refusal (GRPH-2290). `report()` is called once per cycle that is not paused
     (GRPH-2342): a paused watcher is not watching, so it does not say it is. `settle()` posts
     the attempts of children that have exited (GRPH-2309): before each cycle, so the spend cap
-    reads them, and once more before returning.
+    reads them, and once more before returning. `unopted` is `cycle`'s (GRPH-2585).
     """
     sleep = sleep or time.sleep
     children: list[tuple[str, subprocess.Popen]] = []
@@ -1076,8 +1095,12 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: begin(wait, start(wait)))
         else:
+            # The PRD's own merge choice reaches `start`; dropping it here raised a TypeError
+            # for any PRD whose opt-in says merge.
             cycle(view, directory=directory, busy=busy, log=log, notify=notify, gate=gate,
-                  start=lambda prd: begin(prd, start(prd)))
+                  unopted=unopted,
+                  start=lambda prd, merge=False: begin(
+                      prd, start(prd, merge=True) if merge else start(prd)))
         children = _finish(children, announce)
         if not children:
             settled()

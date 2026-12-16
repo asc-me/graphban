@@ -723,3 +723,121 @@ def test_cycle_passes_the_prds_merge_choice_to_start(tmp_path):
     seen.clear()
     watcher.cycle(FakeView(_prd("B")), directory=tmp_path, start=start, log=lambda _l: None)
     assert seen == [("B", False)]
+
+
+# ---- --include-unopted (GRPH-2585) --------------------------------------------------------------
+
+def _unopted(pid, source=""):
+    return {**_prd(pid, opt=False), "watcher_opt_in_source": source}
+
+
+def test_without_include_unopted_an_unopted_prd_is_still_skipped(tmp_path):
+    started, logs = [], []
+    assert _run(FakeView(_unopted("A", "project_setting"), _unopted("B")), tmp_path,
+                started, logs) == []
+    assert started == []
+    assert "A skipped: not opted in to a standing watcher" in logs[0]
+    assert "B skipped: not opted in to a standing watcher" in logs[1]
+    assert not any("person" in line for line in logs)
+
+
+def test_include_unopted_takes_an_unopted_prd_one_per_clone_per_cycle(tmp_path):
+    started, logs = [], []
+
+    def start(prd):
+        started.append(prd)
+        (tmp_path / f"{prd}.pid").write_text(str(os.getpid()))
+
+    view = FakeView(_unopted("A"), _unopted("B", "project_setting"), _prd("C"))
+    run = lambda: watcher.cycle(view, directory=tmp_path, start=start,  # noqa: E731
+                                log=logs.append, unopted=True)
+    assert run() == ["A"]
+    assert any("B waiting: one until per clone" in line for line in logs)
+    logs.clear()
+    # A is running on this clone: skipped. The clone is free of other locks, so B starts.
+    assert run() == ["B"]
+    assert any("A skipped: a drain is already running" in line for line in logs)
+
+
+def test_include_unopted_still_skips_a_prd_a_person_turned_off(tmp_path):
+    started, logs = [], []
+    view = FakeView(_unopted("A", watcher.OPT_IN_SOURCE_PERSON))
+    for unopted in (False, True):
+        logs.clear()
+        assert watcher.cycle(view, directory=tmp_path, start=started.append,
+                             log=logs.append, unopted=unopted) == []
+        assert logs == ["watcher: A skipped: not opted in to a standing watcher; "
+                        "a person turned it off"]
+    assert started == []
+
+
+def test_include_unopted_does_not_turn_on_merge(tmp_path):
+    seen = []
+
+    def start(prd, merge=False):
+        seen.append((prd, merge))
+
+    watcher.cycle(FakeView(_unopted("A")), directory=tmp_path, start=start,
+                  log=lambda _l: None, unopted=True)
+    assert seen == [("A", False)]
+    seen.clear()
+    watcher.cycle(FakeView({**_unopted("B"), "watcher_merge": True}), directory=tmp_path,
+                  start=start, log=lambda _l: None, unopted=True)
+    assert seen == [("B", True)]  # the PRD's own merge choice, as for an opted-in one
+
+
+def test_watch_hands_the_prds_merge_choice_to_start(tmp_path):
+    seen = []
+
+    def start(prd, merge=False):
+        seen.append((prd, merge))
+        return FakeProc(polls_alive=0)
+
+    watcher.watch(FakeView({**_prd("A"), "watcher_merge": True}), directory=tmp_path,
+                  start=start, every=1, log=lambda _l: None, sleep=lambda _s: None)
+    assert seen == [("A", True)]
+
+
+def test_child_argv_drops_include_unopted():
+    from gbfleet.cli import build_parser
+
+    for flag in ("--include-unopted", "--include"):
+        child = watcher.child_argv(["--on", "prd-approved", flag, "--server", "s",
+                                    "--adapter", "claude", "--repo", "/r"], "P")
+        assert flag not in child
+        assert build_parser().parse_args(["until", *child]).include_unopted is False
+
+
+def test_include_unopted_help_says_what_it_takes_and_that_a_persons_off_holds():
+    from gbfleet.cli import build_parser
+
+    sub = next(a for a in build_parser()._actions if hasattr(a, "choices") and
+               isinstance(a.choices, dict) and "until" in a.choices)
+    act = next(a for a in sub.choices["until"]._actions
+               if "--include-unopted" in a.option_strings)
+    text = " ".join(act.help.split())
+    assert "approved PRDs with open work that have not been opted in" in text
+    assert "A PRD a person turned off still holds" in text
+
+
+@pytest.mark.parametrize("argv", [["--on", "wait-decision"], []])
+def test_include_unopted_is_refused_outside_prd_approved(argv, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    code = cli.main(["until", *argv, "--include-unopted", "--cap", "1000",
+                     "--server", "http://graphban.invalid", "--adapter", "claude"])
+    assert code == 2
+    assert "--include-unopted" in capsys.readouterr().err
+
+
+def test_server_view_reads_who_set_the_opt_in():
+    class Client:
+        def call(self, name, **kw):
+            if name == "search_items":
+                return {"results": [{"id": "X", "prd_id": "P"}] if kw["status"] == "next" else []}
+            return {"status": "approved", "watcher_opt_in": False,
+                    "watcher_opt_in_source": "person"}
+
+    [row] = watcher.ServerView(Client()).prds()
+    assert row["watcher_opt_in_source"] == "person"
