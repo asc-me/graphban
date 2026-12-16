@@ -177,14 +177,19 @@ def through_link(db: Session, key: ApiKey, tool: str,
         return None
     if row.removed_at is not None:
         if tool in LINKED_READ_TOOLS or tool == "create_item":
-            raise Forbidden(project_links_svc.filing_block(db, home, target) or "")
+            raise Refused(
+                403, project_links_svc.filing_block(db, home, target) or "",
+                rule_id=LINK_REACH_RULE,
+            )
         return None
     if tool in LINKED_READ_TOOLS:
         return "read"
     if tool == "create_item":
         return "file"
-    raise Forbidden(
+    raise Refused(
+        403,
         f"a link from {home} to {target} does not allow {tool}",
+        rule_id=LINK_REACH_RULE,
         hint=f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
              "filing an item, and a dependency from one of your own items",
     )

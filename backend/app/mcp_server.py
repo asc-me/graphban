@@ -3689,9 +3689,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         waiting = args.get("waiting_item_id")
         if key.project_id and pid and pid != key.project_id:
             if authz.through_link(db, key, "create_item", pid) != "file":
-                raise authz.Forbidden(
+                raise errors.Refused(
+                    403,
                     f"project {pid!r} is outside this key's write scope "
-                    f"(in scope: {', '.join(allowed) or 'none'})"
+                    f"(in scope: {', '.join(allowed) or 'none'})",
+                    rule_id=authz.LINK_REACH_RULE,
                 )
             filing = {
                 "project_id": key.project_id,
@@ -4072,9 +4074,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         type_ = args.get("type", "dependency")
         if ib.project_id not in readable:
             if type_ != "dependency" or ia.project_id != key.project_id:
-                raise authz.Forbidden(
+                raise errors.Refused(
+                    403,
                     "a link allows a dependency from your own item onto an item "
                     "in the linked project",
+                    rule_id=authz.LINK_REACH_RULE,
                     hint="pass type=dependency with a as an item in the linking project",
                 )
             if ib.filed_from_project_id == key.project_id and not ib.filed_waiting_item_id:
