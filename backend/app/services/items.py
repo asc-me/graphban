@@ -31,16 +31,57 @@ def _check_kind(kind: str) -> None:
             f"invalid kind: {kind!r} — one of {', '.join(KINDS)}, or empty for not recorded")
 
 
-def check_line(line_id: str | None, prd_id: str | None, kind: str | None) -> None:
-    """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix."""
+def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
+               allow_chore: bool = False) -> None:
+    """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
+
+    `allow_chore` is the project-link filing path only (GRPH-2577): a chore filed
+    through a link lands on the linked project's maintenance line. It does not
+    relax the rule for an ordinary create.
+    """
     if not line_id:
         return
     if prd_id:
         raise ValueError("an item cannot have both prd_id and line_id")
-    if kind != "fix":
-        raise ValueError(
-            f"only a fix can carry line_id (kind is {kind or 'empty'!r}); "
-            "a feature or chore belongs to a PRD")
+    if kind == "fix" or (allow_chore and kind == "chore"):
+        return
+    raise ValueError(
+        f"only a fix can carry line_id (kind is {kind or 'empty'!r}); "
+        "a feature or chore belongs to a PRD")
+
+
+def _place_through_link(db: Session, *, project_id: str, kind: str | None,
+                        prd_id: str | None, line_id: str | None,
+                        ) -> tuple[str | None, str | None, bool]:
+    """Where an item filed through a project link lands (GRPH-2577).
+
+    An open approved PRD of this project wins. A fix or a chore with no PRD lands
+    on this project's maintenance line. A feature with no PRD is refused. Both a
+    PRD and a line is refused. A PRD that is missing, in another project, or not
+    `approved` is refused by name — it does not fall through onto the line.
+    """
+    if prd_id and line_id:
+        raise ValueError("an item filed through a link cannot have both prd_id and line_id")
+    if prd_id:
+        stored = _stored_prd_id(db, prd_id, project_id)
+        prd = db.get(Prd, stored) if stored else None
+        if prd is None or prd.project_id != project_id or prd.status != "approved":
+            if prd is not None and prd.project_id == project_id:
+                raise ValueError(
+                    f"{prd_id} is {prd.status!r}, not an open approved PRD of {project_id}")
+            raise ValueError(f"{prd_id} is not an open approved PRD of {project_id}")
+        return stored, None, False
+    if kind in ("fix", "chore"):
+        from app.services import lines as lines_svc
+        if line_id:
+            return None, lines_svc.resolve_for_item(db, line_id, project_id), False
+        line = lines_svc.get_line(db, project_id)
+        if line is None:
+            raise ValueError(lines_svc.NO_LINE)
+        return None, line.id, True
+    raise ValueError(
+        "a feature filed through a link names an open, approved PRD; "
+        "a fix or chore lands on the maintenance line")
 
 #: What `severity` may hold (GRPH-1683). Empty = not recorded.
 SEVERITIES = ["security"]
@@ -387,6 +428,8 @@ def create_item(
     distinct_from: list | None = None,
     found_during: str | None = None,
     held: list[Item] | None = None,
+    through_link: dict | None = None,
+    waiting_item_id: str | None = None,
 ) -> Item:
     """Create a tracked item.
 
@@ -420,20 +463,37 @@ def create_item(
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
         raise ValueError(f"unknown project: {project_id!r}")
-    line_id, line_defaulted = default_maintenance_line(
-        db, kind=kind, explicit_kind=explicit_kind, agent_create=agent_create,
-        prd_id=prd_id, line_id=line_id, project_id=project_id)
-    check_line(line_id, prd_id, kind)
+    if through_link is not None:
+        prd_id, line_id, line_defaulted = _place_through_link(
+            db, project_id=project_id, kind=kind, prd_id=prd_id, line_id=line_id)
+    else:
+        line_id, line_defaulted = default_maintenance_line(
+            db, kind=kind, explicit_kind=explicit_kind, agent_create=agent_create,
+            prd_id=prd_id, line_id=line_id, project_id=project_id)
+    check_line(line_id, prd_id, kind, allow_chore=through_link is not None)
+    home = (through_link or {}).get("project_id")
+    waiter: Item | None = None
+    if waiting_item_id:
+        if through_link is None:
+            raise ValueError(
+                "waiting_item_id is only for an item filed through a project link")
+        waiter = db.get(Item, keys.resolve_item(db, waiting_item_id) or waiting_item_id)
+        if waiter is None or waiter.project_id != home:
+            raise ValueError(
+                f"{waiting_item_id} is not an item of the linking project {home}")
     blocked = None
     distinct: list[tuple[Item, str]] = []
     origin: Item | None = None
     # An explicit `fix`, or any `fix` an agent files (a bug tag defaults it there too), is a
     # filed fix (GRPH-1683). Only a non-agent caller's bug-tagged default predates the rules.
+    # A fix filed through a link onto an approved PRD is that PRD's work, not a blocking fix:
+    # it does not need `blocks` and it may name a section (GRPH-2577).
     if kind == "fix" and (explicit_kind or agent_create):
-        check_fix_scope(kind=kind, line_id=line_id, prd_id=prd_id, prd_section=prd_section)
+        if through_link is None:
+            check_fix_scope(kind=kind, line_id=line_id, prd_id=prd_id, prd_section=prd_section)
         if agent_create:
             check_fix_shape(description=description, touchpoints=touchpoints)
-        if prd_id and not line_id:
+        if through_link is None and prd_id and not line_id:
             blocked = _blocked_item(db, blocks, _stored_prd_id(db, prd_id, project_id))
         if agent_create:
             origin = resolve_found_during(db, found_during=found_during, held=held or [])
@@ -474,18 +534,26 @@ def create_item(
         fidelity=fidelity,
         kind=kind,
         severity=severity,
+        filed_from_project_id=home if through_link is not None else None,
+        filed_by_agent_id=(through_link or {}).get("agent_id") if through_link else None,
+        filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
+        filed_waiting_item_id=waiter.id if waiter is not None else None,
     )
     if question or options:
         from app.services.waits import set_decision
         set_decision(item, question, options)
     db.add(item)
-    if blocked is not None:
+    if blocked is not None or waiter is not None:
         from app.models import Link
         db.flush()
         # In the same transaction as the fix: a blocking fix with nothing waiting on it is
         # the state this refuses.
-        db.add(Link(project_id=blocked.project_id, a=blocked.id, b=item.id, type="dependency",
-                    reason=BLOCKING_FIX_REASON, confidence=1.0))
+        if blocked is not None:
+            db.add(Link(project_id=blocked.project_id, a=blocked.id, b=item.id, type="dependency",
+                        reason=BLOCKING_FIX_REASON, confidence=1.0))
+        if waiter is not None:
+            db.add(Link(project_id=waiter.project_id, a=waiter.id, b=item.id, type="dependency",
+                        reason="filed through a project link", confidence=1.0))
     if distinct or origin is not None:
         from app.models import Link
         db.flush()
@@ -3544,6 +3612,11 @@ def item_dict(item: Item) -> dict:
     hold = prd_svc.intent_hold(session, item) if session is not None else None
     if hold:
         out["intent_hold"] = hold
+    # Present only when the item was filed through a project link (GRPH-2577).
+    # An ordinary item omits it: null on every row would read as "we looked".
+    filed = item.filed_from
+    if filed is not None:
+        out["filed_from"] = filed
     return out
 
 

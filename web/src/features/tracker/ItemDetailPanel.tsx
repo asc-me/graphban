@@ -10,10 +10,19 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { Markdown } from "@/lib/markdown";
 import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
 import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/queries";
-import type { Fidelity, Item, Reach, Status } from "@/lib/types";
+import type { Fidelity, FiledFrom, Item, Reach, Status } from "@/lib/types";
 
 import { lineNeeds, SecurityChip } from "./LineBadges";
 import { StatusMenu } from "./StatusMenu";
+
+/** The three facts a filed item always shows. Nulls are said, never dropped. */
+export function filedFromSentence(from: FiledFrom): string {
+  const who = from.agent_id ? `agent ${from.agent_id}` : "a key with no agent";
+  const waits = from.waiting_item_id
+    ? `${from.waiting_item_id} waits on it`
+    : "no item in the linking project waits on it";
+  return `Filed from ${from.project_id} by ${who}; ${waits}`;
+}
 
 export function ItemDetailPanel({
   item,
@@ -101,6 +110,12 @@ export function ItemDetailPanel({
           {item.kind === "fix" && detail && (
             <div className={`text-body ${foundDuring ? "text-fg-2" : "text-muted-2"}`} data-testid="found-during">
               {foundDuring ? `Found during ${foundDuring}` : "Found during: not recorded"}
+            </div>
+          )}
+
+          {item.filed_from && (
+            <div className="text-body text-fg-2" data-testid="filed-from">
+              {filedFromSentence(item.filed_from)}
             </div>
           )}
 
