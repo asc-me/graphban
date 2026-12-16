@@ -1542,6 +1542,107 @@ def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048)
     return "\n".join(out).encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
 
 
+#: Where an Actions job log opens a step: `##[group]Run <command or action>`.
+_STEP_START = re.compile(r"^##\[group\]Run\s+(.*\S)\s*$")
+#: Where the runner's own post-job phase begins; nothing after it is the failed step's output.
+_JOB_EPILOGUE = re.compile(r"^(?:Post job cleanup\.|Cleaning up orphan processes)\s*$")
+#: Lines of the failed step's output the note carries, and the width of each.
+_STEP_TAIL_LINES = 30
+_STEP_LINE_WIDTH = 240
+#: Later steps that reported an `##[error]` of their own, and the output lines kept from each.
+_LATER_STEPS = 3
+_LATER_STEP_LINES = 12
+
+
+def _step_errors_and_output(body: list[str], named: bool) -> tuple[list[str], list[str]]:
+    """One step's `##[error]` messages and its output lines. A `named` step opens on its
+    `##[group]Run` line; that header, up to its `##[endgroup]`, is the command and not output."""
+    errors: list[str] = []
+    output: list[str] = []
+    in_header = named
+    for ln in body[1:] if named else body:
+        text = ln.strip()
+        if in_header:
+            if text.startswith("##[endgroup]"):
+                in_header = False
+            continue
+        if text.startswith("##[error]"):
+            msg = text[len("##[error]"):].strip()[:_STEP_LINE_WIDTH]
+            if msg and msg not in errors:
+                errors.append(msg)
+            continue
+        if text.startswith(("##[group]", "##[endgroup]")) or not text:
+            continue
+        output.append(ln.rstrip()[:_STEP_LINE_WIDTH])
+    return errors, output
+
+
+def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
+                          max_bytes: int = 3072) -> str:
+    """What a red job's log says when it names no failing test (GRPH-2483).
+
+    A step can end non-zero with no pytest/vitest/tsc line — an install step, a collection
+    crash, an `INTERNALERROR`, a killed interpreter. A fleet child has no `gh`, so this note
+    is the only copy of the log it will see: the failed step's `Run` line, its `##[error]`
+    lines, and the last `tail` lines of its output. The failed step is the one holding the
+    first `##[error]`; with none, the last step that ran. "" when the log is empty.
+
+    A step that ran AFTER the failed one and reported an `##[error]` of its own is carried
+    too, with its last lines: that is where a workflow's `if: failure()` step says what the
+    failed step could not (the Windows fleet leg names the exit code and the tests still
+    running when pytest was ended from outside, GRPH-2484). A later step with no `##[error]`
+    is an upload or a cleanup and is left out.
+    """
+    lines = [_LOG_STAMP.sub("", ln) for ln in _ANSI.sub("", log or "").replace("\r", "")
+             .splitlines()]
+    epilogue = next((i for i, ln in enumerate(lines) if _JOB_EPILOGUE.match(ln.strip())),
+                    len(lines))
+    starts = [(i, m.group(1)) for i, ln in enumerate(lines[:epilogue])
+              if (m := _STEP_START.match(ln.strip()))]
+    first_error = next((i for i, ln in enumerate(lines[:epilogue])
+                        if ln.lstrip().startswith("##[error]")), None)
+    if first_error is None:
+        first_error = next((i for i, ln in enumerate(lines)
+                            if ln.lstrip().startswith("##[error]")), None)
+    anchor = first_error if first_error is not None else epilogue - 1
+    begin, step = 0, ""
+    for i, name in starts:
+        if i <= anchor:
+            begin, step = i, name
+    end = next((i for i, _ in starts if i > begin), epilogue)
+    if first_error is not None and first_error >= end:
+        end = first_error + 1
+    errors, output = _step_errors_and_output(lines[begin:end], bool(step))
+    later: list[str] = []
+    carried = 0
+    after = [(i, name) for i, name in starts if i >= end]
+    for n, (i, name) in enumerate(after):
+        stop = after[n + 1][0] if n + 1 < len(after) else epilogue
+        said, printed = _step_errors_and_output(lines[i:stop], True)
+        if not said or carried >= _LATER_STEPS:
+            continue
+        carried += 1
+        later.append(f"a later step also reported an error: Run {name[:_STEP_LINE_WIDTH]}")
+        later += [f"##[error]{e}" for e in said[:5]]
+        later += [f"  {ln}" for ln in printed[-_LATER_STEP_LINES:]]
+    if not (step or errors or output):
+        return ""
+    head = [f"failed step: Run {step[:_STEP_LINE_WIDTH]}" if step else
+            "failed step: not named in the log (no `##[group]Run` line before the error)"]
+    head += [f"##[error]{e}" for e in errors[:10]]
+    kept = [f"  {ln}" for ln in output[-tail:]]
+
+    def _render() -> str:
+        lines_out = head + ([f"last {len(kept)} line(s) of the step's output:"] + kept
+                            if kept else []) + later
+        return "\n".join(lines_out)
+
+    # Over the byte cap, drop the OLDEST tail lines first: the end is where the cause is.
+    while kept and len(_render().encode("utf-8")) > max_bytes:
+        kept.pop(0)
+    return _render().encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+
+
 def failed_test_summary(repo: Path, branch: str) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
@@ -1587,8 +1688,11 @@ def failed_test_summary(repo: Path, branch: str) -> str:
         elif killed:
             parts.append(f"{name}: {killed}")
         else:
+            # GRPH-2483: the step failed for a reason the log states but no test line names;
+            # carry what the log says, since the builder cannot read it.
+            step = _failed_step_from_log(got.stdout or "")
             parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found "
-                         f"(looked for {_FORMATS_LOOKED_FOR})")
+                         f"(looked for {_FORMATS_LOOKED_FOR})" + (f"\n{step}" if step else ""))
     return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
 
 

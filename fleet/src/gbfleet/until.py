@@ -118,7 +118,7 @@ from .until_merge import (
     _rerun_transport_flake, _ANSI, _JOB_ID, _FAILED_LINE, _TALLY_COUNTS, _TALLY_LINE,
     _TIMEOUT_LINE, _CANCELED_LINE, job_killed, _LOG_STAMP, _VITEST_FAIL, _VITEST_ERROR,
     _VITEST_TALLY, _TSC_ERROR, _FORMATS_LOOKED_FOR, _vitest_and_tsc_from_log,
-    _failed_tests_from_log, failed_test_summary,
+    _failed_tests_from_log, _failed_step_from_log, failed_test_summary,
     REOPEN_ON_RED, _REOPEN_HEAD, red_tests_note_marker, name_red_tests, REVIEW_CI_RED,
     ci_red_reopen_note, ci_red_blocker, CI_RED_BOUNCE, _return_or_block_ci_red, _block_ci_red,
     _BUILDER_CI_STATUSES, _BUILDER_CI_LIMIT, _BUILDER_CI_BLOCKER, _in_wave_scope, _has_wait_tag,
