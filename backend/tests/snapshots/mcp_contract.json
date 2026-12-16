@@ -1,0 +1,575 @@
+{
+  "major": 0,
+  "surface": "mcp-fleet-tools",
+  "tools": {
+    "add_to_drain": {
+      "params": [
+        "drain",
+        "project_id",
+        "scope",
+        "settings"
+      ],
+      "required": [
+        "drain",
+        "scope"
+      ]
+    },
+    "answer_grill": {
+      "params": [
+        "answer",
+        "prd_id"
+      ],
+      "required": [
+        "answer",
+        "prd_id"
+      ]
+    },
+    "assign_role": {
+      "params": [
+        "agent_id",
+        "reason",
+        "role",
+        "target_agent_id"
+      ],
+      "required": [
+        "role",
+        "target_agent_id"
+      ]
+    },
+    "bench": {
+      "params": [
+        "action",
+        "body",
+        "project_id"
+      ],
+      "required": [
+        "action",
+        "body"
+      ]
+    },
+    "bounce": {
+      "params": [
+        "agent_id",
+        "id",
+        "reason"
+      ],
+      "required": [
+        "id",
+        "reason"
+      ]
+    },
+    "claim_cluster": {
+      "params": [
+        "agent_id",
+        "lease_seconds",
+        "max_items",
+        "project_id",
+        "wait_seconds"
+      ],
+      "required": []
+    },
+    "claim_next": {
+      "params": [
+        "agent_id",
+        "lease_seconds",
+        "project_id",
+        "skip",
+        "wait_seconds"
+      ],
+      "required": []
+    },
+    "claim_review": {
+      "params": [
+        "agent_id",
+        "project_id",
+        "skip",
+        "wait_seconds"
+      ],
+      "required": []
+    },
+    "collision_clusters": {
+      "params": [
+        "project_id",
+        "status"
+      ],
+      "required": []
+    },
+    "compile_prompts": {
+      "params": [
+        "design_set_id",
+        "project_id",
+        "screen"
+      ],
+      "required": [
+        "design_set_id"
+      ]
+    },
+    "confirm_tier": {
+      "params": [
+        "design_set_id",
+        "note",
+        "project_id",
+        "routes",
+        "screen",
+        "tier"
+      ],
+      "required": [
+        "design_set_id",
+        "note",
+        "screen",
+        "tier"
+      ]
+    },
+    "create_item": {
+      "params": [
+        "blocks",
+        "description",
+        "distinct_from",
+        "effort",
+        "fidelity",
+        "found_during",
+        "idempotency_key",
+        "kind",
+        "line_id",
+        "options",
+        "prd_id",
+        "prd_section",
+        "project_id",
+        "question",
+        "severity",
+        "status",
+        "tags",
+        "title",
+        "touchpoints"
+      ],
+      "required": [
+        "title"
+      ]
+    },
+    "create_line": {
+      "params": [
+        "project_id",
+        "title"
+      ],
+      "required": []
+    },
+    "create_prd": {
+      "params": [
+        "body",
+        "project_id",
+        "template",
+        "title"
+      ],
+      "required": [
+        "title"
+      ]
+    },
+    "decompose_prd": {
+      "params": [
+        "add_links",
+        "create",
+        "drop_links",
+        "include_prose",
+        "prd_id",
+        "splits",
+        "touchpoints"
+      ],
+      "required": [
+        "prd_id"
+      ]
+    },
+    "delegate": {
+      "params": [
+        "agent_id",
+        "id",
+        "lane",
+        "note",
+        "seat",
+        "tier",
+        "wave"
+      ],
+      "required": [
+        "id",
+        "lane",
+        "tier"
+      ]
+    },
+    "file_finding": {
+      "params": [
+        "canvas_check",
+        "canvas_hash",
+        "cites_file",
+        "cites_symbol",
+        "design_set_id",
+        "kind",
+        "member",
+        "project_id",
+        "screen",
+        "text",
+        "winner"
+      ],
+      "required": [
+        "design_set_id",
+        "kind",
+        "screen",
+        "text"
+      ]
+    },
+    "fleet_status": {
+      "params": [
+        "agent_id",
+        "project_id"
+      ],
+      "required": []
+    },
+    "get_context": {
+      "params": [
+        "project_id"
+      ],
+      "required": []
+    },
+    "get_item_details": {
+      "params": [
+        "id"
+      ],
+      "required": [
+        "id"
+      ]
+    },
+    "get_prd": {
+      "params": [
+        "prd_id"
+      ],
+      "required": [
+        "prd_id"
+      ]
+    },
+    "get_rule_toggles": {
+      "params": [
+        "project_id"
+      ],
+      "required": []
+    },
+    "grill_prd": {
+      "params": [
+        "prd_id"
+      ],
+      "required": [
+        "prd_id"
+      ]
+    },
+    "heartbeat": {
+      "params": [
+        "agent_id",
+        "files",
+        "id",
+        "status"
+      ],
+      "required": []
+    },
+    "link_items": {
+      "params": [
+        "a",
+        "b",
+        "idempotency_key",
+        "project_id",
+        "reason",
+        "type"
+      ],
+      "required": [
+        "a",
+        "b"
+      ]
+    },
+    "list_entitlements": {
+      "params": [
+        "project_id"
+      ],
+      "required": []
+    },
+    "mint_enrolment": {
+      "params": [
+        "agent_id",
+        "project_id",
+        "review_only",
+        "role",
+        "wave"
+      ],
+      "required": [
+        "agent_id",
+        "role"
+      ]
+    },
+    "next_cluster": {
+      "params": [
+        "agent_id",
+        "max_items",
+        "project_id"
+      ],
+      "required": []
+    },
+    "open_design": {
+      "params": [
+        "prd_id",
+        "project_id"
+      ],
+      "required": [
+        "prd_id"
+      ]
+    },
+    "prd_coverage": {
+      "params": [
+        "prd_id"
+      ],
+      "required": [
+        "prd_id"
+      ]
+    },
+    "propose_allocation": {
+      "params": [
+        "project_id"
+      ],
+      "required": []
+    },
+    "put_canvas": {
+      "params": [
+        "bytes_b64",
+        "design_set_id",
+        "mime",
+        "project_id",
+        "prompt_hash",
+        "root",
+        "screen"
+      ],
+      "required": [
+        "bytes_b64",
+        "design_set_id",
+        "mime",
+        "prompt_hash",
+        "screen"
+      ]
+    },
+    "put_document": {
+      "params": [
+        "body",
+        "item_id",
+        "kind",
+        "prd_id",
+        "project_id",
+        "title"
+      ],
+      "required": [
+        "body",
+        "kind"
+      ]
+    },
+    "put_preamble": {
+      "params": [
+        "body",
+        "cites_prd_id",
+        "project_id"
+      ],
+      "required": [
+        "body"
+      ]
+    },
+    "put_set_constraints": {
+      "params": [
+        "body",
+        "design_set_id",
+        "project_id",
+        "screens",
+        "sections"
+      ],
+      "required": [
+        "body",
+        "design_set_id"
+      ]
+    },
+    "record_scan": {
+      "params": [
+        "agent_id",
+        "category",
+        "findings",
+        "note",
+        "path",
+        "project_id",
+        "scanned_sha",
+        "scanner_id",
+        "scanner_version"
+      ],
+      "required": [
+        "path",
+        "scanned_sha",
+        "scanner_id"
+      ]
+    },
+    "register_agent": {
+      "params": [
+        "branch",
+        "capabilities",
+        "enrolment_code",
+        "label",
+        "parent_agent_id",
+        "project_id",
+        "role_hint",
+        "worktree"
+      ],
+      "required": []
+    },
+    "related_work": {
+      "params": [
+        "id"
+      ],
+      "required": [
+        "id"
+      ]
+    },
+    "release_item": {
+      "params": [
+        "agent_id",
+        "id",
+        "reason",
+        "to_status"
+      ],
+      "required": [
+        "id"
+      ]
+    },
+    "remove_from_drain": {
+      "params": [
+        "drain",
+        "project_id",
+        "scope"
+      ],
+      "required": [
+        "drain",
+        "scope"
+      ]
+    },
+    "report_entitlement_event": {
+      "params": [
+        "event",
+        "id",
+        "project_id",
+        "tokens",
+        "vendor_text"
+      ],
+      "required": [
+        "event",
+        "id"
+      ]
+    },
+    "report_utilization": {
+      "params": [
+        "agent_id",
+        "count",
+        "kind",
+        "project_id"
+      ],
+      "required": [
+        "count",
+        "kind"
+      ]
+    },
+    "resolve_finding": {
+      "params": [
+        "finding_id",
+        "project_id",
+        "reason",
+        "status"
+      ],
+      "required": [
+        "finding_id",
+        "status"
+      ]
+    },
+    "retire_wave": {
+      "params": [
+        "agent_id",
+        "project_id",
+        "wave"
+      ],
+      "required": [
+        "agent_id"
+      ]
+    },
+    "search_items": {
+      "params": [
+        "fields",
+        "limit",
+        "offset",
+        "project_id",
+        "query",
+        "status",
+        "tags"
+      ],
+      "required": []
+    },
+    "set_entitlement": {
+      "params": [
+        "id",
+        "kind",
+        "owner_user_id",
+        "plan_label",
+        "project_id",
+        "reset_cadence",
+        "runner",
+        "secret_ref",
+        "token_budget",
+        "vendor"
+      ],
+      "required": []
+    },
+    "sign_off": {
+      "params": [
+        "agent_id",
+        "commit",
+        "evidence",
+        "id",
+        "project_id"
+      ],
+      "required": [
+        "id"
+      ]
+    },
+    "update_item": {
+      "params": [
+        "ack_section_drift",
+        "agent_id",
+        "blocker",
+        "description",
+        "effort",
+        "evidence",
+        "fidelity",
+        "id",
+        "kind",
+        "line_id",
+        "prd_id",
+        "prd_section",
+        "severity",
+        "status",
+        "tags",
+        "title",
+        "touchpoints"
+      ],
+      "required": [
+        "id"
+      ]
+    },
+    "update_prd": {
+      "params": [
+        "base_hash",
+        "body",
+        "prd_id",
+        "section",
+        "status",
+        "title"
+      ],
+      "required": [
+        "prd_id"
+      ]
+    }
+  },
+  "versioned_by": "graphban-fleet"
+}
