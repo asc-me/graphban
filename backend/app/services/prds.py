@@ -685,7 +685,59 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     )
 
 
-def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
+class GrillHeld(ValueError):
+    """Another box holds this PRD's grill on the console (`409 grill_held`, GRPH-P129).
+
+    The message names the holder; `by` is the console's `{deployment_id, label, since}`.
+    The box does not retry the hold: the grill does not start and the person can start it
+    again later.
+    """
+
+    def __init__(self, doc_id: str, by: dict | None):
+        self.doc_id, self.by = doc_id, by or {}
+        who = self.by.get("label") or self.by.get("deployment_id") or "another box"
+        since = f" since {self.by['since']}" if self.by.get("since") else ""
+        super().__init__(
+            f"{doc_id}'s grill is held by {who}{since}. It was not started; "
+            "start the grill again once they finish or the hold is released in the console.")
+
+
+def _console_project(db: Session, prd: Prd) -> str | None:
+    """The console project this PRD syncs to, or None when the box does not sync it."""
+    from app.models import SyncProject
+
+    row = db.get(SyncProject, prd.project_id)
+    return (row.cloud_project_id or None) if row is not None else None
+
+
+def take_grill_hold(db: Session, prd: Prd, *, transport=None) -> None:
+    """Take the console's grill hold for a synced PRD before grilling it (GRPH-P129).
+
+    One call, never retried. `409 grill_held` raises `GrillHeld` naming the holder. Any
+    other answer (not linked, console unreachable, protocol 1 console) leaves the grill
+    to run as it does on an unsynced box: a console that cannot be asked cannot hold it.
+    """
+    from app.services import project_sync_client as psc
+
+    project = _console_project(db, prd)
+    if project is None:
+        return
+    result = psc.take_grill_hold(db, project=project, doc_id=prd.id, transport=transport)
+    if result.status == "refused" and result.reason == "grill_held":
+        raise GrillHeld(prd.id, result.by)
+
+
+def release_grill_hold(db: Session, prd: Prd, *, transport=None) -> None:
+    """Release the console hold when the grill completes or the person abandons it.
+    Best effort: a release that cannot be sent is left for the console's owner/admin."""
+    from app.services import project_sync_client as psc
+
+    project = _console_project(db, prd)
+    if project is not None:
+        psc.release_grill_hold(db, project=project, doc_id=prd.id, transport=transport)
+
+
+def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, bool]:
     """The next grill questions. This is the call `grill_prd` makes.
 
     It reads the current interrogation the stream already uses — `grill_history`
@@ -698,7 +750,10 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
         raise ValueError(f"prd not found: {prd_id}")
     # A finished grill is told so, not asked a fresh round (GRPH-2357).
     if completion(db, prd.id)["complete"]:
+        release_grill_hold(db, prd, transport=transport)
         return _GRILL_STOP, False
+    # A synced PRD is grilled by one box at a time; GrillHeld says who has it (GRPH-P129).
+    take_grill_hold(db, prd, transport=transport)
     history = grill_history(db, prd.id, since=grill_window(db, prd.id))
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
