@@ -4663,17 +4663,27 @@ class Merger:
             return stuck("the item names no branch to propose")
         base = self.base or "main"
         try:
-            # GRPH-2561: the strict count. `commits_beyond_base` reads a failed rev-list as
-            # 0, which turned an unresolvable branch into "no commits beyond".
-            ahead = wt_mod.count_beyond_base(self.repo, branch, base)
+            # GRPH-2561: the strict count, at the ref this repository can read the branch
+            # by. `commits_beyond_base` reads a failed rev-list as 0, which turned a branch
+            # only the remote holds into "no commits beyond".
+            ref = wt_mod.branch_ref(self.repo, branch)
+            ahead = wt_mod.count_beyond_base(self.repo, ref, base)
+        except wt_mod.RemoteNotAsked as exc:
+            # The remote did not answer. That says nothing about the item, so it is not
+            # taken out of `done`: a wait names it and the next tick asks again.
+            why = f"could not compare {branch} with {base}: {exc}"
+            observe.emit("wait", item=item_id, branch=branch, kind="branch_not_compared",
+                         detail=f"{item_id} is done with no PR found, and {why}")
+            return propose_mod.Merged(item=item_id, selector=got.selector,
+                                      reason=f"{why}; asked again next tick")
         except Exception as exc:  # noqa: BLE001 - unreadable is a wait, not a skip
             return stuck(f"could not compare {branch} with {base}: {exc}")
         if ahead <= 0:
             return stuck(f"{branch} has no commits beyond {base} to propose")
         title, body = propose_mod.describe(
-            branch, [item_id], propose_mod.title_subject(self.repo, branch, base) or "")
+            branch, [item_id], propose_mod.title_subject(self.repo, ref, base) or "")
         prop = propose_mod.propose(self.repo, branch, base, title=title, body=body,
-                                   head=_branch_head(self.repo, branch) or "",
+                                   head=_branch_head(self.repo, ref) or "",
                                    items=[item_id])
         if not prop.url:
             return stuck(prop.reason or "gh opened no PR")
