@@ -11,10 +11,12 @@ that tag — compose via the host helper, native via `graphban_host.py upgrade`.
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
+    python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
     python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
-and does not stamp fleet (that distribution stays 0.1.0 until it has its own cut).
+and `stamp` does not touch fleet: that package has its own version and its own command,
+`fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds are
@@ -1066,6 +1068,63 @@ def parse_fleet_tag(raw: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
+#: GRPH-2526: the box CalVer a gbfleet refuses to run below (GRPH-2522). Moved forward by
+#: `fleet-bump` in the same change as the fleet version, checked by `check-fleet-tag`.
+SERVER_COMPAT = pathlib.Path("fleet/src/gbfleet/server_compat.py")
+FLEET_LOCK = pathlib.Path("fleet/uv.lock")
+_RELEASED_WITH_RE = re.compile(r'^(RELEASED_WITH\s*=\s*")([^"]*)(")', re.M)
+_FLEET_LOCK_VER_RE = re.compile(r'(?<=\[\[package\]\]\nname = "graphban-fleet"\nversion = ")([^"]+)')
+_FLEET_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def _fleet_range(repo: pathlib.Path, want: tuple[int, int, int], ref: str, run) -> str:
+    """`<previous fleet tag>..<ref>`, or `ref` alone when no fleet tag is older than `want`."""
+    listed = run(repo, "tag", "--list", "fleet-v*", check=False)
+    earlier = sorted(
+        (p, t) for t in (listed.stdout or "").split()
+        if (p := parse_fleet_tag(t)) is not None and p < want
+    )
+    return f"{earlier[-1][1]}..{ref}" if earlier else ref
+
+
+def _calver_key(tag: str) -> tuple[int, int, int]:
+    return parse_calver(tag) or (0, 0, 0)
+
+
+def carrying_calver(repo: pathlib.Path, want: tuple[int, int, int], ref: str, *,
+                    git_run=None) -> tuple[str, str, str]:
+    """(calver, last_backend_sha, range) for a fleet release `want` cut at `ref`.
+
+    `calver` is the first published CalVer that contains the newest backend change in the
+    fleet range — the oldest box that carries every server half this fleet can lean on. ""
+    with a sha: no published CalVer contains it. "" with no sha: the range has no backend
+    change. Raises RuntimeError when the range cannot be read.
+    """
+    run = git_run or git
+    rng = _fleet_range(repo, want, ref, run)
+    log = run(repo, "log", "-1", "--format=%H", rng, "--", *BACKEND_PATHS, check=False)
+    if log.returncode != 0:
+        raise RuntimeError(f"could not read the range {rng}: the interval is unmeasured")
+    last = (log.stdout or "").strip()
+    if not last:
+        return "", "", rng
+    contains = run(repo, "tag", "--contains", last, check=False)
+    published = sorted((t for t in (normalize_tag(x) for x in (contains.stdout or "").split())
+                        if parse_calver(t)), key=_calver_key)
+    return (published[0] if published else ""), last, rng
+
+
+def released_with_at(repo: pathlib.Path, ref: str, *, git_run=None) -> str | None:
+    """`RELEASED_WITH` in `SERVER_COMPAT` at `ref`; "" when the file is not there (a fleet
+    older than the check); None when the file is there and the constant cannot be read."""
+    run = git_run or git
+    proc = run(repo, "show", f"{ref}:{SERVER_COMPAT.as_posix()}", check=False)
+    if proc.returncode != 0:
+        return ""
+    m = _RELEASED_WITH_RE.search(proc.stdout or "")
+    return m.group(2) if m and parse_calver(m.group(2)) else None
+
+
 def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: dt.date,
                     git_run=None) -> tuple[bool, str]:
     """(ok, message). Refuses a `fleet-v*` tag whose range has backend changes in no CalVer.
@@ -1080,26 +1139,29 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
       ref that does not carry the version.
     """
     run = git_run or git
-    if parse_fleet_tag(tag) is None:
-        return False, f"{tag!r} is not a fleet tag (fleet-vX.Y.Z)"
     want = parse_fleet_tag(tag)
-    listed = run(repo, "tag", "--list", "fleet-v*", check=False)
-    earlier = sorted(
-        (p, t) for t in (listed.stdout or "").split()
-        if (p := parse_fleet_tag(t)) is not None and p < want  # type: ignore[operator]
-    )
-    rng = f"{earlier[-1][1]}..{ref}" if earlier else ref
-    log = run(repo, "log", "-1", "--format=%H", rng, "--", *BACKEND_PATHS, check=False)
-    if log.returncode != 0:
-        return False, f"could not read the range {rng}: the interval is unmeasured"
-    last = (log.stdout or "").strip()
+    if want is None:
+        return False, f"{tag!r} is not a fleet tag (fleet-vX.Y.Z)"
+    try:
+        carrying, last, rng = carrying_calver(repo, want, ref, git_run=run)
+    except RuntimeError as e:
+        return False, str(e)
     if not last:
         return True, f"{tag}: no backend changes in {rng}"
-    contains = run(repo, "tag", "--contains", last, check=False)
-    published = sorted(t for t in (normalize_tag(x) for x in (contains.stdout or "").split())
-                       if parse_calver(t))
-    if published:
-        return True, f"{tag}: backend changes are in published CalVer {published[0]}"
+    if carrying:
+        # GRPH-2526: the fleet must refuse a box below the one that carries its server half.
+        stamped_with = released_with_at(repo, ref, git_run=run)
+        if stamped_with is None:
+            return False, (f"{tag}: {SERVER_COMPAT.as_posix()} at {ref} has no readable "
+                           f"RELEASED_WITH; it must be {carrying} or later")
+        if stamped_with and _calver_key(stamped_with) < _calver_key(carrying):
+            return False, (f"{tag}: RELEASED_WITH is {stamped_with}, older than {carrying}, "
+                           f"the published CalVer that carries this fleet's backend changes "
+                           f"— a box on {stamped_with} would not be refused and would stall. "
+                           f"Run python3 scripts/graphban_release.py fleet-bump "
+                           f"{tag.removeprefix('fleet-v')}, merge it, then tag {tag}")
+        return True, (f"{tag}: backend changes are in published CalVer {carrying}"
+                      + (f"; RELEASED_WITH {stamped_with}" if stamped_with else ""))
     why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
            f"CalVer contains.")
     tags = existing_tags(repo, git_run=run)
@@ -1257,6 +1319,95 @@ def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
     if not ok:
         return _fail(msg)
     print(msg)
+    return 0
+
+
+#: The adapter matrix quotes the fleet version in gbagent's row ("exactly `X.Y.Z`" — gbagent is
+#: pinned to the fleet it ships in), and `fleet/tests/test_adapters.py` fails when the row and
+#: the package disagree. So the bump writes that row too, and only that row.
+FLEET_MATRIX = pathlib.Path("docs/fleet-adapters.md")
+_GBAGENT_ROW_RE = re.compile(r"^\| `gbagent` \|.*$", re.M)
+
+
+def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
+               git_run=None) -> tuple[list[pathlib.Path], str]:
+    """Write fleet `version` and the box CalVer it ships with, in one change (GRPH-2526).
+
+    `fleet/pyproject.toml`, `fleet/uv.lock` and gbagent's row in the adapter matrix take the
+    version; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
+    backend changes — never moving back, so a range with no backend change keeps what the
+    last release required. Raises ValueError, naming why, when no published CalVer carries
+    those changes yet, or when `version` is before the one the tree already carries.
+
+    Every new text is worked out before any file is written: a refusal leaves the tree as it
+    was, never a version in one file and not the next. The same version again is allowed —
+    that is how a stale `RELEASED_WITH` is moved after `check-fleet-tag` refused the tag.
+    """
+    if not _FLEET_VER_RE.fullmatch(version):
+        raise ValueError(f"{version!r} is not a fleet version (X.Y.Z, no prefix)")
+    want = tuple(int(g) for g in version.split("."))
+    before = fleet_version(repo)
+    if _FLEET_VER_RE.fullmatch(before) and want < tuple(int(g) for g in before.split(".")):
+        raise ValueError(f"{version} is before the fleet version in this tree, {before}")
+    try:
+        carrying, last, rng = carrying_calver(repo, want, ref, git_run=git_run)  # type: ignore[arg-type]
+    except RuntimeError as e:
+        raise ValueError(str(e)) from e
+    if last and not carrying:
+        raise ValueError(f"{rng} has backend changes (newest {last[:12]}) that no published "
+                         "CalVer contains: publish that CalVer first, then bump fleet "
+                         f"(check-fleet-tag fleet-v{version} names it)")
+    texts: dict[pathlib.Path, str] = {}
+    for rel, pat, val in ((FLEET_PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"'),
+                          (FLEET_LOCK, _FLEET_LOCK_VER_RE, version)):
+        try:
+            text = (repo / rel).read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
+        text, count = pat.subn(val, text, count=1)
+        if count != 1:
+            raise ValueError(f"{rel.as_posix()} has no graphban-fleet version to write")
+        texts[rel] = text
+    try:
+        compat = (repo / SERVER_COMPAT).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ValueError(f"could not read {SERVER_COMPAT.as_posix()}: {e}") from e
+    current = _RELEASED_WITH_RE.search(compat)
+    if not current or not parse_calver(current.group(2)):
+        raise ValueError(f"{SERVER_COMPAT.as_posix()} has no readable RELEASED_WITH")
+    box = max(current.group(2), carrying or current.group(2), key=_calver_key)
+    texts[SERVER_COMPAT] = _RELEASED_WITH_RE.sub(
+        lambda m: f"{m.group(1)}{box}{m.group(3)}", compat, count=1)
+    said = []
+    if before and before != version and (repo / FLEET_MATRIX).is_file():
+        matrix = (repo / FLEET_MATRIX).read_text(encoding="utf-8")
+        row = _GBAGENT_ROW_RE.search(matrix)
+        if row and before in row.group(0):
+            texts[FLEET_MATRIX] = (matrix[:row.start()] + row.group(0).replace(before, version)
+                                   + matrix[row.end():])
+        else:
+            said.append(f"{FLEET_MATRIX.as_posix()}: gbagent's row does not quote {before}, "
+                        "left as it is — check it by hand")
+    for rel, text in texts.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    why = (f"carries {rng}'s backend changes" if carrying
+           else f"no backend change in {rng}; unchanged")
+    said.insert(0, f"RELEASED_WITH {box} ({why})")
+    return list(texts), "; ".join(said)
+
+
+def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
+    version = normalize_tag(version.strip().removeprefix("fleet-v"))
+    try:
+        written, said = fleet_bump(repo, version, ref=ref, git_run=git_run)
+    except ValueError as e:
+        return _fail(str(e))
+    print(f"graphban-fleet {version}; {said}")
+    for rel in written:
+        print(f"  {rel.as_posix()}")
+    print()
+    print(f"Commit, open a PR, merge to main, then: git tag fleet-v{version} && "
+          f"git push origin fleet-v{version}")
     return 0
 
 
@@ -1709,6 +1860,11 @@ def main(argv: list[str] | None = None) -> int:
                          help="read these notes instead (a file, or - for stdin): a dry run "
                               "before the notes are merged")
 
+    p_fbump = sub.add_parser("fleet-bump",
+                             help="write the fleet version and the box CalVer it ships with")
+    p_fbump.add_argument("version")
+    p_fbump.add_argument("--ref", default="HEAD")
+
     p_v1 = sub.add_parser("v1-ready",
                           help="print each 1.0 exit criterion as met or unmet, with evidence")
     p_v1.add_argument("--ref", default="origin/main")
@@ -1746,7 +1902,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-major-bump":
         return cmd_check_major_bump(repo, args.tag, ref=args.ref,
                                     notes_path=args.notes or None)
-
+    if args.cmd == "fleet-bump":
+        return cmd_fleet_bump(repo, args.version, ref=args.ref)
     if args.cmd == "v1-ready":
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,
