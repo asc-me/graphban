@@ -32,6 +32,12 @@ to `SpecPublish.base_hash`). A PRD with an unpushed change is left alone and rep
 `pending_push`: publish runs first on a sync, so its push is the next word. A replacement is
 a new PRD version, noted as pulled from the console; a closed PRD, or one whose baseline the
 console's body would break, is not replaced and is reported under `refused`.
+
+Kinds (GRPH-2540, contract section 1): `prd`, `intent`, `strategy` and `board` are stored;
+any other kind is skipped. Intent, strategy and boards have the same id in every project
+(`INTENT`, `STRATEGY`, `BOARD-n`), so their rows are keyed `<project id>:<doc id>`
+(`row_key`). With several linked projects each keeps its own, and the grill reads the
+intent and strategy of the PRD's project (`project_direction`).
 """
 from __future__ import annotations
 
@@ -74,13 +80,45 @@ def refuse_if_remote(db: Session, prd_id: str) -> None:
 #: fixed id. Boards (`BOARD-*`, YAML) are stored like any remote spec and stay read-only.
 DIRECTION_IDS = {"intent": "INTENT", "strategy": "STRATEGY"}
 
+#: Kinds the console numbers per project: every project has its own INTENT, STRATEGY and
+#: BOARD-1. A PRD id carries its project's tag and is unique across the box.
+_PER_PROJECT_KINDS = ("intent", "strategy", "board")
+
+
+def _per_project(doc_id: str, kind: object = None) -> bool:
+    return (kind in _PER_PROJECT_KINDS or doc_id in DIRECTION_IDS.values()
+            or doc_id.startswith("BOARD-"))
+
+
+def row_key(project_id: str, doc_id: str, kind: object = None) -> str:
+    """The `remote_spec` key a pulled spec is stored under.
+
+    `remote_spec` is keyed by one id. An intent, strategy or board has the same id in
+    every project, so it is stored as `<project id>:<doc id>`: with two linked projects
+    each keeps its own, and one project's pull never rewrites or prunes the other's. A PRD
+    is stored under its id as served.
+    """
+    return f"{project_id}:{doc_id}" if _per_project(doc_id, kind) else doc_id
+
+
+def doc_id_of(row: RemoteSpec) -> str:
+    """The id the console serves this row under: the key without its project scope."""
+    scope = f"{row.project_id}:"
+    return row.prd_id[len(scope):] if row.prd_id.startswith(scope) else row.prd_id
+
+
+def is_prd_copy(row: RemoteSpec) -> bool:
+    """Whether the row is a pulled PRD. False for an intent, strategy or board, which are
+    never made into PRDs (unlink leaves them as pulled)."""
+    return row.prd_id == doc_id_of(row) and not _per_project(row.prd_id)
+
 
 def project_direction(db: Session, project_id: str) -> dict[str, str | None]:
     """The project's intent and strategy as last pulled: `{intent, strategy}`, each the
     Markdown body or None when the console has not served that spec (GRPH-P129)."""
     out: dict[str, str | None] = {}
     for kind, doc_id in DIRECTION_IDS.items():
-        row = db.get(RemoteSpec, doc_id)
+        row = db.get(RemoteSpec, row_key(project_id, doc_id, kind))
         out[kind] = row.body if row is not None and row.project_id == project_id \
             and (row.body or "").strip() else None
     return out
@@ -89,7 +127,7 @@ def project_direction(db: Session, project_id: str) -> dict[str, str | None]:
 def list_remote(db: Session, project_id: str) -> list[dict]:
     rows = db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id)
                       .order_by(RemoteSpec.prd_id))
-    return [{"id": r.prd_id, "title": r.title, "home": r.home, "version": r.base_hash,
+    return [{"id": doc_id_of(r), "title": r.title, "home": r.home, "version": r.base_hash,
              "read_only": True} for r in rows]
 
 
@@ -220,27 +258,36 @@ def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
 
 
 def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
+    """Replace this project's pulled copies with `specs`. Returns the doc ids stored.
+
+    Only rows of `project` are written or pruned. A row is stored under `row_key`, so an
+    id every project has (INTENT, STRATEGY, BOARD-n) is this project's own row.
+    """
     seen: set[str] = set()
+    stored: set[str] = set()
     for s in specs:
         pid = _doc_id(s)
         if not pid:
             continue
-        if s.get("kind") not in (None, *_ACCEPTED_KINDS):
+        kind = s.get("kind")
+        if kind not in (None, *_ACCEPTED_KINDS):
             continue
-        if db.get(Prd, pid) is not None:  # ours: the box's own copy always wins
+        key = row_key(project.id, pid, kind)
+        if key == pid and db.get(Prd, pid) is not None:  # ours: the box's own copy always wins
             continue
-        row = db.get(RemoteSpec, pid) or RemoteSpec(prd_id=pid)
+        row = db.get(RemoteSpec, key) or RemoteSpec(prd_id=key)
         row.project_id, row.project_name = project.id, (project.name or "").strip()
         row.title, row.home = str(s.get("title") or ""), _home_label(s.get("home"))
         row.base_hash, row.body = _served_version(s)
         row.pulled_at = utcnow()
         db.add(row)
-        seen.add(pid)
+        seen.add(key)
+        stored.add(pid)
     for row in db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project.id)):
         if row.prd_id not in seen:
             db.delete(row)
     db.commit()
-    return sorted(seen)
+    return sorted(stored)
 
 
 def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
