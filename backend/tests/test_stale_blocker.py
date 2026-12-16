@@ -8,6 +8,8 @@ import ast
 import inspect
 from datetime import timedelta
 
+import pytest
+
 from app.db import SessionLocal
 from app.models import Agent, Link, utcnow
 from app.services import fleet as fleet_svc
@@ -205,6 +207,130 @@ def test_replacing_a_blocker_swaps_the_links(client, auth):
         items_svc.update_item(db, a.id, blocker=f"needs {y.key}")
         assert _dep(db, a, x) is None
         assert _dep(db, a, y) is not None
+
+
+# ---- an open PR is not the base (GRPH-2574) ---------------------------------------
+
+HEAD = "a" * 40
+BASE = "b" * 40
+MERGE = "c" * 40
+PR_URL = "https://github.com/asc-me/graphban/pull/2574"
+
+
+def _open_pr(db, project, title, *, how="receipt"):
+    """A review row whose PR is open: a gbfleet receipt, or only a stored PR url.
+
+    CI has attested the head, so sign_off is not waiting on the cooldown. Nothing
+    has recorded a merge.
+    """
+    dep = _item(db, project, title)
+    dep.status = "review"
+    dep.built_by = "builder-agent"
+    rows = [{
+        "kind": "note",
+        "detail": f"{items_svc.CUT_FROM_MARKER}{BASE} (`gb/dep`)",
+    }, {
+        "kind": "attestation", "adapter": "github-actions", "commit": HEAD,
+        "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}],
+    }]
+    if how == "receipt":
+        rows.append({
+            "kind": "url", "url": PR_URL,
+            "detail": "draft PR opened by gbfleet for gb/dep",
+        })
+    else:
+        dep.github_url = PR_URL
+    dep.evidence = items_svc.append_evidence(dep.evidence, rows)
+    db.commit()
+    db.refresh(dep)
+    return dep
+
+
+def _waiting(db, project, dep):
+    waiting = _item(db, project, "the dependent", status="blocked")
+    items_svc.update_item(db, waiting.id, blocker=f"needs {dep.key}")
+    db.refresh(waiting)
+    assert dep.key in (waiting.blocker or "")
+    return waiting
+
+
+def _still_blocked(waiting, dep):
+    assert waiting.status == "blocked"
+    assert dep.key in (waiting.blocker or "")
+    assert not any(
+        (e.get("detail") or "").startswith("blocker cleared:")
+        for e in (waiting.evidence or [])
+    )
+
+
+@pytest.mark.parametrize("how", ["receipt", "github_url"])
+def test_sign_off_of_an_unmerged_pr_leaves_the_blocker(client, auth, how):
+    """THE CALL. sign_off writes done and then releases. Dropping the work_on_base
+    read inside that release clears this dependent while the PR is still open."""
+    from app.services import fleet as fleet_svc
+
+    project = _project(client, auth, f"Stall 2574 {how}")
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "the dependency", how=how)
+        waiting = _waiting(db, project, dep)
+        out = fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1", commit=HEAD)
+        assert out.status == "done"
+        assert fleet_svc.merge_landed(out) is False
+        db.refresh(waiting)
+        _still_blocked(waiting, dep)
+
+        # A landing line with no commit is not a receipt. The dependent stays blocked.
+        items_svc.update_item(db, dep.id, evidence=[{
+            "kind": "url", "url": PR_URL,
+            "detail": "merged by gbfleet: squash of #2574 landed as (no commit)",
+        }])
+        db.refresh(waiting)
+        _still_blocked(waiting, dep)
+
+        items_svc.update_item(db, dep.id, evidence=[{
+            "kind": "url", "url": PR_URL, "commit": MERGE,
+            "detail": f"merged by gbfleet: squash of #2574 landed as {MERGE[:12]}",
+        }])
+        db.refresh(waiting)
+        assert waiting.status == "next"
+        assert waiting.blocker == ""
+        assert any(
+            (e.get("detail") or "").startswith(f"blocker cleared: {dep.key} done")
+            for e in (waiting.evidence or [])
+        )
+
+
+def test_an_owner_close_on_base_clears_the_blocker_an_open_pr_held(client, auth):
+    """The other receipt `merge_landed` reads: an owner close with on_base."""
+    project = _project(client, auth, "Stall 2574 owner")
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "merged by hand")
+        waiting = _waiting(db, project, dep)
+        out = items_svc.owner_close(
+            db, dep.id, closer={"id": "u1", "handle": "ada"}, commit=MERGE,
+            pr_url=PR_URL)
+        assert out.status == "done"
+        db.refresh(waiting)
+        assert waiting.status == "next"
+        assert waiting.blocker == ""
+
+
+def test_sign_off_with_no_pr_still_clears_the_blocker(client, auth):
+    """A done, delivered item with no PR is on the base, as before."""
+    from app.services import fleet as fleet_svc
+
+    project = _project(client, auth, "Stall 2574 no pr")
+    with SessionLocal() as db:
+        dep = _item(db, project, "no pull request")
+        dep.status = "review"
+        dep.built_by = "builder-agent"
+        db.commit()
+        waiting = _waiting(db, project, dep)
+        out = fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1")
+        assert out.status == "done"
+        db.refresh(waiting)
+        assert waiting.status == "next"
+        assert waiting.blocker == ""
 
 
 def test_a_blocker_that_would_close_a_cycle_adds_no_link(client, auth):
