@@ -109,3 +109,82 @@ def test_the_precondition_is_asked_before_the_model_listing(no_endpoint, monkeyp
     _checked(monkeypatch)
 
     assert asked == [], "asked what models are served by an adapter that cannot spawn"
+
+
+# ---- GRPH-2551: binary present, endpoint missing is not "not installed" ------------------------
+
+def _doctor_line(monkeypatch, probe_answer: str) -> str:
+    """The doctor's row line for a verified gbagent row, adapter resolution stubbed and the
+    local-endpoint probe answering `probe_answer` — no socket opened by the test."""
+    monkeypatch.setattr(matrix_mod.adapters_mod, "resolve",
+                        lambda h, binary=None: _Resolved(ADAPTERS[h]))
+    monkeypatch.setattr(matrix_mod, "probe_local_endpoint", lambda *a, **k: probe_answer)
+    mat = matrix_mod.load()
+    import dataclasses
+
+    row = next(r for r in mat.rows if r.harness == "gbagent")
+    row = dataclasses.replace(row, status="verified", evidence=row.evidence or mat.rows[0].evidence)
+    one = matrix_mod.Matrix(rows=(row,), path=Path("<test>"))
+    lines = matrix_mod.doctor_lines(one, matrix_mod.installed_checker(), None, None)
+    return next(d for n, s, d in lines if n == f"matrix {row.key}")
+
+
+def test_a_present_binary_with_no_endpoint_is_not_called_not_installed(no_endpoint, monkeypatch):
+    detail = _doctor_line(monkeypatch, "")
+
+    assert "not installed here" not in detail
+    assert "installed: no" not in detail
+    assert f"binary present at {BIN}" in detail and "endpoint missing" in detail
+    assert "GBAGENT_BASE_URL" in detail and "78" in detail
+    # The probe found nothing, so no endpoint is invented.
+    assert "11434" not in detail and "listening" not in detail
+
+
+def test_a_listener_on_the_ollama_default_is_named_as_a_hint(no_endpoint, monkeypatch):
+    import os
+
+    detail = _doctor_line(monkeypatch, "127.0.0.1:11434")
+
+    assert "127.0.0.1:11434" in detail
+    assert "not installed here" not in detail
+    # A hint, not a setting: the variable stays unset and a spawn is still refused.
+    assert "GBAGENT_BASE_URL" not in os.environ
+    assert "78" in ADAPTERS["gbagent"].spawn_blocked(BIN)
+
+
+def test_the_row_is_still_refused_for_resolve(no_endpoint, monkeypatch):
+    """Naming the binary does not make the row spawnable (GRPH-805 still holds)."""
+    monkeypatch.setattr(matrix_mod, "probe_local_endpoint", lambda *a, **k: "127.0.0.1:11434")
+    ok, why = _checked(monkeypatch)
+
+    assert ok is False and isinstance(why, matrix_mod.BinaryPresent)
+
+
+def test_the_probe_names_a_real_listener_and_nothing_otherwise(monkeypatch):
+    import socket
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    from gbagent import llm
+
+    try:
+        monkeypatch.setattr(llm, "LOCAL_ENDPOINT", ("127.0.0.1", port))
+        # Through the matrix's name, so this also proves the delegation reaches the door.
+        assert matrix_mod.probe_local_endpoint() == f"127.0.0.1:{port}"
+    finally:
+        server.close()
+    assert matrix_mod.probe_local_endpoint() == "", "a closed port was reported as listening"
+
+
+def test_the_matrix_opens_no_socket_itself():
+    """THE BOUNCE. The probe first lived in `matrix.py`, a third network door that the
+    `test_client.py` guard missed because it only knew the HTTP libraries by name."""
+    source = Path(matrix_mod.__file__).read_text(encoding="utf-8")
+    assert "import socket" not in source and "create_connection" not in source
+
+
+def test_the_gbagent_adapter_still_opens_no_socket():
+    source = (Path(matrix_mod.__file__).parent / "adapters" / "gbagent.py").read_text(encoding="utf-8")
+    assert "socket" not in source.replace("open a socket", "")
