@@ -4130,6 +4130,7 @@ _LEAVE_DONE_MARKERS = (
     "no PR for",
     "names no PR",
     "done without a PR",
+    "could not be viewed",
     "gh pr ready failed",
     "branch protection blocks",
     "not an ancestor of",
@@ -4189,6 +4190,23 @@ def _should_leave_done(got: "propose_mod.Merged") -> bool:
         return False
     reason = got.reason or ""
     return any(marker in reason for marker in _LEAVE_DONE_MARKERS)
+
+
+def _branch_pr_receipt(item: dict, branch: str) -> str:
+    """The PR the item's evidence records for `branch` (its `pr` field, or a `pr_opened`
+    receipt naming the branch), or "" when it records none (GRPH-2561)."""
+    pr = item.get("pr")
+    if isinstance(pr, str) and pr.strip():
+        return pr.strip()
+    found = ""
+    for e in item.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") != "url":
+            continue
+        url = str(e.get("url") or "").strip()
+        if ("/pull/" in url and branch
+                and propose_mod._receipt_branch(str(e.get("detail") or "")) == branch):
+            found = url
+    return found
 
 
 #: The words of the server's refusal when a `done` item carries no pending-PR receipt
@@ -4630,11 +4648,24 @@ class Merger:
             return propose_mod.Merged(item=item_id, selector=got.selector,
                                       reason=f"done without a PR; {why}")
 
+        recorded = _branch_pr_receipt(item, branch)
+        if recorded:
+            # GRPH-2561: the ledger already holds a PR for this branch. `view` missing it is
+            # a failed lookup, not proof there is no PR, so this neither proposes a second PR
+            # nor reads as "done without a PR". The reason names the PR that could not be
+            # viewed and why.
+            why = f"the PR on record for {branch or 'the item'} ({recorded}) could not be " \
+                  f"viewed: {got.reason}"
+            observe.emit("wait", item=item_id, branch=branch, kind="pr_not_viewable",
+                         detail=f"{item_id}: {why}")
+            return propose_mod.Merged(item=item_id, selector=got.selector, reason=why)
         if not branch:
             return stuck("the item names no branch to propose")
         base = self.base or "main"
         try:
-            ahead = wt_mod.commits_beyond_base(self.repo, branch, base)
+            # GRPH-2561: the strict count. `commits_beyond_base` reads a failed rev-list as
+            # 0, which turned an unresolvable branch into "no commits beyond".
+            ahead = wt_mod.count_beyond_base(self.repo, branch, base)
         except Exception as exc:  # noqa: BLE001 - unreadable is a wait, not a skip
             return stuck(f"could not compare {branch} with {base}: {exc}")
         if ahead <= 0:

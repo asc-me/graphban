@@ -1236,6 +1236,36 @@ def commits_beyond_base(repo: Path | str, branch: str, base: str) -> int:
         return 0
 
 
+def _resolves(repo: Path | str, ref: str) -> bool:
+    proc = _bounded_git(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], repo)
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+
+
+def count_beyond_base(repo: Path | str, branch: str, base: str) -> int:
+    """`commits_beyond_base` that never reads a failure as zero (GRPH-2561).
+
+    A branch the merging repo does not hold by its bare name, but its remote does, is
+    counted at `<remote>/<branch>`: a signed-off branch pushed by another clone lives only
+    there. When git still cannot answer — a non-zero exit, a timeout, output that is not a
+    number — `GitError` carries git's reason, so the caller says "could not compare"
+    instead of "no commits beyond".
+    """
+    ref = branch
+    if not _resolves(repo, branch):
+        remote = remote_for(repo)
+        if remote and _resolves(repo, f"{remote}/{branch}"):
+            ref = f"{remote}/{branch}"
+    proc = _bounded_git(["git", "rev-list", "--count", f"{base}..{ref}"], repo)
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+        raise GitError(reason or f"git rev-list exited {proc.returncode}")
+    out = (proc.stdout or "").strip()
+    try:
+        return int(out)
+    except ValueError:
+        raise GitError(f"git rev-list --count answered {out[:80]!r}, not a number") from None
+
+
 def remote_name(repo: Path | str, branch: str) -> RemoteName:
     """Ask the remote whether `branch` is already a head.
 
