@@ -437,3 +437,78 @@ def test_a_decisions_section_with_its_own_clause_is_still_proposed(client, auth)
     dry, by = _proposed_sections(client, auth, body)
     assert "Decisions" in by
     assert dry["framing_carried"] == []
+
+
+# ── GRPH-2529: a path named in the section that is not in this repository ─────────────
+
+_P129_SECTION = "Wire contract and test fake"
+
+
+def _p129(client, auth, monkeypatch, text):
+    """A section naming another repository's `docs/contract.md`, on a graph that walked docs/."""
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = (f"# P129\n\n## {_P129_SECTION}\n{text}\n\n"
+            "## Acceptance\n- the fake speaks the wire contract\n")
+    prd = client.post("/api/prds", json={"title": "P129", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=[
+            {"path": "docs/api-reference.md", "kind": "doc", "summary": "the API reference"},
+            {"path": "backend/app/services/control.py", "kind": "file",
+             "summary": "the control-plane client"},
+        ])
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return {p["section"]: p for p in dry["proposals"]}[_P129_SECTION]
+
+
+def test_a_named_path_not_in_this_repository_is_unresolved_not_a_touchpoint(
+        client, auth, monkeypatch):
+    """P129: graphban-control's `docs/contract.md` came back as a touchpoint.
+
+    Sabotage: accepting every named path (dropping the `_not_in_repo` branch) proposes it.
+    """
+    s = _p129(client, auth, monkeypatch,
+              "The client in `backend/app/services/control.py` follows graphban-control's "
+              "`docs/contract.md` and updates `docs/api-reference.md`.")
+    assert "docs/contract.md" not in s["touchpoints"], s["touchpoint_evidence"]
+    assert "docs/contract.md (not in this repository)" in s["unresolved_nouns"], s
+    # A described path the section names is still proposed.
+    assert "backend/app/services/control.py" in s["touchpoints"]
+    assert "docs/api-reference.md" in s["touchpoints"]
+
+
+def test_a_named_path_the_section_creates_is_proposed_as_a_create(client, auth, monkeypatch):
+    s = _p129(client, auth, monkeypatch,
+              "Change `backend/app/services/control.py` and write a new "
+              "`docs/contract.md` describing the wire.")
+    by = {e["path"]: e for e in s["touchpoint_evidence"]}
+    assert by["docs/contract.md"]["create"] is True, by
+    assert not any("not in this repository" in n for n in s["unresolved_nouns"])
+
+
+def test_a_named_path_in_a_tree_the_graph_never_walked_is_still_proposed(
+        client, auth, monkeypatch):
+    """The graph describes nothing under `cli/`, so it cannot say the file is absent."""
+    s = _p129(client, auth, monkeypatch,
+              "Change `backend/app/services/control.py` and `cli/src/gban/control.py`.")
+    assert "cli/src/gban/control.py" in s["touchpoints"], s["touchpoint_evidence"]
+    by = {e["path"]: e for e in s["touchpoint_evidence"]}
+    assert by["cli/src/gban/control.py"]["create"] is False
+
+
+def test_not_in_repo_reads_the_walked_directory_and_edges():
+    live = {"docs/api-reference.md", "backend/app/x.py"}
+    walked = {"docs", "backend/app"}
+    assert prd_svc._not_in_repo("docs/contract.md", live, walked, [])
+    assert not prd_svc._not_in_repo("cli/a.py", live, walked, [])
+    # An edge to it says something in this repository uses the file.
+    edge = SimpleNamespace(src="backend/app/x.py", dst="docs/contract.md")
+    assert not prd_svc._not_in_repo("docs/contract.md", live, walked, [edge])
+    # A directory with a file under it is here.
+    assert not prd_svc._not_in_repo("backend/app/", live, {"backend"}, [])
