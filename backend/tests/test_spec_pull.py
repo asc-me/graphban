@@ -191,6 +191,48 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
 
 
+# ---- GRPH-2542: intent and strategy against the contract fake ----------------------------
+
+def test_singleton_push_needs_a_note_and_a_clash_asks_a_person(db):
+    from app.db import SessionLocal  # noqa: F401
+    from app.models import SyncLink
+    from app.security import secrets
+    from app.services import project_sync_client as psc
+    from tests.project_sync_fake import FakeConsole
+
+    tok, proj = "gb_dep_T_2542", "cp_2542"
+    fake = FakeConsole()
+    fake.add_deployment(tok, engineer="eng", label="E")
+    fake.specs.reach(proj, tok)
+    row = SyncLink(id="instance", console_url=URL, cloud_url=URL)
+    row.token_enc = secrets.encrypt(tok)
+    db.add(row)
+    db.commit()
+    t = fake.transport()
+
+    def push(body, parent, note=None):
+        return spec_pull.push_singleton(
+            db, project=proj, kind="intent", body=body, parent_hash=parent, note=note,
+            base_hash=psc.derive_base_hash(body, parent), transport=t)
+
+    first = push("why", None)
+    assert first["status"] == "ok" and first["doc_id"] == "INTENT"
+    n = len(fake.specs.bodies)
+    for blank in (None, "", "   "):
+        with pytest.raises(spec_pull.NoteRequired):
+            push("why now", first["base_hash"], blank)
+    assert len(fake.specs.bodies) == n  # nothing was sent
+    assert push("why now", first["base_hash"], "sharper")["status"] == "ok"
+    clash = push("other", None)
+    assert clash == {"status": "needs_person", "reason": "singleton_exists", "doc_id": "INTENT"}
+
+
+def test_no_singleton_row_is_not_written_not_empty():
+    rows = [{"doc_id": "INTENT", "latest": {"base_hash": "h", "body": ""}}]
+    assert spec_pull.singleton_text(rows, "intent") == ""
+    assert spec_pull.singleton_text(rows, "strategy") is None
+
+
 def test_intent_and_strategy_are_keyed_by_kind_and_never_allocated(db):
     """GRPH-2541: a singleton kind asks the console for no id and is never renumbered."""
     def refuse(*a, **k):
