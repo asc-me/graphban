@@ -7601,17 +7601,54 @@ def unplaced_names(db: Session, prd: Prd, section: str, body: str) -> list[str]:
 #: What makes a path the section names one it has to make (GRPH-2529).
 _CREATE_PATH_CUE = re.compile(
     r"\b(?:new|creates?|creating|introduces?|introducing|adds?|adding)\b", re.IGNORECASE)
+#: Between the cue and the path, these make the path where the new thing GOES or what it
+#: follows ("adds a field to `x.py`", "a new fake against `docs/contract.md`"), so the
+#: path is not the thing being made.
+_CREATE_INTO = re.compile(
+    r"\b(?:to|into|onto|from|against|per|following|matching)\b", re.IGNORECASE)
+#: Said after the path: "`x.py` (new)", "`x.py` is new", "`x.py` does not exist yet".
+_CREATE_AFTER = re.compile(
+    r"^[`'\")\s]*(?:\(new\b|,\s*(?:a\s+)?new\b|is\s+(?:a\s+)?new\b|"
+    r"(?:is|gets)\s+(?:created|added|introduced)\b|does\s+not\s+exist\b)", re.IGNORECASE)
 #: A test file: the build writes the test an acceptance clause names.
 _TEST_FILE = re.compile(
     r"(?:^|/)(?:tests?/|test_[^/]*$|[^/]*_test\.[^/]+$|[^/]*\.(?:test|spec)\.[^/]+$)")
 #: The reason a named path that is not here is listed as unresolved.
 NOT_IN_REPO = "not in this repository"
 
+# What `gban codemap` never describes (`skipped` in cli/src/gban/codemap.py). The server
+# cannot import the CLI, so the rule is mirrored here and
+# `test_the_mapper_skip_rule_matches_the_cli` holds the two together. A tracked lockfile or
+# image has no node however well its directory is described, so the graph says nothing
+# about whether it exists.
+MAPPER_SKIP_PREFIXES = ("dist-release/",)
+MAPPER_LOCKFILES = frozenset({
+    "uv.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "Cargo.lock", "Gemfile.lock", "bun.lockb", "composer.lock", "go.sum",
+})
+MAPPER_BINARY_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".bmp", ".pdf", ".zip",
+    ".gz", ".tgz", ".tar", ".whl", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3",
+    ".mp4", ".mov", ".wasm", ".so", ".dylib", ".pyc", ".sqlite", ".db", ".bin", ".jar",
+})
+
+
+def _mapper_skips(path: str) -> bool:
+    """Whether `gban codemap` leaves `path` undescribed by its name alone (GRPH-2529)."""
+    name = path.rsplit("/", 1)[-1]
+    suffix = name[name.rfind("."):].lower() if "." in name else ""
+    return (path.startswith(MAPPER_SKIP_PREFIXES) or name in MAPPER_LOCKFILES
+            or suffix in MAPPER_BINARY_SUFFIXES)
+
 
 def _says_to_create(raw: str, path: str) -> bool:
     """Whether a sentence naming `path` says the section makes it (GRPH-2529).
 
-    A test file counts: the section names the test its builder writes.
+    Asked only of a path the graph shows is not here (`_not_in_repo`), so a file that
+    exists is never a create. A test file counts: the section names the test its builder
+    writes. Otherwise the sentence has to make the PATH the new thing: "a new
+    `docs/x.md`", "create the migration in `…/0042_x.py`", "`x.py` (new)". "Adds a field
+    to `x.py`" makes the field, and `x.py` is somewhere it goes.
     """
     if _TEST_FILE.search(path.rstrip("/")):
         return True
@@ -7619,12 +7656,17 @@ def _says_to_create(raw: str, path: str) -> bool:
     needle = path.lower()
     start = 0
     while (i := low.find(needle, start)) >= 0:
+        end = i + len(needle)
         ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(raw, 0, i)]
-        nxt = _PHRASE_SENTENCE_END.search(raw, i + len(needle))
-        sentence = raw[ends[-1] if ends else 0:nxt.start() if nxt else len(raw)]
-        if _CREATE_PATH_CUE.search(sentence):
+        nxt = _PHRASE_SENTENCE_END.search(raw, end)
+        before = raw[ends[-1] if ends else 0:i]
+        after = raw[end:nxt.start() if nxt else len(raw)]
+        cues = list(_CREATE_PATH_CUE.finditer(before))
+        if cues and not _CREATE_INTO.search(before, cues[-1].end()):
             return True
-        start = i + len(needle)
+        if _CREATE_AFTER.match(after):
+            return True
+        start = end
     return False
 
 
@@ -7637,7 +7679,13 @@ def _not_in_repo(token: str, live_files: set[str], walked: set[str], edges) -> b
     the graph never described says nothing, so a path in it is still proposed.
     GRPH-P129 named another repository's `docs/contract.md`; this repo's `docs/` is
     described and has no such file.
+
+    The graph also says nothing about a path the mapper never describes: a lockfile, a
+    binary (`backend/uv.lock`, `docs/design/**/*.png` are tracked here with no node), or a
+    directory written with its `/`, which may hold only such files. Those are never absent.
     """
+    if token.endswith("/") or _mapper_skips(token):
+        return False
     path = token.rstrip("/")
     if _dir_of(path) not in walked:
         return False
@@ -7673,16 +7721,18 @@ def _outright_paths(raw: str, all_nodes, nodes, gone: set[str], edges):
             note = "; the code graph marks it stale"
         elif token.rstrip("/") not in known:
             note = "; the code graph does not describe it"
-            if _says_to_create(raw, token):
-                # GRPH-2529. A file the section makes has no node yet.
+            # GRPH-2529. Only a path the graph shows is not here is a create or a miss; one
+            # it cannot speak for is proposed as written, `create: false`, as before.
+            if _not_in_repo(token, live_files, walked, edges):
+                if not _says_to_create(raw, token):
+                    # Another repository's file (P129's `docs/contract.md`): an item filed
+                    # with it would reserve a path nobody can edit here.
+                    if token not in absent:
+                        absent.append(token)
+                    continue
+                # A file the section makes has no node yet.
                 outright_creates.add(path)
                 note += "; the section creates it"
-            elif _not_in_repo(token, live_files, walked, edges):
-                # GRPH-2529. Another repository's file (P129's `docs/contract.md`): an item
-                # filed with it would reserve a path nobody can edit here.
-                if token not in absent:
-                    absent.append(token)
-                continue
         else:
             note = ""
         outright[path] = f"path `{token}` named in the section{note}"
