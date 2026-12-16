@@ -539,12 +539,12 @@ def _signed_off_then_reworked(git_repo: Path) -> tuple[str, str]:
     return signed, head
 
 
-def _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied):
+def _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied, row=None):
     from gbfleet import until_delegate
     from gbfleet.seat import Seat
     from tests.test_supervisor import _factory as sup_factory, _server
 
-    rows = {"GRPH-9": dict(_SIGNED_OFF_REWORK)}
+    rows = {"GRPH-9": dict(_SIGNED_OFF_REWORK if row is None else row)}
     monkeypatch.setattr(until_delegate, "item_status", lambda _planner: rows)
     client = _server(workspace, items=[{"id": k, **v} for k, v in rows.items()])
     seat = Seat(code="WORKER-7F3K", server_url="http://gb.invalid", api_key=KEY,
@@ -562,6 +562,53 @@ def _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied)
             if proc is not None and proc.poll() is None:
                 proc.terminate()
     return wave
+
+
+def test_one_run_builds_an_item_then_reworks_it_on_the_same_branch(
+    git_repo: Path, tmp_path: Path, scripts, monkeypatch,
+):
+    """GRPH-2563, as it happened: both spawns are the drain's own `_spawn_one`, sharing the
+    run's `occupied` and `children`. Nothing here puts the branch in `occupied` by hand.
+
+    The first spawn cuts `gb/w-1` and its child builds A there. The child exits, the run
+    drops it from `children` (as `until.run` does every cycle) and its worktree is reaped.
+    The item is signed off at A, the head moves to B, and it is sent back. The second spawn
+    of the same run starts the rework on `gb/w-1` at B. No `gb/w-2` is cut.
+
+    Sabotage: drop `release_own_branch` from `_spawn_one` and drop the `bounced in taken`
+    guard in `_start`. The rework is cut onto a fresh `gb/w-2` at the base, and this fails.
+    """
+    workspace = tmp_path / "ws"
+    children: list = []
+    occupied: set[str] = set()
+    first = {"status": "next", "claimed_by": "", "branch": ""}
+    _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied, row=first)
+    (builder,) = children
+    assert builder.branch == "gb/w-1"
+    assert occupied == {"gb/w-1"}, "the run records the builder's branch as taken"
+
+    # The builder's work is committed as A and it exits. A second commit moves the head to B.
+    builder.process.wait(timeout=30)
+    tree = Path(builder.worktree)
+    (tree / "built.py").write_text("A\n")
+    _git(tree, "add", "built.py")
+    _git(tree, *_CFG, "commit", "-qm", "GRPH-9: build")
+    (tree / "built.py").write_text("B\n")
+    _git(tree, *_CFG, "commit", "-qam", "GRPH-9: rework")
+    head = _git(tree, "rev-parse", "HEAD")
+    # What the run does with a child that exited: reaped, and dropped from `children`.
+    _git(git_repo, "worktree", "remove", "--force", str(tree))
+    children[:] = [c for c in children if c.running]
+    assert children == [] and occupied == {"gb/w-1"}, "still taken, with nobody on it"
+
+    sent_back = {**_SIGNED_OFF_REWORK, "branch": "gb/w-1"}
+    wave = _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied,
+                         row=sent_back)
+
+    assert [c.branch for c in children] == ["gb/w-1"], (wave.failures, wave.resume_blocked)
+    assert wave.resumed == ["gb/w-1"]
+    assert _git(Path(children[0].worktree), "rev-parse", "HEAD") == head
+    assert not _git(git_repo, "branch", "--list", "gb/w-2"), "a fresh branch was cut"
 
 
 def test_a_rework_after_sign_off_continues_on_the_branch_with_the_pr(
