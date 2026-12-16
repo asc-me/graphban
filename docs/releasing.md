@@ -27,6 +27,36 @@ The refusal is not fussiness. A version number on PyPI **can never be reused**: 
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
 
+## Major versions and their release notes
+
+Both workflows also run `scripts/graphban_release.py check-major-bump <tag>` before they
+build, and a refusal publishes nothing (GRPH-2524). It compares the tag with the highest
+earlier `fleet-v*` / `cli-v*` tag:
+
+| The tag is | What it is held to |
+| --- | --- |
+| not a major bump (`1.4.2` → `1.5.0`) | nothing — no notes file is needed |
+| the 1.0 cut (`0.x` → `1.0.0`) | notes that link [stability.md](stability.md), which says what 1.0 freezes |
+| a later major (`1.x` → `2.0.0`) | notes with a `## Breaking` section that lists each breaking change |
+| a major bump to anything else (`0.18.74` → `2.0.0`, `1.4.2` → `2.1.0`) | refused: a major lands on the next `N.0.0` |
+
+**The notes are a file: `docs/release-notes/<tag>.md`**, for example
+`docs/release-notes/fleet-v2.0.0.md`, read from the tagged commit — so they are merged before
+the tag is pushed, in the PR that bumps the version or one beside it. Not the annotated tag's
+message: `git tag -a -F notes.md` deletes every line that starts with `#`, the `## Breaking`
+heading included.
+
+[stability.md](stability.md#breaking-changes) says what counts as a breaking change. A
+`## Breaking` heading with nothing under it is refused like a missing one. Each refusal names
+the file to add or the tag to push instead. To try notes before they are merged:
+
+```bash
+python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0 --notes draft.md
+```
+
+No earlier tag in sight for a `1.x`-or-later tag is refused as unmeasured rather than passed
+as a first release; `git fetch --tags origin` and run it again.
+
 ## The one-time setup, which cannot be automated from here
 
 Trusted publishing is an act on a PyPI account, so a workflow cannot arrange it. For **each**

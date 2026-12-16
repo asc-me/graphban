@@ -10,6 +10,7 @@ that tag — compose via the host helper, native via `graphban_host.py upgrade`.
     python3 scripts/graphban_release.py stamp          # writes the three version files
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
+    python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
 and does not stamp fleet (that distribution stays 0.1.0 until it has its own cut).
@@ -1130,6 +1131,14 @@ def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.dat
 #: A package release tag: `fleet-v1.2.3` / `cli-v1.2.3` (the release-*.yml triggers).
 PACKAGE_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)$")
 _BREAKING_RE = re.compile(r"^##\s+Breaking\b[^\n]*\n(?P<body>.*?)(?=^#{1,2}\s|\Z)", re.M | re.S)
+#: Where a package release's notes live: `docs/release-notes/<tag>.md`, read at the tagged
+#: commit (GRPH-2524). A file, not the annotated tag's message: `git tag -a -F notes.md`
+#: strips every line that starts with `#` — measured, it deletes the `## Breaking` heading
+#: this rule looks for — and a file goes through a PR like the change it describes.
+PACKAGE_NOTES_DIR = pathlib.Path("docs/release-notes")
+STABILITY_DOC = "docs/stability.md"
+#: A markdown link whose target is stability.md, or the repo path written out.
+_STABILITY_LINK_RE = re.compile(r"\]\([^)\s]*stability\.md|docs/stability\.md")
 
 
 def parse_package_tag(raw: str) -> tuple[str, tuple[int, int, int]] | None:
@@ -1139,8 +1148,23 @@ def parse_package_tag(raw: str) -> tuple[str, tuple[int, int, int]] | None:
     return m.group(1), (int(m.group(2)), int(m.group(3)), int(m.group(4)))
 
 
+def package_notes_path(tag: str) -> pathlib.Path:
+    return PACKAGE_NOTES_DIR / f"{tag}.md"
+
+
+def read_package_notes(repo: pathlib.Path, tag: str, ref: str, *, git_run=None) -> str | None:
+    """`docs/release-notes/<tag>.md` at `ref`. None when that commit has no such file.
+
+    At the commit, not cwd, for the reason `read_stamped_at` is: the notes a release is held
+    to are the ones that were merged with it, not an edit made beside the tag.
+    """
+    run = git_run or git
+    proc = run(repo, "show", f"{ref}:{package_notes_path(tag).as_posix()}", check=False)
+    return (proc.stdout or "") if proc.returncode == 0 else None
+
+
 def previous_package_tag(repo: pathlib.Path, tag: str, *, git_run=None) -> str | None:
-    """Highest `<package>-v*` tag strictly before `tag`, local or on origin. None: first cut."""
+    """Highest `<package>-v*` tag strictly before `tag`, local or on origin. None: none seen."""
     parsed = parse_package_tag(tag)
     if parsed is None:
         return None
@@ -1162,38 +1186,69 @@ def has_breaking_section(notes: str) -> bool:
     return bool(m and m.group("body").strip())
 
 
-def check_major_bump(tag: str, previous: str | None, notes: str) -> tuple[bool, str]:
-    """(ok, message). After 1.0, a major bump must say what breaks (GRPH-2524).
+def check_major_bump(tag: str, previous: str | None,
+                     notes: str | None) -> tuple[bool, str]:
+    """(ok, message). A major bump is held to its release notes (GRPH-2524).
 
-    The 0.x → 1.0.0 cut itself is not held to it — it freezes the surface rather than
-    breaking one, and its notes link docs/stability.md instead. Every later major is.
+    `notes` is the text of `docs/release-notes/<tag>.md`, or None when there is no such file.
+
+    - Not a major bump over `previous`: passes, notes or not.
+    - A major bump lands on the next `N.0.0` and nowhere else. `0.18.74 -> 2.0.0` is not the
+      1.0 cut and `1.4.2 -> 2.1.0` is not 2.0.0; a version on PyPI can never be reused, so the
+      number is refused before the upload rather than explained after it.
+    - `0.x -> 1.0.0` is the 1.0 cut. It freezes the surface rather than breaking one, so it is
+      held to notes that link docs/stability.md, not to `## Breaking`.
+    - Every later major needs a `## Breaking` section with something in it.
+    - No earlier tag in sight for a 1.x-or-later tag is unmeasured, not a first release.
     """
     parsed = parse_package_tag(tag)
     if parsed is None:
         return False, f"{tag!r} is not a package tag (fleet-vX.Y.Z or cli-vX.Y.Z)"
     package, want = parsed
+    path = package_notes_path(tag).as_posix()
     prev = parse_package_tag(previous or "")
     if prev is None:
-        return True, f"{tag}: first {package} tag, no major bump to check"
+        if want[0] < 1:
+            return True, f"{tag}: first {package} tag, no major bump to check"
+        return False, (f"{tag}: no earlier {package}-v* tag is visible here or on origin, so "
+                       "whether this is a major bump is unmeasured, not no. Run "
+                       "`git fetch --tags origin` and check again")
     old = prev[1]
     if want[0] <= old[0]:
         return True, f"{tag}: not a major bump over {previous}"
+    nxt = f"{package}-v{old[0] + 1}.0.0"
+    if want != (old[0] + 1, 0, 0):
+        what = "the 1.0 cut" if old[0] < 1 else "the next major"
+        return False, (f"{tag} is a major bump over {previous} but is not {what}, which is "
+                       f"{nxt}. Tag {nxt}, or a {old[0]}.x version if nothing breaks")
+    where = f"its release notes ({path})" if notes is not None else \
+        f"it has no release notes: {path} is not in the tagged commit"
     if old[0] < 1:
-        return True, f"{tag}: the 1.0 cut over {previous} — notes link docs/stability.md"
-    if has_breaking_section(notes):
+        if notes is not None and _STABILITY_LINK_RE.search(notes):
+            return True, f"{tag}: the 1.0 cut over {previous}, notes link {STABILITY_DOC}"
+        missing = f"{where} do not link {STABILITY_DOC}" if notes is not None else where
+        return False, (f"{tag} is the 1.0 cut over {previous} and {missing}. Add {path} "
+                       f"with a link to {STABILITY_DOC} (what 1.0 freezes), merge it, then tag")
+    if notes is not None and has_breaking_section(notes):
         return True, f"{tag}: major bump over {previous}, notes carry ## Breaking"
-    return False, (f"{tag} is a major bump over {previous} and its release notes have no "
-                   "`## Breaking` section. Add one listing each breaking change "
-                   "(docs/stability.md says what counts), or release a minor instead")
+    missing = f"{where} have no `## Breaking` section" if notes is not None else where
+    return False, (f"{tag} is a major bump over {previous} and {missing}. Add {path} with a "
+                   f"`## Breaking` section listing each breaking change ({STABILITY_DOC} says "
+                   f"what counts), merge it, then tag — or release a {old[0]}.x version instead")
 
 
-def cmd_check_major_bump(repo: pathlib.Path, tag: str, notes_path: str, *,
-                         git_run=None) -> int:
-    try:
-        notes = sys.stdin.read() if notes_path == "-" else \
-            pathlib.Path(notes_path).read_text(encoding="utf-8")
-    except OSError as e:
-        return _fail(f"could not read release notes {notes_path}: {e}")
+def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
+                         notes_path: str | None = None, git_run=None) -> int:
+    """`notes_path` (a file, or `-` for stdin) is for trying notes before they are merged; the
+    release workflows pass none and are held to the file in the tagged commit."""
+    if notes_path:
+        try:
+            notes: str | None = sys.stdin.read() if notes_path == "-" else \
+                pathlib.Path(notes_path).read_text(encoding="utf-8")
+        except OSError as e:
+            return _fail(f"could not read release notes {notes_path}: {e}")
+    else:
+        notes = read_package_notes(repo, tag, ref, git_run=git_run)
     ok, msg = check_major_bump(tag, previous_package_tag(repo, tag, git_run=git_run), notes)
     if not ok:
         return _fail(msg)
@@ -1224,10 +1279,15 @@ def main(argv: list[str] | None = None) -> int:
     p_fleet.add_argument("tag")
     p_fleet.add_argument("--ref", default="HEAD")
 
-    p_major = sub.add_parser("check-major-bump",
-                             help="refuse a post-1.0 major package tag without ## Breaking notes")
+    p_major = sub.add_parser(
+        "check-major-bump",
+        help="refuse a major fleet-v*/cli-v* tag whose release notes do not say what breaks")
     p_major.add_argument("tag", help="fleet-vX.Y.Z or cli-vX.Y.Z")
-    p_major.add_argument("--notes", required=True, help="release notes file, or - for stdin")
+    p_major.add_argument("--ref", default="HEAD",
+                         help="commit whose docs/release-notes/<tag>.md is read (default HEAD)")
+    p_major.add_argument("--notes", default="",
+                         help="read these notes instead (a file, or - for stdin): a dry run "
+                              "before the notes are merged")
 
     p_pub = sub.add_parser("publish",
                            help="pack + GitHub Release for the stamped ref")
@@ -1255,7 +1315,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-fleet-tag":
         return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
     if args.cmd == "check-major-bump":
-        return cmd_check_major_bump(repo, args.tag, args.notes)
+        return cmd_check_major_bump(repo, args.tag, ref=args.ref,
+                                    notes_path=args.notes or None)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,
