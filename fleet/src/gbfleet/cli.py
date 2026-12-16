@@ -21,6 +21,7 @@ from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, resolve
 from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import doctor
+from . import server_compat
 from . import drain as drain_mod
 from . import service as service_mod
 from . import surface as surface_mod
@@ -2716,6 +2717,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                           allowed=SPAWN_READS | MERGE_TOOLS, project_id=args.project)
     else:
         client = Graphban(base_url=args.server, api_key=api_key, allowed=SPAWN_READS, project_id=args.project)
+    # GRPH-2522: never against a box older than the CalVer this gbfleet was released with.
+    box = server_compat.check(client)
+    if box.refused:
+        print(f"gbfleet up: {box.detail}", file=sys.stderr)
+        client.close()
+        return 2
+    if box.outcome == server_compat.UNKNOWN:
+        print(f"gbfleet up: {box.detail}", file=sys.stderr)
     try:
         try:
             chosen = resolve_wave_base(repo, client, base_branch=args.base or "")

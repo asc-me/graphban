@@ -59,6 +59,7 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
+from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of, DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger,
@@ -370,6 +371,14 @@ def run(
                 "--max-workers 0 cannot be combined with pre-minted seats: every child this "
                 "supervisor spawns is a reviewer, and only the server can mint a seat that may "
                 "review but not claim. Drop --seats and let the loop mint review-only seats")
+        # GRPH-2522. Fleet N runs against the box CalVer it was released with or any later
+        # one, never an older box. Inside the try, so the refusal is the same
+        # `{"ok": false, "reason": "config"}` (exit 2) every other startup refusal is, and it
+        # names both versions. A box whose version cannot be read is said as that and run.
+        box = server_compat.check(planner)
+        if box.refused:
+            raise ConfigError(box.detail)
+        observe.emit("box", detail=box.detail)
         # GRPH-1190. An old key after a retag, a legacy key, or the frozen internal id all
         # name the same PRD to the server, but a review row's `prd_id` is its CURRENT key.
         # Resolved once here and used for every comparison below, so the PRD's own rows are
