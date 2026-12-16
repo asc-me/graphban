@@ -149,8 +149,27 @@ def test_report_lists_each_harness_installed_version_and_state(home, monkeypatch
     got = {h["name"]: h for h in machine._harnesses()}
     assert got["claude"] == {"name": "claude", "installed": True, "version": "2.1.0",
                              "state": "available", "detail": ""}
-    assert got["grok"]["installed"] is False and got["grok"]["state"] == "not_probed"
+    assert "grok" not in got  # not on PATH: not reported (GRPH-2547)
     assert got["codex"]["installed"] is True and got["codex"]["state"] == "not_probed"  # D6
+
+
+def test_report_lists_gbagent_and_qwen_when_on_path_never_probed(home, monkeypatch):
+    monkeypatch.setattr("gban.machine.shutil.which",
+                        lambda b: f"/bin/{b}" if b in ("gbagent", "qwen") else None)
+    monkeypatch.setattr("gban.machine._binary_version", lambda exe: "0.4.0")
+    monkeypatch.setattr("gban.machine.probe", lambda name: pytest.fail(f"probed {name}"))
+    got = {h["name"]: h for h in machine._harnesses()}
+    assert set(got) == {"gbagent", "qwen"}
+    for name in ("gbagent", "qwen"):
+        assert got[name] == {"name": name, "installed": True, "version": "0.4.0",
+                             "state": "not_probed", "detail": ""}
+
+
+def test_a_path_with_no_harness_reports_an_empty_list(home, monkeypatch):
+    monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
+    monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
+    assert machine._harnesses() == []
+    assert machine.payload("graphban", [])["harnesses"] == []
 
 
 # --- The bridge token rides on the report (GRPH-2084) ------------------------------------------

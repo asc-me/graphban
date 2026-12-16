@@ -260,6 +260,19 @@ class Adapter:
         """
         return asked == answered
 
+    def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
+        """The line `resolve` raises when `version` is outside `support` (GRPH-2549).
+
+        Overridden where a banner carries more than one version (grok) or where the binary
+        under this adapter's name can turn out to be a different product (cursor-agent), so
+        the refusal names what was printed and what was compared rather than a bare number.
+        `version` is still `parse_version(reported)`: the first dotted run, for every adapter.
+        """
+        return (
+            f"adapter {self.name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
+            f"and this adapter supports {self.support.describe()}. Refusing to spawn."
+        )
+
     def stream_touched(self, text: str) -> list[str]:
         """Paths this vendor's stdout says the run wrote. Default: the stream is silent.
 
@@ -732,11 +745,7 @@ def resolve(
     reported = _run_version(found, adapter.version_argv)
     version = parse_version(reported)
     if not adapter.support.permits(version):
-        raise VersionUnsupported(
-            f"adapter {name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
-            f"and this adapter supports {adapter.support.describe()}. Refusing to spawn.",
-            parsed=version,
-        )
+        raise VersionUnsupported(adapter.version_refusal(found, reported, version), parsed=version)
 
     asked = (tuning or Tuning()).named()
     if unsupported := asked - adapter.tuning:

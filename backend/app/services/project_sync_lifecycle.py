@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.models import Project, SyncManifest, SyncOutbox, SyncProject, User
+from app.models import (Prd, PrdVersion, Project, RemoteSpec, SyncManifest, SyncOutbox,
+                        SyncProject, User)
 from app.services import project_sync_client as client
 from app.services import project_sync_outbox as outbox
 from app.services import project_sync_payload as payload
@@ -288,6 +289,52 @@ def holders_on(mapping: SyncProject | None) -> bool:
     """
     return (mapping is not None and effective_sync(mapping) == EFFECTIVE_FULL
             and mapping.reported_sync == EFFECTIVE_FULL)
+
+
+def keep_last_copy(db: Session) -> list[str]:
+    """Unlink: every spec last pulled from the console becomes this box's own PRD.
+
+    A linked box holds the console's specs as read-only ``remote_spec`` rows. Unlinking makes
+    the box the reference again, so each is kept as a local, editable ``Prd`` carrying the last
+    title and body, under the id the console gave it when that id and number are free here;
+    otherwise it is numbered locally, never dropped or overwritten. A spec whose project is
+    gone is dropped with its row. Returns the ids kept. Calling it twice changes nothing.
+    """
+    from app.services import keys, spec_pull
+
+    kept: list[str] = []
+    for row in db.scalars(select(RemoteSpec).order_by(RemoteSpec.prd_id)).all():
+        if not spec_pull.is_prd_copy(row):
+            continue  # intent, strategy and boards are not PRDs: left as pulled
+        project = db.get(Project, row.project_id)
+        if project is not None and db.get(Prd, row.prd_id) is None:
+            number = _free_number(db, project.id, row.prd_id)
+            if number is not None:
+                prd_id = row.prd_id
+            else:
+                prd_id, number = keys.mint(db, project.id, "prd")
+            body = row.body or ""
+            db.add(Prd(id=prd_id, number=number, project_id=project.id,
+                       title=row.title or prd_id, status="draft", version="v0.1",
+                       body=body, linked=[], created_by=None))
+            db.flush()
+            db.add(PrdVersion(prd_id=prd_id, version="v0.1", date="just now", body=body,
+                              note="Kept from the console's last copy on unlink."))
+            kept.append(prd_id)
+        db.delete(row)
+        db.flush()
+    db.commit()
+    return kept
+
+
+def _free_number(db: Session, project_id: str, prd_id: str) -> int | None:
+    """The number inside ``prd_id`` (``TAG-P129`` -> 129) when this project has not used it."""
+    tail = prd_id.rsplit("-P", 1)[-1]
+    if not tail.isdigit():
+        return None
+    n = int(tail)
+    taken = db.scalar(select(Prd.id).where(Prd.project_id == project_id, Prd.number == n))
+    return None if taken else n
 
 
 def non_home(mapping: SyncProject | None) -> bool:

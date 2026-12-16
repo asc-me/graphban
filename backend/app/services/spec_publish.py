@@ -26,6 +26,20 @@ title, status, grill state or decomposed items with the body unchanged is not a 
 so it is not re-sent: the console's copy of those fields is as of the last body edit. That is
 deliberate — the `Idempotency-Key` is per (prd_id, base_hash), so a console would treat such
 a resend as a replay of the version it already holds.
+
+Spec sync protocol 2 (GRPH-2531, graphban-control docs/spec-sync-contract.md section 2): every
+spec call carries `X-Spec-Protocol: 2` (`spec_headers`). A console that answers with the same
+header speaks protocol 2: an accepted push records the console's `base_hash` as the version
+the box holds (`SpecPublish.held_hash`), and the next push of that spec names it as
+`parent_hash`, with a `base_hash` that mixes the parent in (section 4) so restored text is a
+new version and not a repeat. A protocol 2 purge is refused `purge_in_console` (section 10):
+deleting is a console action, so the box stops asking and reports the spec under `kept`.
+Until a protocol 2 console has answered for a spec the push is the protocol 1 body.
+
+A spec a protocol 2 pull came back without was purged in the console (GRPH-2532, contract
+section 7): `spec_pull` marks its row `not_on_console_at`, and from then on this box neither
+pushes that PRD nor asks the console to purge it. The mark is cleared only by a pull that
+serves the spec again.
 """
 from __future__ import annotations
 
@@ -43,6 +57,11 @@ logger = logging.getLogger("graphban.spec_publish")
 _TIMEOUT = 30.0
 _PATH = "/api/sync/specs"
 SPECS_FEATURE = "specs"
+#: Contract section 2: the marker the box sends on every spec call, and a protocol 2
+#: console's answer carries back.
+SPEC_PROTOCOL_HEADER = "X-Spec-Protocol"
+SPEC_PROTOCOL = "2"
+PURGE_IN_CONSOLE = "purge_in_console"
 
 
 class NotServed(Exception):
@@ -63,13 +82,50 @@ def console_serves_specs(cloud_url: str) -> bool:
         return False
 
 
+def spec_headers(api_key: str, cloud_project: str | None = None) -> dict:
+    """The headers of every spec call: the key, the protocol marker, and the console project
+    when the box has one mapped (contract section 3: a pinned key needs none)."""
+    headers = {"X-API-Key": api_key, SPEC_PROTOCOL_HEADER: SPEC_PROTOCOL}
+    if cloud_project:
+        headers["X-Cloud-Project"] = cloud_project
+    return headers
+
+
+def speaks_protocol_2(resp: object) -> bool:
+    """Did the console answer with the protocol 2 marker (contract section 2)?"""
+    headers = getattr(resp, "headers", None) or {}
+    return str(headers.get(SPEC_PROTOCOL_HEADER) or "").strip() == SPEC_PROTOCOL
+
+
+def cloud_project_of(db: Session, project_id: str) -> str | None:
+    """The console project a local project is mapped to, if the box holds a mapping."""
+    from app.services import link_device
+
+    row = link_device.mappings(db).get(project_id)
+    return (row.cloud_project_id or None) if row is not None else None
+
+
+def push_hash(body: str, parent_hash: str | None) -> str:
+    """The `base_hash` a push names. With no console version held it is the body hash the box
+    always sent (protocol 1 revisions are checked against it); with one held it mixes the
+    parent in (contract section 4)."""
+    from app.services import prds as prd_svc
+    from app.services import project_sync_client as psc
+
+    if not parent_hash:
+        return prd_svc.body_hash(body or "")
+    return psc.derive_base_hash(body or "", parent_hash)
+
+
 def idempotency_key(prd_id: str, base_hash: str) -> str:
     """One key per (prd_id, base_hash): a resend of the same version is a replay."""
     return hashlib.sha256(f"spec:{prd_id}:{base_hash}".encode()).hexdigest()
 
 
-def spec_payload(db: Session, prd: Prd, project: Project) -> dict:
-    """The console's copy of one PRD version."""
+def spec_payload(db: Session, prd: Prd, project: Project,
+                 parent_hash: str | None = None) -> dict:
+    """The console's copy of one PRD version. `parent_hash` is the console version the box
+    holds (protocol 2); without one the body is the protocol 1 body."""
     from app.services import prds as prd_svc
 
     grill = prd_svc.completion(db, prd.id)
@@ -80,7 +136,7 @@ def spec_payload(db: Session, prd: Prd, project: Project) -> dict:
         "title": prd.title,
         "status": prd.status,
         "body_markdown": prd.body or "",
-        "base_hash": prd_svc.body_hash(prd.body or ""),
+        "base_hash": push_hash(prd.body or "", parent_hash),
         "grill": {"complete": bool(grill["complete"]),
                   "outstanding": len(grill["outstanding"])},
         "items": items,
@@ -88,19 +144,52 @@ def spec_payload(db: Session, prd: Prd, project: Project) -> dict:
     version = (prd.version or "").strip()
     if version:
         payload["version"] = version
+    if parent_hash:
+        payload["parent_hash"] = parent_hash
     return payload
 
 
-def _post(base: str, api_key: str, body: dict) -> httpx.Response:
-    return httpx.post(f"{base}{_PATH}", json=body, timeout=_TIMEOUT, headers={
-        "X-API-Key": api_key,
-        "Idempotency-Key": idempotency_key(body["prd_id"], body["base_hash"])})
+def _post(base: str, api_key: str, body: dict, cloud_project: str | None = None
+          ) -> httpx.Response:
+    headers = spec_headers(api_key, cloud_project)
+    headers["Idempotency-Key"] = idempotency_key(body["prd_id"], body["base_hash"])
+    return httpx.post(f"{base}{_PATH}", json=body, timeout=_TIMEOUT, headers=headers)
 
 
-def _delete(base: str, api_key: str, row: SpecPublish) -> httpx.Response:
+def _delete(base: str, api_key: str, row: SpecPublish, cloud_project: str | None = None
+            ) -> httpx.Response:
     return httpx.request("DELETE", f"{base}{_PATH}", timeout=_TIMEOUT,
-                         headers={"X-API-Key": api_key},
+                         headers=spec_headers(api_key, cloud_project),
                          json={"project": row.project_name, "prd_id": row.prd_id})
+
+
+def _detail(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001 — a refusal without a JSON body names nothing
+        return ""
+    return str(data.get("detail") or "") if isinstance(data, dict) else ""
+
+
+def _renumbered_to(resp: httpx.Response) -> str | None:
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict) or data.get("renumbered") is not True:
+        return None
+    got = data.get("doc_id")
+    return got if isinstance(got, str) and got else None
+
+
+def _answered_hash(resp: httpx.Response, sent: str) -> str:
+    """The `base_hash` a protocol 2 console answered for the version stored (or repeated)."""
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        return sent
+    got = data.get("base_hash") if isinstance(data, dict) else None
+    return got if isinstance(got, str) and got else sent
 
 
 def _accepted(resp: httpx.Response) -> bool:
@@ -139,13 +228,22 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
     published: list[str] = []
     purged: list[str] = []
+    kept: list[str] = []
+    not_on_console: list[str] = []
     failed: list[dict] = []
 
     for prd_id, row in sorted(recorded.items()):
         if prd_id in wanted:
             continue
+        if row.not_on_console_at is not None:
+            # Purged in the console already: there is nothing to ask it to delete. The mark
+            # stays while the PRD does, so turning publishing back on does not push it again.
+            if db.get(Prd, prd_id) is None:
+                db.delete(row)
+                db.commit()
+            continue
         try:
-            resp = _delete(base, api_key, row)
+            resp = _delete(base, api_key, row, cloud_project_of(db, row.project_id))
         except (httpx.HTTPError, OSError) as e:
             failed.append({"prd_id": prd_id, "op": "purge", "error": type(e).__name__})
             continue
@@ -155,6 +253,12 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             db.delete(row)
             db.commit()
             purged.append(prd_id)
+        elif speaks_protocol_2(resp) and _detail(resp) == PURGE_IN_CONSOLE:
+            # Section 10: deleting is a console action. The console keeps the spec, so the
+            # box stops asking; it is not a failure to retry on every sync.
+            db.delete(row)
+            db.commit()
+            kept.append(prd_id)
         else:
             logger.warning("console refused the spec purge for %s: %s", prd_id, resp.status_code)
             failed.append({"prd_id": prd_id, "op": "purge", "status": resp.status_code})
@@ -164,9 +268,15 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         row = recorded.get(prd_id)
         if row is not None and row.base_hash == current:
             continue
-        body = spec_payload(db, prd, project)
+        if row is not None and row.not_on_console_at is not None:
+            # Contract section 7: purged in the console. The box keeps its copy and does not
+            # push it again by itself, however the PRD changes here.
+            not_on_console.append(prd_id)
+            continue
+        parent = (row.held_hash or None) if row is not None else None
+        body = spec_payload(db, prd, project, parent_hash=parent)
         try:
-            resp = _post(base, api_key, body)
+            resp = _post(base, api_key, body, cloud_project_of(db, project.id))
         except (httpx.HTTPError, OSError) as e:
             failed.append({"prd_id": prd_id, "op": "publish", "error": type(e).__name__})
             continue
@@ -176,17 +286,29 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             logger.warning("console refused the spec %s: %s", prd_id, resp.status_code)
             failed.append({"prd_id": prd_id, "op": "publish", "status": resp.status_code})
             continue
+        if speaks_protocol_2(resp) and _renumbered_to(resp) not in (None, prd_id):
+            # A link-time clash (contract section 5 step 5): the console stored this version
+            # under another id. Nothing is recorded under this id; renaming is GRPH-2537.
+            failed.append({"prd_id": prd_id, "op": "publish",
+                           "renumbered_to": _renumbered_to(resp)})
+            continue
         if row is None:
             row = SpecPublish(prd_id=prd_id, project_id=project.id)
             db.add(row)
         row.project_id = project.id
         row.project_name = body["project"]
         row.base_hash = current
+        if speaks_protocol_2(resp):
+            row.held_hash = _answered_hash(resp, body["base_hash"])
         row.published_at = utcnow()
         db.commit()
         published.append(prd_id)
 
     out: dict = {"published": published, "purged": purged}
+    if kept:
+        out["kept"] = kept
+    if not_on_console:
+        out["not_on_console"] = not_on_console
     if failed:
         out["failed"] = failed
     return out
