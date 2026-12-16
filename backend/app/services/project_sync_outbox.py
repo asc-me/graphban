@@ -47,6 +47,10 @@ CHANGE_HISTORY = "history"
 CHANGE_CLASSES = (CHANGE_STATUS, CHANGE_NEW, CHANGE_EDIT, CHANGE_HISTORY)
 _RANK = {name: i for i, name in enumerate(CHANGE_CLASSES)}
 
+#: A spec version waiting on `publish_specs` (GRPH-2535). Not a replica entity: `due()`
+#: leaves it out, and the specs flag — not `sync_level` — decides whether it is pushed.
+SPEC_ENTITY = "spec"
+
 #: D11. One row per entity is what enforces it; `backlog_bytes` is the estimate of the rows
 #: actually stored. `backlog_full` compares that estimate to this cap. A read that did not
 #: measure the table reports null, not "under the cap".
@@ -224,8 +228,53 @@ def note_event(db: Session, *, project_id: str | None, target_type: str = "",
         return None
 
 
+def queue_spec(db: Session, *, project_id: str, doc_id: str, base_hash: str,
+               now: datetime | None = None) -> SyncOutbox | None:
+    """Remember one unpushed spec version. Does not commit.
+
+    The row's `hash` is the `base_hash` of the version waiting to be pushed, not a
+    content digest. Unlike `capture`, this does not look at `sync_level`: a spec is
+    published when the project's specs flag is on, including a project that is not a
+    full replica. One row per spec; a later edit replaces the hash.
+    """
+    if not project_id or not doc_id or not base_hash:
+        return None
+    moment = _now(now)
+    row = _pending(db, project_id, SPEC_ENTITY, doc_id)
+    if row is None:
+        row = SyncOutbox(
+            project_id=project_id, entity_type=SPEC_ENTITY, entity_id=doc_id,
+            version=1, hash=base_hash, dirty_at=moment, first_dirty_at=moment,
+            attempts=0, change_class=CHANGE_EDIT,
+        )
+        db.add(row)
+        return row
+    row.version = (row.version or 0) + 1
+    row.hash = base_hash
+    row.dirty_at = moment
+    row.change_class = CHANGE_EDIT
+    return row
+
+
+def queued_spec(db: Session, project_id: str, doc_id: str) -> SyncOutbox | None:
+    """The unpushed spec row, if one is waiting. None means nothing is queued."""
+    if not project_id or not doc_id:
+        return None
+    return _pending(db, project_id, SPEC_ENTITY, doc_id)
+
+
+def drop_spec(db: Session, *, project_id: str, doc_id: str) -> None:
+    """Drop the queued spec version once the console has accepted it. Does not commit."""
+    row = queued_spec(db, project_id, doc_id)
+    if row is not None:
+        db.delete(row)
+
+
 def due(db: Session, now: datetime, debounce: int = 5, max_delay: int = 60) -> list[SyncOutbox]:
     """Rows ready to flush at `now`, unparked only.
+
+    A `spec` row is not a replica entity. `publish_specs` drains it; handing it to the
+    entity flush would raise on an unknown type.
 
     A row is due when `dirty_at` is at least `debounce` seconds old, or when
     `first_dirty_at` is at least `max_delay` seconds old (a busy entity whose last change
@@ -244,6 +293,7 @@ def due(db: Session, now: datetime, debounce: int = 5, max_delay: int = 60) -> l
     )
     rows = db.scalars(
         select(SyncOutbox)
+        .where(SyncOutbox.entity_type != SPEC_ENTITY)
         .where(or_(SyncOutbox.parked_reason.is_(None), SyncOutbox.parked_reason == ""))
         .where(or_(SyncOutbox.dirty_at <= quiet, SyncOutbox.first_dirty_at <= waiting))
         .order_by(rank, SyncOutbox.first_dirty_at, SyncOutbox.entity_type, SyncOutbox.entity_id)

@@ -94,6 +94,7 @@ from .until_review import (
     STAFF_EVERY_ROW, REVIEW_RETRY_BACKOFF_S, REVIEW_RETRY_BACKOFF_MAX_S, HOLD_GONE,
     HOLD_UNSTAFFED, HOLD_WITHHELD, _stale_holds, _stale_review_hold, _lift_stale_review_holds,
     _review_waits_on_live, _review_busy, _has_claimed, _child_touches, HOLD_RECHECK_SECONDS,
+    _exited,
     _offer_merged_for_review, _exited_build_items, _track_exits, _hand_exited_to_review,
     _renew_review_hold, _release_empty_review, _release_empty_branches, review_held,
     review_needs_person, review_held_for_ci, CI_HELD_MARK, ci_held_line, review_hold_withheld,
@@ -1131,6 +1132,10 @@ def _loop(
     builder_ci_logged: set[tuple[str, str, str]] = set()  # GRPH-1708
     gone_seen: dict = {}  # GRPH-1010: review branches found gone, and when a head was seen
     review_spawned: list = []  # GRPH-1374: children this loop spawned for review rows
+    # GRPH-2564. Review rows each live child of this run has held, by agent id: sticky while
+    # the child runs, so a hold the server reads as lapsed does not hand its row to a second
+    # reviewer of ours while the first is still reading it.
+    reviewing_seen: dict[str, set[str]] = {}
     # GRPH-2426. Review rows the server withholds from every reviewer, by id: (reason, read at).
     review_refused: dict[str, tuple[str, float]] = {}
     # GRPH-2426. Whether any child of this run ever claimed anything: the caller's record of
@@ -1922,7 +1927,7 @@ def _loop(
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused") or stopped)
                     and not flags.get("pinned_until")
-                    and any(not review_held(r) for r in rows)
+                    and _unreviewed_rows(rows, live, reviewing_seen)
                     and not _review_busy(live, review_spawned)):
                 # GRPH-2031. Every build candidate failed this pass (a resume held by
                 # another checkout, say), and an unheld review row is waiting. The
@@ -2160,7 +2165,10 @@ def _loop(
         review_busy = _review_busy(live, review_spawned)
         # GRPH-1392: CI is read only when this branch would spawn — one `gh pr view` per row,
         # not paid on a poll where `need` or a live review spawn decides nothing spawns.
-        unheld_review = [r for r in rows if not review_held(r)]
+        # GRPH-2564. Nor a row a live child of this run is already reviewing: the server's
+        # hold can read as lapsed while that child is still on it, and a second reviewer then
+        # takes the claim out from under the first, whose sign_off is refused.
+        unheld_review = _unreviewed_rows(rows, live, reviewing_seen)
         if drain is not None:
             # GRPH-2400. A scope at its own spend ceiling gets no new seat, and a reviewer's
             # seat is one: its review rows wait for the window, named, and the other scopes'
@@ -2392,6 +2400,34 @@ def _loop(
             wave.reason = "idle"
             return _leave("idle", 0, review=reviews, outside=outside)
         sleep(poll)
+
+
+def _reviewed_by_live_child(live: list, seen: dict[str, set[str]]) -> set[str]:
+    """Item ids a live child of this run holds, or has held, a review claim on (GRPH-2564).
+
+    `review_items` is the roster's CURRENT reading, and a hold the server has let lapse
+    drops out of it while the child is still reading the diff. So each child's rows are
+    remembered for as long as it runs; a child that has exited forgets them, and its rows
+    are offered again. `seen` is updated in place.
+    """
+    alive: dict[str, set[str]] = {}
+    for child in live:
+        aid = str(getattr(child, "agent_id", None) or "")
+        if not aid or _exited(child):
+            continue
+        now = {str(i) for i in (getattr(child, "review_items", None) or []) if i}
+        alive[aid] = seen.get(aid, set()) | now
+    seen.clear()
+    seen.update(alive)
+    return set().union(*alive.values()) if alive else set()
+
+
+def _unreviewed_rows(rows: list[dict], live: list, seen: dict[str, set[str]]) -> list[dict]:
+    """Review rows nobody is reviewing: no live server hold, and no live child of this run
+    on them (GRPH-2564). The rows a review spawn may be started for."""
+    mine = _reviewed_by_live_child(live, seen)
+    return [r for r in rows if not review_held(r)
+            and str(r.get("id") or "") not in mine and str(r.get("key") or "") not in mine]
 
 
 def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
