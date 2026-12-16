@@ -8,8 +8,12 @@ import ast
 import inspect
 
 from gbfleet.supervisor import (
-    blocker_left_alone, clear_stale_blockers, watch_tick,
+    Wave, blocker_left_alone, clear_stale_blockers, removed_link_status, watch_tick,
 )
+from gbfleet.until import (
+    drain_link_status, note_removed_links, settle_removed_link,
+)
+from gbfleet.until_notices import Report
 
 
 class _Client:
@@ -207,3 +211,94 @@ def test_watch_tick_calls_the_clear():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             names.append(node.func.id)
     assert "clear_stale_blockers" in names
+
+
+class _Links:
+    def __init__(self, allowed, payload):
+        self.allowed = allowed
+        self.payload = payload
+
+    def call(self, tool, **kwargs):
+        if tool != "list_project_links":
+            raise AssertionError(tool)
+        return self.payload
+
+
+def test_a_gone_link_still_clears_a_done_blocker_and_says_so():
+    client = _Client(
+        rows=[{
+            "id": "GRPH-1686",
+            "status": "blocked",
+            "blocker": "needs GRPH-1685's unready claim filter, not on main yet",
+            "tags": [],
+        }],
+        details={"GRPH-1685": {"id": "GRPH-1685", "status": "done"}},
+    )
+    got = settle_removed_link(client, [{"filing": "the link from a to b is gone"}])
+    assert got["cleared"] == ["GRPH-1686"]
+    assert got["link_status"] == "the link is gone"
+    assert client.updates[0]["blocker"] == ""
+
+
+def test_not_reading_links_is_not_the_gone_sentence():
+    assert drain_link_status(None) is None
+    assert drain_link_status([]) == ""
+    assert drain_link_status([{"filing": "open"}]) == ""
+    assert removed_link_status({"id": "x"}) is None
+    assert removed_link_status({"filing": "open"}) is None
+    assert removed_link_status({"filing": ""}) is None
+    assert removed_link_status("gone") is None
+
+
+def test_a_dependency_hold_stays_when_the_named_item_is_only_done():
+    """Done is not merged. Clearing that hold is GRPH-2579, and a gone link does not do it."""
+    client = _Client(
+        rows=[{
+            "id": "GRPH-9",
+            "status": "blocked",
+            "blocker": "waiting on GRPH-8 [gbfleet dependency hold]",
+            "tags": [],
+        }],
+        details={"GRPH-8": {"status": "done"}},
+    )
+    got = settle_removed_link(
+        client, [{"filing": "the link from a to b is gone"}],
+    )
+    assert got["cleared"] == []
+    assert client.updates == []
+    assert got["link_status"] == "the link is gone"
+
+
+def test_the_drain_reads_link_status_from_the_list_and_the_report_says_it():
+    unread = Wave()
+    note_removed_links(unread, _Links(frozenset(), {}))
+    assert unread.link_status is None
+    assert "link_status" not in Report(ok=True, reason="idle", exit=0, wave=unread).as_json()
+
+    looked = Wave()
+    note_removed_links(looked, _Links(
+        frozenset({"list_project_links"}),
+        {"results": [{"filing": "open"}]},
+    ))
+    assert looked.link_status == ""
+    assert Report(ok=True, reason="idle", exit=0, wave=looked).as_json()["link_status"] == ""
+
+    gone = Wave()
+    note_removed_links(gone, _Links(
+        frozenset({"list_project_links"}),
+        {"results": [{"filing": "the link from a to b is gone"}]},
+    ))
+    assert gone.link_status == "the link is gone"
+    assert Report(ok=True, reason="idle", exit=0, wave=gone).as_json()["link_status"] == (
+        "the link is gone"
+    )
+
+
+def test_the_drain_reads_links_after_each_tick():
+    """Deleting the call leaves `removed_link_status` green and the wave silent."""
+    import gbfleet.until as until_mod
+
+    for fn in (until_mod._drain_live, until_mod._loop):
+        src = inspect.getsource(fn)
+        assert "note_removed_links" in src
+        assert src.index("watch_tick") < src.index("note_removed_links")
