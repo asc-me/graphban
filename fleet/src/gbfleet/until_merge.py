@@ -882,12 +882,15 @@ def _gone_branches(planner, rows: list[dict], repo: Path, base: str, seen: dict,
     return kept, waits
 
 
-def _note_pr_wait(logged: set, item: str, reason: str) -> None:
-    key = ("review_waits_on_pr", item, (reason or "")[:200])
+def _note_pr_wait(logged: set, item: str, reason: str, *, head: str = "") -> None:
+    key = ("review_waits_on_pr", item, head or (reason or "")[:200])
     if key in logged:
         return
     logged.add(key)
-    observe.emit("review_waits_on_pr", item=item, detail=f"{item}: {reason}")
+    fields: dict = {"item": item, "detail": f"{item}: {reason}"}
+    if head:
+        fields["commit"] = head
+    observe.emit("review_waits_on_pr", **fields)
 
 
 def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
@@ -1240,8 +1243,69 @@ def review_ci_branch(repo: Path, row: dict, logged: set | None = None) -> tuple[
 _LEDGER_JOBS = re.compile(r"failing jobs: ([^;]+)")
 
 
+def _forge_remote(repo: Path) -> bool:
+    """Whether `repo` has an origin URL a PR could be opened against."""
+    try:
+        done = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool((done.stdout or "").strip())
+
+
+def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
+                                base: str, planner, logged: set) -> bool:
+    """Open a PR for `branch` so CI can run on `head`. False when this box cannot.
+
+    A missing `gh`, a missing login, or a repo with no origin cannot open one.
+    That wait is `review_waits_on_pr`, not a reopen onto an older red head
+    (GRPH-2581). True once a URL comes back, including a PR that was already open.
+    """
+    from . import propose
+    from .supervisor import _branch_head
+    if not branch or not _forge_remote(repo) or not propose.find():
+        return False
+    try:
+        auth = propose._gh(repo, "auth", "status")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if auth.returncode != 0:
+        return False
+    base = (base or "").strip()
+    if not base:
+        for ref in ("origin/HEAD", "origin/main", "main"):
+            if _ref_readable(repo, ref):
+                base = ref
+                break
+    if not base:
+        return False
+    item = str(row.get("id") or "")
+    try:
+        subject = propose.title_subject(repo, branch, base)
+        title, body = propose.describe(branch, [item] if item else [], subject)
+        got = propose.propose(
+            repo, branch, base, title=title, body=body,
+            head=head or _branch_head(repo, branch),
+            items=[item] if item else ())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not got.url:
+        return False
+    # Once per head for the life of this process. propose returns the same URL
+    # on every later poll, and an unguarded post would append one note per cycle.
+    key = ("pr_for_uncovered", item, head)
+    if key not in logged and _record_pr(planner, item, branch, got.url):
+        logged.add(key)
+        _stamp_link(row, branch, got.url)
+    return True
+
+
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
-                 logged: set) -> tuple[str, str, str]:
+                 logged: set, *, repo: Path | None = None, branch: str = "",
+                 planner: Graphban | None = None,
+                 base: str = "") -> tuple[str, str, str]:
     """Narrow a `green` / `unknown` rollup by the ledger's `suite_green` (GRPH-2486).
 
     Returns the `(state, head, job)` `_ci_attested` acts on:
@@ -1249,19 +1313,47 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     - a failing one and no passing one: `red`, naming the jobs it names, so the item goes
       back to its builder and no reviewer starts;
     - nothing yet on the head: `pending`, so the row waits on CI, logged once per head as
-      `review_waits_on_ci` naming what GitHub read.
+      `review_waits_on_ci` naming what GitHub read;
+    - `needs_pr`: GitHub named no head, the branch tip (or the newest build-outcome
+      note) is a commit no attestation covers, and this box cannot open a PR for it.
+      Logged once per head as `review_waits_on_pr`. The item is not reopened.
 
-    The wait has no release. `sign_off` is refused without `suite_green` on the head, so a
-    reviewer started on a count of reads or a timer can only say NOT YET and exit, and it
-    would be started while the run is still going. The row is reviewable when CI answers.
+    GitHub naming no head is not the newest attested commit (GRPH-2581). The head
+    asked about is the branch tip, else the newest build-outcome note, else
+    `head_commit`. A failed `suite_green` on a head the branch has moved past is
+    not `red`.
+
+    The CI wait has no release until a PR exists for the head: `sign_off` is refused
+    without `suite_green` on it. On a box that can open one, the PR is opened before
+    the row is waited on. The row is reviewable when CI answers.
     """
-    ledger, detail = ledger_ci(row, head)
-    head = head or watcher_mod.current_head(row)
+    github_head = (head or "").strip()
+    ledger, detail = ledger_ci(row, github_head, repo=repo, branch=branch)
+    tip = _tip(repo, branch) if repo is not None and branch else ""
+    if not github_head:
+        head = watcher_mod.review_head(row, tip=tip)
     if ledger == "red":
         m = _LEDGER_JOBS.search(detail)
         return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
     if ledger != "waiting":
         return state, head, job
+    # A head_commit with no tip is the row's own head (a push GitHub has not named
+    # yet). Only a tip, or a build-outcome note standing in for one, is a head no
+    # PR carries (GRPH-2581).
+    noted = watcher_mod.review_head(row)
+    from_tip = bool(tip) and _same_tip(tip, head)
+    from_note = (not from_tip and bool(noted) and _same_tip(noted, head)
+                 and not _same_tip(str(row.get("head_commit") or ""), head))
+    if ((from_tip or from_note) and head and not head_seen_by_ci(row, head)
+            and repo is not None):
+        if not _open_pr_for_uncovered_head(
+                repo, row, branch, head, base, planner, logged):
+            _note_pr_wait(
+                logged, item,
+                f"no pull request for {head[:12]}; this box cannot open one",
+                head=head)
+            return "needs_pr", head, job
+        # The PR is open. CI can answer on this head; wait for that, do not reopen.
     key = ("review_waits_on_ci", item, head)
     if key not in logged:
         logged.add(key)
@@ -1273,7 +1365,8 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
 
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
-                 agent_id: str = "") -> tuple[list[dict], list[dict], list[dict]]:
+                 agent_id: str = "",
+                 base: str = "") -> tuple[list[dict], list[dict], list[dict]]:
     """Split unheld review rows into (spawnable, waiting on CI, blocked on red CI) (GRPH-1392).
 
     A reviewer cannot `sign_off` until CI has attested the head, so a spawn against pending
@@ -1311,7 +1404,15 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             # GRPH-2486. GitHub's rollup is not the gate a reviewer meets: `sign_off`
             # needs a passing `suite_green` in the ledger on the head. Spawning before
             # it lands is a reviewer that says NOT YET and exits.
-            state, head, job = _ledger_gate(row, item, state, head, job, logged)
+            # GRPH-2581. An empty GitHub head is the branch tip, not the newest
+            # attested commit. A tip no PR carries is opened here when this box can,
+            # and waited on by name when it cannot — never reopened off the old red.
+            state, head, job = _ledger_gate(
+                row, item, state, head, job, logged,
+                repo=repo, branch=branch, planner=planner, base=base)
+        if state == "needs_pr":
+            waiting.append(row)
+            continue
         if state == "pending":
             key = ("review_waits_on_ci", item, head)
             if key not in logged:
@@ -1869,4 +1970,4 @@ def _apply_builder_ci_blockers(
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
 from .until_notices import Report
 from .until_review import _hand_exited_to_review, _release_empty_review, review_held
-from .until_review import ledger_ci
+from .until_review import ledger_ci, head_seen_by_ci
