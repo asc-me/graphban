@@ -170,3 +170,79 @@ def test_until_runs_against_the_same_or_a_newer_box(git_repo, tmp_path, scripts,
     box = RELEASED_WITH if which == "same" else _newer(RELEASED_WITH)
     result, _ = _until(git_repo, tmp_path, scripts, state, box)
     assert result.reason == "idle", result.as_json()
+
+
+# --- `gbfleet up` refuses before it does anything (GRPH-2527) ---------------------------
+
+
+def _up(monkeypatch, tmp_path, git_repo, version: str):
+    """Run `gbfleet up` against a box serving `version`; return (exit, stderr-capture, seen).
+
+    The client is a real `Graphban` over a mock transport, so the CalVer is read off the
+    wire by `server_compat.check` exactly as in production. `up` and the base resolution
+    are stand-ins that only record that they were reached: a registered seat or a spawned
+    child can only happen through them.
+    """
+    from gbfleet import cli
+    from gbfleet.supervisor import Wave
+
+    seen: dict = {"mcp": [], "up": 0, "spawned": 0, "base": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        method = body.get("method")
+        seen["mcp"].append(body.get("params", {}).get("name") if method == "tools/call" else method)
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "graphban", "version": version}}})
+        return httpx.Response(500, text="the test box answers only initialize")
+
+    real = Graphban
+
+    def client(*a, **kw):
+        return real(*a, transport=httpx.MockTransport(handler), **kw)
+
+    def spawn(*_a, **_k):
+        seen["spawned"] += 1
+
+    def fake_up(repo, seats, factory, client, **kw):
+        seen["up"] += 1
+        return Wave(reason="idle")
+
+    def fake_base(*_a, **_k):
+        seen["base"] += 1
+        return None
+
+    seats = tmp_path / "seats.txt"
+    seats.write_text("WORKER-AAAAAA\n")
+    monkeypatch.setenv("GBFLEET_API_KEY", KEY)
+    monkeypatch.setattr(cli, "Graphban", client)
+    monkeypatch.setattr(cli, "make_adapter_factory", lambda *a, **k: spawn)
+    monkeypatch.setattr(cli, "resolve_wave_base", fake_base)
+    monkeypatch.setattr(cli, "up", fake_up)
+    monkeypatch.setattr(cli, "report", lambda wave: None)
+    code = cli.main(["up", "--repo", str(git_repo), "--server", "http://gb.invalid",
+                     "--seats-file", str(seats), "--adapter", "gbagent"])
+    return code, seen
+
+
+def test_up_refuses_an_older_box_naming_both_versions(monkeypatch, tmp_path, git_repo, capsys):
+    old = _older(RELEASED_WITH)
+    code, seen = _up(monkeypatch, tmp_path, git_repo, old)
+    err = capsys.readouterr().err
+    assert code == 2, err
+    assert err.startswith("gbfleet up: ") and old in err and RELEASED_WITH in err, err
+    # Nothing past the handshake: no seat registered, no base asked for, no child spawned.
+    assert seen["mcp"] == ["initialize"], seen
+    assert (seen["up"], seen["base"], seen["spawned"]) == (0, 0, 0), seen
+
+
+@pytest.mark.parametrize("which", ["same", "newer"])
+def test_up_runs_against_the_same_or_a_newer_box(monkeypatch, tmp_path, git_repo, capsys, which):
+    box = RELEASED_WITH if which == "same" else _newer(RELEASED_WITH)
+    code, seen = _up(monkeypatch, tmp_path, git_repo, box)
+    err = capsys.readouterr().err
+    assert code == 0, err
+    assert seen["up"] == 1 and seen["base"] == 1, seen
+    assert "gbfleet up:" not in err, err
