@@ -143,13 +143,16 @@ class FakeGH:
                 "tagName": args[2], "isDraft": False, "isPrerelease": False,
                 "assets": [{"name": pathlib.Path(args[3]).name}]}
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["release", "upload"] and args[2] in self.releases:
+            self.releases[args[2]]["assets"].append({"name": pathlib.Path(args[3]).name})
+            return subprocess.CompletedProcess(args, 0, "", "")
         return subprocess.CompletedProcess(args, 1, "", "unexpected")
 
     def created(self) -> bool:
         return any(c[:2] == ["release", "create"] for c in self.calls)
 
 
-def publish(src, tmp_path, *, dry_run=False, **kw):
+def publish(src, tmp_path, *, dry_run=False, gh=None, **kw):
     packed: list[str] = []
 
     def pack(ref, dest, api_only=False):
@@ -158,7 +161,8 @@ def publish(src, tmp_path, *, dry_run=False, **kw):
         (dest / rel.asset_name(VER)).write_bytes(b"tarball")
         return 0
 
-    gh = FakeGH()
+    gh = gh or FakeGH()
+    kw.setdefault("items", lambda ids: {})
     rc = rel.cmd_publish(src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
                          api_only=True, dry_run=dry_run, pack=pack, gh_run=gh, **kw)
     return rc, packed, gh
@@ -192,7 +196,8 @@ def test_off_dry_run_says_the_rule_is_off_and_packs_nothing(tmp_path, capsys):
 def test_this_repo_ships_the_rule_on():
     """GRPH-1119 turned the checked-in file on. Absent file is still the code default, off."""
     data = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
-    assert data == {RULE: True}
+    assert data == {RULE: True, rel.RULE_ITEMS_DONE: True, rel.RULE_TAG_FREE: True,
+                    rel.RULE_LOCK: True}
     assert rel.RULE_DEFAULTS[RULE] is False
 
 
@@ -442,3 +447,160 @@ def test_server_kinds_reads_item_kind_and_treats_404_as_no_kind(monkeypatch):
     monkeypatch.setattr(rel.urllib.request, "urlopen", refused)
     with pytest.raises(rel.KindsUnreadable, match="401"):
         rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+# ---- GRPH-2519: guardrails are release rules ------------------------------------------
+
+def _tag_prev_and_land(src, subject):
+    _git(src, "tag", "2026.10.2")
+    _land(src, subject, {"web/package.json": "{}\n"})
+    _git(src, "push", "-q", "origin", "main")
+
+
+@pytest.mark.parametrize("states, ok, why", [
+    ({"GRPH-9": ("done", True)}, False, "GRPH-9 is marked partial"),
+    ({"GRPH-9": ("review", False)}, False, "GRPH-9 is review"),
+    ({"GRPH-9": ("done", False)}, True, ""),
+    ({}, False, "GRPH-9 is not in the ledger"),
+], ids=["partial", "not-done", "all-done", "absent-from-ledger"])
+def test_items_in_range_must_be_done_and_not_partial(tmp_path, capsys, states, ok, why):
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                             items=lambda ids: states)
+    assert (rc == 0) is ok
+    if not ok:
+        err = capsys.readouterr().err
+        assert why in err and rel.RULE_ITEMS_DONE in err
+        assert not gh.created()
+
+
+def test_items_rule_off_lets_a_partial_item_through(tmp_path):
+    src = make_repo(tmp_path, {RULE: False, rel.RULE_ITEMS_DONE: False})
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, items=lambda ids: {"GRPH-9": ("done", True)})
+    assert rc == 0
+
+
+def test_a_tag_that_exists_on_the_remote_is_refused(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    _git(src, "tag", "-d", VER)
+    rc, packed, gh = publish(src, tmp_path)
+    assert rc == 1 and not gh.created() and packed == []
+    err = capsys.readouterr().err
+    assert rel.RULE_TAG_FREE in err and VER in err
+
+
+def test_an_asset_less_release_at_the_same_commit_resumes_with_upload(tmp_path, capsys):
+    """`gh release create` made the tag, then the asset failed: the resume must still work."""
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": False, "assets": []}
+    rc, packed, gh = publish(src, tmp_path, gh=gh)
+    assert rc == 0, capsys.readouterr().err
+    assert any(c[:2] == ["release", "upload"] for c in gh.calls)
+    assert not gh.created()
+
+
+def test_an_asset_less_release_whose_tag_is_another_commit_is_refused(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    _land(src, "GRPH-9: later (#9)", {"web/package.json": "{}\n"})
+    _git(src, "push", "-q", "origin", "main")
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": False, "assets": []}
+    rc, packed, gh = publish(src, tmp_path, gh=gh, items=lambda ids: {"GRPH-9": ("done", False)})
+    assert rc == 1 and packed == []
+    assert rel.RULE_TAG_FREE in capsys.readouterr().err
+
+
+# ---- the release lock ------------------------------------------------------------------
+
+def _plant_lock(src, holder, expires):
+    tree = _git(src, "hash-object", "-t", "tree", "-w", "/dev/null")
+    sha = _git(src, "commit-tree", tree, "-m",
+               f"graphban release lock\n\nholder: {holder}\nversion: {VER}\n"
+               f"expires: {expires}\n")
+    _git(src, "push", "-q", "origin", f"{sha}:{rel.LOCK_REF}")
+    return sha
+
+
+def _remote_lock(src):
+    return _git(src, "ls-remote", "origin", rel.LOCK_REF)
+
+
+def test_a_live_lock_held_by_another_session_refuses_and_names_the_holder(tmp_path, capsys,
+                                                                          monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: False})
+    _plant_lock(src, "other-session@box", 2_000_000_000)
+    rc, packed, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
+    assert rc == 1 and packed == [] and not gh.created()
+    err = capsys.readouterr().err
+    assert rel.RULE_LOCK in err and "other-session@box" in err
+    assert _remote_lock(src)  # not ours to drop
+
+
+def test_dry_run_says_publish_would_refuse_under_a_live_lock(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: False})
+    _plant_lock(src, "other-session@box", 2_000_000_000)
+    rc, _, _ = publish(src, tmp_path, dry_run=True, lock_now=lambda: 1_900_000_000)
+    assert rc == 1
+    assert "other-session@box" in capsys.readouterr().err
+
+
+def test_an_expired_lock_is_taken_over_and_dropped_after_publish(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: False})
+    _plant_lock(src, "dead-session@box", 1_000)
+    rc, packed, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
+    assert rc == 0 and gh.created()
+    assert _remote_lock(src) == ""
+
+
+def test_publish_takes_the_lock_while_it_works_and_drops_it_on_refusal(tmp_path,
+                                                                        monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_RELEASE_HOLDER", "me@here")
+    src = make_repo(tmp_path, {RULE: True})
+    seen = []
+
+    def scan(repo, sha):
+        seen.append(rel.read_lock(src))
+        return False, "findings"
+
+    rc, _, _ = publish(src, tmp_path, scan=scan)
+    assert rc == 1
+    assert seen and seen[0][1] == "me@here"
+    assert _remote_lock(src) == ""
+
+
+def test_a_lost_race_for_an_absent_lock_refuses(tmp_path, monkeypatch):
+    """The push is a compare-and-swap: a lock that appears after the read wins."""
+    src = make_repo(tmp_path, {RULE: False})
+    real_read = rel.read_lock
+    calls = []
+
+    def racing_read(repo, git_run=None):
+        calls.append(1)
+        if len(calls) == 1:
+            _plant_lock(src, "racer@box", 2_000_000_000)
+            return None
+        return real_read(repo, git_run=git_run)
+
+    monkeypatch.setattr(rel, "read_lock", racing_read)
+    mine, said = rel.acquire_lock(src, VER, "me@here", now=lambda: 1_900_000_000)
+    assert mine is None and "racer@box" in said
+
+
+def test_lock_rule_off_says_so_and_takes_nothing(tmp_path, capsys):
+    src = make_repo(tmp_path, {RULE: False, rel.RULE_LOCK: False})
+    _plant_lock(src, "other-session@box", 2_000_000_000)
+    rc, _, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
+    assert rc == 0 and gh.created()
+    assert f"rule {rel.RULE_LOCK}: off" in capsys.readouterr().out
