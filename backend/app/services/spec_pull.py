@@ -314,6 +314,13 @@ def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
     return out
 
 
+def _queued_spec_edit(db: Session, project_id: str, doc_id: str) -> bool:
+    """True when this project has an unpushed edit of `doc_id`. False is 'nothing queued'."""
+    from app.services import project_sync_outbox as outbox
+
+    return outbox.queued_spec(db, project_id, doc_id) is not None
+
+
 def _store_remote(db: Session, project: Project, specs: list, *,
                   protocol_2: bool = False) -> list[str]:
     """Hold this project's served specs that are not PRDs of this box. Returns the doc ids
@@ -341,6 +348,18 @@ def _store_remote(db: Session, project: Project, specs: list, *,
         if key == pid and db.get(Prd, pid) is not None:  # ours: the box's own copy always wins
             not_stored.add(key)
             continue
+        # An edit this box has not pushed yet (GRPH-2535). The console's older body must
+        # not replace it: publish runs first, and a push that could not land leaves the
+        # edit queued for the next sync.
+        if _queued_spec_edit(db, project.id, pid) and db.get(RemoteSpec, key) is not None:
+            row = db.get(RemoteSpec, key)
+            row.project_id, row.project_name = project.id, (project.name or "").strip()
+            row.title, row.home = str(s.get("title") or row.title), _home_label(s.get("home"))
+            row.pulled_at = utcnow()
+            row.not_on_console_at = None
+            seen.add(key)
+            stored.add(pid)
+            continue
         row = db.get(RemoteSpec, key) or RemoteSpec(prd_id=key)
         row.project_id, row.project_name = project.id, (project.name or "").strip()
         row.title, row.home = str(s.get("title") or ""), _home_label(s.get("home"))
@@ -353,6 +372,8 @@ def _store_remote(db: Session, project: Project, specs: list, *,
     for row in db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project.id)):
         if row.prd_id in seen:
             continue
+        if _queued_spec_edit(db, project.id, doc_id_of(row)):
+            continue  # not a purge: the edit is waiting to be pushed
         stale_key = row.prd_id == doc_id_of(row) and _per_project(row.prd_id)
         if not protocol_2 or stale_key or row.prd_id in not_stored:
             db.delete(row)
