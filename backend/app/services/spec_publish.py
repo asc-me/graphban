@@ -47,11 +47,24 @@ the console purged that spec or never held the parent. The box keeps the PRD, ma
 on the sync result. Any other refusal is still retried. A repeat of a `base_hash` the console
 already holds answers `200` with `stored: false` and is recorded as landed, so a push whose
 answer was lost is safe to send again.
+
+On `409 stale_base_hash` (GRPH-2533, contract sections 4 and 6) the box reads the parent
+version and the console's newer version with `GET /api/sync/specs/version` — the parent is
+not held locally, only its hash — and compares `## ` headings as exact strings. Headings
+the two sides changed that do not overlap are reapplied onto the console's version and
+pushed again with `parent_hash` set to `current_hash`. The same heading on both sides is
+not merged: the local PRD stays, the console stays, and the result names that spec `behind`
+with the console's newer version and the headings both sides changed. A merged body that
+`update_prd` would refuse — the PRD is approved or closed, or the merge would add a
+section during a rebaseline — is not pushed. That check runs before the POST. Once the
+console accepts the reapply, the body is stored through `update_prd` and a version note
+records which console hash it was reapplied onto.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
+import re
 
 import httpx
 from sqlalchemy import select
@@ -158,6 +171,146 @@ def spec_payload(db: Session, prd: Prd, project: Project,
     return payload
 
 
+# A heading line outside a fence. The key is the exact remainder of the line after `##`,
+# including the separating whitespace: `## Goals` and `## goals`, and `## Goals` and
+# `##  Goals`, are different headings (GRPH-P129: no normalization, even one character).
+_FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^##(\s.*)$")
+#: The preamble (bytes before the first heading) is compared as its own section. It cannot
+#: collide with a heading key, which always includes the whitespace after `##`.
+_PREAMBLE = ""
+
+
+def _split_doc(body: str) -> tuple[str, list[tuple[str, str]]]:
+    """`(preamble, [(heading key, content), ...])` for a markdown body.
+
+    Fence-aware, same rule as `prds.section_spans`: a `## ` line inside a code fence is
+    sample text. `section_spans` itself strips the heading, which would hide a whitespace
+    or trailing-space change, so this walk keeps the bytes.
+    """
+    preamble: list[str] = []
+    sections: list[tuple[str, str]] = []
+    current_key: str | None = None
+    current: list[str] = []
+    fenced = False
+    for line in (body or "").splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        if _FENCE_RE.match(bare):
+            fenced = not fenced
+        matched = _HEADING_RE.match(bare) if not fenced else None
+        if matched is not None and matched.group(1).strip():
+            if current_key is None:
+                pass
+            else:
+                sections.append((current_key, "".join(current)))
+            current_key = matched.group(1)
+            current = []
+            continue
+        if current_key is None:
+            preamble.append(line)
+        else:
+            current.append(line)
+    if current_key is not None:
+        sections.append((current_key, "".join(current)))
+    return "".join(preamble), sections
+
+
+def _render_doc(preamble: str, sections: list[tuple[str, str]]) -> str:
+    out = preamble
+    for key, content in sections:
+        out += "##" + key + "\n" + content
+    return out
+
+
+def _grouped(sections: list[tuple[str, str]]) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for key, content in sections:
+        grouped.setdefault(key, []).append(content)
+    return grouped
+
+
+def changed_headings(base: str, edited: str) -> set[str]:
+    """Heading keys whose section changed between `base` and `edited`.
+
+    A change is any of: the section body, the heading text (capitalization and whitespace
+    included), or the heading being added or removed. The preamble's key is `""`.
+    """
+    base_pre, base_secs = _split_doc(base)
+    edit_pre, edit_secs = _split_doc(edited)
+    changed: set[str] = set()
+    if base_pre != edit_pre:
+        changed.add(_PREAMBLE)
+    base_map, edit_map = _grouped(base_secs), _grouped(edit_secs)
+    for key, contents in base_map.items():
+        if edit_map.get(key) != contents:
+            changed.add(key)
+    for key in edit_map:
+        if key not in base_map:
+            changed.add(key)
+    return changed
+
+
+def _heading_label(key: str) -> str:
+    if key == _PREAMBLE:
+        return "(before the first heading)"
+    return "##" + key
+
+
+def _occurrences(sections: list[tuple[str, str]]) -> list[tuple[str, int, str]]:
+    seen: dict[str, int] = {}
+    out: list[tuple[str, int, str]] = []
+    for key, content in sections:
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        out.append((key, index, content))
+    return out
+
+
+def merge_headings(base: str, local: str, console: str) -> tuple[str | None, list[str]]:
+    """Reapply `local`'s heading changes onto `console` when the two sides changed
+    different headings.
+
+    Returns `(merged, [])` when they did, or `(None, labels)` when the same heading
+    changed on both sides. `None` means do not write either side: the caller keeps the
+    local PRD and does not push.
+    """
+    local_changed = changed_headings(base, local)
+    shared = local_changed & changed_headings(base, console)
+    if shared:
+        return None, sorted(_heading_label(key) for key in shared)
+    return _reapply(local, console, local_changed), []
+
+
+def _reapply(local: str, console: str, local_changed: set[str]) -> str:
+    """The console's document, with each heading only the local side changed taken from local."""
+    local_pre, local_secs = _split_doc(local)
+    console_pre, console_secs = _split_doc(console)
+    preamble = local_pre if _PREAMBLE in local_changed else console_pre
+    local_by = {(key, index): content for key, index, content in _occurrences(local_secs)}
+    console_list = _occurrences(console_secs)
+    console_at = {(key, index) for key, index, _content in console_list}
+    result: list[tuple[str, int, str]] = []
+    for key, index, content in console_list:
+        if key in local_changed and (key, index) not in local_by:
+            continue
+        if key in local_changed and (key, index) in local_by:
+            content = local_by[(key, index)]
+        result.append((key, index, content))
+    local_list = _occurrences(local_secs)
+    for pos, (key, index, content) in enumerate(local_list):
+        if (key, index) in console_at or key not in local_changed:
+            continue
+        insert_at = len(result)
+        for prev_key, prev_index, _prev in reversed(local_list[:pos]):
+            found = next((i for i, item in enumerate(result)
+                          if item[0] == prev_key and item[1] == prev_index), None)
+            if found is not None:
+                insert_at = found + 1
+                break
+        result.insert(insert_at, (key, index, content))
+    return _render_doc(preamble, [(key, content) for key, _index, content in result])
+
+
 def _post(base: str, api_key: str, body: dict, cloud_project: str | None = None
           ) -> httpx.Response:
     headers = spec_headers(api_key, cloud_project)
@@ -212,6 +365,161 @@ def _accepted(resp: httpx.Response) -> bool:
     return 200 <= resp.status_code < 300
 
 
+def _json_object(resp: httpx.Response) -> dict:
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001 — a refusal without a JSON body names nothing
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _current_hash(resp: httpx.Response) -> str | None:
+    got = _json_object(resp).get("current_hash")
+    return got if isinstance(got, str) and got else None
+
+
+def _read_version(base: str, api_key: str, cloud_project: str | None, doc_id: str,
+                  version_hash: str) -> str | None:
+    """One stored version's body, via `GET /api/sync/specs/version`. None when it cannot
+    be read: the caller must not guess a merge from a version it did not see."""
+    try:
+        resp = httpx.get(
+            f"{base}{_PATH}/version",
+            params={"doc_id": doc_id, "base_hash": version_hash},
+            headers=spec_headers(api_key, cloud_project), timeout=_TIMEOUT)
+    except (httpx.HTTPError, OSError):
+        return None
+    if not _accepted(resp) or not speaks_protocol_2(resp):
+        return None
+    data = _json_object(resp)
+    text = data.get("body")
+    if text is None:
+        text = data.get("body_markdown")
+    return text if isinstance(text, str) else None
+
+
+def _store_accepted(db: Session, prd: Prd, project: Project, body: dict,
+                    resp: httpx.Response, row: SpecPublish | None) -> SpecPublish:
+    from app.services import prds as prd_svc
+
+    if row is None:
+        row = SpecPublish(prd_id=prd.id, project_id=project.id)
+        db.add(row)
+    row.project_id = project.id
+    row.project_name = body["project"]
+    row.base_hash = prd_svc.body_hash(prd.body or "")
+    if speaks_protocol_2(resp):
+        row.held_hash = _answered_hash(resp, body["base_hash"])
+    row.published_at = utcnow()
+    db.commit()
+    return row
+
+
+def _body_change_refused(db: Session, prd: Prd, body: str) -> str | None:
+    """Why ``update_prd`` would refuse writing ``body``, or None when it would accept it.
+
+    Checked before the POST. ``update_prd`` commits, so it cannot be the probe: a
+    refusal has to stop the push, and a push the box then refuses would leave the
+    console holding a version this box will not store. The three exceptions are the
+    ones ``spec_pull`` catches and does not apply. A closed PRD is refused even when
+    the text is unchanged, because ``update_prd`` rejects any write to one.
+    """
+    from app.services import prds as prd_svc
+
+    if prd.close_record is not None:
+        return "PrdClosed"
+    if body == (prd.body or ""):
+        return None
+    if prd.status == "approved":
+        return "PrdApproved"
+    if prd_svc.rebaseline_added_sections(db, prd, body):
+        return "RebaselineExpandsScope"
+    return None
+
+
+def _push_body(db: Session, prd: Prd, project: Project, body: str, parent_hash: str) -> dict:
+    """The push payload for ``body``, without writing that body onto the PRD first."""
+    payload = spec_payload(db, prd, project, parent_hash=parent_hash)
+    payload["body_markdown"] = body
+    payload["base_hash"] = push_hash(body, parent_hash)
+    return payload
+
+
+def _apply_reapplied(db: Session, prd: Prd, merged: str, console_hash: str) -> None:
+    """Store a merge the console accepted, through the same writes a pull uses."""
+    from app.services import prds as prd_svc
+
+    prd_svc.update_prd(db, prd.id, body=merged)
+    prd_svc.create_version(db, prd.id, note=f"Reapplied onto console {console_hash}.")
+
+
+def _guard_refusal(prd_id: str, reason: str, current_hash: str) -> dict:
+    """A merge this box will not hold: no further push, and the 409 stays visible."""
+    return {"refused": {"prd_id": prd_id, "reason": reason},
+            "failed": {"status": 409, "detail": "stale_base_hash", "current_hash": current_hash}}
+
+
+def _on_stale(db: Session, *, base: str, api_key: str, prd: Prd, project: Project,
+              parent: str, resp: httpx.Response, cloud_project: str | None,
+              row: SpecPublish | None) -> str | dict:
+    """Settle one `409 stale_base_hash`.
+
+    `'published'` once the reapplied change is accepted and stored through `update_prd`
+    plus a version note. `{"behind": ...}` when the same heading changed on both sides —
+    the local body is left as it was and nothing further is pushed. `{"refused": ...,
+    "failed": ...}` when the merged body is one `update_prd` will not hold, so the
+    reapply is not posted. `{"failed": ...}` when the versions could not be read or the
+    retry was refused for something other than a heading overlap.
+    """
+    from app.services import prds as prd_svc
+
+    seen = _current_hash(resp)
+    if not seen:
+        return {"failed": {"status": 409, "detail": "stale_base_hash",
+                           "error": "no current_hash"}}
+    for _attempt in range(3):
+        parent_body = _read_version(base, api_key, cloud_project, prd.id, parent)
+        current_body = _read_version(base, api_key, cloud_project, prd.id, seen)
+        if parent_body is None or current_body is None:
+            return {"failed": {"status": 409, "detail": "stale_base_hash",
+                               "current_hash": seen, "error": "version unreadable"}}
+        merged, shared = merge_headings(parent_body, prd.body or "", current_body)
+        if merged is None:
+            return {"behind": {"prd_id": prd.id, "current_hash": seen, "headings": shared}}
+        refusal = _body_change_refused(db, prd, merged)
+        if refusal is not None:
+            return _guard_refusal(prd.id, refusal, seen)
+        payload = _push_body(db, prd, project, merged, seen)
+        try:
+            again = _post(base, api_key, payload, cloud_project)
+        except (httpx.HTTPError, OSError) as e:
+            return {"failed": {"error": type(e).__name__}}
+        if again.status_code == 404:
+            raise NotServed()
+        if not _accepted(again):
+            if speaks_protocol_2(again) and _detail(again) == "stale_base_hash":
+                nxt = _current_hash(again)
+                if nxt and nxt != seen:
+                    seen = nxt
+                    continue
+            return {"failed": {"status": again.status_code,
+                               "detail": _detail(again) or "stale_base_hash",
+                               "current_hash": seen}}
+        if speaks_protocol_2(again) and _renumbered_to(again) not in (None, prd.id):
+            return {"failed": {"renumbered_to": _renumbered_to(again)}}
+        try:
+            _apply_reapplied(db, prd, merged, seen)
+        except (prd_svc.PrdClosed, prd_svc.RebaselineExpandsScope, prd_svc.PrdApproved) as e:
+            # The pre-check and the write disagreed. The console already accepted the
+            # body; do not also store it by assigning the column.
+            db.rollback()
+            return _guard_refusal(prd.id, type(e).__name__, seen)
+        db.refresh(prd)
+        _store_accepted(db, prd, project, payload, again, row)
+        return "published"
+    return {"failed": {"status": 409, "detail": "stale_base_hash", "current_hash": seen}}
+
+
 def publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
     """Publish changed PRDs and purge withdrawn ones. One failure never stops the rest:
     it is reported, nothing is recorded for it, and the next sync tries again.
@@ -248,6 +556,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     kept: list[str] = []
     not_on_console: list[str] = []
     refused: list[dict] = []
+    behind: list[dict] = []
     failed: list[dict] = []
 
     for prd_id, row in sorted(recorded.items()):
@@ -312,6 +621,33 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
                            "not pushed again", prd_id)
             continue
         if not _accepted(resp):
+            settled = None
+            if speaks_protocol_2(resp) and _detail(resp) == "stale_base_hash" and parent:
+                settled = _on_stale(
+                    db, base=base, api_key=api_key, prd=prd, project=project, parent=parent,
+                    resp=resp, cloud_project=cloud_project_of(db, project.id), row=row)
+            if settled == "published":
+                published.append(prd_id)
+                continue
+            if isinstance(settled, dict) and settled.get("refused"):
+                # The merge is a body this box will not hold. Nothing was pushed on top
+                # of the 409, and the refusal is named the way a pull names one.
+                refused.append(settled["refused"])
+                if settled.get("failed"):
+                    failed.append({"prd_id": prd_id, "op": "publish", **settled["failed"]})
+                continue
+            if isinstance(settled, dict) and settled.get("behind"):
+                # Same heading on both sides: keep the local PRD, leave the console, and
+                # name the refusal so a person can see it. The 409 stays in `failed` so a
+                # sync that did not land is not reported as a clean publish.
+                behind.append(settled["behind"])
+                failed.append({"prd_id": prd_id, "op": "publish", "status": 409,
+                               "detail": "stale_base_hash",
+                               "current_hash": settled["behind"]["current_hash"]})
+                continue
+            if isinstance(settled, dict) and settled.get("failed"):
+                failed.append({"prd_id": prd_id, "op": "publish", **settled["failed"]})
+                continue
             logger.warning("console refused the spec %s: %s", prd_id, resp.status_code)
             failed.append({"prd_id": prd_id, "op": "publish", "status": resp.status_code})
             continue
@@ -340,6 +676,8 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         out["not_on_console"] = not_on_console
     if refused:
         out["refused"] = refused
+    if behind:
+        out["behind"] = behind
     if failed:
         out["failed"] = failed
     return out
