@@ -68,7 +68,12 @@ class _Ledger:
 def _strip_identity(monkeypatch, repo: Path, tmp_path: Path) -> None:
     """No committer anywhere git looks: repo, home, system, or the environment.
 
-    The reported failure reproduced with `HOME=$(mktemp -d) GIT_CONFIG_NOSYSTEM=1`.
+    Empty `HOME` and `GIT_CONFIG_NOSYSTEM=1` are not enough when the hostname is
+    fully qualified. Git then invents `login@hostname` (`/etc/mailname`, else the
+    FQDN) and the cherry-pick commits, so two PRs are proposed.
+    `user.useConfigOnly` (git-config) reads only configured identity and refuses
+    that guess. `--local` puts it in this repo's config, which the throwaway
+    worktree `replay_onto` adds shares.
     """
     home = tmp_path / "no-git-home"
     home.mkdir()
@@ -83,8 +88,12 @@ def _strip_identity(monkeypatch, repo: Path, tmp_path: Path) -> None:
     ):
         monkeypatch.delenv(key, raising=False)
     for key in ("user.email", "user.name"):
-        subprocess.run(["git", "config", "--unset-all", key], cwd=str(repo),
+        subprocess.run(["git", "config", "--local", "--unset-all", key], cwd=str(repo),
                        capture_output=True, text=True)
+    subprocess.run(
+        ["git", "config", "--local", "user.useConfigOnly", "true"],
+        cwd=str(repo), check=True, capture_output=True, text=True,
+    )
 
 
 def test_no_git_identity_is_not_reported_as_a_dependency(published, forge, monkeypatch, tmp_path):
@@ -94,6 +103,15 @@ def test_no_git_identity_is_not_reported_as_a_dependency(published, forge, monke
     _commit(repo, "b.txt", "from B\n", "SA-581: add b")
     _git(repo, "checkout", "-q", "main")
     _strip_identity(monkeypatch, repo, tmp_path)
+    # The strip itself, before propose_branch. On a fully qualified hostname this
+    # is the line that stays red if `user.useConfigOnly` is dropped: Git prints
+    # the invented identity and exits 0.
+    ident = subprocess.run(
+        ["git", "var", "GIT_COMMITTER_IDENT"],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    assert ident.returncode != 0, ident.stdout
+    assert "email" in f"{ident.stderr}\n{ident.stdout}".lower(), ident.stderr
 
     wave = Wave()
     propose_branch(wave, repo, "gb/w-id", ["SA-580", "SA-581"], client=_Ledger())
