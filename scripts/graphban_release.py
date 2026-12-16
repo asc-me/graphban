@@ -1050,6 +1050,83 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     return 0
 
 
+FLEET_TAG_RE = re.compile(r"^fleet-v(\d+)\.(\d+)\.(\d+)$")
+#: Paths whose change means the box's server half moved. A fleet release over these before a
+#: CalVer carries them ships a fleet that talks to a server nobody can install (GRPH-2498).
+BACKEND_PATHS = ("backend/",)
+
+
+def parse_fleet_tag(raw: str) -> tuple[int, int, int] | None:
+    m = FLEET_TAG_RE.fullmatch((raw or "").strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: dt.date,
+                    git_run=None) -> tuple[bool, str]:
+    """(ok, message). Refuses a `fleet-v*` tag whose range has backend changes in no CalVer.
+
+    The range is the previous fleet tag to `ref`. The newest backend-touching commit in it must
+    be contained by some published CalVer tag; if not, the refusal names the CalVer to publish
+    first, so the fix is in the message. Which CalVer that is depends on the stamp AT `ref`:
+
+    - stamped but not yet tagged (the state between the stamp PR merging and `publish`, the one
+      the 2026-12-13 fleet tag raced): that version, and the fix is `publish`.
+    - otherwise the next one, and the fix is stamp, merge, then publish — `publish` refuses a
+      ref that does not carry the version.
+    """
+    run = git_run or git
+    if parse_fleet_tag(tag) is None:
+        return False, f"{tag!r} is not a fleet tag (fleet-vX.Y.Z)"
+    want = parse_fleet_tag(tag)
+    listed = run(repo, "tag", "--list", "fleet-v*", check=False)
+    earlier = sorted(
+        (p, t) for t in (listed.stdout or "").split()
+        if (p := parse_fleet_tag(t)) is not None and p < want  # type: ignore[operator]
+    )
+    rng = f"{earlier[-1][1]}..{ref}" if earlier else ref
+    log = run(repo, "log", "-1", "--format=%H", rng, "--", *BACKEND_PATHS, check=False)
+    if log.returncode != 0:
+        return False, f"could not read the range {rng}: the interval is unmeasured"
+    last = (log.stdout or "").strip()
+    if not last:
+        return True, f"{tag}: no backend changes in {rng}"
+    contains = run(repo, "tag", "--contains", last, check=False)
+    published = sorted(t for t in (normalize_tag(x) for x in (contains.stdout or "").split())
+                       if parse_calver(t))
+    if published:
+        return True, f"{tag}: backend changes are in published CalVer {published[0]}"
+    why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
+           f"CalVer contains.")
+    tags = existing_tags(repo, git_run=run)
+    # `--contains` above only sees tags this clone has. A CalVer that exists on origin and not
+    # here may already carry the change, so naming a new cut would be a guess.
+    local = {normalize_tag(t) for t in
+             (run(repo, "tag", "--list", "20*", check=False).stdout or "").split()}
+    unfetched = sorted(tags - local, key=parse_calver)
+    if unfetched:
+        return False, (f"{why} CalVer {', '.join(unfetched)} is on origin and not in this "
+                       f"clone, so it is unmeasured: git fetch --tags origin, then rerun")
+    # The stamp at `ref`, not cwd: `--ref` and the message must talk about the same commit.
+    stamped = read_stamped_at(repo, ref, git_run=run)
+    if parse_calver(stamped) and stamped not in PLACEHOLDERS and stamped not in tags:
+        return False, (f"{why} {ref} is stamped {stamped}, which is not published. "
+                       f"Publish CalVer {stamped} first "
+                       f"(python3 scripts/graphban_release.py publish {stamped}), then tag {tag}")
+    nxt = next_calver(stamped, today, tags)
+    return False, (f"{why} Publish CalVer {nxt} first: stamp it "
+                   f"(python3 scripts/graphban_release.py stamp {nxt}), merge the stamp, "
+                   f"python3 scripts/graphban_release.py publish {nxt}, then tag {tag}")
+
+
+def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.date,
+                        git_run=None) -> int:
+    ok, msg = check_fleet_tag(repo, tag, ref=ref, today=today, git_run=git_run)
+    if not ok:
+        return _fail(msg)
+    print(msg)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Stamp / publish a Graphban CalVer cut. Does not apply.")
@@ -1067,6 +1144,11 @@ def main(argv: list[str] | None = None) -> int:
     p_notes.add_argument("version", nargs="?", default="")
     p_notes.add_argument("--ref", default="origin/main")
     p_notes.add_argument("--no-fetch", action="store_true")
+
+    p_fleet = sub.add_parser("check-fleet-tag",
+                             help="refuse a fleet-v* tag whose backend changes are in no CalVer")
+    p_fleet.add_argument("tag")
+    p_fleet.add_argument("--ref", default="HEAD")
 
     p_pub = sub.add_parser("publish",
                            help="pack + GitHub Release for the stamped ref")
@@ -1091,6 +1173,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_next(repo, today=today)
     if args.cmd == "stamp":
         return cmd_stamp(repo, args.version or None, today=today)
+    if args.cmd == "check-fleet-tag":
+        return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,
