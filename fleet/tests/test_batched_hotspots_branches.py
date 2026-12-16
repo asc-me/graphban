@@ -542,3 +542,143 @@ def test_the_later_items_salvage_is_receipted_on_that_item_and_not_the_first(
     supervisor._note_batch_salvage(wave, quiet, tree, wt_mod.Reaped(
         disposition=wt_mod.Disposition.CLEAN, branch="gb/w-1"))
     assert quiet.posts == []
+
+
+# ---- a later item is gated, recorded and proposed on its OWN branch (GRPH-2562) ---------------
+
+class _Live:
+    pid = 4242
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+class _ReviewLedger(_Ledger):
+    """The review queue, each item's declaration, and the observations posted."""
+
+    allowed = frozenset({"search_items", "get_item_details", "get_rule_toggles"})
+
+    def __init__(self, review: list[str], touchpoints: dict[str, list[str]]):
+        super().__init__()
+        self.review = review
+        self.touchpoints = touchpoints
+        self.attempts: list[dict] = []
+
+    def call(self, tool, /, **kw):
+        if tool == "search_items":
+            if kw.get("status") not in (None, "review"):
+                return {"results": []}
+            return {"results": [{"id": i, "status": "review"} for i in self.review]}
+        if tool == "get_item_details":
+            return {"id": kw["id"], "evidence": [], "touchpoints": self.touchpoints[kw["id"]]}
+        return {}
+
+    def post_attempt(self, **kw):
+        self.attempts.append(kw)
+        return {"id": "at_1"}
+
+    def branch_of(self, item: str, registered: str) -> str:
+        """`item.branch` as the server holds it: the branch the item's seat registered with,
+        moved only by an `undeclared_held` or `moved` observation (`fleet.record_observation`)."""
+        branch = registered
+        for p in self.posts:
+            if p["item_id"] == item and p["kind"] in ("undeclared_held", "moved"):
+                branch = p["branch"]
+        return branch
+
+
+def test_a_batched_item_is_gated_recorded_and_proposed_on_its_own_branch(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """GRPH-2562, seen on GBC-586 and GRPH-2532. A two-item batch: the lead, GRPH-1, changes
+    `lead.py`, which GRPH-2 does not declare; GRPH-2 changes only its own `mate.py`, on its
+    own batch branch. Both reach `review` while the worker is still running.
+
+    GRPH-2 is not held for `lead.py`, so its `branch` stays the batch branch it registered
+    with; its build outcome at reap names that branch; and the drain opens its PR from it.
+
+    Sabotage: make `_batch_mate_branches` answer `child.branch` for every later item (the
+    worktree's branch recorded for every batch item) and this fails: GRPH-2 is held for
+    `lead.py` on `gb/w-1`, and its build outcome names `gb/w-1`."""
+    from gbfleet import supervisor
+    from gbfleet.spawn import Child
+
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    _commit(tree.path, "mate.py", "GRPH-2: the second item")
+    _git(tree.path, "switch", "-q", tree.branch)
+    _git(tree.path, "mv", "a.txt", "lead.py")
+    _git(tree.path, "commit", "-qm", "GRPH-1: the first item, again")
+    child = Child(adapter="fake", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=tmp_path / "seat.json", process=_Live(),
+                  started_at=0.0, log_dir=tmp_path / "logs", seat_id="seat-1",
+                  assigned={"item": "GRPH-1", "state": "claimed"},
+                  held_items=["GRPH-1", "GRPH-2"])
+    child.ever_held = ["GRPH-1", "GRPH-2"]
+    child.batch = (("GRPH-1", "d1"), ("GRPH-2", "d2"))
+    ledger = _ReviewLedger(["GRPH-1", "GRPH-2"],
+                           {"GRPH-1": ["lead.py", "a.txt"], "GRPH-2": ["mate.py"]})
+    wave = supervisor.Wave()
+
+    assert supervisor._batch_mate_branches(child, git_repo) == {"GRPH-2": nxt}
+
+    # Both in review while the worker runs: each is gated on its own branch.
+    supervisor._publish_in_review(wave, [child], ledger)
+
+    held = [p for p in ledger.posts if p["kind"] == "undeclared_held"]
+    assert not held, f"a batch item was held for another item's files: {held}"
+    assert wave.touched[nxt] == ["mate.py"]
+    assert ledger.branch_of("GRPH-2", nxt) == nxt
+
+    # Reap: the build outcome of the later item names its own branch and its own head.
+    reaped = wt_mod.Reaped(disposition=wt_mod.Disposition.CLEAN, branch=tree.branch)
+    supervisor._record_build_outcome(
+        wave, ledger, tree, ["GRPH-1"], reaped,
+        batch=supervisor._batch_mate_branches(child, git_repo))
+    outcomes = {p["item_id"]: (p["branch"], p["outcome"], p["commit"])
+                for p in ledger.posts if p["kind"] == "build_outcome"}
+    assert outcomes == {
+        "GRPH-1": (tree.branch, "committed", _git(git_repo, "rev-parse", tree.branch)),
+        "GRPH-2": (nxt, "committed", _git(git_repo, "rev-parse", nxt)),
+    }, wave.failures
+
+    # And the drain opens GRPH-2's PR from the branch its item records.
+    gh = _Gh()
+    monkeypatch.setattr(propose_mod, "_gh", gh)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "title_subject", lambda _r, branch, _b: f"work on {branch}")
+    rows = [{"id": "GRPH-2", "branch": ledger.branch_of("GRPH-2", nxt)}]
+    ready, waiting = until._pr_opened(rows, Path("/tmp/does-not-matter"), "origin/main",
+                                      set(), planner=_Ledger())
+    assert [r["id"] for r in ready] == ["GRPH-2"] and not waiting
+    assert [head for head, _ in gh.created] == [nxt]
+
+
+def test_a_batched_item_that_changed_an_undeclared_file_is_held_on_its_own_branch(
+    git_repo: Path, tmp_path: Path,
+):
+    """The gate still holds a later item for ITS OWN stray file, and the hold names its own
+    branch and only that file."""
+    from gbfleet import supervisor
+    from gbfleet.spawn import Child
+
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    _commit(tree.path, "mate.py", "GRPH-2: the second item")
+    _commit(tree.path, "stray.py", "GRPH-2: and a stray")
+    _git(tree.path, "switch", "-q", tree.branch)
+    child = Child(adapter="fake", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=tmp_path / "seat.json", process=_Live(),
+                  started_at=0.0, log_dir=tmp_path / "logs", seat_id="seat-1",
+                  assigned={"item": "GRPH-1"}, held_items=["GRPH-2"])
+    child.batch = (("GRPH-1", "d1"), ("GRPH-2", "d2"))
+    ledger = _ReviewLedger(["GRPH-2"], {"GRPH-1": ["a.txt"], "GRPH-2": ["mate.py"]})
+    wave = supervisor.Wave()
+
+    supervisor._publish_in_review(wave, [child], ledger)
+
+    held = [(p["item_id"], p["branch"]) for p in ledger.posts
+            if p["kind"] == "undeclared_held"]
+    assert held == [("GRPH-2", nxt)]
+    assert wave.undeclared[nxt] == ["stray.py"]
