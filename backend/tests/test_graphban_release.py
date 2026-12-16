@@ -604,3 +604,39 @@ def test_lock_rule_off_says_so_and_takes_nothing(tmp_path, capsys):
     rc, _, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
     assert rc == 0 and gh.created()
     assert f"rule {rel.RULE_LOCK}: off" in capsys.readouterr().out
+
+
+# ---- GRPH-2524: after 1.0, a major bump must carry `## Breaking` -------------------------
+
+def test_major_bump_after_1_0_without_breaking_is_refused():
+    ok, msg = rel.check_major_bump("fleet-v2.0.0", "fleet-v1.4.2", "## Changes\n- x\n")
+    assert not ok
+    assert "## Breaking" in msg and "fleet-v1.4.2" in msg
+
+
+def test_major_bump_with_an_empty_breaking_heading_is_refused():
+    ok, _ = rel.check_major_bump("cli-v2.0.0", "cli-v1.0.0", "## Breaking\n\n## Changes\n- x\n")
+    assert not ok
+
+
+def test_major_bump_with_breaking_passes():
+    notes = "## Breaking\n- `gbfleet until --old` is gone\n\n## Changes\n- x\n"
+    ok, _ = rel.check_major_bump("cli-v2.0.0", "cli-v1.3.0", notes)
+    assert ok
+
+
+@pytest.mark.parametrize("tag,prev", [("fleet-v1.0.0", "fleet-v0.18.72"),
+                                      ("fleet-v1.5.0", "fleet-v1.4.9"),
+                                      ("cli-v1.0.0", None)])
+def test_the_1_0_cut_minors_and_first_tags_need_no_breaking(tag, prev):
+    assert rel.check_major_bump(tag, prev, "")[0]
+
+
+def test_previous_package_tag_reads_only_that_package(tmp_path):
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "f").write_text("x")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+    for t in ("fleet-v1.9.0", "fleet-v1.10.0", "cli-v1.20.0", "fleet-v2.1.0"):
+        _git(tmp_path, "tag", t)
+    assert rel.previous_package_tag(tmp_path, "fleet-v2.0.0") == "fleet-v1.10.0"
