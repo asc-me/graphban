@@ -11,21 +11,20 @@ import threading
 import time
 
 from app.db import SessionLocal
-from app.embeddings import cosine_similarity, get_embedder
 from app.services import code_graph
 from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve_id
 
-#: The fixture decompose's time budget, in units of `_reference_unit` measured in the
-#: same run — not in seconds (GRPH-2403). A 20 s wall-clock budget bounced unrelated
-#: changes as red CI: the same tree took 5-8 s on a laptop and 22-28 s on a shared
-#: runner. One unit is one plain node load plus a Python cosine pass over every node —
-#: the work one SQLite `search_code` call does — so a slow runner slows the unit and the
-#: decompose alike. Measured locally: the decompose costs ~20 units (18 searches plus the
-#: one graph read); 60+ s before GRPH-2377 at this graph size was ~250 units.
-BUDGET_UNITS = 40.0
-
+#: The fixture decompose's budget is a call count, not a duration (GRPH-2587).
+#:
+#: GRPH-2403 replaced a 20 s wall-clock cap with 40 units of one `list_nodes` plus an
+#: in-memory cosine. That unit is not one SQLite `search_code`: on CI run 49770604011
+#: the same tree did 18 searches and one graph read, and took 31.4 s — 52 of those
+#: units — because sqlite search ran at about twice the cosine unit. The search count
+#: and the graph read were already the thing the budget means. A higher multiple of
+#: the cosine unit is the same false red. Timing a `search_code` and budgeting a
+#: multiple of it hides a sleep inside search, because the unit grows with the call.
 _SECTIONS = ["Import runs", "Rescan drift", "The skill", "Reports"]
 _PIECES = [4, 4, 3, 3]  # 14 bold pieces over 4 implementable sections
 
@@ -69,25 +68,6 @@ def _seed_graph(project_id: str, files: int = 1500, symbols: int = 4) -> int:
     return len(nodes)
 
 
-def _reference_unit(db, project_id: str, runs: int = 3) -> float:
-    """Seconds this runner takes for one search's worth of work, median of `runs`.
-
-    Deliberately not a call to `search_code`: a sleep added to search would inflate the
-    unit with the decompose and cancel out. It loads the nodes and scores each against
-    a query vector, which is what one SQLite search costs."""
-    qvec = get_embedder().embed("reference " * 200)
-    samples = []
-    for _ in range(runs):
-        db.expire_all()
-        started = time.perf_counter()
-        scored = sorted((cosine_similarity(qvec, n.embedding)
-                         for n in code_graph.list_nodes(db, project_id)
-                         if n.embedding is not None), reverse=True)[:12]
-        samples.append(time.perf_counter() - started)
-        assert scored
-    return sorted(samples)[len(samples) // 2]
-
-
 def _prd(client, auth, body: str | None = None) -> dict:
     return client.post("/api/prds", json={"title": "Wide", "body": body or _body(),
                                           "project_id": "core"}, headers=auth).json()
@@ -95,9 +75,12 @@ def _prd(client, auth, body: str | None = None) -> dict:
 
 def test_a_four_section_fourteen_piece_decompose_finishes_inside_its_budget(
         client, auth, monkeypatch, caplog):
-    """THE CALL. The fixture decompose answers inside `BUDGET_UNITS` reference units
-    measured on this runner, searches once per section and once per piece, and reads the
-    graph once per decompose rather than once per section and piece."""
+    """THE CALL. The fixture decompose searches once per section and once per piece,
+    and reads the graph once per decompose rather than once per section and piece.
+
+    Runner speed is not part of the budget. A sqlite search that is slower than an
+    in-memory cosine, past what 40 cosine-units would allow, leaves these counts
+    where they are and this test stays green (GRPH-2587)."""
     prd = _prd(client, auth)
     assert _seed_graph("core") >= 7000
     edge_reads, searches = [], []
@@ -110,28 +93,24 @@ def test_a_four_section_fourteen_piece_decompose_finishes_inside_its_budget(
 
     db = SessionLocal()
     try:
-        unit = _reference_unit(db, "core")
         row = prd_svc.get_prd(db, prd["id"])
         db.expire_all()
-        started = time.perf_counter()
         with caplog.at_level(logging.INFO, logger="graphban.prds"):
             out = prd_svc.decompose(db, row)
-        elapsed = time.perf_counter() - started
     finally:
         db.close()
 
     assert {p["section"] for p in out["proposals"]} == set(_SECTIONS)
     assert sum(len(p["sub_items"]) for p in out["proposals"]) == 14
-    # Structural, so runner speed cannot move it: one search per section and per piece.
-    assert len(searches) <= len(_SECTIONS) + sum(_PIECES), (
+    # One search per section and per piece. This fixture sits on that ceiling, so one
+    # extra search per section crosses it. A cosine-unit duration does not.
+    allowed = len(_SECTIONS) + sum(_PIECES)
+    assert len(searches) == allowed, (
         f"{len(searches)} code searches for {len(_SECTIONS)} sections and "
-        f"{sum(_PIECES)} pieces")
-    budget = BUDGET_UNITS * unit
-    assert elapsed < budget, (
-        f"decompose took {elapsed:.1f}s = {elapsed / unit:.1f} units of {unit:.3f}s; "
-        f"budget {BUDGET_UNITS} units = {budget:.1f}s; phases: {out['timings']}")
+        f"{sum(_PIECES)} pieces; budget is {allowed}")
     # One graph read for 4 sections and 14 pieces: 18 reads was the bug.
-    assert len(edge_reads) == 1
+    assert len(edge_reads) == 1, (
+        f"{len(edge_reads)} graph reads; budget is 1")
 
 
 def test_the_log_line_names_each_phase(client, auth, caplog):
