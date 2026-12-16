@@ -2043,8 +2043,9 @@ def _search_status_pages(client: Graphban, status: str, *,
     return rows
 
 
-# Same markers as items.is_pr_url. Not imported: fleet does not depend on the backend.
-_PR_URL_MARKERS = ("/pull/", "/pull-requests/", "/merge_requests/")
+# The two markers until_merge._is_pr_url reads: the forges a drain can merge on.
+# Spelled here because until_merge imports this module.
+_PR_URL_MARKERS = ("/pull/", "/merge_requests/")
 
 
 def _pull_url(value) -> str:
