@@ -14,6 +14,23 @@ when the tag and the pyproject version disagree**, run `twine check`, and upload
 trusted publishing. Bump the version in `cli/pyproject.toml` or `fleet/pyproject.toml` first —
 the tag does not set it, it asserts it.
 
+**For fleet, bump with the script, not by hand** (GRPH-2526):
+
+```bash
+python3 scripts/graphban_release.py fleet-bump 0.3.1
+```
+
+One change writes `fleet/pyproject.toml`, `fleet/uv.lock`, gbagent's row in
+[fleet-adapters.md](fleet-adapters.md), and `RELEASED_WITH` in
+`fleet/src/gbfleet/server_compat.py` — the box CalVer a gbfleet refuses to run below
+([upgrading.md](upgrading.md)). `RELEASED_WITH` becomes the first published CalVer that
+carries the backend changes since the previous fleet tag, and never moves back. The command
+refuses while those changes are in no published CalVer; publish that CalVer first
+([release.md](release.md)). `release-fleet.yml` runs `check-fleet-tag`, which refuses a
+`fleet-v*` tag whose `RELEASED_WITH` is older than that CalVer and names both versions — a
+version bumped by hand is caught there, and running `fleet-bump` with the same version fixes
+it.
+
 **Two workflow files, and that is a PyPI constraint before it is a preference.** Warehouse's
 `PendingGitHubPublisher` has a unique constraint on `(repository_owner, repository_name,
 workflow_filename, environment)` — and **not** on the project name. So one repository
