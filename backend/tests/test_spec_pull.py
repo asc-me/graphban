@@ -191,6 +191,25 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
 
 
+def test_intent_and_strategy_are_keyed_by_kind_and_never_allocated(db):
+    """GRPH-2541: a singleton kind asks the console for no id and is never renumbered."""
+    def refuse(*a, **k):
+        raise AssertionError("an id was requested for a singleton kind")
+
+    from app.services import project_sync_client as client
+
+    orig = client.allocate_spec_id
+    client.allocate_spec_id = refuse
+    try:
+        assert spec_pull.spec_doc_id(db, project="P", kind="intent") == "INTENT"
+        assert spec_pull.spec_doc_id(db, project="P", kind="strategy") == "STRATEGY"
+    finally:
+        client.allocate_spec_id = orig
+    assert spec_pull.stored_doc_id("intent", "INTENT-2") == "INTENT"
+    assert spec_pull.stored_doc_id("strategy", "X-9") == "STRATEGY"
+    assert spec_pull.stored_doc_id("prd", "P-7") == "P-7"
+
+
 # ---- GRPH-2531: the protocol marker on every spec call, and pull-replace -----------------
 
 _TOKEN_2531 = "gb_sync_PINNED_KEY_2531"
