@@ -41,6 +41,9 @@ Sabotage, each run against this file:
 - In `_publish_in_review`, drop `and i not in own` from the lead-gate item list: the
   lead's-own-undeclared-file test fails (GRPH-2 is held for the lead's stray file on
   the lead's branch).
+- In `_batch_mate_branches`, replace `cut[0] if cut else want` with `want`: the numbered
+  cut test fails (GRPH-2 is gated and recorded on `gb/w-1--GRPH-2`, which another
+  checkout holds, while its commit is on `gb/w-1--GRPH-2-2`).
 """
 from __future__ import annotations
 
@@ -739,3 +742,69 @@ def test_a_leads_undeclared_file_holds_only_the_lead(
                                       set(), planner=_Ledger())
     assert [r["id"] for r in ready] == ["GRPH-2"] and not waiting
     assert [head for head, _ in gh.created] == [nxt]
+
+
+def test_a_numbered_cut_is_gated_recorded_and_proposed(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """GRPH-2562. The canonical `gb/w-1--GRPH-2` is checked out in another worktree, so
+    `cut_batch_branches` leaves it and cuts `gb/w-1--GRPH-2-2`. The worker commits
+    `mate.py` there. The canonical ref still exists.
+
+    The gate measures `-2` and only `mate.py`. The build outcome and the PR name `-2`,
+    not the canonical branch another checkout holds and not the lead's branch.
+
+    Sabotage: in `_batch_mate_branches`, replace `cut[0] if cut else want` with `want`.
+    This fails: GRPH-2 is recorded on `gb/w-1--GRPH-2` and its PR is opened from there."""
+    from gbfleet import supervisor
+    from gbfleet.spawn import Child
+
+    tree, _first, canonical = _batch_tree(git_repo, tmp_path)
+    _git(git_repo, "worktree", "add", "-q", str(tmp_path / "held"), canonical)
+    numbered = cut_batch_branches(
+        git_repo, "gb/w-1", "main", ["GRPH-1", "GRPH-2"])[1].branch
+    assert numbered == f"{canonical}-2"
+    _git(tree.path, "switch", "-q", numbered)
+    _commit(tree.path, "mate.py", "GRPH-2: the second item")
+    _git(tree.path, "switch", "-q", tree.branch)
+    _commit(tree.path, "lead.py", "GRPH-1: a file GRPH-2 does not declare")
+    child = Child(adapter="fake", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=tmp_path / "seat.json", process=_Live(),
+                  started_at=0.0, log_dir=tmp_path / "logs", seat_id="seat-1",
+                  assigned={"item": "GRPH-1", "state": "claimed"},
+                  held_items=["GRPH-1", "GRPH-2"])
+    child.ever_held = ["GRPH-1", "GRPH-2"]
+    child.batch = (("GRPH-1", "d1"), ("GRPH-2", "d2"))
+    ledger = _ReviewLedger(["GRPH-1", "GRPH-2"],
+                           {"GRPH-1": ["lead.py", "a.txt"], "GRPH-2": ["mate.py"]})
+    wave = supervisor.Wave()
+
+    assert supervisor._batch_mate_branches(child, git_repo) == {"GRPH-2": numbered}
+
+    supervisor._publish_in_review(wave, [child], ledger)
+
+    held = [(p["item_id"], p["branch"]) for p in ledger.posts
+            if p["kind"] == "undeclared_held"]
+    assert not held, f"a batch item was held for another item's files: {held}"
+    assert wave.touched[numbered] == ["mate.py"]
+    assert canonical not in wave.touched
+    assert ledger.branch_of("GRPH-2", numbered) == numbered
+
+    reaped = wt_mod.Reaped(disposition=wt_mod.Disposition.CLEAN, branch=tree.branch)
+    supervisor._record_build_outcome(
+        wave, ledger, tree, ["GRPH-1"], reaped,
+        batch=supervisor._batch_mate_branches(child, git_repo))
+    outcomes = {p["item_id"]: (p["branch"], p["outcome"], p["commit"])
+                for p in ledger.posts if p["kind"] == "build_outcome"}
+    assert outcomes["GRPH-2"] == (
+        numbered, "committed", _git(git_repo, "rev-parse", numbered))
+
+    gh = _Gh()
+    monkeypatch.setattr(propose_mod, "_gh", gh)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "title_subject", lambda _r, branch, _b: f"work on {branch}")
+    rows = [{"id": "GRPH-2", "branch": ledger.branch_of("GRPH-2", numbered)}]
+    ready, waiting = until._pr_opened(rows, Path("/tmp/does-not-matter"), "origin/main",
+                                      set(), planner=_Ledger())
+    assert [r["id"] for r in ready] == ["GRPH-2"] and not waiting
+    assert [head for head, _ in gh.created] == [numbered]

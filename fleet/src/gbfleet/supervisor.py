@@ -3317,8 +3317,10 @@ def _batch_mate_branches(child, repo: Path) -> dict[str, str]:
     A batch worker is known to the supervisor by its first item, so `child.branch` is that
     item's. Every later item was cut its own branch off it (`worktree.cut_batch_branches`):
     `item_branch(child.branch, item)`, or the next free `-N` name when that one was checked
-    out elsewhere. The local refs are read for the name actually cut; when none is there
-    the canonical name is returned, which is the one the worker was told to cut.
+    out elsewhere. The canonical ref still exists in that case — another worktree holds it —
+    so a name another checkout holds is not this worker's. The local refs are read for the
+    name actually cut; when none is free the canonical name is returned, which is the one
+    the worker was told to cut.
     Empty for a child that is not a batch.
     """
     later = [str(i) for i, _ in tuple(getattr(child, "batch", None) or ())[1:] if i]
@@ -3332,12 +3334,40 @@ def _batch_mate_branches(child, repo: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in later:
         want = wt_mod.item_branch(child.branch, item)
-        if want in refs:
+        # The canonical name, when this worker can use it. One another checkout holds was
+        # left alone by `cut_batch_branches`, which cut `<want>-N` instead.
+        if want in refs and _branch_free_for(repo, child, want):
             out[item] = want
             continue
-        cut = sorted(r for r in refs if wt_mod.batch_item_on(child.branch, r) == item)
+        cut = sorted(
+            r for r in refs
+            if r != want and wt_mod.batch_item_on(child.branch, r) == item
+            and _branch_free_for(repo, child, r))
         out[item] = cut[0] if cut else want
     return out
+
+
+def _branch_free_for(repo: Path, child, name: str) -> bool:
+    """True when `name` is not checked out in a worktree other than this child's.
+
+    `cut_batch_branches` will not send a worker onto a branch another checkout holds, and
+    cuts `<name>-N` instead. That held ref is still in `for-each-ref`, so treating "the
+    ref exists" as "this is the branch" records the later item on somebody else's checkout.
+    Unreadable worktree state does not hide a name: the caller then keeps the canonical one.
+    """
+    try:
+        holder = wt_mod.worktree_holding(repo, name)
+    except Exception:  # noqa: BLE001 — an unreadable list must not drop the canonical name
+        return True
+    if holder is None:
+        return True
+    wt = getattr(child, "worktree", None)
+    if wt is None:
+        return False
+    try:
+        return holder.resolve() == Path(wt).resolve()
+    except OSError:
+        return False
 
 
 def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
