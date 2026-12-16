@@ -43,9 +43,9 @@ def _tag(repo, name, at):
     _g(repo, "tag", "-a", name, "-m", name, env={"GIT_COMMITTER_DATE": stamp})
 
 
-def _repo(tmp_path, *, rules=RULES_ON, contract=True, workflow=True):
+def _repo(tmp_path, *, rules=RULES_ON, contract=True, workflow=True, released=True):
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _g(repo, "init", "-q")
     files = {"scripts/release_rules.json": rules}
     if contract:
@@ -60,6 +60,8 @@ def _repo(tmp_path, *, rules=RULES_ON, contract=True, workflow=True):
     _g(repo, "commit", "-q", "-m", "base",
        env={"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
     _tag(repo, "2026.10.1", NOW - 60 * DAY)
+    if released:
+        _tag(repo, "fleet-v0.18.0", NOW - 60 * DAY)
     return repo
 
 
@@ -81,11 +83,28 @@ def _stall(at: float | None) -> dict:
 QUIET_LOGS = [{"event": "merge", "item": "GRPH-1"}, {"ok": True, "reason": "", "exit": 0}]
 
 
-def _run(repo, logs, *, fixes=(), verdict="success", capsys=None):
+def _kinds(table=None):
+    """A ledger that answers `table`'s kinds, and no kind for an item it does not have."""
+    def read(ids):
+        return {i: (table or {}).get(i, "") for i in ids}
+    return read
+
+
+def _run(repo, logs, *, fixes=(), verdict="success", kinds=None, capsys=None):
     rc = rel.cmd_v1_ready(repo, ref="HEAD", fetch=False, now=NOW, log_dir=logs,
-                          fixes=lambda line: list(fixes), conclusion=lambda sha: verdict)
+                          fixes=lambda line: list(fixes), conclusion=lambda sha: verdict,
+                          kinds=kinds or _kinds())
     out = capsys.readouterr().out if capsys else ""
     return rc, out
+
+
+def _bump(repo, package, version, *, at, tag_at=None, subject=None):
+    """A release as this repository cuts one: a `Bump graphban-<package> to X (#N)` squash
+    that moves the package's `version =` line, then an annotated `<package>-vX` tag."""
+    _commit(repo, f"{package}/pyproject.toml", f'[project]\nversion = "{version}"\n',
+            subject=subject or f"Bump graphban-{package} to {version} (#{int(at) % 9000})",
+            at=at)
+    _tag(repo, f"{package}-v{version}", at if tag_at is None else tag_at)
 
 
 # ---- THE CALL: every criterion, both outcomes ----
@@ -101,7 +120,7 @@ def test_THE_CALL_all_met_prints_each_criterion_and_exits_zero(tmp_path, capsys)
     lines = [ln for ln in out.splitlines() if ln.startswith(("MET", "UNMET"))]
     assert len(lines) == 4 and all(ln.startswith("MET") for ln in lines), out
     assert "20.0 days since the last stall, in GRPH-P1.log" in out
-    assert "none of 1 release(s)" in out
+    assert "none of 1 fleet and cli release(s) was followed within 48 hours" in out
     assert "0 of 1 open GRPH-L1 fix(es)" in out
     assert "ci is success" in out
     assert "ready: all 4 criteria met" in out
@@ -119,26 +138,102 @@ def test_THE_CALL_a_stall_13_days_ago_leaves_the_quiet_period_unmet(tmp_path, ca
     assert "not ready: 1 of 4 criteria unmet" in out
 
 
-def test_a_release_hotfixed_within_48_hours_resets_the_count(tmp_path, capsys):
+def test_THE_CALL_a_fix_release_within_48_hours_is_a_hotfix_as_fleet_0_18_71_was(
+        tmp_path, capsys):
+    """The history GRPH-P128 names, in the shape this repository writes it: fleet 0.18.71 is
+    tagged, a `GRPH-N: …` fix squash lands on fleet's source, and `Bump graphban-fleet to
+    0.18.72` is tagged a day later. No subject says revert, hotfix or roll back."""
     repo = _repo(tmp_path)
-    _commit(repo, "fleet/x.py", "x = 1\n", subject="GRPH-5: a change", at=NOW - 6 * DAY)
-    _tag(repo, "fleet-v0.18.71", NOW - 6 * DAY)
-    _commit(repo, "fleet/x.py", "x = 2\n", subject="GRPH-6: hotfix the until lease",
-            at=NOW - 5 * DAY)
-    rc, out = _run(repo, tmp_path / "logs-unused", capsys=capsys)
+    _bump(repo, "fleet", "0.18.70", at=NOW - 4 * DAY)
+    _commit(repo, "fleet/src/gbfleet/worktree.py", "x = 1\n", at=NOW - 3 * DAY - 3600,
+            subject="GRPH-2479 (partial, untested): reserve slot names on the remote (#3118)")
+    _bump(repo, "fleet", "0.18.71", at=NOW - 3 * DAY)
+    _commit(repo, "fleet/src/gbfleet/until.py", "y = 1\n", at=NOW - 3 * DAY + 7200,
+            subject="GRPH-2455: split until.py by concern (#3124)")
+    _commit(repo, "fleet/src/gbfleet/worktree.py", "x = 2\n", at=NOW - 2 * DAY - 7200,
+            subject="GRPH-2498: a slot-name walk reads heads and claims in one ls-remote "
+                    "and pushes only for the name it cuts (#3166)")
+    _bump(repo, "fleet", "0.18.72", at=NOW - 2 * DAY - 3600, tag_at=NOW - 2 * DAY)
+    kinds = _kinds({"GRPH-2479": "feature", "GRPH-2455": "chore", "GRPH-2498": "fix"})
+    rc, out = _run(repo, tmp_path / "logs-unused", kinds=kinds, capsys=capsys)
     assert rc == 1
-    assert ("UNMET  no rolled-back or hotfixed release for 14 days — 6.0 days since "
-            "fleet-v0.18.71, followed within 48 hours by 'GRPH-6: hotfix the until lease'"
-            ) in out
+    assert ("UNMET  no rolled-back or hotfixed release for 14 days — 3.0 days since "
+            "fleet-v0.18.71, hotfixed 24.0 hours later by fleet-v0.18.72, which lands fix "
+            "GRPH-2498 (a slot-name walk reads heads and claims in one ls-remote and pushes "
+            "only for the name it cuts); target 14") in out
+    # 0.18.70 → 0.18.71 is a pair inside 48 hours too, and it lands a feature: not a hotfix.
+    assert "fleet-v0.18.70" not in out
 
 
-def test_a_fix_after_48_hours_or_a_docs_mention_of_rollback_is_not_a_regression(tmp_path):
+def _two_releases(tmp_path, *, gap, path="fleet/src/gbfleet/x.py",
+                  subject="GRPH-6: until keeps its lease (#12)", first_at=NOW - 20 * DAY):
     repo = _repo(tmp_path)
-    _tag(repo, "cli-v0.8.1", NOW - 6 * DAY)
-    _commit(repo, "a", "1", subject="GRPH-7: docs give the rollback commands", at=NOW - 6 * DAY + 60)
-    _commit(repo, "b", "1", subject="Revert \"GRPH-7\"", at=NOW - 3 * DAY)
-    c = rel.check_releases(repo, "HEAD", now=NOW)
+    _bump(repo, "fleet", "0.19.0", at=first_at)
+    _commit(repo, path, "x = 2\n", subject=subject, at=first_at + gap / 2)
+    _bump(repo, "fleet", "0.19.1", at=first_at + gap)
+    return repo
+
+
+def test_a_hotfixed_release_older_than_the_quiet_period_is_met_and_named(tmp_path):
+    repo = _two_releases(tmp_path, gap=DAY)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds({"GRPH-6": "fix"}))
     assert c.met is True, c.line()
+    assert "20.0 days since fleet-v0.19.0, hotfixed 24.0 hours later by fleet-v0.19.1" \
+        in c.evidence
+
+
+def test_a_hotfixed_release_13_days_ago_is_unmet(tmp_path):
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 13 * DAY)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds({"GRPH-6": "fix"}))
+    assert c.met is False and "13.0 days since fleet-v0.19.0" in c.evidence
+
+
+def test_a_fix_released_after_48_hours_is_not_a_hotfix(tmp_path):
+    repo = _two_releases(tmp_path, gap=2 * DAY + 60, first_at=NOW - 6 * DAY)
+
+    def never(ids):
+        raise AssertionError(f"no pair is inside the window, so nothing is read: {ids}")
+    c = rel.check_releases(repo, now=NOW, kinds=never)
+    assert c.met is True and "(0 such pair(s) read)" in c.evidence, c.line()
+
+
+def test_a_quick_release_that_lands_no_fix_is_not_a_hotfix(tmp_path):
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 6 * DAY)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds({"GRPH-6": "feature"}))
+    assert c.met is True and "none of 3 fleet and cli release(s)" in c.evidence, c.line()
+
+
+def test_a_fix_outside_what_the_package_ships_is_not_its_hotfix(tmp_path):
+    # A fix to the fleet's tests, and one to the backend, between two fleet releases.
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 6 * DAY,
+                         path="fleet/tests/test_x.py")
+    _commit(repo, "backend/app/x.py", "x = 1\n", subject="GRPH-7: the board reloads (#13)",
+            at=NOW - 5 * DAY - 600)
+    _g(repo, "tag", "-d", "fleet-v0.19.1")
+    _tag(repo, "fleet-v0.19.1", NOW - 5 * DAY)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds({"GRPH-6": "fix", "GRPH-7": "fix"}))
+    assert c.met is True, c.line()
+
+
+def test_one_package_releasing_does_not_hotfix_the_other(tmp_path):
+    repo = _repo(tmp_path)
+    _bump(repo, "fleet", "0.19.0", at=NOW - 6 * DAY)
+    _commit(repo, "cli/src/gban/x.py", "x = 1\n", subject="GRPH-8: gban login (#14)",
+            at=NOW - 6 * DAY + 600)
+    _bump(repo, "cli", "0.9.0", at=NOW - 6 * DAY + 3600)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds({"GRPH-8": "fix"}))
+    assert c.met is True, c.line()
+
+
+def test_the_newest_hotfixed_release_is_the_one_counted(tmp_path):
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 30 * DAY)
+    _bump(repo, "cli", "0.9.0", at=NOW - 5 * DAY)
+    _commit(repo, "cli/src/gban/x.py", "x = 1\n", subject="GRPH-9: gban login (#15)",
+            at=NOW - 5 * DAY + 600)
+    _bump(repo, "cli", "0.9.1", at=NOW - 5 * DAY + 3600)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds({"GRPH-6": "fix", "GRPH-9": "fix"}))
+    assert c.met is False
+    assert "5.0 days since cli-v0.9.0, hotfixed 1.0 hours later by cli-v0.9.1" in c.evidence
 
 
 def test_an_open_line_fix_naming_a_stall_is_unmet_and_named(tmp_path, capsys):
@@ -214,6 +309,24 @@ def test_an_undated_stall_is_dated_by_its_logs_last_write(tmp_path):
     assert "2.0 days since the last stall" in c.evidence and "undated stall" in c.evidence
 
 
+def test_the_watchdogs_stall_exit_counts_and_a_pass_waiting_on_a_person_does_not(tmp_path):
+    """`stall` (the watchdog) and `stalled` (a refused delegation) end a pass in a stall. The
+    exits the fleet's notice also calls a stalled drain wait on a person or a review, and a
+    parked PRD writes one every cycle: they are not counted."""
+    logs = tmp_path / "logs"
+    waiting = [{"ok": False, "reason": r, "exit": 1, "at": NOW - DAY}
+               for r in ("stuck", "review-unsigned", "review-needs-person", "adapter-dead")]
+    _log(logs, "GRPH-P1", waiting + [{"ok": False, "reason": "stall", "exit": 1,
+                                      "at": NOW - 16 * DAY}])
+    paths, why = rel.drain_logs(logs)
+    c = rel.check_drain_stalls(paths, why, now=NOW)
+    assert c.met is True and "16.0 days since the last stall" in c.evidence, c.line()
+    _log(logs, "GRPH-P2", [{"ok": False, "reason": "stall", "exit": 1, "at": NOW - 2 * DAY}])
+    paths, why = rel.drain_logs(logs)
+    c = rel.check_drain_stalls(paths, why, now=NOW)
+    assert c.met is False and "2.0 days since the last stall, in GRPH-P2.log" in c.evidence
+
+
 def test_an_unreadable_ledger_is_not_measured(tmp_path):
     def boom(line):
         raise rel.KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
@@ -228,13 +341,45 @@ def test_unreadable_ci_is_not_measured(tmp_path):
     assert c.met is None and "gh could not read" in c.evidence
 
 
-def test_no_release_tags_is_not_measured(tmp_path):
-    repo = tmp_path / "bare"
-    repo.mkdir()
-    _g(repo, "init", "-q")
-    _commit(repo, "a", "1", subject="x", at=NOW - DAY)
-    c = rel.check_releases(repo, "HEAD", now=NOW)
-    assert c.met is None and "no release tags" in c.evidence
+def test_no_package_release_tags_is_not_measured(tmp_path):
+    # `_repo` tags a CalVer stamp, which is the product's and not a release of either package.
+    c = rel.check_releases(_repo(tmp_path, released=False), now=NOW, kinds=_kinds())
+    assert c.met is None and "no fleet-v* or cli-v* release tags" in c.evidence
+
+
+def test_unreadable_item_kinds_are_not_measured_not_clean(tmp_path, capsys):
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 6 * DAY)
+
+    def boom(ids):
+        raise rel.KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+    rc, out = _run(repo, tmp_path / "logs-unused", kinds=boom, capsys=capsys)
+    assert rc == 1
+    assert ("UNMET  no rolled-back or hotfixed release for 14 days — not measured: the "
+            "ledger's item kinds could not be read (no GRAPHBAN_API_KEY") in out
+
+
+def test_a_change_whose_kind_nobody_can_read_is_not_measured(tmp_path):
+    # An item the ledger does not have, then a landing that names no item at all.
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 6 * DAY)
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds())
+    assert c.met is None, c.line()
+    assert "fleet-v0.19.0..fleet-v0.19.1 lands GRPH-6, which the ledger has no kind for" \
+        in c.evidence
+    repo = _two_releases(tmp_path / "b", gap=DAY, first_at=NOW - 6 * DAY,
+                         subject="drain prunes its spent branches (#16)")
+    c = rel.check_releases(repo, now=NOW, kinds=_kinds())
+    assert c.met is None and "which names no item" in c.evidence, c.line()
+
+
+def test_the_default_kinds_reader_is_the_ledgers(tmp_path, monkeypatch):
+    """The call, not the callee: with nothing injected, `v1_ready` reads kinds from the server
+    `server_config` names, and an unreachable one is not measured."""
+    repo = _two_releases(tmp_path, gap=DAY, first_at=NOW - 6 * DAY)
+    monkeypatch.delenv("GRAPHBAN_URL", raising=False)
+    monkeypatch.setenv("GRAPHBAN_HOME", str(tmp_path / "no-home"))
+    got = rel.v1_ready(repo, ref="HEAD", now=NOW, log_dir=tmp_path / "none",
+                       fixes=lambda line: [], conclusion=lambda sha: "success")
+    assert got[1].met is None and "no Graphban URL" in got[1].evidence
 
 
 # ---- the ledger read ----

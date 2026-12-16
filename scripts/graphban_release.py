@@ -337,13 +337,16 @@ def parse_change_note(subject: str, body: str) -> tuple[str, str] | None:
 
 
 def list_landings(repo: pathlib.Path, previous: str, until: str, *,
-                  git_run=None) -> list[tuple[str, str, str]] | None:
-    """`list_changes` with each landing's commit: (sha, pr_number, title), oldest first."""
+                  git_run=None, paths: tuple[str, ...] = ()) -> list[tuple[str, str, str]] | None:
+    """`list_changes` with each landing's commit: (sha, pr_number, title), oldest first.
+
+    `paths` are git pathspecs: only landings that changed one of them are listed.
+    """
     run = git_run or git
     proc = run(
         repo, "log", "--first-parent", "--reverse",
         f"--format=%H{_FIELD_SEP}%s{_FIELD_SEP}%b{_RECORD_SEP}",
-        f"{previous}..{until}",
+        f"{previous}..{until}", *(("--", *paths) if paths else ()),
         check=False,
     )
     if proc.returncode != 0:
@@ -1261,26 +1264,36 @@ def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
 
 #: The quiet period: this many days with no drain stall and no rolled-back or hotfixed release.
 QUIET_DAYS = 14
-#: A release fixed, reverted or rolled back within this window counts as regressed.
+#: A release whose package ships a fix in another release within this window counts as
+#: hotfixed (`last_hotfixed_release`).
 HOTFIX_WINDOW_SECONDS = 48 * 3600
 #: Where every gbfleet drain on this machine writes its `until` output (`service.CONFIG_DIR`).
 DRAIN_LOG_DIR = pathlib.Path.home() / ".config" / "gbfleet" / "logs"
-#: An `until` summary whose `reason` is this ended the pass in a stall; `loop_silent` is the
-#: watchdog's word for a drain loop that stopped writing (`service._drain_log`).
+#: The `until` exits that are a pass ending in a stall, and only these two:
+#: `stall` is the watchdog's exit (no progress for the stall window, `until.py`), the exit every
+#: drain took under fleet 0.18.71; `stalled` is a ready item whose delegation stayed refused
+#: (GRPH-1643). The fleet's notice classifier (`gbfleet.drain_outcome._STALLED_REASONS`) also
+#: calls `stuck`, `review-unsigned`, `review-needs-person` and `adapter-dead` a stalled DRAIN,
+#: and those are left out on purpose. They are passes that ran to the end and found nothing
+#: they could move: the work waits on a person, on a reviewer, or on a vendor CLI that is
+#: gone. A PRD parked on its owner writes `stuck` every cycle (7,663 such summaries on the
+#: machine this was written on), so counting them would measure the owner's inbox and no
+#: quiet period could ever be met. The defect they can hide, a review the fleet refused, is
+#: read where it is recorded: the ledger criterion below names a refused review.
 STALL_REASONS = frozenset({"stalled", "stall"})
+#: `loop_silent` is the watchdog's word for a drain loop that stopped writing
+#: (`service._drain_log`).
 STALL_EVENTS = frozenset({"stalled", "loop_silent"})
 #: A summary line may carry when it was written. Today's `until` writes none, so a stall with
 #: no stamp is dated by its log's last write — the latest it can have happened, which can only
 #: make the quiet period shorter, never longer.
 _STAMP_KEYS = ("at", "ts", "time", "ended_at", "finished_at")
-#: Release tags whose 48 hours are watched.
-_RELEASE_TAG_RE = re.compile(r"^(?:\d{4}\.\d{2}\.\d+|fleet-v\d+\.\d+\.\d+|cli-v\d+\.\d+\.\d+)$")
-#: A commit subject that says a release was undone or patched: a `Revert "…"`, a hotfix, or a
-#: roll back to a version. A subject that merely mentions rollback (docs about the rollback
-#: path) is not one.
-_REGRESS_RE = re.compile(
-    r"^revert\b|\bhotfix(?:ed|es)?\b|\broll(?:ed|s)?[ -]?back\b(?:\s+\S+){0,3}?\s+to\s+v?\d",
-    re.I)
+#: The packages whose releases are watched, and the pathspecs for what a release of each
+#: ships. GRPH-P128 takes graphban-fleet and graphban-cli to 1.0; the product keeps its CalVer
+#: and its stamps are not releases of either. Tests are left out: a fix that only touches
+#: tests changes nothing anybody installed.
+PACKAGE_SHIPPED = {"fleet": ("fleet/", ":(exclude)fleet/tests/"),
+                   "cli": ("cli/", ":(exclude)cli/tests/")}
 #: The maintenance line whose fixes count, and what makes one a drain-stopping defect.
 V1_LINE = "GRPH-L1"
 _DRAIN_STOP_RE = re.compile(
@@ -1403,55 +1416,113 @@ def check_drain_stalls(paths: list[pathlib.Path] | None, why: str, *, now: float
                      f"target {QUIET_DAYS}")
 
 
-def last_regressed_release(repo: pathlib.Path, ref: str, *, git_run=None
-                           ) -> tuple[tuple[str, float, str] | None, int]:
-    """((tag, tagged_at, fixing_subject) | None, releases_seen). Raises RuntimeError unread.
+def package_release_tags(repo: pathlib.Path, *, git_run=None
+                         ) -> dict[str, list[tuple[tuple[int, int, int], str, float]]]:
+    """{package: [(version, tag, tagged_at)], lowest version first}. Raises RuntimeError.
 
-    A release is regressed when a commit on `ref` within `HOTFIX_WINDOW_SECONDS` after its tag
-    says revert, rollback or hotfix.
+    `tagged_at` is when the tag was made (an annotated tag's own date), which is when the
+    release went out, not when its bump commit landed.
     """
     run = git_run or git
     tags = run(repo, "for-each-ref", "--format=%(refname:short)\t%(creatordate:unix)",
                "refs/tags", check=False)
     if tags.returncode != 0:
         raise RuntimeError("could not list release tags")
-    releases = []
+    found: dict[str, list[tuple[tuple[int, int, int], str, float]]] = {}
     for line in (tags.stdout or "").splitlines():
         name, _, when = line.partition("\t")
-        if _RELEASE_TAG_RE.match(name.strip()) and when.strip().isdigit():
-            releases.append((name.strip(), float(when)))
-    if not releases:
-        raise RuntimeError("no release tags in this clone (git fetch --tags origin)")
-    log = run(repo, "log", "--format=%H%x09%ct%x09%s", ref, check=False)
-    if log.returncode != 0:
-        raise RuntimeError(f"could not read the history of {ref}")
-    fixes = []
-    for line in (log.stdout or "").splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) == 3 and parts[1].isdigit() and _REGRESS_RE.search(parts[2]):
-            fixes.append((float(parts[1]), parts[2]))
-    worst: tuple[str, float, str] | None = None
-    for name, at in releases:
-        hit = [s for t, s in fixes if at < t <= at + HOTFIX_WINDOW_SECONDS]
-        if hit and (worst is None or at > worst[1]):
-            worst = (name, at, hit[0])
-    return worst, len(releases)
+        parsed = parse_package_tag(name.strip())
+        if parsed and when.strip().isdigit():
+            found.setdefault(parsed[0], []).append((parsed[1], name.strip(), float(when)))
+    if not found:
+        raise RuntimeError("no fleet-v* or cli-v* release tags in this clone "
+                           "(git fetch --tags origin)")
+    for rels in found.values():
+        rels.sort()
+    return found
 
 
-def check_releases(repo: pathlib.Path, ref: str, *, now: float, git_run=None) -> Criterion:
+def last_hotfixed_release(repo: pathlib.Path, *, kinds=server_kinds, git_run=None
+                          ) -> tuple[dict | None, int, int]:
+    """(newest hotfixed release | None, releases seen, pairs read).
+
+    A package release is hotfixed when the next release of the same package is tagged within
+    `HOTFIX_WINDOW_SECONDS` of it and the landings between the two tags that changed what
+    the package ships include an item whose ledger kind is `fix`. That is read from what this
+    repository writes: landings here are squashes titled `GRPH-N: …`, so no subject says
+    "hotfix" or "revert", and the kind is the ledger's.
+
+    A rollback by hand (`uv tool install graphban-fleet==<older>`) writes nothing here. What
+    it leaves is the fix release that follows, and that is how it is seen: fleet 0.18.71 was
+    rolled back to 0.18.70 and reads as hotfixed by 0.18.72, which landed GRPH-2498 a day
+    later. A rolled-back release whose fix takes longer than the window to ship is not seen
+    by this criterion; the stall it caused and its open fix are, by the other two.
+
+    The hit is {tag, at, by, by_at, fix, title}. Pairs are read newest release first and the
+    read stops at the first hit, so a quiet history costs no ledger reads past it.
+
+    Raises RuntimeError when the tags or a range cannot be read, or when a pair has no fix
+    but lands a change whose kind nobody can read (it names no item, or the ledger has no
+    such item): unknown is not "not a fix". Raises KindsUnreadable when the ledger is.
+    """
+    run = git_run or git
+    by_package = package_release_tags(repo, git_run=run)
+    pairs = []
+    for package, rels in by_package.items():
+        for (_, tag, at), (_, later, later_at) in zip(rels, rels[1:]):
+            if later_at - at <= HOTFIX_WINDOW_SECONDS:
+                pairs.append((at, package, tag, later, later_at))
+    pairs.sort(reverse=True)
+    seen = sum(len(rels) for rels in by_package.values())
+    known: dict[str, str] = {}
+    for read, (at, package, tag, later, later_at) in enumerate(pairs, 1):
+        landings = list_landings(repo, tag, later, git_run=run,
+                                 paths=PACKAGE_SHIPPED[package])
+        if landings is None:
+            raise RuntimeError(f"could not list the changes in {tag}..{later}")
+        titled = [(sha, title, item_ids(title)) for sha, _pr, title in landings]
+        wanted = [i for _, _, ids in titled for i in ids if i not in known]
+        if wanted:
+            known.update(kinds(list(dict.fromkeys(wanted))))
+        unread = ""
+        for sha, title, ids in titled:
+            fixes = [i for i in ids if known.get(i) == "fix"]
+            if fixes:
+                return ({"tag": tag, "at": at, "by": later, "by_at": later_at,
+                         "fix": fixes[0], "title": title}, seen, read)
+            absent = [i for i in ids if not known.get(i)]
+            if absent:
+                unread = unread or f"{absent[0]}, which the ledger has no kind for"
+            elif not ids and not package_releases(repo, sha, git_run=run):
+                unread = unread or f"{title[:80]!r}, which names no item"
+        if unread:
+            raise RuntimeError(f"{tag}..{later} lands {unread}, so whether {later} is a "
+                               "hotfix cannot be read")
+    return None, seen, len(pairs)
+
+
+def check_releases(repo: pathlib.Path, *, now: float, kinds=server_kinds,
+                   git_run=None) -> Criterion:
     name = f"no rolled-back or hotfixed release for {QUIET_DAYS} days"
     try:
-        worst, seen = last_regressed_release(repo, ref, git_run=git_run)
+        hit, seen, read = last_hotfixed_release(repo, kinds=kinds, git_run=git_run)
     except RuntimeError as e:
         return Criterion(name, None, str(e))
-    if worst is None:
-        return Criterion(name, True, f"none of {seen} release(s) was reverted, rolled back or "
-                                     "hotfixed within 48 hours")
-    tag, at, subject = worst
-    days = _days(now - at)
+    except KindsUnreadable as e:
+        return Criterion(name, None, f"the ledger's item kinds could not be read ({e})")
+    hours = HOTFIX_WINDOW_SECONDS // 3600
+    if hit is None:
+        return Criterion(name, True,
+                         f"none of {seen} fleet and cli release(s) was followed within {hours} "
+                         f"hours by a release of the same package that lands a fix "
+                         f"({read} such pair(s) read)")
+    days = _days(now - hit["at"])
+    after = max(0.0, hit["by_at"] - hit["at"]) / 3600
+    what = re.sub(rf"^{re.escape(hit['fix'])}\b[^:]*:\s*", "", hit["title"])
+    what = what if len(what) <= 110 else what[:109].rstrip() + "…"
     return Criterion(name, days >= QUIET_DAYS,
-                     f"{days:.1f} days since {tag}, followed within 48 hours by "
-                     f"{subject!r}; target {QUIET_DAYS}")
+                     f"{days:.1f} days since {hit['tag']}, hotfixed {after:.1f} hours later by "
+                     f"{hit['by']}, which lands fix {hit['fix']} ({what}); target {QUIET_DAYS}")
 
 
 def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30):
@@ -1574,13 +1645,13 @@ def check_contract_and_guardrails(repo: pathlib.Path, ref: str, *, git_run=None,
 
 def v1_ready(repo: pathlib.Path, *, ref: str, now: float, log_dir: pathlib.Path = DRAIN_LOG_DIR,
              named_logs: list[pathlib.Path] | None = None, line: str = V1_LINE,
-             project: str = "", git_run=None, fixes=None,
+             project: str = "", git_run=None, fixes=None, kinds=server_kinds,
              conclusion=main_check_conclusion) -> list[Criterion]:
     """Every exit criterion, computed fresh from the logs and the ledger as they stand."""
     paths, why = drain_logs(log_dir, named_logs)
     return [
         check_drain_stalls(paths, why, now=now),
-        check_releases(repo, ref, now=now, git_run=git_run),
+        check_releases(repo, now=now, kinds=kinds, git_run=git_run),
         check_line_fixes(line=line, project=project, fixes=fixes),
         check_contract_and_guardrails(repo, ref, git_run=git_run, conclusion=conclusion),
     ]
