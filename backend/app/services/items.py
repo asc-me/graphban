@@ -2496,6 +2496,28 @@ def is_owner_close_merge(attestation: dict) -> bool:
         for q in attestation.get("predicates") or [])
 
 
+def _refuse_unless_merge_is_unrecorded(item: Item, verified: bool) -> None:
+    """A `done` item takes an owner close only to record a merge nothing recorded (GRPH-2574).
+
+    `sign_off` writes `done` while the pull request is open. A PR the Merger never lands
+    (merged by hand, or in a project that does not run it) would otherwise have no way to
+    get an `on_base` receipt, and every blocker naming the item would wait forever.
+    """
+    from app.services import fleet as fleet_svc
+    if not item.delivered:
+        raise ValueError(f"{item.key} is already done")
+    if fleet_svc.merge_landed(item):
+        raise ValueError(f"{item.key} is already done and its merge is recorded")
+    if not fleet_svc.pr_recorded(item):
+        raise ValueError(
+            f"{item.key} is already done and records no pull request, so nothing is "
+            "waiting on a merge")
+    if verified:
+        raise ValueError(
+            f"{item.key} is already done; only a merged close can record that its pull "
+            "request landed")
+
+
 def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
                 pr_url: str | None = None, defer=None, kind: str | None = None,
                 note: str | None = None, url: str | None = None) -> Item | None:
@@ -2514,6 +2536,11 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     work somewhere other than the base: it needs a one-line `note` naming where, takes an
     optional `url` (a walk log or artifact, never a PR url), and writes `walk_verified`
     in place of `on_base`.
+
+    A `done` item is refused, with one exception (GRPH-2574): a merged close on an item
+    that was signed off while its pull request was open and has no merge receipt. That
+    records `on_base` on the done item and changes nothing else. It is how a PR merged
+    by hand releases the dependents `fleet.work_on_base` is holding.
     """
     kind = (kind or "merged").strip().lower()
     if kind not in OWNER_CLOSE_KINDS:
@@ -2532,8 +2559,9 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     item = get_item(db, item_id)
     if item is None:
         return None
-    if item.status == "done":
-        raise ValueError(f"{item.key} is already done")
+    recording = item.status == "done"
+    if recording:
+        _refuse_unless_merge_is_unrecorded(item, verified)
     sha = (commit or "").strip().lower()
     if not _COMMIT.fullmatch(sha):
         raise ValueError(
@@ -2564,9 +2592,13 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     if verified:
         first = {"name": "walk_verified", "passed": True,
                  "detail": f"verified by {handle}: {note_text}"}
+    elif recording:
+        first = {"name": "on_base", "passed": True,
+                 "detail": f"owner {handle} recorded the merge at {sha[:12]}; PR {pr_detail}"}
     else:
         first = {"name": "on_base", "passed": True,
                  "detail": f"owner {handle} closed as merged at {sha[:12]}; PR {pr_detail}"}
+    who = handle + (f" ({uid})" if uid else "")
     receipt = {
         "kind": "attestation",
         "adapter": OWNER_CLOSE_ADAPTER,
@@ -2574,9 +2606,8 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
         "predicates": [
             first,
             {"name": "owner_close", "passed": True,
-             "detail": (f"closed by {handle}"
-                        + (f" ({uid})" if uid else "")
-                        + ", not a model sign-off")},
+             "detail": (f"merge recorded by {who} on an item that was already done"
+                        if recording else f"closed by {who}, not a model sign-off")},
         ],
     }
     incoming: list[dict] = [receipt]
@@ -2589,6 +2620,15 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     item.evidence = append_evidence(item.evidence, incoming)
     if url and not verified and not (item.github_url or "").strip():
         item.github_url = url
+    if recording:
+        # The sign-off stands: status, `reviewed_by`, claims and the delegation outcome
+        # are not touched. The receipt is what `merge_landed` reads, so a blocker that
+        # names this item can clear now.
+        db.commit()
+        db.refresh(item)
+        release_when_named_blockers_done(db, item)
+        db.refresh(item)
+        return item
     db.flush()
     out = update_item(db, item.id, defer=defer, status="done", closed_by_owner=True)
     if out is None:
@@ -4501,7 +4541,9 @@ def _wait_label(dep: Item) -> str:
         return (f"{dep.key} (closed {kind} without delivering: re-point the blocker "
                 "at the replacement work)")
     if dep.delivered and not _on_base(dep):
-        return f"{dep.key} (done, its pull request has not merged)"
+        return (f"{dep.key} (done, no merge recorded for its pull request: the Merger "
+                "records it, or a project owner does with an owner close naming the merge "
+                "commit)")
     return dep.key
 
 

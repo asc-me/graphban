@@ -11,7 +11,7 @@ from datetime import timedelta
 import pytest
 
 from app.db import SessionLocal
-from app.models import Agent, Link, utcnow
+from app.models import Agent, Item, Link, utcnow
 from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from tests import attest
@@ -313,6 +313,118 @@ def test_an_owner_close_on_base_clears_the_blocker_an_open_pr_held(client, auth)
         db.refresh(waiting)
         assert waiting.status == "next"
         assert waiting.blocker == ""
+
+
+@pytest.mark.parametrize("how", ["receipt", "github_url"])
+def test_an_owner_records_the_merge_after_sign_off(client, auth, how):
+    """THE CALL, in the order it happens: sign_off first, then the owner's receipt.
+
+    sign_off writes `done` while the PR is open. A PR merged by hand, or in a project
+    with no Merger, gets no gbfleet receipt, and owner close used to refuse a done
+    item, so nothing could ever say the work was on the base. Refusing a done item
+    here leaves this dependent blocked for good.
+    """
+    project = _project(client, auth, f"Stall 2574 after {how}")
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "signed off, merged by hand", how=how)
+        waiting = _waiting(db, project, dep)
+        signed = fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1", commit=HEAD)
+        assert signed.status == "done"
+        db.refresh(waiting)
+        _still_blocked(waiting, dep)
+
+        out = items_svc.owner_close(
+            db, dep.id, closer={"id": "u1", "handle": "ada"}, commit=MERGE,
+            pr_url=PR_URL)
+
+        assert out.status == "done"
+        assert out.reviewed_by == "reviewer-1", "recording a merge dropped the sign-off"
+        assert fleet_svc.merge_landed(out) is True
+        receipts = [a for a in items_svc.valid_attestations(out.evidence)
+                    if items_svc.is_owner_close_merge(a)]
+        assert len(receipts) == 1 and receipts[0]["commit"] == MERGE
+        db.refresh(waiting)
+        assert waiting.status == "next"
+        assert waiting.blocker == ""
+        assert any(
+            (e.get("detail") or "").startswith(f"blocker cleared: {dep.key} done")
+            for e in (waiting.evidence or [])
+        )
+
+        # The merge is on the record now. A second receipt is refused.
+        with pytest.raises(ValueError, match="merge is recorded"):
+            items_svc.owner_close(
+                db, dep.id, closer={"id": "u1", "handle": "ada"}, commit=MERGE)
+
+
+def test_the_owner_close_route_records_a_merge_on_a_signed_off_item(client, auth):
+    """The owner's only way in is the REST route. It reaches the done item too."""
+    project = _project(client, auth, "Stall 2574 route")
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "signed off, merged by hand", how="github_url")
+        waiting = _waiting(db, project, dep)
+        fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1", commit=HEAD)
+        dep_id, dep_key, waiting_id = dep.id, dep.key, waiting.id
+
+    r = client.post(f"/api/items/{dep_id}/owner-close",
+                    json={"commit": MERGE, "pr_url": PR_URL}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "done"
+    assert r.json()["reviewed_by"] == "reviewer-1"
+
+    with SessionLocal() as db:
+        waiting = db.get(Item, waiting_id)
+        assert waiting.status == "next"
+        assert waiting.blocker == ""
+
+    again = client.post(f"/api/items/{dep_id}/owner-close",
+                        json={"commit": MERGE}, headers=auth)
+    assert again.status_code == 422
+    assert dep_key in again.text and "merge is recorded" in again.text
+
+
+def test_a_done_item_takes_only_the_receipt_it_is_missing(client, auth):
+    """Owner close on a done item records an unrecorded merge and nothing else."""
+    project = _project(client, auth, "Stall 2574 refusals")
+    closer = {"id": "u1", "handle": "ada"}
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "signed off, PR open")
+        waiting = _waiting(db, project, dep)
+        fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1", commit=HEAD)
+
+        # A verified close says nothing about the base, so it is not the missing receipt.
+        with pytest.raises(ValueError, match="only a merged close"):
+            items_svc.owner_close(db, dep.id, closer=closer, commit=MERGE,
+                                  kind="verified", note="walked on staging")
+        # The commit rules are the same as for an open item.
+        with pytest.raises(ValueError, match="cut from"):
+            items_svc.owner_close(db, dep.id, closer=closer, commit=BASE)
+        with pytest.raises(ValueError, match="merge commit"):
+            items_svc.owner_close(db, dep.id, closer=closer, commit="main")
+        db.refresh(dep)
+        assert fleet_svc.merge_landed(dep) is False
+        db.refresh(waiting)
+        _still_blocked(waiting, dep)
+
+        # Done with no pull request: the work is on the base already, nothing waits.
+        plain = _item(db, project, "done, no pull request")
+        plain.status = "done"
+        db.commit()
+        with pytest.raises(ValueError, match="records no pull request"):
+            items_svc.owner_close(db, plain.id, closer=closer, commit=MERGE)
+
+        # A resolution close delivered nothing, so there is no merge to record.
+        dup = _item(db, project, "closed as a duplicate")
+        dup.github_url = PR_URL
+        db.commit()
+        items_svc.resolve_item(
+            db, dup.id, kind="duplicate", of=plain.key, reason="same work", actor="planner")
+        db.refresh(dup)
+        assert dup.status == "done" and not dup.delivered
+        with pytest.raises(ValueError, match="already done"):
+            items_svc.owner_close(db, dup.id, closer=closer, commit=MERGE)
+        db.refresh(dup)
+        assert fleet_svc.merge_landed(dup) is False
 
 
 def test_sign_off_with_no_pr_still_clears_the_blocker(client, auth):
