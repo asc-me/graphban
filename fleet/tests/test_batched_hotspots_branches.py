@@ -38,6 +38,9 @@ Sabotage, each run against this file:
 - In `reap_held`, drop the `batch_item_on` branch: the stopped-on-a-later-branch test and
   the receipt test fail (the salvage on GRPH-2's branch names GRPH-1).
 - In `_reap_exited`, nothing is asserted here; `_note_batch_salvage` is tested directly.
+- In `_publish_in_review`, drop `and i not in own` from the lead-gate item list: the
+  lead's-own-undeclared-file test fails (GRPH-2 is held for the lead's stray file on
+  the lead's branch).
 """
 from __future__ import annotations
 
@@ -682,3 +685,57 @@ def test_a_batched_item_that_changed_an_undeclared_file_is_held_on_its_own_branc
             if p["kind"] == "undeclared_held"]
     assert held == [("GRPH-2", nxt)]
     assert wave.undeclared[nxt] == ["stray.py"]
+
+
+def test_a_leads_undeclared_file_holds_only_the_lead(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """GRPH-2562. The lead's branch carries a file neither item declares. The later item's
+    own branch changes only `mate.py`, which it declares. Both are in review.
+
+    The lead is held for its stray file, on its own branch. The later item is not: the
+    lead gate's item list excludes batch mates (`and i not in own`), so the hold does not
+    rewrite GRPH-2's branch to the lead's, and the drain opens GRPH-2's PR from its batch
+    branch.
+
+    Sabotage: drop `and i not in own` from the item list in `_publish_in_review`. This
+    fails: GRPH-2 is held for `stray-lead.py` on `gb/w-1`, and its PR is opened from there."""
+    from gbfleet import supervisor
+    from gbfleet.spawn import Child
+
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    _commit(tree.path, "mate.py", "GRPH-2: the second item")
+    _git(tree.path, "switch", "-q", tree.branch)
+    _commit(tree.path, "stray-lead.py", "GRPH-1: a file nobody declared")
+    child = Child(adapter="fake", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=tmp_path / "seat.json", process=_Live(),
+                  started_at=0.0, log_dir=tmp_path / "logs", seat_id="seat-1",
+                  assigned={"item": "GRPH-1", "state": "claimed"},
+                  held_items=["GRPH-1", "GRPH-2"])
+    child.ever_held = ["GRPH-1", "GRPH-2"]
+    child.batch = (("GRPH-1", "d1"), ("GRPH-2", "d2"))
+    ledger = _ReviewLedger(["GRPH-1", "GRPH-2"],
+                           {"GRPH-1": ["a.txt"], "GRPH-2": ["mate.py"]})
+    wave = supervisor.Wave()
+
+    supervisor._publish_in_review(wave, [child], ledger)
+
+    held = [(p["item_id"], p["branch"]) for p in ledger.posts
+            if p["kind"] == "undeclared_held"]
+    assert held == [("GRPH-1", tree.branch)]
+    assert "stray-lead.py" in ledger.posts[0]["reason"]
+    assert wave.undeclared[tree.branch] == ["stray-lead.py"]
+    assert nxt not in wave.undeclared
+    assert wave.touched[nxt] == ["mate.py"]
+    assert ledger.branch_of("GRPH-2", nxt) == nxt
+
+    gh = _Gh()
+    monkeypatch.setattr(propose_mod, "_gh", gh)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "title_subject", lambda _r, branch, _b: f"work on {branch}")
+    rows = [{"id": "GRPH-2", "branch": ledger.branch_of("GRPH-2", nxt)}]
+    ready, waiting = until._pr_opened(rows, Path("/tmp/does-not-matter"), "origin/main",
+                                      set(), planner=_Ledger())
+    assert [r["id"] for r in ready] == ["GRPH-2"] and not waiting
+    assert [head for head, _ in gh.created] == [nxt]
