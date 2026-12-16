@@ -202,6 +202,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "readable.",
          "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code",
          risk="standard"),
+    Rule("project_links.write_membership", "plan",
+         "A project link needs write membership on the target",
+         "Creating or removing a link is refused, naming the project, when the person who "
+         "minted the calling key cannot write the target. A missing project stays not-found "
+         "(GRPH-2576).",
+         "enforced", _src("app/security/authz.py", "require_write_membership"), "code",
+         risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
          "Whether this box's secrets and signup are safe to expose is read only by its operator "
          "(hosted) or an owner of one of its projects (self-host); anyone else learns nothing.",

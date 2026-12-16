@@ -134,7 +134,7 @@ _FILTERS = {
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
-    "tier_savings",
+    "tier_savings", "list_project_links",
 }
 # One subject, named by a required id. A dropped extra cannot widen a page.
 _IDENTITY = {
@@ -147,7 +147,7 @@ _WRITES = {
     "add_memory", "answer_grill", "answer_wait", "assign_role", "bench", "bounce",
     "claim_cluster", "claim_next", "claim_review", "close_prd", "compile_prompts",
     "confirm_tier", "create_item", "create_line", "create_prd", "create_project",
-    "create_project_link",
+    "create_project_link", "remove_project_link",
     "decompose_prd", "delegate", "describe_code", "extract_lessons", "file_finding",
     "heartbeat", "link_code", "link_items", "mint_enrolment", "next_cluster",
     "open_design", "propose_rule", "publish_memory", "put_canvas", "put_document",

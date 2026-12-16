@@ -538,6 +538,10 @@ class Wave:
     #: the item is still ready. Empty means none were refused. A missing list would
     #: read the same way, which is how a drain exited idle for hours.
     delegate_refused: list[dict] = field(default_factory=list)
+    #: GRPH-2576. What `list_project_links` said about filing. None means the drain
+    #: did not read links — not the same as none gone. "" means it read and none
+    #: are gone. "the link is gone" is the sentence when a row's filing says so.
+    link_status: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -2117,6 +2121,23 @@ def _named_item(client: Graphban, key: str, cache: dict[str, dict | None]) -> di
         return None
     cache[key] = got if isinstance(got, dict) else None
     return cache[key]
+
+
+def removed_link_status(row) -> str | None:
+    """The drain sentence for one link row, or None when this row does not say gone.
+
+    A row with no `filing` key was not looked at. `open` and an empty filing
+    are a live or unreported link, not a removed one. Only a filing that says
+    the link is gone becomes the drain phrase.
+    """
+    if not isinstance(row, dict) or "filing" not in row:
+        return None
+    filing = row.get("filing")
+    if not isinstance(filing, str) or not filing or filing == "open":
+        return None
+    if "is gone" in filing:
+        return "the link is gone"
+    return None
 
 
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:

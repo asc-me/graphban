@@ -5218,7 +5218,9 @@ class ProjectLink(Base):
     `rule_spec_ids` and `contract_spec_ids` are the attachment slots; an empty list
     means none are attached, not that the field was never written. Reach is the
     direct `to_project_id` only: A→B does not reach what B links to, and B→A is a
-    second row. Removal is a later item; this row is the record that item acts on.
+    second row. Removal (GRPH-2576) sets `removed_at` and who removed it. Null
+    `removed_at` is a live link. A set timestamp means the link is gone, which is
+    not the same fact as there being no row.
     """
 
     __tablename__ = "project_links"
@@ -5232,6 +5234,10 @@ class ProjectLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     rule_spec_ids: Mapped[list] = mapped_column(JSON, default=list)
     contract_spec_ids: Mapped[list] = mapped_column(JSON, default=list)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    removed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    removed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
