@@ -300,6 +300,41 @@ def test_sign_off_of_an_unmerged_pr_leaves_the_blocker(client, auth, how):
         )
 
 
+def test_moving_to_next_refuses_while_the_named_pr_is_open(client, auth):
+    """THE CALL that leaves `blocked`. PATCH to next reads `blocker_open_waits`.
+
+    sign_off has written done and left the dependent blocked. A later move to
+    next, with the blocker untouched, is the other door out. Reading
+    `_delivered` there treats the open PR as landed and lets the dependent go
+    to next.
+    """
+    project = _project(client, auth, "Stall 2574 patch")
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "signed off, PR open", how="github_url")
+        waiting = _waiting(db, project, dep)
+        signed = fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1", commit=HEAD)
+        assert signed.status == "done"
+        db.refresh(waiting)
+        _still_blocked(waiting, dep)
+        waiting_id, dep_key = waiting.id, dep.key
+
+    moved = client.patch(
+        f"/api/items/{waiting_id}", json={"status": "next"}, headers=auth)
+    assert moved.status_code == 422, moved.text
+    assert dep_key in moved.text
+    assert "no merge recorded for its pull request" in moved.text
+    assert "the Merger records it" in moved.text
+
+    with SessionLocal() as db:
+        waiting = db.get(Item, waiting_id)
+        assert waiting.status == "blocked"
+        assert dep_key in (waiting.blocker or "")
+        assert not any(
+            (e.get("detail") or "").startswith("blocker cleared:")
+            for e in (waiting.evidence or [])
+        )
+
+
 def test_an_owner_close_on_base_clears_the_blocker_an_open_pr_held(client, auth):
     """The other receipt `merge_landed` reads: an owner close with on_base."""
     project = _project(client, auth, "Stall 2574 owner")
