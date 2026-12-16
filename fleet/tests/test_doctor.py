@@ -788,8 +788,13 @@ def test_run_with_a_remote_dry_runs_the_push_and_does_not_print_the_remote_text(
 
 def test_runbook_says_two_deploy_keys_need_two_ssh_host_aliases():
     """GRPH-2554. One GitHub deploy key cannot be attached to two repositories, and the
-    runbook is where an operator reads that. Sabotage: delete the sentence."""
-    doc = (Path(__file__).resolve().parents[2] / "docs" / "fleet-remote.md").read_text()
+    runbook is where an operator reads that. Sabotage: delete the sentence.
+
+    Open as UTF-8. Windows uses cp1252 for a bare read_text(), and the runbook's
+    left arrow is UTF-8 byte 0x90, which that codec rejects before the assertions.
+    """
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "fleet-remote.md").read_text(
+        encoding="utf-8")
     assert "One GitHub deploy key cannot be attached to two repositories." in doc
     assert "two SSH `Host` aliases" in doc
     assert "HostName github.com" in doc
