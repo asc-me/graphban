@@ -191,6 +191,7 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
 
 
+<<<<<<< HEAD
 def test_unlink_keeps_the_last_copy_and_the_box_is_the_reference_again(
         client, auth, db, console, monkeypatch):
     p, mine = _prd(client, auth, name="Unlink Keep")
@@ -219,3 +220,13 @@ def test_unlink_keeps_the_last_copy_and_the_box_is_the_reference_again(
     assert new["id"] not in {mine["id"], "OTHER-P7"}
     # A second unlink changes nothing.
     assert client.delete("/api/sync/link", headers=auth).status_code == 200
+=======
+def test_a_board_is_read_only_and_replaced_only_when_the_served_hash_differs():
+    with pytest.raises(spec_pull.BoardReadOnly):
+        spec_pull.refuse_board_edit("board", "BOARD-1")
+    spec_pull.refuse_board_edit("prd", "PRD-1")
+    row = {"doc_id": "BOARD-1", "latest": {"base_hash": "h2", "body": "kind: board\n"}}
+    assert spec_pull.board_replaced("h1", row) is True
+    assert spec_pull.board_replaced("h2", row) is False
+    assert spec_pull.board_replaced(None, row) is True
+>>>>>>> origin/main
