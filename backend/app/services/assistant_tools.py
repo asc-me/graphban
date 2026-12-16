@@ -159,18 +159,31 @@ def _decompose_leftovers(result: dict) -> list[str]:
     """Each of decompose's answers about acceptance it did not file, rendered for a person.
 
     `unassigned_clauses` maps to no section; `unfiled_section_clauses` names a section no
-    call will file (GRPH-2004); `unfiled_pieces` is a split piece whose clauses reached no
-    item. An empty (or null) answer adds nothing."""
+    call will file (GRPH-2004), or a clause a rebaseline added to a section an in-flight
+    item still covers (GRPH-2573, and those entries carry `items`); `unfiled_pieces` is a
+    split piece whose clauses reached no item. An empty (or null) answer adds nothing.
+    The held-item key is part of the sentence: dropping it leaves the clause visible and
+    the item to extend unnamed, which is the report the planner cannot act on.
+    """
     out: list[str] = []
     unassigned = result.get("unassigned_clauses") or []
     if unassigned:
         out.append(f"{len(unassigned)} acceptance clause(s) map to no section: "
                    + " | ".join(unassigned))
     unfiled = result.get("unfiled_section_clauses") or []
-    if unfiled:
-        out.append(f"{len(unfiled)} acceptance clause(s) name a section no task will be filed for: "
+    framed = [u for u in unfiled if not u.get("items")]
+    added = [u for u in unfiled if u.get("items")]
+    if framed:
+        out.append(f"{len(framed)} acceptance clause(s) name a section no task will be filed for: "
                    + " | ".join(f"{u['clause']} ({', '.join(u.get('sections') or [])})"
-                                for u in unfiled))
+                                for u in framed))
+    if added:
+        out.append(
+            f"{len(added)} acceptance clause(s) added since a rebaseline are on no item: "
+            + " | ".join(
+                f"{u['clause']} ({', '.join(u.get('sections') or [])}); "
+                f"held by {', '.join(u.get('items') or [])}"
+                for u in added))
     pieces = result.get("unfiled_pieces") or []
     if pieces:
         out.append(f"{len(pieces)} split piece(s) reached no task: "
