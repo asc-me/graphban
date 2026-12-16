@@ -329,7 +329,9 @@ def _store_remote(db: Session, project: Project, specs: list, *,
     Only rows of `project` are written, pruned or marked. A row is stored under `row_key`, so
     an id every project has (INTENT, STRATEGY, BOARD-n) is this project's own row. A held
     spec the answer does not list is dropped (protocol 1) or kept and marked as not on the
-    console (protocol 2). A row the box no longer holds under that key is dropped either
+    console (protocol 2). A queued local edit of that spec is never dropped — the edited
+    body stays — and under protocol 2 it is still marked, so the edit is not pushed again.
+    A row the box no longer holds under that key is dropped either
     way, never marked: one the console did list but the box does not store (its own PRD, a
     kind it does not take), and one left under the bare id of a per-project spec.
     """
@@ -372,9 +374,16 @@ def _store_remote(db: Session, project: Project, specs: list, *,
     for row in db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project.id)):
         if row.prd_id in seen:
             continue
-        if _queued_spec_edit(db, project.id, doc_id_of(row)):
-            continue  # not a purge: the edit is waiting to be pushed
+        queued_edit = _queued_spec_edit(db, project.id, doc_id_of(row))
         stale_key = row.prd_id == doc_id_of(row) and _per_project(row.prd_id)
+        if queued_edit:
+            # The row and its edited body stay. A protocol 2 answer that left the spec
+            # out purged it in the console: mark it so the edit is not pushed again
+            # (`_publish_queued_specs` skips a marked row). Protocol 1 does not mark.
+            if (protocol_2 and not stale_key and row.prd_id not in not_stored
+                    and row.not_on_console_at is None):
+                row.not_on_console_at = utcnow()
+            continue
         if not protocol_2 or stale_key or row.prd_id in not_stored:
             db.delete(row)
         elif row.not_on_console_at is None:

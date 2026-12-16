@@ -388,6 +388,59 @@ def test_a_linked_box_that_did_not_create_a_prd_pushes_its_edit(
     assert spec.latest.body == edited and spec.latest.parent_hash == parent
 
 
+def test_a_purged_pulled_prd_with_a_queued_edit_is_marked_and_not_pushed_again(
+        client, auth, db, monkeypatch):
+    """The console purged a pulled PRD this box has edited. The edit stays on the row,
+    and a protocol 2 pull marks it not on the console so the next publish does not
+    push it again or keep failing to read a version the console no longer holds."""
+    import httpx
+
+    from app.models import RemoteSpec, SyncOutbox
+    from app.services import spec_pull
+
+    fake, project = _linked_box(client, auth, db, monkeypatch, name="Queue Purged")
+    created = httpx.post(
+        f"{URL}/api/sync/specs",
+        headers=spec_publish.spec_headers(_OTHER_2535, _CLOUD_2535),
+        json={"doc_id": _DOC_2535, "kind": "prd", "format": "markdown",
+              "base_hash": "c" * 32, "parent_hash": None, "body": "written elsewhere",
+              "title": "From elsewhere", "grill_state": "unknown"})
+    assert created.status_code == 200, created.text
+    pulled = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert _DOC_2535 in pulled["remote"]
+    edited = "written elsewhere\n\nedited here\n"
+    spec_publish.edit_pulled_prd(db, _DOC_2535, edited)
+    fake.specs.console_purge(_CLOUD_2535, _DOC_2535)
+    posts = len(fake.specs.bodies)
+
+    # Publish runs before the pull, so the first push still cannot read the version.
+    first = spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert any(f.get("prd_id") == _DOC_2535 and f.get("error") == "version unreadable"
+               for f in first["failed"])
+    assert len(fake.specs.bodies) == posts
+
+    marked = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    db.expire_all()
+    row = db.get(RemoteSpec, _DOC_2535)
+    assert row is not None and row.body == edited and row.not_on_console_at is not None
+    assert spec_pull.not_on_console(db, project["id"]) == [_DOC_2535]
+    assert marked["not_on_console"] == [_DOC_2535]
+    assert db.get(SyncOutbox, (project["id"], "spec", _DOC_2535)) is not None
+
+    # The edit is kept and is not pushed again. The person has already been told.
+    again_pub = spec_publish.publish_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    assert "failed" not in again_pub and _DOC_2535 not in again_pub["published"]
+    assert len(fake.specs.bodies) == posts
+    again_pull = spec_pull.pull_specs(db, cloud_url=URL, api_key=_TOKEN_2535)
+    db.expire_all()
+    row = db.get(RemoteSpec, _DOC_2535)
+    assert row.body == edited and row.not_on_console_at is not None
+    assert spec_pull.not_on_console(db, project["id"]) == [_DOC_2535]
+    assert again_pull["not_on_console"] == [_DOC_2535]
+    assert db.get(SyncOutbox, (project["id"], "spec", _DOC_2535)) is not None
+    assert fake.specs.spec(_CLOUD_2535, _DOC_2535) is None
+
+
 def test_an_unknown_parent_without_the_protocol_marker_is_still_retried(
         client, auth, db, console):
     """A 409 that does not speak protocol 2 is not the contract's refusal: it is retried."""
