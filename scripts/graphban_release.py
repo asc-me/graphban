@@ -11,9 +11,11 @@ that tag — compose via the host helper, native via `graphban_host.py upgrade`.
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
+    python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
-and does not stamp fleet (that distribution stays 0.1.0 until it has its own cut).
+and `stamp` does not touch fleet: that package has its own version and its own command,
+`fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds are
@@ -1316,18 +1318,33 @@ def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
     return 0
 
 
+#: The adapter matrix quotes the fleet version in gbagent's row ("exactly `X.Y.Z`" — gbagent is
+#: pinned to the fleet it ships in), and `fleet/tests/test_adapters.py` fails when the row and
+#: the package disagree. So the bump writes that row too, and only that row.
+FLEET_MATRIX = pathlib.Path("docs/fleet-adapters.md")
+_GBAGENT_ROW_RE = re.compile(r"^\| `gbagent` \|.*$", re.M)
+
+
 def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
                git_run=None) -> tuple[list[pathlib.Path], str]:
     """Write fleet `version` and the box CalVer it ships with, in one change (GRPH-2526).
 
-    `fleet/pyproject.toml` and `fleet/uv.lock` take the version; `RELEASED_WITH` takes the
-    first published CalVer that carries the fleet range's backend changes — never moving
-    back, so a range with no backend change keeps what the last release required. Raises
-    ValueError, naming why, when no published CalVer carries those changes yet.
+    `fleet/pyproject.toml`, `fleet/uv.lock` and gbagent's row in the adapter matrix take the
+    version; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
+    backend changes — never moving back, so a range with no backend change keeps what the
+    last release required. Raises ValueError, naming why, when no published CalVer carries
+    those changes yet, or when `version` is before the one the tree already carries.
+
+    Every new text is worked out before any file is written: a refusal leaves the tree as it
+    was, never a version in one file and not the next. The same version again is allowed —
+    that is how a stale `RELEASED_WITH` is moved after `check-fleet-tag` refused the tag.
     """
     if not _FLEET_VER_RE.fullmatch(version):
         raise ValueError(f"{version!r} is not a fleet version (X.Y.Z, no prefix)")
     want = tuple(int(g) for g in version.split("."))
+    before = fleet_version(repo)
+    if _FLEET_VER_RE.fullmatch(before) and want < tuple(int(g) for g in before.split(".")):
+        raise ValueError(f"{version} is before the fleet version in this tree, {before}")
     try:
         carrying, last, rng = carrying_calver(repo, want, ref, git_run=git_run)  # type: ignore[arg-type]
     except RuntimeError as e:
@@ -1336,34 +1353,57 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
         raise ValueError(f"{rng} has backend changes (newest {last[:12]}) that no published "
                          "CalVer contains: publish that CalVer first, then bump fleet "
                          f"(check-fleet-tag fleet-v{version} names it)")
-    compat = repo / SERVER_COMPAT
-    current = _RELEASED_WITH_RE.search(compat.read_text(encoding="utf-8"))
+    texts: dict[pathlib.Path, str] = {}
+    for rel, pat, val in ((FLEET_PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"'),
+                          (FLEET_LOCK, _FLEET_LOCK_VER_RE, version)):
+        try:
+            text = (repo / rel).read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
+        text, count = pat.subn(val, text, count=1)
+        if count != 1:
+            raise ValueError(f"{rel.as_posix()} has no graphban-fleet version to write")
+        texts[rel] = text
+    try:
+        compat = (repo / SERVER_COMPAT).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ValueError(f"could not read {SERVER_COMPAT.as_posix()}: {e}") from e
+    current = _RELEASED_WITH_RE.search(compat)
     if not current or not parse_calver(current.group(2)):
         raise ValueError(f"{SERVER_COMPAT.as_posix()} has no readable RELEASED_WITH")
     box = max(current.group(2), carrying or current.group(2), key=_calver_key)
-    written = []
-    for rel, pat, val in ((FLEET_PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"'),
-                          (FLEET_LOCK, _FLEET_LOCK_VER_RE, version)):
-        _replace_one(repo / rel, pat, val, label=rel.as_posix())
-        written.append(rel)
-    text = compat.read_text(encoding="utf-8")
-    compat.write_text(_RELEASED_WITH_RE.sub(lambda m: f"{m.group(1)}{box}{m.group(3)}", text,
-                                            count=1), encoding="utf-8")
-    written.append(SERVER_COMPAT)
+    texts[SERVER_COMPAT] = _RELEASED_WITH_RE.sub(
+        lambda m: f"{m.group(1)}{box}{m.group(3)}", compat, count=1)
+    said = []
+    if before and before != version and (repo / FLEET_MATRIX).is_file():
+        matrix = (repo / FLEET_MATRIX).read_text(encoding="utf-8")
+        row = _GBAGENT_ROW_RE.search(matrix)
+        if row and before in row.group(0):
+            texts[FLEET_MATRIX] = (matrix[:row.start()] + row.group(0).replace(before, version)
+                                   + matrix[row.end():])
+        else:
+            said.append(f"{FLEET_MATRIX.as_posix()}: gbagent's row does not quote {before}, "
+                        "left as it is — check it by hand")
+    for rel, text in texts.items():
+        (repo / rel).write_text(text, encoding="utf-8")
     why = (f"carries {rng}'s backend changes" if carrying
            else f"no backend change in {rng}; unchanged")
-    return written, f"RELEASED_WITH {box} ({why})"
+    said.insert(0, f"RELEASED_WITH {box} ({why})")
+    return list(texts), "; ".join(said)
 
 
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
+    version = normalize_tag(version.strip().removeprefix("fleet-v"))
     try:
-        written, said = fleet_bump(repo, normalize_tag(version.removeprefix("fleet-v")),
-                                   ref=ref, git_run=git_run)
+        written, said = fleet_bump(repo, version, ref=ref, git_run=git_run)
     except ValueError as e:
         return _fail(str(e))
     print(f"graphban-fleet {version}; {said}")
     for rel in written:
         print(f"  {rel.as_posix()}")
+    print()
+    print(f"Commit, open a PR, merge to main, then: git tag fleet-v{version} && "
+          f"git push origin fleet-v{version}")
     return 0
 
 
