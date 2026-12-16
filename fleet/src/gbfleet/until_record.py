@@ -365,10 +365,12 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
     server, a key that may not plan) or any failure to ask is returned as a sentence for the
     log, and the run goes on draining its one scope exactly as before. Returns that sentence.
 
-    A scope held by a drain that is NOT this run's own record is said as what it is: the
-    scope was moved into a shared drain and this unit is the old one. The server keeps a
-    scope in one drain only, so the move was `remove_from_drain` here and `add_to_drain`
-    there; what is left is to uninstall this unit, and the sentence says so. The run still
+    A scope held by a drain that is NOT this run's own record names that record and says
+    that `until --drain <that name>` is how this host joins it (GRPH-2556). It does NOT say
+    to uninstall this unit: the record may be another host's (a second host installs its own
+    line unit under a new name so the two units do not replace each other, GRPH-2553), and
+    then this unit is the one just installed, not an old one. Nothing is taken back: the
+    server keeps a scope in one drain only, so no `add_to_drain` is asked. The run still
     drains its scope — refusing would stop an install whose record merely has another name.
     """
     try:
@@ -390,9 +392,9 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
                 held = str(row.get("name") or row.get("id") or "")
                 if held == own:
                     return f"{key} is recorded as drain {held!r}"
-                return (f"{key} is in drain {held!r}, not this run's own record ({own!r}). "
-                        f"If `until --drain {held}` runs it, two supervisors now drain {key}: "
-                        "uninstall this unit. This run still drains it")
+                return (f"{key} is already recorded as drain {held!r}, not under this "
+                        f"unit's name ({own!r}); `until --drain {held}` is how this host "
+                        f"joins that record. This run still drains {key}")
         planner.call("add_to_drain", drain=own, scope=key)
         return f"{key} recorded as drain {own!r}"
     except Exception as exc:  # noqa: BLE001 — a record that cannot be written changes nothing
