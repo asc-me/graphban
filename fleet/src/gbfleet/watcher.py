@@ -484,7 +484,11 @@ def _covers(e: dict, head: str) -> bool:
 
 def current_head(row: dict) -> str:
     """The row's head as it reads now: `head_commit`, else the newest attestation commit
-    that is not a sign-off. "" when the row names none."""
+    that is not a sign-off. "" when the row names none.
+
+    The CI gate does not ask this (GRPH-2581). An attestation commit is an earlier head
+    once the branch has moved. `review_head` is the commit that gate asks about.
+    """
     head = str(row.get("head_commit") or "").strip().lower()
     if head:
         return head
@@ -493,6 +497,36 @@ def current_head(row: dict) -> str:
                 and e.get("adapter") != "fleet.sign_off" and str(e.get("commit") or "").strip()):
             return str(e["commit"]).strip().lower()
     return ""
+
+
+#: `gbfleet: head is <sha>` on a build-outcome note. The same spelling as
+#: `until_merge._HEAD_IS` and the server's `items.HEAD_MARKER`. Fleet does not
+#: import the backend, so the marker is repeated.
+_HEAD_IS = re.compile(r"gbfleet: head is ([0-9a-f]{7,40})\b")
+
+
+def review_head(row: dict, *, tip: str = "") -> str:
+    """The commit the CI gate asks about when GitHub named none (GRPH-2581).
+
+    The branch tip when the caller could read one, else the newest
+    `gbfleet: head is` build-outcome note, else `head_commit`. Not the newest
+    attestation commit: that is an earlier head once the branch has moved and CI
+    has not attested the new one, and a failed `suite_green` on it was reopening
+    the item on every return to review.
+    """
+    named = (tip or "").strip().lower()
+    if named:
+        return named
+    noted = ""
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        found = _HEAD_IS.findall(str(entry.get("detail") or "").lower())
+        if found:
+            noted = found[-1]
+    if noted:
+        return noted
+    return str(row.get("head_commit") or "").strip().lower()
 
 
 def review_hold(row: dict) -> tuple[str, str]:

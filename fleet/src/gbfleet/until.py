@@ -2257,7 +2257,8 @@ def _loop(
                 wave.review_waits.append(wait_line)
         if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
-                unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id)
+                unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id,
+                base=base)
             if ci_blocked:
                 rows = [r for r in rows if r not in ci_blocked]
                 reviews = [str(r["id"]) for r in rows + ci_stuck]
