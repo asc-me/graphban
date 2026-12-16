@@ -568,11 +568,13 @@ def test_stalled_name_lookup_is_bounded_by_the_deadline(monkeypatch):
 
     monkeypatch.setattr(_socket, "getaddrinfo", slow_dns)
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
-    before = {t.ident for t in _threading.enumerate()}
+    # Thread objects, not idents: an ident is handed to the next thread as soon as
+    # its owner exits, and the fetch left by the test before this one exits about now.
+    before = set(_threading.enumerate())
     t0 = _time.monotonic()
     got = svc.check(run={"version": "2026.10.27", "git_sha": "x"}, hosted=False)
     took = _time.monotonic() - t0
-    spawned = [t for t in _threading.enumerate() if t.ident not in before]
+    spawned = [t for t in _threading.enumerate() if t not in before]
     assert took < 1.0, took
     assert got["state"] == "unknown"
     assert "did not answer within" in got["feed_error"]
