@@ -283,13 +283,87 @@ def test_launchctl_that_cannot_be_asked_answers_none(monkeypatch):
 
 
 @pytest.mark.parametrize("out,expected", [
-    ("active", True), ("activating", True),
+    ("active", True),
     ("inactive", False), ("failed", False),
     ("", None), ("something-new", None),
+    # GRPH-2555: `activating` with nothing readable from `show` is not proof of a process.
+    ("activating", None),
 ])
 def test_systemd_activity_has_three_answers(monkeypatch, out, expected):
     monkeypatch.setattr(service, "_run", lambda cmd, timeout=20.0: (0, out))
     assert service._running_systemd("gbfleet")[0] is expected
+
+
+def _systemctl_activating(*, sub: str, pid: int, exit_code: int):
+    def fake(cmd, timeout=20.0):
+        if "is-active" in cmd:
+            return 0, "activating"
+        if any(arg.startswith("--property=SubState") for arg in cmd):
+            return 0, (f"ActiveState=activating\nSubState={sub}\n"
+                       f"MainPID={pid}\nExecMainStatus={exit_code}")
+        if any(arg.startswith("--property=LoadState") for arg in cmd):
+            return 0, "LoadState=loaded\nUnitFileState=enabled"
+        if any(arg.startswith("--property=ExecMainStatus") for arg in cmd):
+            return 0, f"ExecMainStatus={exit_code}"
+        return 1, ""
+    return fake
+
+
+def test_systemd_auto_restart_is_not_running_and_carries_the_exit(monkeypatch):
+    """GRPH-2555. `is-active` says `activating` for the whole RestartSec wait.
+
+    Sabotage: return `True` for `activating` in `_running_systemd` again. This reads
+    running and the exit is lost.
+    """
+    monkeypatch.setattr(service, "_run",
+                        _systemctl_activating(sub="auto-restart", pid=0, exit_code=1))
+    assert service._running_systemd("gbc-l1") == (False, service._WAITING_TO_RESTART, 1)
+
+
+def test_systemd_activating_with_a_main_pid_is_running(monkeypatch):
+    monkeypatch.setattr(service, "_run",
+                        _systemctl_activating(sub="start", pid=4242, exit_code=0))
+    running, detail, last = service._running_systemd("x")
+    assert running is True and "pid 4242" in detail and last is None
+
+
+def test_systemd_activating_with_no_main_pid_is_unknown(monkeypatch):
+    monkeypatch.setattr(service, "_run",
+                        _systemctl_activating(sub="start", pid=0, exit_code=0))
+    assert service._running_systemd("x")[0] is None
+
+
+def test_auto_restart_after_exit_0_is_idle_between_runs(tmp_path: Path, monkeypatch):
+    """GRPH-2555. `grph-prd` exited 0 and waits RestartSec: idle, last exit 0."""
+    name = "grph-prd"
+    _unit_on_disk(tmp_path, monkeypatch, name, "systemd")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / f"{name}.log").write_text('{"ok": true, "reason": "idle", "exit": 0}\n')
+    monkeypatch.setattr(service, "_run",
+                        _systemctl_activating(sub="auto-restart", pid=0, exit_code=0))
+    state = service.status(name, kind="systemd")
+    line = state.line()
+    assert state.running is False and state.idle
+    assert "idle between runs, last exit 0" in line
+    assert ": running" not in line
+
+
+def test_auto_restart_after_exit_1_names_the_exit_and_until_reason(
+        tmp_path: Path, monkeypatch):
+    """GRPH-2555. `gbc-l1` exited 1 (`review-unsigned`) and waits RestartSec."""
+    name = "gbc-l1"
+    _unit_on_disk(tmp_path, monkeypatch, name, "systemd")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / f"{name}.log").write_text(
+        '{"ok": false, "reason": "review-unsigned", "exit": 1}\n')
+    monkeypatch.setattr(service, "_run",
+                        _systemctl_activating(sub="auto-restart", pid=0, exit_code=1))
+    state = service.status(name, kind="systemd")
+    line = state.line()
+    assert state.running is False and not state.idle
+    assert "NOT running, last exit 1" in line
+    assert "review-unsigned" in line
+    assert ": running" not in line
 
 
 def _unit_on_disk(tmp_path: Path, monkeypatch, name: str, kind: str) -> Path:
