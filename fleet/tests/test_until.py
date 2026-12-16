@@ -5332,3 +5332,63 @@ def test_a_config_spawn_failure_is_not_retried_while_other_work_runs_and_is_name
     assert "oauth token cannot be rendered" in left["GRPH-C"], left
     said = [f for name, f in events if name == "spawn_left"]
     assert len(said) == 1 and said[0]["item"] == "GRPH-C", said
+
+
+# GRPH-2546: every pass summary carries `at`, when the pass ended.
+
+def _summary_line(report: Report, **kw) -> dict:
+    import io
+
+    from gbfleet.until import emit
+
+    out = io.StringIO()
+    emit(report, out=out, **kw)
+    last = [ln for ln in out.getvalue().splitlines() if ln.startswith("{")][-1]
+    return json.loads(last)
+
+
+@pytest.mark.parametrize("ok,reason,code", [(True, "done", 0), (False, "stall", 1)])
+def test_pass_summary_carries_when_the_pass_ended(ok, reason, code):
+    from datetime import datetime, timezone
+
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    doc = _summary_line(Report(ok=ok, reason=reason, exit=code))
+    after = datetime.now(timezone.utc)
+    assert doc["reason"] == reason and doc["exit"] == code
+    at = datetime.fromisoformat(doc["at"])
+    assert at.utcoffset().total_seconds() == 0, "UTC, said so in the string"
+    assert before <= at <= after
+
+
+def test_pass_summary_stamp_is_the_clock_it_is_given_in_utc():
+    from datetime import datetime, timedelta, timezone
+
+    local = datetime(2026, 12, 1, 9, 30, 5, 123456, tzinfo=timezone(timedelta(hours=-5)))
+    doc = _summary_line(Report(ok=False, reason="stall", exit=1), now=lambda: local)
+    assert doc["at"] == "2026-12-01T14:30:05+00:00"
+
+
+def test_a_stamped_stall_ages_in_a_log_written_today(tmp_path):
+    """A 20-day-old `stall` in a log touched today reads as 20 days, not 0 (the bug)."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    doc = _summary_line(Report(ok=False, reason="stall", exit=1),
+                        now=lambda: now - timedelta(days=20))
+    log = tmp_path / "GBC-L1.log"
+    log.write_text("event line\n" + json.dumps(doc) + "\nlater event line\n")
+    read = json.loads([ln for ln in log.read_text().splitlines() if ln.startswith("{")][-1])
+    ended = datetime.fromisoformat(read["at"])
+    assert round((now - ended).total_seconds() / 86400, 1) == 20.0
+    assert now.timestamp() - log.stat().st_mtime < 60, "the file itself is fresh"
+
+
+def test_service_readers_ignore_the_stamp(tmp_path, monkeypatch):
+    from gbfleet import service
+
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    (tmp_path / "logs").mkdir()
+    doc = _summary_line(Report(ok=False, reason="stalled", exit=1))
+    (tmp_path / "logs" / "d.log").write_text(json.dumps(doc) + "\n")
+    assert service._newest_summary("d")["at"] == doc["at"]
+    assert service.last_run("d") == ("stalled", 0, service._stall_phrase(doc.get("refused")))
