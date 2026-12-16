@@ -362,6 +362,26 @@ def check_adapter(report: Report, name: str) -> None:
     report.add(f"adapter {name}", PASS, f"{found.binary} — {found.version}")
 
 
+def check_claude_login(report: Report) -> None:
+    """GRPH-2548. Whether a claude child has a login it can carry, as its own line.
+
+    On ms-s1-ubt `claude` 2.1.348 reported logged out, neither token variable was set, and
+    the doctor said PASS: the version sat inside the supported range, and the token names
+    were read only inside `check_sandbox`, after a sandbox answer of true. On Linux that
+    answer is UNKNOWN, so the login was never asked about. This line does not depend on
+    the sandbox answer at all. Presence only — a value is never read into the report.
+    """
+    name = "claude login"
+    names = " or ".join(CLAUDE_TOKEN_ENVS)
+    if any(os.environ.get(k) for k in CLAUDE_TOKEN_ENVS):
+        report.add(name, PASS, f"a token is set ({names})")
+        return
+    report.add(name, FAIL,
+               f"Claude logged out for a child: neither {' nor '.join(CLAUDE_TOKEN_ENVS)} "
+               "is set, and a host with no Keychain the child can reach reads 'Not logged in'",
+               f"export {names} in the environment the supervisor runs under")
+
+
 def check_project(report: Report, server: str, api_key: str | None, project: str) -> None:
     """GRPH-718. A key that reads several projects resolves a call naming none to its
     DEFAULT, which on the walk was not the project the seats were minted on: the child
@@ -534,6 +554,8 @@ def run(
     )
     if adapter:
         check_adapter(report, adapter)
+        if adapter == "claude":
+            check_claude_login(report)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")
