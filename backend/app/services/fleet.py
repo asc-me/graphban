@@ -5157,6 +5157,8 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     from app.services.waits import release_when_blocking_fix_done
     release_when_blocking_fix_done(db, item)
     # GRPH-1530. Same reason: a named dependency blocker clears on this writer too.
+    # GRPH-2574. The helper reads `work_on_base`: an open PR with no merge receipt
+    # leaves the dependent blocked. The Merger's later receipt is what clears it.
     items_svc.release_when_named_blockers_done(db, item)
     # GRPH-1972. Same reason: a stall whose last open build item this was clears here too.
     from app.services.alerts import clear_settled_stall
@@ -5228,6 +5230,39 @@ def merge_landed(item: Item) -> bool:
             return True
     return any(items_svc.is_owner_close_merge(a)
                for a in items_svc.valid_attestations(item.evidence or []))
+
+
+def pr_recorded(item: Item) -> bool:
+    """A pull request is on the record for this item.
+
+    The Merger's pending receipt, a PR url stored on the item, or any evidence url
+    that points at a pull/merge request. The merge receipt is one of those urls;
+    `work_on_base` asks `merge_landed` first, so a landed merge is not read as open.
+    """
+    if merger_holds(item):
+        return True
+    if items_svc.recorded_pr_url(item):
+        return True
+    return any(
+        isinstance(e, dict) and items_svc.is_pr_url(str(e.get("url") or ""))
+        for e in (item.evidence or [])
+    )
+
+
+def work_on_base(item: Item) -> bool:
+    """Whether a delivered item's work is on the base, for a blocker that names it (GRPH-2574).
+
+    `merge_landed` is the receipt: a gbfleet merge commit, or an owner close with
+    `on_base`. A delivered item with no recorded pull request is on the base too —
+    closed without a PR, or merged outside the drain with nothing recorded. An open
+    PR with neither receipt is done in the ledger and absent from the base, so a
+    drain must not cut a dependent from that base.
+    """
+    if not item.delivered:
+        return False
+    if merge_landed(item):
+        return True
+    return not pr_recorded(item)
 
 
 def _require_bounceable(item: Item) -> None:
