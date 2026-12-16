@@ -627,10 +627,23 @@ def _transcript(history: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def grill_context(prd: Prd, history: list[dict]) -> str:
+def _direction_block(direction: dict | None) -> list[str]:
+    """The project's intent and strategy for the grill; says so when either is absent."""
+    if direction is None:
+        return []
+    parts: list[str] = []
+    for kind in ("intent", "strategy"):
+        text = (direction.get(kind) or "").strip()
+        parts += [f"Project {kind}:", text if text else f"(this project has no {kind} yet)", ""]
+    return parts
+
+
+def grill_context(prd: Prd, history: list[dict], direction: dict | None = None) -> str:
     """Light-context grounding for a grill: the PRD itself + the conversation so far.
+    On a linked box `direction` is the project's intent and strategy (GRPH-P129).
     Deliberately does NOT pull memory/code (that's the heavy-context code-chat path)."""
-    parts = [f"PRD under review — {prd.title} ({prd.status}):", prd.body or "(empty)"]
+    parts = _direction_block(direction)
+    parts += [f"PRD under review — {prd.title} ({prd.status}):", prd.body or "(empty)"]
     t = _transcript(history)
     if t:
         parts += ["", "Conversation so far:", t]
@@ -685,6 +698,17 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     )
 
 
+def _grill_direction(db: Session, prd: Prd) -> dict | None:
+    """Intent and strategy for a PRD whose project is linked to a console; None when the
+    box is unlinked, which grills as it always has."""
+    from app.models import SyncProject
+    from app.services import spec_pull
+
+    if db.get(SyncProject, prd.project_id) is None:
+        return None
+    return spec_pull.project_direction(db, prd.project_id)
+
+
 def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
     """The next grill questions. This is the call `grill_prd` makes.
 
@@ -708,7 +732,7 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
         system=GRILL_CHAT_SYSTEM,
-        context=grill_context(prd, history),
+        context=grill_context(prd, history, _grill_direction(db, prd)),
         question=_grill_question(history),
     )
     # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
