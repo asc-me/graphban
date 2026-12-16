@@ -970,6 +970,15 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         # is the resume path, allowed only when the tag is this same commit.
         tagged = remote_tag_commit(repo, version, git_run=run)
         resuming = isinstance(existing, dict) and tagged == sha
+        if tagged == sha and not resuming:
+            # GRPH-2528: the tag is this very commit and no GitHub Release carries it — a
+            # cut that tagged and stopped. The next version is not the fix; the Release is.
+            return _fail(f"rule {RULE_TAG_FREE}: tag {version} is already on origin at this "
+                         f"commit ({short}), with no GitHub Release — an earlier cut tagged "
+                         f"and stopped. Create the Release on that tag "
+                         f"(`gh release create {version} --verify-tag --title {version} "
+                         f"--notes \"$(python3 scripts/graphban_release.py notes {version})\"`), "
+                         f"then rerun publish, which uploads {want} onto it")
         if tagged and not resuming:
             return _fail(f"rule {RULE_TAG_FREE}: tag {version} already exists on origin "
                          f"at {tagged[:12]}, not {short} — pick the next version "
