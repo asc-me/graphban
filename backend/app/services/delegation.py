@@ -663,6 +663,11 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     readable = authz.readable_project_ids(db, user_id) if user_id else None
     blocked_by = [items_svc.render_ref(db, d, readable)
                   for d in prioritization.blocked_by(ctx, item)]
+    # GRPH-2579. Keys of linked-project dependencies whose work has not landed.
+    # Always present: an empty list means this brief looked and found none. The
+    # key stays out of `blocked_by`, which renders a far item the reader cannot
+    # see as a placeholder (GRPH-1063). The drain names the wait from this field.
+    cross_project_waits = prioritization.cross_project_waits(ctx, item)
     # Retired/rejected shards are not lessons (GRPH-1234).
     shards = db.scalars(select(MemoryShard).where(
         MemoryShard.item_id == item.id,
@@ -713,6 +718,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         "guidance": guidance,
         "touchpoints": touchpoints,
         "blocked_by": blocked_by,
+        "cross_project_waits": cross_project_waits,
         "ready": bool(items_svc.claimable(item)) and prioritization.ready(ctx, item),
         "checklist": checklist,
         "lessons": lessons,

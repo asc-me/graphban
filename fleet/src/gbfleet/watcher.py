@@ -378,11 +378,42 @@ def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
     if candidates:
         reason, subject = candidates[0]
         return row_for(reason, subject, waiting=True)
-    return {"drain": drain, "prd": prd, "reason": REASON_IDLE,
-            "live": any(live(r) for r in items),
-            "ci_running": any(ci(r) for r in build),
-            "open_decision": any(person_wait(r) for r in items),
-            "detail": ", ".join(str(r["id"]) for r in build[:10])}
+    row = {"drain": drain, "prd": prd, "reason": REASON_IDLE,
+           "live": any(live(r) for r in items),
+           "ci_running": any(ci(r) for r in build),
+           "open_decision": any(person_wait(r) for r in items),
+           "detail": ", ".join(str(r["id"]) for r in build[:10])}
+    # GRPH-2579. Every build item carries the cross-project wait mark: the drain
+    # is waiting on another project's item, not idle. A mix does not set this —
+    # one ready item is still a stall the cycle may act on.
+    if build and all(_cross_project_wait(r) for r in build):
+        row["cross_project_wait"] = True
+        row["live"] = False
+        row["ci_running"] = False
+        row["open_decision"] = False
+        row["detail"] = _wait_detail(build)
+    return row
+
+
+def _cross_project_wait(row: dict) -> bool:
+    from .supervisor import CROSS_PROJECT_WAIT
+
+    return CROSS_PROJECT_WAIT in str(row.get("blocker") or "")
+
+
+def _wait_detail(build: list[dict]) -> str:
+    """Item ids plus the keys their blockers name, so the log names the other item."""
+    from .supervisor import blocker_item_keys
+
+    named: list[str] = []
+    for row in build[:10]:
+        item_id = str(row.get("id") or "")
+        if item_id and item_id not in named:
+            named.append(item_id)
+        for key in blocker_item_keys(str(row.get("blocker") or "")):
+            if key not in named:
+                named.append(key)
+    return ", ".join(named)
 
 
 def _norm_server(url: object) -> str:
@@ -1248,7 +1279,8 @@ def cycle_stuck(view: StuckView, *, directory: Path,
         key = stuck_key(drain, reason)
         tag = f"watcher: {drain} ({reason})"
         if reason != REASON_STUCK:
-            waiting = ("a CI run is in progress" if row.get("ci_running")
+            waiting = ("waiting on a linked project's item" if row.get("cross_project_wait")
+                       else "a CI run is in progress" if row.get("ci_running")
                        else "it has a live child or lease" if row.get("live")
                        else "it is waiting on an open wait:decision or another person wait"
                        if row.get("open_decision") else "")

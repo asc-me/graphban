@@ -27,6 +27,11 @@ class Context:
     # Blockers that live in ANOTHER project (GRPH-1063), loaded for their status only. Kept out
     # of `by_id` so nothing iterating this project's items starts walking someone else's.
     external: dict[str, Item] = field(default_factory=dict)
+    # Live `project_links` from this project (GRPH-2579). A removed link is absent.
+    # Empty means this project links to nobody, which is not "links were not read":
+    # `context` always asks. An unlinked far dependency stays the GRPH-1063 rule
+    # (status != done), not a wait for the other project's merge.
+    linked: set[str] = field(default_factory=set)
     now: object = None
 
     def item(self, item_id: str) -> Item | None:
@@ -64,6 +69,9 @@ def context(db: Session, project_id: str | None) -> Context:
         # blocker the caller cannot see must not read as "unblocked". An id that is no item at
         # all (a deleted row, a request) stays out, exactly as it did when both were local.
         ctx.external = {it.id: it for it in db.scalars(select(Item).where(Item.id.in_(far)))}
+    if project_id:
+        from app.services import project_links as project_links_svc
+        ctx.linked = set(project_links_svc.reaches(db, project_id))
 
     for req in db.scalars(req_q).all():
         if req.linked_to in by_id:
@@ -71,12 +79,81 @@ def context(db: Session, project_id: str | None) -> Context:
     return ctx
 
 
+def _names_open_pr(item: Item) -> bool:
+    """A pull or merge request is recorded on the item. A landed merge is the caller's."""
+    from app.services.items import is_pr_url
+
+    urls: list[str] = []
+    pr = item.pr
+    if isinstance(pr, dict):
+        urls.append(str(pr.get("url") or ""))
+    elif pr:
+        urls.append(str(pr))
+    if item.github_url:
+        urls.append(item.github_url)
+    for entry in item.evidence or []:
+        if isinstance(entry, dict) and entry.get("kind") == "url":
+            urls.append(str(entry.get("url") or ""))
+    return any(is_pr_url(url) for url in urls)
+
+
+def work_landed(item: Item) -> bool:
+    """Whether a done item's work is on its base (GRPH-2572).
+
+    `done` is the sign-off. A drain writes it while the pull request is still
+    open, and treating that as finished lets the linking project delegate an
+    item whose dependency is not in the other project's base. Landed means a
+    merge receipt, an owner close that records `on_base`, or no pull request
+    at all. An open pull request with neither receipt is not landed.
+    """
+    from app.services.fleet import merge_landed
+
+    if merge_landed(item):
+        return True
+    return not _names_open_pr(item)
+
+
+def _linked_unlanded(ctx: Context, item: Item, dep: Item) -> bool:
+    """A dependency in a project this one live-links to, whose work is not on that base."""
+    return (dep.project_id != item.project_id
+            and dep.project_id in ctx.linked
+            and (dep.status != "done" or not work_landed(dep)))
+
+
 def blocked_by(ctx: Context, item: Item) -> list[str]:
-    """Dependency ids that aren't done yet (what's holding this item)."""
-    return [
-        d for d in ctx.deps.get(item.id, [])
-        if (dep := ctx.item(d)) is not None and dep.status != "done"
-    ]
+    """Dependency ids that are not finished for this item.
+
+    Same-project, and a far item this project does not link to, block until
+    `done` (GRPH-1063). A dependency in a linked project keeps blocking until
+    that work has landed, not merely been signed off (GRPH-2579). A dependency
+    this context could not load is not listed: the caller must not read a
+    missing row as unblocked, and `ready` stays false when `blocker` is set.
+    An id that is no item at all stays out, as it did when both were local.
+    """
+    out: list[str] = []
+    for d in ctx.deps.get(item.id, []):
+        dep = ctx.item(d)
+        if dep is None:
+            continue
+        if dep.status != "done" or _linked_unlanded(ctx, item, dep):
+            out.append(d)
+    return out
+
+
+def cross_project_waits(ctx: Context, item: Item) -> list[str]:
+    """Keys of linked-project dependencies whose work is not on their base.
+
+    Empty when this item has none: the links were read. Same-project dependencies
+    and far items this project does not link to are not this wait. The key is
+    the name a drain can put on its status without reading the other item's body.
+    """
+    out: list[str] = []
+    for d in ctx.deps.get(item.id, []):
+        dep = ctx.item(d)
+        if dep is None or not _linked_unlanded(ctx, item, dep):
+            continue
+        out.append(dep.key)
+    return out
 
 
 def unblocks(ctx: Context, item: Item) -> int:
