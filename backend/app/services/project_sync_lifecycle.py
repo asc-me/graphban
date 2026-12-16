@@ -300,11 +300,11 @@ def keep_last_copy(db: Session) -> list[str]:
     otherwise it is numbered locally, never dropped or overwritten. A spec whose project is
     gone is dropped with its row. Returns the ids kept. Calling it twice changes nothing.
     """
-    from app.services import keys
+    from app.services import keys, spec_pull
 
     kept: list[str] = []
     for row in db.scalars(select(RemoteSpec).order_by(RemoteSpec.prd_id)).all():
-        if row.prd_id in ("INTENT", "STRATEGY") or row.prd_id.startswith("BOARD-"):
+        if not spec_pull.is_prd_copy(row):
             continue  # intent, strategy and boards are not PRDs: left as pulled
         project = db.get(Project, row.project_id)
         if project is not None and db.get(Prd, row.prd_id) is None:
