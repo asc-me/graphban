@@ -4672,6 +4672,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "body": prd.body or "",
             "watcher_opt_in": bool(prd.watcher_opt_in),
             "watcher_merge": bool(prd.watcher_merge),
+            # Who set the opt-in last (GRPH-2406). Null means nobody has. The fleet
+            # watcher reads this key to tell "never opted in" from "a person turned
+            # it off" (GRPH-2585). Omitting it makes a missing answer look like the
+            # first, and `--include-unopted` then starts a drain a person refused.
+            "watcher_opt_in_source": prd.watcher_opt_in_source,
             "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
         }
 

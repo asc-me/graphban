@@ -170,14 +170,20 @@ class ServerView:
                 # the PRD and the server's words, and asks again next time.
                 out.append({"id": prd, "refused": str(exc)})
                 continue
-            out.append({
+            row = {
                 "id": prd,
                 "status": got.get("status", ""),
                 "watcher_opt_in": bool(got.get("watcher_opt_in")),
                 "watcher_merge": bool(got.get("watcher_merge")),
-                "watcher_opt_in_source": got.get("watcher_opt_in_source") or "",
                 "task_count": count,
-            })
+            }
+            # A missing key is not "nobody set it". `get` would turn that into ""
+            # and `--include-unopted` would treat a server that never answered as
+            # not-a-person (GRPH-2585). Null and "" are an answer: nobody recorded
+            # a source. Only a key the reply actually carried is copied across.
+            if "watcher_opt_in_source" in got:
+                row["watcher_opt_in_source"] = got.get("watcher_opt_in_source") or ""
+            out.append(row)
         return out
 
 
@@ -959,8 +965,10 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
 
     `unopted` (`--include-unopted`, GRPH-2585) also takes an approved PRD with open work that
     was never opted in, on the same terms as an opted-in one. A PRD a person turned off
-    (`watcher_opt_in_source` is `person`) stays skipped either way, and the flag never turns
-    on merging: a drain merges only when that PRD's own `watcher_merge` says so."""
+    (`watcher_opt_in_source` is `person`) stays skipped either way. A reply that does not
+    carry `watcher_opt_in_source` at all is not "not a person": under the flag that PRD is
+    skipped, because a missing answer cannot prove a person left it alone. The flag never
+    turns on merging: a drain merges only when that PRD's own `watcher_merge` says so."""
     started: list[str] = []
     held: str | None = None
     checked = False
@@ -981,9 +989,18 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
             continue
         if not prd.get("watcher_opt_in"):
-            if prd.get("watcher_opt_in_source") == OPT_IN_SOURCE_PERSON:
+            source = prd.get("watcher_opt_in_source") or ""
+            if source == OPT_IN_SOURCE_PERSON:
                 log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
                     "a person turned it off")
+                continue
+            # The key's absence is a different fact from an empty source. An empty
+            # source means the server looked and nobody recorded one. No key means
+            # the server did not say, and starting the drain would spend on a PRD
+            # a person may have turned off (GRPH-2585).
+            if unopted and "watcher_opt_in_source" not in prd:
+                log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
+                    "the server did not say who set it")
                 continue
             if not unopted:
                 log(f"watcher: {pid} skipped: not opted in to a standing watcher")

@@ -841,3 +841,31 @@ def test_server_view_reads_who_set_the_opt_in():
 
     [row] = watcher.ServerView(Client()).prds()
     assert row["watcher_opt_in_source"] == "person"
+
+
+def test_server_view_does_not_invent_a_source_the_reply_omitted():
+    """A get_prd that never sends the key is not the same as one that sends null.
+    Inventing "" here is what made `--include-unopted` start a person's off."""
+    class Client:
+        def call(self, name, **kw):
+            if name == "search_items":
+                return {"results": [{"id": "X", "prd_id": "P"}] if kw["status"] == "next" else []}
+            return {"status": "approved", "watcher_opt_in": False, "watcher_merge": False}
+
+    [row] = watcher.ServerView(Client()).prds()
+    assert "watcher_opt_in_source" not in row
+
+
+def test_include_unopted_skips_when_the_server_did_not_say_who_set_it(tmp_path):
+    started, logs = [], []
+    # No source key at all: the reply the live get_prd used to return.
+    view = FakeView(_prd("A", opt=False))
+    assert watcher.cycle(view, directory=tmp_path, start=started.append,
+                         log=logs.append, unopted=True) == []
+    assert started == []
+    assert logs == ["watcher: A skipped: not opted in to a standing watcher; "
+                    "the server did not say who set it"]
+    # An empty source is an answer: nobody recorded one, so the flag may take it.
+    logs.clear()
+    assert watcher.cycle(FakeView(_unopted("B")), directory=tmp_path, start=started.append,
+                         log=logs.append, unopted=True) == ["B"]
