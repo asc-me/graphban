@@ -25,7 +25,6 @@ Below `MIN_SAMPLE` finished attempts an axis contributes nothing and the explana
 from __future__ import annotations
 
 import os
-import socket
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1124,26 +1123,21 @@ def unregistered_adapter_files() -> list[str]:
     return sorted(n.replace("_", "-") for n in stems - registered - helpers)
 
 
-#: Where a default local Ollama listens. Named on the doctor line as a HINT when a connection to
-#: it succeeds and `GBAGENT_BASE_URL` is unset (GRPH-2551) — never written anywhere. Choosing the
-#: endpoint is the operator's call; a check that set it would make doctor change the thing it
-#: reports on.
-LOCAL_ENDPOINT = ("127.0.0.1", 11434)
+def probe_local_endpoint() -> str:
+    """"host:port" when a default local Ollama's port accepts a connection, else "" (GRPH-2551).
 
+    Named on the doctor line as a HINT when `GBAGENT_BASE_URL` is unset — never written
+    anywhere. Choosing the endpoint is the operator's call; a check that set it would make
+    doctor change the thing it reports on.
 
-def probe_local_endpoint(timeout: float = 0.3) -> str:
-    """"host:port" when something accepts a TCP connection at `LOCAL_ENDPOINT`, else "".
-
-    A bare connect, nothing sent: it says a listener is there, not what it serves. Lives here
-    and not in `adapters/gbagent.py` because an adapter does not open sockets — the adapter
-    reads configuration, and this is the doctor looking around the machine.
+    Nothing is opened HERE. The connect is `gbagent.llm.probe_local_endpoint`, because that
+    module is the model-endpoint door and `test_client.py` pins the doors at two: this module
+    is not one, and neither is `adapters/gbagent.py`. Imported on use, so loading the matrix
+    does not load the model door.
     """
-    host, port = LOCAL_ENDPOINT
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return f"{host}:{port}"
-    except OSError:
-        return ""
+    from gbagent import llm
+
+    return llm.probe_local_endpoint()
 
 
 class BinaryPresent(str):

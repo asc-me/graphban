@@ -139,6 +139,13 @@ def test_only_the_named_doors_make_requests():
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if re.search(r"\bhttpx\b|\brequests\b|\burllib\b|\bhttp\.client\b", line):
                 offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
+            # GRPH-2551: the libraries above are not the only way out. A raw
+            # `socket.create_connection` in `matrix.py` passed this sweep while being exactly
+            # the third door it exists to refuse. The CALLS are matched, not the word:
+            # `socket.gethostname()` and a comment about unix sockets open nothing.
+            elif re.search(r"\bsocket\.(?:socket|create_connection|create_server|socketpair)\s*\("
+                           r"|\bfrom\s+socket\s+import\b|\basyncio\.open_connection\b", line):
+                offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
     assert not offenders, (
         "only these modules may talk to the network:\n"
         + "\n".join(f"  {k} -> {v}" for k, v in NETWORK_DOORS.items())

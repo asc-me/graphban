@@ -167,12 +167,22 @@ def test_the_probe_names_a_real_listener_and_nothing_otherwise(monkeypatch):
     server.bind(("127.0.0.1", 0))
     server.listen(1)
     port = server.getsockname()[1]
+    from gbagent import llm
+
     try:
-        monkeypatch.setattr(matrix_mod, "LOCAL_ENDPOINT", ("127.0.0.1", port))
+        monkeypatch.setattr(llm, "LOCAL_ENDPOINT", ("127.0.0.1", port))
+        # Through the matrix's name, so this also proves the delegation reaches the door.
         assert matrix_mod.probe_local_endpoint() == f"127.0.0.1:{port}"
     finally:
         server.close()
     assert matrix_mod.probe_local_endpoint() == "", "a closed port was reported as listening"
+
+
+def test_the_matrix_opens_no_socket_itself():
+    """THE BOUNCE. The probe first lived in `matrix.py`, a third network door that the
+    `test_client.py` guard missed because it only knew the HTTP libraries by name."""
+    source = Path(matrix_mod.__file__).read_text(encoding="utf-8")
+    assert "import socket" not in source and "create_connection" not in source
 
 
 def test_the_gbagent_adapter_still_opens_no_socket():
