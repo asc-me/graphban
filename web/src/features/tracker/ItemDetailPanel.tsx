@@ -68,7 +68,8 @@ export function ItemDetailPanel({
         className="gb-sheet fixed inset-y-0 right-0 left-auto top-0 flex h-full w-[440px] max-w-full translate-x-0 translate-y-0 flex-col rounded-none border-l border-line-hover bg-surface-3 p-0 shadow-[-24px_0_60px_rgba(0,0,0,0.4)]"
         aria-describedby={undefined}
       >
-        <div className="flex flex-none items-center justify-between border-b border-line px-5 py-3.5">
+        {/* pr-12 clears the sheet's absolute close control (dialog.tsx, right-4 top-4). */}
+        <div className="flex flex-none items-center justify-between gap-3 border-b border-line py-3.5 pl-5 pr-12">
           <DialogTitle className="font-mono text-small font-normal text-faint">{item.id}</DialogTitle>
           {canRecordMerge && (
             <Button type="button" variant="outline" size="sm" onClick={onRecordMerge}>
