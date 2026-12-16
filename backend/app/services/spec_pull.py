@@ -60,6 +60,22 @@ def refuse_if_remote(db: Session, prd_id: str) -> None:
             f"Decompose it on {row.home or 'its home box'}, where it can be edited.")
 
 
+#: The singleton kinds the grill reads (contract section 1): one each per project, under a
+#: fixed id. Boards (`BOARD-*`, YAML) are stored like any remote spec and stay read-only.
+DIRECTION_IDS = {"intent": "INTENT", "strategy": "STRATEGY"}
+
+
+def project_direction(db: Session, project_id: str) -> dict[str, str | None]:
+    """The project's intent and strategy as last pulled: `{intent, strategy}`, each the
+    Markdown body or None when the console has not served that spec (GRPH-P129)."""
+    out: dict[str, str | None] = {}
+    for kind, doc_id in DIRECTION_IDS.items():
+        row = db.get(RemoteSpec, doc_id)
+        out[kind] = row.body if row is not None and row.project_id == project_id \
+            and (row.body or "").strip() else None
+    return out
+
+
 def list_remote(db: Session, project_id: str) -> list[dict]:
     rows = db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id)
                       .order_by(RemoteSpec.prd_id))
@@ -136,12 +152,18 @@ def _home_label(home: object) -> str:
     return str(home or "")
 
 
+#: Spec kinds the box stores (contract section 1): prd, intent, strategy, board.
+_ACCEPTED_KINDS = ("prd", "intent", "strategy", "board")
+
+
 def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
     seen: set[str] = set()
     for s in specs:
-        if not isinstance(s, dict) or not s.get("prd_id"):
+        if not isinstance(s, dict) or not (s.get("prd_id") or s.get("doc_id")):
             continue
-        pid = str(s["prd_id"])
+        if s.get("kind") not in (None, *_ACCEPTED_KINDS):
+            continue
+        pid = str(s.get("prd_id") or s["doc_id"])
         if db.get(Prd, pid) is not None:  # ours: the box's own copy always wins
             continue
         row = db.get(RemoteSpec, pid) or RemoteSpec(prd_id=pid)
