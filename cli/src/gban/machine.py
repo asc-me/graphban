@@ -37,8 +37,10 @@ PROBE_CACHE_FILE = "harness_probe.json"
 PROBE_TTL_SECONDS = 60  # display only: a real request never waits on a probe
 # The bridge runs one real one-shot answer per probe (it gives up at 30 s); wait past that.
 PROBE_TIMEOUT_SECONDS = 40
-# (name, binary, offered as a provider). Codex is detected and reported, never offered (D6).
-HARNESSES = (("claude", "claude", True), ("grok", "grok", True), ("codex", "codex", False))
+# (name, binary, offered as a provider). Codex, gbagent and qwen are detected and reported,
+# never offered (D6, GRPH-2547).
+HARNESSES = (("claude", "claude", True), ("grok", "grok", True), ("codex", "codex", False),
+             ("gbagent", "gbagent", False), ("qwen", "qwen", False))
 PROBE_STATES = ("available", "not_signed_in", "bridge_not_running", "error", "not_probed")
 
 
@@ -140,15 +142,19 @@ def probe(name: str, now: float | None = None) -> dict:
 
 
 def _harnesses() -> list[dict]:
-    """Per supported harness: installed, version, and whether it can answer through the bridge."""
+    """Per supported harness on PATH: installed, version, and whether it can answer through the
+    bridge. A harness not on PATH is left out, so a PATH with none of them reports an empty list
+    (GRPH-2547)."""
     out = []
     for name, binary, offered in HARNESSES:
         exe = shutil.which(binary)
-        entry = {"name": name, "installed": bool(exe), "version": _binary_version(exe) if exe else ""}
-        if exe and offered:
+        if not exe:
+            continue
+        entry = {"name": name, "installed": True, "version": _binary_version(exe)}
+        if offered:
             entry.update(probe(name))
         else:
-            entry.update({"state": "not_probed", "detail": "" if exe else "not on PATH"})
+            entry.update({"state": "not_probed", "detail": ""})
         out.append(entry)
     return out
 
