@@ -307,9 +307,15 @@ def test_a_product_clone_drift_does_not_make_doctor_exit_1(tmp_path, monkeypatch
 
     repo = _drifted_repo(tmp_path, version=doctor_mod.__version__)
     _as_wheel(monkeypatch, True)
-    for name in ("check_host", "check_memory", "check_sandbox", "check_credential_protection",
-                 "check_state_and_lock", "check_workspace", "check_seats",
-                 "check_supervision_mode", "check_service", "check_matrix"):
+    # "On this line ALONE": every other check is silenced, by discovery and not by a list.
+    # A list went stale the day main added `gh login` (GRPH-2557) — that check FAILs on any
+    # box where gh is installed and logged out, CI included, and this test went red on a
+    # finding it is not about.
+    silenced = [name for name, value in vars(doctor_mod).items()
+                if name.startswith("check_") and callable(value)
+                and name != "check_installed_matches_checkout"]
+    assert "check_gh_login" in silenced and "check_host" in silenced, silenced
+    for name in silenced:
         monkeypatch.setattr(doctor_mod, name, lambda *a, **k: None)
     monkeypatch.setattr(doctor_mod, "check_repository", lambda report, repo: Path(repo))
 
@@ -318,3 +324,4 @@ def test_a_product_clone_drift_does_not_make_doctor_exit_1(tmp_path, monkeypatch
     rows = [f for f in report.findings if f.name == "installed matches checkout"]
     assert rows and rows[0].status == UNKNOWN, rows
     assert not [f for f in report.findings if f.status == FAIL], report.findings
+    assert report.ok, "UNKNOWN on this line alone must not make doctor exit 1"
