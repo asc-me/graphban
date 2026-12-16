@@ -224,3 +224,104 @@ def test_doctor_actually_reports_the_finding(tmp_path: Path, monkeypatch):
     rows = [f for f in report.findings if f.name == "installed matches checkout"]
     assert rows, "doctor produced no such finding — the check is not wired in"
     assert rows[0].status == FAIL, rows[0].detail
+
+
+# ---- GRPH-2550: a product clone between releases ------------------------------------------
+#
+# Doctor on the product repo at 0.18.74 exited 1 on this line alone: the `uv tool` wheel and
+# `fleet/src/gbfleet` both said 0.18.74 and differed in bytes, because `main` moves without a
+# version bump. The remedy `@latest` cannot make a published wheel equal unreleased `main`.
+
+def _drifted_repo(tmp_path: Path, *, version: str | None) -> Path:
+    repo = _fake_checkout(tmp_path / "repo", from_installed=_installed())
+    seat = repo / "fleet" / "src" / "gbfleet" / "seat.py"
+    seat.write_text(seat.read_text() + "\n# merged on main, not yet released\n")
+    if version is not None:
+        (repo / "fleet" / "pyproject.toml").write_text(
+            f'[project]\nname = "graphban-fleet"\nversion = "{version}"\n')
+    return repo
+
+
+def _as_wheel(monkeypatch, is_wheel: bool) -> None:
+    monkeypatch.setattr(doctor_mod, "_installed_is_wheel_copy", lambda installed: is_wheel)
+
+
+def test_a_wheel_with_the_same_version_on_a_product_clone_is_unknown(tmp_path, monkeypatch):
+    repo = _drifted_repo(tmp_path, version=doctor_mod.__version__)
+    _as_wheel(monkeypatch, True)
+    report = Report()
+
+    check_installed_matches_checkout(report, repo)
+
+    row = _only(report)
+    assert row.status == UNKNOWN, row.detail
+    assert "published wheel" in row.detail and "differ" in row.detail
+    # It must not promise that reinstalling the published wheel makes them the same.
+    assert "@latest" not in row.detail and "@latest" not in row.remedy
+    assert report.ok, "UNKNOWN on this line alone must not make doctor exit 1"
+
+
+def test_a_wheel_whose_version_differs_still_fails(tmp_path, monkeypatch):
+    repo = _drifted_repo(tmp_path, version="0.0.1")
+    _as_wheel(monkeypatch, True)
+    report = Report()
+
+    check_installed_matches_checkout(report, repo)
+
+    row = _only(report)
+    assert row.status == FAIL
+    assert "graphban-fleet@latest" in row.remedy
+
+
+def test_a_wheel_whose_checkout_version_cannot_be_read_still_fails(tmp_path, monkeypatch):
+    repo = _drifted_repo(tmp_path, version=None)
+    _as_wheel(monkeypatch, True)
+    report = Report()
+
+    check_installed_matches_checkout(report, repo)
+
+    assert _only(report).status == FAIL
+
+
+def test_an_editable_install_of_a_different_tree_still_fails(tmp_path, monkeypatch):
+    repo = _drifted_repo(tmp_path, version=doctor_mod.__version__)
+    _as_wheel(monkeypatch, False)
+    report = Report()
+
+    check_installed_matches_checkout(report, repo)
+
+    assert _only(report).status == FAIL
+    assert not report.ok
+
+
+def test_wheel_detection_reads_the_install_location():
+    assert doctor_mod._installed_is_wheel_copy(
+        Path("/home/u/.local/share/uv/tools/graphban-fleet/lib/python3.12/site-packages/gbfleet"))
+    assert doctor_mod._installed_is_wheel_copy(Path("/usr/lib/python3/dist-packages/gbfleet"))
+    assert not doctor_mod._installed_is_wheel_copy(Path("/home/u/src/graphban/fleet/src/gbfleet"))
+
+
+def test_a_product_clone_drift_does_not_make_doctor_exit_1(tmp_path, monkeypatch):
+    """Through `doctor.run`, so the UNKNOWN is the one the CLI's exit code reads."""
+    import io
+
+    repo = _drifted_repo(tmp_path, version=doctor_mod.__version__)
+    _as_wheel(monkeypatch, True)
+    # "On this line ALONE": every other check is silenced, by discovery and not by a list.
+    # A list went stale the day main added `gh login` (GRPH-2557) — that check FAILs on any
+    # box where gh is installed and logged out, CI included, and this test went red on a
+    # finding it is not about.
+    silenced = [name for name, value in vars(doctor_mod).items()
+                if name.startswith("check_") and callable(value)
+                and name != "check_installed_matches_checkout"]
+    assert "check_gh_login" in silenced and "check_host" in silenced, silenced
+    for name in silenced:
+        monkeypatch.setattr(doctor_mod, name, lambda *a, **k: None)
+    monkeypatch.setattr(doctor_mod, "check_repository", lambda report, repo: Path(repo))
+
+    report = doctor_mod.run(repo=repo, out=io.StringIO())
+
+    rows = [f for f in report.findings if f.name == "installed matches checkout"]
+    assert rows and rows[0].status == UNKNOWN, rows
+    assert not [f for f in report.findings if f.status == FAIL], report.findings
+    assert report.ok, "UNKNOWN on this line alone must not make doctor exit 1"
