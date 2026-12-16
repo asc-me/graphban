@@ -32,9 +32,31 @@ to `SpecPublish.base_hash`). A PRD with an unpushed change is left alone and rep
 `pending_push`: publish runs first on a sync, so its push is the next word. A replacement is
 a new PRD version, noted as pulled from the console; a closed PRD, or one whose baseline the
 console's body would break, is not replaced and is reported under `refused`.
+
+Protocol 2, the rest of section 7 (GRPH-2532). A pull is protocol 2 only when the answer
+carries the marker AND `protocol: 2` in its body; anything else is a console that predates
+the contract, and the box does exactly what it did before: remote specs replaced whole, one
+the console stops serving dropped, no held report, no mark.
+
+- Every spec the answer lists that is not a PRD of this box is held in `remote_spec`, of any
+  kind, so a new box holds the whole project after its first sync.
+- A spec the box holds that the answer does not list was purged in the console. The box
+  keeps its copy and sets `not_on_console_at` on it (`remote_spec` for a pulled copy,
+  `spec_publish` for its own PRD), and `spec_publish` stops pushing it. The pull result lists
+  every marked spec under `not_on_console` on every sync, not only the one that marked it. A
+  PRD the box never pushed (no `spec_publish` row) is not marked: it is not purged, it is new.
+- `POST /api/sync/specs/held {specs: [{doc_id, base_hash}]}` after every sync that changed
+  what the box holds, the whole report each time (`held_specs`). "Changed" is read from a
+  digest of the last report the console acknowledged (`Project.spec_held_digest`), so a
+  version the publish half of the sync pushed counts, a report that failed to send is sent
+  again on the next sync, and the first protocol 2 sync reports even an empty project (a
+  deployment that never reported reads in the console as unavailable). A marked spec is
+  left out: the console holds no version of it and refuses a report that names it.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 
 import httpx
@@ -74,7 +96,7 @@ def list_remote(db: Session, project_id: str) -> list[dict]:
     rows = db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id)
                       .order_by(RemoteSpec.prd_id))
     return [{"id": r.prd_id, "title": r.title, "home": r.home, "version": r.base_hash,
-             "read_only": True} for r in rows]
+             "read_only": True, "on_console": r.not_on_console_at is None} for r in rows]
 
 
 class BoardReadOnly(ValueError):
@@ -199,7 +221,10 @@ def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
     return out
 
 
-def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
+def _store_remote(db: Session, project: Project, specs: list, *,
+                  protocol_2: bool = False) -> list[str]:
+    """Hold every served spec that is not a PRD of this box. A held spec the answer does not
+    list is dropped (protocol 1) or kept and marked as not on the console (protocol 2)."""
     seen: set[str] = set()
     for s in specs:
         pid = _doc_id(s)
@@ -212,13 +237,87 @@ def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
         row.title, row.home = str(s.get("title") or ""), _home_label(s.get("home"))
         row.base_hash, row.body = _served_version(s)
         row.pulled_at = utcnow()
+        row.not_on_console_at = None
         db.add(row)
         seen.add(pid)
     for row in db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project.id)):
-        if row.prd_id not in seen:
+        if row.prd_id in seen:
+            continue
+        if not protocol_2:
             db.delete(row)
+        elif row.not_on_console_at is None:
+            row.not_on_console_at = utcnow()  # purged in the console: the copy is kept
     db.commit()
     return sorted(seen)
+
+
+def _mark_own(db: Session, project: Project, specs: list) -> None:
+    """Protocol 2 (contract section 7): a PRD this box pushed that the pull does not list
+    was purged in the console. Mark its `spec_publish` row; a spec served again is unmarked."""
+    served = {_doc_id(s) for s in specs}
+    for rec in db.scalars(select(SpecPublish).where(SpecPublish.project_id == project.id)):
+        if rec.prd_id in served:
+            rec.not_on_console_at = None
+        elif rec.not_on_console_at is None and db.get(Prd, rec.prd_id) is not None:
+            rec.not_on_console_at = utcnow()
+    db.commit()
+
+
+def not_on_console(db: Session, project_id: str) -> list[str]:
+    """Ids of the specs this box holds for a project that a protocol 2 pull came back
+    without: kept here, purged in the console, and not pushed again by the box."""
+    own = db.scalars(select(SpecPublish.prd_id).where(
+        SpecPublish.project_id == project_id, SpecPublish.not_on_console_at.is_not(None)))
+    pulled = db.scalars(select(RemoteSpec.prd_id).where(
+        RemoteSpec.project_id == project_id, RemoteSpec.not_on_console_at.is_not(None)))
+    return sorted({pid for pid in own if db.get(Prd, pid) is not None} | set(pulled))
+
+
+def held_specs(db: Session, project_id: str) -> list[dict]:
+    """The versions this box holds for a project, as `POST /api/sync/specs/held` names them:
+    `{doc_id, base_hash}` with the console's hash, never one derived from a body. Its own PRDs
+    carry the console version last pushed or pulled (`SpecPublish.held_hash`; a PRD with an
+    unpushed change still holds that version). A spec marked as not on the console, and a PRD
+    no protocol 2 console has answered for, are left out."""
+    held: dict[str, str] = {}
+    for rec in db.scalars(select(SpecPublish).where(SpecPublish.project_id == project_id)):
+        if rec.held_hash and rec.not_on_console_at is None \
+                and db.get(Prd, rec.prd_id) is not None:
+            held[rec.prd_id] = rec.held_hash
+    for row in db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id)):
+        if row.base_hash and row.not_on_console_at is None:
+            held.setdefault(row.prd_id, row.base_hash)
+    return [{"doc_id": pid, "base_hash": held[pid]} for pid in sorted(held)]
+
+
+def _held_digest(cloud_url: str, api_key: str, rows: list[dict]) -> str:
+    """One digest per (console, credential, report). A new link is a new credential, so a
+    box that links again reports again even when it holds the same versions."""
+    seed = json.dumps([cloud_url.rstrip("/"), api_key, rows], separators=(",", ":"))
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+def _report_held(db: Session, project: Project, *, cloud_url: str, api_key: str,
+                 headers: dict) -> dict | None:
+    """Send the whole held report when it differs from the last one the console
+    acknowledged. None when nothing changed; `{"specs": n}` when it was recorded; a row
+    naming the failure otherwise, and then the next sync sends it again."""
+    from app.services import spec_publish
+
+    rows = held_specs(db, project.id)
+    digest = _held_digest(cloud_url, api_key, rows)
+    if project.spec_held_digest == digest:
+        return None
+    try:
+        resp = httpx.post(f"{cloud_url.rstrip('/')}{_PATH}/held", headers=headers,
+                          timeout=_TIMEOUT, json={"specs": rows})
+    except (httpx.HTTPError, OSError) as e:
+        return {"op": "held", "error": type(e).__name__}
+    if not 200 <= resp.status_code < 300 or not spec_publish.speaks_protocol_2(resp):
+        return {"op": "held", "status": resp.status_code}
+    project.spec_held_digest = digest
+    db.commit()
+    return {"specs": len(rows)}
 
 
 def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
@@ -236,6 +335,8 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
     refused: list[str] = []
     replaced: list[str] = []
     pending: list[str] = []
+    absent: list[str] = []
+    reported: list[dict] = []
     failed: list[dict] = []
     for project in db.scalars(select(Project).order_by(Project.id)):
         name = (project.name or "").strip()
@@ -255,12 +356,24 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
         if not isinstance(record, dict):
             continue
         specs = record.get("specs") or []
-        if spec_publish.speaks_protocol_2(resp) and isinstance(specs, list):
+        # Contract section 2: the marker in the answer AND `protocol: 2` in the pull body.
+        # Without both this console predates the contract and none of what follows applies.
+        protocol_2 = (spec_publish.speaks_protocol_2(resp) and record.get("protocol") == 2
+                      and isinstance(specs, list))
+        if protocol_2:
             own = _replace_own(db, specs)
             replaced += own["replaced"]
             pending += own["pending_push"]
             refused += own["refused"]
-        remote += _store_remote(db, project, specs)
+        remote += _store_remote(db, project, specs, protocol_2=protocol_2)
+        if protocol_2:
+            _mark_own(db, project, specs)
+            absent += not_on_console(db, project.id)
+            sent = _report_held(db, project, cloud_url=base, api_key=api_key, headers=headers)
+            if sent is not None and "op" in sent:
+                failed.append({"project": name, **sent})
+            elif sent is not None:
+                reported.append({"project": name, **sent})
         results = [_apply_revision(db, r) for r in (record.get("revisions") or [])
                    if isinstance(r, dict)]
         if not results:
@@ -277,6 +390,10 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
         out["replaced"] = replaced
     if pending:
         out["pending_push"] = pending
+    if absent:
+        out["not_on_console"] = absent
+    if reported:
+        out["held_reported"] = reported
     if refused:
         out["refused"] = refused
     if failed:
