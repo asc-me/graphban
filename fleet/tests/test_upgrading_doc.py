@@ -23,6 +23,12 @@ exists — the first attempt documented `gban --version`, which the cli has neve
 check after every cli procedure. So every such line in a ```bash block is also parsed against
 the REAL parsers (`gbfleet.cli.build_parser`, and `gban.cli._parser` read from the checkout:
 the cli is stdlib-only, the same way `test_gban_pack_reload.py` reads it).
+
+GRPH-2521 — the same doc says what does NOT go back. Rollback is the clients' only; the box is
+fixed forward or restored from the pre-upgrade backup, never downgraded in place. Two things
+there can drift from the code and are read from the doc the same way: the refusal `gbfleet`
+prints for a box older than the one it was released with (quoted so an operator can find the
+page from the message), and the absence of any downgrade command.
 """
 from __future__ import annotations
 
@@ -41,6 +47,7 @@ from pathlib import Path
 
 import pytest
 
+from gbfleet import server_compat
 from gbfleet.cli import build_parser as _gbfleet_parser
 
 REPO = Path(__file__).resolve().parents[2]
@@ -261,3 +268,49 @@ def test_documented_upgrade_then_rollback_then_upgrade(scratch):
     # The cli's documented check, `uv tool list`, names a tool as `<package> v<version>`.
     listed = _run([shutil.which("uv"), "tool", "list"], scratch).stdout.splitlines()
     assert f"graphban-fleet v{NEW}" in listed, listed
+
+
+# --- GRPH-2521: what does not go back ---------------------------------------------------
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _quoted_refusal() -> str:
+    """The one ```text block under the fleet section's box-compatibility heading."""
+    blocks = re.findall(r"```text\n(.*?)```",
+                        _section(_fleet(), "Which box a fleet release runs against"), flags=re.S)
+    assert len(blocks) == 1, f"expected one quoted refusal, found {len(blocks)}"
+    return _flat(blocks[0])
+
+
+def test_the_refusal_the_doc_quotes_is_the_one_gbfleet_prints():
+    """The versions are the doc's own example; the sentence around them is the code's. A
+    reworded refusal in `server_compat` with the old one left here sends an operator who
+    searches the doc for what they were just told to a page that does not contain it."""
+    quoted = _quoted_refusal()
+    m = re.match(r"this box runs (\S+), older than (\S+),", quoted)
+    assert m, quoted
+    verdict = server_compat.judge(m.group(1), required=m.group(2))
+    assert verdict.refused, "the doc's example is not a box gbfleet refuses"
+    assert quoted == _flat(verdict.detail)
+
+
+def test_the_doc_promises_rollback_for_the_clients_and_never_for_the_box():
+    """GRPH-2521's acceptance, read from the section an operator of a bad CalVer lands in:
+    fixed forward or restored from the pre-upgrade backup, never downgraded in place — and
+    no command block anywhere in the doc that downgrades anything."""
+    text = DOC.read_text(encoding="utf-8")
+    box = _flat(_section(text, "The box"))
+    assert "never downgraded in place" in box
+    assert "Fix forward." in box
+    assert "Restore the pre-upgrade backup." in box
+    # The backup the restore needs is one the upgrade steps tell you to take first.
+    upgrade = _section(_section(text, "The box"), "Upgrade")
+    assert "Take a backup" in upgrade
+    assert any(c.startswith("docker compose exec -T db pg_dump ")
+               for c in _commands(_section(text, "Back up before Install")))
+    assert "Rollback is promised for the two clients only." in _flat(
+        _section(text, "What goes back, and what does not"))
+    assert not [c for c in _commands(text) if "downgrade" in c]
