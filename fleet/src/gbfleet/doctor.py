@@ -23,11 +23,14 @@ quietly acquired one would be the authority model leaking out through the back.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -512,6 +515,101 @@ def check_surface(
     report.add("harness surface", PASS, detail + f"; posted from {host_name()}")
 
 
+def check_setup_executables(report: Report, repo: Path | None) -> None:
+    """GRPH-2557. `.gbagent.toml` `[setup]` names an executable this host does not have.
+
+    The first child on a fresh host failed at `pnpm`, which was not on PATH, and the
+    supervisor left it. Reads the commands and looks each first word up on PATH; it never
+    runs them. A repo with no `.gbagent.toml` or no `[setup]` adds no line.
+    """
+    if repo is None:
+        return
+    path = Path(repo) / ".gbagent.toml"
+    if not path.is_file():
+        return
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return  # the adapter's own load names a parse error
+    setup = data.get("setup")
+    raw = setup.get("commands") if isinstance(setup, dict) else None
+    if not isinstance(raw, list):
+        return
+    from gbagent.config import ConfigRefused, _argv_of
+
+    missing: list[str] = []
+    for entry in raw:
+        try:
+            argv = _argv_of(entry)
+        except (ConfigRefused, ValueError):
+            continue
+        if argv and shutil.which(argv[0]) is None and argv[0] not in missing:
+            missing.append(argv[0])
+    name = "setup executables"
+    if missing:
+        report.add(name, FAIL,
+                   f".gbagent.toml [setup] names {', '.join(missing)}, not on PATH",
+                   "install it for the user the supervisor runs as, or fix [setup]")
+    else:
+        report.add(name, PASS, "every [setup] executable is on PATH")
+
+
+def check_required_servers(report: Report, repo: Path | None) -> None:
+    """GRPH-2557. A required `.gbfleet/servers` name absent from `~/.claude.json`.
+
+    That file is what the grant reads; a vendor's own status list is not. A trailing `?`
+    marks a server that may be absent. Names only — no config value is read into the report.
+    """
+    if repo is None:
+        return
+    from .mcpshare import ShareRefused, project_entries, split_optional
+
+    try:
+        required, _optional = split_optional(project_entries(repo))
+    except ShareRefused as exc:
+        report.add("required mcp servers", FAIL, str(exc))
+        return
+    if not required:
+        return
+    source = Path(os.path.expanduser("~/.claude.json"))
+    try:
+        blob = json.loads(source.read_text(encoding="utf-8"))
+        have = set((blob.get("mcpServers") or {}) if isinstance(blob, dict) else {})
+    except (OSError, ValueError, AttributeError):
+        have = set()
+    absent = [n for n in required if n not in have]
+    name = "required mcp servers"
+    if absent:
+        report.add(name, FAIL,
+                   f"{', '.join(absent)} named in .gbfleet/servers, absent from "
+                   "~/.claude.json mcpServers",
+                   "add the server to ~/.claude.json; a vendor's own MCP list is not read")
+    else:
+        report.add(name, PASS, "every required server is in ~/.claude.json")
+
+
+def check_gh_login(report: Report) -> None:
+    """GRPH-2557. `gh` installed but not logged in, on its own line.
+
+    `git push --dry-run` over a deploy key succeeds without `gh`, so it says nothing here;
+    the PR listing `branch_prune` needs does. Not installed adds no line.
+    """
+    if shutil.which("gh") is None:
+        return
+    name = "gh login"
+    try:
+        proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True,
+                              timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        report.add(name, UNKNOWN, "could not run `gh auth status`")
+        return
+    if proc.returncode == 0:
+        report.add(name, PASS, "gh is logged in")
+    else:
+        report.add(name, FAIL, "gh is installed and not logged in; PR listing will fail",
+                   "run `gh auth login`; a working git push does not stand in for it")
+
+
 def run(
     *,
     repo: Path,
@@ -566,6 +664,9 @@ def run(
     else:
         report.add("server reachable", UNKNOWN, "no --server given")
     check_seats(report, seats_file)
+    check_setup_executables(report, root)
+    check_required_servers(report, root)
+    check_gh_login(report)
     check_supervision_mode(report)
     check_service(report)
     check_installed_matches_checkout(report, root)
