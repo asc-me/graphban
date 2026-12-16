@@ -188,3 +188,13 @@ def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, 
     console["record"] = {"project": "cp_2530", "protocol": 2, "specs": rows, "revisions": []}
     assert _pull(db)["remote"] == ["OTHER-P2"]
     assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
+
+
+def test_a_board_is_read_only_and_replaced_only_when_the_served_hash_differs():
+    with pytest.raises(spec_pull.BoardReadOnly):
+        spec_pull.refuse_board_edit("board", "BOARD-1")
+    spec_pull.refuse_board_edit("prd", "PRD-1")
+    row = {"doc_id": "BOARD-1", "latest": {"base_hash": "h2", "body": "kind: board\n"}}
+    assert spec_pull.board_replaced("h1", row) is True
+    assert spec_pull.board_replaced("h2", row) is False
+    assert spec_pull.board_replaced(None, row) is True
