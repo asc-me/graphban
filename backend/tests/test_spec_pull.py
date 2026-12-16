@@ -121,3 +121,70 @@ def test_console_without_specs_is_untouched(db, console):
     console["config"] = {"features": ["specs"]}
     console["get"] = 404
     assert _pull(db) is None
+
+
+# ---- GRPH-2530: a protocol 2 pull row (graphban-control docs/spec-sync-contract.md) ---------
+
+def _protocol2_rows(db):
+    """One PRD pushed by another box, then edited in the console, read back through the
+    protocol 2 client from the contract fake — the row is the console's shape, not the box's."""
+    from app.models import SyncLink
+    from app.security import secrets
+    from app.services import project_sync_client as psc
+    from tests.project_sync_fake import FakeConsole
+
+    other, me, project = "gb_dep_OTHER_BOX_TOKEN_2530", "gb_dep_THIS_BOX_TOKEN_2530", "cp_2530"
+    fake = FakeConsole()
+    fake.add_deployment(other, engineer="eng-a", label="box-a")
+    fake.add_deployment(me, engineer="eng-b", label="box-b")
+    fake.specs.reach(project, other, me)
+
+    def link(token):
+        row = db.get(SyncLink, "instance") or SyncLink(id="instance", console_url=URL,
+                                                       cloud_url=URL)
+        row.token_enc = secrets.encrypt(token)
+        db.add(row)
+        db.commit()
+
+    link(other)
+    body = "## Problem\nfirst\n"
+    pushed = psc.push_spec(db, project=project, doc_id="OTHER-P2", title="Theirs", body=body,
+                           base_hash=psc.derive_base_hash(body, None), parent_hash=None,
+                           transport=fake.transport())
+    assert pushed.stored is True
+    served = fake.specs.console_edit(project, "OTHER-P2", body="## Problem\nedited\n")
+    link(me)
+    pulled = psc.pull_specs(db, project=project, transport=fake.transport())
+    assert pulled.status == "ok"
+    return pulled.specs, served
+
+
+def test_protocol_2_pull_stores_the_console_served_hash_and_never_recomputes_it(
+        client, auth, db, monkeypatch):
+    p, _ = _prd(client, auth, name="Pull Two")
+    rows, served = _protocol2_rows(db)
+    assert "base_hash" not in rows[0]  # the contract's row: the version is under `latest`
+
+    def recomputed(_body):
+        raise AssertionError("the hash of a pulled version is the console's, never recomputed")
+
+    monkeypatch.setattr(prd_svc, "body_hash", recomputed)
+    from app.models import Project
+    assert spec_pull._store_remote(db, db.get(Project, p["id"]), rows) == ["OTHER-P2"]
+    monkeypatch.undo()
+    row = db.get(RemoteSpec, "OTHER-P2")
+    assert row.base_hash == served and served.startswith("cv_")
+    # A hash the console assigned is not one the box could derive from the body.
+    assert row.base_hash != prd_svc.body_hash(row.body)
+    assert row.body == "## Problem\nedited\n" and row.title == "Theirs"
+    assert row.home == "Cloud console"
+    assert spec_pull.list_remote(db, p["id"])[0]["version"] == served
+
+
+def test_a_pull_through_the_sync_path_stores_latest_base_hash(client, auth, db, console):
+    _prd(client, auth)
+    rows, served = _protocol2_rows(db)
+    console["only"] = "Pull One"
+    console["record"] = {"project": "cp_2530", "protocol": 2, "specs": rows, "revisions": []}
+    assert _pull(db)["remote"] == ["OTHER-P2"]
+    assert db.get(RemoteSpec, "OTHER-P2").base_hash == served
