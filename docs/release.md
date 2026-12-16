@@ -99,13 +99,94 @@ clicking Install.
 
 Does not merge, does not push `main`, does not apply to a box.
 
-### Rule: `release.requires_scans_clean` (on for this repo)
+### Release rules: `scripts/release_rules.json`
 
-This repo ships the rule **on**. `scripts/release_rules.json` is:
+`publish` obeys four rules. This repo ships every one **on**; the checked-in
+`scripts/release_rules.json` is:
 
 ```json
-{ "release.requires_scans_clean": true }
+{
+  "release.requires_scans_clean": true,
+  "release.requires_items_done": true,
+  "release.requires_tag_free": true,
+  "release.requires_lock": true
+}
 ```
+
+Each prints its state on every run (`rule <name>: on (…)` or `rule <name>: off (…)`). The
+file is read **at the commit being cut**, not from cwd (below). With **no file**,
+`release.requires_items_done`, `release.requires_tag_free` and `release.requires_lock` are
+**on** and `release.requires_scans_clean` is **off** — the defaults in `RULE_DEFAULTS`; the
+line says `no scripts/release_rules.json at <sha>, defaults`. Turning any rule off is a
+reviewed PR that sets its value to `false` in that file.
+
+### Rule: `release.requires_items_done` (on by default)
+
+Refuses while a merged PR in the range — the previous CalVer tag to the commit being cut —
+belongs to an item the ledger marks **partial** or **not done**, or an item the ledger does
+not have. Fleet 0.18.71 shipped a fix marked "partial, untested" and stalled every drain on
+the machine; this is that refusal.
+
+**Marked partial means the item carries the tag `partial`.** Set it on the item
+(`update_item tags=[…, "partial"]`, or the board) when a change lands that is not the whole
+fix; the release refuses until the tag is removed or the item is out of the range. Nothing
+else marks an item partial — a "(partial)" in a PR title does not.
+
+The ledger is read over REST (`GET /api/items/{id}`), so `publish` needs the Graphban server
+gban uses: **`GRAPHBAN_URL`** (or `url` in `~/.graphban/gban.json`, written by
+`gban login`) and **`GRAPHBAN_API_KEY`**. Without them it refuses — an unread ledger is not a
+done one:
+
+```
+release: rule release.requires_items_done: GRPH-2519 is marked partial; GRPH-2520 is review, not done — finish or drop them from the range
+release: rule release.requires_items_done: the ledger could not be read (no GRAPHBAN_API_KEY to read items with) — not publishing
+```
+
+Off: `"release.requires_items_done": false`.
+
+### Rule: `release.requires_tag_free` (on by default)
+
+Refuses a CalVer tag that already exists on origin at another commit — two sessions cutting
+one version, or a version reused. Checked under the release lock, so two sessions cannot both
+see it free. A GitHub Release that exists without its tarball, on a tag at this same commit,
+is the resume path and is allowed (`publish` uploads the tarball onto it).
+
+```
+release: rule release.requires_tag_free: tag 2026.12.5 already exists on origin at 1a2b3c4d5e6f, not 9f8e7d6 — pick the next version (`next`), or fetch and inspect that tag
+```
+
+A tag at **this same commit with no GitHub Release** is a cut that tagged and stopped. The
+refusal says so and names the fix — create the Release on that tag, then rerun `publish`,
+which uploads the tarball onto it:
+
+```
+release: rule release.requires_tag_free: tag 2026.12.5 is already on origin at this commit (9f8e7d6), with no GitHub Release — an earlier cut tagged and stopped. Create the Release on that tag (`gh release create 2026.12.5 --verify-tag --title 2026.12.5 --notes "$(python3 scripts/graphban_release.py notes 2026.12.5)"`), then rerun publish, which uploads graphban-2026.12.5.tar.gz onto it
+```
+
+Off: `"release.requires_tag_free": false`.
+
+### Rule: `release.requires_lock` (on by default)
+
+One session cuts at a time. `publish` pushes **`refs/graphban/release-lock`** to origin — an
+empty-tree commit whose message names the holder and the expiry — with `--force-with-lease`,
+so two sessions racing for a free lock cannot both win. It refuses while another holder's lock
+is live, naming that holder:
+
+```
+release: rule release.requires_lock: alex@box:4242 holds the release lock until 2026-12-15 18:30:00Z — wait for it to finish, or ask alex@box:4242; a lock left by a dead session can be cleared with `git push origin :refs/graphban/release-lock`. Not publishing
+```
+
+- The lock **expires after 30 minutes**; an expired lock is taken over.
+- The holder is **`GRAPHBAN_RELEASE_HOLDER`** when set, else `user@host:pid` — one session,
+  not one machine.
+- `publish` drops its lock when it finishes or refuses. A session that died mid-cut leaves it
+  until it expires; **clear it with `git push origin :refs/graphban/release-lock`** once you
+  know that session is gone.
+- `--dry-run` takes no lock; it says whether publish would refuse.
+
+Off: `"release.requires_lock": false`.
+
+### Rule: `release.requires_scans_clean` (on for this repo, off by default)
 
 `publish` and `publish --dry-run` print that on every run:
 
@@ -118,8 +199,9 @@ Turning it **off** is a reviewed PR to `scripts/release_rules.json` that sets th
 commit being cut**, not from cwd, for the same reason the version is: the rule a release
 obeys is part of what was reviewed and merged. It is a checked-in file rather than a flag so
 the rules view (GRPH-1115) has one place to read and change it. No file means every rule at
-its default (off), and the line says so. A file that does not parse, names an unknown rule or
-gives a non-boolean refuses the publish — that is somebody trying to set a rule, not "off".
+its default — this one off, the other three on — and the line says so. A file that does not
+parse, names an unknown rule or gives a non-boolean refuses the publish — that is somebody
+trying to set a rule, not "off".
 
 When on, `publish` checks out the exact commit it is about to pack into a detached worktree
 and runs the S3 scanner on it (`scan_ci.evaluate_tree`): every required tool on **every**

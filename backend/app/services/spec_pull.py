@@ -22,6 +22,16 @@ returns `{"specs": [...], "revisions": [...]}`:
 
 An older console is untouched: nothing is requested unless `/api/config` advertises `specs`,
 and a 404 reads as "not served" (None; the sync result carries no `specs_pull` key).
+
+Spec sync protocol 2 (GRPH-2531, graphban-control docs/spec-sync-contract.md sections 2 and
+7): the pull and the report carry `X-Spec-Protocol: 2`. When the console answers with the
+marker, the pull is every spec in the project, the box's own included, and the box replaces
+its local copy of a PRD it holds when the console's `latest.base_hash` differs from the one
+it holds (`SpecPublish.held_hash`) and it has no unpushed local change (its body still hashes
+to `SpecPublish.base_hash`). A PRD with an unpushed change is left alone and reported under
+`pending_push`: publish runs first on a sync, so its push is the next word. A replacement is
+a new PRD version, noted as pulled from the console; a closed PRD, or one whose baseline the
+console's body would break, is not replaced and is reported under `refused`.
 """
 from __future__ import annotations
 
@@ -31,7 +41,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Prd, Project, RemoteSpec, utcnow
+from app.models import Prd, Project, RemoteSpec, SpecPublish, utcnow
 
 logger = logging.getLogger("graphban.spec_pull")
 
@@ -92,6 +102,25 @@ def stored_doc_id(kind: str, answered_id: str) -> str:
     return client.SPEC_SINGLETONS.get(kind, answered_id)
 
 
+class BoardReadOnly(ValueError):
+    """A board is a pulled copy of the console's; it cannot be edited or pushed from the box."""
+
+
+def refuse_board_edit(kind: str, doc_id: str = "") -> None:
+    """Raise BoardReadOnly for a board; boards are read-only on the box (GRPH-P129)."""
+    if kind == "board":
+        raise BoardReadOnly(f"{doc_id or 'a board'} is a board pulled from the console. "
+                            "Boards are read-only on the box; edit it in the console.")
+
+
+def board_replaced(held_hash: str | None, row: dict) -> bool:
+    """Whether a pulled board row replaces the box's copy: its `latest.base_hash` differs
+    from the one held (contract section 7). The box never pushes a board, so it holds no
+    parent_hash of its own for one and sends none."""
+    served, _ = _served_version(row)
+    return served != (held_hash or "")
+
+
 def _apply_revision(db: Session, rev: dict) -> dict:
     from app.services import prds as prd_svc
 
@@ -142,12 +171,65 @@ def _home_label(home: object) -> str:
     return str(home or "")
 
 
+def _doc_id(spec: object) -> str:
+    if not isinstance(spec, dict):
+        return ""
+    return str(spec.get("doc_id") or spec.get("prd_id") or "")
+
+
+def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
+    """Protocol 2 (contract section 7): replace the local copy of each PRD this box holds
+    whose console version differs from the one it holds, unless it has an unpushed change."""
+    from app.services import prds as prd_svc
+
+    out: dict[str, list[str]] = {"replaced": [], "pending_push": [], "refused": []}
+    for s in specs:
+        pid = _doc_id(s)
+        if not pid or (s.get("kind") or "prd") != "prd":
+            continue
+        prd = db.get(Prd, pid)
+        if prd is None:
+            continue
+        served, body = _served_version(s)
+        if not served:
+            continue
+        rec = db.get(SpecPublish, pid)
+        held = (rec.held_hash or rec.base_hash) if rec is not None else ""
+        if served == held:
+            if rec is not None and not rec.held_hash:
+                rec.held_hash = served  # a protocol 1 push: the body hash is its name
+                db.commit()
+            continue
+        if rec is None or rec.base_hash != prd_svc.body_hash(prd.body or ""):
+            out["pending_push"].append(pid)  # never overwrite an unpushed change
+            continue
+        title = str(s.get("title") or (s.get("latest") or {}).get("title") or "")
+        if (prd.body or "") != body or (title and title != prd.title):
+            fields: dict = {"body": body}
+            if title and title != prd.title:
+                fields["title"] = title
+            try:
+                prd_svc.update_prd(db, prd.id, **fields)
+            except (prd_svc.PrdClosed, prd_svc.RebaselineExpandsScope, prd_svc.PrdApproved):
+                db.rollback()
+                out["refused"].append(pid)
+                continue
+            prd_svc.create_version(db, prd.id, note=f"Pulled from the console ({served}).")
+            db.refresh(prd)
+        rec = db.get(SpecPublish, pid)
+        rec.base_hash = prd_svc.body_hash(prd.body or "")
+        rec.held_hash = served
+        db.commit()
+        out["replaced"].append(pid)
+    return out
+
+
 def _store_remote(db: Session, project: Project, specs: list) -> list[str]:
     seen: set[str] = set()
     for s in specs:
-        if not isinstance(s, dict) or not s.get("prd_id"):
+        pid = _doc_id(s)
+        if not pid:
             continue
-        pid = str(s["prd_id"])
         if db.get(Prd, pid) is not None:  # ours: the box's own copy always wins
             continue
         row = db.get(RemoteSpec, pid) or RemoteSpec(prd_id=pid)
@@ -172,14 +254,17 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
         return {"remote": [], "applied": [], "conflicts": [], "reason": "not linked"}
     if not spec_publish.console_serves_specs(cloud_url):
         return None
-    base, headers = cloud_url.rstrip("/"), {"X-API-Key": api_key}
+    base = cloud_url.rstrip("/")
     remote: list[str] = []
     applied: list[str] = []
     conflicts: list[str] = []
     refused: list[str] = []
+    replaced: list[str] = []
+    pending: list[str] = []
     failed: list[dict] = []
     for project in db.scalars(select(Project).order_by(Project.id)):
         name = (project.name or "").strip()
+        headers = spec_publish.spec_headers(api_key, spec_publish.cloud_project_of(db, project.id))
         try:
             resp = httpx.get(f"{base}{_PATH}", params={"project": name}, headers=headers,
                              timeout=_TIMEOUT)
@@ -194,7 +279,13 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
         record = resp.json()
         if not isinstance(record, dict):
             continue
-        remote += _store_remote(db, project, record.get("specs") or [])
+        specs = record.get("specs") or []
+        if spec_publish.speaks_protocol_2(resp) and isinstance(specs, list):
+            own = _replace_own(db, specs)
+            replaced += own["replaced"]
+            pending += own["pending_push"]
+            refused += own["refused"]
+        remote += _store_remote(db, project, specs)
         results = [_apply_revision(db, r) for r in (record.get("revisions") or [])
                    if isinstance(r, dict)]
         if not results:
@@ -207,6 +298,10 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
         except (httpx.HTTPError, OSError) as e:
             failed.append({"project": name, "op": "report", "error": type(e).__name__})
     out: dict = {"remote": remote, "applied": applied, "conflicts": conflicts}
+    if replaced:
+        out["replaced"] = replaced
+    if pending:
+        out["pending_push"] = pending
     if refused:
         out["refused"] = refused
     if failed:

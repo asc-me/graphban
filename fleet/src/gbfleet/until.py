@@ -2661,11 +2661,19 @@ def _stop_children_holding_nothing(
     _reap_all(wave, gone, client=planner, base_branch=base)
 
 
-def emit(report: Report, out=None) -> None:
-    """Human lines, then one JSON object. Machines key on the JSON."""
+def emit(report: Report, out=None, *, now: Callable[[], datetime] | None = None) -> None:
+    """Human lines, then one JSON object. Machines key on the JSON.
+
+    GRPH-2546. The object carries `at`: when the pass ended, ISO-8601 UTC to the second.
+    Without it a reader of the drain log (`graphban_release.py v1-ready`) could only date
+    a pass by the log's last write, which never ages while the drain keeps writing. Stamped
+    here, at the one place a summary is printed, so no exit path can leave it off.
+    """
     import sys
     out = sys.stdout if out is None else out
     if report.wave is not None:
         from .cli import report as wave_report
         wave_report(report.wave, out=out)
-    print(json.dumps(report.as_json()), file=out)
+    ended = (now or (lambda: datetime.now(timezone.utc)))().astimezone(timezone.utc)
+    payload = {**report.as_json(), "at": ended.isoformat(timespec="seconds")}
+    print(json.dumps(payload), file=out)
