@@ -1632,6 +1632,11 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # Adding one is what makes a supervisor mint seats for it, so it sits with minting.
     "add_to_drain": ("planner",),
     "remove_from_drain": ("planner",),
+    # GRPH-2576. Opening or closing a project link is the planner's. A worker may
+    # later file through a live link (GRPH-2577); it does not create or remove one.
+    # A person removes through REST, which is not this gate.
+    "create_project_link": ("planner",),
+    "remove_project_link": ("planner",),
     # GRPH-1856. A planner opens a bench run: it mints seats on a scratch project, as it does
     # for a wave. A worker has no seats to mint.
     "bench": ("planner",),
@@ -1781,10 +1786,9 @@ OPEN_TOOLS: dict[str, str] = {
     "unlink_code": "the inverse of link_code and gated the same",
     "report_graphban_issue": "feedback about Graphban itself, to its maintainers. It touches "
                              "no project data, so no project role bears on it",
-    "create_project_link": "records a one-way link on a project the caller can already "
-                           "write; it grants no membership and no write on the target. "
-                           "The planner-only refusal is GRPH-2576, so this call stays "
-                           "open to every role until that item",
+    "list_project_links": "every role that files or waits across a link has to see "
+                          "whether it is open or gone; a role that could not read that "
+                          "would treat a removed link as if nobody had looked",
 
     # ---- open, and NOBODY HAS ARGUED IT (GRPH-516) ---------------------------------------
     # Each of these is a candidate the ticket names and none is obvious. They are recorded as

@@ -28,6 +28,9 @@ from app.errors import Refused
 from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Project
 
 
+WRITE_MEMBERSHIP_RULE = "project_links.write_membership"
+
+
 class Forbidden(Exception):
     """Authenticated but not authorized for the attempted operation.
 
@@ -185,6 +188,21 @@ def require_readable(db: Session, user_id: str, project_id: str | None, what: st
     A None/omitted project_id fails closed (no cross-tenant "list everything")."""
     if not can_read(db, user_id, project_id):
         raise HTTPException(404, f"{what} not found")
+
+
+def require_write_membership(db: Session, user_id: str, project_id: str) -> None:
+    """The person who minted the calling key must be able to write this project.
+
+    A key never outranks its minter (GRPH-2576). The target project has already
+    been found, so this is a membership refusal and names the project — not a
+    404, which would hide a project the caller was allowed to name.
+    """
+    if can_write(db, user_id, project_id):
+        return
+    raise Refused(
+        403, f"missing membership: write on project {project_id}",
+        rule_id=WRITE_MEMBERSHIP_RULE,
+    )
 
 
 def require_writable(db: Session, user_id: str, project_id: str | None, what: str = "project") -> None:
