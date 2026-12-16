@@ -515,3 +515,114 @@ def test_a_blocked_resume_does_not_take_every_seat_from_a_ready_item(
     assert result.spawned >= 1, result.as_json()
     assert all(c.branch != "gb/line-104" for c in result.wave.spawned)
     assert stale.exists()
+
+
+# ---- GRPH-2563: a rework after sign-off continues on the branch that has the PR ---------
+
+_SIGNED_OFF_REWORK = {
+    "status": "next", "claimed_by": "", "branch": "gb/w-3",
+    "bounce_reason": "head moved past the sign-off: signed off at A, the PR is now at B",
+}
+
+
+def _signed_off_then_reworked(git_repo: Path) -> tuple[str, str]:
+    """`gb/w-3` carries A (signed off) and then B (the rework). Returns (A, B)."""
+    _git(git_repo, "checkout", "-q", "-b", "gb/w-3")
+    (git_repo / "built.py").write_text("A\n")
+    _git(git_repo, "add", "-A")
+    _git(git_repo, *_CFG, "commit", "-qm", "GRPH-9: build")
+    signed = _git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "built.py").write_text("B\n")
+    _git(git_repo, *_CFG, "commit", "-qam", "GRPH-9: rework")
+    head = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "checkout", "-q", "main")
+    return signed, head
+
+
+def _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied):
+    from gbfleet import until_delegate
+    from gbfleet.seat import Seat
+    from tests.test_supervisor import _factory as sup_factory, _server
+
+    rows = {"GRPH-9": dict(_SIGNED_OFF_REWORK)}
+    monkeypatch.setattr(until_delegate, "item_status", lambda _planner: rows)
+    client = _server(workspace, items=[{"id": k, **v} for k, v in rows.items()])
+    seat = Seat(code="WORKER-7F3K", server_url="http://gb.invalid", api_key=KEY,
+                item="GRPH-9")
+    wave = Wave()
+    try:
+        until_delegate._spawn_one(
+            wave, children, occupied, lambda: None, seat,
+            sup_factory(scripts, "works_then_exits"), git_repo, workspace, "w", client,
+            Limits(max_workers=1), client, False, base="main",
+        )
+    finally:
+        for child in children:
+            proc = getattr(child, "process", None)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+    return wave
+
+
+def test_a_rework_after_sign_off_continues_on_the_branch_with_the_pr(
+    git_repo: Path, tmp_path: Path, scripts, monkeypatch,
+):
+    """GRPH-2563. GRPH-9 was built on `gb/w-3` by a child that has since exited, signed off
+    at A, and sent back when its head moved to B. The drain's `occupied` still names
+    `gb/w-3` from that first child. The rework child starts on `gb/w-3` at B — the branch
+    the PR follows — and no fresh `gb/w-N` is cut.
+
+    Sabotage: drop `release_own_branch` from `_spawn_one` and drop the `bounced in taken`
+    guard in `_start`. The rework is cut onto a fresh `gb/w-1` with no PR, and this fails.
+    """
+    _signed, head = _signed_off_then_reworked(git_repo)
+    workspace = tmp_path / "ws"
+    children: list = [_Gone("gb/w-3")]
+    occupied = {"gb/w-3"}
+    wave = _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied)
+
+    started = [c for c in children if not isinstance(c, _Gone)]
+    assert [c.branch for c in started] == ["gb/w-3"], (wave.failures, wave.resume_blocked)
+    assert wave.resumed == ["gb/w-3"]
+    _git(git_repo, "merge-base", "--is-ancestor", head, "gb/w-3")
+    assert not _git(git_repo, "branch", "--list", "gb/w-1"), "a fresh branch was cut"
+
+
+def test_a_rework_whose_branch_a_running_child_holds_waits_and_cuts_nothing(
+    git_repo: Path, tmp_path: Path, scripts, monkeypatch,
+):
+    """GRPH-2563. The item's branch is still taken by a running child of this wave. The
+    rework is refused (`ResumeBlocked`), never put on a fresh branch with no PR.
+
+    Sabotage: drop the `bounced in taken` guard in `_start`. A fresh `gb/w-1` is cut.
+    """
+    from gbfleet.supervisor import ResumeBlocked
+
+    _signed_off_then_reworked(git_repo)
+    workspace = tmp_path / "ws"
+    children: list = [_Gone("gb/w-3", running=True)]
+    with pytest.raises(ResumeBlocked):
+        _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, {"gb/w-3"})
+    assert len(children) == 1
+    assert not _git(git_repo, "branch", "--list", "gb/w-1"), "a fresh branch was cut"
+
+
+class _Gone:
+    """The child that built the item: exited (or still running), its branch in `occupied`."""
+
+    def __init__(self, branch: str, running: bool = False) -> None:
+        self.branch, self.running = branch, running
+
+
+def test_release_own_branch_frees_only_the_items_branch_and_only_when_nobody_runs_on_it():
+    from gbfleet.until_delegate import release_own_branch
+
+    rows = {"GRPH-9": {"branch": "gb/w-3"}, "GRPH-8": {"branch": "gb/w-2"}}
+    occupied = {"gb/w-2", "gb/w-3"}
+    assert release_own_branch(occupied, [_Gone("gb/w-3", running=True)], "GRPH-9", rows) == ""
+    assert occupied == {"gb/w-2", "gb/w-3"}
+    assert release_own_branch(occupied, [_Gone("gb/w-3")], "GRPH-9", rows) == "gb/w-3"
+    assert occupied == {"gb/w-2"}
+    assert release_own_branch(occupied, [], None, rows) == ""
+    assert release_own_branch(occupied, [], "GRPH-7", rows) == ""
+    assert occupied == {"gb/w-2"}
