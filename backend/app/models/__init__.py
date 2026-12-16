@@ -208,6 +208,11 @@ class Project(Base):
     watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # Spec sync protocol 2 (GRPH-2532): a digest of the last held-versions report the console
+    # acknowledged for this project (`POST /api/sync/specs/held`). The box reports again when
+    # what it holds hashes differently. Empty = never reported, which the console reads as
+    # unavailable, so the first protocol 2 sync always reports.
+    spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
 
     @property
     def publish_to_org(self) -> dict:
@@ -2612,6 +2617,11 @@ class SpecPublish(Base):
     #: Empty until a protocol 2 console answered for the spec.
     held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Spec sync protocol 2 (GRPH-2532): when a protocol 2 pull first came back without this
+    #: spec — it was purged in the console. The box keeps its PRD and does not push it again
+    #: by itself. NULL = on the console as far as the box knows; cleared when a pull serves it.
+    not_on_console_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class RemoteSpec(Base):
@@ -2619,7 +2629,9 @@ class RemoteSpec(Base):
 
     Read-only on this box: never a `Prd` row, so nothing here can be edited, approved or
     decomposed. `home` names the deployment that owns it and `base_hash` is the version it
-    published. Replaced whole on each pull; a spec the console stops serving is dropped."""
+    published. Replaced whole on each pull. Against a protocol 1 console a spec it stops
+    serving is dropped; against a protocol 2 console (GRPH-2532) the copy is kept and
+    `not_on_console_at` says when the pull first came back without it."""
 
     __tablename__ = "remote_spec"
 
@@ -2631,6 +2643,8 @@ class RemoteSpec(Base):
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     body: Mapped[str] = mapped_column(Text, default="", server_default="")
     pulled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    not_on_console_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class SyncProject(Base):
