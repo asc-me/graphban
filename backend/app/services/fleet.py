@@ -2595,13 +2595,14 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
         # Now that a review claim is a real lease (GRPH-395) it can be the reason for an empty
         # answer, and "nothing waiting" would be a lie with a queue full of work: the fleet is
         # busy, not idle, and this reviewer should wait rather than go looking for a problem.
-        # WHAT ACTUALLY RELEASES IT. "if they go silent" described a mechanism that does not
-        # exist: `review_claim_holder` expires on AGE, so the hold lapses on a clock whether
-        # the holder is alive or not (GRPH-771). A reviewer told to wait for silence waits for
-        # a signal that never arrives and concludes the queue is broken.
+        # WHAT ACTUALLY RELEASES IT: both exits, named. The holder stopping its heartbeat, or
+        # the ceiling (GRPH-771/2564) — a live reviewer keeps the hold past the lease, so a
+        # sentence naming only the lease tells the next reviewer to wait for a moment that
+        # does not come while the first is still reading.
         return (f"every item awaiting review is already being reviewed — by "
-                f"{', '.join(sorted(set(taken)))}; a claim lapses "
-                f"{DEFAULT_LEASE_SECONDS // 60} minutes after it is taken, held or not")
+                f"{', '.join(sorted(set(taken)))}; a claim lapses when its holder stops "
+                f"heartbeating, and at most {review_hold_ceiling_seconds() // 60} minutes "
+                f"after it is taken")
     # GRPH-1652. Every other rule `claim_review` filters by. "Nothing awaiting" with an item
     # in review is the sentence that kept GBC-136 unreviewed: three reviewers were told the
     # queue was empty while a rule they could not see withheld the one item in it.
@@ -3052,10 +3053,10 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         # to make a stall visible measured time-since-last-poll, so an item stuck for an hour
         # rendered as "held 5s" — fresher-looking the harder the loop spun.
         #
-        # The hold now lapses 600 seconds after it was FIRST taken, whoever is holding it and
-        # however often they ask again. A review that legitimately runs longer returns to the
-        # queue and is re-taken, which is the trade a lease makes everywhere else in this
-        # codebase; a loop that never decides releases the item instead of owning it.
+        # The hold is measured from when it was FIRST taken, however often the holder asks
+        # again. It lapses when the holder stops heartbeating, and in any case at the ceiling
+        # (`review_hold_ceiling_seconds`, GRPH-2564): a live reviewer reading a large diff
+        # keeps it past the 600s lease, and a loop that never decides still releases it.
         item.review_claimed_at = datetime.now(timezone.utc)
         # And COUNT the take. Releasing the item is not the same as noticing: a loop that
         # re-takes what it just let lapse looks, on any single read, exactly like a reviewer
@@ -5543,15 +5544,59 @@ def review_claim_lapse(item: Item, *, now: datetime | None = None,
         # no-expiry behaviour stranded rather than carrying the strand forward.
         return "untimed"
     now = now or datetime.now(timezone.utc)
-    if now - _aware(item.review_claimed_at) > timedelta(seconds=lease_seconds):
+    age = now - _aware(item.review_claimed_at)
+    # The CEILING binds every holder, live or not: a loop that polls and never decides is
+    # live by presence (any call stamps it, GRPH-932), and GRPH-771 is that loop owning an
+    # item forever. It now owns it for at most the ceiling, then the item goes back.
+    if age > timedelta(seconds=review_hold_ceiling_seconds(lease_seconds)):
         return "age"
-    db = object_session(item)
-    holder = db.get(Agent, item.review_claimed_by) if db is not None else None
+    holder = _review_holder_agent(item)
     if holder is not None:
         state = presence_state(holder, lease_seconds=lease_seconds, now=now)
         if state in REVIEW_LAPSE_PRESENCE:
             return state
+        # GRPH-2564. A holder that is still heartbeating keeps its hold past the lease.
+        # The lease alone handed a careful review of a large diff to a second reviewer at
+        # 600s while the first was still reading, and the first one's sign_off was then
+        # refused after it had done the whole review — three times over on one item.
+        return None
+    # No presence to consult (a human, a bare credential, a detached row): the lease clock.
+    if age > timedelta(seconds=lease_seconds):
+        return "age"
     return None
+
+
+def review_hold_ceiling_seconds(lease_seconds: int = DEFAULT_LEASE_SECONDS) -> int:
+    """The longest a review hold lasts, however live its holder (GRPH-2564).
+
+    Six leases: an hour at the default. Long enough for a careful read of a large diff,
+    short enough that a loop that never decides releases the item within the hour.
+    DERIVED from the lease, so a fleet run on a shorter lease gets a proportionally
+    shorter ceiling rather than one that silently dwarfs it.
+    """
+    return REVIEW_HOLD_CEILING_LEASES * lease_seconds
+
+
+#: How many leases a live reviewer's hold may run (GRPH-2564). See `review_hold_ceiling_seconds`.
+REVIEW_HOLD_CEILING_LEASES = 6
+
+
+def _review_holder_agent(item: Item) -> Agent | None:
+    """The holder's Agent row, read through the item's own session; None when it has none."""
+    db = object_session(item)
+    return db.get(Agent, item.review_claimed_by) if db is not None else None
+
+
+def review_hold_limit_seconds(item: Item, *,
+                              lease_seconds: int = DEFAULT_LEASE_SECONDS) -> int:
+    """How old this hold may grow before the age clock ends it (GRPH-2564).
+
+    The ceiling for a holder with presence — it keeps the hold while it heartbeats — and
+    the lease for one without, which is left to the clock.
+    """
+    if item.review_claimed_by and _review_holder_agent(item) is not None:
+        return review_hold_ceiling_seconds(lease_seconds)
+    return lease_seconds
 
 
 def review_claim_holder(item: Item, *, now: datetime | None = None,
@@ -5599,7 +5644,8 @@ def review_hold_read(item: Item, *, now: datetime | None = None,
     if holder and item.review_claimed_at is not None:
         now = now or datetime.now(timezone.utc)
         elapsed = int((now - _aware(item.review_claimed_at)).total_seconds())
-        lapses_in = max(0, lease_seconds - elapsed)
+        lapses_in = max(0, review_hold_limit_seconds(item, lease_seconds=lease_seconds)
+                        - elapsed)
     return {"holder": holder, "lapse": lapse, "lapses_in": lapses_in}
 
 
