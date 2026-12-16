@@ -816,6 +816,21 @@ Only `FAIL` sets a non-zero exit. Refusing to start because a check could not be
 would ground the fleet on a slow network, so unknowns are printed loudly and the
 operator decides.
 
+## Restarting a drain service (GRPH-2592)
+
+`launchctl kickstart -k` on a drain whose launchd state is `spawn scheduled` hangs
+until `ThrottleInterval` elapses. That interval is the drain's poll (`--every`, five
+minutes by default). There is no `until` process while launchd waits, and the command
+prints nothing, so it looks stuck. Do not use `kickstart -k` on a service in
+`spawn scheduled`.
+
+`gbfleet service restart <name>` boots the job out and bootstraps the unit already on
+disk, which drops that wait, and returns within a few seconds. It prints that the
+drain is running, or that it is still `spawn scheduled` and the next start time (now
+plus the unit's `ThrottleInterval`, which is the wait `kickstart -k` would have
+blocked on). A `launchctl print` that does not say which is reported as unknown, not
+as running.
+
 ## After the drain: `gbfleet teardown` (GRPH-1296)
 
 When a PRD drain is finished, `gbfleet teardown --name <service> [--prd <id>] [--dry-run]
