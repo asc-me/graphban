@@ -11,6 +11,7 @@ stubbed verdict, and treating it as clean would pass the cut.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import pathlib
@@ -604,3 +605,130 @@ def test_lock_rule_off_says_so_and_takes_nothing(tmp_path, capsys):
     rc, _, gh = publish(src, tmp_path, lock_now=lambda: 1_900_000_000)
     assert rc == 0 and gh.created()
     assert f"rule {rel.RULE_LOCK}: off" in capsys.readouterr().out
+
+
+# ---- GRPH-2526: a fleet release stamps RELEASED_WITH with the box CalVer it ships with ----
+
+_COMPAT = ('"""compat"""\nRELEASED_WITH = "{v}"\n'
+           'COMPATIBLE = "compatible"\n')
+_FLEET_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+               '[[package]]\nname = "graphban-fleet"\nversion = "{v}"\n')
+
+
+def _fg(repo, *a):
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                           *a], check=True, capture_output=True, text=True).stdout
+
+
+def _fcommit(repo, edits, msg):
+    for path, text in edits.items():
+        p = repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    _fg(repo, "add", "-A")
+    _fg(repo, "commit", "-q", "-m", msg)
+
+
+def _fleet_repo(tmp_path, *, released_with="2026.12.1"):
+    repo = tmp_path / "fleet-repo"
+    repo.mkdir()
+    _fg(repo, "init", "-q")
+    _fcommit(repo, {
+        "backend/app/version.py": '__version__ = "2026.12.1"\n',
+        "fleet/pyproject.toml": '[project]\nname = "graphban-fleet"\nversion = "0.18.1"\n',
+        "fleet/uv.lock": _FLEET_LOCK.format(v="0.18.1"),
+        "fleet/src/gbfleet/server_compat.py": _COMPAT.format(v=released_with),
+    }, "base")
+    _fg(repo, "tag", "2026.12.1")
+    _fg(repo, "tag", "fleet-v0.18.1")
+    return repo
+
+
+def _ship_backend_in(repo, calver):
+    """A backend change, then the CalVer that publishes it."""
+    _fcommit(repo, {"backend/app/x.py": f"# {calver}\n"}, f"backend change for {calver}")
+    _fcommit(repo, {"backend/app/version.py": f'__version__ = "{calver}"\n'},
+             f"Stamp product version {calver}")
+    _fg(repo, "tag", calver)
+
+
+def test_THE_CALL_fleet_bump_stamps_released_with_in_the_same_change(tmp_path, capsys,
+                                                                     monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.9")
+    _ship_backend_in(repo, "2026.12.10")  # compared as numbers: .10 is after .9
+    _fcommit(repo, {"fleet/src/gbfleet/x.py": "x = 1\n"}, "fleet change")
+    rc = rel.cmd_fleet_bump(repo, "0.18.2", ref="HEAD")
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert 'RELEASED_WITH = "2026.12.10"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
+    lock = (repo / "fleet/uv.lock").read_text()
+    assert 'name = "graphban-fleet"\nversion = "0.18.2"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    assert "RELEASED_WITH 2026.12.10" in out and "fleet/src/gbfleet/server_compat.py" in out
+    # The stamped tree passes the tag guard once merged.
+    _fg(repo, "commit", "-q", "-am", "Bump fleet")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+
+
+def test_fleet_bump_picks_the_first_calver_that_carries_the_newest_backend_change(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.5")
+    _fcommit(repo, {"README": "x\n"}, "docs only")
+    _fg(repo, "tag", "2026.12.6")  # later CalVer, no new backend: not required
+    written, said = rel.fleet_bump(repo, "0.18.2")
+    assert rel.SERVER_COMPAT in written
+    assert 'RELEASED_WITH = "2026.12.5"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+def test_fleet_bump_with_no_backend_change_keeps_released_with(tmp_path):
+    repo = _fleet_repo(tmp_path, released_with="2026.12.1")
+    _fcommit(repo, {"fleet/src/gbfleet/x.py": "x = 1\n"}, "fleet only")
+    _, said = rel.fleet_bump(repo, "0.18.2")
+    assert 'RELEASED_WITH = "2026.12.1"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert "unchanged" in said
+
+
+def test_fleet_bump_refuses_while_the_backend_change_is_in_no_calver(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    _fcommit(repo, {"backend/app/x.py": "y = 2\n"}, "unpublished backend")
+    rc = rel.cmd_fleet_bump(repo, "0.18.2", ref="HEAD")
+    assert rc == 1
+    assert "no published CalVer contains" in capsys.readouterr().err
+    assert 'version = "0.18.1"' in (repo / "fleet/pyproject.toml").read_text()
+
+
+def test_check_fleet_tag_refuses_a_stale_released_with_naming_both_versions(tmp_path):
+    repo = _fleet_repo(tmp_path, released_with="2026.12.1")
+    _ship_backend_in(repo, "2026.12.4")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok
+    assert "RELEASED_WITH is 2026.12.1, older than 2026.12.4" in msg
+    assert "fleet-bump 0.18.2" in msg
+
+
+def test_check_fleet_tag_passes_a_current_released_with(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": _COMPAT.format(v="2026.12.4")},
+             "Bump fleet")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+    assert "RELEASED_WITH 2026.12.4" in msg
+
+
+def test_check_fleet_tag_refuses_an_unreadable_released_with(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": "RELEASED_WITH = SOMETHING\n"}, "x")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "no readable RELEASED_WITH" in msg
+
+
+def test_this_repos_released_with_is_readable_by_the_release_script():
+    text = (REPO / rel.SERVER_COMPAT).read_text()
+    m = rel._RELEASED_WITH_RE.search(text)
+    assert m and rel.parse_calver(m.group(2)), "fleet-bump could not stamp RELEASED_WITH"
+    assert rel._FLEET_LOCK_VER_RE.search((REPO / rel.FLEET_LOCK).read_text())
