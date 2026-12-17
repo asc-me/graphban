@@ -21,9 +21,11 @@ from app.errors import AppError
 from app.services.harness import CAPABILITY_LEAVES, FAMILIES, AttemptRefused
 
 #: P98 §5. `never_registered` and `harness_error` are plumbing: counted, never scored.
+#: `vendor_refused` is the same for the score (the model was never measured) and a
+#: different outcome, so a 403 is not stored as a harness failure (GRPH-2629).
 OUTCOMES = ("never_registered", "no_branch", "check_red", "check_green", "timed_out",
-            "harness_error", "bounce", "sign_off")
-PLUMBING = ("never_registered", "harness_error")
+            "harness_error", "bounce", "sign_off", "vendor_refused")
+PLUMBING = ("never_registered", "harness_error", "vendor_refused")
 MAX_TASKS = 200
 #: The column widths in `bench_runs` / `bench_baselines`: a longer value is refused by name
 #: rather than reaching Postgres as a truncation error.

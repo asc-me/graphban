@@ -2500,15 +2500,7 @@ def _bench_run(args: argparse.Namespace) -> int:
                                           project_id=run["project_id"]),
         start=start, cut=cut, limits=limits, stop=stop, reap=reap, wave=wave, repo_for=repo_for,
         binary_version=getattr(factory, "binary_version", "") or "")
-    for r in posted.get("results", []):
-        print(f"{r.task_id}: {r.outcome}" + (f" ({r.detail})" if r.detail else ""))
-    results = posted.get("results", [])
-    print(f"posted {len(results)} outcome(s) for {args.adapter}")
-    if results and all(r.outcome in ("harness_error", "never_registered") for r in results):
-        print("gbfleet bench run: every task came back as plumbing (harness_error or "
-              "never_registered); this run measured nothing", file=sys.stderr)
-        return 1
-    return 0
+    return run_mod.finish_bench(posted.get("results", []), adapter=args.adapter)
 
 
 def _bench_compare(args: argparse.Namespace) -> int:

@@ -558,6 +558,84 @@ def context_full(adapter: str, stdout: str, stderr: str = "") -> str:
     return said.strip() if isinstance(said, str) else ""
 
 
+_API_ERROR = "[API Error:"
+
+
+def _api_error_line(value) -> str:
+    """The first line of `value` when that line is a vendor API error, else ""."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    line = value.strip().splitlines()[0].strip()
+    return line if line.startswith(_API_ERROR) else ""
+
+
+def _event_api_error(event) -> str:
+    """An assistant text or `result` on one stream event that starts `[API Error:`."""
+    if not isinstance(event, dict):
+        return ""
+    said = _api_error_line(event.get("result"))
+    if said:
+        return said
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else message
+    if isinstance(content, str):
+        return _api_error_line(content)
+    if isinstance(content, list):
+        for part in content:
+            text = part.get("text") if isinstance(part, dict) else part
+            said = _api_error_line(text)
+            if said:
+                return said
+    return ""
+
+
+def vendor_api_error(stdout: str) -> str:
+    """The vendor's `[API Error:` line from a child's stdout, or "".
+
+    qwen-code prints this and exits 0 (GRPH-2629). Two layouts, both measured: `-o json`
+    is one JSON array of events, and stream-json is one event per line. The line is an
+    assistant text or a `result` that starts `[API Error:`. A bare line of that shape
+    (what `qwen -p` printed when the account lost model access) counts too.
+
+    Stderr is not consulted. This vendor's stderr is the headless `--yolo` warning, and
+    reading it is how a 403 was reported as that warning.
+    """
+    import json as _json
+
+    text = stdout or ""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("["):
+        try:
+            events = _json.loads(stripped)
+        except ValueError:
+            events = None
+        if isinstance(events, list):
+            for event in events:
+                said = _event_api_error(event)
+                if said:
+                    return said
+            return ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        said = _api_error_line(line)
+        if said:
+            return said
+        if not line.startswith("{"):
+            continue
+        try:
+            event = _json.loads(line)
+        except ValueError:
+            continue
+        said = _event_api_error(event)
+        if said:
+            return said
+    return ""
+
+
 def result_record(stdout: str) -> dict | None:
     """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
 
@@ -946,4 +1024,5 @@ __all__ = [
     "resume_launch",
     "context_full",
     "result_record", "result_record_span", "same_model", "usage_facts",
+    "vendor_api_error",
 ]
