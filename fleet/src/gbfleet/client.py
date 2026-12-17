@@ -619,13 +619,18 @@ class Graphban:
 
     def post_drain_host(self, *, agent_id: str, drain: str, host: str,
                         capacity: int | None, adapters: list[str], seats: int,
-                        keep: list[dict], timeout: float = 10.0) -> dict:
+                        keep: list[dict], reservation_waits: dict | None = None,
+                        timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
+        `reservation_waits` is this host's measurement (GRPH-2612). Omitted when this process
+        has not looked, so an older post does not wipe a summary already stored.
         Raises ObservationRefused when it did not land."""
         payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
                    "adapters": list(adapters), "seats": seats, "keep": list(keep),
                    "project_id": self.project_id or None}
+        if reservation_waits is not None:
+            payload["reservation_waits"] = reservation_waits
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")

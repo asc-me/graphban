@@ -17,6 +17,7 @@ import { projectPath, settingsPath } from "@/lib/routes";
 import { FleetPageTabs } from "./FleetPageTabs";
 import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
 import { WAVE_ROLES } from "./wave";
+import { ReservationWaits } from "./reservationWaits";
 import { WatchersPanel } from "./WatchersPanel";
 import type { FleetAgent } from "@/lib/types";
 import { formatCount } from "@/lib/format";
@@ -1405,6 +1406,8 @@ export function FleetView() {
             </div>
           )}
         </Section>
+
+        <ReservationWaits drains={data?.drains} />
           </>
         )}
        </div>

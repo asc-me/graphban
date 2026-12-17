@@ -235,6 +235,9 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
         "lease_seconds_set": drain.lease_seconds,
         "hosts": hosts_payload(drain),
         "leases": leases_payload(drain),
+        # GRPH-2612. Always present. Null on the row is "not measured", which is not
+        # "nothing waited" — that reading is a measured summary whose lists are empty.
+        "reservation_waits": merge_reservation_waits(drain.reservation_waits),
     }
 
 
@@ -895,9 +898,121 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     return {"drain": drain.name, "held": True, "blocked": blocked, "held_by": []}
 
 
+_WAIT_ITEMS = 100
+_WAIT_PATHS = 40
+
+
+def merge_reservation_waits(stored) -> dict:
+    """One summary from every host that has measured. An absent column is not measured.
+
+    One host's `measured: true` makes the merge measured. Totals and path counts add
+    across those hosts. A host that has not measured does not contribute a zero.
+    """
+    if not isinstance(stored, dict):
+        return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+    by_host = stored.get("by_host")
+    if not isinstance(by_host, dict) or not by_host:
+        return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+    total = 0.0
+    items: list[dict] = []
+    path_acc: dict[str, dict] = {}
+    any_measured = False
+    for summary in by_host.values():
+        if not isinstance(summary, dict) or summary.get("measured") is not True:
+            continue
+        any_measured = True
+        seconds = summary.get("total_seconds")
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            total += float(seconds)
+        for row in summary.get("items") or []:
+            if isinstance(row, dict) and row.get("item"):
+                items.append(dict(row))
+        for row in summary.get("paths") or []:
+            if not isinstance(row, dict):
+                continue
+            path = row.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            bucket = path_acc.setdefault(path, {"waits": 0, "seconds": 0.0})
+            waits = row.get("waits")
+            took = row.get("seconds")
+            if isinstance(waits, int) and not isinstance(waits, bool):
+                bucket["waits"] += waits
+            if isinstance(took, (int, float)) and not isinstance(took, bool):
+                bucket["seconds"] += float(took)
+    if not any_measured:
+        return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+    paths = [{"path": path, "waits": bucket["waits"], "seconds": round(bucket["seconds"], 3)}
+             for path, bucket in path_acc.items()]
+    paths.sort(key=lambda row: (-row["waits"], -row["seconds"], row["path"]))
+    return {
+        "measured": True,
+        "total_seconds": round(total, 3),
+        "items": items[:_WAIT_ITEMS],
+        "paths": paths[:_WAIT_PATHS],
+    }
+
+
+def _sanitize_reservation_waits(raw) -> tuple[dict | None, str | None]:
+    """The slice to store, or `(None, note)` when this post must not touch the stored summary.
+
+    A bad shape does not fail the host declaration and does not wipe a summary already
+    stored. A measurement that cannot be read is not a measurement of zero.
+    """
+    if not isinstance(raw, dict) or not isinstance(raw.get("measured"), bool):
+        return None, ("reservation waits were not a measured summary, so this post left "
+                      "the stored waits as they were")
+    items: list[dict] = []
+    for row in raw.get("items") or []:
+        if len(items) >= _WAIT_ITEMS:
+            break
+        if not isinstance(row, dict):
+            continue
+        item = str(row.get("item") or "").strip()
+        seconds = row.get("seconds")
+        if not item or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            continue
+        items.append({
+            "item": item[:64],
+            "seconds": round(float(seconds), 3),
+            "holder": str(row.get("holder") or "")[:200],
+            "reserved": str(row.get("reserved") or "")[:500],
+            "seated": bool(row.get("seated")),
+        })
+    paths: list[dict] = []
+    for row in raw.get("paths") or []:
+        if len(paths) >= _WAIT_PATHS:
+            break
+        if not isinstance(row, dict):
+            continue
+        path = str(row.get("path") or "").strip()
+        waits = row.get("waits")
+        seconds = row.get("seconds")
+        if not path or isinstance(waits, bool) or not isinstance(waits, int):
+            continue
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            continue
+        paths.append({"path": path[:500], "waits": waits, "seconds": round(float(seconds), 3)})
+    if raw["measured"] is False:
+        total = None
+    else:
+        stated = raw.get("total_seconds")
+        if isinstance(stated, (int, float)) and not isinstance(stated, bool):
+            total = round(float(stated), 3)
+        else:
+            total = round(sum(row["seconds"] for row in items), 3)
+    return {
+        "measured": raw["measured"],
+        "total_seconds": total,
+        "items": items,
+        "paths": paths,
+    }, None
+
+
 def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
                  capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
-                 keep: Iterable[dict] = (), now: datetime | None = None) -> dict:
+                 keep: Iterable[dict] = (), reservation_waits=None,
+                 now: datetime | None = None) -> dict:
     """One host's cycle on its drain: what it offers, and the leases it still builds.
 
     Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
@@ -929,6 +1044,17 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     row.adapters = names
     row.seats = seats
     row.seen_at = now
+    # GRPH-2612. Omitted means "this post did not measure", which must not clear a
+    # summary already stored. A bad shape is the same: the lease still renews.
+    waits_note = None
+    if reservation_waits is not None:
+        stored, waits_note = _sanitize_reservation_waits(reservation_waits)
+        if stored is not None:
+            current = dict(drain.reservation_waits or {})
+            by_host = dict(current.get("by_host") or {})
+            by_host[name] = stored
+            # A new dict, so SQLAlchemy writes the JSON column instead of missing the mutation.
+            drain.reservation_waits = {"by_host": by_host}
     by_key: dict[str, dict] = {}
     for entry in keep or ():
         if isinstance(entry, dict) and str(entry.get("item") or "").strip():
@@ -964,7 +1090,10 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                           DrainLease.agent_id == agent_id)
                    .execution_options(synchronize_session=False))
     db.commit()
-    return {"drain": drain.name, "drain_id": drain.id, "host": name,
-            "lease_seconds": lease_seconds_for(drain), "renewed": sorted(renewed),
-            "released": sorted(released), "lost": sorted(lost),
-            "expires_at": expires.isoformat()}
+    reply = {"drain": drain.name, "drain_id": drain.id, "host": name,
+             "lease_seconds": lease_seconds_for(drain), "renewed": sorted(renewed),
+             "released": sorted(released), "lost": sorted(lost),
+             "expires_at": expires.isoformat()}
+    if waits_note:
+        reply["reservation_waits_unrecorded"] = waits_note
+    return reply

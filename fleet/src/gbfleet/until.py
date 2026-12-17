@@ -87,7 +87,7 @@ from .until_notices import (
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
-    notify_no_progress, stage_timings_path, time_stages,
+    notify_no_progress, stage_timings_path, reservation_waits_path, time_stages,
     _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
@@ -146,6 +146,7 @@ from .until_delegate import (
     _refusal_label, _unavailable_reason, _remember_refused, _forget_refused, _note_refused,
     _room_refusal, _cap_children, RESPAWN_CEILING, _children_counted, _roster_read_failed,
     _wanted_workers, _drain_bound, _drain_spend, _spend_gate, _ceilinged, _scope_of,
+    _reservation_waits, reservation_summary,
     _spend_cap_reached, _spend_cap_final, _bound_sentence, _take_seat, _mint, _is_config,
     _fresh_holdings, _same_path_key, _agent_for_child, _in_claim_window, _child_currently_holds,
     _roster_agents, _idle_blocked, _any_holdings,
@@ -417,6 +418,10 @@ def run(
             report.drain_reads = view.reads
             report.scopes_left = list(view.watch.left)
             report.drain_spend = view.spend.summary()
+        # GRPH-2612. Every exit of run() comes through here. Freeze the snapshot so a
+        # later recorder change does not rewrite a summary that already printed.
+        if report.reservation_waits is None:
+            report.reservation_waits = _reservation_waits.summary()
         return report
 
     from . import observe
@@ -597,6 +602,10 @@ def run(
                 float(svc["every"]) if svc else None)
             loop_minted = minted
             stages_path = stage_timings_path(repo, state, scope=drain or line or prd or "")
+            # Beside the stage record, and not before the loop: a run that exits on config
+            # never writes a wait file, and a missing file starts the recorder clean.
+            _reservation_waits.bind(reservation_waits_path(
+                repo, state, scope=drain or line or prd or ""))
             #: Stage timings of the cycles a hold ran before the last one (GRPH-2457).
             held_stages: dict = {"items": {}, "completed": []}
             #: One cycle is one pass. The wave's facts are cumulative over the process, so
