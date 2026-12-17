@@ -21,6 +21,7 @@ import pytest
 from gbfleet import scheduler as sched
 from gbfleet import service, until
 from gbfleet.client import ALLOWED_TOOLS, Graphban, ServerUnreachable, ToolFailed
+from gbfleet.server_compat import RELEASED_WITH
 from gbfleet.supervisor import Limits, Merger, Wave
 from gbfleet.until import ConfigError, DrainView, PLANNER_TOOLS, Report, run
 
@@ -201,7 +202,7 @@ def _drain_clients(workspace: Path, board: Board, **kw):
             if body.get("method") == "initialize":
                 return httpx.Response(200, json={
                     "jsonrpc": "2.0", "id": body.get("id"),
-                    "result": {"serverInfo": {"name": "graphban", "version": "2026.12.49"}},
+                    "result": {"serverInfo": {"name": "graphban", "version": RELEASED_WITH}},
                 })
             if body.get("method") != "tools/call":
                 return inner(request)
@@ -487,7 +488,7 @@ def test_an_idle_drain_records_each_finished_cycle(git_repo, tmp_path, scripts, 
     assert all(post["stalled"] is False for post in board.cycle_posts)
     assert all(post["channel"] == "beta" for post in board.cycle_posts)
     assert all(post["drain"] == "main" for post in board.cycle_posts)
-    assert all(post["box_version"] == "2026.12.49" for post in board.cycle_posts)
+    assert all(post["box_version"] == RELEASED_WITH for post in board.cycle_posts)
     assert all("fleet_version" in post for post in board.cycle_posts)
 
 
