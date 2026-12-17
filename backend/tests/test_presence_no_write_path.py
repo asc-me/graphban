@@ -90,10 +90,12 @@ def test_the_one_writer_lives_inside_claim_cluster():
             for sub in ast.walk(node)
         )
     )
-    assert callers == ["_claim_bound_seat", "claim_cluster"], (
-        f"reserve_areas is reached from {callers}. Only a function that has just CLAIMED the "
-        "item may reserve its areas — a reservation nobody claimed renders presence no lease "
-        "governs (PRD-20 §1.3; PRD-36 D3 is the one sanctioned addition)."
+    assert callers == ["_claim_bound_seat", "apply_reservation_shrink", "claim_cluster"], (
+        f"reserve_areas is reached from {callers}. A reservation is written when a function "
+        "has just CLAIMED the item, or when a shrink copies that claim's own lease onto the "
+        "areas the push still occupies (GRPH-2611). Anything else is a reservation nobody "
+        "claimed, and the graph would render presence no lease governs "
+        "(PRD-20 §1.3; PRD-36 D3)."
     )
 
 

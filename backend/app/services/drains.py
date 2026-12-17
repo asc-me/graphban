@@ -23,6 +23,8 @@ limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
 """
 from __future__ import annotations
 
+import re
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
@@ -704,6 +706,7 @@ def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
         seen = _aware(row.seen_at)
         out.append({
             "host": row.host,
+            "host_id": row.host_id,
             "agent_id": row.agent_id,
             "capacity": row.capacity,
             "adapters": list(row.adapters or []),
@@ -895,9 +898,95 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     return {"drain": drain.name, "held": True, "blocked": blocked, "held_by": []}
 
 
+#: 16 hex chars is 64 bits, the floor a declared host id must clear (GRPH-2596). Longer
+#: hex is the same kind of id. Anything else is refused rather than stored: a short token
+#: would make the collision check look strict while two hosts could still share it.
+_HOST_ID = re.compile(r"^[0-9a-f]{16,128}$")
+
+
+def _host_id_token(host_id: str | None) -> str:
+    """The declared id, or '' when the caller sent none (an older client, not a collision)."""
+    token = (host_id or "").strip().lower()
+    if not token:
+        return ""
+    if _HOST_ID.fullmatch(token) is None:
+        raise DrainRefused(
+            "host id must be at least 64 bits of hex from the host's random source")
+    return token
+
+
+def _host_proof_token(host_proof: str | None) -> str:
+    """The restart secret, or '' when the caller sent none. A present value that is not
+    hex is a broken client, not a missing secret."""
+    token = (host_proof or "").strip().lower()
+    if not token:
+        return ""
+    if _HOST_ID.fullmatch(token) is None:
+        raise DrainRefused("host proof must be at least 64 bits of hex")
+    return token
+
+
+def _proof_matches(have: str | None, sent: str) -> bool:
+    if not sent or not have or len(have) != len(sent):
+        return False
+    return secrets.compare_digest(have, sent)
+
+
+def _issue_proof() -> str:
+    """128 bits. Rotated on every accepted declaration, so a copied file goes stale."""
+    return secrets.token_hex(16)
+
+
+def _row_live(row: DrainHost, drain: Drain, now: datetime) -> bool:
+    """The same clock `hosts_payload` uses: a declaration inside the lease window is live."""
+    seen = _aware(row.seen_at)
+    return seen is not None and seen + timedelta(seconds=lease_seconds_for(drain)) > now
+
+
+def _prior_reclaimable(row: DrainHost, drain: Drain, now: datetime) -> bool:
+    """The displaced agent can still be live: its seen_at at displacement plus the lease window.
+
+    A missing `prior_seen_at` is not a reclaim. Keeping it would hand the old proof back
+    with no clock, which reads as a right that never ages out."""
+    seen = _aware(row.prior_seen_at)
+    return (row.prior_agent_id is not None and seen is not None
+            and seen + timedelta(seconds=lease_seconds_for(drain)) > now)
+
+
+def _clear_prior(row: DrainHost) -> None:
+    row.prior_agent_id = None
+    row.prior_proof = None
+    row.prior_seen_at = None
+
+
+def _host_id_row(db: Session, drain_id: str, token: str) -> DrainHost | None:
+    return db.scalar(select(DrainHost).where(DrainHost.drain_id == drain_id,
+                                             DrainHost.host_id == token))
+
+
+def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
+                 reason: str | None = None, renewed: list[str] | None = None,
+                 released: list[str] | None = None, lost: list[str] | None = None,
+                 expires: datetime | None = None, host_proof: str | None = None) -> dict:
+    out = {"drain": drain.name, "drain_id": drain.id, "host": name,
+           "host_id": token or None, "accepted": accepted,
+           "lease_seconds": lease_seconds_for(drain),
+           "renewed": sorted(renewed or []), "released": sorted(released or []),
+           "lost": sorted(lost or []),
+           "expires_at": expires.isoformat() if expires else None}
+    # Only an accepted declaration learns the next secret. A refusal that carried it
+    # would hand a colliding host the means to take the id.
+    if accepted and host_proof:
+        out["host_proof"] = host_proof
+    if reason:
+        out["reason"] = reason
+    return out
+
+
 def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
                  capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
-                 keep: Iterable[dict] = (), now: datetime | None = None) -> dict:
+                 keep: Iterable[dict] = (), host_id: str | None = None,
+                 host_proof: str | None = None, now: datetime | None = None) -> dict:
     """One host's cycle on its drain: what it offers, and the leases it still builds.
 
     Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
@@ -906,6 +995,23 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     this agent holds on the drain: a cluster whose seat is gone is free again on this cycle,
     not after a timeout. A kept item that is no longer this agent's (it lapsed and another host
     took it) is answered in `lost`, so the host can say its seat now races nobody's lease.
+
+    `host_id` (GRPH-2596) is the id the host saved. A live row already holding that id for a
+    different agent is refused and nothing is written: the first declarer keeps the id and
+    its leases. The same agent declaring it again is accepted, and so is a row whose
+    declaration has lapsed. Two callers inserting one new id are settled by the unique
+    column: the insert that loses is the same refusal, not an error. A call that sends no
+    id is an older client and is still one row per hostname.
+
+    `host_proof` is the secret the last accepted declaration of this id returned. A restart
+    registers a new agent while the old row is still live; presenting the current secret
+    keeps the id and rotates it. A clone that copied the files presents the same secret, so
+    the displaced agent is remembered, with the `seen_at` it had then, and takes the id back
+    for as long as that agent could still be live (that time plus the lease window). The
+    new holder's own renewals do not drop the right: a clone declares again whenever its
+    leases change, and the live original must still be able to reclaim. Once the window
+    passes, the right is gone and a dead restart's agent cannot take the id. A secret the
+    holder has already rotated past, presented by anyone else, is refused outright.
     """
     now = now or datetime.now(timezone.utc)
     drain = _lease_drain(db, project_id, drain_ref)
@@ -917,18 +1023,100 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
         raise DrainRefused("capacity must be a whole number of seats, or null")
     if isinstance(seats, bool) or not isinstance(seats, int) or seats < 0:
         raise DrainRefused("seats must be a whole number")
+    token = _host_id_token(host_id)
+    proof = _host_proof_token(host_proof) if token else ""
     names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
-    row = db.scalar(select(DrainHost).where(DrainHost.drain_id == drain.id,
-                                            DrainHost.host == name))
-    if row is None:
-        row = DrainHost(id=f"dhs_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
-                        agent_id=agent_id)
-        db.add(row)
-    row.agent_id = agent_id
+    if token:
+        row = _host_id_row(db, drain.id, token)
+        # Set when this call is the restart, or the displaced agent taking the id back.
+        # Those paths rotate the secret themselves. A same-agent renewal also rotates,
+        # and keeps a displaced agent's reclaim until that agent's window has passed.
+        succeeded = False
+        if row is not None and row.agent_id != agent_id and _row_live(row, drain, now):
+            if _proof_matches(row.host_proof, proof):
+                # Same machine, new agent — or a clone holding the current secret. The
+                # old agent can reclaim with the secret it holds until its own window
+                # ends. Remember its seen_at before this call overwrites the row's.
+                row.prior_agent_id = row.agent_id
+                row.prior_proof = row.host_proof
+                row.prior_seen_at = _aware(row.seen_at)
+                row.host_proof = _issue_proof()
+                succeeded = True
+            elif (row.prior_agent_id == agent_id
+                  and _proof_matches(row.prior_proof, proof)
+                  and _prior_reclaimable(row, drain, now)):
+                # The agent a copied secret displaced is still inside its window. It
+                # keeps the id; the copy is not given a reclaim of its own.
+                _clear_prior(row)
+                row.host_proof = _issue_proof()
+                succeeded = True
+            else:
+                # Refused before any write. The holder keeps its row and its leases, and
+                # this caller has nothing under the id to release — it declares before
+                # it leases. An expired prior matches this refusal too: the window, not
+                # a later renewal, is what ends the right.
+                return _declaration(
+                    drain, name, token, accepted=False,
+                    reason=f"host id {token} is already declared by a live host")
+        if row is None:
+            # An older row for this hostname that never carried an id. Stamp the id onto
+            # it when it is this agent, or when it has stopped declaring. A different
+            # live host on that hostname keeps its row; this id gets a new one.
+            legacy = db.scalar(select(DrainHost).where(
+                DrainHost.drain_id == drain.id, DrainHost.host == name,
+                DrainHost.host_id.is_(None)))
+            if legacy is not None and (legacy.agent_id == agent_id
+                                       or not _row_live(legacy, drain, now)):
+                row = legacy
+        if row is None:
+            row = DrainHost(id=f"dhs_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
+                            host_id=token, agent_id=agent_id, host_proof=_issue_proof())
+            db.add(row)
+        elif not succeeded:
+            # Same agent renewing, or a lapsed row taken by whoever asks. The current
+            # secret rotates either way, so a file copied before this declaration does
+            # not match it. A renewal does not drop the displaced agent's reclaim: that
+            # lasts until prior_seen_at plus the lease window. A different agent taking
+            # a lapsed row starts clean.
+            if row.agent_id != agent_id or not _prior_reclaimable(row, drain, now):
+                _clear_prior(row)
+            row.host_proof = _issue_proof()
+        row.host = name
+        row.host_id = token
+        row.agent_id = agent_id
+    else:
+        # An older client sends no id. Its row is the one for this hostname that
+        # also has none. A hostname shared by hosts that did declare ids is not
+        # this row: picking one of them would overwrite somebody else's agent.
+        # limit(1) so two NULL rows (NULL does not collide with NULL) are not a
+        # MultipleResultsFound that reads as a crash.
+        row = db.scalars(select(DrainHost).where(
+            DrainHost.drain_id == drain.id, DrainHost.host == name,
+            DrainHost.host_id.is_(None)).limit(1)).first()
+        if row is None:
+            row = DrainHost(id=f"dhs_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
+                            agent_id=agent_id)
+            db.add(row)
+        row.agent_id = agent_id
     row.capacity = capacity
     row.adapters = names
     row.seats = seats
     row.seen_at = now
+    # Captured before flush: a unique-constraint rollback expires `drain`, and the
+    # refusal must still be able to name the drain without reading it back.
+    label, drain_id, window_seconds = drain.name, drain.id, lease_seconds_for(drain)
+    issued_proof = row.host_proof if token else None
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if not token:
+            raise
+        # The read above missed a row the other declaration inserted first.
+        return {"drain": label, "drain_id": drain_id, "host": name, "host_id": token,
+                "accepted": False, "lease_seconds": window_seconds, "renewed": [],
+                "released": [], "lost": [], "expires_at": None,
+                "reason": f"host id {token} is already declared by a live host"}
     by_key: dict[str, dict] = {}
     for entry in keep or ():
         if isinstance(entry, dict) and str(entry.get("item") or "").strip():
@@ -964,7 +1152,6 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                           DrainLease.agent_id == agent_id)
                    .execution_options(synchronize_session=False))
     db.commit()
-    return {"drain": drain.name, "drain_id": drain.id, "host": name,
-            "lease_seconds": lease_seconds_for(drain), "renewed": sorted(renewed),
-            "released": sorted(released), "lost": sorted(lost),
-            "expires_at": expires.isoformat()}
+    return _declaration(drain, name, token, accepted=True, renewed=renewed,
+                        released=released, lost=lost, expires=expires,
+                        host_proof=issued_proof)

@@ -6464,6 +6464,167 @@ def holds_reservation(db: Session, *, agent_id: str, item_id: str) -> bool:
     ).first() is not None
 
 
+def reservation_covers(area: str, path: str) -> bool:
+    """Does reserved `area` name `path`? A glob, a directory, and `file::name` all count.
+
+    This is "did the diff touch the reserved area", not "would clustering collide".
+    A test-folder glob does not collide with the test file under it (GRPH-1399) and
+    still covers that file: the diff changed it, so the reservation stays.
+    """
+    import fnmatch
+
+    raw = (area or "").strip().rstrip("/")
+    file = (path or "").strip()
+    if not raw or not file:
+        return False
+    if "::" in raw and not any(c in raw for c in "*?["):
+        raw = raw.split("::", 1)[0].rstrip("/")
+    if any(c in raw for c in "*?["):
+        return fnmatch.fnmatch(file, raw)
+    return file == raw or file.startswith(raw + "/")
+
+
+def _symbols_for_file(path: str, hunks: list, spans: list) -> list[str] | None:
+    """The symbols that contain every hunk, or None when a line is unknown.
+
+    None keeps the whole file. A deletion (end below start), a hunk in a gap, a
+    hunk that crosses two symbols, or a map with no spans is unknown (GRPH-2611).
+    """
+    if not hunks or not spans:
+        return None
+    names: list[str] = []
+    for pair in hunks:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return None
+        try:
+            start, end = int(pair[0]), int(pair[1])
+        except (TypeError, ValueError):
+            return None
+        if end < start:
+            return None
+        hit = [s for s in spans
+               if isinstance(s, dict)
+               and isinstance(s.get("start"), int) and isinstance(s.get("end"), int)
+               and s["start"] <= start and end <= s["end"] and s.get("name")]
+        if len(hit) != 1:
+            return None
+        sym = f"{path}::{hit[0]['name']}"
+        if sym not in names:
+            names.append(sym)
+    return names or None
+
+
+def symbol_line_spans(db: Session, project_id: str | None, files: list[str]) -> dict:
+    """Line spans the code map knows for `files`.
+
+    `CodeNode` stores the symbol as `file::name` and no line range, so this is
+    empty and every changed line is unknown: a touched file stays reserved whole
+    (GRPH-2611). The caller still asks, so a map that later carries spans narrows
+    without a second shrink.
+    """
+    if not project_id or not files:
+        return {}
+    return {}
+
+
+def _symbol_area(area: str) -> bool:
+    """A concrete `file::name`, not a glob that happens to contain a colon."""
+    return "::" in (area or "") and not any(c in area for c in "*?[")
+
+
+def kept_areas(reserved: list[str], files: list[str], hunks: dict | None,
+               spans: dict | None, *, holds=None) -> list[str]:
+    """Reservation areas the diff still occupies.
+
+    An area that covers no changed file is dropped, glob and directory included:
+    a push that edited one file under `pkg/*` stops reserving the rest of `pkg`.
+    A changed file stays the whole file unless every hunk sits inside one known
+    symbol AND that symbol still collides with the file. A symbol that does not
+    collide would free the file it was meant to narrow, so the file stays.
+    A `file::name` reservation is released only when the map places every hunk
+    in some other symbol (GRPH-2611).
+    """
+    holds = holds or (lambda sym, area: bool(areas_collide([sym], [area])))
+    changed = [f.strip() for f in (files or []) if isinstance(f, str) and f.strip()]
+    ranges = hunks or {}
+    known = spans or {}
+    out: list[str] = []
+
+    def add(area: str) -> None:
+        if area and area not in out:
+            out.append(area)
+
+    for area in reserved or []:
+        if not area:
+            continue
+        covered = [f for f in changed if reservation_covers(area, f)]
+        if not covered:
+            continue
+        if _symbol_area(area):
+            file = area.split("::", 1)[0]
+            placed = _symbols_for_file(file, ranges.get(file) or [], known.get(file) or [])
+            # Unknown lines keep the symbol. Placed lines release it only when
+            # none of them are this symbol — the file reservation, if there is
+            # one, is what requirement 8 refuses to free.
+            if placed is None or area in placed:
+                add(area)
+            continue
+        for file in covered:
+            placed = _symbols_for_file(file, ranges.get(file) or [], known.get(file) or [])
+            if placed and all(holds(sym, file) for sym in placed):
+                for sym in placed:
+                    add(sym)
+            else:
+                add(file)
+    return out
+
+
+def apply_reservation_shrink(db: Session, item: Item, diff: dict) -> dict:
+    """Release this item's reservations the diff did not touch. The claim stays.
+
+    Touchpoints are not written: a predicted path the diff missed stops reserving
+    and stays declared for the PR gate (GRPH-2611). A narrowed area is a new row
+    under the lease the claim already holds — `reserve_areas`, the one constructor —
+    so the shrink does not mint a clock. Does not commit.
+    """
+    files = [f for f in (diff.get("files") or []) if isinstance(f, str)]
+    rows = list(db.scalars(
+        select(AreaReservation).where(AreaReservation.item_id == item.id)).all())
+    spans = symbol_line_spans(db, item.project_id, files)
+    kept = kept_areas([r.area for r in rows], files, diff.get("hunks") or {}, spans)
+    keep = set(kept)
+    present = {row.area for row in rows}
+    groups: dict[tuple, list[str]] = {}
+    for area in kept:
+        if area in present:
+            continue
+        file = area.split("::", 1)[0]
+        sources = [r for r in rows if reservation_covers(r.area, file)] or list(rows)
+        expiries = [r.expires_at for r in sources if r.expires_at is not None]
+        if not sources or not expiries or not sources[0].agent_id:
+            # No lease to copy. Keep the source rows rather than free a file the
+            # diff touched under a clock this shrink would have had to invent.
+            for source in sources:
+                keep.add(source.area)
+            continue
+        key = (sources[0].agent_id, min(expiries),
+               all(bool(r.predicted) for r in sources))
+        groups.setdefault(key, []).append(area)
+    released: list[str] = []
+    for row in rows:
+        if row.area in keep:
+            continue
+        released.append(row.area)
+        db.delete(row)
+    for (agent_id, expires_at, predicted), areas in groups.items():
+        reserve_areas(db, agent_id=agent_id, item_id=item.id, areas=areas,
+                      expires_at=expires_at, predicted=predicted)
+    written = [row.area for row in rows if row.area in keep]
+    for areas in groups.values():
+        written.extend(a for a in areas if a not in written)
+    return {"released": released, "kept": written}
+
+
 def release_reservations(db: Session, *, item_id: str | None = None,
                          agent_id: str | None = None) -> int:
     """Drop reservations when work ends. Called on sign_off / release / bounce.
@@ -8260,7 +8421,8 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
                        url: str | None = None, commit: str | None = None,
                        reason: str | None = None, agent_id: str | None = None,
                        seats: Sequence[str] | None = None, rule_id: str | None = None,
-                       outcome: str | None = None) -> dict:
+                       outcome: str | None = None,
+                       diff: dict | None = None) -> dict:
     """Record one supervisor fact on an item this credential's wave cut.
 
     `kind="seats"` writes nothing: it is the start-up check (`check_seats`, GRPH-1648),
@@ -8328,4 +8490,15 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     from app.services import gitops as gitops_svc
     gitops_svc.apply_observe_answer(db, item)
     gitops_svc.apply_already_evidence(item)
-    return {"item_id": item.key, "kind": kind, "recorded": True}
+    # GRPH-2611. Only a committed push whose diff was read. `diff is None` is an
+    # unreadable diff and leaves the reservation. `nothing` and `stranded` are not
+    # a push. The seat and the touchpoints are not touched.
+    shrink = None
+    if (kind == "build_outcome" and (outcome or "").strip() == "committed"
+            and isinstance(diff, dict)):
+        shrink = apply_reservation_shrink(db, item, diff)
+    result = {"item_id": item.key, "kind": kind, "recorded": True}
+    if shrink is not None:
+        result["reservations_released"] = shrink["released"]
+        result["reservations_kept"] = shrink["kept"]
+    return result
