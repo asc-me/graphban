@@ -4956,7 +4956,7 @@ def _section_acceptance(body: str, sections: list[str], bodies: dict[str, str]
 
 
 def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list[dict]:
-    """Clauses a rebaseline added under a section every open item still holds (GRPH-2573).
+    """Clauses a rebaseline added under a section an in-flight item still holds (GRPH-2573).
 
     An open item covers its section, so decompose proposes nothing for it (GRPH-2036)
     and the description keeps the acceptance the item was filed with. A rebaseline that
@@ -4965,20 +4965,25 @@ def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list
     empty result reads as "nothing to file": a planner leaves it unbuilt, and the drain
     rebuilds the held item against the old text.
 
-    Reported only when every open item on the section is on an intent hold — each
-    started against an older baseline. A clause that baseline already stated belongs to
-    the item, even when the description does not repeat it. A clause some standing
-    item's description carries is on an item. Anything else is unfiled. `items` names
-    the hold whose own section changed, so the planner can supersede or extend that
+    Reported when at least one open item on the section is on an intent hold —
+    started against an older baseline — and none was stamped against the governing
+    baseline. A clause that older baseline already stated belongs to the held item,
+    even when the description does not repeat it. A clause some standing item's
+    description carries is on an item. Anything else is unfiled. `items` names the
+    hold whose own section changed, so the planner can supersede or extend that
     item; when the hold is on the baseline but the section itself did not move, it
     names the held items anyway, because a clause with no item to extend is the same
     hole.
 
-    An open item with no hold still covers the section: it was filed against the
-    current baseline, or the body moved without a rebaseline. Done items are
-    GRPH-2036's follow-up proposal, not this list. A start baseline this process
-    cannot read covers the section — which clauses were added is then unknowable, and
-    reporting every current clause would invent unfiled work.
+    An item stamped against the current baseline still covers the section: it
+    started on this text and can be re-read (GRPH-2036). An item with no stamp does
+    not. Nothing recorded which baseline it targets, and reading that silence as
+    coverage hid every clause a rebaseline added (GRPH-2605): the build item was
+    `blocked` on the older baseline, and a decision item on the same section had
+    never been claimed, so the dry run came back empty. Done items are GRPH-2036's
+    follow-up proposal, not this list. A start baseline this process cannot read
+    covers the section — which clauses were added is then unknowable, and reporting
+    every current clause would invent unfiled work.
     """
     rows = list(db.scalars(select(Item).where(Item.prd_id == prd.id)).all())
     _fixes, rows = _split_blocking_fixes(db, rows)
@@ -4995,14 +5000,21 @@ def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list
         if not open_items:
             continue
         holds: list[tuple] = []
+        # A stamp with no hold means this item started on the governing baseline.
+        # No stamp means nothing was recorded: a decision item filed and never
+        # claimed (GRPH-2605). Only the first of those covers the section.
+        covers_current = False
         for it in open_items:
             hold = intent_hold(db, it)
-            if hold is None:
-                holds = []
+            if hold is not None and it.baseline_at_claim:
+                holds.append((it, hold))
+                continue
+            if it.baseline_at_claim:
+                covers_current = True
                 break
-            holds.append((it, hold))
-        if holds:
-            held[section] = holds
+        if covers_current or not holds:
+            continue
+        held[section] = holds
     if not held:
         return []
 
