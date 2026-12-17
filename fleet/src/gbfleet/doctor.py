@@ -34,7 +34,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, headroom, hostos
+from . import __version__, headroom, hostos, server_compat
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
 from .client import Graphban, ServerUnreachable
@@ -462,6 +462,76 @@ def check_project(report: Report, server: str, api_key: str | None, project: str
         report.add("project", PASS, f"{default} (the key's only project)")
 
 
+def _reinstall_remedy(box_channel: str = "") -> str:
+    """The byte-drift remedy. Stable (and an unread channel) keep the `@latest` command.
+
+    Beta names `--prerelease allow`. The stable spelling is what
+    `tests/test_installed_matches_checkout.py` and `docs/upgrading.md` pin; the beta
+    spelling still contains `graphban-fleet@latest`.
+    """
+    if box_channel == server_compat.CHANNEL_BETA:
+        cmd = server_compat.install_command(server_compat.CHANNEL_BETA)
+    else:
+        cmd = "uv tool install graphban-fleet@latest"
+    return (
+        f"{cmd}  (`uv tool upgrade` is a no-op on a pinned "
+        "install and says 'Nothing to upgrade', which reads as confirmation)"
+    )
+
+
+def check_release_channel(report: Report, server: str, api_key: str | None) -> str:
+    """GRPH-2625. Name the install command for the box's channel, and say when this
+    gbfleet is on a different one.
+
+    Advice, never a FAIL: FAIL would make `gban doctor`'s local half fail and would
+    read as a refusal to run. The command goes in the detail because a PASS hides
+    its remedy. Returns the box channel when it was read (`stable` or `beta`), else
+    "" so a caller does not treat "not read" as Stable.
+    """
+    name = "release channel"
+    if not server:
+        report.add(name, UNKNOWN, "no --server given")
+        return ""
+    if not api_key:
+        report.add(name, UNKNOWN, "no key to ask the box its channel with")
+        return ""
+    # A short deadline: this is one more handshake beside `check_server`, and a hung
+    # name must not turn `gbfleet doctor` into a 90s wait. The drain's own check uses
+    # the run's client and its longer deadline.
+    client = Graphban(base_url=server, api_key=api_key, timeout=2.0, deadline=2.0)
+    try:
+        verdict = server_compat.check(client)
+    finally:
+        client.close()
+    box = verdict.box_channel
+    fleet = verdict.fleet_channel
+    known = (server_compat.CHANNEL_STABLE, server_compat.CHANNEL_BETA)
+    if box in known and fleet in known:
+        command = server_compat.install_command(box)
+        if fleet == box:
+            detail = (f"this gbfleet is on {fleet} and this box is on {box}. "
+                      f"To follow the box: `{command}`")
+        else:
+            detail = (f"this gbfleet is on {fleet} and this box is on {box}. "
+                      "Channel alignment is advice; this drain still runs. "
+                      f"To follow the box: `{command}`")
+        report.add(name, PASS, detail)
+        return box
+    if box in known:
+        command = server_compat.install_command(box)
+        report.add(name, UNKNOWN,
+                   f"this gbfleet's version is not Stable or Beta, and this box is on {box}. "
+                   f"To follow the box: `{command}`")
+        return box
+    if fleet in known:
+        report.add(name, UNKNOWN,
+                   f"the box did not say which channel it is on; this gbfleet is on {fleet}")
+    else:
+        report.add(name, UNKNOWN,
+                   "neither this gbfleet's channel nor the box's channel was read")
+    return ""
+
+
 def check_server(report: Report, server: str, api_key: str | None) -> None:
     if not api_key:
         report.add("api key", FAIL, "$GBFLEET_API_KEY is not set",
@@ -704,6 +774,7 @@ def run(
                    "pass --adapter to check the vendor you intend to run")
     if server:
         check_server(report, server, api_key)
+    box_channel = check_release_channel(report, server, api_key)
     if server:
         check_project(report, server, api_key, project)
     else:
@@ -714,7 +785,7 @@ def run(
     check_gh_login(report)
     check_supervision_mode(report)
     check_service(report)
-    check_installed_matches_checkout(report, root)
+    check_installed_matches_checkout(report, root, box_channel)
     check_matrix(report, matrix_path, server=server, api_key=api_key, project=project)
     if surface:
         check_surface(
@@ -780,7 +851,8 @@ def _installed_is_wheel_copy(installed: Path) -> bool:
     return any(part in ("site-packages", "dist-packages") for part in installed.parts)
 
 
-def check_installed_matches_checkout(report: Report, repo: Path | str | None) -> None:
+def check_installed_matches_checkout(report: Report, repo: Path | str | None,
+                                     box_channel: str = "") -> None:
     """Is the gbfleet RUNNING here the gbfleet in the checkout it supervises? (GRPH-984)
 
     `--version` cannot answer this and reads as though it can. GRPH-974's commit instruction
@@ -859,8 +931,7 @@ def check_installed_matches_checkout(report: Report, repo: Path | str | None) ->
         "installed matches checkout", FAIL,
         f"the installed gbfleet ({__version__} at {installed}) DIFFERS from {checkout}; "
         f"both report {__version__}, so the version strings cannot say which is ahead",
-        "uv tool install graphban-fleet@latest  (`uv tool upgrade` is a no-op on a pinned "
-        "install and says 'Nothing to upgrade', which reads as confirmation)",
+        _reinstall_remedy(box_channel),
     )
 
 

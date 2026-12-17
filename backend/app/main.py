@@ -912,6 +912,10 @@ def health():
             s.execute(text("SELECT 1"))
     except Exception:  # noqa: BLE001 — health must never raise
         db_ok = False
+    # Local import, looked up at call time: `gban doctor` reads the channel here
+    # with no credential (GRPH-2625). Importing fleet at module level would cycle
+    # through the services this process loads while starting.
+    from app.services import fleet as fleet_svc
     return {
         "status": "ok" if db_ok else "degraded",
         "service": "graphban-api",
@@ -948,6 +952,10 @@ def health():
             "configured": upstream_svc.report_enabled(),
             "missing": upstream_svc.unconfigured_reason(),
         },
+        # GRPH-2625. The channel `gban` and gbfleet install for. Stable until the
+        # Updates setting stores a choice. A value other than stable or beta was
+        # not read — it is not the Stable default wearing an empty field.
+        "release_channel": fleet_svc.published_box_channel(),
     }
 
 

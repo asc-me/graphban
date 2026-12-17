@@ -119,6 +119,18 @@ def talk(msg: dict, path: str | None = None, *, timeout: float = _HELPER_TIMEOUT
         return {"ok": False, "error": type(e).__name__}
 
 
+def box_channel() -> str:
+    """The channel this box has chosen for `gban` and gbfleet to install (GRPH-2625).
+
+    Unset, which is every box until the Updates setting stores a choice (GRPH-2624),
+    is Stable. That is the product default, not an unread field: tools name the
+    Stable install command. GRPH-2624 replaces this body when the choice is stored.
+    A feed body is classified by `release_channel`; this function is the box's own
+    choice, and the two are not the same question.
+    """
+    return CHANNEL_STABLE
+
+
 def release_channel(body: dict) -> str:
     """`stable`, `beta`, or `unknown`. A missing `prerelease` flag is unknown, not Stable.
 
