@@ -315,6 +315,7 @@ def test_cli_children_and_roster_use_the_scratch_key_not_the_source_key(repo, tm
     clients: list = []
     seats: list = []
     slots: list = []
+    hosts: list = []
     source = KeyedServer(["avg-clean", "take-clean"], key="scratch-key")
     # Dashed ids sharing a last segment: keyed on that segment, both would log to `-clean`.
     source.get_suite = lambda project_id: {"version": 1, "tasks": [row(repo, "avg-clean"),
@@ -325,7 +326,8 @@ def test_cli_children_and_roster_use_the_scratch_key_not_the_source_key(repo, tm
         clients.append(c)
         return source if project_id == "p" else c
 
-    def tree_for(repo_, workspace, wave, name, base=None):
+    def tree_for(repo_, workspace, wave, name, base=None, host=""):
+        hosts.append(host)
         wt = tmp_path / f"wt-{name}"
         git(repo, "worktree", "add", "-q", "-b", f"bench-{name}", str(wt), base)
         return SimpleNamespace(path=wt, branch=f"bench-{name}", repo=repo, base=base)
@@ -353,6 +355,9 @@ def test_cli_children_and_roster_use_the_scratch_key_not_the_source_key(repo, tm
     # GRPH-1883: the log slot is the whole task id, never its last dash segment, so two
     # tasks ending in the same segment log to distinct directories.
     assert slots == ["avg-clean", "take-clean"]
+    # cut() passes the saved host id. A stub that only defaults host="" stays green if
+    # that keyword is dropped, and bench branches lose the host (GRPH-2595).
+    assert hosts and set(hosts) == {sup.saved_host_id()}
 
 
 # --- the template fixture (bounce of attempt 2) --------------------------------------------
@@ -372,8 +377,10 @@ def test_template_tasks_cut_and_check_in_the_fixture_repo_not_the_users(repo, tm
     source.get_suite = lambda project_id: {"version": 1, "tasks": [row(repo)]}
     cuts: dict = {}
     checks: dict = {}
+    hosts: list = []
 
-    def tree_for(repo_, workspace, wave, name, base=None):
+    def tree_for(repo_, workspace, wave, name, base=None, host=""):
+        hosts.append(host)
         cuts[name] = Path(repo_)
         wt = tmp_path / f"wt-{name}"
         git(repo_, "worktree", "add", "-q", "-b", f"bench-{name}", str(wt), base)
@@ -415,6 +422,7 @@ def test_template_tasks_cut_and_check_in_the_fixture_repo_not_the_users(repo, tm
     assert {k.replace(k.split("-")[1] + "-", "", 1): v for k, v in checks.items()} == {"bench-build-slugify": fx, "bench-t1": repo}
     outcomes = {o["task_id"]: o["outcome"] for o in source.posted["outcomes"]}
     assert outcomes["build-slugify"] == "check_green"
+    assert hosts and set(hosts) == {sup.saved_host_id()}
 
 
 def test_template_only_run_needs_no_user_repo(tmp_path, monkeypatch):
@@ -791,6 +799,7 @@ def test_cli_spawns_a_review_only_reviewer_and_reads_its_item(tmp_path, monkeypa
     }
     readers: list = []
     seats: list = []
+    hosts: list = []
 
     def graphban(server, key, project_id=None, **kw):
         if project_id == "p":
@@ -800,7 +809,8 @@ def test_cli_spawns_a_review_only_reviewer_and_reads_its_item(tmp_path, monkeypa
                             call=lambda tool, **a: (readers.append((tool, c.allowed)), items[a["id"]])[1])
         return c
 
-    def tree_for(repo_, workspace, wave, name, base=None):
+    def tree_for(repo_, workspace, wave, name, base=None, host=""):
+        hosts.append(host)
         wt = tmp_path / f"wt-{name}"
         git(repo_, "worktree", "add", "-q", "--detach", str(wt), base)
         return SimpleNamespace(path=wt, branch=f"bench-{name}", repo=repo_, base=base)
@@ -831,6 +841,7 @@ def test_cli_spawns_a_review_only_reviewer_and_reads_its_item(tmp_path, monkeypa
            for o in source.posted["outcomes"]}
     assert got == {"review-take_last-defect": ("bounce", "review", "bounce"),
                    "review-take_last-clean": ("sign_off", "review", "sign_off")}
+    assert hosts and set(hosts) == {sup.saved_host_id()}
 
 
 def test_relative_workspace_is_resolved_against_the_callers_cwd(tmp_path, monkeypatch):
