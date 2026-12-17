@@ -384,6 +384,42 @@ def test_a_pr_that_is_not_mergeable_yet_stays_watched(monkeypatch):
     assert gh.verbs().count("pr view") >= 2
 
 
+def test_blocked_while_a_check_runs_stays_done(monkeypatch):
+    """The caller. suite_green is already on the item and the required CI job is
+    still running, so the forge says BLOCKED. The item stays `done` and watched.
+
+    Sabotage: drop the `_checks_still_running` branch in `propose._merge` so
+    every BLOCKED is skipped. This bounces to `next` while the job is attesting.
+    """
+    _forge(monkeypatch, _Forge(draft=False, status="BLOCKED", checks=[{
+        "name": "CI", "status": "IN_PROGRESS", "conclusion": None,
+        "workflowName": "CI",
+    }]))
+    events = []
+    real = observe.emit
+    observe.emit = lambda event, **kw: events.append((event, kw))
+    try:
+        ledger = _Strict({"SA-417": _with_pr("SA-417")})
+        merger = Merger(REPO, ledger, enabled=True, agent_id="GRPH-PLANNER")
+        wave = Wave()
+        clock = {"t": 1000.0}
+        merger.tick(wave, now=lambda: clock["t"])
+        got = wave.merged["SA-417"]
+        assert not got.ok and not got.skipped and not got.final
+        assert got.reason.startswith("not mergeable yet:")
+        assert "BLOCKED" in got.reason
+        clock["t"] += 61
+        merger.tick(wave, now=lambda: clock["t"])
+    finally:
+        observe.emit = real
+
+    item = ledger.items["SA-417"]
+    assert item["status"] == "done", item["status"]
+    assert "SA-417" in merger.watching
+    assert ledger.wrote("bounce") == []
+    assert not any(kind == "merge_left_done" for kind, _kw in events)
+
+
 def test_branch_protection_leaves_done(monkeypatch):
     """A computed refusal, not the "not mergeable yet" hold. The item leaves `done`."""
     _forge(monkeypatch, _Forge(draft=False, status="BLOCKED"))

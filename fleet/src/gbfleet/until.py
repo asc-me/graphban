@@ -63,7 +63,8 @@ from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of, DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger,
-    ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, item_status,
+    ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, awaiting_own_ci,
+    item_status,
     publish_salvaged, reap_stragglers, record_server_error, resolve_wave_base, seats_refusal,
     seats_unrecordable, server_failed, watch_tick, clear_stale_blockers, removed_link_status,
     sync_cross_project_waits,
@@ -158,6 +159,39 @@ from .until_delegate import (
 #: against (two terminals on one key are two agents). `search_items` is how idle sees
 #: `review` and typed waits — a read, not a supervisor write. Neither belongs in
 #: `ALLOWED_TOOLS`.
+# items.DEFAULT_LEASE_SECONDS. A holder quiet longer than this is not waiting on CI.
+_LEASE_S = 600
+
+
+def _claim_is_live(row: dict) -> bool:
+    """Whether `row` still has a holder inside the lease.
+
+    `claimed_at` from the ledger is epoch seconds. Missing, blank, or older than
+    the lease is not a live wait: the drain may spawn.
+    """
+    if not str(row.get("claimed_by") or "").strip():
+        return False
+    raw = row.get("claimed_at")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return False
+    return (time.time() - float(raw)) < _LEASE_S
+
+
+def seed_awaits_own_ci(planner, seed: str) -> bool:
+    """Whether spawning `seed` would be a second builder on its own unreported push (GRPH-2637).
+
+    ``items.awaiting_own_ci`` is canonical; ``awaiting_own_ci`` is the fleet copy.
+    Unreadable is not a wait: a row this client cannot fetch still spawns. A wait
+    with no live claim does not hold either — the holder is gone, and CI that never
+    reports must not keep the item out of the drain.
+    """
+    try:
+        row = planner.call("get_item_details", id=seed)
+    except Exception:  # noqa: BLE001 — unknown is not a hold; the spawn proceeds
+        return False
+    return isinstance(row, dict) and awaiting_own_ci(row) and _claim_is_live(row)
+
+
 PLANNER_TOOLS: frozenset[str] = frozenset({
     "propose_allocation",
     "collision_clusters",
@@ -1256,6 +1290,12 @@ def _loop(
     agent_id = str(identity.get("agent_id") or identity.get("id"))
     empty = 0
     delegated: set[str] = set()
+    # GRPH-2639. Server time on this planner from here until the first item is actually
+    # handed out. Reset so calls made while resolving the wave do not ride on an earlier
+    # client's accumulator. Logged once, on the `cycle` event, immediately before `delegated`.
+    if hasattr(planner, "server_s"):
+        planner.server_s = 0.0
+    cycle_said = False
     # GRPH-1753. Items whose spawn raised this pass. Skipped until the pass is
     # exhausted so the next item can start; cleared so the next pass retries.
     # Not `delegated`: marking them delegated hides them until the process
@@ -1425,13 +1465,88 @@ def _loop(
                 "capacity": cap.seats, "owner": cycle_owner,
                 "spend": drain.spend.verdict(), "leased": leased}
 
+    # GRPH-2598. gh/push for this process, re-measured on the keep interval, not
+    # every poll. `declared_caps` is the list the server was last told.
+    cap_cache = heartbeat_mod.CapabilityCache(repo)
+    declared_caps: list | None = None
+
+    def _offer_names(live_now: list) -> list[str]:
+        if drain is not None:
+            cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
+            names = [str(a) for a in (cap.adapters or ()) if a]
+            if adapter and adapter not in names:
+                names.append(adapter)
+            return names
+        return [adapter] if adapter else []
+
+    def _declare_capabilities(live_now: list) -> None:
+        """Tell the server what this host measured, before the merger asks.
+
+        `renew_leases` and `update_offer` stay false: this post must not give
+        cluster leases back and must not zero the seats the keep post records.
+        A 404 is a scope in no drain — remembered until the next probe, so a
+        scope added to a drain is declared on the next measurement. Any other
+        miss is not remembered: the next poll tries again, and a failed probe
+        is not "still has gh".
+        """
+        nonlocal declared_caps
+        if not merger.enabled:
+            return
+        drain_ref = merger.drain
+        scope_ref = "" if drain_ref else (merger.prd_id or merger.line_id)
+        if not drain_ref and not scope_ref:
+            return
+        if not callable(getattr(planner, "post_drain_host", None)):
+            return
+        caps = cap_cache.current(_offer_names(live_now))
+        if declared_caps == caps and not cap_cache.probed:
+            return
+        host = str(registration_capabilities(None).get("host") or "")
+        if not host:
+            return
+        # The same id `keep` posts, so this stamp updates that row instead of
+        # opening a second one that never carried an id (GRPH-2596, GRPH-2598).
+        extra: dict = {}
+        if host_leases is not None:
+            extra["host_id"] = host_leases._token()
+            proof = host_leases._proof()
+            if proof:
+                extra["host_proof"] = proof
+            # A declaration replaces scopes. Repeat the ones this host seats, or
+            # this stamp would clear a joined host's limit (GRPH-2594).
+            extra["scopes"] = list(host_leases.scopes or [])
+        try:
+            got = planner.post_drain_host(
+                agent_id=agent_id, drain=drain_ref, host=host, capacity=None,
+                adapters=[], seats=0, keep=[], capabilities=caps, scope=scope_ref,
+                renew_leases=False, update_offer=False, **extra)
+        except ObservationRefused as exc:
+            if getattr(exc, "status", None) == 404:
+                declared_caps = list(caps)
+            observe.emit("drain_host_unread", detail=f"capabilities not declared ({exc})")
+            return
+        except Exception as exc:  # noqa: BLE001 — an unread declaration is not a capability
+            observe.emit("drain_host_unread", detail=f"capabilities not declared ({exc})")
+            return
+        if isinstance(got, dict) and got.get("accepted") is False:
+            # The id was refused. `keep` draws the replacement; this stamp
+            # tries again next poll rather than remembering a declaration
+            # that did not land.
+            return
+        if host_leases is not None and isinstance(got, dict):
+            host_leases._remember_proof(got)
+        declared_caps = list(caps)
+
     def _keep_host(live_now: list) -> None:
         """GRPH-2411. Declare this host on its drain and renew what its live seats build."""
         if host_leases is None:
             return
         cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
-        host_leases.keep(live_now, owners, capacity=cap.seats,
-                         adapters=cap.adapters or (adapter,))
+        names = cap.adapters or (adapter,)
+        measured = (cap_cache.current(names)
+                    if callable(getattr(planner, "post_drain_host", None)) else None)
+        host_leases.keep(live_now, owners, capacity=cap.seats, adapters=names,
+                         capabilities=measured)
 
     #: GRPH-2410. The scheduler's owner map for THIS cycle, made fresh after each record read:
     #: the seat count, its re-read before a mint and the delegation share one sweep.
@@ -1557,6 +1672,7 @@ def _loop(
         on it; the second stops the walk, the vendor is excluded and the matrix resolves again.
         Ends the wave with `capacity` (not `cap`, not `vendor_limit`) when nothing is left.
         """
+        nonlocal cycle_said
         while True:
             mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats)
             exc: VendorLimit | None = None
@@ -1617,6 +1733,16 @@ def _loop(
                         # GRPH-1849. Present only when this seed jumped a backlog member.
                         # An absent reason is the old walk: first ready member by id.
                         jumped = flags.get("delegated_reason")
+                        if not cycle_said:
+                            # The run's own measurement of server time before the first
+                            # delegation (GRPH-2639). A `--line` cycle on a project this
+                            # size has to seat work inside 120s of this number.
+                            observe.emit(
+                                "cycle",
+                                server_s=round(float(getattr(planner, "server_s", 0.0)), 3),
+                                detail="server time before first delegation",
+                            )
+                            cycle_said = True
                         observe.emit(
                             "delegated", item=seed, tier=want or "",
                             bound=bool(seat.item),
@@ -2000,6 +2126,9 @@ def _loop(
         # GRPH-846, GRPH-880. The merger discovers candidates from the attestation, not from
         # observing departures. An item already `done` with a sign_off attestation is a
         # candidate on the first tick.
+        # GRPH-2598. This cycle's measurement lands before the ask, so a host that
+        # lost `gh` is not granted on a declaration from the previous cycle.
+        _declare_capabilities(live)
         if merger.tick(wave):
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
@@ -2180,6 +2309,18 @@ def _loop(
                 # waiting out the pin is the work of this tick.
                 empty = 0
                 wd.progress("pinned")
+                sleep(poll)
+                continue
+            if seed is not None and seed_awaits_own_ci(planner, seed):
+                # GRPH-2637. The server should already refuse the claim. This is the
+                # drain's own check: withdraw the seat and do not start the child.
+                observe.emit(
+                    "own_ci_hold", item=seed,
+                    detail=(f"{seed}: pushed head has no suite_green yet after an earlier "
+                            "CI verdict; not spawning another child"))
+                _withdraw_spawn(seed, want or "cheap")
+                delegated.discard(seed)
+                empty = 0
                 sleep(poll)
                 continue
             if seed is not None:

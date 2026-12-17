@@ -35,8 +35,10 @@ say "signed off" about the attempt that bounced.
 """
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -251,6 +253,31 @@ def _cheap_models(db: Session, project_id: str | None) -> set[str]:
             if c.get("tier") == "cheap" and c.get("effective_model")}
 
 
+#: Seconds spent in the named phases of the brief currently being built.
+#: None unless `get_item_details` is timing that one call (GRPH-2639). A caller
+#: outside that window records nothing.
+brief_phases: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "brief_phases", default=None)
+
+
+class _brief_phase:
+    """Add this block's wall time onto `brief_phases[name]`, when a timer is set."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.started = 0.0
+
+    def __enter__(self) -> "_brief_phase":
+        self.started = time.perf_counter()
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        phases = brief_phases.get()
+        if phases is not None:
+            phases[self.name] = phases.get(self.name, 0.0) + (time.perf_counter() - self.started)
+        return False
+
+
 def _decider_tier(db: Session, item: Item) -> dict | None:
     """The `delegation.tier` decider's suggestion for a first delegation, or None.
 
@@ -365,7 +392,8 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
         if marked_s(item):
             return {"value": "s", "basis": "planner"}
         if db is not None and item is not None:
-            suggested = _decider_tier(db, item)
+            with _brief_phase("decider"):
+                suggested = _decider_tier(db, item)
             if suggested is not None:
                 return suggested
         return {"value": "cheap", "basis": "none"}
@@ -704,7 +732,8 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     policy_caps = policy.get("caps") if isinstance(policy, dict) else None
     if isinstance(policy_caps, dict) and policy_caps.get("period"):
         spend.update(period_spend(db, item.project_id, str(policy_caps["period"])))
-    measured_lane = measured_for_lane(db, item, caps)
+    with _brief_phase("measured"):
+        measured_lane = measured_for_lane(db, item, caps)
     mix = mix_counts(db, item.project_id)
     test_scope = rule_toggles.test_scope_mode(db, item.project_id)
     test_scope_text = test_scope

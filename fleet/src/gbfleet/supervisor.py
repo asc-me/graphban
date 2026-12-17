@@ -2715,6 +2715,120 @@ def _release_held_items(wave: Wave, child: Child, client: Graphban | None,
             wave.failures.append(f"{child.branch}: release_item {item_id} failed ({exc})")
 
 
+_PUSH_MARKERS = ("gbfleet: committed ", "gbfleet: head is ")
+_CUT_MARKER = "gbfleet: branch cut from "
+_SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
+
+
+def _note_sha(detail: str, marker: str) -> str:
+    idx = detail.find(marker)
+    if idx < 0:
+        return ""
+    # The last marker in the note wins: a head tail is appended after other text.
+    found = ""
+    start = 0
+    while True:
+        idx = detail.find(marker, start)
+        if idx < 0:
+            break
+        m = _SHA_RE.search(detail[idx + len(marker):])
+        if m:
+            found = m.group(1).lower()
+        start = idx + len(marker)
+    return found
+
+
+def _pushed_heads(evidence) -> list[str]:
+    bases: list[str] = []
+    for e in evidence or []:
+        if isinstance(e, dict):
+            sha = _note_sha(str(e.get("detail") or ""), _CUT_MARKER)
+            if sha:
+                bases.append(sha)
+    out: list[str] = []
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        sha = ""
+        for marker in _PUSH_MARKERS:
+            sha = _note_sha(detail, marker) or sha
+        if sha and not any(propose_mod.same_commit(sha, base) for base in bases):
+            out.append(sha)
+    return out
+
+
+def _suite_at(evidence, commit: str) -> bool:
+    """Any suite_green predicate, passed or failed, bound exactly to `commit`."""
+    for e in evidence or []:
+        if not isinstance(e, dict) or e.get("kind") != "attestation":
+            continue
+        if str(e.get("commit") or "") != commit:
+            continue
+        preds = [p for p in (e.get("predicates") or []) if isinstance(p, dict)]
+        names = [p.get("name") for p in preds]
+        if names and all(n == "ci_in_progress" for n in names):
+            continue
+        if any(p.get("name") == "suite_green" for p in preds):
+            return True
+    return False
+
+
+def awaiting_own_ci(row: dict | None) -> bool:
+    """Whether this item is waiting on CI for its own pushed head (GRPH-2637).
+
+    Canonical predicate is ``items.awaiting_own_ci``. Fleet cannot import the
+    service, so the reap and the drain read this copy: a newest push that is not
+    the cut-from base, no suite_green (pass or fail) at that commit, and an older
+    commit CI already judged. A first push with no CI history is not a wait.
+    """
+    if not isinstance(row, dict):
+        return False
+    evidence = row.get("evidence") or []
+    pushed_all = _pushed_heads(evidence)
+    if not pushed_all:
+        return False
+    pushed = pushed_all[-1]
+    if _suite_at(evidence, pushed):
+        return False
+    for e in evidence:
+        if not isinstance(e, dict) or e.get("kind") != "attestation":
+            continue
+        commit = str(e.get("commit") or "")
+        if not commit or propose_mod.same_commit(commit, pushed):
+            continue
+        preds = e.get("predicates") or []
+        names = [p.get("name") for p in preds if isinstance(p, dict)]
+        if names and all(n == "ci_in_progress" for n in names):
+            continue
+        if any(isinstance(p, dict) and p.get("name") == "suite_green" for p in preds):
+            return True
+    recorded = str(row.get("head_commit") or "").strip()
+    if (recorded and not propose_mod.same_commit(recorded, pushed)
+            and _suite_at(evidence, recorded)):
+        return True
+    return False
+
+
+def _kept_for_own_ci(client: Graphban, child: Child) -> set[str]:
+    """Held items whose evidence says the builder is waiting on its own push.
+
+    No evidence, an unreadable row, or a verdict at the new head: empty, and the
+    caller releases as before.
+    """
+    if "get_item_details" not in client.allowed:
+        return set()
+    kept: set[str] = set()
+    for item_id in child.held_items:
+        try:
+            got = client.call("get_item_details", id=item_id)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            continue
+        if awaiting_own_ci(got):
+            kept.add(item_id)
+    return kept
+
+
 def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
                     client: Graphban | None) -> set[str]:
     """Move a finished child's items to review when its branch is committed and CI-green (GRPH-1391).
@@ -2722,8 +2836,9 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
     A child that ran out of wall clock rerunning the full suites exited with a complete build
     and the item `in_progress`; releasing it sent the item back to `next` to be rebuilt. The
     green CI run on the pushed head (it carries the Postgres shards) is the receipt instead.
-    Returns the items moved. Red, absent or stale CI, no commits, or no `update_item` leaves
-    the item to the release as before. Never fatal.
+    Returns the items moved, or the items kept in progress while CI has not reported on a
+    push past a head it already judged (GRPH-2637). Red at the new head, no evidence, no
+    commits, or no `update_item` leaves the item to the release as before. Never fatal.
     """
     moved: set[str] = set()
     if not client or not child.held_items or not child.agent_id:
@@ -2735,11 +2850,14 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
             return moved
         head = _branch_head(repo, child.branch)
-        if not propose_mod.ci_green(repo, child.branch, head):
-            return moved
+        green = propose_mod.ci_green(repo, child.branch, head)
     except Exception as exc:  # noqa: BLE001 — unreadable CI is "not green", never fatal
         _note_once(wave, f"{child.branch}: CI state unreadable ({exc})")
         return moved
+    if not green:
+        # The call. Returning empty here releases a builder that is waiting on CI
+        # for the head it just pushed, and the drain starts another child.
+        return _kept_for_own_ci(client, child)
     for item_id in child.held_items:
         if _lease_holder(client, item_id) != child.agent_id:
             continue
@@ -4819,8 +4937,11 @@ def _merge_recorded(row: dict) -> bool:
 #: "not mergeable yet" while the forge is still computing mergeability — is absent on
 #: purpose. Matching one of those would flap a good PR back to `next` every cycle.
 #: "not mergeable" is a substring of that hold (`not mergeable yet: mergeable=UNKNOWN`),
-#: so it is not a marker. A terminal miss still matches: no PR, a draft that cannot be
-#: marked ready, branch protection, a closed PR, a failed `gh pr merge`, a merge commit
+#: so it is not a marker. BLOCKED while a check is still running is that same hold:
+#: the required CI job posts suite_green before it exits. BLOCKED after every check
+#: has finished stays "branch protection blocks" and matches below. A terminal miss
+#: still matches: no PR, a draft that cannot be marked ready, branch protection, a
+#: closed PR, a failed `gh pr merge`, a merge commit
 #: that is not an ancestor of the default branch. A `gh pr ready` that failed on a forge
 #: transient (GraphQL "Something went wrong", HTTP 5xx, a timeout) reads "gh pr ready hit
 #: a forge transient", which no marker matches: it is retried, not rebuilt (GRPH-1920).
@@ -5225,6 +5346,12 @@ class Merger:
         if got.get("held"):
             self._say_lease(f"merging for {named}" if drain or got.get("in_drain") else "")
             return True
+        # GRPH-2598. A refusal that names the missing capability is said as that,
+        # not as "another host holds it" — nobody does, and the reason is the point.
+        why = str(got.get("reason") or "")
+        if "lacks gh" in why:
+            self._say_lease(f"merge waits: {why}")
+            return False
         self._say_lease(f"merge waits: {named} is merged by "
                         f"{got.get('holder') or 'another host'} (lease until "
                         f"{got.get('expires_at') or 'unknown'})")
@@ -5313,6 +5440,12 @@ class Merger:
             # GRPH-2588: one drain notice naming the missing credential, not only a
             # per-item reason. The item is left alone: nothing is reopened or rebuilt.
             self._notice_gh_unauthenticated(got.reason)
+        # GRPH-2598. The call. A `gh` failure is not "no PR": do not propose, and
+        # do not take the item out of done. `skipped` false keeps it due. `_say`
+        # emits the ordinary merge failure; nothing else is written on the item.
+        from .until_merge import gh_merge_failure
+        if gh_merge_failure(got.reason or ""):
+            return replace(got, skipped=False, ok=False)
         if got.skipped and got.reason.startswith("no PR for"):
             # GRPH-1457: commits on a branch with no PR are proposed here. A PR that opens
             # stays watched for the next tick. One that cannot be opened is terminal; the

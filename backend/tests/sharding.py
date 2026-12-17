@@ -12,6 +12,13 @@ one shard" hold without the shards talking to each other.
 
 By file, not by test, so a module's fixtures are built once per run, not once per shard.
 
+A typed median is not a weight (GRPH-2630). `test_every_test_file_has_a_weight` counts a file
+as unweighted when it has no entry OR its entry equals the table median (rounded as the file
+stores it): `partition` already gives an unknown file the median, so typing it changes nothing
+about the split and only silences the nudge. The median of an odd-sized table is always one of
+its entries, so at least one measured file sits there too; the limit of 25 absorbs those, and
+the check calls them "possibly not measured", not guesses. Measure the file as below instead.
+
 REFRESHING (GRPH-1903). Time one SERIAL Postgres process over a large selection of files,
 summing `report.duration` where `report.when in ("setup", "call")`, and keep the median of
 three passes. Two ways to get a number that looks measured and is not:
@@ -49,6 +56,8 @@ weights:
 - `tests/test_reservation_shrink.py`: 3.567/4.640/4.282s on the same passes, scaled to
   2.796/3.520/2.763, median 2.80. The two together were the 26th and 27th files with no
   weight, two past the budget of 25.
+- `tests/test_drains_merger_gh.py`: 3.393/3.451/3.498s (median 3.451), the 34 at 1.76x, so
+  3.451/1.76 = 1.96. Adding the file put the unweighted count at 26, one past the budget.
 
 On 2026-12-17 the 26 files that still had no weight were put on that same scale,
 not appended raw. One serial Postgres session held those 26 plus 34 reference

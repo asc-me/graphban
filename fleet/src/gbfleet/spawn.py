@@ -195,6 +195,16 @@ class NeverRegistered(LaunchFailed):
         self.said = said
 
 
+class VendorRefused(NeverRegistered):
+    """The vendor's API refused the model before the child could register (GRPH-2629).
+
+    Still a `NeverRegistered`: a drain that sees three of these still marks the adapter
+    dead. A subclass so a bench run can name it `vendor_refused` instead of plumbing.
+    qwen-code exits 0, prints `[API Error: 403 ...]` on stdout, and always warns about
+    `--yolo` on stderr — the warning is not this failure.
+    """
+
+
 class VendorLimit(LaunchFailed):
     """The VENDOR ACCOUNT is out of quota — not a broken adapter (GRPH-829).
 
@@ -555,6 +565,8 @@ _VENDOR_QUOTA_MARKS = ("insufficient_quota", "rate_limit")
 _VENDOR_AUTH_MARKS = ("Not logged in",)
 VENDOR_QUOTA = "vendor_quota"
 VENDOR_AUTH = "vendor_auth"
+#: GRPH-2629. The vendor API refused the model. Not plumbing, and not a quota clock.
+VENDOR_REFUSED = "vendor_refused"
 
 
 def _vendor_said(record: dict) -> str:
@@ -598,17 +610,40 @@ def readable_stdout(stdout: str) -> str:
 def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
 
-    `reason` is `vendor_quota`, `vendor_auth` or `never_registered`; `line` is the vendor's
-    own line that decided it, or "". Quota outranks auth: an exhausted plan is the clock an
-    operator waits on, and a login prompt printed beside it is not the cause.
+    `reason` is `vendor_quota`, `vendor_auth`, `vendor_refused` or `never_registered`;
+    `line` is the vendor's own line that decided it, or "". Quota outranks auth: an
+    exhausted plan is the clock an operator waits on, and a login prompt printed beside
+    it is not the cause. A vendor API error (`[API Error:`) outranks a plain
+    never-registered exit (GRPH-2629): qwen-code prints it on stdout and a yolo warning
+    on stderr, and the warning is not the cause.
     """
-    stdout = readable_stdout(stdout)
+    raw = stdout or ""
+    stdout = readable_stdout(raw)
     for reason, marks in ((VENDOR_QUOTA, _VENDOR_QUOTA_MARKS), (VENDOR_AUTH, _VENDOR_AUTH_MARKS)):
         for stream in (stdout or "", stderr or ""):
             for line in stream.splitlines():
                 if any(mark in line for mark in marks):
                     return reason, line.strip()
+    from .adapters import vendor_api_error  # lazy: adapters import this module
+
+    said = vendor_api_error(raw)
+    if said:
+        return VENDOR_REFUSED, said
     return Reason.NEVER_REGISTERED.value, ""
+
+
+def _ahead_of_stderr(message: str, refusal: str) -> str:
+    """Quote `refusal` before the stderr tail. Empty `refusal` leaves `message` unchanged.
+
+    Bench keeps 200 characters of this message. The stderr tail used to come first, so
+    a qwen-code yolo warning filled the cut and the 403 on stdout was never shown.
+    """
+    if not refusal:
+        return message
+    head, sep, tail = message.partition("stderr tail:")
+    if not sep:
+        return f"{message}\nvendor_refused: {refusal}"
+    return f"{head}vendor_refused: {refusal}\nstderr tail:{tail}"
 
 
 def last_output_line(stdout: str, stderr: str) -> str:
@@ -812,30 +847,40 @@ def await_registration(
                     f"child can start until it resets. It said: {said}",
                     adapter=child.adapter, said=said,
                 )
-            raise NeverRegistered(
+            # Both streams named, and both PRINTED. An empty stderr used to be rendered as
+            # an empty tail with no hint that the other stream existed, which is how a
+            # message sitting in stdout.log stayed unread through a whole wave.
+            # A vendor API error is quoted AHEAD of the stderr tail (GRPH-2629): qwen-code's
+            # stderr is the yolo warning, and a 200-character cut kept only that warning.
+            refusal = line if why == VENDOR_REFUSED else ""
+            message = _ahead_of_stderr(
                 f"adapter {child.adapter!r}: child exited {code} before registering.\n"
-                # Both streams named, and both PRINTED. An empty stderr used to be rendered as
-                # an empty tail with no hint that the other stream existed, which is how a
-                # message sitting in stdout.log stayed unread through a whole wave.
                 f"stderr tail:\n{child.tail()}\n"
                 f"stdout tail:\n{child.tail(_STDOUT)}",
-                adapter=child.adapter, said=last[:240],
+                refusal,
             )
+            kind = VendorRefused if refusal else NeverRegistered
+            raise kind(message, adapter=child.adapter, said=last[:240])
 
         if (agent := matched()) is not None:
             return agent
 
         if clock() >= deadline:
             stop(child, Reason.NEVER_REGISTERED)
-            raise NeverRegistered(
+            out, err = child.stdout_text(), child.tail(_STDERR, 200)
+            why, line = unregistered_exit_reason(out, err)
+            refusal = line if why == VENDOR_REFUSED else ""
+            said = refusal or last_output_line(out, err)
+            message = _ahead_of_stderr(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "
                 "the silent drop — it burns money and produces nothing while the roster "
                 f"just shows one agent fewer.\nstderr tail:\n{child.tail()}\n"
                 f"stdout tail:\n{child.tail(_STDOUT)}",
-                adapter=child.adapter,
-                said=last_output_line(child.stdout_text(), child.tail(_STDERR, 200))[:240],
+                refusal,
             )
+            kind = VendorRefused if refusal else NeverRegistered
+            raise kind(message, adapter=child.adapter, said=said[:240])
         sleep(poll)
 
 
