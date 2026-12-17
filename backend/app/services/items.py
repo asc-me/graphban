@@ -3429,18 +3429,39 @@ def search_items(
     project_id: str | None = None,
     tags: list[str] | None = None,
     prd_id: str | None = None,
+    line_id: str | None = None,
+    scopes_union: tuple[list[str], list[str]] | None = None,
+    statuses: tuple[str, ...] | None = None,
 ) -> list[Item]:
-    # Status/project/PRD are simple column filters (SQL); the free-text query and tag
-    # matching run in Python so `query` can match a tag too and stay dialect-agnostic
-    # (tags is a JSON column). `prd_id` is the stored id (`_prd_ref` resolved the
-    # caller's key). Filtering it in Python would still load every item in the
+    # Status/project/PRD/line are simple column filters (SQL); the free-text query and
+    # tag matching run in Python so `query` can match a tag too and stay dialect-agnostic
+    # (tags is a JSON column). `prd_id` and `line_id` are stored ids (the handler resolved
+    # the caller's key). Filtering them in Python would still load every item in the
     # project, which is the idle-drain scan GRPH-1645 removes.
+    #
+    # `scopes_union` is a drain record's scopes: `(prd stored ids, line stored ids)`,
+    # OR'd. An empty pair matches nothing — not the project (GRPH-2614). An item cannot
+    # carry both columns, so the OR is the record, not a contradiction.
     stmt = select(Item)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
-    if status:
+    if statuses:
+        stmt = stmt.where(Item.status.in_(tuple(statuses)))
+    elif status:
         stmt = stmt.where(Item.status == status)
-    if prd_id:
+    if scopes_union is not None:
+        prds, lines = scopes_union
+        clauses = []
+        if prds:
+            clauses.append(Item.prd_id.in_(list(prds)))
+        if lines:
+            clauses.append(Item.line_id.in_(list(lines)))
+        if not clauses:
+            return []
+        stmt = stmt.where(or_(*clauses))
+    elif line_id:
+        stmt = stmt.where(Item.line_id == line_id)
+    elif prd_id:
         stmt = stmt.where(Item.prd_id == prd_id)
     rows = list(db.scalars(stmt.order_by(Item.sort_order.asc())).all())
 

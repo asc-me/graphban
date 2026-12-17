@@ -272,15 +272,35 @@ def settle_removed_link(client, link_rows) -> dict:
     }
 
 
-def note_cross_project_waits(wave, client, *, prd: str | None = None) -> None:
-    """Read briefs and record which items wait on a linked project (GRPH-2579).
+def wait_pass_kwargs(*, prd: str | None = None, line: str | None = None,
+                     drain=None) -> dict:
+    """The scope `note_cross_project_waits` asks for on this run (GRPH-2614).
+
+    A drain names the record's scopes, and an empty record is that empty list:
+    no items, not the project. A line run names the line. A PRD run names the
+    PRD. The pass that names none of them reads every open item, which is the
+    stall a line or drain run used to hit by passing only `prd=None`.
+    """
+    if drain is not None:
+        return {"scopes": list(getattr(drain, "scopes", None) or [])}
+    if line:
+        return {"line": line}
+    return {"prd": prd}
+
+
+def note_cross_project_waits(wave, client, *, prd: str | None = None,
+                             line: str | None = None, scopes=None) -> None:
+    """Read wait fields and record which items wait on a linked project (GRPH-2579).
 
     A read that does not happen leaves the wave's list as it was. None stays
     None: that is not looked, which is not "nothing is waiting". A bug in the
     payload still raises. Only the tool error is swallowed.
+
+    `line` and `scopes` keep the read inside the run. A `--prd` run passes
+    `prd` and still reads briefs (GRPH-2614).
     """
     try:
-        got = sync_cross_project_waits(client, prd=prd)
+        got = sync_cross_project_waits(client, prd=prd, line=line, scopes=scopes)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("cross_project_wait_unread", detail=str(exc))
         return
@@ -714,7 +734,8 @@ def run(
                 # the last live child is reaped and its branch published (not a hand-off to
                 # a successor through the children file).
                 waited = _drain_live(wave, children, persist, planner, supervisor,
-                                     limits, poll, sleep, debug, chosen_base.ref)
+                                     limits, poll, sleep, debug, chosen_base.ref,
+                                     prd=prd, line=line, drain=view)
                 if exc.reason == "cap":
                     # GRPH-2428. A pass that spent every child slot is a pass like any other.
                     _count_pass(planner, mark.since(wave), stall_path, stall, progress,
@@ -945,7 +966,8 @@ def _add_stages(total: dict, got: dict) -> dict:
 
 
 def _drain_live(wave, children, persist, planner, supervisor, limits, poll, sleep, debug,
-                base) -> int:
+                base, *, prd: str | None = None, line: str | None = None,
+                drain=None) -> int:
     """After a cap exit, keep reaping until no spawned child is running (GRPH-1438).
 
     Returns how many live children it waited for. Reaping publishes each child's branch, the
@@ -960,7 +982,8 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
         except (ToolFailed, ServerUnreachable, NotPermitted) as exc:
             observe.emit("drain_retry", detail=str(exc))
         note_removed_links(wave, planner)
-        note_cross_project_waits(wave, planner)
+        note_cross_project_waits(
+            wave, planner, **wait_pass_kwargs(prd=prd, line=line, drain=drain))
         finished = [c for c in children if not c.running]
         if finished:
             _report_exits(finished, supervisor, wave, ledger=planner)
@@ -1683,7 +1706,8 @@ def _loop(
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
                    base_branch=base, scope_prd=prd)
         note_removed_links(wave, planner)
-        note_cross_project_waits(wave, planner, prd=prd)
+        note_cross_project_waits(
+            wave, planner, **wait_pass_kwargs(prd=prd, line=line, drain=drain))
         # GRPH-834: checked HERE, right after the tick that reads the exit records, and before
         # anything else this pass can spawn. `_cap_children` guards `--max-children` at the
         # spawn site, and that is the wrong shape for a budget: a wave whose last child has
