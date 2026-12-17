@@ -395,6 +395,44 @@ describe("Fleet view", () => {
     expect(screen.queryByTestId("review-takes")).not.toBeInTheDocument();
   });
 
+  it("shows how long items waited on a reservation, and which path", async () => {
+    // The work tab is where an operator looks. A summary that exists only in the
+    // drain's JSON never answers "what are we waiting on".
+    fleet.data = {
+      ...BASE,
+      drains: [{
+        id: "d1", name: "main",
+        reservation_waits: {
+          measured: true,
+          total_seconds: 12.5,
+          items: [{
+            item: "GRPH-9", seconds: 12.5, holder: "GRPH-A2",
+            reserved: "fleet/src/gbfleet/until.py", seated: true,
+          }],
+          paths: [{ path: "fleet/src/gbfleet/until.py", waits: 1, seconds: 12.5 }],
+        },
+      }],
+    };
+    renderView();
+    await openWork(userEvent.setup());
+    const section = await screen.findByTestId("reservation-waits");
+    expect(section).toHaveTextContent("12.5s");
+    expect(section).toHaveTextContent("GRPH-9");
+    expect(section).toHaveTextContent("fleet/src/gbfleet/until.py");
+    expect(section).toHaveTextContent("paths waited on most often");
+  });
+
+  it("does not read an unmeasured drain as nothing waited", async () => {
+    // A missing field is "nobody has looked". "Nothing waited" is the other answer,
+    // and it is the reassuring one.
+    fleet.data = { ...BASE, drains: [{ id: "d1", name: "main" }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const section = await screen.findByTestId("reservation-waits");
+    expect(section).toHaveTextContent("Reservation waits have not been measured.");
+    expect(section).not.toHaveTextContent("Nothing waited");
+  });
+
   it("says why a held-back cluster is waiting", async () => {
     // Without the reason a queued cluster looks like the fleet being stuck, and a human
     // overrides the divvy.

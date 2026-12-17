@@ -2742,12 +2742,22 @@ export interface FleetDrainHost {
   live: boolean;
 }
 
+/** Time items waited on a reservation (GRPH-2612). `measured: false` is "not looked". */
+export interface FleetReservationWaits {
+  measured: boolean;
+  total_seconds: number | null;
+  items: { item: string; seconds: number; holder: string; reserved: string; seated: boolean }[];
+  paths: { path: string; waits: number; seconds: number }[];
+}
+
 /** A drain record as `GET /fleet` carries it — only the fields the Outposts page reads. */
 export interface FleetDrain {
   id: string;
   name: string;
   lease_seconds?: number;
   hosts?: FleetDrainHost[];
+  /** Absent on a server that predates the measurement — not "nothing waited". */
+  reservation_waits?: FleetReservationWaits | null;
 }
 
 export interface FleetOverview {

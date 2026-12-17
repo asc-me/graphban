@@ -8,6 +8,7 @@ Session-authenticated, unlike the MCP surface beside it. The caller here is a hu
 how to spend a fleet, not an agent working inside one.
 """
 from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -574,6 +575,9 @@ class DrainHostIn(BaseModel):
     adapters: list[str] = []
     seats: int = 0
     keep: list[dict] = []
+    # GRPH-2612. Not typed as `dict`: a bad shape must not 422 the host post. The
+    # service skips it, renews the leases, and says the waits were left as they were.
+    reservation_waits: Any = None
 
 
 @router.post("/drain-host")
@@ -591,7 +595,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
                                        host=body.host, host_id=body.host_id,
                                        host_proof=body.host_proof, capacity=body.capacity,
-                                       adapters=body.adapters, seats=body.seats, keep=body.keep)
+                                       adapters=body.adapters, seats=body.seats, keep=body.keep,
+                                       reservation_waits=body.reservation_waits)
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:
