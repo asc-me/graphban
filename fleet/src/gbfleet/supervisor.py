@@ -4937,8 +4937,11 @@ def _merge_recorded(row: dict) -> bool:
 #: "not mergeable yet" while the forge is still computing mergeability — is absent on
 #: purpose. Matching one of those would flap a good PR back to `next` every cycle.
 #: "not mergeable" is a substring of that hold (`not mergeable yet: mergeable=UNKNOWN`),
-#: so it is not a marker. A terminal miss still matches: no PR, a draft that cannot be
-#: marked ready, branch protection, a closed PR, a failed `gh pr merge`, a merge commit
+#: so it is not a marker. BLOCKED while a check is still running is that same hold:
+#: the required CI job posts suite_green before it exits. BLOCKED after every check
+#: has finished stays "branch protection blocks" and matches below. A terminal miss
+#: still matches: no PR, a draft that cannot be marked ready, branch protection, a
+#: closed PR, a failed `gh pr merge`, a merge commit
 #: that is not an ancestor of the default branch. A `gh pr ready` that failed on a forge
 #: transient (GraphQL "Something went wrong", HTTP 5xx, a timeout) reads "gh pr ready hit
 #: a forge transient", which no marker matches: it is retried, not rebuilt (GRPH-1920).

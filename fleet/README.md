@@ -556,8 +556,11 @@ reported with the check that failed, and the item is left alone:
   branch name, because a push after review keeps the name and changes the head, and that is
   the case this exists to catch;
 - CI has attested `suite_green` on that same commit;
-- the forge reports it `MERGEABLE` / `CLEAN`. `BLOCKED` is branch protection asking for
-  something this process is not, and is reported as `skipped` — the backstop stays.
+- the forge reports it `MERGEABLE` / `CLEAN`. `BLOCKED` while a check is still running
+  is the required CI job, which posts `suite_green` before that job finishes, and is
+  asked again on the next tick. `BLOCKED` after every check has finished is branch
+  protection asking for something this process is not, and is reported as `skipped` —
+  the backstop stays.
 
 A merge the supervisor cannot perform — no `gh`, protection, a fork, a refusal — is `skipped`,
 not `ok`, the same distinction the draft PR makes. A merge that lands is recorded on the item
