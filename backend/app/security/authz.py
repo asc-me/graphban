@@ -19,6 +19,8 @@ MCP maps :class:`Forbidden` to an ``unauthorized`` tool error; REST uses
 """
 from __future__ import annotations
 
+from typing import NoReturn
+
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -144,13 +146,60 @@ def key_writable_ids(db: Session, key: ApiKey) -> list[str]:
 #: The rule a call through a project link is decided under (GRPH-2577, GRPH-P130).
 LINK_REACH_RULE = "project_links.reach"
 
-#: Reads a key scoped to A may make in B when a live link A→B exists. Nothing else:
-#: claim, review, sign-off, a status change and a PRD edit stay on B's own key.
+#: Reads a key scoped to A may make in B when a live link A→B exists. Nothing else
+#: except the edit window on an item A filed (`linked_item_write`): claim, review,
+#: sign-off, a status change and a PRD edit stay on B's own key.
 LINKED_READ_TOOLS = frozenset({
     "get_item_details", "search_items", "get_backlog", "related_work",
     "get_prd", "prd_coverage", "prd_acceptance",
     "get_document", "search_docs",
 })
+
+#: Arguments that name the call, not a change to the item.
+_LINK_CALL_ARGS = frozenset({"id", "agent_id", "idempotency_key", "project_id"})
+#: What A may change on an item it filed, until B claims it. Acceptance is the
+#: `## Acceptance` list inside `description`; there is no second field.
+_LINK_TEXT_ARGS = frozenset({"description", "touchpoints", "touchpoints_remove"})
+
+
+def _refuse_link(home: str, target: str, tool: str, hint: str) -> NoReturn:
+    raise Refused(
+        403,
+        f"a link from {home} to {target} does not allow {tool}",
+        rule_id=LINK_REACH_RULE,
+        hint=hint,
+    )
+
+
+def _link_args_sent(args: dict) -> set[str]:
+    """Fields this call is actually trying to change.
+
+    Empty touchpoints, empty evidence and `withdraw: false` are not changes:
+    the update verb already treats an empty list as no write.
+    """
+    sent: set[str] = set()
+    for key, value in args.items():
+        if key in _LINK_CALL_ARGS or value is None:
+            continue
+        if key == "withdraw":
+            if value is True:
+                sent.add(key)
+            continue
+        if key in ("touchpoints", "touchpoints_remove", "evidence") and value == []:
+            continue
+        if key in ("clear_branch", "ack_section_drift") and value is False:
+            continue
+        sent.add(key)
+    return sent
+
+
+def _link_notes_only(evidence) -> bool:
+    if not isinstance(evidence, list) or not evidence:
+        return False
+    return all(
+        isinstance(row, dict) and row.get("kind") == "note" and str(row.get("detail") or "").strip()
+        for row in evidence
+    )
 
 
 def through_link(db: Session, key: ApiKey, tool: str,
@@ -162,9 +211,10 @@ def through_link(db: Session, key: ApiKey, tool: str,
     link and a project the key was never aimed at stay one sentence.
 
     A removed row, for a read or a filing, raises the gone sentence (`filing_block`).
-    Any other tool on a live link raises naming the link and the tool. Direct
-    only: a link A→B does not reach what B links to. Membership of the target
-    was checked when the link was created and is not checked again here.
+    ``update_item`` on a live link returns ``edit``; `linked_item_write` then
+    decides the field. Any other tool on a live link raises naming the link and
+    the tool. Direct only: a link A→B does not reach what B links to. Membership
+    of the target was checked when the link was created and is not checked again.
     """
     home = key.project_id
     target = target_project_id.strip() if isinstance(target_project_id, str) else ""
@@ -186,13 +236,72 @@ def through_link(db: Session, key: ApiKey, tool: str,
         return "read"
     if tool == "create_item":
         return "file"
-    raise Refused(
-        403,
-        f"a link from {home} to {target} does not allow {tool}",
-        rule_id=LINK_REACH_RULE,
-        hint=f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
-             "filing an item, and a dependency from one of your own items",
+    if tool == "update_item":
+        return "edit"
+    _refuse_link(
+        home, target, tool,
+        f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
+        "filing an item, a dependency from one of your own items, and — until "
+        "the linked project claims an item this project filed — editing its "
+        "description, acceptance and touchpoints, withdrawing it, or adding a note",
     )
+
+
+def linked_item_write(key: ApiKey, item: Item, args: dict) -> str:
+    """What this `update_item` may do to an item reached through a live link.
+
+    ``text`` — description, acceptance (inside the description) and touchpoints,
+    while nobody in the linked project holds the item and it is still backlog
+    or next. ``withdraw`` — that same window, taking the item back. ``note`` —
+    appending notes, which is also the only write once the item has been claimed
+    or has left that queue. A release that clears the hold and returns the item
+    to backlog or next opens the window again: it follows the row's current
+    state, not a latch set at the first claim. Anything else raises the same
+    sentence `through_link` uses for a tool the link does not allow, so a status
+    change and an edit of an item this project did not file stay one refusal.
+
+    The whole call is refused. A description sent beside a status is not applied.
+    """
+    home = key.project_id or ""
+    target = item.project_id
+    sent = _link_args_sent(args)
+    hint_closed = (
+        f"{LINK_REACH_RULE}: once the linked project claims the item, the "
+        "linking project can only add notes, and it never sets status"
+    )
+    hint_open = (
+        f"{LINK_REACH_RULE}: until the linked project claims an item this "
+        "project filed, the linking project may edit its description, acceptance "
+        "and touchpoints, withdraw it, or add a note. It never sets status"
+    )
+    if item.filed_from_project_id != home:
+        _refuse_link(
+            home, target, "update_item",
+            f"{LINK_REACH_RULE}: a link does not allow editing an item this "
+            "project did not file",
+        )
+    if "status" in sent:
+        _refuse_link(home, target, "update_item", hint_closed)
+    if "evidence" in sent and not _link_notes_only(args.get("evidence")):
+        _refuse_link(
+            home, target, "update_item",
+            f"{LINK_REACH_RULE}: through a link, evidence on the filed item "
+            "may only be a note",
+        )
+    window = (
+        item.claimed_by is None
+        and item.review_claimed_by is None
+        and item.status in ("backlog", "next")
+    )
+    text = sent & (_LINK_TEXT_ARGS | {"withdraw"})
+    other = sent - _LINK_TEXT_ARGS - {"withdraw", "evidence"}
+    if other or (text and not window):
+        _refuse_link(home, target, "update_item", hint_closed if not window else hint_open)
+    if "withdraw" in sent:
+        return "withdraw"
+    if text:
+        return "text"
+    return "note"
 
 
 def key_sync_ids(db: Session, key: ApiKey) -> list[str]:

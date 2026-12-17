@@ -439,6 +439,8 @@ CORE_TOKENS = 9845  # GRPH-2372: +5, `fixes` in the link_items type enum; was 98
 # GRPH-2577: `create_item` gains `waiting_item_id`. Paid by dropping the period on
 # that tool's touchpoints description, so CORE_TOKENS stays 9845, MEASURED_TOKENS
 # stays 20169, and no tier moves.
+# GRPH-2578: `update_item` gains `withdraw` (boolean). Paid by shortening that
+# tool's own prose, so CORE_TOKENS stays 9845 and MEASURED_TOKENS stays 20169.
 TIER_TOKENS = {"prd": 3876, "codegraph": 1811, "fleet": 2302, "misc": 2331}
 # misc 1585 -> 1606 (GRPH-1952, P92 D4): `propose_rule` takes `import_run`.
 # misc 1577 -> 1586 (GRPH-1780, P91 S8): `propose_rule` names the guidance draft.

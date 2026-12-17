@@ -887,6 +887,8 @@ export interface FiledFrom {
   key_id?: string | null;
   /** The waiting item's key, or null when none was named. */
   waiting_item_id: string | null;
+  /** Present only when the linking project withdrew the filing before claim (GRPH-2578). */
+  withdrawn?: boolean;
 }
 
 export interface Item {

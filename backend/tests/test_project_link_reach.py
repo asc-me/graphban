@@ -1,10 +1,12 @@
 """What a live project link allows a key scoped to the source to do in the target
-(GRPH-2577, GRPH-P130).
+(GRPH-2577, GRPH-2578, GRPH-P130).
 
 Filing does not re-check write membership of the target. Claim, review, sign-off,
-a status change and a PRD edit stay refused. The edit window for an item this key
-filed is GRPH-2578: until that lands, an edit of an item this key filed is refused
-the same way as an edit of one it did not.
+a status change and a PRD edit stay refused. Until the linked project claims an
+item this project filed, it may edit that item's description, acceptance and
+touchpoints and withdraw it. After the claim, only a note. An item it did not
+file stays refused. A missing link and a removed link keep today's scope sentence
+on update_item.
 """
 import json
 from dataclasses import dataclass
@@ -502,3 +504,337 @@ def test_waiting_item_id_is_only_an_item_of_the_linking_project(client, auth):
     })
     assert code == "validation", text
     assert "waiting_item_id is only for an item filed through a project link" in text
+
+
+def _row(client, auth, item_id):
+    r = client.get(f"/api/items/{item_id}", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _refuses_update(text, source, target):
+    assert f"a link from {source} to {target} does not allow update_item" in text
+
+
+BLOCKER = "withdrawn by the linking project before the linked project claimed it"
+TAKEN_BACK = "withdrawn before the linked project claimed it"
+
+
+def _target_worker(client, auth, w):
+    key, _key_id = _key(client, auth, w.target)
+    return key, _register(client, key, "worker")
+
+
+def test_until_claim_the_linking_project_edits_text_and_not_status(client, auth):
+    w = world(client, auth, source="Edit Source", target="Edit Target")
+    filed = _file(client, w, **_fix("Editable", "backend/app/security/authz.py"))
+    acceptance = (
+        "Hold the gate.\n## Acceptance\n- the teal gate holds\n- the amber clause holds\n"
+    )
+    edited = _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "description": acceptance,
+        "touchpoints": ["backend/app/services/rules.py"],
+    })
+    assert edited["status"] == "backlog"
+    assert "backend/app/services/rules.py" in edited["touchpoints"]
+    assert "backend/app/security/authz.py" in edited["touchpoints"]
+    assert "withdrawn" not in edited["filed_from"]
+
+    _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker,
+        "touchpoints_remove": ["backend/app/security/authz.py"],
+    })
+    detail = _ok(client, w.worker_key, "get_item_details", {
+        "id": filed["id"], "agent_id": w.worker,
+    })
+    assert "the amber clause holds" in detail["description"]
+    assert detail["status"] == "backlog"
+    assert detail["touchpoints"] == ["backend/app/services/rules.py"]
+    assert detail["blocker"] == ""
+
+    other_key, _other_id = _key(client, auth, w.source)
+    other = _register(client, other_key, "worker")
+    _ok(client, other_key, "update_item", {
+        "id": filed["id"], "agent_id": other,
+        "description": acceptance + "- and another agent on the linking project\n",
+    })
+    again = _row(client, auth, filed["id"])
+    assert "another agent on the linking project" in again["description"]
+    assert again["status"] == "backlog"
+
+    for bad in (
+        {"title": "Renamed through the link"},
+        {"status": "next"},
+        {"title": "Renamed too", "description": "must not land\n## Acceptance\n- no\n"},
+    ):
+        before = _row(client, auth, filed["id"])
+        code, text = _err(client, w.worker_key, "update_item", {
+            "id": filed["id"], "agent_id": w.worker, **bad,
+        })
+        assert code == "unauthorized", text
+        _refuses_update(text, w.source, w.target)
+        after = _row(client, auth, filed["id"])
+        assert after["title"] == before["title"]
+        assert after["status"] == before["status"] == "backlog"
+        assert after["description"] == before["description"]
+        assert "must not land" not in after["description"]
+
+    _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "withdraw": False,
+    })
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "withdraw": "true",
+    })
+    assert code == "validation", text
+    assert "withdraw must be a boolean" in text
+    stayed = _row(client, auth, filed["id"])
+    assert "link:withdrawn" not in stayed["tags"]
+    assert stayed["blocker"] == ""
+    assert stayed["filed_from"].get("withdrawn") is not True
+
+
+def test_withdraw_before_claim_keeps_status_and_is_not_claimable(client, auth):
+    w = world(client, auth, source="Withdraw Source", target="Withdraw Target")
+    filed = _file(client, w, **_fix("Take back", "backend/app/services/items.py"))
+    taken = _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "withdraw": True,
+        "description": "Hold the gate.\n## Acceptance\n- withdrawn with its text\n",
+    })
+    assert taken["status"] == "backlog"
+    assert taken["filed_from"]["withdrawn"] is True
+    assert taken["filed_from"]["project_id"] == w.source
+    assert "link:withdrawn" in taken["tags"]
+    stored = _stored_item(filed["id"])
+    row = _row(client, auth, filed["id"])
+    assert row["status"] == "backlog"
+    assert row["blocker"] == BLOCKER
+    assert row["filed_from"]["withdrawn"] is True
+    assert any(
+        e.get("kind") == "note" and "withdrawn through the link" in e.get("detail", "")
+        for e in row["evidence"]
+    )
+    notes = [e for e in row["evidence"] if e.get("kind") == "note"]
+
+    for project_id in (w.source, w.target):
+        events = _events(project_id, "withdraw_through_link")
+        assert len(events) == 1, events
+        assert events[0]["target_id"] == stored
+        assert events[0]["target_type"] == "item"
+        assert events[0]["meta"]["from_project_id"] == w.source
+        assert events[0]["meta"]["to_project_id"] == w.target
+
+    _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "withdraw": True,
+    })
+    for project_id in (w.source, w.target):
+        assert len(_events(project_id, "withdraw_through_link")) == 1
+    again = _row(client, auth, filed["id"])
+    assert [e for e in again["evidence"] if e.get("kind") == "note"] == notes
+    assert again["status"] == "backlog"
+
+    still = _ok(client, w.worker_key, "get_item_details", {
+        "id": filed["id"], "agent_id": w.worker,
+    })
+    assert "withdrawn with its text" in still["description"]
+    assert still["status"] == "backlog"
+    assert still["blocker"] == BLOCKER
+    assert TAKEN_BACK not in still["description"]
+
+    cleared = client.patch(f"/api/items/{filed['id']}", json={"blocker": ""}, headers=auth)
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["blocker"] == ""
+    assert "link:withdrawn" in cleared.json()["tags"]
+    key, agent = _target_worker(client, auth, w)
+    claim = _ok(client, key, "claim_next", {"project_id": w.target, "agent_id": agent})
+    assert claim["claimed"] is False
+    assert claim["item"] is None
+    left = _row(client, auth, filed["id"])
+    assert left["status"] == "backlog"
+    assert left["claimed_by"] is None
+    assert "link:withdrawn" in left["tags"]
+
+
+def test_an_item_the_linking_project_did_not_file_stays_refused(client, auth):
+    w = world(client, auth, source="Foreign Source", target="Foreign Target")
+    theirs = client.post("/api/items", json={
+        "title": "B's own", "project_id": w.target, "kind": "feature",
+        "description": "Leave this text alone.\n",
+    }, headers=auth).json()
+    for args in (
+        {"description": "rewritten through the link"},
+        {"evidence": [{"kind": "note", "detail": "a note on someone else's item"}]},
+    ):
+        before = _row(client, auth, theirs["id"])
+        code, text = _err(client, w.worker_key, "update_item", {
+            "id": theirs["id"], "agent_id": w.worker, **args,
+        })
+        assert code == "unauthorized", text
+        _refuses_update(text, w.source, w.target)
+        after = _row(client, auth, theirs["id"])
+        assert after["description"] == before["description"]
+        assert after["evidence"] == before["evidence"]
+        assert after["status"] == "backlog"
+
+
+def test_after_claim_only_a_note_and_a_release_reopens_the_text(client, auth):
+    w = world(client, auth, source="Claimed Source", target="Claimed Target")
+    filed = _file(client, w, **_fix("Held", "backend/app/mcp_server.py"))
+    key, agent = _target_worker(client, auth, w)
+    claim = _ok(client, key, "claim_next", {"project_id": w.target, "agent_id": agent})
+    assert claim["claimed"] is True, claim
+    assert claim["item"]["id"] == filed["id"]
+    assert claim["item"]["status"] == "in_progress"
+
+    before = _row(client, auth, filed["id"])
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker,
+        "description": "must not land after the claim\n## Acceptance\n- no\n",
+    })
+    assert code == "unauthorized", text
+    _refuses_update(text, w.source, w.target)
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "withdraw": True,
+    })
+    assert code == "unauthorized", text
+    _refuses_update(text, w.source, w.target)
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker,
+        "evidence": [{"kind": "test", "detail": "a build receipt is the holder's"}],
+    })
+    assert code == "unauthorized", text
+    _refuses_update(text, w.source, w.target)
+
+    noted = _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker,
+        "evidence": [{"kind": "note", "detail": "still watching from the linking project"}],
+    })
+    assert any(
+        e.get("kind") == "note" and e.get("detail") == "still watching from the linking project"
+        for e in noted["evidence"]
+    )
+    after = _row(client, auth, filed["id"])
+    assert after["description"] == before["description"]
+    assert after["status"] == "in_progress"
+    assert "link:withdrawn" not in after["tags"]
+    assert not any(e.get("kind") == "test" for e in after["evidence"])
+    assert _events(w.source, "withdraw_through_link") == []
+
+    released = _ok(client, key, "release_item", {"id": filed["id"], "agent_id": agent})
+    assert released["status"] == "next"
+    assert not released["claimed_by"]
+    reopened = (
+        "Hold the gate.\n## Acceptance\n- the teal gate holds\n- open again after release\n"
+    )
+    _ok(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "description": reopened,
+    })
+    detail = _ok(client, w.worker_key, "get_item_details", {
+        "id": filed["id"], "agent_id": w.worker,
+    })
+    assert "open again after release" in detail["description"]
+    assert detail["status"] == "next"
+
+
+def test_no_link_and_a_removed_link_keep_the_scope_sentence_on_update(client, auth):
+    absent = world(client, auth, link=False, source="No Link Source", target="No Link Target")
+    theirs = client.post("/api/items", json={
+        "title": "Unlinked", "project_id": absent.target, "kind": "feature",
+        "description": "Stay put.\n",
+    }, headers=auth).json()
+    code, text = _err(client, absent.worker_key, "update_item", {
+        "id": theirs["id"], "agent_id": absent.worker, "description": "should not land",
+    })
+    assert code == "unauthorized", text
+    assert "outside this key's project scope" in text
+    assert "does not allow update_item" not in text
+    assert _row(client, auth, theirs["id"])["description"] == "Stay put.\n"
+
+    w = world(client, auth, source="Removed Update Source", target="Removed Update Target")
+    filed = _file(client, w, **_fix("Then gone", "backend/tests/test_project_link_reach.py"))
+    original = filed["description"] if "description" in filed else _row(client, auth, filed["id"])["description"]
+    _ok(client, w.planner_key, "remove_project_link", {
+        "to_project_id": w.target, "agent_id": w.planner,
+    })
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": filed["id"], "agent_id": w.worker, "description": "should not land after removal",
+    })
+    assert code == "unauthorized", text
+    assert "outside this key's project scope" in text
+    assert "does not allow update_item" not in text
+    assert "is gone" not in text
+    assert _row(client, auth, filed["id"])["description"] == original
+
+
+WITHDRAW_ONLY = (
+    "withdraw only applies to an item this project filed in another project through a link"
+)
+
+
+def test_update_item_advertises_withdraw_as_a_boolean():
+    """tools/list is the contract. A filing cannot be withdrawn from a paragraph
+    the manifest does not carry. `delegate` already declares `withdraw` as a boolean."""
+    from pathlib import Path
+
+    from app.mcp_server import TOOLS
+
+    props = next(t for t in TOOLS if t["name"] == "update_item")["inputSchema"]["properties"]
+    assert props["withdraw"]["type"] == "boolean"
+    docs = Path(__file__).resolve().parents[2].joinpath("docs/mcp.md").read_text().splitlines()
+    row = next(line for line in docs if line.startswith("| `update_item` |"))
+    assert "`withdraw`" in row.split("|")[2]
+
+
+def test_withdraw_outside_a_link_is_refused_and_writes_nothing(client, auth):
+    """A key in the item's own project, and a key with no project, used to get 200
+    and a row that did not move. That is the absence `reach` refuses.
+
+    Sabotage: drop the `elif args.get("withdraw") is True` refusal in the
+    update_item handler. This returns isError false and the status lands.
+    """
+    w = world(client, auth, source="Home Withdraw", target="Other Withdraw")
+    home = _ok(client, w.worker_key, "create_item", {
+        "title": "Stays here", "kind": "feature", "agent_id": w.worker,
+        "description": "Leave this text.\n## Acceptance\n- still here\n",
+    })
+    assert home["project_id"] == w.source
+    before = _row(client, auth, home["id"])
+
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": home["id"], "agent_id": w.worker, "withdraw": True,
+        "status": "next",
+        "description": "must not land\n## Acceptance\n- no\n",
+    })
+    assert code == "validation", text
+    assert WITHDRAW_ONLY in text
+    after = _row(client, auth, home["id"])
+    assert after["status"] == before["status"] == "backlog"
+    assert after["description"] == before["description"]
+    assert "must not land" not in after["description"]
+    assert "link:withdrawn" not in (after.get("tags") or [])
+    assert after.get("blocker") in (None, "")
+
+    # false is not a withdrawal. A real edit sent beside it still lands.
+    edited = _ok(client, w.worker_key, "update_item", {
+        "id": home["id"], "agent_id": w.worker, "withdraw": False,
+        "description": "Leave this text.\n## Acceptance\n- still here, edited\n",
+    })
+    assert edited["status"] == "backlog"
+    edited_row = _row(client, auth, home["id"])
+    assert "still here, edited" in edited_row["description"]
+
+    bare = client.post(
+        "/api/api-keys",
+        json={"name": "everywhere", "scopes": ["read", "write"], "project_id": None},
+        headers=auth,
+    )
+    assert bare.status_code == 201, bare.text
+    code, text = _err(client, bare.json()["plaintext"], "update_item", {
+        "id": home["id"], "withdraw": True, "title": "renamed by a key with no project",
+    })
+    assert code == "validation", text
+    assert WITHDRAW_ONLY in text
+    still = _row(client, auth, home["id"])
+    assert still["title"] == before["title"]
+    assert still["status"] == "backlog"
+    assert "link:withdrawn" not in (still.get("tags") or [])
+    assert "still here, edited" in still["description"]
