@@ -490,6 +490,24 @@ def open_prs(repo: Path) -> list[dict]:
     return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body")
 
 
+def open_prs_for_item(repo: Path, item_id: str) -> list[str]:
+    """URLs of open PRs that declare `item_id`, or [] when the list cannot be read.
+
+    `pr_receipts` is only what the ledger wrote down. A conflict rework opens a second PR
+    and leaves `item.pr` on the first; the second is still open on the forge, and a merge
+    that never asks the forge keeps retrying the conflicted one (GRPH-2593). Unreadable is
+    [] — the receipts already in hand — not "the item has no other PR".
+    """
+    urls: list[str] = []
+    for pr in open_prs(repo):
+        if not _carries_item(pr, item_id):
+            continue
+        url = str(pr.get("url") or "").strip()
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
 def merged_prs(repo: Path) -> list[dict]:
     """Every MERGED PR with the head that landed, or [] when it cannot be read (GRPH-1709).
 
@@ -1314,6 +1332,23 @@ def _receipt_branch(detail: str) -> str:
     return tail.strip().strip("`")
 
 
+def _pr_field_url(pr) -> str:
+    """A pull-request URL stored on `item.pr`, or "".
+
+    The column is JSON. Fleet tests and some writers store a URL string; the server and
+    the UI also store a `{url}` dict (`recorded_pr_url`). A dict that is ignored is how a
+    recorded PR disappears and the merge step reads a different receipt as if the field
+    were empty.
+    """
+    if isinstance(pr, str) and pr.strip():
+        return pr.strip()
+    if isinstance(pr, dict):
+        url = str(pr.get("url") or "").strip()
+        if "/pull/" in url or "/merge_requests/" in url:
+            return url
+    return ""
+
+
 def pr_selector(item: dict) -> str:
     """What to hand `gh pr view`: the item's PR if it names one, else the PR receipt the
     supervisor wrote when it proposed the item's branch, else the LATEST PR receipt, else
@@ -1330,10 +1365,14 @@ def pr_selector(item: dict) -> str:
     One branch can also carry several receipts: a bounce reuses the branch and a fresh PR
     replaces the closed one. The LAST receipt for `branch` is the live PR; the first named
     a closed PR and held every dependent forever (GRPH-1687).
+
+    The field winning here is not the merge. A conflict rework leaves `pr` on the older,
+    conflicted PR while a newer draft carries the signed-off commit (GRPH-2593). `merge`
+    looks at every open PR of the item and merges the one at that commit.
     """
-    pr = item.get("pr")
-    if isinstance(pr, str) and pr.strip():
-        return pr.strip()
+    recorded = _pr_field_url(item.get("pr"))
+    if recorded:
+        return recorded
     branch = str(item.get("branch") or "").strip()
     latest = ""
     for_branch = ""
@@ -1354,9 +1393,9 @@ def pr_receipts(item: dict) -> list[str]:
     ledger order. What `merge` checks when the PR `pr_selector` chose is not at the reviewed
     commit, and what it closes as superseded once one of them lands (GRPH-1219)."""
     urls: list[str] = []
-    pr = item.get("pr")
-    if isinstance(pr, str) and pr.strip():
-        urls.append(pr.strip())
+    recorded = _pr_field_url(item.get("pr"))
+    if recorded:
+        urls.append(recorded)
     for e in item.get("evidence") or []:
         if not isinstance(e, dict) or e.get("kind") != "url":
             continue
@@ -1643,8 +1682,12 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     `siblings` are the item's other PRs (`pr_receipts`). When the selected PR's head is not
     the reviewed commit, the one sibling at that commit (already MERGED first, else OPEN)
     is merged or recorded instead, also when the selected PR is closed; none or several is
-    a hold naming every PR checked and its head (GRPH-1219). After a merge, any other
-    sibling still open is closed as superseded — best effort, never a failed merge.
+    a hold naming every PR checked and its head (GRPH-1219). That lookup happens before
+    paths-unchanged: a conflicted PR whose copy of the item's files still matches the
+    signed-off commit is not merged in place of the PR at that commit (GRPH-2593). When
+    the files do match and no receipt is at the commit, open PRs of the item on the forge
+    are asked too — receipts are not every open PR. After a merge, any other sibling still
+    open is closed as superseded — best effort, never a failed merge.
 
     `covering` is the touchpoints of every OTHER item on this branch that is signed off at the
     reviewed commit (GRPH-1408). A PR's changed files must all sit inside `paths` plus
@@ -1747,6 +1790,17 @@ def _sibling_at(repo: Path, item_id: str, selector: str, url: str, head: str, re
                 f"no other open or merged PR of {item_id} is (checked {checked_prs}) — the branch "
                 "moved after sign-off or the reviewed PR is gone; it needs review again, "
                 "not a merge"), True
+
+
+def _no_pr_at_reviewed(got: Merged) -> bool:
+    """True when `got` is the hold that names every PR and says none is at the commit.
+
+    Any other hold — two PRs at the commit, a sibling that is not yet green — is an
+    answer. Treating it as "keep going with the selected PR" is how a conflicted PR
+    gets merged in place of the signed-off one.
+    """
+    return (not got.ok and not got.pending
+            and "no other open or merged PR" in (got.reason or ""))
 
 
 def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed: str,
@@ -1957,24 +2011,39 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # it. Refusing here is what left the PR open forever after the item was already done.
     head = str(pr.get("headRefOid") or "")
     if not same_commit(head, reviewed):
+        # GRPH-2593. The PR at the signed-off commit is the one to merge, before
+        # paths-unchanged and before publishing onto this branch. A conflict rework
+        # leaves `item.pr` open and DIRTY while the item's own files still match the
+        # new commit, so the paths-unchanged branch retried that conflicted PR and
+        # the newer draft — green, at the signed-off head — stayed a draft.
+        # GRPH-1219. The recursion gets no siblings, so it cannot loop. "no other …
+        # PR" is the hold that means none of them is at the commit.
+        kw = dict(reviewed=reviewed, green=green, paths=paths, release=release,
+                  scans=scans, method=method, covering=covering, checked=checked,
+                  local_full=local_full, red=red)
+        known = tuple(siblings)
+        sibling_hold = (_via_sibling(repo, item_id, selector, pr, siblings=known, **kw)
+                        if known else None)
+        if sibling_hold is not None and not _no_pr_at_reviewed(sibling_hold):
+            return sibling_hold
         if paths_unchanged(repo, reviewed, head, paths):
+            # Receipts are not every open PR. This is the only place a moved head
+            # would be merged anyway (GRPH-1032), and it is where a conflict rework
+            # hides: the item's files match, so the conflicted PR was retried and
+            # the draft at the signed-off commit was never asked (GRPH-2593).
+            # [] means the list could not be read; the receipts already tried stand.
+            extra = tuple(u for u in open_prs_for_item(repo, item_id)
+                          if u not in known and u not in (selector, url))
+            if extra:
+                sibling_hold = _via_sibling(
+                    repo, item_id, selector, pr, siblings=known + extra, **kw)
+                if not _no_pr_at_reviewed(sibling_hold):
+                    return sibling_hold
             checked.append("paths-unchanged")
         else:
-            # GRPH-1219 first. A sibling already at the reviewed commit is the PR the
-            # sign-off vouches for; publishing onto this branch would move a different ref.
-            # The recursion gets no siblings, so it cannot loop. "no other … PR" is the
-            # hold that means none of them is at the commit — the unpushed case.
-            sibling_hold = None
-            if siblings:
-                sibling_hold = _via_sibling(
-                    repo, item_id, selector, pr, reviewed=reviewed, green=green,
-                    paths=paths, release=release, scans=scans, method=method,
-                    siblings=siblings, covering=covering, checked=checked,
-                    local_full=local_full, red=red)
-                unmatched = (not sibling_hold.ok and not sibling_hold.pending
-                             and "no other open or merged PR" in sibling_hold.reason)
-                if not unmatched:
-                    return sibling_hold
+            # A sibling already at the reviewed commit was returned above. What is
+            # left is publishing the signed-off commit onto THIS branch when no
+            # other PR carries it (GRPH-1412), or the hold that names every PR.
             kind, stopped = _push_unpushed_descendant(
                 repo, item_id, selector, url, pr, head, reviewed)
             if kind == "pushed":
