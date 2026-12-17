@@ -334,21 +334,66 @@ def agent_slug(agent_id: str) -> str:
 
 
 def wave_prefix(wave: str) -> str:
-    """`gb/<wave>-`: the prefix every `branch_name(wave, ...)` carries."""
+    """`gb/<wave>-`: the prefix every branch of this wave carries, on every host.
+
+    Deliberately not `gb/<wave>-<host>-`. A listing or a prune under this prefix has to
+    see legacy `gb/<wave>-<slot>` names and every host's `gb/<wave>-<host>-<slot>` names.
+    The host id is added by `branch_name`, not by the prefix.
+    """
     wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
     if not wave_part:
         raise ValueError(f"wave {wave!r} has nothing usable in it")
     return f"{BRANCH_PREFIX}{wave_part}-"
 
 
-def branch_name(wave: str, agent_id: str) -> str:
-    """`gb/<wave>-<agent-short-id>`.
+#: A host-qualified slot under `wave_prefix`: `<16+ even hex>-<digits>`. The same shape
+#: `host_id._valid` accepts. Shorter than 16 and `gb/line-foo-1` (wave `line-foo`, slot 1)
+#: would be read as wave `line`'s host `foo`.
+_HOST_SLOT = re.compile(r"(?:[0-9a-f]{2}){8,}-\d+\Z")
 
-    Named after the AGENT, not the item: one worker owns a cluster rather than a
-    single item, so an item-derived name would stop being true the moment the cluster
-    changed underneath it. Deterministic and collision-free by construction.
+
+def _host_slug(host: str) -> str:
+    """The saved host id, unchanged, once it is one.
+
+    Not truncated. Two machines that shared a prefix of the id would cut the same branch
+    name, which is the collision the id is there to stop. A token that is not an id is
+    refused rather than sanitised into a different name.
     """
-    return f"{wave_prefix(wave)}{agent_slug(agent_id)}"
+    text = (host or "").strip().lower()
+    if not _HOST_SLOT.fullmatch(f"{text}-1"):
+        raise ValueError(f"host id {host!r} is not a saved host id")
+    return text
+
+
+def branch_name(wave: str, agent_id: str, host: str = "") -> str:
+    """`gb/<wave>-<host>-<slot>` for a new cut, or `gb/<wave>-<slot>` when `host` is empty.
+
+    `host` is the id `host_id` saved for the machine the branch is cut on (GRPH-2595).
+    Empty keeps the older form so a caller that is resuming, or a test of that form,
+    still names `gb/<wave>-<slot>`. A new cut passes the saved id: two machines on one
+    wave name then cannot produce the same branch.
+
+    The slot is the whole agent id or slot number, not a prefix of it. Named after the
+    worker's slot, not the item: one worker owns a cluster rather than a single item.
+    """
+    slot = agent_slug(agent_id)
+    if not host:
+        return f"{wave_prefix(wave)}{slot}"
+    return f"{wave_prefix(wave)}{_host_slug(host)}-{slot}"
+
+
+def is_wave_slot(name: str, wave: str) -> bool:
+    """True for this wave's legacy `gb/<wave>-<n>` slot or a host-qualified one.
+
+    `gb/<wave>-<other>-<n>` is included only when `<other>` is a host id (16 or more
+    hex characters, even length). A wave named `line-foo` stays `gb/line-foo-1`, which
+    is not a slot of wave `line`.
+    """
+    prefix = wave_prefix(wave)
+    if not name.startswith(prefix):
+        return False
+    rest = name[len(prefix):]
+    return rest.isdigit() or _HOST_SLOT.fullmatch(rest) is not None
 
 
 @dataclass(frozen=True)
@@ -513,15 +558,17 @@ def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
 
 def create(
     repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
-    listed: TakenNames | None = None,
+    listed: TakenNames | None = None, host: str = "",
 ) -> Worktree:
-    """Cut `gb/<wave>-<agent_id>` from `base` into `path`, claiming the name first.
+    """Cut `gb/<wave>-<host>-<slot>` from `base` into `path`, claiming the name first.
 
-    `listed` (GRPH-2498) is the caller's `taken_wave_names` for this wave. When it read the
-    remote successfully, under `LISTING_FRESH_SECONDS` ago, and does not list this name,
-    it stands in for the per-name read after the claim: a cut is then one claim push.
+    `host` empty cuts the older `gb/<wave>-<slot>` form. A supervisor's new cut passes
+    the saved host id. `listed` (GRPH-2498) is the caller's `taken_wave_names` for this
+    wave. When it read the remote successfully, under `LISTING_FRESH_SECONDS` ago, and
+    does not list this name, it stands in for the per-name read after the claim: a cut
+    is then one claim push.
     """
-    branch = branch_name(wave, agent_id)
+    branch = branch_name(wave, agent_id, host)
     if branch_exists(repo, branch):
         raise BranchExists(
             f"{branch} already exists in {repo}. Refusing to spawn: forcing would "
@@ -2980,11 +3027,12 @@ class Pruned:
 
 
 def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
-    """Every LOCAL `gb/<wave>-<n>` slot branch, by name, with its tip sha.
+    """Every LOCAL slot branch of `wave`, by name, with its tip sha.
 
-    Numeric slots only: `gb/line-*` would also match another wave named `line-foo`.
+    Legacy `gb/<wave>-<n>` and host-qualified `gb/<wave>-<host>-<n>`. Not every ref
+    under the prefix: `gb/line-*` would also match another wave named `line-foo`.
     """
-    prefix = branch_name(wave, "x")[: -len("x")]
+    prefix = wave_prefix(wave)
     out = _git(
         repo, "for-each-ref", "--format=%(refname:short) %(objectname)",
         f"refs/heads/{prefix}*", check=False,
@@ -2992,7 +3040,7 @@ def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for line in out.splitlines():
         name, _, sha = line.strip().partition(" ")
-        if name.startswith(prefix) and name[len(prefix):].isdigit() and sha:
+        if is_wave_slot(name, wave) and sha:
             found[name] = sha
     return found
 

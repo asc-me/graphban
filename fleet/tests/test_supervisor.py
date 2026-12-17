@@ -1806,7 +1806,7 @@ def test_mcp_spawn_resolves_a_base_before_it_cuts_a_worktree():
     assert "fleet.base = resolve_wave_base(fleet.repo, fleet.client)" in src, (
         "spawn must resolve the base itself when startup did not"
     )
-    assert "_tree_for(fleet.repo, fleet.workspace, wave, slot, base=fleet.base.ref)" in src, (
+    assert "_tree_for(fleet.repo, fleet.workspace, wave, slot, base=fleet.base.ref" in src, (
         "spawn must cut the worktree from the resolved base, not from _tree_for's HEAD default"
     )
     assert 'described["base"]' in src, "the reply has to say which ref and which rule"

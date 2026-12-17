@@ -35,7 +35,9 @@ from .state import NotARepository
 from .lock import hold
 from .mcp import Fleet, serve, read_preferences
 from .state import repo_root
-from .supervisor import DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_base, up
+from .supervisor import (
+    DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_base, saved_host_id, up,
+)
 from .tiers import TierTable
 from . import matrix as matrix_mod
 from .watchdog import STALL_AFTER_S
@@ -2453,7 +2455,8 @@ def _bench_run(args: argparse.Namespace) -> int:
     def cut(task, base=None):
         # `base` is a review task's ref: its reviewer reads the change at that commit.
         return sup._tree_for(repo_for(task), workspace, wave, run_tag + "-" + "".join(
-            c if c.isalnum() else "-" for c in task.id), base=base or task.base_sha)
+            c if c.isalnum() else "-" for c in task.id), base=base or task.base_sha,
+            host=sup.saved_host_id())
 
     def start(tree, code, task, scratch, review_skip=()):
         # The scratch client carries the scratch project's key; the source key cannot
@@ -2831,6 +2834,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workspace=Path(args.workspace) if args.workspace else None,
             debug=args.debug,
             wave_base=chosen,
+            host=saved_host_id(),
         )
     except RepoLocked as exc:
         print(f"gbfleet up: {exc}", file=sys.stderr)
