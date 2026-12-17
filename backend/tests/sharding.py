@@ -43,6 +43,13 @@ weights:
   5.40/0.71 = 7.57.
 - `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
   2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
+
+GRPH-2628 (2026-12-17) put the 26 files that had landed unweighted since then on the same
+scale the same way, all in one session: three serial Postgres 16 passes of those 26 plus 34
+weighted files (sampled at 0.5-6s, committed sum 96.13), the 34 at 0.506x/0.509x/0.520x, each
+new file's median of its three scaled readings committed. No new file varied by more than
+1.5x across the passes. Main was at 26 unweighted against the limit of 25 in
+`test_every_test_file_has_a_weight`, so every PR adding a test file went red on that alone.
 """
 from __future__ import annotations
 
