@@ -8,6 +8,12 @@ a failed feed fetch, or a running version that is still the `0.1.0` placeholder,
 unix socket, or `/opt/graphban/current` is a native install). The API container
 does not get a Docker socket. Native apply fetches the GitHub Release tarball
 and starts `graphban_host.py upgrade` — not the source zip.
+
+`FEED_URL` is the Stable channel. GitHub's `/releases/latest` is the release
+marked latest, and a pre-release is never that. A Beta cut is that same release
+with `prerelease` set; promoting it clears the mark and leaves the tarball's
+`digest` unchanged. A body that does not say whether it is a pre-release is
+`unknown`, not Stable.
 """
 from __future__ import annotations
 
@@ -37,6 +43,9 @@ STATES = ("current", "available", "unknown")
 PLACEHOLDER_VERSIONS = frozenset({"", "unknown", "0.1.0"})
 FEED_URL = "https://api.github.com/repos/asc-me/graphban/releases/latest"
 TAG_URL = "https://api.github.com/repos/asc-me/graphban/releases/tags/{tag}"
+CHANNEL_STABLE = "stable"
+CHANNEL_BETA = "beta"
+CHANNEL_UNKNOWN = "unknown"
 _FETCH_TIMEOUT = 3.0
 # httpx timeouts are per phase and do not cover name resolution, so the whole check
 # also runs under one wall-clock deadline (CHECK_DEADLINE).
@@ -110,6 +119,36 @@ def talk(msg: dict, path: str | None = None, *, timeout: float = _HELPER_TIMEOUT
         return {"ok": False, "error": type(e).__name__}
 
 
+def release_channel(body: dict) -> str:
+    """`stable`, `beta`, or `unknown`. A missing `prerelease` flag is unknown, not Stable.
+
+    A draft is unknown too: it is not a cut on either channel.
+    """
+    if not isinstance(body, dict) or body.get("draft") is True:
+        return CHANNEL_UNKNOWN
+    flag = body.get("prerelease")
+    if flag is True:
+        return CHANNEL_BETA
+    if flag is False:
+        return CHANNEL_STABLE
+    return CHANNEL_UNKNOWN
+
+
+def tarball_digest(body: dict, tag: str) -> str:
+    """Checksum GitHub recorded for `graphban-<tag>.tar.gz`. Empty when it recorded none.
+
+    Empty is unmeasured, not a match. Promotion keeps this digest: it does not upload
+    a new tarball, so a before and after that both carry it are the same file.
+    """
+    if not isinstance(body, dict):
+        return ""
+    want = f"graphban-{tag}.tar.gz"
+    for item in body.get("assets") or []:
+        if str(item.get("name") or "") == want:
+            return str(item.get("digest") or "").strip()
+    return ""
+
+
 def _parse_release(body: dict) -> dict | None:
     """Shared GitHub Release shape. `notes_body` is the markdown; missing/null is empty."""
     tag = _TAG_PREFIX.sub("", str(body.get("tag_name") or "").strip())
@@ -124,7 +163,14 @@ def _parse_release(body: dict) -> dict | None:
             break
     raw = body.get("body")
     notes_body = "" if raw is None else str(raw)
-    return {"tag": tag, "url": url, "asset": asset, "notes_body": notes_body}
+    return {
+        "tag": tag,
+        "url": url,
+        "asset": asset,
+        "notes_body": notes_body,
+        "channel": release_channel(body),
+        "digest": tarball_digest(body, tag),
+    }
 
 
 #: Where a release's rule-primitive contract ships: docs/rule-primitive-contract.json in the

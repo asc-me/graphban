@@ -13,10 +13,21 @@ that tag — compose via the host helper, native via `graphban_host.py upgrade`.
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
     python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
     python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
+    python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
+    python3 scripts/graphban_release.py homebrew-channel cli-v0.18.76
+    python3 scripts/graphban_release.py promote-box 2026.12.49
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
 and `stamp` does not touch fleet: that package has its own version and its own command,
 `fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
+
+Channels (GRPH-2620): a Beta box cut is a GitHub pre-release. `promote-box` clears
+that mark and marks the same release latest. It does not pack and does not upload;
+the tarball checksum must be unchanged, and a release with no checksum is not
+promoted. A Beta fleet or CLI cut is a PyPI pre-release (`0.18.76rc1`).
+`check-promotion` refuses a final tag that is not that pre-release's commit. A
+final with no pre-release is not a promotion — the command says so, and does not
+call it the same commit. The gban Homebrew formula follows a Stable CLI cut only.
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
@@ -1894,6 +1905,216 @@ def cmd_v1_ready(repo: pathlib.Path, *, ref: str, fetch: bool, now: float, **kw)
     return 0
 
 
+# --- Channels (GRPH-2620) ----------------------------------------------------------------
+# Stable + Beta. A Beta box cut is a GitHub Release marked pre-release. Promoting it
+# clears that mark and marks the same release latest: the tarball is not rebuilt.
+# A Beta fleet or CLI cut is `X.Y.ZrcN`. The final `X.Y.Z` is built from that commit.
+# Homebrew's gban formula follows a Stable CLI cut only.
+
+CHANNEL_STABLE = "stable"
+CHANNEL_BETA = "beta"
+_CHANNEL_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$")
+
+
+def parse_channel_tag(raw: str) -> dict | None:
+    """A fleet or CLI tag, final or `rcN`. None when it is neither.
+
+    `fleet-v0.18.76rc1` is Beta of `0.18.76`. `fleet-v0.18.76` is the Stable final.
+    """
+    m = _CHANNEL_TAG_RE.fullmatch((raw or "").strip())
+    if not m:
+        return None
+    package = m.group(1)
+    numbers = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    final = ".".join(str(n) for n in numbers)
+    rc = m.group(5)
+    if rc is None:
+        version, channel, rc_n = final, CHANNEL_STABLE, None
+    else:
+        rc_n = int(rc)
+        version, channel = f"{final}rc{rc_n}", CHANNEL_BETA
+    return {
+        "package": package,
+        "tag": f"{package}-v{version}",
+        "version": version,
+        "final": final,
+        "channel": channel,
+        "rc": rc_n,
+        "numbers": numbers,
+    }
+
+
+def homebrew_follows(tag: str) -> bool:
+    """True only for a Stable `gban` (CLI) cut. Beta and fleet do not move the formula."""
+    parsed = parse_channel_tag(tag)
+    return bool(parsed and parsed["package"] == "cli" and parsed["channel"] == CHANNEL_STABLE)
+
+
+def _tag_names(repo: pathlib.Path, pattern: str, *, git_run) -> set[str]:
+    names = set((git_run(repo, "tag", "--list", pattern, check=False).stdout or "").split())
+    remote = git_run(repo, "ls-remote", "--tags", "origin", pattern, check=False)
+    if remote.returncode != 0:
+        return names
+    for line in (remote.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and "refs/tags/" in parts[1]:
+            names.add(parts[1].split("refs/tags/", 1)[1].removesuffix("^{}"))
+    return names
+
+
+def _tag_commit(repo: pathlib.Path, tag: str, *, git_run) -> str | None:
+    proc = git_run(repo, "rev-parse", "--verify", f"{tag}^{{commit}}", check=False)
+    if proc.returncode == 0 and (proc.stdout or "").strip():
+        return proc.stdout.strip()
+    remote = git_run(repo, "ls-remote", "--tags", "origin", tag, check=False)
+    if remote.returncode != 0:
+        return None
+    peeled = plain = ""
+    for line in (remote.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0], parts[1]
+        if ref == f"refs/tags/{tag}^{{}}":
+            peeled = sha
+        elif ref == f"refs/tags/{tag}":
+            plain = sha
+    return peeled or plain or None
+
+
+def _beta_prereleases(repo: pathlib.Path, parsed: dict, *, git_run) -> list[tuple[int, str]]:
+    """`(rc number, tag)` for Beta pre-releases of `parsed`'s final version, highest last."""
+    prefix = f"{parsed['package']}-v{parsed['final']}rc"
+    found = []
+    for name in _tag_names(repo, f"{prefix}*", git_run=git_run):
+        one = parse_channel_tag(name)
+        if (one and one["package"] == parsed["package"] and one["numbers"] == parsed["numbers"]
+                and one["rc"] is not None):
+            found.append((one["rc"], one["tag"]))
+    return sorted(found)
+
+
+def cmd_check_promotion(repo: pathlib.Path, tag: str, *, ref: str, git_run=None) -> int:
+    """A final fleet or CLI version with a Beta pre-release must be that pre-release's commit.
+
+    An `rc` tag is Beta: promotion publishes the final from this commit, and this command
+    does not publish it. A final with no pre-release is not a promotion — it says so,
+    which is not the same as claiming the commits match.
+    """
+    parsed = parse_channel_tag(tag)
+    if parsed is None:
+        return _fail(f"{tag} is not a fleet or CLI release tag")
+    run = git_run or git
+    resolved = run(repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
+    if resolved.returncode != 0 or not (resolved.stdout or "").strip():
+        return _fail(f"could not resolve {ref!r}")
+    sha = resolved.stdout.strip()
+    if parsed["channel"] == CHANNEL_BETA:
+        print(f"{tag}: Beta pre-release of {parsed['final']}; "
+              f"promotion publishes {parsed['package']}-v{parsed['final']} "
+              f"from this commit ({sha[:12]})")
+        return 0
+    rcs = _beta_prereleases(repo, parsed, git_run=run)
+    if not rcs:
+        print(f"{tag}: no Beta pre-release of {parsed['final']} — not a promotion")
+        return 0
+    _n, rc_tag = rcs[-1]
+    rc_sha = _tag_commit(repo, rc_tag, git_run=run)
+    if not rc_sha:
+        return _fail(f"{rc_tag} has no readable commit — not a promotion")
+    if rc_sha != sha:
+        return _fail(f"{tag} is {sha[:12]}, its Beta pre-release {rc_tag} is {rc_sha[:12]} "
+                     "— a final version is built from the pre-release's commit")
+    print(f"{tag}: same commit as {rc_tag} ({sha[:12]})")
+    return 0
+
+
+def cmd_homebrew_channel(tag: str) -> int:
+    """Say whether the gban formula follows this tag. Stable CLI only; anything else does not."""
+    parsed = parse_channel_tag(tag)
+    if parsed is None or parsed["package"] != "cli":
+        print("homebrew_follows=false")
+        if parsed is None:
+            return _fail(f"{tag} is not a CLI release tag — the gban formula follows Stable only")
+        print(f"{tag}: the gban formula follows a Stable CLI cut only")
+        return 0
+    follows = homebrew_follows(tag)
+    print(f"homebrew_follows={'true' if follows else 'false'}")
+    if follows:
+        print(f"{tag}: Stable — the gban formula follows this version")
+    else:
+        print(f"{tag}: Beta — the gban formula is not updated")
+    return 0
+
+
+def _release_view(version: str, gh_run) -> dict | None:
+    proc = gh_run(["release", "view", version, "--json", "tagName,isDraft,isPrerelease,assets"])
+    body = _gh_json(proc)
+    return body if isinstance(body, dict) else None
+
+
+def _asset_digest(view: dict, name: str) -> str:
+    for asset in view.get("assets") or []:
+        if str(asset.get("name") or "") == name:
+            return str(asset.get("digest") or "").strip()
+    return ""
+
+
+def _marked_latest(version: str, gh_run) -> bool | None:
+    """True when the release list says this tag is latest and not a pre-release.
+
+    None when the tag is absent from the list: that is unknown, not latest.
+    """
+    proc = gh_run(["release", "list", "--json", "tagName,isLatest,isPrerelease", "--limit", "100"])
+    body = _gh_json(proc)
+    if not isinstance(body, list):
+        return None
+    for row in body:
+        if str(row.get("tagName") or "") == version:
+            return bool(row.get("isLatest")) and not row.get("isPrerelease")
+    return None
+
+
+def cmd_promote_box(version: str, *, gh_run=None) -> int:
+    """Clear a Beta box cut's pre-release mark and mark it latest.
+
+    Does not pack and does not upload. The tarball checksum after the edit must equal
+    the checksum before it. A cut with no checksum is not promoted.
+    """
+    run = gh_run or gh
+    version = normalize_tag(version)
+    if parse_calver(version) is None:
+        return _fail(f"{version} is not a box cut (YYYY.MM.N)")
+    want = asset_name(version)
+    before = _release_view(version, run)
+    if before is None:
+        return _fail(f"no GitHub Release {version}")
+    if before.get("isDraft"):
+        return _fail(f"{version} is a draft — not a Beta cut")
+    if not before.get("isPrerelease"):
+        return _fail(f"{version} is not a Beta pre-release — nothing to promote")
+    digest = _asset_digest(before, want)
+    if not digest:
+        return _fail(f"{version} has no checksum for {want} — not promoting an unmeasured tarball")
+    edited = run(["release", "edit", version, "--prerelease=false", "--latest=true"])
+    if edited.returncode != 0:
+        return _fail("gh release edit failed: " + (edited.stderr or edited.stdout or "").strip())
+    after = _release_view(version, run)
+    if after is None:
+        return _fail(f"GitHub Release {version} was not readable after promotion")
+    after_digest = _asset_digest(after, want)
+    if not after_digest or after_digest != digest:
+        shown = after_digest or "unmeasured"
+        return _fail(f"promoted {version} tarball checksum {digest} became {shown} "
+                     "— promotion rebuilds nothing")
+    if after.get("isPrerelease"):
+        return _fail(f"{version} is still a pre-release")
+    if _marked_latest(version, run) is not True:
+        return _fail(f"{version} is not the latest Stable release after promotion")
+    print(f"promoted {version} to Stable; {want} checksum {digest} unchanged")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Stamp / publish a Graphban CalVer cut. Does not apply.")
@@ -1941,6 +2162,22 @@ def main(argv: list[str] | None = None) -> int:
     p_v1.add_argument("--line", default=V1_LINE)
     p_v1.add_argument("--project", default="")
 
+    p_prom = sub.add_parser(
+        "check-promotion",
+        help="a final fleet/CLI version must be the same commit as its Beta pre-release")
+    p_prom.add_argument("tag")
+    p_prom.add_argument("--ref", default="HEAD")
+
+    p_brew = sub.add_parser(
+        "homebrew-channel",
+        help="the gban formula follows a Stable CLI cut only")
+    p_brew.add_argument("tag")
+
+    p_box = sub.add_parser(
+        "promote-box",
+        help="promote a Beta box pre-release to Stable without rebuilding the tarball")
+    p_box.add_argument("version")
+
     p_pub = sub.add_parser("publish",
                            help="pack + GitHub Release for the stamped ref")
     p_pub.add_argument("version", nargs="?", default="")
@@ -1971,6 +2208,12 @@ def main(argv: list[str] | None = None) -> int:
                                     notes_path=args.notes or None)
     if args.cmd == "fleet-bump":
         return cmd_fleet_bump(repo, args.version, ref=args.ref)
+    if args.cmd == "check-promotion":
+        return cmd_check_promotion(repo, args.tag, ref=args.ref)
+    if args.cmd == "homebrew-channel":
+        return cmd_homebrew_channel(args.tag)
+    if args.cmd == "promote-box":
+        return cmd_promote_box(args.version)
     if args.cmd == "v1-ready":
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,

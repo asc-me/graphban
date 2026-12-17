@@ -81,7 +81,73 @@ def test_fetch_latest_strips_v_and_drops_empty(monkeypatch):
         "url": "https://github.com/asc-me/graphban/releases/tag/2026.09.1",
         "asset": "",
         "notes_body": "",
+        # The body never said. That is unknown, not Stable.
+        "channel": "unknown",
+        "digest": "",
     }
+
+
+def _release_response(body):
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return body
+
+    return _Resp()
+
+
+def test_the_feed_names_a_beta_cut_and_keeps_its_digest_when_it_is_stable(monkeypatch):
+    """Promotion clears the pre-release mark. The feed reads the same tarball digest.
+
+    Sabotage: drop `digest` from `_parse_release` and this, which calls `fetch_latest`, fails.
+    """
+    digest = "sha256:4c6dae91fe4fe54af6ba19ab144497a953b987a7dd2e305803bc9e2e7d52d9f8"
+    asset = ("https://github.com/asc-me/graphban/releases/download/"
+             "2026.12.49/graphban-2026.12.49.tar.gz")
+    beta = {
+        "tag_name": "2026.12.49",
+        "html_url": "https://github.com/asc-me/graphban/releases/tag/2026.12.49",
+        "draft": False,
+        "prerelease": True,
+        "assets": [{"name": "graphban-2026.12.49.tar.gz", "digest": digest,
+                    "browser_download_url": asset}],
+    }
+    monkeypatch.setattr(svc.httpx, "get", lambda *a, **k: _release_response(beta))
+    got_beta = svc.fetch_latest()
+    svc.reset_github_state()
+    stable = {**beta, "prerelease": False}
+    monkeypatch.setattr(svc.httpx, "get", lambda *a, **k: _release_response(stable))
+    got_stable = svc.fetch_latest()
+    assert got_beta["channel"] == svc.CHANNEL_BETA
+    assert got_stable["channel"] == svc.CHANNEL_STABLE
+    assert got_beta["digest"] == digest == got_stable["digest"]
+    assert got_beta["asset"] == got_stable["asset"] == asset
+
+
+def test_a_release_that_does_not_say_is_unknown_not_stable(monkeypatch):
+    body = {
+        "tag_name": "2026.12.49",
+        "html_url": "https://example/2026.12.49",
+        "draft": False,
+        "assets": [{"name": "graphban-2026.12.49.tar.gz",
+                    "browser_download_url": "https://example/tarball"}],
+    }
+    monkeypatch.setattr(svc.httpx, "get", lambda *a, **k: _release_response(body))
+    got = svc.fetch_latest()
+    assert got["channel"] == svc.CHANNEL_UNKNOWN
+    assert got["digest"] == ""
+
+
+def test_a_draft_is_not_a_channel(monkeypatch):
+    body = {
+        "tag_name": "2026.12.49",
+        "html_url": "https://example/2026.12.49",
+        "draft": True,
+        "prerelease": False,
+    }
+    monkeypatch.setattr(svc.httpx, "get", lambda *a, **k: _release_response(body))
+    assert svc.fetch_latest()["channel"] == svc.CHANNEL_UNKNOWN
 
 
 def test_fetch_latest_names_the_packed_tarball(monkeypatch):
