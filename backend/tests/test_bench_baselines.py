@@ -107,6 +107,16 @@ def test_rollups_without_leaves_score_on_the_check():
     assert (r["E1"]["n"], r["E1"]["green"]) == (1, 1)
 
 
+def test_a_vendor_refusal_is_stored_and_excluded_from_the_score(client, auth):
+    """GRPH-2629. A 403 is not a harness failure and not a miss on the model."""
+    proj, h = _env(client, auth, natural=False)
+    posted = _post(client, proj, h, outcomes=[
+        {"task_id": "t1", "outcome": "vendor_refused", "capabilities": ["A1"]}])
+    assert posted["outcomes"][0]["outcome"] == "vendor_refused"
+    assert posted["rollups"]["A1"]["n"] == 0
+    assert posted["rollups"]["A1"]["excluded"] == 1
+
+
 def test_a_baseline_carries_its_excluded_count(client, auth):
     proj, h = _env(client, auth)
     _post(client, proj, h, outcomes=[
