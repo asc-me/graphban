@@ -66,6 +66,7 @@ from .supervisor import (
     ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, item_status,
     publish_salvaged, reap_stragglers, record_server_error, resolve_wave_base, seats_refusal,
     seats_unrecordable, server_failed, watch_tick, clear_stale_blockers, removed_link_status,
+    sync_cross_project_waits,
 )
 
 # The loop's concerns live in their own modules (GRPH-2455). Every name they define is
@@ -259,16 +260,65 @@ def note_removed_links(wave, client) -> None:
 
 
 def settle_removed_link(client, link_rows) -> dict:
-    """Clear blockers that name only done items, and report a gone link.
+    """Clear blockers that name only landed items, and report a gone link.
 
-    A gone link does not skip the clear. A dependency hold stays put even
-    when the named item is done: done is not merged, and clearing that hold
-    is GRPH-2579, which this does not do.
+    A gone link does not skip the clear, and it does not itself clear a
+    dependency hold. A hold clears only when a live link reaches the other
+    project and that item's work has landed (GRPH-2579). Done is not that.
     """
     return {
         "cleared": clear_stale_blockers(client),
         "link_status": drain_link_status(link_rows),
     }
+
+
+def note_cross_project_waits(wave, client, *, prd: str | None = None) -> None:
+    """Read briefs and record which items wait on a linked project (GRPH-2579).
+
+    A read that does not happen leaves the wave's list as it was. None stays
+    None: that is not looked, which is not "nothing is waiting". A bug in the
+    payload still raises. Only the tool error is swallowed.
+    """
+    try:
+        got = sync_cross_project_waits(client, prd=prd)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("cross_project_wait_unread", detail=str(exc))
+        return
+    if got is None:
+        return
+    wave.cross_project_waits, wave.cross_project_other = got
+
+
+def cross_project_hold(wave) -> bool:
+    """True when this tick's only open build work is a linked-project wait.
+
+    Unread (`None`) is not a wait. A board that still has other open work is
+    not only a wait. A delegation this wave refused is a stall, not a wait.
+    """
+    sentences = getattr(wave, "cross_project_waits", None)
+    other = getattr(wave, "cross_project_other", None)
+    if not sentences or other is None or other:
+        return False
+    if getattr(wave, "delegate_refused", None):
+        return False
+    return True
+
+
+def cross_project_covers(wave, unfinished: dict) -> bool:
+    """True when every unfinished item is one of this wave's cross-project waits.
+
+    An unread list does not cover anything. An empty unfinished set is not a
+    wait exit: there is nothing to reclassify.
+    """
+    sentences = getattr(wave, "cross_project_waits", None)
+    if not isinstance(sentences, list) or not sentences or not unfinished:
+        return False
+    waiting: set[str] = set()
+    for line in sentences:
+        item = str(line).split(" waiting on ", 1)[0].strip()
+        if item:
+            waiting.add(item)
+    return all(item in waiting for item in unfinished)
 
 
 def run(
@@ -910,6 +960,7 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
         except (ToolFailed, ServerUnreachable, NotPermitted) as exc:
             observe.emit("drain_retry", detail=str(exc))
         note_removed_links(wave, planner)
+        note_cross_project_waits(wave, planner)
         finished = [c for c in children if not c.running]
         if finished:
             _report_exits(finished, supervisor, wave, ledger=planner)
@@ -1631,6 +1682,7 @@ def _loop(
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
                    base_branch=base, scope_prd=prd)
         note_removed_links(wave, planner)
+        note_cross_project_waits(wave, planner, prd=prd)
         # GRPH-834: checked HERE, right after the tick that reads the exit records, and before
         # anything else this pass can spawn. `_cap_children` guards `--max-children` at the
         # spawn site, and that is the wrong shape for a budget: a wave whose last child has
@@ -2412,6 +2464,14 @@ def _loop(
             sleep(poll)
             continue
 
+        # GRPH-2579. The only open build work waits on a linked project's item.
+        # Counting these polls toward idle is how that drain exited stuck, and
+        # a restart would miss the first pass after the other project's merge.
+        if cross_project_hold(wave):
+            empty = 0
+            sleep(poll)
+            continue
+
         empty += 1
         if empty >= empty_ticks:
             if ci_stuck and not rows:
@@ -2529,12 +2589,19 @@ def _finish(
     # hours; that exit is `stuck`, and it names each item and why.
     stuck: list[dict] | None = None
     read = None
+    waiting_detail = ""
     if prd and not line and reason in ("idle", "idle-with-waits"):
         got = _prd_stuck(planner, prd, wave, list(waits))
         if got is not None:
             unfinished, items, holds = got
             read = (items, holds)
-            if unfinished:
+            if unfinished and cross_project_covers(wave, unfinished):
+                # Every remaining build item is a linked-project wait. That is
+                # waiting, not stuck and not idle (GRPH-2579).
+                reason = "waiting"
+                exit_code = 0
+                waiting_detail = "; ".join(wave.cross_project_waits or [])
+            elif unfinished:
                 reason = outcome_mod.STUCK
                 exit_code = 1
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
@@ -2553,7 +2620,7 @@ def _finish(
         notify_adapter_dead(planner, wave, None if line else prd, on_notice=on_notice)
     elif prd and not line:
         notify_outcome(planner, wave, reason, prd, on_notice=on_notice, read=read)
-    return Report(
+    report = Report(
         ok=exit_code == 0,
         reason=reason,
         exit=exit_code,
@@ -2566,6 +2633,9 @@ def _finish(
         stuck=stuck,
         wave=wave,
     )
+    if waiting_detail:
+        report.detail = waiting_detail
+    return report
 
 
 #: A PRD id no deployment will ever hold, used to ask the server whether it filters at all.

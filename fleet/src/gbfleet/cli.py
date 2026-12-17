@@ -451,6 +451,13 @@ def build_parser() -> argparse.ArgumentParser:
              "unstick child per stuck drain and reason; review-ready starts a review-only child "
              "for a review item nothing else owns (GRPH-P115 D1)")
     until.add_argument(
+        "--include-unopted", action="store_true",
+        help="with --on prd-approved: also take approved PRDs with open work that have not "
+             "been opted in to a standing watcher, on the same terms as opted-in ones (one "
+             "drain per clone per cycle). A PRD a person turned off still holds, and this "
+             "never turns on merging: a drain merges only when its PRD's opt-in says merge "
+             "(GRPH-2585)")
+    until.add_argument(
         "--cap", type=int, default=None, metavar="TOKENS",
         help="a standing watcher's spend cap: tokens its children may spend in any rolling 24 "
              "hours, read from the server's attempt records. Required with --on; there is no "
@@ -1183,7 +1190,8 @@ def _watch(args, api_key: str) -> int:
             settle=lambda: watcher_mod.report_attempts(directory, gate_client.post_attempt),
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
-                                                           every=every))
+                                                           every=every),
+            unopted=bool(getattr(args, "include_unopted", False)))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1292,11 +1300,19 @@ def _until(args) -> int:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2
         args.on = args.on[0]
+        if args.include_unopted and args.on != watcher_mod.PRD_APPROVED:
+            print(f"gbfleet until: --include-unopted applies only to --on "
+                  f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)
+            return 2
         if args.prd or args.line is not None or args.drain:
             print("gbfleet until: --on cannot be combined with --prd, --line or --drain",
                   file=sys.stderr)
             return 2
         return _watch(args, api_key)
+    if args.include_unopted:
+        print(f"gbfleet until: --include-unopted needs --on {watcher_mod.PRD_APPROVED}",
+              file=sys.stderr)
+        return 2
     if args.line is not None and args.prd:
         print("gbfleet until: --prd and --line cannot be combined", file=sys.stderr)
         return 2

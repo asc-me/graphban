@@ -40,6 +40,9 @@ from .lock import RepoLocked, probe
 from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
+#: `watcher_opt_in_source` when a person set the opt-in by hand (backend `services.prds`,
+#: GRPH-2406). A person's off is never overridden by `--include-unopted` (GRPH-2585).
+OPT_IN_SOURCE_PERSON = "person"
 WAIT_DECISION = "wait-decision"
 STUCK = "stuck"
 REVIEW_READY = "review-ready"
@@ -167,13 +170,20 @@ class ServerView:
                 # the PRD and the server's words, and asks again next time.
                 out.append({"id": prd, "refused": str(exc)})
                 continue
-            out.append({
+            row = {
                 "id": prd,
                 "status": got.get("status", ""),
                 "watcher_opt_in": bool(got.get("watcher_opt_in")),
                 "watcher_merge": bool(got.get("watcher_merge")),
                 "task_count": count,
-            })
+            }
+            # A missing key is not "nobody set it". `get` would turn that into ""
+            # and `--include-unopted` would treat a server that never answered as
+            # not-a-person (GRPH-2585). Null and "" are an answer: nobody recorded
+            # a source. Only a key the reply actually carried is copied across.
+            if "watcher_opt_in_source" in got:
+                row["watcher_opt_in_source"] = got.get("watcher_opt_in_source") or ""
+            out.append(row)
         return out
 
 
@@ -378,11 +388,42 @@ def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
     if candidates:
         reason, subject = candidates[0]
         return row_for(reason, subject, waiting=True)
-    return {"drain": drain, "prd": prd, "reason": REASON_IDLE,
-            "live": any(live(r) for r in items),
-            "ci_running": any(ci(r) for r in build),
-            "open_decision": any(person_wait(r) for r in items),
-            "detail": ", ".join(str(r["id"]) for r in build[:10])}
+    row = {"drain": drain, "prd": prd, "reason": REASON_IDLE,
+           "live": any(live(r) for r in items),
+           "ci_running": any(ci(r) for r in build),
+           "open_decision": any(person_wait(r) for r in items),
+           "detail": ", ".join(str(r["id"]) for r in build[:10])}
+    # GRPH-2579. Every build item carries the cross-project wait mark: the drain
+    # is waiting on another project's item, not idle. A mix does not set this —
+    # one ready item is still a stall the cycle may act on.
+    if build and all(_cross_project_wait(r) for r in build):
+        row["cross_project_wait"] = True
+        row["live"] = False
+        row["ci_running"] = False
+        row["open_decision"] = False
+        row["detail"] = _wait_detail(build)
+    return row
+
+
+def _cross_project_wait(row: dict) -> bool:
+    from .supervisor import CROSS_PROJECT_WAIT
+
+    return CROSS_PROJECT_WAIT in str(row.get("blocker") or "")
+
+
+def _wait_detail(build: list[dict]) -> str:
+    """Item ids plus the keys their blockers name, so the log names the other item."""
+    from .supervisor import blocker_item_keys
+
+    named: list[str] = []
+    for row in build[:10]:
+        item_id = str(row.get("id") or "")
+        if item_id and item_id not in named:
+            named.append(item_id)
+        for key in blocker_item_keys(str(row.get("blocker") or "")):
+            if key not in named:
+                named.append(key)
+    return ", ".join(named)
 
 
 def _norm_server(url: object) -> str:
@@ -716,6 +757,9 @@ def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
         name = until_option(name) if name.startswith("--") else name
         if skip:
             skip = False
+        elif name == "--include-unopted":
+            # A watcher's choice of which PRDs to take; the drain it starts has one PRD.
+            continue
         elif name in ("--on", "--cap", "--wave"):
             skip = not eq
         elif name == "--merge":
@@ -980,8 +1024,16 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
           log: Callable[[str], None] = print,
           busy: Callable[[], str | None] = lambda: None,
           notify: Callable[[str, str], None] | None = None,
-          gate: Callable[[], str] = lambda: "") -> list[str]:
-    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
+          gate: Callable[[], str] = lambda: "",
+          unopted: bool = False) -> list[str]:
+    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started.
+
+    `unopted` (`--include-unopted`, GRPH-2585) also takes an approved PRD with open work that
+    was never opted in, on the same terms as an opted-in one. A PRD a person turned off
+    (`watcher_opt_in_source` is `person`) stays skipped either way. A reply that does not
+    carry `watcher_opt_in_source` at all is not "not a person": under the flag that PRD is
+    skipped, because a missing answer cannot prove a person left it alone. The flag never
+    turns on merging: a drain merges only when that PRD's own `watcher_merge` says so."""
     started: list[str] = []
     held: str | None = None
     checked = False
@@ -1002,8 +1054,22 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
             continue
         if not prd.get("watcher_opt_in"):
-            log(f"watcher: {pid} skipped: not opted in to a standing watcher")
-            continue
+            source = prd.get("watcher_opt_in_source") or ""
+            if source == OPT_IN_SOURCE_PERSON:
+                log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
+                    "a person turned it off")
+                continue
+            # The key's absence is a different fact from an empty source. An empty
+            # source means the server looked and nobody recorded one. No key means
+            # the server did not say, and starting the drain would spend on a PRD
+            # a person may have turned off (GRPH-2585).
+            if unopted and "watcher_opt_in_source" not in prd:
+                log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
+                    "the server did not say who set it")
+                continue
+            if not unopted:
+                log(f"watcher: {pid} skipped: not opted in to a standing watcher")
+                continue
         if not prd.get("task_count"):
             log(f"watcher: {pid} skipped: no tasks filed")
             continue
@@ -1065,7 +1131,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           paused: Callable[[], bool] = lambda: False,
           announce: Callable[[str, str], None] = lambda kind, subject: None,
           report: Callable[[], None] = lambda: None,
-          settle: Callable[[], object] = lambda: None) -> None:
+          settle: Callable[[], object] = lambda: None,
+          unopted: bool = False) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -1077,7 +1144,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     server refusal (GRPH-2290). `report()` is called once per cycle that is not paused
     (GRPH-2342): a paused watcher is not watching, so it does not say it is. `settle()` posts
     the attempts of children that have exited (GRPH-2309): before each cycle, so the spend cap
-    reads them, and once more before returning.
+    reads them, and once more before returning. `unopted` is `cycle`'s (GRPH-2585).
     """
     sleep = sleep or time.sleep
     children: list[tuple[str, subprocess.Popen]] = []
@@ -1110,8 +1177,12 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: begin(wait, start(wait)))
         else:
+            # The PRD's own merge choice reaches `start`; dropping it here raised a TypeError
+            # for any PRD whose opt-in says merge.
             cycle(view, directory=directory, busy=busy, log=log, notify=notify, gate=gate,
-                  start=lambda prd: begin(prd, start(prd)))
+                  unopted=unopted,
+                  start=lambda prd, merge=False: begin(
+                      prd, start(prd, merge=True) if merge else start(prd)))
         children = _finish(children, announce)
         if not children:
             settled()
@@ -1248,7 +1319,8 @@ def cycle_stuck(view: StuckView, *, directory: Path,
         key = stuck_key(drain, reason)
         tag = f"watcher: {drain} ({reason})"
         if reason != REASON_STUCK:
-            waiting = ("a CI run is in progress" if row.get("ci_running")
+            waiting = ("waiting on a linked project's item" if row.get("cross_project_wait")
+                       else "a CI run is in progress" if row.get("ci_running")
                        else "it has a live child or lease" if row.get("live")
                        else "it is waiting on an open wait:decision or another person wait"
                        if row.get("open_decision") else "")

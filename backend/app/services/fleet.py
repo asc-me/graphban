@@ -1789,6 +1789,10 @@ OPEN_TOOLS: dict[str, str] = {
     "list_project_links": "every role that files or waits across a link has to see "
                           "whether it is open or gone; a role that could not read that "
                           "would treat a removed link as if nobody had looked",
+    "put_contract": "both ends of a link write or file a contract change, and a worker "
+                    "on either project has to; a planner gate would hide the owning side's edit",
+    "get_contract": "both ends read the contract the link carries, including a worker "
+                    "whose brief must include it; a role that could not read it would omit the spec",
 
     # ---- open, and NOBODY HAS ARGUED IT (GRPH-516) ---------------------------------------
     # Each of these is a candidate the ticket names and none is obvious. They are recorded as

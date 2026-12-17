@@ -51,7 +51,7 @@ from app.version import __version__
 
 #: The primitive API this server provides. Bump the minor for additive changes, the major for
 #: a removed primitive or a new required param; the pinned fixtures then fail the PR (below).
-PRIMITIVE_API = "1.12.0"
+PRIMITIVE_API = "1.13.0"
 
 #: Raw Ed25519 public keys (hex) whose signatures are trusted. The graphban-rules signing job
 #: holds the matching private key; it never enters this repo. An empty tuple would refuse every pack.
@@ -213,6 +213,15 @@ register_primitive(Primitive(
     "evidence_attached", "checked",
     Enforcer("graphban_source", "app/services/items.py"),
     {"kinds": Param("str")}, stage="Review"))
+# GRPH-2580. `enforced`: an adopted link rule narrows what a live link allows.
+# A smaller `allow` tightens. `to_project_id` has no comparator, so retargeting
+# is not a proposal. `on_direction` stays tighten: proposing the rule on is a tighten.
+register_primitive(Primitive(
+    "link_reach", "enforced",
+    Enforcer("graphban_source", "app/security/authz.py"),
+    {"allow": Param("list", required=True, comparator="superset_loosens"),
+     "to_project_id": Param("str", required=True)},
+    stage="Plan"))
 
 
 def contract() -> dict:

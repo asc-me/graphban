@@ -9,6 +9,11 @@ drain rebuilds the held item against the old text.
 The new clauses come back in `unfiled_section_clauses`, and `items` names the covering
 item whose section changed under its intent hold. A section whose current clauses are
 all on items still reports nothing.
+
+An open item that was never stamped does not cover the section (GRPH-2605). P129's
+build item was `blocked` on v1.2, and a decision item on the same section had never
+been claimed. The dry run read that silence as "the section is covered" and listed
+nothing. An item stamped against the current baseline still covers it.
 """
 import pytest
 
@@ -144,6 +149,94 @@ def test_a_prose_only_rebaseline_reports_nothing(db, monkeypatch):
     out = _dry(db, prd)
     assert out["proposals"] == []
     assert out["unfiled_section_clauses"] == []
+
+
+def _hold_then(db, item, status):
+    """Claim, so the start baseline is stamped, then leave the item in `status`."""
+    items_svc.claim_item(db, item.id, "agent:two")
+    if status == "in_progress":
+        db.refresh(item)
+        return item
+    released = items_svc.release_item(db, item.id, "agent:two", to_status=status)
+    assert released is not None and released.status == status
+    return released
+
+
+@pytest.mark.parametrize("status", ["blocked", "backlog", "next", "in_progress"])
+def test_an_unstamped_item_does_not_hide_clauses_a_held_item_missed(db, monkeypatch, status):
+    """P129: the build item holds an older baseline, and a never-claimed item shares the section.
+
+    The decision item's description overlaps the new clause in words and does not
+    carry it. Each new clause is unfiled and names the held item.
+    """
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = _approve(db, prd_svc.create_prd(
+        db, title="Ids", project_id="core", body=_body(_V1)))
+    item = items_svc.create_item(
+        db, title="Implement: Renumbering", project_id="core",
+        prd_id=prd.id, prd_section=_SECTION,
+        description=f"## Acceptance\n- {_OLD}\n")
+    item = _hold_then(db, item, status)
+    # Filed before the rebaseline, never claimed: no start stamp. Words from the
+    # new clause sit in the prose, which is not the clause being on the item.
+    sibling = items_svc.create_item(
+        db, title="Decide: numbering", project_id="core", status="blocked",
+        prd_id=prd.id, prd_section=_SECTION,
+        description=(
+            "Two linked projects came up while numbering was discussed.\n\n"
+            "## Acceptance\n- a person has chosen one option\n"))
+    assert sibling.baseline_at_claim is None
+    _rebaseline(db, prd, _body(_V2))
+    db.refresh(item)
+    db.refresh(sibling)
+
+    hold = prd_svc.intent_hold(db, item)
+    assert hold is not None and hold["section_affected"] is True
+    assert hold["started_against"] == "v1.0" and hold["baseline_version"] == "v1.1"
+    assert prd_svc.intent_hold(db, sibling) is None
+
+    out = _dry(db, prd)
+    assert out["proposals"] == []
+    assert out["unassigned_clauses"] == []
+    assert out["superseded"] == []
+    by_clause = {u["clause"]: u for u in out["unfiled_section_clauses"]}
+    assert set(by_clause) == {_NEW, _NEW_2}
+    for clause in (_NEW, _NEW_2):
+        assert by_clause[clause] == {
+            "clause": clause, "sections": [_SECTION], "items": [item.key]}
+
+    from app.services.assistant_tools import _decompose_leftovers
+    text = " ".join(_decompose_leftovers(out))
+    assert _NEW in text and _NEW_2 in text
+    assert item.key in text and sibling.key not in text
+    assert "held by" in text
+
+
+def test_an_item_stamped_on_the_current_baseline_still_covers_the_section(db, monkeypatch):
+    """GRPH-2036 holds when someone actually started against the text the rebaseline froze."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = _approve(db, prd_svc.create_prd(
+        db, title="Ids", project_id="core", body=_body(_V1)))
+    older = items_svc.create_item(
+        db, title="Implement: Renumbering", project_id="core",
+        prd_id=prd.id, prd_section=_SECTION,
+        description=f"## Acceptance\n- {_OLD}\n")
+    older = _hold_then(db, older, "blocked")
+    prd = _rebaseline(db, prd, _body(_V2))
+    later = items_svc.create_item(
+        db, title="Implement: Renumbering, continued", project_id="core",
+        prd_id=prd.id, prd_section=_SECTION,
+        description=f"## Acceptance\n- {_OLD}\n")
+    items_svc.claim_item(db, later.id, "agent:three")
+    db.refresh(later)
+    assert later.baseline_at_claim == "v1.1"
+    assert prd_svc.intent_hold(db, later) is None
+    assert prd_svc.intent_hold(db, older)["section_affected"] is True
+
+    out = _dry(db, prd)
+    assert out["proposals"] == []
+    assert out["unfiled_section_clauses"] == []
+    assert out["unassigned_clauses"] == []
 
 
 def test_an_edit_without_a_rebaseline_still_covers_the_open_item(db, monkeypatch):

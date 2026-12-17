@@ -81,6 +81,8 @@ def test_create_project_link_stays_local():
     assert "create_project_link" in mcp_proxy.LOCAL_TOOLS
     assert "remove_project_link" in mcp_proxy.LOCAL_TOOLS
     assert "list_project_links" in mcp_proxy.LOCAL_TOOLS
+    assert "put_contract" in mcp_proxy.LOCAL_TOOLS
+    assert "get_contract" in mcp_proxy.LOCAL_TOOLS
 
 
 def test_a_link_records_who_created_it(client):

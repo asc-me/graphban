@@ -292,9 +292,18 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
                 continue  # names and the console's tag ride on a row inserted by its id column
             if (name, column) == ("sync_project", "cloud_project_id"):
                 continue
-            for pid in (walk["pid"], other):
-                db.execute(tables[name].insert().values(
-                    **_row_for(tables[name], column, pid), **parents.get(name, {})))
+            for n, pid in enumerate((walk["pid"], other)):
+                extra = dict(parents.get(name, {}))
+                # The filed item lives in another project. filed_from_project_id names
+                # the one about to be deleted, and that row is not the doomed
+                # project's to lose (GRPH-2577). project_id is a real foreign key, so
+                # the generic row builder leaves it out.
+                if (name, column) == ("items", "filed_from_project_id"):
+                    extra["project_id"] = "core"
+                    extra["number"] = 880_000 + n
+                row = _row_for(tables[name], column, pid)
+                row.update(extra)
+                db.execute(tables[name].insert().values(**row))
         db.commit()
         for name, column in svc._UNLINKED_PROJECT_REFS:
             assert _count(db, tables[name], column, walk["pid"]) == 1, name
@@ -310,9 +319,12 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
                 f"{name}.{column} still holds the deleted project"
             assert _count(db, tables[name], column, other) == 1, \
                 f"{name}: the delete took another project's row"
-        # Kept on purpose, by name: the spend, and the withdrawal the next sync owes the console.
+        # Kept on purpose, by name: the spend, the withdrawal the next sync owes
+        # the console, and a filed item's provenance of the linking project.
         for name in ("llm_call_spans", "spec_publish"):
             assert _count(db, tables[name], "project_id", walk["pid"]) == 1, name
+        assert _count(db, tables["items"], "filed_from_project_id", walk["pid"]) == 1
+        assert _count(db, tables["items"], "filed_from_project_id", other) == 1
     finally:
         db.close()
 
