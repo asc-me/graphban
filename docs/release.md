@@ -134,14 +134,19 @@ the machine; this is that refusal.
 fix; the release refuses until the tag is removed or the item is out of the range. Nothing
 else marks an item partial — a "(partial)" in a PR title does not.
 
-The rule reads the items in the range with the project **agent key** over one paged MCP
-`search_items` call (`fields=full`, `POST /api/mcp`, header `X-API-Key`), and keeps status,
-kind and the `partial` tag. It does not call `get_item_details` per item: that builds the
-whole brief, a cut of about sixty items takes minutes, and one read over the timeout
-refuses the release. A read that times out once is retried; a read that keeps failing still
-refuses, and the message says why. It also needs the Graphban server gban uses.
-`GET /api/items/{id}` accepts only a user JWT, so this rule does not call it — an agent key
-is answered 401 there (GRPH-2603).
+The rule reads the items in the range with the project **agent key** over MCP
+`search_items` (`POST /api/mcp`, header `X-API-Key`). Status is a lean call — id, title
+and status, no `fields=full`. The partial mark is a second lean call,
+`tags=["partial"]`: an id in that result carries the tag. A lean status row has no tags,
+and that is not "not partial". `fields=full` builds the full dict for every project item
+and only then slices the page, so each page took about 22s on the live ledger, over the
+10s timeout; this rule does not ask for it. `get_item_details` per item is the same
+refusal: it builds the whole brief, and one slow read refuses the release. Kind is not on
+a lean row. Notes and the hotfix check read it with one `fields=full` call whose limit
+covers the project and whose timeout is 60s — one call, not a page of 100. A read that
+times out once is retried; a read that keeps failing still refuses, and the message says
+why. It also needs the Graphban server gban uses. `GET /api/items/{id}` accepts only a
+user JWT, so this rule does not call it — an agent key is answered 401 there (GRPH-2603).
 
 - **URL:** `GRAPHBAN_URL`, else `url` in `~/.graphban/gban.json` (written by `gban login`).
 - **Key:** `GRAPHBAN_API_KEY` (a `gb_sk_…` key), else the project key **`gban setup`** stored

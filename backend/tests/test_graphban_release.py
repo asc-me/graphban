@@ -466,17 +466,22 @@ class _Seen(list):
     def __init__(self):
         super().__init__()
         self.arguments: list[dict] = []
+        self.timeouts: list[float] = []
 
 
-def _install_ledger(monkeypatch, answers: dict):
+def _install_ledger(monkeypatch, answers: dict, *, page_cap: int | None = None,
+                    full_times_out: bool = False):
     """A server that 401s `GET /api/items/{id}` and answers MCP `search_items`.
 
     `answers` maps an item id to a `get_item_details`-shaped envelope, or to the int 401
     when the key is refused on the MCP route too. A `not_found` envelope is an item the
-    ledger does not have: it is left off the page. `search_items` is paged with the
-    caller's limit and offset, in `answers` order. A `get_item_details` call is still
-    answered per id, so a reader that goes back to that tool is visible in `seen`.
-    Returns the list of (url, tool-or-method) the rule called.
+    ledger does not have: it is left off the page. Lean calls (no `fields=full`) return
+    id/title/status and name that projection, and `tags` filters the catalog first — the
+    live handler does both before it slices. `fields=full` returns the stored row. With
+    `full_times_out`, that call raises TimeoutError, which is what the live server does
+    inside the 10s items-done budget. `page_cap` shortens a page the caller asked to be
+    larger, so a reader that stops after one page misses a later id. A `get_item_details`
+    call is still answered per id. Returns the list of (url, tool-or-method) the rule called.
     """
     import io
     import urllib.error
@@ -504,6 +509,7 @@ def _install_ledger(monkeypatch, answers: dict):
         arguments = body["params"].get("arguments") or {}
         seen.append((req.full_url, tool))
         seen.arguments.append(arguments)
+        seen.timeouts.append(timeout)
         assert req.get_header("X-api-key")
         if refused:
             raise urllib.error.HTTPError(req.full_url, 401, "no", {},
@@ -511,11 +517,29 @@ def _install_ledger(monkeypatch, answers: dict):
         if tool == "get_item_details":
             item = arguments["id"]
             return io.BytesIO(json.dumps(answers[item]).encode())
+        if arguments.get("fields") == "full" and full_times_out:
+            raise TimeoutError("timed out")
+        pool = catalog
+        want = {str(tag).lower() for tag in (arguments.get("tags") or [])}
+        if want:
+            pool = [row for row in pool
+                    if want & {str(tag).lower() for tag in (row.get("tags") or [])}]
         limit = int(arguments.get("limit") or 25)
+        if page_cap:
+            limit = min(limit, page_cap)
         offset = int(arguments.get("offset") or 0)
-        page_rows = catalog[offset:offset + limit]
-        page = {"results": page_rows, "total": len(catalog), "limit": limit,
-                "offset": offset, "has_more": offset + limit < len(catalog)}
+        chunk = pool[offset:offset + limit]
+        if arguments.get("fields") == "full":
+            rows = chunk
+            projection = None
+        else:
+            rows = [{"id": row.get("id"), "title": row.get("title") or row.get("id"),
+                     "status": row.get("status")} for row in chunk]
+            projection = ["id", "title", "status"]
+        page = {"results": rows, "total": len(pool), "limit": limit,
+                "offset": offset, "has_more": offset + limit < len(pool)}
+        if projection is not None:
+            page["fields"] = projection
         envelope = {"jsonrpc": "2.0", "id": 1, "result": {
             "content": [{"type": "text", "text": json.dumps(page)}],
             "isError": False,
@@ -535,6 +559,8 @@ def test_server_kinds_reads_item_kind_over_mcp_and_treats_not_found_as_no_kind(m
     assert got == {"GRPH-1": "feature", "GRPH-9": ""}
     assert seen == [("http://box:8080/api/mcp", "search_items")]
     assert seen.arguments[0]["fields"] == "full"
+    assert seen.arguments[0]["limit"] == rel._LEDGER_LIMIT
+    assert seen.timeouts[0] >= rel._FULL_READ_TIMEOUT
 
     import io
     import urllib.error
@@ -544,6 +570,30 @@ def test_server_kinds_reads_item_kind_over_mcp_and_treats_not_found_as_no_kind(m
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", refused)
     with pytest.raises(rel.KeyRefused, match="the key was refused"):
+        rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+def test_a_lean_page_is_not_read_as_no_kind(monkeypatch):
+    """A page that names its fields and leaves kind out is not 'no kind'.
+
+    Drop the projection check and this returns '' — a feature the notes then omit,
+    and a fix the hotfix check treats as unread only when the key is missing, which
+    a present id with no kind key is not.
+    """
+    import io
+
+    def fake_open(req, timeout=0):
+        page = {"results": [{"id": "GRPH-1", "title": "a change", "status": "done"}],
+                "fields": ["id", "title", "status"],
+                "total": 1, "limit": 10000, "offset": 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    with pytest.raises(rel.KindsUnreadable, match="kind"):
         rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
 
 
@@ -573,7 +623,17 @@ def test_items_done_reads_status_over_mcp_when_the_jwt_route_rejects_the_agent_k
     assert gh.created()
     assert seen
     assert all(url.endswith("/api/mcp") and tool == "search_items" for url, tool in seen)
-    assert all(call.get("fields") == "full" for call in seen.arguments)
+    # Items-done runs before the notes ask for kind. Those reads are lean.
+    # A later fields=full call is server_kinds, not this rule. Point the
+    # status read back at fields=full and done_reads is empty.
+    done_reads = []
+    for call in seen.arguments:
+        if call.get("fields") == "full":
+            break
+        done_reads.append(call)
+    assert len(done_reads) >= 2
+    assert all(call.get("fields") != "full" for call in done_reads)
+    assert any(call.get("tags") == ["partial"] for call in done_reads)
     assert "could not be read" not in err
     assert "401" not in err
 
@@ -609,20 +669,23 @@ def test_an_item_mcp_does_not_have_is_not_in_the_ledger(tmp_path, capsys, monkey
     assert "could not be read" not in err
 
 
-def test_items_done_reads_sixty_items_in_one_light_call(monkeypatch):
-    """A cut of 60 items is one `search_items` page, not one `get_item_details` each.
+def test_items_done_reads_sixty_items_in_two_lean_calls(monkeypatch):
+    """A cut of 60 items is two lean `search_items` calls, not one `get_item_details` each.
 
-    The fake answers in well under a second. One call is what keeps the check well under
-    a minute; sixty brief reads are the refusal this fixes. Point the check back at
-    `get_item_details` per id and `seen` is sixty calls.
+    The fake answers in well under a second. Status, then `tags=["partial"]`. Neither asks
+    for `fields=full`: on the live server that page takes ~22s and the 10s timeout refuses
+    it. Point the check back at `get_item_details` per id and `seen` is sixty calls.
     """
     ids = [f"GRPH-{n}" for n in range(1, 61)]
     seen = _install_ledger(monkeypatch, {i: _mcp_ok(i, status="done", tags=[]) for i in ids})
     got = rel.server_item_states(ids, config=lambda: ("http://box:8080", "k"))
     assert got == {i: ("done", False) for i in ids}
-    assert seen == [("http://box:8080/api/mcp", "search_items")]
+    assert seen == [("http://box:8080/api/mcp", "search_items"),
+                    ("http://box:8080/api/mcp", "search_items")]
     assert seen.arguments == [
-        {"query": "", "fields": "full", "limit": rel._LEDGER_PAGE, "offset": 0}]
+        {"query": "", "limit": rel._LEDGER_LIMIT, "offset": 0},
+        {"query": "", "limit": rel._LEDGER_LIMIT, "offset": 0, "tags": ["partial"]}]
+    assert all(call.get("fields") != "full" for call in seen.arguments)
 
 
 def test_items_done_follows_a_later_page(monkeypatch):
@@ -630,11 +693,33 @@ def test_items_done_follows_a_later_page(monkeypatch):
     ids = [f"GRPH-{n}" for n in range(1, 102)]
     target = ids[-1]
     seen = _install_ledger(monkeypatch, {
-        i: _mcp_ok(i, status="done", tags=["partial"] if i == target else []) for i in ids})
+        i: _mcp_ok(i, status="done", tags=["partial"] if i == target else []) for i in ids},
+        page_cap=100)
     got = rel.server_item_states([target], config=lambda: ("http://box:8080", "k"))
     assert got == {target: ("done", True)}
+    status_calls = [call for call in seen.arguments if call.get("tags") != ["partial"]]
+    partial_calls = [call for call in seen.arguments if call.get("tags") == ["partial"]]
+    assert [call["offset"] for call in status_calls] == [0, 100]
+    assert [call["offset"] for call in partial_calls] == [0]
+
+
+def test_a_fields_full_timeout_does_not_refuse_the_items_done_check(monkeypatch):
+    """The live server spends ~22s on every `fields=full` page, over the 10s timeout.
+
+    The wanted ids sit at the end of a ledger of 2500, which is where a release's items
+    are. `fields=full` times out. The lean reads answer, including the partial mark.
+    Point the check back at `fields=full` and this raises timed out.
+    """
+    ids = [f"GRPH-{n}" for n in range(1, 2501)]
+    wanted = ids[-60:]
+    answers = {i: _mcp_ok(i, status="done", tags=["partial"] if i == wanted[0] else [])
+               for i in ids}
+    seen = _install_ledger(monkeypatch, answers, full_times_out=True)
+    got = rel.server_item_states(wanted, config=lambda: ("http://box:8080", "k"), timeout=10)
+    assert got[wanted[0]] == ("done", True)
+    assert all(got[i] == ("done", False) for i in wanted[1:])
     assert len(seen) == 2
-    assert [call["offset"] for call in seen.arguments] == [0, rel._LEDGER_PAGE]
+    assert all(call.get("fields") != "full" for call in seen.arguments)
 
 
 def test_a_timed_out_items_read_is_retried_and_the_check_passes(
@@ -648,8 +733,24 @@ def test_a_timed_out_items_read_is_retried_and_the_check_passes(
         calls["n"] += 1
         if calls["n"] == 1:
             raise TimeoutError("timed out")
-        page = {"results": [{"id": "GRPH-9", "status": "done", "tags": [], "kind": "fix"}],
-                "total": 1, "limit": 100, "offset": 0, "has_more": False}
+        arguments = json.loads(req.data)["params"]["arguments"]
+        # The call that recovers is the items-done status search. Kind is a
+        # later fields=full read and is not what this retry is proving.
+        if calls["n"] == 2:
+            assert arguments.get("fields") != "full"
+        tags = [str(tag).lower() for tag in (arguments.get("tags") or [])]
+        if arguments.get("fields") == "full":
+            rows = [{"id": "GRPH-9", "title": "a change", "status": "done",
+                     "kind": "fix", "tags": []}]
+            page = {"results": rows, "total": 1,
+                    "limit": arguments.get("limit") or 0,
+                    "offset": arguments.get("offset") or 0, "has_more": False}
+        else:
+            rows = [] if "partial" in tags else [
+                {"id": "GRPH-9", "title": "a change", "status": "done"}]
+            page = {"results": rows, "fields": ["id", "title", "status"],
+                    "total": len(rows), "limit": arguments.get("limit") or 0,
+                    "offset": arguments.get("offset") or 0, "has_more": False}
         body = {"jsonrpc": "2.0", "id": 1, "result": {
             "content": [{"type": "text", "text": json.dumps(page)}],
             "isError": False,
@@ -694,17 +795,21 @@ def test_a_read_that_keeps_timing_out_refuses_with_the_reason(
     assert rel.RULE_ITEMS_DONE in err and "not publishing" in err
 
 
-def test_a_lean_page_does_not_read_as_not_partial(tmp_path, capsys, monkeypatch):
-    """A page that names its fields and omits tags is not 'not partial'.
+def test_a_lean_status_page_still_reads_the_partial_mark(tmp_path, capsys, monkeypatch):
+    """A lean status row has no tags. The partial mark is the `tags=["partial"]` read.
 
-    Drop the `fields` check and this publishes: the row says done and carries no tag.
+    Drop that read and decide partial from the status row, and this publishes: the row
+    says done and carries no tag.
     """
     import io
 
     def fake_open(req, timeout=0):
-        page = {"results": [{"id": "GRPH-9", "title": "a change", "status": "done"}],
-                "fields": ["id", "title", "status"],
-                "total": 1, "limit": 100, "offset": 0, "has_more": False}
+        arguments = json.loads(req.data)["params"]["arguments"]
+        # The same lean row either way. Only which query it was answers partial.
+        rows = [{"id": "GRPH-9", "title": "a change", "status": "done"}]
+        page = {"results": rows, "fields": ["id", "title", "status"],
+                "total": 1, "limit": arguments.get("limit") or 0,
+                "offset": 0, "has_more": False}
         body = {"jsonrpc": "2.0", "id": 1, "result": {
             "content": [{"type": "text", "text": json.dumps(page)}],
             "isError": False,
@@ -720,9 +825,8 @@ def test_a_lean_page_does_not_read_as_not_partial(tmp_path, capsys, monkeypatch)
                               items=rel.server_item_states)
     err = capsys.readouterr().err
     assert rc == 1 and not gh.created()
-    assert "did not report tags" in err
-    assert "could not be read" in err
-    assert "not publishing" in err
+    assert "GRPH-9 is marked partial" in err
+    assert "could not be read" not in err
 
 
 # ---- GRPH-2519: guardrails are release rules ------------------------------------------
@@ -793,15 +897,35 @@ def _gban_home(tmp_path, monkeypatch, *, settings=None, keys=None, session=None)
 
 
 def _ledger(monkeypatch, status="done"):
-    """MCP `search_items` answers. The rule posts to `/api/mcp`, not `GET /api/items`."""
+    """MCP `search_items` answers. The rule posts to `/api/mcp`, not `GET /api/items`.
+
+    `tags=["partial"]` returns no rows: this item is not partial, and handing it
+    back on that question would mark it partial. A lean call names its projection.
+    `fields=full` returns kind so the notes can classify.
+    """
     import io
 
     seen: list[str] = []
 
     def fake_open(req, timeout=0):
         seen.append(req.get_header("X-api-key"))
-        page = {"results": [{"id": "GRPH-9", "status": status, "tags": [], "kind": ""}],
-                "total": 1, "limit": 100, "offset": 0, "has_more": False}
+        arguments = {}
+        if req.data:
+            arguments = (json.loads(req.data).get("params") or {}).get("arguments") or {}
+        tags = [str(tag).lower() for tag in (arguments.get("tags") or [])]
+        full = arguments.get("fields") == "full"
+        if "partial" in tags:
+            rows: list[dict] = []
+        elif full:
+            rows = [{"id": "GRPH-9", "title": "a change", "status": status,
+                     "tags": [], "kind": "fix"}]
+        else:
+            rows = [{"id": "GRPH-9", "title": "a change", "status": status}]
+        page: dict = {"results": rows, "total": len(rows),
+                      "limit": arguments.get("limit") or 10000,
+                      "offset": arguments.get("offset") or 0, "has_more": False}
+        if not full:
+            page["fields"] = ["id", "title", "status"]
         body = {"jsonrpc": "2.0", "id": 1, "result": {
             "content": [{"type": "text", "text": json.dumps(page)}],
             "isError": False,
@@ -1042,7 +1166,9 @@ def test_the_runbook_says_which_rules_are_on_with_no_file_and_how_partial_is_mar
     assert "supervisor.json" in text and "gban setup" in text  # GRPH-2602
     rule = text[text.index("### Rule: `release.requires_items_done`"):]
     rule = rule[:rule.index("### Rule: `release.requires_tag_free`")]
-    assert "search_items" in rule and "fields=full" in rule and "gb_sk_" in rule
+    assert "search_items" in rule and "gb_sk_" in rule
+    assert 'tags=["partial"]' in rule
+    assert "fields=full" in rule  # named as the page this rule does not ask for
     assert "get_item_details" in rule  # the per-item brief this rule does not call
     assert "GET /api/items/{id}" in rule and "user JWT" in rule
     assert "the key was refused" in rule
