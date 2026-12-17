@@ -260,13 +260,27 @@ class Adapter:
         """
         return asked == answered
 
+    def compared_version(self, reported: str) -> tuple[int, ...]:
+        """The version `resolve` checks against `support`: the first dotted run, by default.
+
+        Overridden only where a banner names another token as the CLI surface the adapter
+        depends on — grok's `[unified]` channel, whose `public` version is that surface and
+        whose leading build number is not (GRPH-2613).
+        """
+        return parse_version(reported)
+
+    def compared_note(self, reported: str) -> str:
+        """Which token of `reported` was compared, when that is not the obvious one. "" by default."""
+        return ""
+
     def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
         """The line `resolve` raises when `version` is outside `support` (GRPH-2549).
 
         Overridden where a banner carries more than one version (grok) or where the binary
         under this adapter's name can turn out to be a different product (cursor-agent), so
         the refusal names what was printed and what was compared rather than a bare number.
-        `version` is still `parse_version(reported)`: the first dotted run, for every adapter.
+        `version` is `compared_version(reported)`: the first dotted run, except where an
+        adapter names another token (grok's `[unified]` public version, GRPH-2613).
         """
         return (
             f"adapter {self.name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
@@ -791,6 +805,10 @@ class Resolved(NamedTuple):
     adapter: "Adapter"
     binary: Path
     version: str
+    #: Which token of the banner the range check compared, when it was not the first dotted
+    #: run (`adapter.compared_note`). The `version` label is fitted to 32 characters and can
+    #: lose that token, so it is carried whole for the doctor (GRPH-2613).
+    compared: str = ""
 
 
 def resolve(
@@ -821,7 +839,7 @@ def resolve(
         )
 
     reported = _run_version(found, adapter.version_argv)
-    version = parse_version(reported)
+    version = adapter.compared_version(reported)
     if not adapter.support.permits(version):
         raise VersionUnsupported(adapter.version_refusal(found, reported, version), parsed=version)
 
@@ -841,7 +859,8 @@ def resolve(
     adapter.check_catalog(found, model, tuning)
 
     # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
-    return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
+    return Resolved(adapter=adapter, binary=found, version=fit_version(reported),
+                    compared=adapter.compared_note(reported))
 
 
 def check_model(name: str, adapter: "Adapter", found: Path, model: str) -> None:

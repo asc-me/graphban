@@ -425,6 +425,17 @@ What does fit is the first run of dotted numbers, compared as a tuple of ints:
 *within their own scheme*, which is all a per-adapter range needs. A range is never
 compared across vendors.
 
+One exception, grok's unified channel (GRPH-2613). Its banner carries two versions —
+`grok 2.0.21 (87734434fd21, public 1.0.112) [unified]` — a 2.x build number and the public
+CLI version it ships. On a `[unified]` banner the adapter compares the **public** version
+against the 1.0 – 2.0 range, because that is the CLI surface (`--trust`, `--prompt-file`,
+the project seat) the range guards; the build number is named and not compared. `gbfleet
+doctor --adapter grok` says so on its PASS line (`public 1.0.112 compared, build 2.0.21 not
+compared`). A unified build whose public version is 2.0 or later is refused naming that
+public version, and a plain `grok 2.x` banner without `[unified]` is still compared on its
+first version and refused, as before. The unified channel has no 1.x artifacts, so a host
+on it cannot pin back to a stable 1.x.
+
 ## Nothing carrying a credential goes on argv
 
 argv is readable by every process on the machine. Declining to sandbox (PRD-22 D-k) is a

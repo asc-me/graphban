@@ -406,7 +406,9 @@ def check_adapter(report: Report, name: str) -> None:
     except AdapterError as exc:
         report.add(f"adapter {name}", FAIL, str(exc))
         return
-    report.add(f"adapter {name}", PASS, f"{found.binary} — {found.version}")
+    detail = f"{found.binary} — {found.version}"
+    compared = getattr(found, "compared", "")  # GRPH-2613: which banner token was compared
+    report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
 
 
 def check_claude_login(report: Report) -> None:
