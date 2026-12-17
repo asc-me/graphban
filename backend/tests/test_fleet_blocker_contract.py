@@ -32,8 +32,10 @@ FLEET = Path(__file__).resolve().parents[2] / "fleet" / "src" / "gbfleet"
 #: given a marker check below — that is the point.
 KNOWN_WRITERS = {
     ("supervisor.py", "merge_blocker(reason)"),
-    # GRPH-2579. `sync_cross_project_waits` writes `text` from `cross_project_wait_text`.
-    # `test_cross_project_wait_sentence_is_accepted` holds that sentence to the server rule.
+    # GRPH-2579. `_absorb_wait` writes `text` from `cross_project_wait_text`.
+    # `sync_cross_project_waits` calls it for the brief pass and the scoped pass
+    # (GRPH-2614). `test_cross_project_wait_sentence_is_accepted` holds that
+    # sentence to the server rule.
     ("supervisor.py", "text"),
     ("until_merge.py", "external_hold_text(checks)"),
     ("until_delegate.py", "text"),
@@ -146,23 +148,25 @@ def test_merge_blocker_prefix_names_a_person():
 
 
 def test_cross_project_wait_sentence_is_accepted(client, auth):
-    """`sync_cross_project_waits` writes `blocker: text` from `cross_project_wait_text`.
+    """`_absorb_wait` writes `blocker: text` from `cross_project_wait_text`.
 
-    The fleet posts that sentence through `update_item`. The server accepts it
-    because the other item's key resolves, and refuses the same sentence when
-    that key resolves to nothing — the mark alone is not a hold the rule knows.
+    `sync_cross_project_waits` calls it for the brief pass and the scoped pass
+    (GRPH-2614). The fleet posts that sentence through `update_item`. The
+    server accepts it because the other item's key resolves, and refuses the
+    same sentence when that key resolves to nothing — the mark alone is not a
+    hold the rule knows.
     """
     mark = _module_str("supervisor.py", "CROSS_PROJECT_WAIT")
     assert _returns_use(
         _function("supervisor.py", "cross_project_wait_text"), "CROSS_PROJECT_WAIT")
-    writer = _function("supervisor.py", "sync_cross_project_waits")
+    writer = _function("supervisor.py", "_absorb_wait")
     built = [ast.unparse(n.value) for n in ast.walk(writer)
              if isinstance(n, ast.Assign)
              and any(isinstance(t, ast.Name) and t.id == "text" for t in n.targets)]
     assert built == ["cross_project_wait_text(keys)"], built
     writes = [ast.unparse(v) for name, v, fn in _writers()
               if name == "supervisor.py" and fn is not None
-              and fn.name == "sync_cross_project_waits"]
+              and fn.name == "_absorb_wait"]
     assert writes == ["text"], writes
 
     def _make(title: str) -> dict:
