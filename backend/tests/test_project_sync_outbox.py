@@ -63,8 +63,9 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0283"]
-    assert script.get_revision("0283").down_revision == "0282"  # GRPH-2624, box release channel
+    assert script.get_heads() == ["0284"]
+    assert script.get_revision("0284").down_revision == "0283"  # GRPH-2624, box release channel
+    assert script.get_revision("0283").down_revision == "0282"  # GRPH-2594, drain host scopes
     assert script.get_revision("0282").down_revision == "0281"  # GRPH-2612, drain reservation waits
     assert script.get_revision("0281").down_revision == "0280"  # GRPH-2596, displaced host seen
     assert script.get_revision("0280").down_revision == "0279"  # GRPH-2596, drain host proof
