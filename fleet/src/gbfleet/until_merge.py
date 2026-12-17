@@ -882,6 +882,20 @@ def _gone_branches(planner, rows: list[dict], repo: Path, base: str, seen: dict,
     return kept, waits
 
 
+def gh_merge_failure(reason: str) -> bool:
+    """A merge that failed because `gh` could not run or is not logged in.
+
+    This host, not the item (GRPH-2598): not "no PR", and not a reason to leave
+    `done`. A `gh` failure is never read as a fault in the work. The caller is
+    `Merger._attempt`; a test that only calls this function does not pin that.
+    """
+    text = reason or ""
+    if wt_mod.gh_not_authenticated(text):
+        return True
+    low = text.lower()
+    return "gh could not run" in low or "gh is not installed" in low
+
+
 def _note_pr_wait(logged: set, item: str, reason: str, *, head: str = "") -> None:
     # GRPH-2559. `gh` with no credential ends its refusal on its own GH_TOKEN setup line,
     # which says nothing about why a box whose deploy key just pushed cannot open a PR.

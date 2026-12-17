@@ -1296,13 +1296,70 @@ def _loop(
                 "capacity": cap.seats, "owner": cycle_owner,
                 "spend": drain.spend.verdict(), "leased": leased}
 
+    # GRPH-2598. gh/push for this process, re-measured on the keep interval, not
+    # every poll. `declared_caps` is the list the server was last told.
+    cap_cache = heartbeat_mod.CapabilityCache(repo)
+    declared_caps: list | None = None
+
+    def _offer_names(live_now: list) -> list[str]:
+        if drain is not None:
+            cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
+            names = [str(a) for a in (cap.adapters or ()) if a]
+            if adapter and adapter not in names:
+                names.append(adapter)
+            return names
+        return [adapter] if adapter else []
+
+    def _declare_capabilities(live_now: list) -> None:
+        """Tell the server what this host measured, before the merger asks.
+
+        `renew_leases` and `update_offer` stay false: this post must not give
+        cluster leases back and must not zero the seats the keep post records.
+        A 404 is a scope in no drain — remembered until the next probe, so a
+        scope added to a drain is declared on the next measurement. Any other
+        miss is not remembered: the next poll tries again, and a failed probe
+        is not "still has gh".
+        """
+        nonlocal declared_caps
+        if not merger.enabled:
+            return
+        drain_ref = merger.drain
+        scope_ref = "" if drain_ref else (merger.prd_id or merger.line_id)
+        if not drain_ref and not scope_ref:
+            return
+        if not callable(getattr(planner, "post_drain_host", None)):
+            return
+        caps = cap_cache.current(_offer_names(live_now))
+        if declared_caps == caps and not cap_cache.probed:
+            return
+        host = str(registration_capabilities(None).get("host") or "")
+        if not host:
+            return
+        try:
+            planner.post_drain_host(
+                agent_id=agent_id, drain=drain_ref, host=host, capacity=None,
+                adapters=[], seats=0, keep=[], capabilities=caps, scope=scope_ref,
+                renew_leases=False, update_offer=False)
+        except ObservationRefused as exc:
+            if getattr(exc, "status", None) == 404:
+                declared_caps = list(caps)
+            observe.emit("drain_host_unread", detail=f"capabilities not declared ({exc})")
+            return
+        except Exception as exc:  # noqa: BLE001 — an unread declaration is not a capability
+            observe.emit("drain_host_unread", detail=f"capabilities not declared ({exc})")
+            return
+        declared_caps = list(caps)
+
     def _keep_host(live_now: list) -> None:
         """GRPH-2411. Declare this host on its drain and renew what its live seats build."""
         if host_leases is None:
             return
         cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
-        host_leases.keep(live_now, owners, capacity=cap.seats,
-                         adapters=cap.adapters or (adapter,))
+        names = cap.adapters or (adapter,)
+        measured = (cap_cache.current(names)
+                    if callable(getattr(planner, "post_drain_host", None)) else None)
+        host_leases.keep(live_now, owners, capacity=cap.seats, adapters=names,
+                         capabilities=measured)
 
     #: GRPH-2410. The scheduler's owner map for THIS cycle, made fresh after each record read:
     #: the seat count, its re-read before a mint and the delegation share one sweep.
@@ -1846,6 +1903,9 @@ def _loop(
         # GRPH-846, GRPH-880. The merger discovers candidates from the attestation, not from
         # observing departures. An item already `done` with a sign_off attestation is a
         # candidate on the first tick.
+        # GRPH-2598. This cycle's measurement lands before the ask, so a host that
+        # lost `gh` is not granted on a declaration from the previous cycle.
+        _declare_capabilities(live)
         if merger.tick(wave):
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through

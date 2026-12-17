@@ -234,6 +234,66 @@ def remote_tip(repo):
     return tip
 
 
+def _probe(fn, repo):
+    """What a capability probe returned, or None when it raised.
+
+    An exception is not a capability, and it is not the previous answer: the
+    caller must not keep a stale `gh` (GRPH-2598).
+    """
+    try:
+        return fn(repo)
+    except Exception:  # noqa: BLE001 — unread is not "has gh"
+        return None
+
+
+def measured_capabilities(repo, adapters=(), *, gh_probe=None, push_probe=None) -> list[str]:
+    """Usable adapter names plus `gh` and/or `push`, measured now.
+
+    A probe that returns False or None, or raises, does not add that name.
+    Unread is not "has gh" (GRPH-2598).
+    """
+    names = {str(a).strip() for a in adapters or () if str(a or "").strip()}
+    if _probe(gh_probe or wt_mod.gh_can_read_prs, repo) is True:
+        names.add("gh")
+    if _probe(push_probe or wt_mod.can_push, repo) is True:
+        names.add("push")
+    return sorted(names)
+
+
+class CapabilityCache:
+    """`gh` / `push` for one until process, re-measured at most every `interval`.
+
+    Adapter names are joined on each read, so a change of adapter does not wait
+    on the probe. A probe that raises replaces the cached extras: the last True
+    is not kept.
+    """
+
+    def __init__(self, repo, *, interval: float = 50.0, clock=time.monotonic,
+                 gh_probe=None, push_probe=None):
+        self.repo = repo
+        self.interval = interval
+        self.clock = clock
+        self.gh_probe = gh_probe
+        self.push_probe = push_probe
+        self.probed = False
+        self._at = -1e9
+        self._extras: list[str] = []
+        self._known = False
+
+    def current(self, adapters=()) -> list[str]:
+        self.probed = False
+        moment = self.clock()
+        if not self._known or moment - self._at >= self.interval:
+            self._extras = measured_capabilities(
+                self.repo, (), gh_probe=self.gh_probe, push_probe=self.push_probe)
+            self._at = moment
+            self._known = True
+            self.probed = True
+        names = {str(a).strip() for a in adapters or () if str(a or "").strip()}
+        names.update(self._extras)
+        return sorted(names)
+
+
 class DrainLeases:
     """This host's cluster leases on one drain record (GRPH-2411).
 
@@ -370,12 +430,15 @@ class DrainLeases:
         return out
 
     def keep(self, live, owners: dict, *, capacity: int | None, adapters, force: bool = False,
-             now: float | None = None) -> dict | None:
+             now: float | None = None, capabilities: list | None = None) -> dict | None:
         """Declare this host and renew the leases its live seats still build.
 
         A seed whose seat is no longer running is dropped here, so its cluster is given back on
         this post. Posts when what it keeps changed, or a third of the lease window has passed.
-        Returns the server's reply, or None when nothing was posted or it did not land."""
+        `capabilities` (measured `gh` / `push` plus the adapter names) is sent when given, and
+        a change of it posts even inside the window. None omits the field, so a caller that
+        does not measure leaves the stored list alone. Returns the server's reply, or None
+        when nothing was posted or it did not land."""
         moment = self.clock() if now is None else now
         running = [c for c in live if getattr(c, "running", False)]
         rows: list[dict] = []
@@ -394,17 +457,21 @@ class DrainLeases:
                 if head:
                     row["head"] = head
                 rows.append(row)
+        cap_part = tuple(capabilities) if capabilities is not None else None
         key = (tuple(sorted((r["item"], r.get("branch") or "", r.get("head") or "")
-                            for r in rows)), len(running), capacity)
+                            for r in rows)), len(running), capacity, cap_part)
         interval = max(5.0, self.lease_seconds / KEEP_SHARE)
         if (not force and not dropped and key == self._kept_key
                 and moment - self._kept_at < interval):
             return None
         names = sorted({str(a) for a in adapters or () if a})
+        posted: dict = {"agent_id": self.agent_id, "drain": self.drain, "host": self.host,
+                        "capacity": capacity, "adapters": names, "seats": len(running),
+                        "keep": rows}
+        if capabilities is not None:
+            posted["capabilities"] = list(capabilities)
         try:
-            got = self.client.post_drain_host(agent_id=self.agent_id, drain=self.drain,
-                                              host=self.host, capacity=capacity,
-                                              adapters=names, seats=len(running), keep=rows)
+            got = self.client.post_drain_host(**posted)
         except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
             self._say("keep", "drain_host_unread",
                       f"drain {self.drain!r}: host declaration not recorded ({exc})")

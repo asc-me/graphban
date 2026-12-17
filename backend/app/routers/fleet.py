@@ -558,16 +558,27 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
 class DrainHostIn(BaseModel):
     """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
     leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
-    agent on the drain is given back."""
+    agent on the drain is given back.
+
+    `capabilities` is what this cycle measured (adapter names plus `gh` and/or `push`).
+    Omit it and the stored list is left as it was. `renew_leases` false writes the host
+    row without touching cluster leases. `update_offer` false leaves capacity, adapters
+    and seats as stored. Name `drain`, or `scope` when this key cannot name the drain.
+    """
 
     project_id: str | None = None
     agent_id: str
-    drain: str
+    drain: str = ""
+    scope: str = ""
     host: str
     capacity: int | None = None
     adapters: list[str] = []
     seats: int = 0
     keep: list[dict] = []
+    #: None: the field was omitted. [] is a declaration that measured none.
+    capabilities: list[str] | None = None
+    renew_leases: bool = True
+    update_offer: bool = True
 
 
 @router.post("/drain-host")
@@ -582,9 +593,13 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     except fleet_svc.NotYourAgent as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
-        return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
-                                       host=body.host, capacity=body.capacity,
-                                       adapters=body.adapters, seats=body.seats, keep=body.keep)
+        return drains_svc.declare_host(
+            db, project_id=pid, agent_id=agent, drain_ref=body.drain or "",
+            scope_ref=body.scope or "", host=body.host, capacity=body.capacity,
+            adapters=body.adapters, seats=body.seats, keep=body.keep,
+            capabilities=body.capabilities, renew_leases=body.renew_leases,
+            update_offer=body.update_offer,
+            allowed_project_ids=authz.key_writable_ids(db, key))
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:

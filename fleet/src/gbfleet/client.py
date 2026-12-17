@@ -617,15 +617,27 @@ class Graphban:
             raise ObservationRefused(f"{CLUSTER_LEASE_PATH}: empty reply")
         return got
 
-    def post_drain_host(self, *, agent_id: str, drain: str, host: str,
+    def post_drain_host(self, *, agent_id: str, drain: str = "", host: str,
                         capacity: int | None, adapters: list[str], seats: int,
-                        keep: list[dict], timeout: float = 10.0) -> dict:
+                        keep: list[dict], capabilities: list[str] | None = None,
+                        scope: str = "", renew_leases: bool | None = None,
+                        update_offer: bool | None = None,
+                        timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
-        Raises ObservationRefused when it did not land."""
-        payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
-                   "adapters": list(adapters), "seats": seats, "keep": list(keep),
-                   "project_id": self.project_id or None}
+
+        `capabilities` is what this cycle measured (adapter names plus `gh` / `push`).
+        None omits the field, so the server leaves the stored list alone. `renew_leases`
+        false and `update_offer` false are sent as false: they are values, not absences.
+        `scope` names the PRD or line when this host cannot name the drain. Raises
+        ObservationRefused when it did not land.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "host": host,
+                   "capacity": capacity, "adapters": list(adapters), "seats": seats,
+                   "keep": list(keep), "project_id": self.project_id or None,
+                   "scope": scope or None, "capabilities": (
+                       list(capabilities) if capabilities is not None else None),
+                   "renew_leases": renew_leases, "update_offer": update_offer}
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")

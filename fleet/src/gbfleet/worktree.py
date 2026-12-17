@@ -2703,6 +2703,101 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     return None
 
 
+#: How long a capability probe may block the until loop. A real push or a `gh`
+#: listing can wait on the network; this one must not (GRPH-2598).
+PROBE_TIMEOUT = 5.0
+
+#: A dry-run push that says one of these was refused the credential, not the ref.
+_PUSH_AUTH_FAIL = (
+    "permission denied",
+    "authentication failed",
+    "could not read from remote",
+    "terminal prompts disabled",
+    "support for password authentication was removed",
+    "invalid username or token",
+    "authentication required",
+    "the requested url returned error: 403",
+    "the requested url returned error: 401",
+)
+
+#: A dry-run that reached the remote and was refused by policy. The credential worked.
+_PUSH_POLICY = (
+    "protected branch",
+    "hook declined",
+    "pre-receive hook declined",
+)
+
+
+def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool | None:
+    """True only when `gh` is logged in and can list this repo's PRs.
+
+    False when it has no credential, the checkout has no remote to ask, or the
+    repo's PRs are refused (403/404). None when `gh` could not be asked: unread
+    is not a capability (GRPH-2598).
+    """
+    from . import observe
+
+    observe.touch_loop()
+    try:
+        if not remote_for(repo):
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        done = subprocess.run(
+            ["gh", "pr", "list", "--limit", "1", "--json", "number"],
+            cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return True
+    text = f"{done.stderr or ''}\n{done.stdout or ''}"
+    if gh_not_authenticated(text):
+        return False
+    low = text.lower()
+    if any(mark in low for mark in ("403", "404", "forbidden", "not found")):
+        return False
+    return None
+
+
+def can_push(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool | None:
+    """True when this host can authenticate a push to the repo's remote.
+
+    A dry-run of HEAD. Exit 0, or a policy rejection (non-fast-forward, a
+    protected branch, a hook), means the credential was accepted. An auth
+    failure is False. No remote, or git that could not be asked, is None:
+    unread is not "can push" and is not "cannot push". Never `--force`, and
+    never a push that updates a ref (GRPH-2598).
+    """
+    from . import observe
+
+    observe.touch_loop()
+    try:
+        remote = remote_for(repo)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not remote:
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "push", "--dry-run", remote, "HEAD"],
+            cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+            env=git_env(repo),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return True
+    text = f"{done.stderr or ''}\n{done.stdout or ''}"
+    low = text.lower()
+    if any(mark in low for mark in _PUSH_AUTH_FAIL):
+        return False
+    if push_rejected(text) or any(mark in low for mark in _PUSH_POLICY):
+        return True
+    return None
+
+
 #: Why a local wave branch was kept by `prune_wave_branches`. Each is a reason the
 #: branch may still be the only copy of something, or still in use.
 KEPT_WORKTREE = "worktree"
