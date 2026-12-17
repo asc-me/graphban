@@ -116,7 +116,8 @@ from .until_merge import (
     ci_verdict,
     EXTERNAL_RED_HOLD_AFTER, EXTERNAL_HOLD_MARK, external_hold_text, _lift_external_hold,
     _external_cycles, _hold_external_red, _take_external_red, _note_branch_mismatch,
-    review_ci_branch, _ci_attested, _TRANSPORT_ERROR, transport_flake_jobs,
+    review_ci_branch, _release_if_ci_will_not_run, _ci_attested, _TRANSPORT_ERROR,
+    transport_flake_jobs,
     _rerun_transport_flake, _ANSI, _JOB_ID, _FAILED_LINE, _TALLY_COUNTS, _TALLY_LINE,
     _TIMEOUT_LINE, _CANCELED_LINE, job_killed, _LOG_STAMP, _VITEST_FAIL, _VITEST_ERROR,
     _VITEST_TALLY, _TSC_ERROR, _FORMATS_LOOKED_FOR, _vitest_and_tsc_from_log,
@@ -1830,6 +1831,21 @@ def _loop(
             # starts no reviewer, is not reported as a person's, and gets one again when
             # `suite_green` lands on its head and the server releases it.
             ci_held = [r for r in rows if review_held_for_ci(r)]
+            # GRPH-2591. A hold that only waits on CI never ends when the PR
+            # conflicts, or when no run was registered for the head. Bounce
+            # those on this pass. An unreadable PR stays the wait it was.
+            kept_held: list[dict] = []
+            for held_row in ci_held:
+                held_branch, held_head = review_ci_branch(repo, held_row, ci_logged)
+                if _release_if_ci_will_not_run(
+                        repo, held_row,
+                        branch=held_branch or str(held_row.get("branch") or ""),
+                        head=held_head or str(held_row.get("head_commit") or ""),
+                        logged=ci_logged, planner=planner, agent_id=agent_id,
+                        allow_no_run=True):
+                    continue
+                kept_held.append(held_row)
+            ci_held = kept_held
             progress["ci_held"] = [{"item": str(r.get("id") or ""),
                                     "branch": str(r.get("branch") or "")} for r in ci_held]
             rows = [r for r in rows if not review_hold_withheld(r)]

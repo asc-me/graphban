@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 INSTALL = "brew install gh   # or see https://cli.github.com"
@@ -305,6 +306,137 @@ def ci_green(repo: Path, branch: str, head: str) -> bool:
         return False
     state, at, _ = ci_rollup(repo, branch)
     return state == "green" and at == head
+
+
+@dataclass(frozen=True)
+class PrHead:
+    """Mergeability and the check runs on a review PR's head (GRPH-2591).
+
+    `readable` is False when `gh` could not be asked. That is not "clean" and not
+    "no runs": a caller that cannot see the PR must not bounce it.
+    """
+
+    readable: bool
+    mergeable: str = ""
+    status: str = ""
+    head: str = ""
+    base: str = ""
+    runs: tuple[dict, ...] = ()
+    pushed_at: float | None = None
+
+
+def _commit_epoch(text: str) -> float | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _head_pushed_at(commits: object, head: str) -> float | None:
+    """Committer time of the head, or of the last listed commit when the oid is absent."""
+    if not isinstance(commits, list) or not commits:
+        return None
+    wanted = (head or "").strip().lower()
+    chosen = None
+    for entry in commits:
+        if not isinstance(entry, dict):
+            continue
+        oid = str(entry.get("oid") or "").strip().lower()
+        if wanted and oid and (oid == wanted or oid.startswith(wanted) or wanted.startswith(oid)):
+            chosen = entry
+    if chosen is None and isinstance(commits[-1], dict):
+        chosen = commits[-1]
+    if not isinstance(chosen, dict):
+        return None
+    return _commit_epoch(str(chosen.get("committedDate") or ""))
+
+
+def pr_head_state(repo: Path, branch: str) -> PrHead:
+    """`mergeable`, `mergeStateStatus`, and the check runs on `branch`'s PR head.
+
+    Unreadable (no `gh`, no PR, a non-JSON answer) is `readable=False`. An empty
+    rollup is a readable PR on which GitHub registered no run for the head.
+    """
+    if not branch or not find():
+        return PrHead(False)
+    try:
+        done = _gh(repo, "pr", "view", branch, "--json",
+                   "mergeable,mergeStateStatus,headRefOid,baseRefName,"
+                   "statusCheckRollup,commits")
+    except (OSError, subprocess.SubprocessError):
+        return PrHead(False)
+    if done.returncode != 0:
+        return PrHead(False)
+    try:
+        data = json.loads(done.stdout or "{}")
+    except ValueError:
+        return PrHead(False)
+    if not isinstance(data, dict):
+        return PrHead(False)
+    rollup = data.get("statusCheckRollup") or []
+    runs = tuple(c for c in rollup if isinstance(c, dict)) if isinstance(rollup, list) else ()
+    head = str(data.get("headRefOid") or "")
+    return PrHead(
+        True,
+        mergeable=str(data.get("mergeable") or "").upper(),
+        status=str(data.get("mergeStateStatus") or "").upper(),
+        head=head,
+        base=str(data.get("baseRefName") or "").strip(),
+        runs=runs,
+        pushed_at=_head_pushed_at(data.get("commits"), head),
+    )
+
+
+def pr_conflicts(pr: PrHead) -> bool:
+    """Whether GitHub reports the PR conflicted with its base (GRPH-2591).
+
+    `DIRTY` is `mergeStateStatus`; `CONFLICTING` is `mergeable`. Either one means
+    `pull_request` CI does not run. An unreadable PR is not conflicted.
+    """
+    if not pr.readable:
+        return False
+    return pr.mergeable == "CONFLICTING" or pr.status == "DIRTY"
+
+
+def review_conflict_reason(branch: str, base: str, files: list[str]) -> str:
+    """The sentence a builder is bounced with, plus the files when git can name them.
+
+    Same words as the trunk-merge note: behind `origin/<base>` with conflicts; the
+    child resolves them first.
+    """
+    ref = f"origin/{base}" if base else "origin/main"
+    lead = f"{branch} is behind {ref} with conflicts; the child resolves them first"
+    named = [f for f in files if f]
+    if named:
+        return f"{lead} ({', '.join(named)})"
+    return lead
+
+
+def no_ci_reason(head: str, pushed_at: float) -> str:
+    """Why a review row went back: no check run on this head since the push."""
+    when = datetime.fromtimestamp(pushed_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    short = (head or "its head")[:12]
+    return f"no CI ran for {short} since {when}"
+
+
+def no_ci_expired(pr: PrHead, *, now: float, window: float, run_open: bool) -> bool:
+    """Whether no check run is registered and the push is older than `window`.
+
+    A queued, running, or finished run counts (`pr.runs`). `run_open` is the
+    rollup already read as still in progress. Either one is not "no run".
+    An unknown push time is not expired: not knowing when it was pushed is not
+    "the window has passed".
+    """
+    if run_open or not pr.readable or pr.runs:
+        return False
+    if pr.pushed_at is None:
+        return False
+    return now - pr.pushed_at >= window
 
 
 def existing_any(repo: Path, branch: str) -> dict:

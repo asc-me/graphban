@@ -6,6 +6,7 @@ verdict on its head, red-run reopen and bounce, external checks, and a branch th
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import json
@@ -1367,6 +1368,101 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     return "pending", head, job
 
 
+#: How long a review head may have no check run before it is bounced (GRPH-2591).
+#: Waiting is only right while a run is queued or in progress. Override with
+#: `GBFLEET_CI_NEVER_RAN_AFTER` (seconds). A non-positive or unreadable value
+#: keeps the default: a bad setting must not bounce every row on the first pass.
+CI_NEVER_RAN_AFTER = 15 * 60
+CI_NEVER_RAN_AFTER_ENV = "GBFLEET_CI_NEVER_RAN_AFTER"
+
+
+def ci_never_ran_after() -> float:
+    """Seconds after the push with no registered run before a review row bounces."""
+    raw = os.environ.get(CI_NEVER_RAN_AFTER_ENV, "").strip()
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        value = 0.0
+    return value if value > 0 else float(CI_NEVER_RAN_AFTER)
+
+
+def _bounce_review(planner, item: str, head: str, reason: str, agent_id: str,
+                   logged: set, *, event: str) -> bool:
+    """Bounce `item` to its builder. False when the write did not land.
+
+    The event is logged once per head after a bounce that landed. A refused
+    write is not logged as done, so the next pass tries again.
+    """
+    if planner is None or not item:
+        return False
+    args: dict = {"id": item, "reason": reason}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("bounce", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit(f"{event}_unrecorded", item=item, commit=head, detail=str(exc))
+        return False
+    key = (event, item, head)
+    if key not in logged:
+        logged.add(key)
+        observe.emit(event, item=item, commit=head, detail=reason)
+    return True
+
+
+def _release_if_ci_will_not_run(
+    repo: Path, row: dict, *, branch: str, head: str, logged: set,
+    planner, agent_id: str = "", allow_no_run: bool = False, run_open: bool = False,
+) -> bool:
+    """Bounce a review row whose CI will not attest this head (GRPH-2591).
+
+    True when the bounce landed. The caller then does not wait on the row.
+
+    A conflict (`DIRTY` or `CONFLICTING`) bounces on this pass, through the
+    same sentence the trunk merge uses: behind the base with conflicts; the
+    child resolves them first, naming the files when git can. A clean PR with
+    no check run registered, past `ci_never_ran_after`, bounces with its own
+    event (`review_ci_never_ran`), saying no CI ran for the head and since when.
+
+    A live review claim is left to that reviewer. An unreadable PR stays a
+    wait: not seeing the merge state is not a conflict, and not seeing the
+    runs is not "no run". `allow_no_run` is false when this row is not waiting
+    on CI (a repo with no CI must stay reviewable). `run_open` is a rollup
+    already read as queued or running.
+    """
+    from .until_review import review_held
+    if review_held(row):
+        return False
+    item = str(row.get("id") or "")
+    if not item or not branch:
+        return False
+    from . import propose
+    try:
+        pr = propose.pr_head_state(repo, branch)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not pr.readable:
+        return False
+    at = pr.head or head
+    if propose.pr_conflicts(pr):
+        base_ref = f"origin/{pr.base}" if pr.base else "origin/HEAD"
+        try:
+            files = propose.rebase_conflicts(repo, base_ref, at)
+        except (OSError, subprocess.SubprocessError):
+            files = []
+        reason = propose.review_conflict_reason(branch, pr.base, files)
+        return _bounce_review(
+            planner, item, at, reason, agent_id, logged, event="review_pr_conflict")
+    if not allow_no_run:
+        return False
+    if not propose.no_ci_expired(
+            pr, now=time.time(), window=ci_never_ran_after(), run_open=run_open):
+        return False
+    reason = propose.no_ci_reason(at, float(pr.pushed_at or 0))
+    return _bounce_review(
+        planner, item, at, reason, agent_id, logged, event="review_ci_never_ran")
+
+
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
                  agent_id: str = "",
@@ -1393,6 +1489,11 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
     person moves it. If either write is refused the row stays spawnable, so a reviewer is
     still the fallback, never a wedged row. A returned or reopened row has left `review`,
     so the loop drops it rather than reading it as unsigned work.
+
+    Before a row is treated as waiting on CI (GRPH-2591), the PR is read. A conflicted
+    head never gets a run and is bounced on this pass. A clean head the ledger is waiting
+    on, with no run registered past `ci_never_ran_after`, is bounced as its own event.
+    A queued or running rollup still waits. Green does not read the merge state.
     """
     ready: list[dict] = []
     waiting: list[dict] = []
@@ -1404,6 +1505,22 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
         # is named; it is not skipped in silence.
         branch, _pr_head = review_ci_branch(repo, row, logged)
         state, head, job = ci_verdict(repo, branch)
+        # A rollup already queued or running. The ledger can also turn `unknown`
+        # into `pending` when nothing has attested this head; that is not a run.
+        github_pending = state == "pending"
+        # GRPH-2591. Read the PR before `_ledger_gate` logs `review_waits_on_ci`.
+        # A conflict bounces whether or not the ledger is waiting. A clean PR
+        # with no run bounces only when the ledger would wait (a repo with no
+        # CI stays reviewable) and GitHub has not already opened a run.
+        if state in ("pending", "unknown"):
+            ledger_state, _detail = ledger_ci(row, head, repo=repo, branch=branch)
+            if _release_if_ci_will_not_run(
+                    repo, row, branch=branch, head=head, logged=logged,
+                    planner=planner, agent_id=agent_id,
+                    allow_no_run=ledger_state == "waiting" and not github_pending,
+                    run_open=github_pending):
+                blocked.append(row)
+                continue
         if state in ("green", "unknown"):
             # GRPH-2486. GitHub's rollup is not the gate a reviewer meets: `sign_off`
             # needs a passing `suite_green` in the ledger on the head. Spawning before
