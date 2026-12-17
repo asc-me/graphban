@@ -319,10 +319,28 @@ export interface ReleaseNotes {
   body: string;
 }
 
+export interface UpdateCut {
+  tag: string;
+  url: string;
+}
+
+/** `unknown` is not Stable: a release that does not say which channel it is stays unnamed. */
+export type ReleaseChannelName = "stable" | "beta" | "unknown";
+
 export interface UpdateCheck {
   state: UpdateCheckState;
-  running: { version: string; git_sha: string };
+  /** The box's choice. Absent means the check did not say — not Stable. */
+  channel?: "stable" | "beta";
+  running: { version: string; git_sha: string; channel?: ReleaseChannelName };
   latest: { tag: string; url: string; asset?: string } | null;
+  /** Newest cut on each channel. `none` was looked up and empty; `unknown` was not read. */
+  cuts?: { stable: UpdateCut | null; beta: UpdateCut | null };
+  cuts_state?: {
+    stable: "present" | "none" | "unknown";
+    beta: "present" | "none" | "unknown";
+  };
+  /** `next_stable`: Stable's newest cut is older. Stay put; do not install it. */
+  hold?: "" | "next_stable";
   /** GitHub Release bodies. `empty` is not `unknown`. `latest` is null when current. */
   notes: { running: ReleaseNotes; latest: ReleaseNotes | null };
   apply: boolean;
