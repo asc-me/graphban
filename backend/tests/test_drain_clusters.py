@@ -142,8 +142,13 @@ def test_a_claimed_file_in_one_prd_is_named_on_the_other_prds_cluster(client, au
     assert [o["by"] for o in mine[0].get("soft_overlap") or []] == [holder], mine[0]
 
 
-def test_a_claimed_migration_in_one_prd_holds_the_other_prds_cluster(client, auth, db, proj):
-    """An exclusive area (a migration) is held by the server outright, across every scope."""
+def test_a_claimed_migration_in_one_prd_holds_the_other_prds_cluster(
+        client, auth, db, proj, monkeypatch):
+    """An exclusive area is held by the server outright, across every scope.
+
+    The migrations directory is no longer exclusive by default (GRPH-2607); this test lists
+    it so the hold is the exclusive-area hold, not a soft overlap."""
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     a = _prd(client, auth, db, proj, "a")
     b = _prd(client, auth, db, proj, "b")
     ia = _item(db, proj, "a", ["backend/alembic/versions/0001_a.py"], prd=a)

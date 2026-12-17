@@ -30,6 +30,12 @@ def _git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
+def _wave_heads(repo: Path, wave: str = "w") -> set[str]:
+    """Local `gb/<wave>-*` heads. A fresh cut after GRPH-2595 is not `gb/<wave>-1`."""
+    out = _git(repo, "for-each-ref", "--format=%(refname:short)", f"refs/heads/gb/{wave}-*")
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "r"
     repo.mkdir()
@@ -570,13 +576,13 @@ def test_one_run_builds_an_item_then_reworks_it_on_the_same_branch(
     """GRPH-2563, as it happened: both spawns are the drain's own `_spawn_one`, sharing the
     run's `occupied` and `children`. Nothing here puts the branch in `occupied` by hand.
 
-    The first spawn cuts `gb/w-1` and its child builds A there. The child exits, the run
+    The first spawn cuts one branch and its child builds A there. The child exits, the run
     drops it from `children` (as `until.run` does every cycle) and its worktree is reaped.
     The item is signed off at A, the head moves to B, and it is sent back. The second spawn
-    of the same run starts the rework on `gb/w-1` at B. No `gb/w-2` is cut.
+    of the same run starts the rework on that same branch at B. No second branch is cut.
 
     Sabotage: drop `release_own_branch` from `_spawn_one` and drop the `bounced in taken`
-    guard in `_start`. The rework is cut onto a fresh `gb/w-2` at the base, and this fails.
+    guard in `_start`. The rework is cut onto a fresh branch at the base, and this fails.
     """
     workspace = tmp_path / "ws"
     children: list = []
@@ -584,8 +590,9 @@ def test_one_run_builds_an_item_then_reworks_it_on_the_same_branch(
     first = {"status": "next", "claimed_by": "", "branch": ""}
     _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied, row=first)
     (builder,) = children
-    assert builder.branch == "gb/w-1"
-    assert occupied == {"gb/w-1"}, "the run records the builder's branch as taken"
+    cut = builder.branch
+    assert cut.startswith("gb/w-")
+    assert occupied == {cut}, "the run records the builder's branch as taken"
 
     # The builder's work is committed as A and it exits. A second commit moves the head to B.
     builder.process.wait(timeout=30)
@@ -599,16 +606,16 @@ def test_one_run_builds_an_item_then_reworks_it_on_the_same_branch(
     # What the run does with a child that exited: reaped, and dropped from `children`.
     _git(git_repo, "worktree", "remove", "--force", str(tree))
     children[:] = [c for c in children if c.running]
-    assert children == [] and occupied == {"gb/w-1"}, "still taken, with nobody on it"
+    assert children == [] and occupied == {cut}, "still taken, with nobody on it"
 
-    sent_back = {**_SIGNED_OFF_REWORK, "branch": "gb/w-1"}
+    sent_back = {**_SIGNED_OFF_REWORK, "branch": cut}
     wave = _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, occupied,
                          row=sent_back)
 
-    assert [c.branch for c in children] == ["gb/w-1"], (wave.failures, wave.resume_blocked)
-    assert wave.resumed == ["gb/w-1"]
+    assert [c.branch for c in children] == [cut], (wave.failures, wave.resume_blocked)
+    assert wave.resumed == [cut]
     assert _git(Path(children[0].worktree), "rev-parse", "HEAD") == head
-    assert not _git(git_repo, "branch", "--list", "gb/w-2"), "a fresh branch was cut"
+    assert _wave_heads(git_repo) == {cut}, "a fresh branch was cut"
 
 
 def test_a_rework_after_sign_off_continues_on_the_branch_with_the_pr(
@@ -632,7 +639,7 @@ def test_a_rework_after_sign_off_continues_on_the_branch_with_the_pr(
     assert [c.branch for c in started] == ["gb/w-3"], (wave.failures, wave.resume_blocked)
     assert wave.resumed == ["gb/w-3"]
     _git(git_repo, "merge-base", "--is-ancestor", head, "gb/w-3")
-    assert not _git(git_repo, "branch", "--list", "gb/w-1"), "a fresh branch was cut"
+    assert _wave_heads(git_repo) == {"gb/w-3"}, "a fresh branch was cut"
 
 
 def test_a_rework_whose_branch_a_running_child_holds_waits_and_cuts_nothing(
@@ -651,7 +658,7 @@ def test_a_rework_whose_branch_a_running_child_holds_waits_and_cuts_nothing(
     with pytest.raises(ResumeBlocked):
         _spawn_rework(git_repo, workspace, scripts, monkeypatch, children, {"gb/w-3"})
     assert len(children) == 1
-    assert not _git(git_repo, "branch", "--list", "gb/w-1"), "a fresh branch was cut"
+    assert _wave_heads(git_repo) == {"gb/w-3"}, "a fresh branch was cut"
 
 
 class _Gone:

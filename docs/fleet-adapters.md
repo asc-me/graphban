@@ -1021,19 +1021,41 @@ the cheap tier through the preference matrix with no --tier flag.
 ## Soft leases and rebase-before-merge (GRPH-1389)
 
 Area leases are **soft by default**. `areas_collide` still groups overlapping items into one
-cluster, but a reservation blocks another drain only where git cannot see the collision:
-`backend/alembic/versions/*` (`HARD_AREAS` in `backend/app/services/fleet.py`). Two new
-migrations both merge cleanly and leave two heads, so those leases stay exclusive. Every
-other overlap may be claimed by two drains at once; git reports a real conflict at merge time.
+cluster, but a reservation blocks another drain only on a project's `plan.exclusive_areas`.
+`HARD_AREAS` in `backend/app/services/fleet.py` is empty (GRPH-2607): migrations are not
+exclusive during the build, so two items that each add a migration are seated at the same
+time in one drain. The merger renumbers the chain onto the base head before merge
+(GRPH-2608). Every other overlap may be claimed by two drains at once; git reports a real
+conflict at merge time. A project that still has a single-writer path lists it on the rule.
 `collision_clusters` marks such a cluster with `soft_overlap` (who holds what) rather than
 `held_by`, and the drain logs a `contention` line saying it is spawning alongside that lease
 instead of "Not spawning". Refusals that do fire (`claim_cluster`, a bound seat) name only
 the hard pairs.
 
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
-and left for CI to attest the new head before merging. A rebase conflict bounces the item
-naming the conflicting files. Before merging, the merged tree's alembic heads are counted
-and a result with more than one head is refused with a reason.
+and left for CI to attest the new head before merging. When that PR's new migration has a
+stale `down_revision`, or its revision id or numbered filename collides with the base, the
+merger rewrites and pushes the renumbered chain first and only then rebases (GRPH-2608).
+Rebasing the stale file first leaves two migrations declaring the same revision; Alembic
+refuses `head`, CI goes red, and that red returns before the rewrite can run. A rebase
+conflict bounces the item naming the conflicting files. Before merging, the merged tree's
+alembic heads are counted and a result with more than one head is refused.
+
+## Migrations renumbered at merge (GRPH-2608)
+
+Builders write migrations in parallel. When a PR is about to merge and one of its new
+migrations has a `down_revision` that is no longer the base's single Alembic head — or its
+revision id or numbered filename collides with the base — the merger rewrites those new
+migrations on the branch: the chain's first `down_revision` becomes the current head, the
+migrations keep their own order, and a numbered filename (`0277_…`) takes the next free
+number. It commits and pushes that rewrite, then waits for `suite_green` on the new head
+before merging, the same way a rebase-before-merge waits. A PR GitHub reports as `BEHIND`
+is rewritten and pushed before `gh pr update-branch --rebase`, and CI attests the rebased
+head: the rewrite alone does not contain the base's new migration, and a rebase of the
+stale file does not renumber it. A CI result for the old head is not reused. A branch that edits an existing migration, or whose new migration imports
+another migration's revision, is not rewritten and not merged. The item goes back to its
+builder with a note that starts `migration could not be renumbered` and names the file and
+the reason. The merge-time single-head check stays.
 
 ## Resuming a prior branch (GRPH-1440)
 

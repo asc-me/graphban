@@ -266,10 +266,13 @@ def test_THE_CALL_a_held_test_glob_leaves_a_named_test_file_claimable_and_delega
     assert [i["stored_id"] for i in got["items"]] == [second.id]
 
 
-def test_an_exact_hard_area_collision_still_blocks_and_names_both_areas(db, held_tests):
+def test_an_exact_hard_area_collision_still_blocks_and_names_both_areas(
+        db, held_tests, monkeypatch):
     """On a HARD area (GRPH-1389): an ordinary file overlap is a soft lease and blocks nobody."""
     from app.services import delegation as dsvc
     from app.services import fleet as fleet_svc
+
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
 
     t = held_tests
     t.hold(["backend/alembic/versions/0190_b.py"])
@@ -283,10 +286,13 @@ def test_an_exact_hard_area_collision_still_blocks_and_names_both_areas(db, held
     assert "backend/alembic/versions/0190_b.py vs backend/alembic/versions/0190_b.py" in got["reason"], got["reason"]
 
 
-def test_a_glob_refusal_names_the_holders_glob_and_the_file_it_covers(db, held_tests):
+def test_a_glob_refusal_names_the_holders_glob_and_the_file_it_covers(
+        db, held_tests, monkeypatch):
     """The 2026-11-07 refusal said only `reserved by GRPH-A14717`. It names the pair now."""
     from app.services import delegation as dsvc
     from app.services import fleet as fleet_svc
+
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
 
     t = held_tests
     t.hold(["backend/alembic/versions/*"])

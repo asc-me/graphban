@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 INSTALL = "brew install gh   # or see https://cli.github.com"
@@ -305,6 +306,165 @@ def ci_green(repo: Path, branch: str, head: str) -> bool:
         return False
     state, at, _ = ci_rollup(repo, branch)
     return state == "green" and at == head
+
+
+@dataclass(frozen=True)
+class PrHead:
+    """Mergeability and the check runs on a review PR's head (GRPH-2591).
+
+    `readable` is False when `gh` could not be asked. That is not "clean" and not
+    "no runs": a caller that cannot see the PR must not bounce it.
+    """
+
+    readable: bool
+    mergeable: str = ""
+    status: str = ""
+    head: str = ""
+    base: str = ""
+    runs: tuple[dict, ...] = ()
+    # Head commit's committedDate. Not the push: a commit can be old when it is pushed.
+    pushed_at: float | None = None
+    # PR updatedAt. A push moves it, so it floors the no-run window above.
+    updated_at: float | None = None
+
+
+def _commit_epoch(text: str) -> float | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _head_pushed_at(commits: object, head: str) -> float | None:
+    """Committer time of the head, or of the last listed commit when the oid is absent."""
+    if not isinstance(commits, list) or not commits:
+        return None
+    wanted = (head or "").strip().lower()
+    chosen = None
+    for entry in commits:
+        if not isinstance(entry, dict):
+            continue
+        oid = str(entry.get("oid") or "").strip().lower()
+        if wanted and oid and (oid == wanted or oid.startswith(wanted) or wanted.startswith(oid)):
+            chosen = entry
+    if chosen is None and isinstance(commits[-1], dict):
+        chosen = commits[-1]
+    if not isinstance(chosen, dict):
+        return None
+    return _commit_epoch(str(chosen.get("committedDate") or ""))
+
+
+def pr_head_state(repo: Path, branch: str) -> PrHead:
+    """`mergeable`, `mergeStateStatus`, and the check runs on `branch`'s PR head.
+
+    Unreadable (no `gh`, no PR, a non-JSON answer) is `readable=False`. An empty
+    rollup is a readable PR on which GitHub registered no run for the head.
+    """
+    if not branch or not find():
+        return PrHead(False)
+    try:
+        done = _gh(repo, "pr", "view", branch, "--json",
+                   "mergeable,mergeStateStatus,headRefOid,baseRefName,"
+                   "statusCheckRollup,commits,updatedAt")
+    except (OSError, subprocess.SubprocessError):
+        return PrHead(False)
+    if done.returncode != 0:
+        return PrHead(False)
+    try:
+        data = json.loads(done.stdout or "{}")
+    except ValueError:
+        return PrHead(False)
+    if not isinstance(data, dict):
+        return PrHead(False)
+    rollup = data.get("statusCheckRollup") or []
+    runs = tuple(c for c in rollup if isinstance(c, dict)) if isinstance(rollup, list) else ()
+    head = str(data.get("headRefOid") or "")
+    return PrHead(
+        True,
+        mergeable=str(data.get("mergeable") or "").upper(),
+        status=str(data.get("mergeStateStatus") or "").upper(),
+        head=head,
+        base=str(data.get("baseRefName") or "").strip(),
+        runs=runs,
+        pushed_at=_head_pushed_at(data.get("commits"), head),
+        updated_at=_commit_epoch(str(data.get("updatedAt") or "")),
+    )
+
+
+def pr_conflicts(pr: PrHead) -> bool:
+    """Whether GitHub reports the PR conflicted with its base (GRPH-2591).
+
+    `DIRTY` is `mergeStateStatus`; `CONFLICTING` is `mergeable`. Either one means
+    `pull_request` CI does not run. An unreadable PR is not conflicted.
+    """
+    if not pr.readable:
+        return False
+    return pr.mergeable == "CONFLICTING" or pr.status == "DIRTY"
+
+
+def review_conflict_reason(branch: str, base: str, files: list[str]) -> str:
+    """The sentence a builder is bounced with, plus the files when git can name them.
+
+    Same words as the trunk-merge note: behind `origin/<base>` with conflicts; the
+    child resolves them first.
+    """
+    ref = f"origin/{base}" if base else "origin/main"
+    lead = f"{branch} is behind {ref} with conflicts; the child resolves them first"
+    named = [f for f in files if f]
+    if named:
+        return f"{lead} ({', '.join(named)})"
+    return lead
+
+
+def no_ci_clock(pr: PrHead) -> tuple[float | None, str]:
+    """`(start, source)` for the no-run window.
+
+    `commit` is the head's committedDate. It is not a push time: an old commit
+    pushed late is already past the window if that is the only clock. `updated`
+    is the PR's updatedAt when that is later — a push moves it — and the window
+    starts at the later of the two. No timestamp is `(None, "")`.
+    """
+    commit_at = pr.pushed_at
+    updated = pr.updated_at
+    if updated is not None and (commit_at is None or updated >= commit_at):
+        return updated, "updated"
+    if commit_at is not None:
+        return commit_at, "commit"
+    return None, ""
+
+
+def no_ci_reason(head: str, at: float, *, source: str = "commit") -> str:
+    """Why a review row went back: no check run on this head since `at`.
+
+    `source="commit"` names that the time is the head's commit time, not the
+    push. A builder reading an old commit date is not told it was the push.
+    """
+    when = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    short = (head or "its head")[:12]
+    if source == "commit":
+        return f"no CI ran for {short} since {when} (commit time, not push time)"
+    return f"no CI ran for {short} since {when}"
+
+
+def no_ci_expired(pr: PrHead, *, now: float, window: float, run_open: bool) -> bool:
+    """Whether no check run is registered and the clock is older than `window`.
+
+    A queued, running, or finished run counts (`pr.runs`). `run_open` is the
+    rollup already read as still in progress. Either one is not "no run".
+    The clock is `no_ci_clock`: the later of the head's commit time and the
+    PR's updatedAt. An unknown time is not expired.
+    """
+    if run_open or not pr.readable or pr.runs:
+        return False
+    started, _source = no_ci_clock(pr)
+    if started is None:
+        return False
+    return now - started >= window
 
 
 def existing_any(repo: Path, branch: str) -> dict:
@@ -1648,6 +1808,56 @@ def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: 
                          "to attest the new head before merging")
 
 
+def _pushed_head(repo: Path, branch: str) -> str:
+    """Remote tip of `branch` after a renumber push, or "" when git cannot say.
+
+    The push updates the remote ref. The local branch can still name the commit the
+    rewrite was made on, and a rebase-conflict listing has to read the commit CI will
+    see, which is the one that was pushed.
+    """
+    if not branch or not Path(repo).is_dir():
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if done.returncode != 0:
+        return ""
+    parts = (done.stdout or "").split()
+    return parts[0] if parts else ""
+
+
+def _renumber_before_merge(repo: Path, item_id: str, selector: str, url: str, pr: dict,
+                           head: str, checked: list[str], branch: str) -> Merged | None:
+    """Rewrite a stale migration chain onto the base head, or None to keep going (GRPH-2608).
+
+    None means there was nothing to rewrite, or git could not say — the single-head
+    check still runs. A named refusal bounces, the way a rebase conflict does. A push
+    is the same wait as a rebase: CI on the old head is not reused. A push that did
+    not land is held and retried, not bounced.
+    """
+    from . import migration_renumber
+
+    base_name = str(pr.get("baseRefName") or "").strip()
+    base_rev = f"origin/{base_name}" if base_name else "origin/HEAD"
+    name = str(pr.get("headRefName") or branch or "").strip()
+    attempt = migration_renumber.renumber_for_merge(Path(repo), base_rev, head, name)
+    if attempt.action == "none":
+        return None
+    if attempt.action == "refused":
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      conflicts=(attempt.migration or "(migration)",), reason=attempt.reason)
+    if attempt.action == "pushed":
+        return Merged(item=item_id, selector=selector, url=url, pending=True,
+                      checked=tuple(checked) + ("migration-renumbered",),
+                      reason="migration renumbered onto the base head; waiting for CI "
+                             "to attest the new head before merging")
+    return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                  reason=attempt.reason)
+
+
 def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           green: set[str], paths: list[str] | tuple[str, ...] | None = None,
           release: str = "", method: str = "squash",
@@ -1945,6 +2155,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     url = str(pr.get("url") or "")
     state = str(pr.get("state") or "").upper()
     from .worktree import paths_unchanged
+    from . import migration_renumber
+
+    base_name = str(pr.get("baseRefName") or "").strip()
+    base_rev = f"origin/{base_name}" if base_name else "origin/HEAD"
 
     if state == "MERGED":
         # Merged by somebody, or by the auto-merge this armed on an earlier tick.
@@ -1954,10 +2168,16 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # a merge receipt for a commit the review never saw.
         commit = _merge_commit(pr)
         head = str(pr.get("headRefOid") or "")
-        if same_commit(head, reviewed) or paths_unchanged(repo, reviewed, head, paths):
+        # A renumber is a new commit on the branch, the same shape as a rebase (GRPH-2608).
+        # The sign-off still covers it when the migration bodies are unchanged. Checked
+        # only when the paths themselves differ, so the common merge does not pay for it.
+        unchanged = paths_unchanged(repo, reviewed, head, paths)
+        renumbered = (not unchanged and not same_commit(head, reviewed)
+                      and migration_renumber.renumber_only(repo, reviewed, head, paths, base_rev))
+        if same_commit(head, reviewed) or unchanged or renumbered:
             checked_merged = ["state=MERGED"]
             if head and not same_commit(head, reviewed):
-                checked_merged.append("paths-unchanged")
+                checked_merged.append("paths-unchanged" if unchanged else "migration-renumbered")
             return Merged(item=item_id, selector=selector, url=url, commit=commit,
                           ok=bool(commit), checked=tuple(checked_merged),
                           reason="" if commit else "merged, but gh reported no merge commit")
@@ -2040,6 +2260,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                 if not _no_pr_at_reviewed(sibling_hold):
                     return sibling_hold
             checked.append("paths-unchanged")
+        elif migration_renumber.renumber_only(repo, reviewed, head, paths, base_rev):
+            # The head moved because the merger renumbered migrations (GRPH-2608), the
+            # same exemption as a rebase: the bodies signed off are still the bodies here.
+            checked.append("migration-renumbered")
         else:
             # A sibling already at the reviewed commit was returned above. What is
             # left is publishing the signed-off commit onto THIS branch when no
@@ -2067,7 +2291,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # commit, that is `reviewed`. When the head moved and this item's paths did not
     # (GRPH-1032), the suite that matters is the one on `head`: the reviewed commit can
     # stay red forever while the follow-up commit is the one CI attested.
-    vouched = head if "paths-unchanged" in checked else reviewed
+    vouched = (head if ("paths-unchanged" in checked or "migration-renumbered" in checked)
+               else reviewed)
     # Green first: CI reruns at the same commit (`attempts/N`), and one passing run there was
     # always enough to merge. A flaky red attempt a later green rerun overturned must not hold
     # the PR for ever — that was the regression this order fixes (GRPH-1415 bounce).
@@ -2154,8 +2379,34 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     status = str(pr.get("mergeStateStatus") or "").upper()
     base_ref = str(pr.get("baseRefName") or "").strip()
     if status == "BEHIND":
-        return _update_branch(repo, item_id, selector, url, base_ref, head, checked,
-                              method=method)
+        # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
+        # `pr update-branch`. Rebasing first replays the branch's file beside the
+        # base's, both declaring the same revision. Alembic refuses `head`, CI
+        # goes red, and the red check above returns before the rewrite. A refusal
+        # or a push that did not land is returned as itself: rebasing that tree
+        # does not fix it. A pushed rewrite is then rebased in this same pass.
+        # Waiting for CI on the rewrite alone would attest a head whose
+        # down_revision is not in the branch; the rebased head is the one that
+        # contains both the base migration and the rewritten chain.
+        renumbered = _renumber_before_merge(
+            repo, item_id, selector, url, pr, head, checked, branch)
+        if renumbered is not None and not (
+                renumbered.pending and "migration-renumbered" in renumbered.checked):
+            return renumbered
+        rebase_head = head
+        rebase_checked = checked
+        if renumbered is not None:
+            rebase_checked = list(renumbered.checked)
+            tip = _pushed_head(repo, str(pr.get("headRefName") or branch or "").strip())
+            if tip:
+                rebase_head = tip
+        got = _update_branch(repo, item_id, selector, url, base_ref, rebase_head,
+                             rebase_checked, method=method)
+        if renumbered is not None and got.pending:
+            got = replace(
+                got, reason="migration renumbered onto the base head and the PR was "
+                            "rebased; waiting for CI to attest the new head before merging")
+        return got
     if mergeable == "CONFLICTING" or status == "DIRTY":
         files = rebase_conflicts(repo, f"origin/{base_ref}" if base_ref else "origin/HEAD", head)
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
@@ -2173,6 +2424,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                       reason=f"not mergeable yet: mergeable={mergeable or '?'}, "
                              f"mergeStateStatus={status or '?'}")
     checked.append("mergeable=CLEAN")
+
+    # GRPH-2608. A chain whose down_revision is no longer this base's head — or whose
+    # revision id or numbered filename collides with it — is rewritten onto the head and
+    # pushed. Merging waits for CI on that new commit. The single-head check below still
+    # refuses a tree this could not rewrite.
+    renumbered = _renumber_before_merge(repo, item_id, selector, url, pr, head, checked, branch)
+    if renumbered is not None:
+        return renumbered
 
     # Backstop: two migrations both merge cleanly and leave two heads, which git cannot see.
     heads = merged_alembic_heads(repo, f"origin/{base_ref}" if base_ref else "origin/HEAD", head)

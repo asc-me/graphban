@@ -5,14 +5,25 @@ nothing; `graphban-fleet` runs waves and brings httpx. One shared version number
 `gban` release every time an adapter changed.
 
 ```bash
-git tag cli-v0.2.0   && git push origin cli-v0.2.0     # publishes graphban-cli 0.2.0rc1
-git tag fleet-v0.3.1 && git push origin fleet-v0.3.1   # publishes graphban-fleet 0.3.1rc1
+git tag cli-v0.2.0rc1   && git push origin cli-v0.2.0rc1    # publishes graphban-cli 0.2.0rc1
+git tag cli-v0.2.0      && git push origin cli-v0.2.0       # same commit: publishes 0.2.0
+git tag fleet-v0.3.1rc1 && git push origin fleet-v0.3.1rc1  # publishes graphban-fleet 0.3.1rc1
+git tag fleet-v0.3.1    && git push origin fleet-v0.3.1     # same commit: publishes 0.3.1
 ```
 
-The tag names the final version. The workflow uploads the **pre-release** `X.Y.Zrc1`
-(`python3 scripts/graphban_release.py beta-pypi <tag>` rewrites the checkout before
-`uv build`) and does not upload the final. pip's default install stays on the last final
-version. The tag and the committed pyproject still have to agree, on the final number,
+A Beta cut is the tag `cli-vX.Y.ZrcN` or `fleet-vX.Y.ZrcN`, and pyproject carries that
+rc version. The workflow publishes it. `check-major-bump` accepts the rc tag. The rc
+and the final of the same `X.Y.Z` are not a major bump: the notes were required when
+the rc was tagged, and the promotion is not compared with the older line again.
+
+Promotion is the final tag on **that same commit**. pyproject still says `X.Y.ZrcN`.
+`check-tag-version` accepts that, and `beta-pypi` sets the built version from the tag
+(`X.Y.Z`) before `uv build`. The wheel is the final. The commit is the pre-release's
+commit. A second commit that only bumps the version is a different commit and is refused.
+
+A final tag with no Beta pre-release is not a promotion. The workflow still rewrites it
+to `X.Y.Zrc1` (`beta-pypi`) and does not upload the final, so pip's default install stays
+on the last final version. The tag and the committed pyproject still have to agree
 before that rewrite.
 
 `.github/workflows/release-cli.yml` and `release-fleet.yml` each build one package, **refuse
@@ -143,3 +154,9 @@ generates.
 Neither formula can be written until the packages are on PyPI: a formula's `url` is a release
 artifact, and there is nothing to point at yet. That ordering is the reason this file has the
 sections in this order.
+
+`release-cli.yml` does not bump the formula. Its `homebrew-channel` step only prints
+`homebrew_follows=true` for a Stable `cli-vX.Y.Z` tag, and `homebrew_follows=false` for a
+Beta tag. The bump is a commit of `Formula/gban.rb` in
+[`asc-me/homebrew-tap`](https://github.com/asc-me/homebrew-tap), after that Stable publish.
+A Beta publish leaves the tap where it is.

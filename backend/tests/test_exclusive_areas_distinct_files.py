@@ -36,10 +36,13 @@ def test_only_one_under_the_prefix_does_not_collide():
     assert not fleet_svc.hard_collide(["db/seed.sql"], [A], MIG)
 
 
-def test_default_alembic_prefix_serialises_without_a_project_value():
+def test_the_default_does_not_serialise_two_migrations():
+    """GRPH-2607. Distinct migration files collide only when the caller passes the prefix."""
     a = "backend/alembic/versions/aaaa_one.py"
     b = "backend/alembic/versions/bbbb_two.py"
-    assert fleet_svc.hard_collide([a], [b]) == ["backend/alembic/versions"]
+    assert fleet_svc.hard_collide([a], [b]) == []
+    assert fleet_svc.hard_collide([a], [b], ("backend/alembic/versions",)) == [
+        "backend/alembic/versions"]
 
 
 def test_partition_joins_them_and_leaves_the_unrelated_alone():

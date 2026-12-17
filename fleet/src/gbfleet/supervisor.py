@@ -942,6 +942,7 @@ def up(
     merger: "Merger | None" = None,
     base_branch: str = "",
     wave_base: "WaveBase | None" = None,
+    host: str = "",
 ) -> Wave:
     """Run one wave to completion and return what happened.
 
@@ -1092,7 +1093,7 @@ def up(
                     wave, batch, launch_factory, repo, workspace, wave_name, client,
                     limits, debug=debug, occupied=occupied, items=items,
                     into=children, persist=persist,
-                    room=room, base=base,
+                    room=room, base=base, host=host,
                 )
             except VendorLimit:
                 _park(wave, pending, "vendor account is out of quota; the wave stopped")
@@ -1244,15 +1245,28 @@ def resolve_wave_base(repo: Path, client=None, *, base_branch: str = "",
     )
 
 
+def saved_host_id() -> str:
+    """The host id GRPH-2596 saved for this machine.
+
+    A newly cut branch carries it. Read from the same file the heartbeat declares, so
+    the branch name and the drain record name the same machine. A wiped state directory
+    draws a new id; nothing maps a replaced machine back to the old one.
+    """
+    from . import host_id as host_id_mod
+    from .service import CONFIG_DIR
+    return host_id_mod.load_or_create(CONFIG_DIR)
+
+
 def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
-              base: str = "", listed: wt_mod.TakenNames | None = None) -> Worktree:
+              base: str = "", listed: wt_mod.TakenNames | None = None,
+              host: str = "") -> Worktree:
     """One worktree on its own branch.
 
-    D-g names the branch `gb/<wave>-<agent-short-id>`, and the agent id does not exist
-    yet: it is minted server-side at `register_agent`, which cannot happen until the
-    child is running, which cannot happen until it has a worktree on a branch. The slot
-    stands in — deterministic, collision-free within a wave, and the roster ties agent to
-    worktree once the child registers.
+    A new cut is `gb/<wave>-<host>-<slot>` when `host` is this machine's saved id
+    (GRPH-2595). The agent id does not exist yet: it is minted server-side at
+    `register_agent`, which cannot happen until the child is running, which cannot
+    happen until it has a worktree on a branch. The slot stands in. `host` empty keeps
+    the older `gb/<wave>-<slot>` form.
 
     `base` (GRPH-847) is the ref the worktree is cut from, and every caller now arrives
     here with one resolved by `resolve_wave_base` (GRPH-1012) — so it is a fetched remote
@@ -1274,7 +1288,7 @@ def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
         ) from exc
     try:
         return wt_mod.create(repo, workspace / f"{wave_name}-{slot}", wave_name, slot,
-                             base=base or "HEAD", listed=listed)
+                             base=base or "HEAD", listed=listed, host=host)
     except wt_mod.GitError as exc:
         text = str(exc).lower()
         if "operation not permitted" in text or "permission denied" in text:
@@ -1579,6 +1593,7 @@ def _start(
     room: Headroom | None = None,
     base: str = "",
     ledger: Graphban | None = None,
+    host: str = "",
 ) -> Iterable[Child]:
     """Create a worktree per seat, spawn into it, and wait for it to register.
 
@@ -1756,7 +1771,7 @@ def _start(
                 slot = str(slot_n)
                 slot_n += 1
                 agent_slot = f"{wave_name}-{slot}"
-                branch = wt_mod.branch_name(wave_name, slot)
+                branch = wt_mod.branch_name(wave_name, slot, host)
                 if (branch in listed.names or branch in taken
                         or wt_mod.branch_exists(repo, branch)):
                     said = listed.heads.get(branch) or listed.claims.get(branch)
@@ -1769,7 +1784,7 @@ def _start(
                     continue
                 try:
                     tree = _tree_for(repo, workspace, wave_name, slot, base=base,
-                                     listed=listed)
+                                     listed=listed, host=host)
                 except wt_mod.BranchExists as exc:
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):
@@ -5451,9 +5466,16 @@ class Merger:
         # conflicting files, or the commits when the head moved. A refused note leaves the
         # bounce standing — the item is already `next`.
         try:
+            # GRPH-2608. The next builder reads the notes, not bounce_reason. A renumber
+            # the merger could not do has to start with that phrase, unprefixed, so the
+            # sentence the spec names is the sentence on the item. Every other bounce
+            # keeps the "reopened to next" prefix the existing notes assert.
+            from .migration_renumber import REFUSE_PREFIX
+            detail = got.reason if (got.reason or "").startswith(REFUSE_PREFIX) else (
+                f"gbfleet: reopened to next — {got.reason}")
             self.client.call("update_item", id=item_id, evidence=[{
                 "kind": "note",
-                "detail": f"gbfleet: reopened to next — {got.reason}",
+                "detail": detail,
             }])
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             wave.failures.append(

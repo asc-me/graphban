@@ -1,8 +1,8 @@
 """Soft leases (GRPH-1389): overlapping areas git can merge no longer block a second drain.
 
-`areas_collide` still defines clustering. Reservations are exclusive only where git cannot
-see the collision: `backend/alembic/versions/*`, where two new migrations both merge cleanly
-and leave two heads.
+`areas_collide` still defines clustering. Reservations are exclusive only on a project's
+`plan.exclusive_areas`. GRPH-2607: the migrations directory is not in that default, so two
+new migrations do not block each other. A project that lists the directory still holds it.
 """
 from datetime import timedelta
 
@@ -49,8 +49,9 @@ def _hold(db, agent, areas, item_id):
 
 
 def test_hard_area_classification():
-    assert fleet_svc.is_hard_area("backend/alembic/versions/*")
-    assert fleet_svc.is_hard_area("backend/alembic/versions/0188_x.py")
+    assert not fleet_svc.is_hard_area("backend/alembic/versions/*")
+    assert not fleet_svc.is_hard_area("backend/alembic/versions/0188_x.py")
+    assert fleet_svc.is_hard_area("db/migrations/0001.sql", ("db/migrations",))
     assert not fleet_svc.is_hard_area("backend/app/services/fleet.py")
     assert not fleet_svc.is_hard_area("backend/alembic/env.py")
 
@@ -61,11 +62,11 @@ def test_soft_overlap_does_not_collide_for_reservations():
     assert fleet_svc.hard_collide(a, b) == []
 
 
-def test_two_migrations_still_collide():
+def test_two_migrations_do_not_collide_unless_the_project_lists_them():
     a = ["backend/alembic/versions/0188_a.py"]
-    b = ["backend/alembic/versions/*"]
-    assert fleet_svc.hard_collide(a, b)
-    assert fleet_svc.hard_collide(b, a)
+    b = ["backend/alembic/versions/0189_b.py"]
+    assert fleet_svc.hard_collide(a, b) == []
+    assert fleet_svc.hard_collide(a, b, ("backend/alembic/versions",)) == ["backend/alembic/versions"]
 
 
 def test_second_drain_claims_over_a_soft_overlap_without_waiting(client, auth, db):
@@ -80,7 +81,9 @@ def test_second_drain_claims_over_a_soft_overlap_without_waiting(client, auth, d
     assert second in {i["stored_id"] for i in got["items"]}, got
 
 
-def test_second_drain_is_held_by_a_migration_lease(client, auth, db):
+def test_second_drain_is_held_by_a_migration_lease(client, auth, db, monkeypatch):
+    """A project that still lists the migrations directory holds a second drain on it."""
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     held = _item(client, auth, "first", ["backend/alembic/versions/*"])
     second = _item(client, auth, "second", ["backend/alembic/versions/*"])
     holder, other = _agent(db, 73), _agent(db, 74)
@@ -106,7 +109,9 @@ def test_a_cluster_over_a_soft_overlap_carries_no_holder(client, auth, db):
                                      "by": holder}]
 
 
-def test_a_cluster_over_a_migration_lease_names_its_holder(client, auth, db):
+def test_a_cluster_over_a_migration_lease_names_its_holder(client, auth, db, monkeypatch):
+    """When the project lists the directory, the cluster names the holder, not a soft overlap."""
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     held = _item(client, auth, "first", ["backend/alembic/versions/*"])
     holder = _agent(db, 76)
     _hold(db, holder, ["backend/alembic/versions/*"], held)
