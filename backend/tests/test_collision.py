@@ -373,6 +373,31 @@ def test_symbol_rules_name_the_same_symbol_and_the_whole_file_and_leave_test_glo
     assert clustering.why_match("backend/tests/*", "backend/tests/test_b.py::foo") == "test-glob"
     assert fleet_svc.areas_collide(
         ["backend/tests/*"], ["backend/tests/test_b.py::foo"]) == []
+    # A glob is matched against the symbol's file. `*.py` does not fnmatch
+    # `file.py::name`, and that miss used to split a whole-file name from the
+    # function inside it. A pattern that does not name the file still does not.
+    assert clustering.why_match("pkg/*.py", "pkg/a.py::foo") == "glob"
+    assert clustering.why_match("pkg/a.py::foo", "pkg/*.py") == "glob"
+    assert clustering.why_match("pkg/a.*", "pkg/a.py::foo") == "glob"
+    assert clustering.why_match(
+        "backend/app/services/*.py",
+        "backend/app/services/fleet.py::areas_collide") == "glob"
+    assert clustering.why_match("pkg/b*.py", "pkg/a.py::foo") == ""
+    assert clustering.why_match("pkg/*.py", "other/a.py::foo") == ""
+    assert fleet_svc.areas_collide(["pkg/*.py"], ["pkg/a.py::foo"]) == ["pkg/*.py"]
+    assert fleet_svc.areas_collide(["pkg/a.py::foo"], ["pkg/*.py"]) == ["pkg/a.py::foo"]
+    assert fleet_svc.areas_collide(
+        ["backend/app/services/*.py"],
+        ["backend/app/services/fleet.py::areas_collide"],
+    ) == ["backend/app/services/*.py"]
+    assert fleet_svc.areas_collide(["pkg/b*.py"], ["pkg/a.py::foo"]) == []
+    # A filename pattern over a test file still collides. Only the folder glob
+    # (`backend/tests/*`) is the non-colliding test-glob.
+    assert clustering.why_match(
+        "backend/tests/*.py", "backend/tests/test_b.py::foo") == "glob"
+    assert fleet_svc.areas_collide(
+        ["backend/tests/*.py"], ["backend/tests/test_b.py::foo"],
+    ) == ["backend/tests/*.py"]
 
 
 def test_disjoint_symbols_of_one_file_are_different_clusters_and_seat_together(
@@ -419,6 +444,37 @@ def test_the_same_symbol_or_the_whole_file_stays_one_cluster(client, auth, db, m
     assert _cluster_sets(db, pid2) == {frozenset([whole.id, symbol.id])}
     got = fleet_svc.claim_cluster(db, agent_id=agents2[0].id, project_id=pid2)
     assert {i["stored_id"] for i in got["items"]} == {whole.id, symbol.id}
+
+
+def test_a_glob_covering_a_file_stays_one_cluster_with_a_symbol_in_it(
+        client, auth, db, monkeypatch):
+    """`pkg/*.py` names the file `pkg/a.py::foo` lives in, so they are one cluster.
+
+    A symbol in a file the glob does not match stays out. Sabotage: compare the
+    glob to the raw `file::name` again (drop the file-part branch in `why_match`).
+    This cluster splits. The disjoint-symbols test stays green.
+    """
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    pid, agents = _symbol_project(client, auth, db, "SymGlob")
+    _place_symbols(db, pid)
+    wide = _next(db, pid, "every module", ["pkg/*.py"])
+    foo = _next(db, pid, "one function", ["pkg/a.py::foo"])
+    only = _next(db, pid, "the other file", ["pkg/b.py::only"])
+    outside = _next(db, pid, "another tree", ["web/App.tsx::View"])
+    assert _cluster_sets(db, pid) == {
+        frozenset([wide.id, foo.id, only.id]),
+        frozenset([outside.id]),
+    }
+    got = fleet_svc.claim_cluster(db, agent_id=agents[0].id, project_id=pid)
+    assert {i["stored_id"] for i in got["items"]} == {wide.id, foo.id, only.id}
+
+    pid2, _agents2 = _symbol_project(client, auth, db, "SymGlobMiss")
+    _place_symbols(db, pid2)
+    narrow = _next(db, pid2, "only b", ["pkg/b*.py"])
+    other = _next(db, pid2, "function a", ["pkg/a.py::foo"])
+    assert _cluster_sets(db, pid2) == {frozenset([narrow.id]), frozenset([other.id])}
 
 
 def test_an_unplaced_symbol_reserves_the_file_and_only_that_file(client, auth, db, monkeypatch):

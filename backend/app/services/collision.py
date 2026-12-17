@@ -66,6 +66,22 @@ def predict_touch_areas(db: Session, item: Item, project_id: str | None,
     return sorted(areas)
 
 
+def _symbol_index(db: Session, project_id: str | None, items: list[Item]) -> dict | None:
+    """The symbol index, only when an item already names a `file::name`.
+
+    Loading it on every cluster read added two selects to GET /api/fleet for a
+    board whose touchpoints are files, and that route's statement ceiling is
+    the count with no symbol work in it (GRPH-2609). `touch_areas` still loads
+    the index when a predicted area is a symbol; the session cache keeps that
+    to one read.
+    """
+    if not project_id:
+        return None
+    if not any("::" in (a or "") for it in items for a in (it.touchpoints or [])):
+        return None
+    return code_graph.symbol_index(db, project_id)
+
+
 def touch_areas(db: Session, item: Item, project_id: str | None,
                 pool: list[Item] | None = None,
                 index: dict | None = None) -> tuple[list[str], str]:
@@ -133,7 +149,7 @@ def serialisation_preview(db: Session, project_id: str | None, prefixes: list[st
     hards = fleet_svc._hard_paths(prefixes)
     pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
     by_id = {it.id: it for it in pool}
-    index = code_graph.symbol_index(db, project_id) if project_id else None
+    index = _symbol_index(db, project_id, pool)
     areas = {it.id: touch_areas(db, it, project_id, pool, index=index)[0] for it in pool}
     hit: dict[str, set[str]] = {}
     # GRPH-1742: pairwise over the pool, not only inside colliding clusters — two different
@@ -161,7 +177,7 @@ def _areas_for(db: Session, items: list[Item],
     predicted: dict[str, bool] = {}
     pool = (clustering.load_pool(db, project_id)
             if any(not it.touchpoints for it in items) else None)
-    index = code_graph.symbol_index(db, project_id) if project_id else None
+    index = _symbol_index(db, project_id, items)
     for it in items:
         a, src = touch_areas(db, it, project_id, pool, index=index)
         areas[it.id] = a

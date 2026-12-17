@@ -398,6 +398,17 @@ def _directory_clause(x: str, nx: str, y: str, ny: str) -> bool:
     return True
 
 
+def _symbol_file(path: str) -> str | None:
+    """The file of `file::name`, or None. A glob is not a symbol (GRPH-2609)."""
+    if "::" not in path or any(c in path for c in "*?["):
+        return None
+    file, _, name = path.partition("::")
+    file, name = file.strip().rstrip("/"), name.strip()
+    if not file or not name or "/" in name or "::" in name:
+        return None
+    return file
+
+
 def collide(a: list[str], b: list[str]) -> list[str]:
     """The areas of `a` that overlap `b` — the server's `areas_collide`, mirrored (GRPH-951).
 
@@ -414,8 +425,16 @@ def collide(a: list[str], b: list[str]) -> list[str]:
         return (x or "").strip().rstrip("/")
 
     def glob_hit(nx: str, ny: str) -> bool:
-        return ((any(c in nx for c in "*?") and fnmatch.fnmatch(ny, nx))
-                or (any(c in ny for c in "*?") and fnmatch.fnmatch(nx, ny)))
+        def one(pattern: str, target: str) -> bool:
+            if not any(c in pattern for c in "*?"):
+                return False
+            if fnmatch.fnmatch(target, pattern):
+                return True
+            # `*.py` does not match `file.py::name`. The file does (GRPH-2609).
+            file = _symbol_file(target)
+            return bool(file) and fnmatch.fnmatch(file, pattern)
+
+        return one(nx, ny) or one(ny, nx)
 
     if not [x for x in a or [] if norm(x)] or not [y for y in b or [] if norm(y)]:
         return list(a or []) or ["*"]

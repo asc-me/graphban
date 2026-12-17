@@ -222,6 +222,14 @@ def why_match(x: str, y: str) -> str:
         other_path = other.strip().rstrip("/")
         if "::" not in other and other_path.casefold() == sym[0].casefold():
             return "symbol-file"
+        # A glob is a claim about files. Match it against the symbol's file:
+        # `*.py` does not fnmatch `file.py::name`, so that pair missed, and the
+        # symbol then skipped the directory rule. A test-folder glob stays
+        # `test-glob` (GRPH-2609).
+        if "::" not in other and _has_glob(other) and fnmatch.fnmatch(sym[0], other_path):
+            if _test_glob_over_test_file(other, sym[0]):
+                return "test-glob"
+            return "glob"
     if (_has_glob(x) and fnmatch.fnmatch(y, x)) or (_has_glob(y) and fnmatch.fnmatch(x, y)):
         # GRPH-1399: a glob over a test folder and one named test file in it. Named, so the
         # clustering view can say why they did not collide, and in `NON_COLLIDING`, so they

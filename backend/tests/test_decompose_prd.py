@@ -3925,9 +3925,11 @@ def test_p127_dry_run_proposes_the_paths_its_sections_name(client, auth, monkeyp
     assert "fleet/src/gbfleet/mcp.py" in config, config
     assert "cli/src/gban/config.py" in config, config
     repos = by["Several repositories per project"]
-    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
-                 "cli/src/gban/setup.py"):
+    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/"):
         assert path in repos, repos
+    # The section names `resolve_project`, which the graph places in setup.py, so
+    # the proposal is that symbol rather than the whole file (GRPH-2609).
+    assert "cli/src/gban/setup.py::resolve_project" in repos, repos
 
 
 # ── GRPH-2514: the same sections on a file-only graph, shaped like the live box's ──
@@ -4095,8 +4097,11 @@ def test_p127_repos_section_on_a_file_only_graph_proposes_model_migration_and_se
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
-                 "cli/src/gban/setup.py", "cli/src/gban/config.py"):
+                 "cli/src/gban/config.py"):
         assert path in repos["touchpoints"], repos["touchpoints"]
+    # The owns edge places `resolve_project` on setup.py, so the touchpoint is the
+    # symbol the section named (GRPH-2609), and the name is not left unresolved.
+    assert "cli/src/gban/setup.py::resolve_project" in repos["touchpoints"], repos["touchpoints"]
     assert "resolve_project" not in repos["unresolved_nouns"], repos["unresolved_nouns"]
 
 
