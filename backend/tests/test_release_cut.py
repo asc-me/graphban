@@ -96,10 +96,12 @@ class FakeGH:
         if argv[:2] == ["release", "create"]:
             tag = argv[2]
             files = _create_files(argv)
+            # What `gh release create` records. Drop `--prerelease` and the view comes
+            # back as a final release, which publish must refuse.
             self.releases[tag] = {
                 "tagName": tag,
-                "isDraft": False,
-                "isPrerelease": False,
+                "isDraft": "--draft" in argv or "--draft=true" in argv,
+                "isPrerelease": "--prerelease" in argv and "--prerelease=false" not in argv,
                 "assets": [{"name": pathlib.Path(f).name} for f in files],
             }
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -258,9 +260,13 @@ def test_THE_CALL_publish_packs_the_ref_not_cwd_and_attaches_the_tarball(tmp_pat
     assert rel.asset_name(VER) in " ".join(argv)
     assert "--target" in argv
     assert sha in argv
-    assert "--latest" in argv
+    assert "--prerelease" in argv
+    assert "--latest=false" in argv
+    assert "--latest" not in argv
     assert "--draft" not in argv
     assert VER in gh.releases
+    assert gh.releases[VER]["isPrerelease"] is True
+    assert gh.releases[VER]["isDraft"] is False
     assert rel.asset_name(VER) in rel.release_assets(gh.releases[VER])
 
 
@@ -293,10 +299,14 @@ def test_publish_refuses_a_release_that_already_has_the_tarball(tmp_path, capsys
 
 
 def test_publish_uploads_when_the_release_exists_without_the_tarball(tmp_path):
-    """2026.09.1 was a tag whose GitHub Release had no packed asset."""
+    """2026.09.1 was a tag whose GitHub Release had no packed asset.
+
+    Resume stays on Beta: the existing release is a pre-release. A final one is
+    not this path.
+    """
     src = make_git_src(tmp_path)
     gh = FakeGH({VER: {
-        "tagName": VER, "isDraft": False, "isPrerelease": False,
+        "tagName": VER, "isDraft": False, "isPrerelease": True,
         "assets": [{"name": "source.zip"}],
     }})
     out = tmp_path / "dist"
@@ -316,6 +326,76 @@ def test_publish_uploads_when_the_release_exists_without_the_tarball(tmp_path):
     assert rel.asset_name(VER) in rel.release_assets(gh.releases[VER])
     creates = [c for c in gh.calls if c[:2] == ["release", "create"]]
     assert creates == []
+
+
+def test_THE_CALL_publish_refuses_a_release_that_is_not_a_prerelease(tmp_path, capsys):
+    """Drop the channel check, and an existing Stable release gets the tarball.
+
+    `/releases/latest` would then advertise the cut. The fake is a final release
+    with no asset — the old resume path.
+    """
+    src = make_git_src(tmp_path)
+    gh = FakeGH({VER: {
+        "tagName": VER, "isDraft": False, "isPrerelease": False,
+        "assets": [{"name": "source.zip"}],
+    }})
+    packed = []
+    rc = rel.cmd_publish(
+        src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=False,
+        pack=lambda *a, **k: packed.append(1) or 0,
+        gh_run=gh,
+    )
+    assert rc == 1
+    assert packed == []
+    err = capsys.readouterr().err
+    assert "not a Beta pre-release" in err
+    assert "Stable" in err
+    assert not any(c[:2] == ["release", "upload"] for c in gh.calls)
+    assert not any(c[:2] == ["release", "create"] for c in gh.calls)
+
+
+def test_THE_CALL_a_missing_prerelease_mark_is_not_beta(tmp_path, capsys):
+    """Pop `isPrerelease`. `if body.get("isPrerelease") is not False` treats a
+    missing mark as Beta and publishes. Absence is not a pre-release.
+    """
+    src = make_git_src(tmp_path)
+
+    class QuietGH(FakeGH):
+        def __call__(self, args):
+            proc = FakeGH.__call__(self, args)
+            if args[:2] == ["release", "view"] and proc.returncode == 0:
+                body = json.loads(proc.stdout)
+                body.pop("isPrerelease", None)
+                return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
+            return proc
+
+    gh = QuietGH()
+    rc = rel.cmd_publish(
+        src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=False,
+        pack=lambda ref, dest, api_only=False: (
+            dest.mkdir(parents=True, exist_ok=True),
+            (dest / rel.asset_name(VER)).write_bytes(b"tarball"),
+            0,
+        )[-1],
+        gh_run=gh,
+    )
+    assert rc == 1
+    assert "did not say" in capsys.readouterr().err
+
+
+def test_publish_dry_run_names_a_pre_release_and_not_latest(tmp_path, capsys):
+    src = make_git_src(tmp_path)
+    rc = rel.cmd_publish(
+        src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=True, pack=lambda *a, **k: 1, gh_run=FakeGH(),
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "--prerelease" in out and "--latest=false" in out
+    assert "would not mark it latest" in out
+    assert "--latest " not in out
 
 
 def test_publish_does_not_create_a_github_release_when_pack_fails(tmp_path, capsys):

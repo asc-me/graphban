@@ -3,14 +3,21 @@
 
 A release is a named `YYYY.MM.N` on main, an annotated tag of that name, and a
 GitHub Release whose asset is `graphban-<tag>.tar.gz`. GitHub's source zip is
-not a release. Settings → Updates reads `/releases/latest` and Install applies
-that tag — compose via the host helper, native via `graphban_host.py upgrade`.
+not a release. `publish` creates that Release as a pre-release and passes
+`--latest=false`, so `/releases/latest` (what a Stable box reads) does not move.
+Settings → Updates reads `/releases/latest` and Install applies that tag —
+compose via the host helper, native via `graphban_host.py upgrade`.
+
+A `fleet-vX.Y.Z` or `cli-vX.Y.Z` tag publishes the PyPI pre-release `X.Y.Zrc1`,
+not the final version. `beta-pypi` rewrites the checkout the workflow builds;
+the tag stays the final number.
 
     python3 scripts/graphban_release.py next
     python3 scripts/graphban_release.py stamp          # writes the three version files
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
+    python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # X.Y.Z -> X.Y.Zrc1
     python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
     python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
     python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
@@ -886,6 +893,33 @@ def release_assets(view: dict | None) -> list[str]:
     return [str(a.get("name") or "") for a in (view.get("assets") or [])]
 
 
+def release_channel(body: object) -> str:
+    """`beta` when a GitHub release view is a published pre-release.
+
+    `stable` when it is a draft or not a pre-release — publish must not add to
+    it, because `/releases/latest` is the Stable feed. `unreadable` when either
+    mark is missing or not a bool: that is not Beta. `gh release view` has no
+    latest field, so "not latest" is the create flag `--latest=false`, checked
+    on the argv the caller passes, not read back from this view.
+    """
+    if not isinstance(body, dict):
+        return "unreadable"
+    draft, pre = body.get("isDraft"), body.get("isPrerelease")
+    if not isinstance(draft, bool) or not isinstance(pre, bool):
+        return "unreadable"
+    if draft is False and pre is True:
+        return "beta"
+    return "stable"
+
+
+def _not_beta(version: str, channel: str) -> str:
+    if channel == "unreadable":
+        return (f"{version}: GitHub did not say whether this release is a "
+                "pre-release — not publishing")
+    return (f"{version} is not a Beta pre-release — publish will not put it "
+            "on Stable")
+
+
 def cmd_next(repo: pathlib.Path, *, today: dt.date, git_run=None) -> int:
     current = read_stamped(repo)
     nxt = next_calver(current, today, existing_tags(repo, git_run=git_run))
@@ -1019,7 +1053,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     """
     if rules[RULE_TAG_FREE]:
         # An asset-less GitHub Release already made its tag (`gh release create` does): that
-        # is the resume path, allowed only when the tag is this same commit.
+        # is the resume path, allowed only when the tag is this same commit. The release
+        # still has to be a pre-release; a Stable one is refused below.
         tagged = remote_tag_commit(repo, version, git_run=run)
         resuming = isinstance(existing, dict) and tagged == sha
         if tagged == sha and not resuming:
@@ -1027,8 +1062,9 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             # cut that tagged and stopped. The next version is not the fix; the Release is.
             return _fail(f"rule {RULE_TAG_FREE}: tag {version} is already on origin at this "
                          f"commit ({short}), with no GitHub Release — an earlier cut tagged "
-                         f"and stopped. Create the Release on that tag "
-                         f"(`gh release create {version} --verify-tag --title {version} "
+                         f"and stopped. Create the Release on that tag as a pre-release "
+                         f"(`gh release create {version} --verify-tag --prerelease --latest=false "
+                         f"--title {version} "
                          f"--notes \"$(python3 scripts/graphban_release.py notes {version})\"`), "
                          f"then rerun publish, which uploads {want} onto it")
         if tagged and not resuming:
@@ -1066,13 +1102,23 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             return _fail(f"rule {RULE_SCANS_CLEAN}: {short} does not pass scans_clean — "
                          f"{outcome}")
 
+    # Before notes, pack, and `gh release create`. An existing Stable release is not a
+    # resume: uploading the tarball would put this cut on `/releases/latest`.
+    if isinstance(existing, dict):
+        channel = release_channel(existing)
+        if channel != "beta":
+            return _fail(_not_beta(version, channel))
+
     notes, _prev, _changes = collect_notes(repo, version, sha, short, git_run=run)
 
     if dry_run:
         print(f"would pack {ref} ({short}) as {want}")
-        print(f"would {'upload to' if existing else 'create'} GitHub Release {version} "
-              f"--target {sha} with {want}")
-        print("would not apply to a box")
+        if existing:
+            print(f"would upload {want} onto Beta pre-release {version}")
+        else:
+            print(f"would create GitHub pre-release {version} --target {sha} "
+                  f"--prerelease --latest=false with {want}")
+        print("would not mark it latest, and would not apply to a box")
         print()
         print(notes.rstrip())
         return 0
@@ -1097,13 +1143,14 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             "release", "create", version, str(tarball),
             "--title", version,
             "--target", sha,
-            "--latest",
+            "--prerelease",
+            "--latest=false",
             "--notes", notes,
         ])
         if created.returncode != 0:
             return _fail("gh release create failed: "
                          + (created.stderr or created.stdout).strip())
-        print(f"published {version} at {short}")
+        print(f"published {version} at {short} as a Beta pre-release")
 
     check = gh_run(["release", "view", version,
                     "--json", "tagName,assets,isDraft,isPrerelease"])
@@ -1112,11 +1159,11 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         return _fail(f"GitHub Release {version} does not list {want} — "
                      "Updates Install would have nothing to fetch. "
                      "/releases/latest can lag a few seconds; view this tag")
-    if body.get("isDraft") or body.get("isPrerelease"):
-        return _fail(f"{version} is draft/prerelease — /releases/latest will not "
-                     "advertise it")
+    channel = release_channel(body)
+    if channel != "beta":
+        return _fail(_not_beta(version, channel))
     print(f"asset {want}")
-    print("Settings → This box → Updates → Check, then Install.")
+    print("Not marked latest. /releases/latest is unchanged.")
     print("Do not apply from this script.")
     return 0
 
@@ -1276,6 +1323,100 @@ def parse_package_tag(raw: str) -> tuple[str, tuple[int, int, int]] | None:
     if not m:
         return None
     return m.group(1), (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+
+
+#: Beta of a fleet/CLI final is that number plus `rc1` (GRPH-P133: `0.18.76` publishes as
+#: `0.18.76rc1`). A version that already has a pre-release segment (aN, bN, rcN) is already
+#: Beta. A post, dev, or local version matches neither: pip installs a post-release by
+#: default, which would reach Stable.
+_PYPI_VER_RE = re.compile(r"^(\d+\.\d+\.\d+)((?:a|b|rc)\d+)?$")
+_PYPI_BETA = {
+    "fleet": ("graphban-fleet", pathlib.Path("fleet/pyproject.toml"),
+              pathlib.Path("fleet/uv.lock")),
+    "cli": ("graphban-cli", pathlib.Path("cli/pyproject.toml"),
+            pathlib.Path("cli/uv.lock")),
+}
+
+
+def pypi_beta_version(version: str) -> str:
+    """The version a Beta publish uploads. Final `X.Y.Z` becomes `X.Y.Zrc1`."""
+    raw = (version or "").strip()
+    m = _PYPI_VER_RE.fullmatch(raw)
+    if not m:
+        raise ValueError(
+            f"{version!r} is not a final X.Y.Z or a PEP 440 pre-release (aN, bN, rcN). "
+            "Publish will not upload it.")
+    if m.group(2):
+        return raw
+    return f"{m.group(1)}rc1"
+
+
+def _pypi_prerelease(version: str) -> bool:
+    m = _PYPI_VER_RE.fullmatch(version or "")
+    return bool(m and m.group(2))
+
+
+def apply_pypi_beta(repo: pathlib.Path, tag: str) -> tuple[str, str, list[pathlib.Path]]:
+    """Rewrite the package `tag` names to its Beta pre-release, in the working tree.
+
+    The tag stays `fleet-vX.Y.Z` / `cli-vX.Y.Z` and must already match pyproject — the
+    same agreement the release workflows check. What changes is the version `uv build`
+    reads, so the wheel is `X.Y.Zrc1` and the final `X.Y.Z` is not uploaded. Raises
+    ValueError, writing nothing, when the tag, the version, or the lock cannot be read.
+    """
+    parsed = parse_package_tag(tag)
+    if parsed is None:
+        raise ValueError(f"{tag!r} is not a package tag (fleet-vX.Y.Z or cli-vX.Y.Z)")
+    package, parts = parsed
+    final = ".".join(str(n) for n in parts)
+    project, py_rel, lock_rel = _PYPI_BETA[package]
+    try:
+        py_text = (repo / py_rel).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ValueError(f"could not read {py_rel.as_posix()}: {e}") from e
+    found = _PYPROJECT_VER_RE.search(py_text)
+    if not found:
+        raise ValueError(f"{py_rel.as_posix()} has no version")
+    have = found.group(1)
+    if have != final:
+        raise ValueError(
+            f"tag {tag} says {final}, {py_rel.as_posix()} says {have}. "
+            "Nothing is published: a version on PyPI can never be reused.")
+    beta = pypi_beta_version(have)
+    if beta == have or not _pypi_prerelease(beta):
+        raise ValueError(f"{have} did not become a pre-release — not publishing")
+    try:
+        lock_text = (repo / lock_rel).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ValueError(f"could not read {lock_rel.as_posix()}: {e}") from e
+    lock_re = re.compile(
+        rf'(?<=\[\[package\]\]\nname = "{re.escape(project)}"\nversion = ")([^"]+)')
+    py_new, n_py = _PYPROJECT_VER_RE.subn(f'version = "{beta}"', py_text, count=1)
+    lock_new, n_lock = lock_re.subn(beta, lock_text, count=1)
+    if n_py != 1 or n_lock != 1:
+        missing = py_rel if n_py != 1 else lock_rel
+        raise ValueError(f"{missing.as_posix()} has no {project} version to write")
+    # Both substitutions are in hand before either file is written.
+    (repo / py_rel).write_text(py_new, encoding="utf-8")
+    (repo / lock_rel).write_text(lock_new, encoding="utf-8")
+    written = _PYPROJECT_VER_RE.search((repo / py_rel).read_text(encoding="utf-8"))
+    if not written or written.group(1) != beta or not _pypi_prerelease(written.group(1)):
+        raise ValueError(f"{py_rel.as_posix()} does not read back as {beta}")
+    return project, beta, [py_rel, lock_rel]
+
+
+def cmd_beta_pypi(repo: pathlib.Path, tag: str) -> int:
+    """What `release-fleet.yml` and `release-cli.yml` run before `uv build`."""
+    try:
+        project, beta, written = apply_pypi_beta(repo, tag)
+    except ValueError as e:
+        return _fail(str(e))
+    parsed = parse_package_tag(tag)
+    final = ".".join(str(n) for n in parsed[1]) if parsed else beta
+    print(f"publishing {project} {beta} (pre-release of {final}); not the final version")
+    for path in written:
+        print(f"  {path.as_posix()}")
+    return 0
 
 
 def package_notes_path(tag: str) -> pathlib.Path:
@@ -2148,6 +2289,11 @@ def main(argv: list[str] | None = None) -> int:
                          help="read these notes instead (a file, or - for stdin): a dry run "
                               "before the notes are merged")
 
+    p_beta = sub.add_parser(
+        "beta-pypi",
+        help="rewrite a fleet or CLI package to its PyPI pre-release (X.Y.Zrc1)")
+    p_beta.add_argument("tag", help="fleet-vX.Y.Z or cli-vX.Y.Z, matching pyproject")
+
     p_fbump = sub.add_parser("fleet-bump",
                              help="write the fleet version and the box CalVer it ships with")
     p_fbump.add_argument("version")
@@ -2206,6 +2352,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-major-bump":
         return cmd_check_major_bump(repo, args.tag, ref=args.ref,
                                     notes_path=args.notes or None)
+    if args.cmd == "beta-pypi":
+        return cmd_beta_pypi(repo, args.tag)
     if args.cmd == "fleet-bump":
         return cmd_fleet_bump(repo, args.version, ref=args.ref)
     if args.cmd == "check-promotion":

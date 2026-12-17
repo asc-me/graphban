@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 
+from . import host_id as host_id_mod
 from . import observe
 from . import worktree as wt_mod
 
@@ -209,6 +210,10 @@ def _note_lapsed_live(wave, child, item_id: str) -> None:
 #: posts fit in one window, so one missed post never lapses a live seat's lease.
 KEEP_SHARE = 3
 
+#: `keep` returns this when the declaration did not land. Distinct from a reply of None,
+#: which still counts as a completed post for the throttle.
+_UNREAD = object()
+
 
 def _worktree_head(child) -> str | None:
     """HEAD of the seat's worktree, the base included: the value a host taking this lease after
@@ -245,13 +250,22 @@ class DrainLeases:
     """
 
     def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
-                 clock=time.monotonic):
+                 clock=time.monotonic, state_dir=None):
         self.client = client
         self.drain = drain
         self.agent_id = agent_id
         self.host = host
         self.tip = tip
         self.clock = clock
+        # Where this machine's host id is saved (GRPH-2596). None keeps the id in memory
+        # only, so a unit test that never passes a directory does not write ~/.config.
+        self.state_dir = state_dir
+        self._host_id: str | None = None
+        self._host_proof: str | None = None
+        self._host_proof_read = False
+        # Set when the server refused the id twice in one declaration. Seating waits
+        # until a later declaration is accepted.
+        self.id_blocked = False
         self.held: dict[str, list[str]] = {}
         self.lease_seconds = 150
         self._kept_at = 0.0
@@ -296,6 +310,8 @@ class DrainLeases:
 
     def acquire(self, seed: str, items: list[str]) -> bool:
         """Lease the cluster `items` (seated under `seed`) for this host. True when granted."""
+        if self.id_blocked:
+            return False
         items = sorted({i for i in items if i})
         if not items:
             return False
@@ -401,28 +417,125 @@ class DrainLeases:
                 and moment - self._kept_at < interval):
             return None
         names = sorted({str(a) for a in adapters or () if a})
+        got = self._declare(capacity=capacity, names=names, seats=len(running), rows=rows)
+        if got is _UNREAD:
+            return None
+        self._kept_at = moment
+        self._kept_key = key
+        return got
+
+    def _token(self) -> str:
+        """This machine's host id: the saved one, or a new one the first time."""
+        if self._host_id:
+            return self._host_id
+        if self.state_dir is not None:
+            self._host_id = host_id_mod.load_or_create(self.state_dir)
+        else:
+            self._host_id = host_id_mod.new_id()
+        return self._host_id
+
+    def _proof(self) -> str | None:
+        """The secret saved beside the host id, read once. None when this host has none yet."""
+        if self._host_proof_read:
+            return self._host_proof
+        self._host_proof_read = True
+        if self.state_dir is not None:
+            self._host_proof = host_id_mod.read_proof(self.state_dir)
+        return self._host_proof
+
+    def _remember_proof(self, got: dict) -> None:
+        """Keep the secret the server just issued. A missed write is said once; the next
+        accepted declaration returns the same secret until it rotates, and this retries."""
+        proof = got.get("host_proof")
+        if not isinstance(proof, str) or not proof:
+            return
+        self._host_proof = proof
+        self._host_proof_read = True
+        if self.state_dir is None:
+            return
         try:
-            got = self.client.post_drain_host(agent_id=self.agent_id, drain=self.drain,
-                                              host=self.host, capacity=capacity,
-                                              adapters=names, seats=len(running), keep=rows)
+            host_id_mod.save_proof(self.state_dir, proof)
+        except OSError as exc:
+            self._say("keep", "host_proof_unwritable",
+                      f"drain {self.drain!r}: the host proof could not be saved ({exc})")
+
+    def _post_host(self, *, capacity, names, seats, rows) -> dict:
+        proof = self._proof()
+        return self.client.post_drain_host(
+            agent_id=self.agent_id, drain=self.drain, host=self.host, capacity=capacity,
+            adapters=names, seats=seats, keep=rows, host_id=self._token(),
+            **({"host_proof": proof} if proof else {}))
+
+    def _take_reply(self, got) -> dict | None:
+        """Record the window and any leases this host lost. A non-dict did not land."""
+        if not isinstance(got, dict):
+            return None
+        seconds = got.get("lease_seconds")
+        if isinstance(seconds, int) and seconds > 0:
+            self.lease_seconds = seconds
+        for item in got.get("lost") or []:
+            for seed, items in list(self.held.items()):
+                if item in items:
+                    observe.emit("cluster_lease_lost", item=seed,
+                                 detail=f"{seed}: another host took {item} after this "
+                                        "host's lease on it lapsed")
+                    items.remove(item)
+                    if not items:
+                        self.held.pop(seed, None)
+        return got
+
+    def _declare(self, *, capacity, names, seats, rows):
+        """Post this host. `accepted: false` draws one new id and posts that once.
+
+        A second refusal sets `id_blocked` and returns the refusal. An exception is not
+        a refusal: it posts nothing further and seats on the next poll, as an unread
+        declaration always has. Returns `_UNREAD` when the post did not land, else the
+        reply dict or None when the body was not a dict.
+        """
+        try:
+            got = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows)
         except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
             self._say("keep", "drain_host_unread",
                       f"drain {self.drain!r}: host declaration not recorded ({exc})")
-            return None
+            return _UNREAD
         self._said.pop("keep", None)
-        self._kept_at = moment
-        self._kept_key = key
-        if isinstance(got, dict):
-            seconds = got.get("lease_seconds")
-            if isinstance(seconds, int) and seconds > 0:
-                self.lease_seconds = seconds
-            for item in got.get("lost") or []:
-                for seed, items in list(self.held.items()):
-                    if item in items:
-                        observe.emit("cluster_lease_lost", item=seed,
-                                     detail=f"{seed}: another host took {item} after this "
-                                            "host's lease on it lapsed")
-                        items.remove(item)
-                        if not items:
-                            self.held.pop(seed, None)
-        return got if isinstance(got, dict) else None
+        landed = self._take_reply(got)
+        if landed is None:
+            return None
+        if landed.get("accepted") is not False:
+            # Missing `accepted` is a server from before this field: the post landed.
+            self._remember_proof(landed)
+            self.id_blocked = False
+            return landed
+        try:
+            self._host_id = host_id_mod.replace(self.state_dir)
+            # The secret belonged to the id just refused. The new id must not send it.
+            self._host_proof = None
+            self._host_proof_read = True
+            if self.state_dir is not None:
+                host_id_mod.clear_proof(self.state_dir)
+        except OSError as exc:
+            self.id_blocked = True
+            self._say("keep", "host_id_unwritable",
+                      f"drain {self.drain!r}: a new host id could not be saved ({exc}); "
+                      "seating nothing until it can")
+            return landed
+        try:
+            again = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows)
+        except Exception as exc:  # noqa: BLE001 — unread is not a second refusal
+            self._say("keep", "drain_host_unread",
+                      f"drain {self.drain!r}: host declaration not recorded ({exc})")
+            return _UNREAD
+        self._said.pop("keep", None)
+        landed = self._take_reply(again)
+        if landed is None:
+            return None
+        if landed.get("accepted") is False:
+            self.id_blocked = True
+            self._say("keep", "host_id_refused",
+                      f"drain {self.drain!r}: host id refused twice; seating nothing "
+                      "until the next declaration")
+            return landed
+        self._remember_proof(landed)
+        self.id_blocked = False
+        return landed
