@@ -1500,6 +1500,11 @@ class RestartFailed(RuntimeError):
 def restart(name: str, kind: str) -> str:
     """Restart the installed service so it reads the env file again. Loads it if it is not.
 
+    On launchd this is bootout then bootstrap, never `launchctl kickstart -k` (GRPH-2601):
+    kickstart blocks until ThrottleInterval on a job whose state is "spawn scheduled", so a
+    rekey of a throttled drain hung. Bootout of a job launchd does not have is the not-loaded
+    case and its answer is not interesting; the bootstrap is what has to take.
+
     Raises `RestartFailed` when the restart and the reload both answer non-zero (GRPH-1983):
     whatever is running then still runs on the key it started with, so the caller must not
     treat the new key as adopted.
@@ -1509,12 +1514,10 @@ def restart(name: str, kind: str) -> str:
         domain = service._launchd_gui_domain()
         if domain is None:
             raise Refused("launchd domain needs a numeric uid; os.getuid is absent")
-        code, said = service._run(["launchctl", "kickstart", "-k",
+        code, said = service._run(["launchctl", "bootout",
                                    f"{domain}/{service.label_for(name)}"])
-        if code == 0:
-            return said
-        # The not-loaded case: bootstrap the plist already on disk, retried once for
-        # launchd's asynchronous gap (as `service._load_existing` does), codes checked.
+        # Bootstrap the plist already on disk, retried once for launchd's asynchronous
+        # bootout gap (as `service._load_launchd` does), codes checked.
         load_code, load_said = service._run(["launchctl", "bootstrap", domain, str(unit)])
         if load_code != 0:
             load_code, load_said = service._run(["launchctl", "bootstrap", domain, str(unit)])

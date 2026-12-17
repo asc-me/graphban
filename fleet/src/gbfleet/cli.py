@@ -300,6 +300,10 @@ def build_parser() -> argparse.ArgumentParser:
             "authority on its own flags. `install --name X` with no arguments after it "
             "reloads the unit already written for X — the command `status` prints when "
             "that unit is installed but not loaded — and refuses when no such unit exists.\n\n"
+            "`restart <name>` reloads that unit with bootout and bootstrap and returns "
+            "in a few seconds. `launchctl kickstart -k` on a job in \"spawn scheduled\" "
+            "hangs until ThrottleInterval (the poll) elapses, with no `until` process; "
+            "do not use it.\n\n"
             "The API key is read from $" + API_KEY_ENV + " at install time and written to an "
             "owner-only file the unit references. It is NEVER put in the unit itself: a unit "
             "file is world-readable.\n\n"
@@ -311,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  gbfleet service install -- --repo /srv/graphban --server http://box:8080 \\\n"
             "      --project graphban --adapter claude --max-workers 2\n"
             "  gbfleet service status\n"
+            "  gbfleet service restart <name>\n"
             "  gbfleet service uninstall\n"),
     )
     svc_do = svc.add_subparsers(dest="act", metavar="ACT")
@@ -348,6 +353,13 @@ def build_parser() -> argparse.ArgumentParser:
              "after `--`")
     svc_install.add_argument("rest", nargs=argparse.REMAINDER,
                              help="arguments for `gbfleet until`")
+    svc_restart = svc_do.add_parser(
+        "restart",
+        help="reload a drain without waiting on launchd's spawn throttle "
+             "(not `launchctl kickstart -k`)")
+    svc_restart.add_argument(
+        "name", nargs="?", default=service_mod.DEFAULT_NAME,
+        help=f"the service (default {service_mod.DEFAULT_NAME})")
     svc_status = svc_do.add_parser("status", help="installed? running? and with which PATH?")
     svc_status.add_argument(
         "--name", default=None,
@@ -1740,6 +1752,19 @@ def _service(args) -> int:
         print("gbfleet service: no action given. Try `gbfleet service --help`.",
               file=sys.stderr)
         return 2
+
+    if act == "restart":
+        try:
+            done = service_mod.restart(args.name)
+        except service_mod.Refused as exc:
+            print(f"gbfleet service: {exc}", file=sys.stderr)
+            return 2
+        print(done.line())
+        # Running, still spawn-scheduled with a next start, or idle after a clean
+        # exit is the answer. Unknown is not success: the supervisor did not say.
+        if done.accepted:
+            return 0
+        return 1
 
     if act == "status":
         found = service_mod.host()
