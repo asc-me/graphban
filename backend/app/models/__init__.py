@@ -4401,7 +4401,9 @@ class AutoUpdateConfig(Base):
     `id` is always `services/auto_update.SINGLETON_ID`. Windows are local wall-clock
     times in `timezone`; `*_days` are Monday=0..Sunday=6 and name the day a window STARTS
     (a window may cross midnight). The `last_*` columns are runtime state beside the
-    config and are not in the PATCH schema.
+    config and are not in the PATCH schema. `release_channel` is the Updates choice
+    (GRPH-2624): Stable or Beta. A row from before that column, and a box that never
+    chose, read as Stable.
     """
 
     __tablename__ = "auto_update_config"
@@ -4409,6 +4411,10 @@ class AutoUpdateConfig(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                           nullable=False)
+    #: Stable or Beta (GRPH-2624). Not in the auto-update PATCH: a hosted box that cannot
+    #: enable auto-update can still choose which channel Check and Install follow.
+    release_channel: Mapped[str] = mapped_column(
+        String(16), default="stable", server_default="stable", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", server_default="UTC",
                                           nullable=False)
     #: True once a PATCH has written `timezone` (GRPH-1302). "UTC" can be a real choice, so

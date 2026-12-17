@@ -5,16 +5,17 @@ NULL is a row from before this column, or a declaration that omitted the field.
 That is not a capability list — the merger lease reads it as lacking `gh`.
 No backfill: an unread capability is not "has gh".
 
-Renumbered from 0282 after GRPH-2612 took that revision for reservation waits
-and GRPH-2594 took 0283 for host scopes.
+Renumbered from 0284 after GRPH-2624 took that revision for the box release
+channel. Earlier numbers were taken the same way: 0282 is reservation waits
+(GRPH-2612) and 0283 is host scopes (GRPH-2594).
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0284"
-down_revision: Union[str, None] = "0283"
+revision: str = "0285"
+down_revision: Union[str, None] = "0284"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -75,6 +75,7 @@ vi.mock("@/lib/api", () => ({
     projects: projectsSpy,
     config: configSpy,
     updateCheck: updateCheckSpy,
+    setUpdateChannel: vi.fn(async (channel: string) => ({ channel })),
     updateApply: updateApplySpy,
     health: healthSpy,
     updateProgress: progressSpy,
@@ -1033,5 +1034,84 @@ describe("Updates panel layout pass (design audit)", () => {
     expect(css).toMatch(/\.u-swap\.u-fading\s*\{\s*opacity:\s*0/);
     const reduced = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
     expect(reduced).toMatch(/\.u-swap[,\s]/);
+  });
+
+  it("does not select Stable when the check names no channel", async () => {
+    updateCheckSpy.mockResolvedValue(payload());
+    renderPage();
+    const stable = await screen.findByRole("radio", { name: /^Stable/ });
+    expect(stable).not.toBeChecked();
+    expect(screen.getByRole("radio", { name: /^Beta/ })).not.toBeChecked();
+    expect(screen.getByText(/did not say which channel this box is on/i)).toBeInTheDocument();
+    expect(screen.getByText(/a channel the check did not name/i)).toBeInTheDocument();
+  });
+
+  it("selects Stable and names the newest cut on each channel", async () => {
+    updateCheckSpy.mockResolvedValue(payload({
+      channel: "stable",
+      running: { version: "2026.09.1", git_sha: "d596e57", channel: "stable" },
+      cuts: {
+        stable: { tag: "2026.09.1", url: "https://example/s" },
+        beta: { tag: "2026.09.2", url: "https://example/b" },
+      },
+      cuts_state: { stable: "present", beta: "present" },
+    }));
+    renderPage();
+    expect(await screen.findByRole("radio", { name: /^Stable/ })).toBeChecked();
+    expect(screen.getByText("2026.09.2")).toBeInTheDocument();
+    expect(screen.getByTestId("channel-facts")).toHaveTextContent("Stable");
+    expect(screen.getByTestId("auto-channel")).toHaveTextContent("Nightly check and install follow the Stable channel.");
+  });
+
+  it("a Beta box shows the newest pre-release as the offered cut", async () => {
+    updateCheckSpy.mockResolvedValue(payload({
+      state: "available",
+      channel: "beta",
+      apply: true,
+      via: "compose",
+      running: { version: "2026.12.49", git_sha: "abc", channel: "stable" },
+      latest: { tag: "2026.12.50", url: "https://example/b" },
+      cuts: {
+        stable: { tag: "2026.12.49", url: "https://example/s" },
+        beta: { tag: "2026.12.50", url: "https://example/b" },
+      },
+      cuts_state: { stable: "present", beta: "present" },
+    }));
+    renderPage();
+    expect(await screen.findByRole("radio", { name: /^Beta/ })).toBeChecked();
+    expect(screen.getByRole("heading", { name: /2026\.12\.50/ })).toBeInTheDocument();
+    expect(screen.getByTestId("channel-facts")).toHaveTextContent("Newest Stable 2026.12.49");
+    expect(screen.getByTestId("channel-facts")).toHaveTextContent("Newest Beta 2026.12.50");
+    expect(screen.getByTestId("auto-channel")).toHaveTextContent("Beta");
+  });
+
+  it("a box held for the next Stable release says so, and does not say it is on the latest", async () => {
+    updateCheckSpy.mockResolvedValue(payload({
+      state: "current",
+      channel: "stable",
+      hold: "next_stable",
+      latest: null,
+      note: "This box stays on 2026.12.50 and will take the next Stable release newer than it.",
+      running: { version: "2026.12.50", git_sha: "abc", channel: "beta" },
+      cuts: { stable: { tag: "2026.12.49", url: "https://example/s" }, beta: null },
+      cuts_state: { stable: "present", beta: "none" },
+    }));
+    renderPage();
+    expect(await screen.findByText(/will take the next Stable release newer than it/)).toBeInTheDocument();
+    expect(screen.queryByText(/on the latest release/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+    expect(screen.getByText("2026.12.49")).toBeInTheDocument();
+    expect(screen.getByText("No cut on this channel.")).toBeInTheDocument();
+  });
+
+  it("choosing Beta stores that channel and checks again", async () => {
+    updateCheckSpy.mockResolvedValue(payload({
+      channel: "stable",
+      running: { version: "2026.09.1", git_sha: "d596e57", channel: "stable" },
+    }));
+    renderPage();
+    await userEvent.click(await screen.findByRole("radio", { name: /^Beta/ }));
+    await waitFor(() => expect(api.setUpdateChannel).toHaveBeenCalledWith("beta"));
+    await waitFor(() => expect(updateCheckSpy).toHaveBeenCalledWith(true));
   });
 });
