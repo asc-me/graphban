@@ -2822,13 +2822,17 @@ def rebase_regenerating(repo: Path | str, branch: str, onto: str, *,
                 abort()
                 return "", f"regeneration failed: {reason}"
             proc = run(["-c", "core.editor=true", "rebase", "--continue"])
-            text = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
-            if proc.returncode != 0 and (
-                "no changes" in text or "nothing to commit" in text
-                or "would make it empty" in text or "now empty" in text
-                or "rebase --skip" in text
-            ):
-                proc = run(["rebase", "--skip"])
+            # A conflict in the next commit is not an empty one. Git names
+            # `rebase --skip` in that hint too, and skipping it would drop the
+            # commit and report a clean rebase (GRPH-2610).
+            if proc.returncode != 0 and _rebasing(tree):
+                still = run(["diff", "--name-only", "--diff-filter=U"])
+                if any(ln.strip() for ln in (still.stdout or "").splitlines()):
+                    continue
+                text = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+                if ("no changes" in text or "nothing to commit" in text
+                        or "would make it empty" in text or "now empty" in text):
+                    proc = run(["rebase", "--skip"])
         if proc.returncode != 0:
             abort()
             why = (proc.stderr or proc.stdout or "rebase did not finish").strip()[:200]

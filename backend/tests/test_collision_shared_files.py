@@ -136,6 +136,13 @@ def test_a_project_list_of_only_lockfiles_lets_docs_chain_again(client, db, monk
     _no_code_hits(monkeypatch)
     _library(monkeypatch, generated=["backend/scripts/gban_playbooks.json"])
     auth = _login(client)
+    # GRPH-2086: a generated-files template default is not the project's list. The project
+    # names its paths, the same way the Rules page does, and clustering reads that row.
+    named = client.put(
+        f"/api/rules/toggles/{T.GENERATED_FILES_RULE}", params={"project_id": "core"},
+        json={"params": {"paths": ["backend/scripts/gban_playbooks.json"]},
+              "reason": "the playbook index is generated"}, headers=auth)
+    assert named.status_code == 200, named.text
     r = client.put(
         f"/api/rules/toggles/{T.SHARED_FILES_RULE}", params={"project_id": "core"},
         json={"params": {"paths": ["**/uv.lock"]}, "reason": "only lockfiles"}, headers=auth)
@@ -154,6 +161,11 @@ def test_switching_the_rule_off_lets_docs_chain(client, db, monkeypatch):
     _no_code_hits(monkeypatch)
     _library(monkeypatch, generated=["backend/scripts/gban_playbooks.json"])
     auth = _login(client)
+    named = client.put(
+        f"/api/rules/toggles/{T.GENERATED_FILES_RULE}", params={"project_id": "core"},
+        json={"params": {"paths": ["backend/scripts/gban_playbooks.json"]},
+              "reason": "the playbook index is generated"}, headers=auth)
+    assert named.status_code == 200, named.text
     r = client.put(
         f"/api/rules/toggles/{T.SHARED_FILES_RULE}", params={"project_id": "core"},
         json={"on": False, "reason": "chain everything"}, headers=auth)
@@ -169,6 +181,11 @@ def test_switching_the_rule_off_lets_docs_chain(client, db, monkeypatch):
 def test_observing_lets_docs_chain_and_still_splits_generated(db, monkeypatch):
     _no_code_hits(monkeypatch)
     _library(monkeypatch, generated=["backend/scripts/gban_playbooks.json"])
+    # The generated list is the project's own rule. Observing `plan.shared_files` must not
+    # drop it, and a template default is not that list (GRPH-2086), so the read is stubbed
+    # to the path the project would have set.
+    monkeypatch.setattr(T, "generated_files",
+                        lambda db, project_id: ["backend/scripts/gban_playbooks.json"])
     monkeypatch.setattr(
         T, "observing_since",
         lambda db, rule_id, project_id: 1 if rule_id == T.SHARED_FILES_RULE else None)
