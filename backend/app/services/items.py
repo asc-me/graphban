@@ -565,6 +565,11 @@ def create_item(
         if origin is not None:
             db.add(Link(project_id=item.project_id, a=item.id, b=origin.id,
                         type="found_during", reason="found during", confidence=1.0))
+    if through_link is not None:
+        # The filed item starts against the contract on this link, if there is
+        # one. A later version holds it. No contract leaves the stamp null.
+        from app.services import project_links as project_links_svc
+        project_links_svc.stamp_started(db, item)
     if commit:
         db.commit()
         db.refresh(item)
@@ -3182,9 +3187,17 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         from app.services import prds as prd_svc
 
         prd = db.get(Prd, item.prd_id) if item.prd_id else None
-        if prd is None or not item.prd_section:
+        has_section = prd is not None and bool(item.prd_section)
+        has_contract = bool(item.contract_at_start)
+        if not has_section and not has_contract:
             raise ValueError("ack_section_drift needs an item linked to a PRD section")
-        item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+        if has_section:
+            item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+        if has_contract:
+            # The same flag acknowledges the contract the item started against.
+            # A later version is a new hash and flags again. Nothing is closed.
+            from app.services import project_links as project_links_svc
+            project_links_svc.acknowledge_contracts(db, item)
     if item.status != prev_status:
         # GRPH-2427: the link checks again whenever either end moves.
         flag_dependency_deadlocks(db, item)
@@ -5047,16 +5060,27 @@ def stamp_baseline_at_start(db: Session, item: Item) -> None:
     work began", and restamping on a later claim would erase exactly the mismatch the
     in-flight hold is derived from. An item with no PRD, or on a PRD with no baseline, has
     no agreed intent to have started against and stays NULL.
-    """
-    if item is None or item.baseline_at_claim or not item.prd_id:
-        return
-    from app.services import prds as prd_svc  # local: prds imports this module
 
-    base = prd_svc.baseline_of(db, item.prd_id)
-    if base is None:
+    The same call stamps the contracts the item is starting against (GRPH-2580),
+    once, and commits when either stamp was written. An item with no PRD still
+    commits a contract stamp; one with neither writes nothing.
+    """
+    if item is None:
         return
-    item.baseline_at_claim = base.version
-    db.commit()
+    wrote = False
+    if not item.baseline_at_claim and item.prd_id:
+        from app.services import prds as prd_svc  # local: prds imports this module
+
+        base = prd_svc.baseline_of(db, item.prd_id)
+        if base is not None:
+            item.baseline_at_claim = base.version
+            wrote = True
+    if item.contract_at_start is None:
+        from app.services import project_links as project_links_svc
+        if project_links_svc.stamp_started(db, item):
+            wrote = True
+    if wrote:
+        db.commit()
 
 
 def pinned_elsewhere(item: Item, agent_id: str) -> bool:

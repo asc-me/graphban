@@ -10,7 +10,8 @@ def _draft(**kw):
 
 
 def test_every_primitive_declares_stage_and_direction():
-    assert len(rp.PRIMITIVES) == 17
+    # link_reach (GRPH-2580) is the one past the previous census.
+    assert len(rp.PRIMITIVES) == 18
     for p in rp.PRIMITIVES.values():
         assert p.stage in rp.STAGES and p.on_direction in rp.DIRECTIONS
 

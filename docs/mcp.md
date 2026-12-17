@@ -134,7 +134,7 @@ Settings → API keys. `fleet.mint` gives a planner credential the `fleet` tier 
 operator can restore the pre-tiering manifest for a whole deployment with
 `MCP_DEFAULT_TOOL_TIERS=prd,codegraph,fleet,misc` — see [configuration.md](configuration.md).
 
-## The 93 tools
+## The 95 tools
 
 The manifest you receive is gated twice. **By scope** (AL-78): a key without `write` is not
 shipped the mutating tools it would only be refused on. **By role** (PRD-17 D-b): a key whose
@@ -172,7 +172,7 @@ them as `outstanding_questions`. Only a key that can write the PRD's project lea
 The one-shot editor command (`POST /api/prds/{id}/ai` with `command=grill`) stays on the
 body-only prompt, which has no transcript and cannot know when to stop.
 
-**Every tool argues its role gate** (GRPH-516). 34 of the 93 tools are role-gated; the other
+**Every tool argues its role gate** (GRPH-516). 34 of the 95 tools are role-gated; the other
 59 are callable by every role. That was a *default* rather than a decision — `TOOLS` has had a
 completeness guard forcing each new tool to be classified as a quality gate or an authority
 one, and `TOOL_ROLES` had no equivalent, so forty tools arrived at "open to everyone" without
@@ -337,6 +337,8 @@ enforcement point — a manifest can only fail to mention a tool, while the gate
 | `create_project_link` | `to_project_id`, `project_id` | Link this project to another on this deployment, one way (GRPH-2575). Planner-only (GRPH-2576): a worker is refused and the refusal names the planner role. The person who minted the key must have write membership on the target, or the call is refused naming that membership — checked after a self-link (`validation`) and a missing target (`not_found`). Records both projects, the creator and the time, and writes one audit event on each project's ledger. A repeat of a live direction returns the existing row and writes no second event. Reopening a removed direction writes the create again. `filing` is `open` while the link is live. `misc` tier |
 | `remove_project_link` | `to_project_id`, `project_id` | Remove this project's outgoing link (GRPH-2576). Planner-only, and the key's project is the source: a planner on the target is `not_found` (`no link from` that project). The minter needs write on the target. Idempotent: a second call returns the row and writes no second `remove_project_link` event. One event on each project's ledger the first time. `filing` then says the link is gone. Items already in the target stay. `misc` tier |
 | `list_project_links` | `project_id` | Links this project is an end of, each with `direction` `out` or `in` and `filing` (GRPH-2576). `filing` is `open`, or `the link from {from} to {to} is gone` when the row was removed. A removed row stays in the list; reach does not include it. Empty `results` means no link rows, which is not the same as a row whose filing says the link is gone. Not transitive. Every role. `misc` tier |
+| `put_contract` | `counterparty_project_id`, `body`, `link_id?`, `project_id` | Write the contract on a live link (GRPH-2580). The project the link points at owns the document and stores a new version (`edited: true`). The linking project cannot edit it: the call files a fix there (`edited: false`, `filed` is that item) carrying the proposed text, unless an adopted link rule drops `file` — that refusal names the rule. An empty body is `validation` on both sides. The same body is not a new version (`edited: false`, reason `the contract is unchanged`) and files nothing; a rule that drops `read` refuses that reply. Both directions live needs `link_id`. Every role. `misc` tier |
+| `get_contract` | `counterparty_project_id`, `link_id?`, `project_id` | The contract either end of a live link reads (GRPH-2580). `attached: true` carries `id`, `version`, `content_hash` and `body`. `attached: false` names why (`the link carries no contract`) and `body` is null — an empty body is not "nobody looked". A `contract_spec_ids` entry whose document is missing is `not_found`, not an empty contract. Both ends get the same body, except an adopted link rule that drops `read` refuses the linking side and names the rule; the owning side still reads it. Every role. `misc` tier |
 | `setup_project` | `project_id` | **First-run bootstrap** — an ordered, resumable checklist (confirm project → build graph → load memories → propose items), each step `done`/`pending`/`unknown` — the same id and status the quick-start dialog shows (`GET /api/projects/{id}/setup`). Read-only; call it when `get_context` reports an empty project |
 | `next_cluster` | `agent_id`, `max_items`, `project_id` | **Claim a code-neighborhood at once** — the best ready item plus its related ready items, all assigned to you. |
 | `related_work` | `id` | Items related to a task by shared touchpoints + typed links, best-first (read-only) |

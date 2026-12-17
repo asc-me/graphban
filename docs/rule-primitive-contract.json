@@ -1,5 +1,5 @@
 {
-  "api_version": "1.12.0",
+  "api_version": "1.13.0",
   "primitives": [
     {
       "id": "done_predicates",
@@ -104,6 +104,26 @@
       "on_direction": "tighten",
       "params": [],
       "stage": "Spec"
+    },
+    {
+      "id": "link_reach",
+      "level": "enforced",
+      "on_direction": "tighten",
+      "params": [
+        {
+          "comparator": "superset_loosens",
+          "name": "allow",
+          "required": true,
+          "type": "list"
+        },
+        {
+          "comparator": null,
+          "name": "to_project_id",
+          "required": true,
+          "type": "str"
+        }
+      ],
+      "stage": "Plan"
     },
     {
       "id": "memory_write_mode",

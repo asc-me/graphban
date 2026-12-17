@@ -249,7 +249,7 @@ def test_the_template_binds_to_a_published_review_primitive(loaded):
     published = {p["id"]: p for p in P.contract()["primitives"]}
     assert published["sign_off_before_done"]["stage"] == "Review"
     assert published["sign_off_before_done"]["level"] == "enforced"
-    assert P.contract()["api_version"] == "1.12.0"
+    assert P.contract()["api_version"] == "1.13.0"
 
 
 def test_a_loaded_template_switched_off_lets_a_ci_receipt_close_without_sign_off(

@@ -68,7 +68,7 @@ def is_custom(rule_id: str) -> bool:
 #: GRPH-1873: the primitives the server evaluates for a CUSTOM rule where the primitive runs.
 #: Any other primitive would store a rule that silently holds nothing, so a draft naming one is
 #: refused (`refuse_unevaluated`). Add a primitive here only with the wiring and a test.
-EVALUATED = ("exclusive_areas",)
+EVALUATED = ("exclusive_areas", "link_reach")
 
 
 def refuse_unevaluated(primitive: str) -> None:
@@ -303,6 +303,12 @@ def create(db: Session, actor: object, project_id: str, *, slug: str, primitive:
                      author_id=user.id, reason=reason, risk=mark)
     db.add(row)
     db.flush()
+    if primitive == "link_reach":
+        # A direct write is already active. Attach it so the link enforces it;
+        # an unattached rule would store a narrowing nothing reads.
+        from app.services import project_links as project_links_svc
+        link = project_links_svc.validate_link_rule(db, project_id, row.params or {})
+        project_links_svc.attach_rule(db, link, rule_id)
     events_svc.record_user(db, user, action="create_custom_rule", target_type="rule",
                            target_id=rule_id, project_id=project_id,
                            meta={"primitive": primitive, "params": row.params, "reason": reason,

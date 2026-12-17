@@ -3565,9 +3565,35 @@ def intent_hold(db: Session, item: Item) -> dict | None:
     None once the item is `done`: the hold is about work in flight. The completion path
     stamps the mismatch onto the item's evidence instead, so the record outlives it.
     """
-    if item is None or item.status == "done" or not item.prd_id:
+    if item is None or item.status == "done":
         return None
-    if not item.baseline_at_claim:
+    from app.services import project_links as project_links_svc
+
+    # A contract hold stands on an item with no PRD. Returning here used to drop
+    # it, so a filed item and a home item both read as if the contract had not moved.
+    contracts = project_links_svc.contract_holds(db, item)
+    prd_hold = _prd_intent_hold(db, item)
+    if prd_hold is None and not contracts:
+        return None
+    if prd_hold is None:
+        first = contracts[0]
+        return {
+            "started_against": first["started_against"],
+            "baseline_version": first["version"],
+            "reason_type": "contract",
+            "reason": first["reason"],
+            "sections_changed": [],
+            "section_affected": False,
+            "contracts": contracts,
+        }
+    if contracts:
+        return {**prd_hold, "contracts": contracts}
+    return prd_hold
+
+
+def _prd_intent_hold(db: Session, item: Item) -> dict | None:
+    """The PRD half of `intent_hold`. None when this item has no moved baseline."""
+    if not item.prd_id or not item.baseline_at_claim:
         # Work that started before this was recorded. Saying nothing is the honest answer;
         # assuming it targeted the current baseline would invent the very fact in doubt.
         return None

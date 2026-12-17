@@ -113,6 +113,11 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # the row or the items already filed, and it grants no membership. List
         # is a read of that same row, including one whose filing says it is gone.
         "remove_project_link", "list_project_links",
+        # GRPH-2580. QUALITY, not a new authority grant. The providing project
+        # writes a document it already owns. The linking project cannot write it:
+        # the call files an item, which `create_item` through the link already
+        # allows. Reading it is the same read the link already grants.
+        "put_contract", "get_contract",
         "update_item", "search_items", "add_memory", "search_memory",
         # GRPH-1681. Quality, not authority: opens the project's one maintenance line, and
         # is planner-only by `fleet.TOOL_ROLES` (a person has the same act through REST).
