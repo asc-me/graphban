@@ -6073,6 +6073,31 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
         _observe(wave, client, item, "build outcome not recorded",
                  kind="build_outcome", branch=branch, outcome=item_outcome,
                  commit=commit or None, reason=reason or None)
+        if item_outcome != "nothing":
+            _record_changed_symbols(wave, client, tree, item, branch)
+
+
+def _record_changed_symbols(wave: Wave, client: Graphban | None, tree: Worktree,
+                            item: str, branch: str) -> None:
+    """Record the symbols this item's diff changed (GRPH-2609).
+
+    Per branch: a batch mate's diff is not this item's. A failed read records nothing
+    and notes the failure — it must not post an empty list, which would read as "no
+    symbols changed". An empty list (the diff was read, and no Python symbol changed)
+    is not a post. The server unions the paths; it does not drop the declared file.
+    """
+    try:
+        symbols = tp_mod.diff_symbols(replace(tree, branch=branch))
+    except Exception as exc:  # noqa: BLE001 — a failed read never frees a file
+        wave.failures.append(f"{branch}: changed symbols not read ({exc})")
+        return
+    if symbols is None:
+        wave.failures.append(f"{branch}: changed symbols not read")
+        return
+    if not symbols:
+        return
+    _observe(wave, client, item, "changed symbols not recorded",
+             kind="changed_symbols", branch=branch, reason="\n".join(symbols))
 
 
 def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:

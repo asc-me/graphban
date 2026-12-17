@@ -26,7 +26,7 @@ from app.errors import NotFound
 from app import hashing
 from app.models import CodeEdge, CodeNode, CodeRef, Item, Request
 from app.services import items as items_svc
-from app.services.clustering import _match
+from app.services.clustering import _match, _symbol_parts
 
 # What each kind MEANS (GRPH-382). The enum existed without definitions, so callers guessed —
 # and the live graph guessed the same way 119 times out of 123, labelling every file a module
@@ -394,6 +394,11 @@ def describe_code(
     if advance_from and (not revision or not producer):
         # Checked before anything is written, so a refused call changes nothing.
         raise ValueError("advance_from needs `revision` and `producer`")
+    # The collision index is a snapshot. A describe changes which symbols are placed,
+    # and a caller that described and then clustered in one session must see the write
+    # (GRPH-2609). Dropping it before the write means a failed describe reloads the
+    # unchanged graph rather than serving the previous snapshot forever.
+    _drop_symbol_index(db, project_id)
     nodes = nodes or []
     edges = edges or []
     seen_paths: set[str] = set()
@@ -982,6 +987,121 @@ def search_code(
 def export_graph(db: Session, project_id: str) -> dict:
     """Portable dump of the project's code graph (for backup / migration parity)."""
     return get_code_map(db, project_id)
+
+
+_SYMBOL_INDEX = "graphban_symbol_index"
+
+
+def _drop_symbol_index(db: Session, project_id: str | None) -> None:
+    cache = db.info.get(_SYMBOL_INDEX)
+    if cache and project_id:
+        cache.pop(project_id, None)
+
+
+def symbol_index(db: Session, project_id: str | None) -> dict:
+    """Which symbol names the code map places, for one project (GRPH-2609).
+
+    Reads `path` and `fresh` only — never the embedding column — plus `owns` edges
+    (`file -> file::name`). Cached on the session so one `clusters_for_project` does not
+    re-query per item. `describe_code` drops the cache.
+
+    A name is placed only when its file is not stale and the name is in that file's set.
+    The set comes from owns edges of a fresh file, and from fresh symbol nodes. A fresh
+    symbol node whose file is stale is dropped: the file failed to parse or the map gave
+    up on it, and a leftover symbol must not read as a placement. A fresh file with no
+    names places nothing — any `file::name` is unplaced. No file node but a fresh symbol
+    node does place that name. No graph at all places nothing.
+    """
+    cache = db.info.setdefault(_SYMBOL_INDEX, {})
+    if project_id in cache:
+        return cache[project_id]
+    fresh_files: set[str] = set()
+    stale_files: set[str] = set()
+    symbols: dict[str, set[str]] = {}
+    symbol_nodes: list[tuple[str, bool]] = []
+    if project_id:
+        rows = db.execute(
+            select(CodeNode.path, CodeNode.fresh).where(CodeNode.project_id == project_id)
+        ).all()
+        for path, fresh in rows:
+            path = (path or "").strip()
+            if not path:
+                continue
+            if "::" in path:
+                symbol_nodes.append((path, bool(fresh)))
+                continue
+            (fresh_files if fresh else stale_files).add(path)
+        for path in fresh_files:
+            symbols.setdefault(path, set())
+        owns = db.execute(
+            select(CodeEdge.src, CodeEdge.dst).where(
+                CodeEdge.project_id == project_id,
+                CodeEdge.type == "owns",
+            )
+        ).all()
+        for src, dst in owns:
+            src, dst = (src or "").strip(), (dst or "").strip()
+            if src not in fresh_files or src in stale_files:
+                continue
+            prefix = src + "::"
+            if not dst.startswith(prefix):
+                continue
+            name = dst[len(prefix):]
+            if name and "/" not in name and "::" not in name:
+                symbols[src].add(name)
+        for path, fresh in symbol_nodes:
+            if not fresh:
+                continue
+            file, _, name = path.partition("::")
+            file, name = file.strip(), name.strip()
+            if not file or not name or "/" in name or "::" in name:
+                continue
+            if file in stale_files:
+                continue
+            symbols.setdefault(file, set()).add(name)
+    index = {"fresh_files": fresh_files, "stale_files": stale_files, "symbols": symbols}
+    if project_id:
+        cache[project_id] = index
+    return index
+
+
+def symbol_placed(index: dict | None, file: str, name: str) -> bool:
+    """True when the code map places `name` on a file that is not stale."""
+    if not index or not file or not name:
+        return False
+    # Case-fold the lookup too: a stale-cased node and a touchpoint must agree, and a
+    # file that is stale under a different case is still that file.
+    stale = {p.casefold() for p in index.get("stale_files") or set()}
+    if file.casefold() in stale:
+        return False
+    names = None
+    for path, held in (index.get("symbols") or {}).items():
+        if path.casefold() == file.casefold():
+            names = held
+            break
+    if names is None:
+        return False
+    folded = name.casefold()
+    return any(n.casefold() == folded for n in names)
+
+
+def resolve_symbol_areas(areas: list[str] | None, index: dict | None) -> list[str]:
+    """Rewrite each unplaceable `file::name` to `file`. Other areas pass through.
+
+    Deduped, order kept. A symbol with no index — no project, no graph — is unplaceable,
+    which is the whole file: an unknown must never read as no collision (GRPH-2609).
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in areas or []:
+        area = raw
+        parts = _symbol_parts(raw or "")
+        if parts and not symbol_placed(index, parts[0], parts[1]):
+            area = parts[0]
+        if area and area not in seen:
+            seen.add(area)
+            out.append(area)
+    return out
 
 
 def area_matches(area: str, path: str) -> bool:
