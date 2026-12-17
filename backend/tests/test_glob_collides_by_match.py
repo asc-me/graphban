@@ -35,6 +35,12 @@ PAIRS = [
     ("backend/tests/test_prd?.py", "backend/tests/test_prd1.py", True),
     ("backend/tests/test_prd?.py", "backend/tests/test_prd12.py", False),
     ("backend/tests/test_prd?.py", "backend/tests/other.py", False),
+    # A glob is compared to the symbol's file, not to `file::name` (GRPH-2609).
+    ("pkg/*.py", "pkg/a.py::foo", True),
+    ("backend/app/services/*.py", "backend/app/services/fleet.py::areas_collide", True),
+    ("pkg/a.*", "pkg/a.py::foo", True),
+    ("pkg/b*.py", "pkg/a.py::foo", False),
+    ("pkg/*.py", "other/a.py::foo", False),
 ]
 
 # The touchpoints that were open when the drain left GRPH-1842 behind 30 other items.
