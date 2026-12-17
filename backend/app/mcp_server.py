@@ -177,14 +177,34 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_project_link",
         "description": (
-            "Link this project to another on this deployment, one way. Records both "
-            "projects, the creator and the time, and writes both audit ledgers."
+            "Link this project to another, one way. Planner-only. The minter needs "
+            "write on the target. Records who and writes both audit ledgers."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {"to_project_id": {"type": "string"}},
             "required": ["to_project_id"],
         },
+    },
+    {
+        "name": "remove_project_link",
+        "description": (
+            "Remove this project's link to another. Planner-only and idempotent. "
+            "New filing stops; items already there stay. Writes both audit ledgers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"to_project_id": {"type": "string"}},
+            "required": ["to_project_id"],
+        },
+    },
+    {
+        "name": "list_project_links",
+        "description": (
+            "Links this project is an end of, including a removed one. `filing` is "
+            "`open`, or says the link is gone. Not transitive."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "setup_project",
@@ -198,7 +218,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "create_item",
-        "description": "Create a tracker item; returns it with id and project_id.",
+        "description": "Create a tracker item.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -206,7 +226,7 @@ TOOLS: list[dict[str, Any]] = [
                 "description": {"type": "string", "description": _ITEM_BODY_DESC},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "touchpoints": {"type": "array", "items": {"type": "string"},
-                                "description": "Files/globs it affects, e.g. backend/app/routers/*."},
+                                "description": "Files/globs it affects, e.g. backend/app/routers/*"},
                 "effort": {"type": "integer", "description": _EFFORT_DESC},
                 # Unsent = backlog, the enum's first value; the prose saying so went to pay
                 # for `kind` below (GRPH-1358).
@@ -226,6 +246,9 @@ TOOLS: list[dict[str, Any]] = [
                 "found_during": {"type": "string"},
                 "question": {"type": "string", "description": "Asks a human."},
                 "options": {"type": "array", "items": {"type": "string"}},
+                # Through a link: an item of the linking project that waits on this one.
+                # Paid for by shortening this tool's description (CORE_TOKENS).
+                "waiting_item_id": {"type": "string"},
             },
             "required": ["title"],
         },
@@ -1722,6 +1745,7 @@ _PROJECT_SCOPED = {
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
     "tier_savings", "add_to_drain", "remove_from_drain", "create_project_link",
+    "remove_project_link", "list_project_links",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1748,7 +1772,7 @@ _IDEMPOTENT_CREATES = {"create_item", "add_memory", "link_items"}
 # Writes that are idempotent by their own natural key (no idempotency token needed).
 _IDEMPOTENT_WRITES = {
     "describe_code", "link_code", "review_recommendation", "record_scan",
-    "create_project_link",
+    "create_project_link", "remove_project_link",
 }
 # Paged reads accept limit + offset and return {results, total, limit, offset, has_more}.
 _PAGED = {"search_items", "get_backlog"}
@@ -1780,6 +1804,8 @@ _READ_ONLY = {
     "list_threads",
     # GRPH-P117: the savings rollup `GET /api/harness/savings` reads; it writes nothing.
     "tier_savings",
+    # GRPH-2576: a drain reads whether a link is open or gone. It writes nothing.
+    "list_project_links",
 }
 
 _PAGE_META = {  # shared output shape for paged reads (#9)
@@ -1901,8 +1927,38 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "created_by_key_id": _NULLABLE_STR,
             "created_by_user_id": _NULLABLE_STR,
             "created_at": _STR,
+            "removed_at": _NULLABLE_STR,
+            "removed_by_agent_id": _NULLABLE_STR,
+            "removed_by_key_id": _NULLABLE_STR,
+            "removed_by_user_id": _NULLABLE_STR,
             "rule_spec_ids": {"type": "array", "items": _STR},
             "contract_spec_ids": {"type": "array", "items": _STR},
+            "filing": _STR,
+        },
+    },
+    "remove_project_link": {
+        "type": "object",
+        "properties": {
+            "id": _STR,
+            "from_project_id": _STR,
+            "to_project_id": _STR,
+            "created_by_agent_id": _NULLABLE_STR,
+            "created_by_key_id": _NULLABLE_STR,
+            "created_by_user_id": _NULLABLE_STR,
+            "created_at": _STR,
+            "removed_at": _NULLABLE_STR,
+            "removed_by_agent_id": _NULLABLE_STR,
+            "removed_by_key_id": _NULLABLE_STR,
+            "removed_by_user_id": _NULLABLE_STR,
+            "rule_spec_ids": {"type": "array", "items": _STR},
+            "contract_spec_ids": {"type": "array", "items": _STR},
+            "filing": _STR,
+        },
+    },
+    "list_project_links": {
+        "type": "object",
+        "properties": {
+            "results": {"type": "array", "items": {"type": "object"}},
         },
     },
     "add_memory": _SHARD_SCHEMA,
@@ -2743,7 +2799,7 @@ _FILTER_READS = frozenset({
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
-    "tier_savings",
+    "tier_savings", "list_project_links",
 })
 
 
@@ -2865,12 +2921,13 @@ def _item_dict(item) -> dict:
     return items_svc.item_dict(item)
 
 
-def _readable_prd(db, prd_id: str, readable):
+def _readable_prd(db, prd_id: str, readable, *, key=None, tool: str = "get_prd"):
     prd = prd_svc.get_prd(db, prd_id)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in readable:
-        raise authz.Forbidden(f"prd {prd_id!r} is outside this key's project scope")
+        if key is None or authz.through_link(db, key, tool, prd.project_id) != "read":
+            raise authz.Forbidden(f"prd {prd_id!r} is outside this key's project scope")
     return prd
 
 
@@ -3001,6 +3058,22 @@ def _lean_item(item) -> dict:
     so the cost is one short array per response instead of four more nulls per row.
     """
     return {"id": item.key, "title": item.title, "status": item.status}
+
+
+def _with_filed_from(row: dict, item) -> dict:
+    """Put link provenance on a list row only when the item was filed that way."""
+    filed = getattr(item, "filed_from", None)
+    if filed:
+        row["filed_from"] = filed
+    return row
+
+
+def _fields_with_filing(fields: tuple[str, ...] | None, rows: list) -> tuple[str, ...] | None:
+    if fields is None or not any(isinstance(r, dict) and "filed_from" in r for r in rows):
+        return fields
+    if "filed_from" in fields:
+        return fields
+    return fields + ("filed_from",)
 
 
 def _full(args: dict) -> bool:
@@ -3151,15 +3224,25 @@ def _scope_id(db: Session, project_id: str | None, asked: str | None) -> str | N
     return resolved
 
 
-def _scoped_item(db: Session, item_id: str, scope_ids: list[str]) -> Item:
+def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
+                 key=None, tool: str | None = None) -> Item:
     """Load an item and require it inside the key's project scope. The refusal
-    deliberately does not reveal which project an off-scope item belongs to."""
+    deliberately does not reveal which project an off-scope item belongs to.
+
+    `key` and `tool` let a live project link admit a read (`get_item_details`,
+    `related_work`). A write tool on that link raises naming the link and the
+    tool. No row keeps today's sentence.
+    """
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
         raise errors.NotFound(f"item not found: {item_id}", hint="use search_items to find a valid id")
-    if item.project_id not in scope_ids:
-        raise authz.Forbidden(f"item {item_id!r} is outside this key's project scope")
-    return item
+    if item.project_id in scope_ids:
+        return item
+    if key is not None and tool:
+        reached = authz.through_link(db, key, tool, item.project_id)
+        if reached == "read" and tool in authz.LINKED_READ_TOOLS:
+            return item
+    raise authz.Forbidden(f"item {item_id!r} is outside this key's project scope")
 
 
 def _unregistered_planner_call(tool: str, project_id: str) -> errors.Validation:
@@ -3300,10 +3383,13 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     allowed = authz.key_writable_ids(db, key) if writes else readable
     requested = args.get("project_id")
     if requested and requested not in allowed:
-        raise authz.Forbidden(
-            f"project {requested!r} is outside this key's {'write' if writes else 'read'} scope "
-            f"(in scope: {', '.join(allowed) or 'none'})"
-        )
+        # A live link admits this one call. The target is not added to `allowed`,
+        # so a later write in the same call still sees only the key's own projects.
+        if authz.through_link(db, key, name, requested) is None:
+            raise authz.Forbidden(
+                f"project {requested!r} is outside this key's {'write' if writes else 'read'} scope "
+                f"(in scope: {', '.join(allowed) or 'none'})"
+            )
     pid = (
         requested
         or (key.project_id if key.project_id in allowed else None)
@@ -3522,10 +3608,14 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                        "bootstrapping into it",
         }
     if name == "create_project_link":
+        # Ends before membership: a self-link or a missing project is not a
+        # membership the caller was never going to be asked about.
+        to_id = project_links_svc.assert_ends(db, pid, args["to_project_id"])
+        authz.require_write_membership(db, key.user_id, to_id)
         # Snapshot before the audit. record() commits, and a failed audit rolls
         # the session back; the dict the caller already holds is unaffected.
         link, created = project_links_svc.create(
-            db, from_project_id=pid, to_project_id=args["to_project_id"],
+            db, from_project_id=pid, to_project_id=to_id,
             agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
         )
         payload = project_links_svc.as_dict(link)
@@ -3537,6 +3627,32 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 project_ids=(link.from_project_id, link.to_project_id),
             )
         return payload
+    if name == "remove_project_link":
+        # The key's project is the source. A planner on the target does not
+        # remove this direction: there is no link from the target back, and
+        # that is `not_found`, not a removal of someone else's outgoing link.
+        to_id = (args.get("to_project_id") or "").strip()
+        if pid == to_id:
+            raise errors.Validation("a project cannot link to itself")
+        found = project_links_svc.find(db, pid, to_id)
+        if found is None:
+            raise errors.NotFound(f"no link from {pid} to {to_id}")
+        authz.require_write_membership(db, key.user_id, found.to_project_id)
+        link, removed = project_links_svc.remove(
+            db, from_project_id=pid, to_project_id=to_id,
+            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        )
+        payload = project_links_svc.as_dict(link)
+        if removed:
+            events_svc.record_project_link(
+                db, link, surface="mcp", key=key, action="remove_project_link",
+                project_ids=(link.from_project_id, link.to_project_id),
+            )
+        return payload
+    if name == "list_project_links":
+        if db.get(Project, pid) is None:
+            raise errors.NotFound(f"project {pid!r} not found")
+        return {"results": project_links_svc.list_touching(db, pid)}
     if name == "setup_project":
         return setup_svc.agent_view(db, pid)
     if name == "list_projects":
@@ -3567,6 +3683,26 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             if who:
                 held = list(db.scalars(select(Item).where(
                     Item.claimed_by == who, Item.status == "in_progress")).all())
+        # A second check, so the handler is a caller of through_link and not only
+        # the dispatcher. Filing does not re-check write membership of the target.
+        filing = None
+        waiting = args.get("waiting_item_id")
+        if key.project_id and pid and pid != key.project_id:
+            if authz.through_link(db, key, "create_item", pid) != "file":
+                raise errors.Refused(
+                    403,
+                    f"project {pid!r} is outside this key's write scope "
+                    f"(in scope: {', '.join(allowed) or 'none'})",
+                    rule_id=authz.LINK_REACH_RULE,
+                )
+            filing = {
+                "project_id": key.project_id,
+                "agent_id": _agent_for_call(db, key, args, session_id),
+                "key_id": key.id,
+            }
+        elif waiting:
+            raise ValueError(
+                "waiting_item_id is only for an item filed through a project link")
         item = items_svc.create_item(
             db,
             commit=not is_wait,
@@ -3591,6 +3727,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             blocks=args.get("blocks"),
             agent_create=True,
             reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
+            through_link=filing,
+            waiting_item_id=waiting,
         )
         wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
         _idempotent_remember(db, args, "create_item", item.id)
@@ -3606,10 +3744,24 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         tw = touchpoint_check.warnings(db, item.project_id, args.get("touchpoints"))
         if tw:
             out["touchpoint_warnings"] = tw
+        if filing is not None:
+            # One event on each ledger. record_key commits; the item already has.
+            meta = {
+                "from_project_id": filing["project_id"],
+                "to_project_id": item.project_id,
+                "agent_id": filing["agent_id"],
+                "waiting_item_id": item.filed_waiting_item_id,
+            }
+            for project_id in (filing["project_id"], item.project_id):
+                events_svc.record_key(
+                    db, key, action="file_through_link", target_type="item",
+                    target_id=item.id, project_id=project_id, meta=meta,
+                )
         return out
     if name == "update_item":
         projects_svc.refuse_if_archived(  # GRPH-1955
-            db, _scoped_item(db, args["id"], allowed).project_id, "update_item")
+            db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item").project_id,
+            "update_item")
         if args.get("resolution") is not None:
             return _resolve_item_call(db, args, key, allowed, defer)
         if "reach" in args:
@@ -3625,7 +3777,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if args.get("blocker") is not None:
             # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
             items_svc.refuse_unnamed_blocker(
-                db, _scoped_item(db, args["id"], allowed), args.get("blocker"),
+                db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
+                args.get("blocker"),
                 tags=args.get("tags"))
         # GRPH-2497. Both before any write, so a refusal leaves the row and its claim as they
         # were. An agent starting an item nobody holds takes the lease or is refused; a
@@ -3637,7 +3790,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             items_svc.refuse_held_touchpoints(db, args["id"], caller, args["touchpoints"])
         # Captured BEFORE the write, because `union_touchpoints` mutates the stored list and
         # the reply has to say what the caller's list left behind (GRPH-985).
-        before_all_tps = list(getattr(_scoped_item(db, args["id"], allowed), "touchpoints", None) or [])
+        before_all_tps = list(getattr(
+            _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
+            "touchpoints", None) or [])
         before_tps = before_all_tps if args.get("touchpoints") is not None else []
         item = items_svc.update_item(
             db,
@@ -3723,8 +3878,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
         # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
         shape = _lean_item if lean else (lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
-        return _paginate([shape(i) for i in rows], args,
-                         fields=LEAN_FIELDS if lean else None)
+        shaped = [_with_filed_from(shape(i), i) for i in rows]
+        return _paginate(shaped, args, fields=_fields_with_filing(
+            LEAN_FIELDS if lean else None, shaped))
     if name == "add_memory":
         cached = _idempotent_get(db, args, "add_memory", MemoryShard)
         if cached is not None:
@@ -3838,24 +3994,29 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         lean = not _full(args)
         shape = _lean_item if lean else _item_dict
         ranking = ("ready", "blocked_by", "blocker", "unblocks", "votes", "score")
-        rows = [
-            {**shape(r["item"]), "ready": r["ready"],
-             # A blocker in a project this key cannot read is listed as a placeholder, never
-             # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
-             "blocked_by": [items_svc.render_ref(db, d, readable) for d in r["blocked_by"]],
-             # GRPH-1958. Why an item with no open dependency is still unready.
-             "blocker": r["blocker"],
-             "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
-            for r in ranked
-        ]
+        # Reading B through a link: B's own blockers are part of that read.
+        block_scope = readable if pid in readable else [*readable, pid]
+        rows = []
+        for r in ranked:
+            row = {**shape(r["item"]), "ready": r["ready"],
+                   # A blocker in a project this key cannot read is listed as a placeholder, never
+                   # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
+                   "blocked_by": [items_svc.render_ref(db, d, block_scope) for d in r["blocked_by"]],
+                   # GRPH-1958. Why an item with no open dependency is still unready.
+                   "blocker": r["blocker"],
+                   "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
+            rows.append(_with_filed_from(row, r["item"]))
         # The ranking fields are on every row whichever projection is in play, so they belong
         # in the declaration too — a caller checking `fields` must see what it will actually
-        # get, not what the item shape alone carries.
-        return _paginate(rows, args,
-                         fields=(LEAN_FIELDS + ranking) if lean else None)
+        # get, not what the item shape alone carries. `filed_from` joins that list only when
+        # a row on this page was filed through a link.
+        return _paginate(rows, args, fields=_fields_with_filing(
+            (LEAN_FIELDS + ranking) if lean else None, rows))
     if name == "get_item_details":
-        item = _scoped_item(db, args["id"], readable)
-        details = items_svc.get_item_details(db, args["id"], readable=readable)
+        item = _scoped_item(db, args["id"], readable, key=key, tool="get_item_details")
+        # The item's own project is readable for this call, so its links render.
+        read_as = readable if item.project_id in readable else [*readable, item.project_id]
+        details = items_svc.get_item_details(db, args["id"], readable=read_as)
         if details is None:
             raise errors.NotFound(f"item not found: {args['id']}")
         # PRD-35 D2: the delegation brief rides on the read a planner already makes.
@@ -3873,7 +4034,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # claim_next's {claimed, item}) — never a bare null (AL-47).
         return {"item": _item_dict(item) if item else None}
     if name == "related_work":
-        item = _scoped_item(db, args["id"], readable)
+        item = _scoped_item(db, args["id"], readable, key=key, tool="related_work")
         rel = cluster_svc.related_items(db, item, item.project_id)
         return {"results": [
             {**_item_dict(r["item"]), "score": r["score"], "shared": r["shared"], "link_types": r["link_types"]}
@@ -3902,11 +4063,26 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                     "b": items_svc.render_ref(db, cached.b, readable), "type": cached.type}
         # Both endpoints must exist, be readable and sit in one org; `a` must be writable
         # (GRPH-1063). Also stops dangling links from poisoning get_backlog's blocked_by.
-        ia, ib = links_svc.link_endpoints(db, args["a"], args["b"],
-                                          readable=readable, writable=allowed)
+        # A live outbound link makes the far project's items readable for this call
+        # only. `writable` stays the key's own projects, so the source must be ours.
+        reach = project_links_svc.reaches(db, key.project_id) if key.project_id else []
+        ia, ib = links_svc.link_endpoints(
+            db, args["a"], args["b"],
+            readable=list(dict.fromkeys([*readable, *reach])), writable=allowed)
         # Stored by RESOLVED id in the source's project — a cross-project edge belongs to the
         # item it constrains, not to whichever project the key happened to default to.
         type_ = args.get("type", "dependency")
+        if ib.project_id not in readable:
+            if type_ != "dependency" or ia.project_id != key.project_id:
+                raise errors.Refused(
+                    403,
+                    "a link allows a dependency from your own item onto an item "
+                    "in the linked project",
+                    rule_id=authz.LINK_REACH_RULE,
+                    hint="pass type=dependency with a as an item in the linking project",
+                )
+            if ib.filed_from_project_id == key.project_id and not ib.filed_waiting_item_id:
+                ib.filed_waiting_item_id = ia.id
         # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
         # like a cycle. What could not be checked is said, not left to read as clean.
         unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
@@ -4153,7 +4329,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "worker_agent": item.claimed_by, "reason": "", "withheld": [],
                 "merge_commit": gone[1] if gone else ""}
     if name == "sign_off":
-        _scoped_item(db, args["id"], allowed)
+        _scoped_item(db, args["id"], allowed, key=key, tool="sign_off")
         agent = fleet_svc.caller_identity(args.get("agent_id"), key)
         _who = {"agent_id": args.get("agent_id")}
         try:
@@ -4616,7 +4792,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in readable:
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            if authz.through_link(db, key, name, prd.project_id) != "read":
+                raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         return prd_svc.coverage(db, prd)
     if name == "decompose_prd":
         spec_pull_svc.refuse_if_remote(db, str(args["prd_id"]))
@@ -4624,6 +4801,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
+            # A live link does not admit this write. through_link names the tool;
+            # no row keeps today's sentence.
+            authz.through_link(db, key, name, prd.project_id)
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
         # same call sent again resumes it.
@@ -4659,7 +4839,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            if authz.through_link(db, key, name, prd.project_id) != "read":
+                raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         return {
             "id": prd.key,
             "project_id": prd.project_id,
@@ -4685,6 +4866,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
+            authz.through_link(db, key, name, prd.project_id)
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         # THE GUARD (GRPH-357). A full-body replace with no proof of a read is refused here
         # rather than in the service, because the two callers are not alike: the REST caller
@@ -4728,6 +4910,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
+            authz.through_link(db, key, name, prd.project_id)
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's write scope")
         answer = (args.get("answer") or "").strip()
         if not answer:
@@ -4822,7 +5005,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "optional_followups": done["optional_followups"],
                 "records_answers": False}
     if name == "prd_acceptance":
-        prd = _readable_prd(db, args["prd_id"], readable)
+        prd = _readable_prd(db, args["prd_id"], readable, key=key, tool=name)
         view = args["view"]
         if view == "baseline":
             base = prd_svc.baseline_of(db, prd.id)

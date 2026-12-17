@@ -95,6 +95,25 @@ git -C ~/drain push --dry-run    # prove the credentials before a child needs th
 That last line is not ceremony. A child that finishes its work and cannot push leaves a salvage
 branch nobody can review, and the failure surfaces at reap rather than at setup.
 
+Doctor runs that dry-run too. "the remote rejected the key (permission denied)" means GitHub
+refused the deploy key; "the remote is ahead of this clone (fetch first)" means authentication
+worked and the clone is stale (`git pull --rebase`).
+
+One GitHub deploy key cannot be attached to two repositories. Two clones on one host with two
+deploy keys need two SSH `Host` aliases in `~/.ssh/config` (each with `HostName github.com` and
+its own `IdentityFile`, plus `IdentitiesOnly yes`), and each clone's remote uses its alias;
+otherwise the first key is offered to both repositories.
+
+### A deploy key pushes; it does not log `gh` in
+
+A deploy key (or any ssh key) is a git credential only. The drain also opens and lists PRs
+through `gh`, which talks to the GitHub API and needs its own credential: run `gh auth login`
+as the service user, or put `GH_TOKEN` in the service's environment file from step 5. Check it
+with `gh auth status`. Without it, `git push --dry-run` above passes and every finished child
+still waits: `review_waits_on_pr` says this host's `gh` is not logged in, `branch_prune` skips
+with the same sentence and deletes nothing, and the CI rollup reads `unknown`. Neither line
+prints a token, and neither should anything you add to the log.
+
 ### The lock wants its own clone
 
 The supervisor's repository lock is keyed on the git **common dir**, so it covers a whole clone

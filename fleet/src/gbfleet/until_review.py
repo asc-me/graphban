@@ -450,10 +450,13 @@ def _ci_attestations(row: dict) -> list[dict]:
     return out
 
 
-def ledger_ci(row: dict, head: str = "") -> tuple[str, str]:
+def ledger_ci(row: dict, head: str = "", *, repo: Path | None = None,
+              branch: str = "") -> tuple[str, str]:
     """`(state, detail)` for the ledger's `suite_green` at the row's head (GRPH-2486).
 
-    `head` is the PR head GitHub named, else the row's own current head. state is:
+    `head` is the PR head GitHub named. When GitHub named none, the head asked about
+    is the branch tip, else the newest build-outcome note, else `head_commit`
+    (GRPH-2581) — not the newest attestation commit. state is:
     - "green": a passing `suite_green` covers the head (one green run is enough);
     - "red": a failing one covers it and none passes; detail is that predicate's detail;
     - "waiting": CI attests this row (some CI attestation is on it) and nothing has
@@ -464,12 +467,20 @@ def ledger_ci(row: dict, head: str = "") -> tuple[str, str]:
     atts = _ci_attestations(row)
     if not atts:
         return "", ""
-    head = (head or watcher_mod.current_head(row)).strip().lower()
-    if not head:
+    named = (head or "").strip().lower()
+    if not named:
+        tip = ""
+        if repo is not None and branch:
+            # Imported at call time: until_merge imports this function at the bottom
+            # of its module, so a top-level import here would cycle.
+            from .until_merge import _tip
+            tip = _tip(repo, branch)
+        named = watcher_mod.review_head(row, tip=tip)
+    if not named:
         return "waiting", ""
     green, failed = False, ""
     for e in atts:
-        if not watcher_mod._covers(e, head):
+        if not watcher_mod._covers(e, named):
             continue
         verdict = watcher_mod._suite_verdict(e)
         if verdict is True:
@@ -484,6 +495,17 @@ def ledger_ci(row: dict, head: str = "") -> tuple[str, str]:
     if failed:
         return "red", failed
     return "waiting", ""
+
+
+def head_seen_by_ci(row: dict, head: str) -> bool:
+    """Whether a CI attestation on the row covers `head` (GRPH-2581).
+
+    A failed `suite_green` on an earlier commit does not. The gate uses that to
+    tell a head CI has not run on from one it is still answering.
+    """
+    if not (head or "").strip():
+        return False
+    return any(watcher_mod._covers(e, head) for e in _ci_attestations(row))
 
 
 def review_hold_withheld(row: dict) -> bool:

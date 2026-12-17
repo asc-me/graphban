@@ -834,6 +834,9 @@ _KEPT_PROJECT_REFS = {
     ("sync_project", "cloud_project_id"):
         "the console's id for the project, not this box's; the row goes by local_project_id",
     ("sync_project", "cloud_project_tag"): "the console's tag, on the same row",
+    ("items", "filed_from_project_id"):
+        "provenance of an item filed through a link: the linking project can be deleted "
+        "and the filed item keeps where it came from (GRPH-2577)",
 }
 
 # JSON columns keyed by project id: _purge_unlinked removes the key and the row stays (it is a

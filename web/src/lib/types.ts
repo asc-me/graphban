@@ -879,6 +879,16 @@ export interface EvidenceReceipt {
 /** Why a blocked ticket (or its decision wait) is waiting on an answer (GRPH-P75 D1). Server-decided. */
 export type QuestionState = "checking" | "response_needed";
 
+/** Set only when the item was filed through a project link (GRPH-2577). */
+export interface FiledFrom {
+  project_id: string;
+  /** Null when the call had no agent. */
+  agent_id: string | null;
+  key_id?: string | null;
+  /** The waiting item's key, or null when none was named. */
+  waiting_item_id: string | null;
+}
+
 export interface Item {
   id: string;
   project_id: string;
@@ -913,6 +923,8 @@ export interface Item {
   found_during?: string | null;
   /** Where this item's work lands (GRPH-832). `deploy` is refused to every spawned agent. */
   reach: Reach;
+  /** Absent unless the item was filed through a project link (GRPH-2577). */
+  filed_from?: FiledFrom | null;
   created_at: string;
   updated_at: string;
   /** When it last reached `done` (GRPH-1134); null while it is not done. */

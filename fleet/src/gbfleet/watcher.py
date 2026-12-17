@@ -388,11 +388,42 @@ def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
     if candidates:
         reason, subject = candidates[0]
         return row_for(reason, subject, waiting=True)
-    return {"drain": drain, "prd": prd, "reason": REASON_IDLE,
-            "live": any(live(r) for r in items),
-            "ci_running": any(ci(r) for r in build),
-            "open_decision": any(person_wait(r) for r in items),
-            "detail": ", ".join(str(r["id"]) for r in build[:10])}
+    row = {"drain": drain, "prd": prd, "reason": REASON_IDLE,
+           "live": any(live(r) for r in items),
+           "ci_running": any(ci(r) for r in build),
+           "open_decision": any(person_wait(r) for r in items),
+           "detail": ", ".join(str(r["id"]) for r in build[:10])}
+    # GRPH-2579. Every build item carries the cross-project wait mark: the drain
+    # is waiting on another project's item, not idle. A mix does not set this —
+    # one ready item is still a stall the cycle may act on.
+    if build and all(_cross_project_wait(r) for r in build):
+        row["cross_project_wait"] = True
+        row["live"] = False
+        row["ci_running"] = False
+        row["open_decision"] = False
+        row["detail"] = _wait_detail(build)
+    return row
+
+
+def _cross_project_wait(row: dict) -> bool:
+    from .supervisor import CROSS_PROJECT_WAIT
+
+    return CROSS_PROJECT_WAIT in str(row.get("blocker") or "")
+
+
+def _wait_detail(build: list[dict]) -> str:
+    """Item ids plus the keys their blockers name, so the log names the other item."""
+    from .supervisor import blocker_item_keys
+
+    named: list[str] = []
+    for row in build[:10]:
+        item_id = str(row.get("id") or "")
+        if item_id and item_id not in named:
+            named.append(item_id)
+        for key in blocker_item_keys(str(row.get("blocker") or "")):
+            if key not in named:
+                named.append(key)
+    return ", ".join(named)
 
 
 def _norm_server(url: object) -> str:
@@ -494,7 +525,11 @@ def _covers(e: dict, head: str) -> bool:
 
 def current_head(row: dict) -> str:
     """The row's head as it reads now: `head_commit`, else the newest attestation commit
-    that is not a sign-off. "" when the row names none."""
+    that is not a sign-off. "" when the row names none.
+
+    The CI gate does not ask this (GRPH-2581). An attestation commit is an earlier head
+    once the branch has moved. `review_head` is the commit that gate asks about.
+    """
     head = str(row.get("head_commit") or "").strip().lower()
     if head:
         return head
@@ -503,6 +538,36 @@ def current_head(row: dict) -> str:
                 and e.get("adapter") != "fleet.sign_off" and str(e.get("commit") or "").strip()):
             return str(e["commit"]).strip().lower()
     return ""
+
+
+#: `gbfleet: head is <sha>` on a build-outcome note. The same spelling as
+#: `until_merge._HEAD_IS` and the server's `items.HEAD_MARKER`. Fleet does not
+#: import the backend, so the marker is repeated.
+_HEAD_IS = re.compile(r"gbfleet: head is ([0-9a-f]{7,40})\b")
+
+
+def review_head(row: dict, *, tip: str = "") -> str:
+    """The commit the CI gate asks about when GitHub named none (GRPH-2581).
+
+    The branch tip when the caller could read one, else the newest
+    `gbfleet: head is` build-outcome note, else `head_commit`. Not the newest
+    attestation commit: that is an earlier head once the branch has moved and CI
+    has not attested the new one, and a failed `suite_green` on it was reopening
+    the item on every return to review.
+    """
+    named = (tip or "").strip().lower()
+    if named:
+        return named
+    noted = ""
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        found = _HEAD_IS.findall(str(entry.get("detail") or "").lower())
+        if found:
+            noted = found[-1]
+    if noted:
+        return noted
+    return str(row.get("head_commit") or "").strip().lower()
 
 
 def review_hold(row: dict) -> tuple[str, str]:
@@ -1254,7 +1319,8 @@ def cycle_stuck(view: StuckView, *, directory: Path,
         key = stuck_key(drain, reason)
         tag = f"watcher: {drain} ({reason})"
         if reason != REASON_STUCK:
-            waiting = ("a CI run is in progress" if row.get("ci_running")
+            waiting = ("waiting on a linked project's item" if row.get("cross_project_wait")
+                       else "a CI run is in progress" if row.get("ci_running")
                        else "it has a live child or lease" if row.get("live")
                        else "it is waiting on an open wait:decision or another person wait"
                        if row.get("open_decision") else "")

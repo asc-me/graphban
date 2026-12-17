@@ -28,6 +28,9 @@ from app.errors import Refused
 from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Project
 
 
+WRITE_MEMBERSHIP_RULE = "project_links.write_membership"
+
+
 class Forbidden(Exception):
     """Authenticated but not authorized for the attempted operation.
 
@@ -138,6 +141,60 @@ def key_writable_ids(db: Session, key: ApiKey) -> list[str]:
     return writable
 
 
+#: The rule a call through a project link is decided under (GRPH-2577, GRPH-P130).
+LINK_REACH_RULE = "project_links.reach"
+
+#: Reads a key scoped to A may make in B when a live link A→B exists. Nothing else:
+#: claim, review, sign-off, a status change and a PRD edit stay on B's own key.
+LINKED_READ_TOOLS = frozenset({
+    "get_item_details", "search_items", "get_backlog", "related_work",
+    "get_prd", "prd_coverage", "prd_acceptance",
+    "get_document", "search_docs",
+})
+
+
+def through_link(db: Session, key: ApiKey, tool: str,
+                 target_project_id: str | None) -> str | None:
+    """What a live outbound link lets `tool` do in `target_project_id`.
+
+    ``None`` when this key has no home project, the target is that home, or
+    there is no row. The caller then keeps today's scope refusal, so a missing
+    link and a project the key was never aimed at stay one sentence.
+
+    A removed row, for a read or a filing, raises the gone sentence (`filing_block`).
+    Any other tool on a live link raises naming the link and the tool. Direct
+    only: a link A→B does not reach what B links to. Membership of the target
+    was checked when the link was created and is not checked again here.
+    """
+    home = key.project_id
+    target = target_project_id.strip() if isinstance(target_project_id, str) else ""
+    if not home or not target or target == home:
+        return None
+    from app.services import project_links as project_links_svc
+
+    row = project_links_svc.find(db, home, target)
+    if row is None:
+        return None
+    if row.removed_at is not None:
+        if tool in LINKED_READ_TOOLS or tool == "create_item":
+            raise Refused(
+                403, project_links_svc.filing_block(db, home, target) or "",
+                rule_id=LINK_REACH_RULE,
+            )
+        return None
+    if tool in LINKED_READ_TOOLS:
+        return "read"
+    if tool == "create_item":
+        return "file"
+    raise Refused(
+        403,
+        f"a link from {home} to {target} does not allow {tool}",
+        rule_id=LINK_REACH_RULE,
+        hint=f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
+             "filing an item, and a dependency from one of your own items",
+    )
+
+
 def key_sync_ids(db: Session, key: ApiKey) -> list[str]:
     """Projects this key may SYNC a code graph into (AL-137): requires the 'sync' scope
     AND write access for the key's owner. This is the server-side resolution of the ingest
@@ -185,6 +242,21 @@ def require_readable(db: Session, user_id: str, project_id: str | None, what: st
     A None/omitted project_id fails closed (no cross-tenant "list everything")."""
     if not can_read(db, user_id, project_id):
         raise HTTPException(404, f"{what} not found")
+
+
+def require_write_membership(db: Session, user_id: str, project_id: str) -> None:
+    """The person who minted the calling key must be able to write this project.
+
+    A key never outranks its minter (GRPH-2576). The target project has already
+    been found, so this is a membership refusal and names the project — not a
+    404, which would hide a project the caller was allowed to name.
+    """
+    if can_write(db, user_id, project_id):
+        return
+    raise Refused(
+        403, f"missing membership: write on project {project_id}",
+        rule_id=WRITE_MEMBERSHIP_RULE,
+    )
 
 
 def require_writable(db: Session, user_id: str, project_id: str | None, what: str = "project") -> None:

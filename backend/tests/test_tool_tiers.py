@@ -433,7 +433,13 @@ CORE_TOKENS = 9845  # GRPH-2372: +5, `fixes` in the link_items type enum; was 98
 # `cites_symbol`; its description is trimmed to pay part of it. MEASURED_TOKENS 19431 -> 19444.
 # misc 1606 -> 1846 (GRPH-2575): `create_project_link`. The whole bill is this tier;
 # CORE_TOKENS does not move. MEASURED_TOKENS 19444 -> 19683 with it.
-TIER_TOKENS = {"prd": 3876, "codegraph": 1811, "fleet": 2302, "misc": 1846}
+# misc 1846 -> 2331 (GRPH-2576): `remove_project_link` and `list_project_links`, and
+# `create_project_link` names the removal fields. The whole bill is this tier.
+# CORE_TOKENS does not move. MEASURED_TOKENS 19683 -> 20169 with it.
+# GRPH-2577: `create_item` gains `waiting_item_id`. Paid by dropping the period on
+# that tool's touchpoints description, so CORE_TOKENS stays 9845, MEASURED_TOKENS
+# stays 20169, and no tier moves.
+TIER_TOKENS = {"prd": 3876, "codegraph": 1811, "fleet": 2302, "misc": 2331}
 # misc 1585 -> 1606 (GRPH-1952, P92 D4): `propose_rule` takes `import_run`.
 # misc 1577 -> 1586 (GRPH-1780, P91 S8): `propose_rule` names the guidance draft.
 # misc 1463 -> 1577 (GRPH-1775, P91 S3): `propose_rule`. The whole bill is this tier.

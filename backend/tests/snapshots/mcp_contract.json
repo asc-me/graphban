@@ -164,6 +164,15 @@
         "title"
       ]
     },
+    "create_project_link": {
+      "params": [
+        "project_id",
+        "to_project_id"
+      ],
+      "required": [
+        "to_project_id"
+      ]
+    },
     "decompose_prd": {
       "params": [
         "add_links",
@@ -282,6 +291,12 @@
       ]
     },
     "list_entitlements": {
+      "params": [
+        "project_id"
+      ],
+      "required": []
+    },
+    "list_project_links": {
       "params": [
         "project_id"
       ],
@@ -445,6 +460,15 @@
       "required": [
         "drain",
         "scope"
+      ]
+    },
+    "remove_project_link": {
+      "params": [
+        "project_id",
+        "to_project_id"
+      ],
+      "required": [
+        "to_project_id"
       ]
     },
     "report_entitlement_event": {
