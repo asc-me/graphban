@@ -43,6 +43,12 @@ weights:
   5.40/0.71 = 7.57.
 - `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
   2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
+- `tests/test_drains_join.py`: 2.331/2.106/2.809s. Each pass divided by that pass's
+  34-file ratio (1.276/1.318/1.550, the third pass ran slower) is 1.827/1.598/1.813,
+  median 1.81.
+- `tests/test_reservation_shrink.py`: 3.567/4.640/4.282s on the same passes, scaled to
+  2.796/3.520/2.763, median 2.80. The two together were the 26th and 27th files with no
+  weight, two past the budget of 25.
 """
 from __future__ import annotations
 
