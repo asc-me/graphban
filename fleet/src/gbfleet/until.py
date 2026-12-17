@@ -1290,6 +1290,12 @@ def _loop(
     agent_id = str(identity.get("agent_id") or identity.get("id"))
     empty = 0
     delegated: set[str] = set()
+    # GRPH-2639. Server time on this planner from here until the first item is actually
+    # handed out. Reset so calls made while resolving the wave do not ride on an earlier
+    # client's accumulator. Logged once, on the `cycle` event, immediately before `delegated`.
+    if hasattr(planner, "server_s"):
+        planner.server_s = 0.0
+    cycle_said = False
     # GRPH-1753. Items whose spawn raised this pass. Skipped until the pass is
     # exhausted so the next item can start; cleared so the next pass retries.
     # Not `delegated`: marking them delegated hides them until the process
@@ -1666,6 +1672,7 @@ def _loop(
         on it; the second stops the walk, the vendor is excluded and the matrix resolves again.
         Ends the wave with `capacity` (not `cap`, not `vendor_limit`) when nothing is left.
         """
+        nonlocal cycle_said
         while True:
             mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats)
             exc: VendorLimit | None = None
@@ -1726,6 +1733,16 @@ def _loop(
                         # GRPH-1849. Present only when this seed jumped a backlog member.
                         # An absent reason is the old walk: first ready member by id.
                         jumped = flags.get("delegated_reason")
+                        if not cycle_said:
+                            # The run's own measurement of server time before the first
+                            # delegation (GRPH-2639). A `--line` cycle on a project this
+                            # size has to seat work inside 120s of this number.
+                            observe.emit(
+                                "cycle",
+                                server_s=round(float(getattr(planner, "server_s", 0.0)), 3),
+                                detail="server time before first delegation",
+                            )
+                            cycle_said = True
                         observe.emit(
                             "delegated", item=seed, tier=want or "",
                             bound=bool(seat.item),

@@ -256,6 +256,39 @@ def _clients(
         if tool == "search_items":
             if search_fails:
                 return _error(search_fails, f"search failed ({search_fails})", rid)
+            # GRPH-2639. A --line cycle asks once, with hold and no status. Answer that
+            # before the status branches: falling through to item_rows would adopt a hold
+            # the fixture never wrote, and falling through to empty would drop the line.
+            if args.get("hold"):
+                pool = [*(backlog or []), *(review or []), *(item_rows or []), *(waits or [])]
+                wanted = set(args.get("statuses") or [])
+                line = args.get("line_id")
+                rows = []
+                seen: set[str] = set()
+                for r in pool:
+                    if not isinstance(r, dict) or not r.get("id"):
+                        continue
+                    iid = str(r["id"])
+                    if iid in seen:
+                        continue
+                    if wanted and r.get("status") not in wanted:
+                        continue
+                    if line and r.get("line_id") != line:
+                        continue
+                    seen.add(iid)
+                    row = {
+                        "id": iid,
+                        "status": r.get("status") or "",
+                        "line_id": r.get("line_id") or "",
+                        "review_claimed_by": r.get("review_claimed_by") or "",
+                        "blocked_by": list(r.get("blocked_by") or []),
+                    }
+                    if r.get("review_claim_lapse"):
+                        row["review_claim_lapse"] = r["review_claim_lapse"]
+                    rows.append(row)
+                return _mcp({"results": rows, "fields": [
+                    "id", "status", "line_id", "review_claimed_by",
+                    "review_claim_lapse", "blocked_by"]}, rid)
             if args.get("status") == "review":
                 return _mcp({"results": list(review or [])}, rid)
             if args.get("status") == "blocked":
