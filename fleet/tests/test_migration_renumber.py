@@ -10,6 +10,10 @@ Sabotage: delete the ``_renumber_before_merge`` call in ``propose._merge`` and
 ``test_the_second_migration_pr_is_renumbered_onto_the_first`` fails — the branch
 still carries revision 0002 and ``pr merge`` is attempted on two heads, or the
 single-head backstop refuses without pushing.
+
+Sabotage: delete the ``_body`` comparison in ``renumber_only`` and
+``test_a_changed_upgrade_after_sign_off_is_not_a_renumber`` fails — the head
+that also edited ``upgrade()`` is marked ``migration-renumbered`` and merged.
 """
 from __future__ import annotations
 
@@ -393,3 +397,57 @@ def test_typed_revision_assignments_are_rewritten():
     src = 'revision: str = "0278"\ndown_revision: Union[str, None] = "0277"\n'
     out = renumber.rewrite_source(src, "0279", "0278")
     assert out == 'revision: str = "0279"\ndown_revision: Union[str, None] = "0278"\n'
+
+
+def _upgrade(rev: str, down: str, body: str) -> str:
+    """A migration whose ``upgrade()`` is ``body``. Revision lines stay the helper's."""
+    return _mig(rev, down).replace(
+        "def upgrade():\n    pass\n", f"def upgrade():\n    {body}\n", 1)
+
+
+def test_a_changed_upgrade_after_sign_off_is_not_a_renumber(tmp_path, monkeypatch):
+    """A head that moves after sign-off by rewriting revision and down_revision and
+    also editing ``upgrade()`` is not the renumber exemption.
+
+    The rewritten file already chains off the base head, so the only thing standing
+    between this commit and ``pr merge`` is the body comparison. CI is green on the
+    new head: trusting it would merge the edited ``upgrade()``.
+
+    Sabotage: delete ``_body(rows[0][1]) != _body(news[0][1])`` in ``renumber_only``.
+    ``renumber_only`` becomes True, ``_merge`` records ``migration-renumbered``, and
+    ``pr merge`` runs.
+    """
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_second.py").write_text(_upgrade("0002", "0001", 'op.create_table("widgets")'))
+    reviewed = _commit(repo, "signed")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_first.py").write_text(_mig("0002", "0001"))
+    _commit(repo, "first landed")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "gb/w-1")
+    (versions / "0002_second.py").unlink()
+    (versions / "0003_second.py").write_text(_upgrade("0003", "0002", 'op.create_table("stolen")'))
+    moved = _commit(repo, "renumbered and edited")
+    _push(repo, "gb/w-1")
+    signed = _show(repo, reviewed, f"{_V}/0002_second.py")
+    rewritten = _show(repo, moved, f"{_V}/0003_second.py")
+    assert signed is not None and 'op.create_table("widgets")' in signed
+    assert rewritten is not None and 'revision = "0003"' in rewritten
+    assert 'down_revision = "0002"' in rewritten and 'op.create_table("stolen")' in rewritten
+    assert _show(repo, moved, f"{_V}/0002_second.py") is None
+    paths = [f"{_V}/0002_second.py", f"{_V}/0003_second.py", _V]
+
+    assert renumber.renumber_only(repo, reviewed, moved, paths, "origin/main") is False
+
+    forge = _Forge(draft=False, head=moved, files=[f"{_V}/0003_second.py"])
+    _wire(monkeypatch, forge)
+    got = _merge(repo, forge, reviewed, green={moved}, paths=paths)
+
+    assert not got.ok and not got.pending and got.rereview
+    assert "migration-renumbered" not in got.checked
+    assert "moved after sign-off" in got.reason
+    assert "pr merge" not in forge.verbs()
