@@ -123,6 +123,28 @@ def validate_patch(values: dict) -> None:
 
 # ── config ───────────────────────────────────────────────────────────────────────────────
 
+def box_channel(db: Session) -> str:
+    """The box's release channel. No row, and a blank column, read as Stable."""
+    row = db.get(AutoUpdateConfig, SINGLETON_ID)
+    if row is None:
+        return "stable"
+    raw = (row.release_channel or "").strip().lower()
+    return raw if raw == "beta" else "stable"
+
+
+def set_channel(db: Session, channel: str) -> str:
+    """Store Stable or Beta. Raises ValueError for anything else."""
+    raw = (channel or "").strip().lower()
+    if raw not in ("stable", "beta"):
+        raise ValueError("channel must be stable or beta")
+    row = get_config(db)
+    row.release_channel = raw
+    db.commit()
+    db.refresh(row)
+    instance_update.invalidate_check_cache()
+    return raw
+
+
 def get_config(db: Session) -> AutoUpdateConfig:
     row = db.get(AutoUpdateConfig, SINGLETON_ID)
     if row is None:
@@ -263,8 +285,10 @@ def tick(db: Session, *, now: datetime | None = None, check_fn=None, apply_fn=No
     if reason:
         out["skipped"] = reason
         return out
-    check_fn = check_fn or (lambda: instance_update.check_cached(refresh=True))
-    apply_fn = apply_fn or instance_update.apply
+    chosen = box_channel(db)
+    check_fn = check_fn or (lambda: instance_update.check_cached(
+        refresh=True, channel=chosen, cuts=True))
+    apply_fn = apply_fn or (lambda tag: instance_update.apply(tag, channel=chosen))
     progress_fn = progress_fn or instance_update.progress
 
     occ = open_occurrence(now, c.check_days, c.check_start, c.check_end, c.timezone)

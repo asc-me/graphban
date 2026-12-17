@@ -56,3 +56,20 @@ def test_the_three_surfaces_call_published_box_channel(client, auth, monkeypatch
 def test_a_choice_that_is_neither_channel_is_published_as_unknown(monkeypatch):
     monkeypatch.setattr("app.services.instance_update.box_channel", lambda: "nope")
     assert published_box_channel() == "unknown"
+
+
+def test_a_stored_beta_choice_is_what_the_three_surfaces_publish(client, auth):
+    """Fleet and the CLI install the channel the Updates page stored.
+
+    Sabotage: leave `instance_update.box_channel` returning Stable and `/health`,
+    `get_context` and `initialize` stay stable after the PATCH.
+    """
+    saved = client.patch(
+        "/api/platform/update-channel", headers=auth, json={"channel": "beta"})
+    assert saved.status_code == 200, saved.text
+    assert box_channel() == "beta"
+    assert published_box_channel() == "beta"
+    key = _key(client, auth)
+    assert client.get("/health").json()["release_channel"] == "beta"
+    assert _mcp(client, key, "get_context", {})["release_channel"] == "beta"
+    assert _initialize(client, key)["serverInfo"]["release_channel"] == "beta"
