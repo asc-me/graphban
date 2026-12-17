@@ -5,9 +5,15 @@ nothing; `graphban-fleet` runs waves and brings httpx. One shared version number
 `gban` release every time an adapter changed.
 
 ```bash
-git tag cli-v0.2.0   && git push origin cli-v0.2.0     # publishes graphban-cli
-git tag fleet-v0.3.1 && git push origin fleet-v0.3.1   # publishes graphban-fleet
+git tag cli-v0.2.0   && git push origin cli-v0.2.0     # publishes graphban-cli 0.2.0rc1
+git tag fleet-v0.3.1 && git push origin fleet-v0.3.1   # publishes graphban-fleet 0.3.1rc1
 ```
+
+The tag names the final version. The workflow uploads the **pre-release** `X.Y.Zrc1`
+(`python3 scripts/graphban_release.py beta-pypi <tag>` rewrites the checkout before
+`uv build`) and does not upload the final. pip's default install stays on the last final
+version. The tag and the committed pyproject still have to agree, on the final number,
+before that rewrite.
 
 `.github/workflows/release-cli.yml` and `release-fleet.yml` each build one package, **refuse
 when the tag and the pyproject version disagree**, run `twine check`, and upload through PyPI

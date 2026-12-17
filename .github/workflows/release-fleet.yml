@@ -13,6 +13,10 @@
 #
 #     git tag fleet-v0.2.0 && git push origin fleet-v0.2.0
 #
+# THE UPLOAD IS A PRE-RELEASE. The tag names the final version (0.2.0). `beta-pypi` rewrites
+# the checkout to 0.2.0rc1 before `uv build`, and the final is not uploaded. A version on PyPI
+# can never be reused, so publishing 0.2.0 here would be Stable, forever.
+#
 # THE TAG AND THE PYPROJECT MUST AGREE, and this refuses when they do not. Tagging a version
 # the file does not carry is the ordinary release mistake and it is unrecoverable in the way
 # that matters: a version on PyPI can never be reused, so a wrong one published once is
@@ -66,6 +70,9 @@ jobs:
             exit 1
           fi
           echo "publishing graphban-fleet $have from fleet/"
+
+      - name: Publish a PyPI pre-release, not the final version
+        run: python3 scripts/graphban_release.py beta-pypi "$GITHUB_REF_NAME"
 
       - run: uv build --out-dir dist fleet
       - name: Check the artifacts before anything leaves the machine
