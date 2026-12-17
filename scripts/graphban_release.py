@@ -47,10 +47,18 @@ same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
-the items-done rule read the ledger over MCP `get_item_details` (`POST /api/mcp` with
-`X-API-Key`), not `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key
-is refused there (GRPH-2603). The server is the one gban already uses: `GRAPHBAN_URL` or `url`
-in `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
+the items-done rule read the ledger over MCP (`POST /api/mcp` with `X-API-Key`), not
+`GET /api/items/{id}` — that route accepts only a user JWT, so an agent key is refused there
+(GRPH-2603). Status is a lean `search_items` (id, title, status). The partial mark is a
+second lean `search_items` with `tags=["partial"]`: an id in that result carries the tag.
+`fields=full` is not that read. The handler builds the full dict for every project item and
+only then slices the page, so each full page took about 22s on the live ledger — over the
+10s timeout — and paging 100 rows at a time walked the whole project (GRPH-2604). Kind is
+not on a lean row. Notes and the hotfix check take it from one `fields=full` call whose
+limit covers the project and whose timeout is 60s, not from a page of 100 and not from
+`get_item_details` per item. A read that times out once is retried; a read that keeps
+failing still refuses. The server is the one gban already uses: `GRAPHBAN_URL` or `url` in
+`~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
 `~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable kinds still publish; the command
 says it could not classify features, and why. A refused key on the items-done rule does not
 publish, and the message says the key was refused.
@@ -520,45 +528,147 @@ def _require_server(config) -> None:
         raise KindsUnreadable(no_key_reason())
 
 
-def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
-    """{item_id: kind} from MCP `get_item_details`. Raises KindsUnreadable, never guesses.
+#: One `search_items` ask. The handler caps the service query at 10_000 and shapes every
+#: matched row before it slices, so a limit below the project size still pays for the whole
+#: project and then throws the rest away. 10_000 is that cap: one round trip is the whole
+#: answer the handler will give (GRPH-2604).
+_LEDGER_LIMIT = 10_000
+#: The first timeout is retried. A read that times out again still refuses the release.
+_READ_ATTEMPTS = 2
+#: `fields=full` shapes every item before the page. Measured at ~22s for this project, so
+#: the 10s items-done timeout cannot cover it. One call, this long, is the kind read.
+_FULL_READ_TIMEOUT = 60.0
 
-    `GET /api/items/{id}` accepts only a user JWT, so an agent key (`GRAPHBAN_API_KEY`, or
-    the project key `gban setup` stored) is refused there. This read posts to `/api/mcp`
-    with `X-API-Key`, which accepts that key (GRPH-2603). An item the server does not have
-    (`not_found`) is recorded as no kind: the ledger answered. Any other failure means the
-    server did not answer. HTTP 401 raises KeyRefused.
+
+def _call_timed_out(exc: BaseException) -> bool:
+    """True when `exc` is a read that ran out of time, including the wrapper around it."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, TimeoutError):
+            return True
+        reason = getattr(seen, "reason", None)
+        if reason is not seen and isinstance(reason, TimeoutError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
+def _search_pages(*, config, timeout: float, need: tuple[str, ...],
+                  tags: tuple[str, ...] | None = None,
+                  fields: str | None = None) -> list[dict]:
+    """Every row of one `search_items` question, following `has_more`.
+
+    A page that names `fields` and leaves out something in `need` raises before any row is
+    kept. A lean status row has no tags, and "not partial" would be the reassuring reading
+    of a payload that did not report the mark — so the partial mark is its own query
+    (`tags`), not a missing key on this page. A timeout is retried once.
     """
     _require_server(config)
-    kinds: dict[str, str] = {}
-    for item in ids:
-        body = _mcp_call("get_item_details", {"id": item}, config=config,
-                         timeout=timeout, missing="absent")
-        kinds[item] = str(body.get("kind") or "") if isinstance(body, dict) else ""
-    return kinds
+    found: list[dict] = []
+    offset = 0
+    seen_pages: set[tuple[str, ...]] = set()
+    while True:
+        arguments: dict = {"query": "", "limit": _LEDGER_LIMIT, "offset": offset}
+        if tags:
+            arguments["tags"] = list(tags)
+        if fields:
+            arguments["fields"] = fields
+        page = _mcp_call("search_items", arguments, config=config, timeout=timeout,
+                         attempts=_READ_ATTEMPTS)
+        if not isinstance(page, dict) or not isinstance(page.get("results"), list):
+            raise KindsUnreadable("search_items did not answer with a page")
+        reported = page.get("fields")
+        omitted = [name for name in need
+                   if isinstance(reported, list) and name not in reported]
+        if omitted:
+            raise KindsUnreadable(
+                "search_items did not report " + ", ".join(omitted)
+                + ", so a missing mark would read as absent")
+        rows = [row for row in page["results"] if isinstance(row, dict)]
+        found.extend(rows)
+        page_ids = tuple(str(row.get("id") or "") for row in rows)
+        if not page.get("has_more") or not rows or page_ids in seen_pages:
+            break
+        seen_pages.add(page_ids)
+        offset += len(rows)
+    return found
+
+
+def _stopped_at_cap(rows: list[dict]) -> bool:
+    """True when the handler's own cap may have hidden later rows.
+
+    `has_more` is computed after that cap, so a full page and `has_more: false` is not
+    "this is everyone". A missing id on that page is not known to be absent.
+    """
+    return len(rows) >= _LEDGER_LIMIT
+
+
+def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
+    """{item_id: kind} from one MCP `search_items` (`fields=full`). Raises KindsUnreadable.
+
+    Kind is not on the lean row. `fields=full` is one call with `_LEDGER_LIMIT` and a
+    timeout of at least `_FULL_READ_TIMEOUT`: the handler shapes every item before it
+    slices, which took about 22s, so a page of 100 under the 10s timeout never answers
+    (GRPH-2604). Posted to `/api/mcp` with `X-API-Key`. `GET /api/items/{id}` accepts only
+    a user JWT (GRPH-2603). An item the pages do not contain is recorded as no kind: the
+    ledger answered. A page that names `fields` and leaves kind out raises — empty is not
+    "no kind". HTTP 401 raises KeyRefused.
+    """
+    wanted = list(dict.fromkeys(ids))
+    if not wanted:
+        return {}
+    rows = _search_pages(config=config, timeout=max(float(timeout), _FULL_READ_TIMEOUT),
+                         fields="full", need=("id", "kind"))
+    by_id = {str(row.get("id") or ""): row for row in rows}
+    if _stopped_at_cap(rows) and any(item not in by_id for item in wanted):
+        raise KindsUnreadable(
+            f"search_items stopped at {_LEDGER_LIMIT} rows, so a missing id is not "
+            "known to be absent")
+    return {item: str(by_id[item].get("kind") or "") if item in by_id else ""
+            for item in wanted}
 
 
 def server_item_states(ids: list[str], *, config=server_config,
                        timeout: float = 10) -> dict[str, tuple[str, bool]]:
-    """{item_id: (status, partial)} from MCP `get_item_details`. Raises KindsUnreadable.
+    """{item_id: (status, partial)} from two lean MCP `search_items` calls.
 
     Same credential as `server_kinds` (`GRAPHBAN_API_KEY`, else the project key `gban setup`
-    stored) on `POST /api/mcp`, not `GET /api/items/{id}` (GRPH-2603). `partial` is the
-    ledger's mark: the item carries a `partial` tag (or a `partial` boolean). An item the
-    server does not have (`not_found`) is absent from the result; the caller decides what
-    that means. HTTP 401 raises KeyRefused — the key was refused, which is not an unread
-    ledger.
+    stored) on `POST /api/mcp`, not `GET /api/items/{id}` (GRPH-2603) and not
+    `get_item_details` per item (GRPH-2604). Status is the lean page (id, title, status),
+    which the live server answers in under a second. `fields=full` is not this read: it
+    builds the full dict for every project item before slicing, about 22s a page, over the
+    10s timeout. `partial` is a second lean call, `tags=["partial"]`. An id in that result
+    carries the tag. A lean status row has no tags, and that absence is not "not partial".
+    A row that does carry a `partial` tag or a `partial` boolean counts too. An item the
+    status pages do not contain is absent from the result; the caller decides what that
+    means. HTTP 401 raises KeyRefused. A timeout is retried once.
     """
-    _require_server(config)
-    states: dict[str, tuple[str, bool]] = {}
-    for item in ids:
-        body = _mcp_call("get_item_details", {"id": item}, config=config,
-                         timeout=timeout, missing="absent")
-        if isinstance(body, dict):
-            tags = [str(t).lower() for t in (body.get("tags") or [])]
-            states[item] = (str(body.get("status") or ""),
-                            bool(body.get("partial")) or "partial" in tags)
-    return states
+    wanted = list(dict.fromkeys(ids))
+    if not wanted:
+        return {}
+    status_rows = _search_pages(config=config, timeout=timeout, need=("id", "status"))
+    partial_rows = _search_pages(config=config, timeout=timeout, tags=("partial",),
+                                 need=("id",))
+    if _stopped_at_cap(partial_rows):
+        raise KindsUnreadable(
+            f"search_items tags=partial stopped at {_LEDGER_LIMIT} rows, so a missing "
+            "mark would read as not partial")
+    by_id: dict[str, dict] = {}
+    for row in status_rows:
+        item = str(row.get("id") or "")
+        if item:
+            by_id[item] = row
+    partial_ids = {str(row.get("id") or "") for row in partial_rows}
+    for item, row in by_id.items():
+        tags = [str(tag).lower() for tag in (row.get("tags") or [])]
+        if bool(row.get("partial")) or "partial" in tags:
+            partial_ids.add(item)
+    if _stopped_at_cap(status_rows) and any(item not in by_id for item in wanted):
+        raise KindsUnreadable(
+            f"search_items stopped at {_LEDGER_LIMIT} rows, so a missing id is not "
+            "known to be absent")
+    return {item: (str(by_id[item].get("status") or ""), item in partial_ids)
+            for item in wanted if item in by_id}
 
 
 def unfinished_items(repo: pathlib.Path, version: str, sha: str, *, git_run=None,
@@ -1973,12 +2083,31 @@ def check_releases(repo: pathlib.Path, *, now: float, kinds=server_kinds,
 
 
 def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30,
-              missing: str = "raise"):
+              missing: str = "raise", attempts: int = 1):
     """Call one MCP tool with the agent key. `missing="absent"` returns None on `not_found`.
 
     HTTP 401 raises KeyRefused: the key was refused. Every other failure raises
     KindsUnreadable. `GET /api/items/{id}` is not this call — that route rejects the key.
+    A timeout is tried `attempts` times (GRPH-2604); any other failure is not retried.
     """
+    last: KindsUnreadable | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return _mcp_call_once(tool, arguments, config=config, timeout=timeout,
+                                  missing=missing)
+        except KeyRefused:
+            raise
+        except KindsUnreadable as exc:
+            last = exc
+            if attempt + 1 >= max(1, attempts) or not _call_timed_out(exc):
+                raise
+    assert last is not None
+    raise last
+
+
+def _mcp_call_once(tool: str, arguments: dict, *, config=server_config, timeout: float = 30,
+                   missing: str = "raise"):
+    """One MCP round trip. See `_mcp_call` for which failures are retried."""
     url, key = config()
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
