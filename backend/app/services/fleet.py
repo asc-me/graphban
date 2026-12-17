@@ -6014,7 +6014,8 @@ def _normalise_area(area: str) -> str:
     return (area or "").strip().rstrip("/").lower()
 
 
-def areas_collide(a: list[str], b: list[str]) -> list[str]:
+def areas_collide(a: list[str], b: list[str], *,
+                  shared: tuple[str, ...] | list[str] | None = None) -> list[str]:
     """The overlapping areas between two sets — the UNION of two rules, deliberately.
 
     The reservation check and the partition must never disagree about what "collides" means,
@@ -6033,8 +6034,18 @@ def areas_collide(a: list[str], b: list[str]) -> list[str]:
     LAXER than the partition hands out work the partition had already judged colliding, which
     is precisely the failure the reservation exists to prevent. Being stricter only costs a
     little parallelism, and it costs it visibly, as a queued cluster with a stated reason.
+
+    `shared` is the project's non-chaining patterns (GRPH-2610). The partition drops the same
+    paths before it compares, so a reservation that still collided on a doc would be stricter
+    than the cluster it guards. Pass the same list both places. Omitting it leaves every path
+    in the comparison, which is what callers without a project do.
     """
     from app.services.clustering import _match
+    from app.services.rules import matches_shared
+
+    if shared:
+        a = [x for x in a if not matches_shared(x, shared)]
+        b = [y for y in b if not matches_shared(y, shared)]
 
     out = []
     for x in a:
