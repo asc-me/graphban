@@ -162,6 +162,13 @@ def test_the_linking_side_files_a_change_and_does_not_write_the_contract(client,
     b_key, b_agent = _side(client, auth, w.target)
     _put(client, b_key, b_agent, w.source, V1)
 
+    code, text = _err(client, w.worker_key, "put_contract", {
+        "counterparty_project_id": w.target, "body": "   ", "agent_id": w.worker,
+    })
+    assert code == "validation", text
+    assert "body is empty" in text
+    assert _get(client, b_key, b_agent, w.source)["version"] == 1
+
     proposed = V1 + " A also wants POST /teal."
     filed = _put(client, w.worker_key, w.worker, w.target, proposed)
     assert filed["edited"] is False
@@ -317,9 +324,28 @@ def test_an_adopted_link_rule_narrows_and_names_itself(client, auth):
         assert r.status_code == 422, r.text
         assert needle in r.text
 
+    # `file` is outside NARROW. A proposal is that act, and the rule names itself.
+    # Read stays, so A still sees the body. B still owns the write.
+    b_key, b_agent = _side(client, auth, w.target)
+    _put(client, b_key, b_agent, w.source, V1)
+    code, text = _err(client, w.worker_key, "put_contract", {
+        "counterparty_project_id": w.target, "body": V2, "agent_id": w.worker,
+    })
+    assert "custom.nofile" in text, text
+    assert "does not allow file" in text
+    seen = _get(client, w.worker_key, w.worker, w.target)
+    assert seen["attached"] is True
+    assert seen["version"] == 1
+    assert V2 not in (seen["body"] or "")
+    wrote = _put(client, b_key, b_agent, w.source, V2)
+    assert wrote["edited"] is True
+    assert wrote["filed"] is None
+
 
 def test_an_empty_allow_list_is_a_narrowing_that_refuses_the_read(client, auth):
     w = world(client, auth, source="Silent Source", target="Silent Target")
+    b_key, b_agent = _side(client, auth, w.target)
+    _put(client, b_key, b_agent, w.source, V1)
     cite = _cite(client, w)
     filed = _file(client, w, **_fix("Filed before silence", "backend/app/services/prds.py"))
     proposal = _propose(client, w, cite, slug="silent", allow=[])
@@ -338,3 +364,25 @@ def test_an_empty_allow_list_is_a_narrowing_that_refuses_the_read(client, auth):
     })
     assert "custom.silent" in text, text
     assert "does not allow file" in text
+
+    # The linking side's read of the contract is the same narrowing. The owning
+    # side still reads the body it wrote.
+    code, text = _err(client, w.worker_key, "get_contract", {
+        "counterparty_project_id": w.target, "agent_id": w.worker,
+    })
+    assert "custom.silent" in text, text
+    assert "does not allow read" in text
+    code, text = _err(client, w.worker_key, "put_contract", {
+        "counterparty_project_id": w.target, "body": V1, "agent_id": w.worker,
+    })
+    assert "custom.silent" in text, text
+    assert "does not allow read" in text
+    code, text = _err(client, w.worker_key, "put_contract", {
+        "counterparty_project_id": w.target, "body": V2, "agent_id": w.worker,
+    })
+    assert "custom.silent" in text, text
+    assert "does not allow file" in text
+    owned = _get(client, b_key, b_agent, w.source)
+    assert owned["attached"] is True
+    assert owned["version"] == 1
+    assert V1 in owned["body"]

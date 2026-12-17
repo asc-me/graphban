@@ -364,8 +364,16 @@ def resolve_live(db: Session, home: str, other: str, link_id: str | None = None)
 
 
 def contract_between(db: Session, home: str, other: str, link_id: str | None = None) -> dict:
-    """The contract either end reads. Same body from both sides."""
+    """The contract either end reads. Same body from both sides.
+
+    The linking side is a read through the link. An adopted rule that drops
+    `read` refuses that call and names itself. The owning side is not that read.
+    """
     link = resolve_live(db, home, other, link_id)
+    if home == link.from_project_id:
+        from app.security.authz import refuse_if_narrowed
+
+        refuse_if_narrowed(db, link, "read")
     doc = load_contract(db, link, missing="raise")
     if doc is None:
         return _empty_contract("the link carries no contract", link)
@@ -418,9 +426,13 @@ def put_contract(
 
     The `to` side of the link owns the document and stores a new version. The
     `from` side does not write it: the call files a fix there carrying the
-    proposed text. The same body is not a new version and files nothing.
+    proposed text, unless an adopted rule drops `file`. The same body is not a
+    new version and files nothing; that reply is a read, so a rule that drops
+    `read` refuses it. An empty body is refused on both sides.
     """
     link = resolve_live(db, home_project_id, counterparty_project_id, link_id)
+    if not (body or "").strip():
+        raise Validation("body is empty", hint="a contract needs text")
     owner = home_project_id == link.to_project_id
     if owner:
         doc, wrote = _documents().write_contract_version(
@@ -444,9 +456,12 @@ def put_contract(
             "audit_to": link.to_project_id,
         }
     from app.hashing import content_hash
+    from app.security.authz import refuse_if_narrowed
 
     current = load_contract(db, link, missing="soft")
     if current is not None and current.content_hash == content_hash(body or ""):
+        # Nothing is filed. The reply carries the body, so this is a read.
+        refuse_if_narrowed(db, link, "read")
         reason = "the contract is unchanged"
         return {
             "edited": False,
@@ -458,6 +473,7 @@ def put_contract(
             "audit_from": link.from_project_id,
             "audit_to": link.to_project_id,
         }
+    refuse_if_narrowed(db, link, "file")
     from app.services import items as items_svc
 
     proposed = (body or "").strip()
