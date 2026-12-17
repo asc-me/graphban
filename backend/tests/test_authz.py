@@ -160,3 +160,62 @@ def test_rest_project_list_filtered_to_memberships(client):
     kate = _login(client, "kate@ascme-labs.com")
     ids = {p["id"] for p in client.get("/api/projects", headers=kate).json()}
     assert ids == {"core", "web"}
+
+
+# ---- a project link does not admit a write (GRPH-2577) ----
+
+def _link_refuses(text, source, target, tool):
+    assert f"a link from {source} to {target} does not allow {tool}" in text
+    assert "project_links.reach" in text
+
+
+def test_a_link_refuses_claim_review_sign_off_and_an_edit(client, auth):
+    from tests.test_project_link_reach import _err, _file, _fix, world
+
+    w = world(client, auth, source="Refuse Source", target="Refuse Target")
+    filed = _file(client, w, **_fix("Filed by A", "backend/app/security/authz.py"))
+    other = client.post("/api/items", json={
+        "title": "B's own", "project_id": w.target, "kind": "feature",
+    }, headers=auth)
+    assert other.status_code == 201, other.text
+    other_id = other.json()["id"]
+
+    for tool in ("claim_next", "claim_review"):
+        code, text = _err(client, w.worker_key, tool, {
+            "project_id": w.target, "agent_id": w.worker,
+        })
+        assert code == "unauthorized", text
+        _link_refuses(text, w.source, w.target, tool)
+
+    code, text = _err(client, w.worker_key, "sign_off", {
+        "id": other_id, "agent_id": w.worker,
+    })
+    assert code == "unauthorized", text
+    _link_refuses(text, w.source, w.target, "sign_off")
+
+    for item_id in (other_id, filed["id"]):
+        before = client.get(f"/api/items/{item_id}", headers=auth).json()
+        code, text = _err(client, w.worker_key, "update_item", {
+            "id": item_id, "agent_id": w.worker, "status": "next",
+            "description": "rewritten through the link",
+        })
+        assert code == "unauthorized", text
+        _link_refuses(text, w.source, w.target, "update_item")
+        after = client.get(f"/api/items/{item_id}", headers=auth).json()
+        assert after["status"] == before["status"] == "backlog"
+        assert after["description"] == before["description"]
+
+
+def test_a_link_refuses_an_edit_of_the_targets_prd(client, auth):
+    from tests.test_project_link_reach import _err, _prd, world
+
+    w = world(client, auth, source="Prd Refuse Source", target="Prd Refuse Target")
+    prd_id = _prd(client, auth, w.target, status="draft", body="Leave this body alone.\n")
+    code, text = _err(client, w.planner_key, "update_prd", {
+        "prd_id": prd_id, "agent_id": w.planner, "title": "Stolen",
+    })
+    assert code == "unauthorized", text
+    _link_refuses(text, w.source, w.target, "update_prd")
+    stayed = client.get(f"/api/prds/{prd_id}", headers=auth).json()
+    assert stayed["title"] == "Teal gate"
+    assert stayed["body"] == "Leave this body alone.\n"

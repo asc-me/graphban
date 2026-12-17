@@ -825,9 +825,17 @@ class Item(Base):
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's
-    # FROZEN id, never a rendering, like `prd_id`. Mutually exclusive with `prd_id`, and only
-    # a `fix` may carry it: `services/items.py:check_line`.
+    # FROZEN id, never a rendering, like `prd_id`. Mutually exclusive with `prd_id`. Only
+    # a `fix` may carry it, or a `chore` filed through a project link: `check_line`.
     line_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    # Filed through a project link (GRPH-2577). All four stay null on an item that was
+    # not: omitting the object is "not filed through a link", and a null object on every
+    # row would say the same thing. `filed_by_agent_id` and `filed_waiting_item_id` are
+    # null when that fact was absent, which a read says in words.
+    filed_from_project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_waiting_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # `security` or empty (GRPH-1683); only a fix carries it.
     severity: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
     prd_section: Mapped[str] = mapped_column(String, default="")
@@ -949,6 +957,29 @@ class Item(Base):
     @property
     def line_key(self) -> str | None:
         return _key_of(self, self.line_id, "line")
+
+    @property
+    def filed_from(self) -> dict | None:
+        """Provenance of an item filed through a project link, or None.
+
+        None means this item was not filed through a link. A filed item always
+        names the linking project. `agent_id` is null when the call had no agent.
+        `waiting_item_id` is the waiting item's rendered key, the stored id when
+        that item is gone, or null when none was named.
+        """
+        if not self.filed_from_project_id:
+            return None
+        waiting = None
+        if self.filed_waiting_item_id:
+            session = object_session(self)
+            other = session.get(Item, self.filed_waiting_item_id) if session is not None else None
+            waiting = other.key if other is not None else self.filed_waiting_item_id
+        return {
+            "project_id": self.filed_from_project_id,
+            "agent_id": self.filed_by_agent_id,
+            "key_id": self.filed_by_key_id,
+            "waiting_item_id": waiting,
+        }
 
 
 @event.listens_for(Item.status, "set", active_history=True)
