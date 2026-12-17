@@ -49,6 +49,17 @@ not appended raw. One serial Postgres session held those 26 plus 34 reference
 files whose committed weights sit between 1.2s and 3.0s (sum 63.89). Three
 passes; the references ran at 1.320x, 1.252x and 1.305x, so each new file's
 median setup+call was divided by 1.305.
+
+Two files were already in the table at the flat median (3.12), so that session
+left them unmeasured. GRPH-2628 weighed only those two, on this same scale:
+three serial Postgres passes beside the same 34 reference files (committed sum
+63.89). The references ran at 1.316x, 1.272x and 1.303x, so each median
+setup+call was divided by 1.303.
+
+- `tests/test_collision_shared_files.py`: 3.58/3.53/3.73s (median 3.58), so
+  3.58/1.303 = 2.75.
+- `tests/test_reservation_shrink.py`: 3.62/3.65/3.89s (median 3.65), so
+  3.65/1.303 = 2.80.
 """
 from __future__ import annotations
 
