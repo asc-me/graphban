@@ -564,6 +564,14 @@ flood the corpus it exists to improve.
 > `PATCH /api/items/{id}`. That is deliberate for now rather than decided; it is recorded
 > here so it is not mistaken for an oversight.
 
+### What a project link allows
+
+A live link from project A to project B lets a key scoped to A read B's items, PRDs, documents, and a contract spec the link names (`get_item_details`, `search_items`, `get_backlog`, `related_work`, `get_prd`, `prd_coverage`, `prd_acceptance`, `get_document`, `search_docs`). It files with `create_item(project_id=<B>, waiting_item_id=<an item of A>)`. It adds a dependency with `link_items` from an item in A onto an item in B.
+
+A fix or a chore with no PRD lands on B's maintenance line. An item that names an open, approved PRD of B lands on that PRD. The filed item carries `filed_from`: the linking project, the filing agent (null when the call had no agent), and the waiting item (null when none was named). That object is on the item and on B's backlog, and it is omitted when the item was not filed through a link.
+
+Claim, review, sign-off, a status change, and an edit of a B PRD or of a B item are refused. The message names the link and the tool. A removed link refuses a new filing and a read with the sentence that the link is gone. The reach is not transitive. Filing does not re-check write membership of B: that was checked when the link was created.
+
 ### Spec → task traceability
 
 Items can link to a **PRD + section** (`prd_id` / `prd_section` on `create_item`/`update_item`),
