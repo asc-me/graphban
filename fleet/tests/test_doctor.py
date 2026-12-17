@@ -316,6 +316,7 @@ def test_a_directory_that_cannot_be_written_fails(git_repo: Path, tmp_path: Path
 
 def test_the_command_exits_non_zero_only_on_a_real_failure(git_repo: Path, capsys, monkeypatch):
     monkeypatch.setattr(doctor, "check_gh_login", lambda report: None)  # host's gh login is not under test
+    monkeypatch.setattr(doctor, "check_gh_version", lambda report: None)  # nor the host's gh version
     assert main(["doctor", "--repo", str(git_repo)]) == 0
     captured = capsys.readouterr().out
     assert "UNKNOWN" in captured, "a run with no server or adapter claimed to know everything"
@@ -913,6 +914,38 @@ def test_gh_not_logged_in_is_its_own_fail(monkeypatch):
         lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "not logged in"))
     r = _host_report(doctor.check_gh_login)
     assert r.findings[0].name == "gh login" and r.findings[0].status == FAIL
+
+
+def _gh_version(monkeypatch, out, rc=0):
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: "/bin/gh")
+    monkeypatch.setattr(
+        doctor.subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, rc, out, ""))
+    return _host_report(doctor.check_gh_version)
+
+
+def test_gh_older_than_the_escape_flag_names_both_versions(monkeypatch):
+    """GRPH-2606: the box's Ubuntu gh 2.46 refuses `gh api --allow-escape-sequences`."""
+    r = _gh_version(monkeypatch, "gh version 2.46.0 (2025-12-13 Ubuntu 2.46.0-4)\n"
+                                 "https://github.com/cli/cli/releases/tag/v2.46.0\n")
+    [f] = r.findings
+    assert f.name == "gh version" and f.status == FAIL
+    assert "2.46.0" in f.detail and "2.97.0" in f.detail
+    assert "2.97.0" in f.remedy
+
+
+def test_a_current_gh_passes_the_version_check(monkeypatch):
+    r = _gh_version(monkeypatch, "gh version 2.106.0 (2026-11-02)\n")
+    [f] = r.findings
+    assert f.status == PASS and "2.106.0" in f.detail
+    # Compared as numbers, not text: "2.106" sorts below "2.97" as a string.
+    assert _gh_version(monkeypatch, "gh version 2.97.0 (2026-07-31)\n").findings[0].status == PASS
+
+
+def test_an_unreadable_gh_version_is_unknown_and_absent_gh_adds_nothing(monkeypatch):
+    assert _gh_version(monkeypatch, "garbage").findings[0].status == UNKNOWN
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: None)
+    assert _host_report(doctor.check_gh_version).findings == []
 
 
 def test_run_reports_the_three_host_gaps(git_repo, monkeypatch, tmp_path):

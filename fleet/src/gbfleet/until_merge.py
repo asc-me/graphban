@@ -1612,6 +1612,33 @@ _TRANSPORT_ERROR = re.compile(
     r"|\b50[234]\b.{0,40}(?:Server Error|Gateway|Unavailable)", re.I)
 
 
+#: The first gh whose `api` takes `--allow-escape-sequences` (GHSA-3m3g-3wcr-px46, v2.97.0).
+#: From that release on, `gh api` refuses a body carrying terminal escapes without it.
+GH_ESCAPE_FLAG_VERSION = (2, 97, 0)
+
+
+def _flag_unknown(stderr: str) -> bool:
+    text = stderr or ""
+    return "unknown flag" in text and "--allow-escape-sequences" in text
+
+
+def read_job_log(repo: Path, job_id: str) -> subprocess.CompletedProcess:
+    """`gh api .../actions/jobs/<id>/logs`, raw, on any gh (GRPH-1758, GRPH-2606).
+
+    A gh from v2.97.0 on refuses an Actions log with pytest colour unless
+    `--allow-escape-sequences` is passed. An older gh (Ubuntu packages 2.46) does not know
+    the flag and refuses the call, so red CI named no tests on that host. When the flag is
+    what was refused, the log is read again without it: an older gh prints the escapes as
+    they are, and every caller strips them with `_ANSI` before parsing.
+    """
+    from . import propose
+    path = f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"
+    got = propose._gh(repo, "api", path, "--allow-escape-sequences")
+    if got.returncode != 0 and _flag_unknown(got.stderr):
+        got = propose._gh(repo, "api", path)
+    return got
+
+
 def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
@@ -1638,9 +1665,7 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
         try:
             # Actions logs carry pytest colour. `gh api` refuses that body unless
             # this flag is set, and the CI-red note then names no tests (GRPH-1758).
-            got = propose._gh(repo, "api",
-                              f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
-                              "--allow-escape-sequences")
+            got = read_job_log(repo, m.group(1))
         except (OSError, subprocess.SubprocessError):
             return []
         if got.returncode != 0:
@@ -1926,9 +1951,7 @@ def failed_test_summary(repo: Path, branch: str) -> str:
             parts.append(f"{name}: log could not be read (no job id in the check URL)")
             continue
         try:
-            got = propose._gh(repo, "api",
-                              f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
-                              "--allow-escape-sequences")
+            got = read_job_log(repo, m.group(1))
         except (OSError, subprocess.SubprocessError) as exc:
             parts.append(f"{name}: log could not be read ({exc})")
             continue
