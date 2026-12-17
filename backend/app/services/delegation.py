@@ -541,7 +541,8 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
           attempts: list[dict], test_scope: str | None = None,
           test_engines: list[str] | None = None,
           checklist_matched: list[str] | None = None, found_bug: str | None = None,
-          answered: list[dict] | None = None, guidance: list[dict] | None = None) -> str:
+          answered: list[dict] | None = None, guidance: list[dict] | None = None,
+          contract: dict | None = None) -> str:
     """Prose for a spawn prompt, derived from the fields and nothing else (D16). Deliberately
     excludes the lane and tier suggestions so a pasted brief cannot become the default."""
     lines = [f"Item {item.key}: {item.title}"]
@@ -596,6 +597,14 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
             lines.append(_CI_HANDOFF_LINE)
     if found_bug:
         lines.append(found_bug_line(found_bug))
+    if contract is not None:
+        # A filed item always says what the link's contract is. Omitting the
+        # line would read as "there is no contract" when nobody looked.
+        body = (contract.get("body") or "").strip() if contract.get("attached") else ""
+        if body:
+            lines.append("Contract:\n" + body)
+        else:
+            lines.append("Contract: " + (contract.get("reason") or "the link carries no contract"))
     lines.append(FIX_EXITS_LINE)
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
@@ -663,6 +672,11 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     readable = authz.readable_project_ids(db, user_id) if user_id else None
     blocked_by = [items_svc.render_ref(db, d, readable)
                   for d in prioritization.blocked_by(ctx, item)]
+    # GRPH-2579. Keys of linked-project dependencies whose work has not landed.
+    # Always present: an empty list means this brief looked and found none. The
+    # key stays out of `blocked_by`, which renders a far item the reader cannot
+    # see as a placeholder (GRPH-1063). The drain names the wait from this field.
+    cross_project_waits = prioritization.cross_project_waits(ctx, item)
     # Retired/rejected shards are not lessons (GRPH-1234).
     shards = db.scalars(select(MemoryShard).where(
         MemoryShard.item_id == item.id,
@@ -704,7 +718,11 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     guidance = rule_proposals.adopted_for_stage(
         db, item.project_id, rule_proposals.STAGE_OF_STATUS.get(item.status, "Build"),
         GUIDANCE_MAX)
-    return {
+    contract = None
+    if item.filed_from_project_id:
+        from app.services import project_links as project_links_svc
+        contract = project_links_svc.contract_for_filed_item(db, item)
+    out = {
         "item": item.key,
         "title": item.title,
         "summary": summary,
@@ -713,6 +731,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         "guidance": guidance,
         "touchpoints": touchpoints,
         "blocked_by": blocked_by,
+        "cross_project_waits": cross_project_waits,
         "ready": bool(items_svc.claimable(item)) and prioritization.ready(ctx, item),
         "checklist": checklist,
         "lessons": lessons,
@@ -733,7 +752,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
                       checklist=checklist, lessons=lessons, previous=previous,
                       attempts=attempts, test_scope=test_scope_text,
                       test_engines=test_engines, checklist_matched=checklist_matched, found_bug=found_bug,
-                      answered=answered, guidance=guidance),
+                      answered=answered, guidance=guidance, contract=contract),
         "test_scope": test_scope,
         "found_bug": found_bug,
         # PRD-41 D5 / D15: the set the resolver will score, inside the measured_for_lane cap.
@@ -747,6 +766,9 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         # resolves the tier. NOT in `text` — the spawn text carries no suggestion (PRD-35 D5).
         **fleet_profiles.attach(db, {}, user_id=user_id, project_id=item.project_id),
     }
+    if contract is not None:
+        out["contract"] = contract
+    return out
 
 
 def capabilities_of(item: Item | None) -> list[str]:

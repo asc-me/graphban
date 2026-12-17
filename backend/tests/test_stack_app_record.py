@@ -488,8 +488,10 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0277"]
-    assert script.get_revision("0277").down_revision == "0276"  # GRPH-2598, drain host capabilities
+    assert script.get_heads() == ["0279"]
+    assert script.get_revision("0279").down_revision == "0278"  # GRPH-2598, drain host capabilities
+    assert script.get_revision("0278").down_revision == "0277"  # GRPH-2580, item contract stamp
+    assert script.get_revision("0277").down_revision == "0276"  # GRPH-2577, item filed_from
     assert script.get_revision("0276").down_revision == "0275"  # GRPH-2576, project link removal
     assert script.get_revision("0274").down_revision == "0273"  # GRPH-2532, not on console
     assert script.get_revision("0273").down_revision == "0272"  # GRPH-2531, spec held_hash

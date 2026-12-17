@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.errors import Refused
-from app.models import Agent, Enrolment, Item, Link, Prd, Project, utcnow
+from app.models import (
+    LINK_WITHDRAWN_TAG, Agent, Enrolment, Item, Link, Prd, Project, utcnow,
+)
 from app.services import keys
 from app.services import routing as routing_svc
 
@@ -31,16 +33,57 @@ def _check_kind(kind: str) -> None:
             f"invalid kind: {kind!r} — one of {', '.join(KINDS)}, or empty for not recorded")
 
 
-def check_line(line_id: str | None, prd_id: str | None, kind: str | None) -> None:
-    """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix."""
+def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
+               allow_chore: bool = False) -> None:
+    """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
+
+    `allow_chore` is the project-link filing path only (GRPH-2577): a chore filed
+    through a link lands on the linked project's maintenance line. It does not
+    relax the rule for an ordinary create.
+    """
     if not line_id:
         return
     if prd_id:
         raise ValueError("an item cannot have both prd_id and line_id")
-    if kind != "fix":
-        raise ValueError(
-            f"only a fix can carry line_id (kind is {kind or 'empty'!r}); "
-            "a feature or chore belongs to a PRD")
+    if kind == "fix" or (allow_chore and kind == "chore"):
+        return
+    raise ValueError(
+        f"only a fix can carry line_id (kind is {kind or 'empty'!r}); "
+        "a feature or chore belongs to a PRD")
+
+
+def _place_through_link(db: Session, *, project_id: str, kind: str | None,
+                        prd_id: str | None, line_id: str | None,
+                        ) -> tuple[str | None, str | None, bool]:
+    """Where an item filed through a project link lands (GRPH-2577).
+
+    An open approved PRD of this project wins. A fix or a chore with no PRD lands
+    on this project's maintenance line. A feature with no PRD is refused. Both a
+    PRD and a line is refused. A PRD that is missing, in another project, or not
+    `approved` is refused by name — it does not fall through onto the line.
+    """
+    if prd_id and line_id:
+        raise ValueError("an item filed through a link cannot have both prd_id and line_id")
+    if prd_id:
+        stored = _stored_prd_id(db, prd_id, project_id)
+        prd = db.get(Prd, stored) if stored else None
+        if prd is None or prd.project_id != project_id or prd.status != "approved":
+            if prd is not None and prd.project_id == project_id:
+                raise ValueError(
+                    f"{prd_id} is {prd.status!r}, not an open approved PRD of {project_id}")
+            raise ValueError(f"{prd_id} is not an open approved PRD of {project_id}")
+        return stored, None, False
+    if kind in ("fix", "chore"):
+        from app.services import lines as lines_svc
+        if line_id:
+            return None, lines_svc.resolve_for_item(db, line_id, project_id), False
+        line = lines_svc.get_line(db, project_id)
+        if line is None:
+            raise ValueError(lines_svc.NO_LINE)
+        return None, line.id, True
+    raise ValueError(
+        "a feature filed through a link names an open, approved PRD; "
+        "a fix or chore lands on the maintenance line")
 
 #: What `severity` may hold (GRPH-1683). Empty = not recorded.
 SEVERITIES = ["security"]
@@ -387,6 +430,8 @@ def create_item(
     distinct_from: list | None = None,
     found_during: str | None = None,
     held: list[Item] | None = None,
+    through_link: dict | None = None,
+    waiting_item_id: str | None = None,
 ) -> Item:
     """Create a tracked item.
 
@@ -420,20 +465,37 @@ def create_item(
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
         raise ValueError(f"unknown project: {project_id!r}")
-    line_id, line_defaulted = default_maintenance_line(
-        db, kind=kind, explicit_kind=explicit_kind, agent_create=agent_create,
-        prd_id=prd_id, line_id=line_id, project_id=project_id)
-    check_line(line_id, prd_id, kind)
+    if through_link is not None:
+        prd_id, line_id, line_defaulted = _place_through_link(
+            db, project_id=project_id, kind=kind, prd_id=prd_id, line_id=line_id)
+    else:
+        line_id, line_defaulted = default_maintenance_line(
+            db, kind=kind, explicit_kind=explicit_kind, agent_create=agent_create,
+            prd_id=prd_id, line_id=line_id, project_id=project_id)
+    check_line(line_id, prd_id, kind, allow_chore=through_link is not None)
+    home = (through_link or {}).get("project_id")
+    waiter: Item | None = None
+    if waiting_item_id:
+        if through_link is None:
+            raise ValueError(
+                "waiting_item_id is only for an item filed through a project link")
+        waiter = db.get(Item, keys.resolve_item(db, waiting_item_id) or waiting_item_id)
+        if waiter is None or waiter.project_id != home:
+            raise ValueError(
+                f"{waiting_item_id} is not an item of the linking project {home}")
     blocked = None
     distinct: list[tuple[Item, str]] = []
     origin: Item | None = None
     # An explicit `fix`, or any `fix` an agent files (a bug tag defaults it there too), is a
     # filed fix (GRPH-1683). Only a non-agent caller's bug-tagged default predates the rules.
+    # A fix filed through a link onto an approved PRD is that PRD's work, not a blocking fix:
+    # it does not need `blocks` and it may name a section (GRPH-2577).
     if kind == "fix" and (explicit_kind or agent_create):
-        check_fix_scope(kind=kind, line_id=line_id, prd_id=prd_id, prd_section=prd_section)
+        if through_link is None:
+            check_fix_scope(kind=kind, line_id=line_id, prd_id=prd_id, prd_section=prd_section)
         if agent_create:
             check_fix_shape(description=description, touchpoints=touchpoints)
-        if prd_id and not line_id:
+        if through_link is None and prd_id and not line_id:
             blocked = _blocked_item(db, blocks, _stored_prd_id(db, prd_id, project_id))
         if agent_create:
             origin = resolve_found_during(db, found_during=found_during, held=held or [])
@@ -474,18 +536,26 @@ def create_item(
         fidelity=fidelity,
         kind=kind,
         severity=severity,
+        filed_from_project_id=home if through_link is not None else None,
+        filed_by_agent_id=(through_link or {}).get("agent_id") if through_link else None,
+        filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
+        filed_waiting_item_id=waiter.id if waiter is not None else None,
     )
     if question or options:
         from app.services.waits import set_decision
         set_decision(item, question, options)
     db.add(item)
-    if blocked is not None:
+    if blocked is not None or waiter is not None:
         from app.models import Link
         db.flush()
         # In the same transaction as the fix: a blocking fix with nothing waiting on it is
         # the state this refuses.
-        db.add(Link(project_id=blocked.project_id, a=blocked.id, b=item.id, type="dependency",
-                    reason=BLOCKING_FIX_REASON, confidence=1.0))
+        if blocked is not None:
+            db.add(Link(project_id=blocked.project_id, a=blocked.id, b=item.id, type="dependency",
+                        reason=BLOCKING_FIX_REASON, confidence=1.0))
+        if waiter is not None:
+            db.add(Link(project_id=waiter.project_id, a=waiter.id, b=item.id, type="dependency",
+                        reason="filed through a project link", confidence=1.0))
     if distinct or origin is not None:
         from app.models import Link
         db.flush()
@@ -495,6 +565,11 @@ def create_item(
         if origin is not None:
             db.add(Link(project_id=item.project_id, a=item.id, b=origin.id,
                         type="found_during", reason="found during", confidence=1.0))
+    if through_link is not None:
+        # The filed item starts against the contract on this link, if there is
+        # one. A later version holds it. No contract leaves the stamp null.
+        from app.services import project_links as project_links_svc
+        project_links_svc.stamp_started(db, item)
     if commit:
         db.commit()
         db.refresh(item)
@@ -2681,6 +2756,33 @@ def _check_fix_transition(db: Session, item: Item, fields: dict) -> None:
                 f"link_items(a=<an item on that PRD>, b={item.key}, type=dependency). {FIX_EXITS}")
 
 
+def withdraw_filed_item(db: Session, item: Item) -> bool:
+    """Take back an item filed through a link, without changing its status.
+
+    The linking project never sets status (GRPH-2578). The tag is what claim
+    reads, and the blocker is the sentence a person sees on the item. A second
+    call finds the tag and writes nothing: withdrawing twice is the same act.
+    Does not record the audit event — the boundary does, on both ledgers.
+    """
+    if LINK_WITHDRAWN_TAG in (item.tags or []):
+        return False
+    item.tags = [*(item.tags or []), LINK_WITHDRAWN_TAG]
+    if not (item.blocker or "").strip():
+        item.blocker = (
+            "withdrawn by the linking project before the linked project claimed it"
+        )
+    item.evidence = append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": (
+            f"withdrawn through the link from {item.filed_from_project_id} "
+            "before the linked project claimed it"
+        ),
+    }])
+    db.commit()
+    db.refresh(item)
+    return True
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, **fields) -> Item | None:
     """Patch fields or advance status.
@@ -3085,9 +3187,17 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         from app.services import prds as prd_svc
 
         prd = db.get(Prd, item.prd_id) if item.prd_id else None
-        if prd is None or not item.prd_section:
+        has_section = prd is not None and bool(item.prd_section)
+        has_contract = bool(item.contract_at_start)
+        if not has_section and not has_contract:
             raise ValueError("ack_section_drift needs an item linked to a PRD section")
-        item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+        if has_section:
+            item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+        if has_contract:
+            # The same flag acknowledges the contract the item started against.
+            # A later version is a new hash and flags again. Nothing is closed.
+            from app.services import project_links as project_links_svc
+            project_links_svc.acknowledge_contracts(db, item)
     if item.status != prev_status:
         # GRPH-2427: the link checks again whenever either end moves.
         flag_dependency_deadlocks(db, item)
@@ -3589,6 +3699,11 @@ def item_dict(item: Item) -> dict:
     hold = prd_svc.intent_hold(session, item) if session is not None else None
     if hold:
         out["intent_hold"] = hold
+    # Present only when the item was filed through a project link (GRPH-2577).
+    # An ordinary item omits it: null on every row would read as "we looked".
+    filed = item.filed_from
+    if filed is not None:
+        out["filed_from"] = filed
     return out
 
 
@@ -3714,6 +3829,10 @@ def _is_claimable(it: Item, cutoff) -> bool:
     if it.status == "blocked":
         return False
     if it.blocker:
+        return False
+    # GRPH-2578. The linking project took this filing back. The tag is the
+    # fact; clearing the blocker sentence must not make the row claimable again.
+    if LINK_WITHDRAWN_TAG in (it.tags or []):
         return False
     # GRPH-1650. A decision wait is a question for a person, never build work, whatever
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
@@ -4941,16 +5060,27 @@ def stamp_baseline_at_start(db: Session, item: Item) -> None:
     work began", and restamping on a later claim would erase exactly the mismatch the
     in-flight hold is derived from. An item with no PRD, or on a PRD with no baseline, has
     no agreed intent to have started against and stays NULL.
-    """
-    if item is None or item.baseline_at_claim or not item.prd_id:
-        return
-    from app.services import prds as prd_svc  # local: prds imports this module
 
-    base = prd_svc.baseline_of(db, item.prd_id)
-    if base is None:
+    The same call stamps the contracts the item is starting against (GRPH-2580),
+    once, and commits when either stamp was written. An item with no PRD still
+    commits a contract stamp; one with neither writes nothing.
+    """
+    if item is None:
         return
-    item.baseline_at_claim = base.version
-    db.commit()
+    wrote = False
+    if not item.baseline_at_claim and item.prd_id:
+        from app.services import prds as prd_svc  # local: prds imports this module
+
+        base = prd_svc.baseline_of(db, item.prd_id)
+        if base is not None:
+            item.baseline_at_claim = base.version
+            wrote = True
+    if item.contract_at_start is None:
+        from app.services import project_links as project_links_svc
+        if project_links_svc.stamp_started(db, item):
+            wrote = True
+    if wrote:
+        db.commit()
 
 
 def pinned_elsewhere(item: Item, agent_id: str) -> bool:

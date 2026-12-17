@@ -99,6 +99,23 @@ def tools(tmp_path, monkeypatch):
     return bindir
 
 
+@pytest.fixture(autouse=True)
+def isolated_graphban_home(tmp_path, monkeypatch):
+    """Keep `server_config` off this machine's `~/.graphban`.
+
+    A box that has run `gban setup` has a real URL in `gban.json` and a `gb_sk_`
+    key in `supervisor.json`. `publish` classifies features with that key, and the
+    suite's resolver refuses the live host (`ResolverRefused`). CI has no such
+    home, so the same tests stay green there. Tests that mean to read a stored
+    key set `GRAPHBAN_HOME` themselves.
+    """
+    home = tmp_path / "graphban-home"
+    home.mkdir()
+    monkeypatch.setenv("GRAPHBAN_HOME", str(home))
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
                           text=True).stdout.strip()
@@ -424,30 +441,133 @@ def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monke
     assert "could not classify features — no Graphban URL" in out.err
 
 
-def test_server_kinds_reads_item_kind_and_treats_404_as_no_kind(monkeypatch):
+def _mcp_ok(item: str, **fields) -> dict:
+    payload = {"id": item, "status": "done", "tags": [], "kind": "", **fields}
+    return {"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+        "isError": False,
+    }}
+
+
+def _mcp_missing(item: str) -> dict:
+    text = f"not_found: item not found: {item}"
+    return {"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {"error": {"code": "not_found", "message": text}},
+        "isError": True,
+    }}
+
+
+def _install_ledger(monkeypatch, answers: dict):
+    """A server that 401s `GET /api/items/{id}` and answers MCP `get_item_details`.
+
+    `answers` maps an item id to an envelope, or to the int 401 when the key is refused
+    on the MCP route too. Returns the list of (url, tool-or-method) the rule called.
+    """
     import io
     import urllib.error
 
     seen: list[tuple[str, str]] = []
 
     def fake_open(req, timeout=0):
-        seen.append((req.full_url, req.get_header("X-api-key")))
-        if req.full_url.endswith("GRPH-9"):
-            raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, io.BytesIO(b""))
-        return io.BytesIO(json.dumps({"id": "GRPH-1", "kind": "feature"}).encode())
+        if "/api/items/" in req.full_url:
+            seen.append((req.full_url, "GET"))
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "no", {},
+                io.BytesIO(b'{"detail":"missing bearer token"}'))
+        body = json.loads(req.data)
+        tool = body["params"]["name"]
+        item = body["params"]["arguments"]["id"]
+        seen.append((req.full_url, tool))
+        assert req.get_header("X-api-key")
+        answer = answers[item]
+        if answer == 401:
+            raise urllib.error.HTTPError(req.full_url, 401, "no", {},
+                                          io.BytesIO(b'{"detail":"invalid api key"}'))
+        return io.BytesIO(json.dumps(answer).encode())
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    return seen
+
+
+def test_server_kinds_reads_item_kind_over_mcp_and_treats_not_found_as_no_kind(monkeypatch):
+    seen = _install_ledger(monkeypatch, {
+        "GRPH-1": _mcp_ok("GRPH-1", kind="feature"),
+        "GRPH-9": _mcp_missing("GRPH-9"),
+    })
     got = rel.server_kinds(["GRPH-1", "GRPH-9"], config=lambda: ("http://box:8080/api", "k"))
     assert got == {"GRPH-1": "feature", "GRPH-9": ""}
-    assert seen == [("http://box:8080/api/items/GRPH-1", "k"),
-                    ("http://box:8080/api/items/GRPH-9", "k")]
+    assert seen == [("http://box:8080/api/mcp", "get_item_details"),
+                    ("http://box:8080/api/mcp", "get_item_details")]
+
+    import io
+    import urllib.error
 
     def refused(req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 401, "no", {}, io.BytesIO(b""))
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", refused)
-    with pytest.raises(rel.KindsUnreadable, match="401"):
+    with pytest.raises(rel.KeyRefused, match="the key was refused"):
         rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+def _publish_against_ledger(tmp_path, monkeypatch, answers):
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    seen = _install_ledger(monkeypatch, answers)
+    # The helper's default stubs `items`. The rule under test is the real reader.
+    rc, packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                             items=rel.server_item_states)
+    return rc, packed, gh, seen
+
+
+def test_items_done_reads_status_over_mcp_when_the_jwt_route_rejects_the_agent_key(
+        tmp_path, capsys, monkeypatch):
+    """GET /api/items/{id} answers 401 to an agent key. The rule still reads the items.
+
+    Point `server_item_states` back at that route and this fails with 401.
+    """
+    rc, _packed, gh, seen = _publish_against_ledger(tmp_path, monkeypatch, {
+        "GRPH-9": _mcp_ok("GRPH-9", status="done", tags=[], kind="fix"),
+    })
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert gh.created()
+    assert seen
+    assert all(url.endswith("/api/mcp") and tool == "get_item_details" for url, tool in seen)
+    assert "could not be read" not in err
+    assert "401" not in err
+
+
+def test_items_done_reads_the_partial_mark(tmp_path, capsys, monkeypatch):
+    rc, _packed, gh, _seen = _publish_against_ledger(tmp_path, monkeypatch, {
+        "GRPH-9": _mcp_ok("GRPH-9", status="done", tags=["partial"]),
+    })
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "GRPH-9 is marked partial" in err
+    assert "could not be read" not in err
+
+
+def test_a_refused_agent_key_says_the_key_was_refused(tmp_path, capsys, monkeypatch):
+    rc, _packed, gh, _seen = _publish_against_ledger(tmp_path, monkeypatch, {"GRPH-9": 401})
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "the key was refused" in err
+    assert "could not be read" not in err
+    assert rel.RULE_ITEMS_DONE in err
+
+
+def test_an_item_mcp_does_not_have_is_not_in_the_ledger(tmp_path, capsys, monkeypatch):
+    rc, _packed, gh, _seen = _publish_against_ledger(tmp_path, monkeypatch, {
+        "GRPH-9": _mcp_missing("GRPH-9"),
+    })
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "GRPH-9 is not in the ledger" in err
+    assert "could not be read" not in err
 
 
 # ---- GRPH-2519: guardrails are release rules ------------------------------------------
@@ -481,6 +601,123 @@ def test_items_rule_off_lets_a_partial_item_through(tmp_path):
     _tag_prev_and_land(src, "GRPH-9: a change (#9)")
     rc, _, _ = publish(src, tmp_path, items=lambda ids: {"GRPH-9": ("done", True)})
     assert rc == 0
+
+
+# ---- GRPH-2602: publish reads the ledger with the key gban setup stored -------------------
+
+def test_the_suite_does_not_read_the_machine_graphban_home():
+    """The autouse home is empty, so a kinds read has no URL and no key to call with.
+
+    Removing the fixture makes this fail where CI has no `~/.graphban` (the env var
+    is unset) and on a machine that has run `gban setup` (`server_config` returns
+    that host and key).
+    """
+    real = pathlib.Path.home() / ".graphban"
+    home = pathlib.Path(os.environ["GRAPHBAN_HOME"])
+    assert home != real and home.is_dir()
+    assert not (home / "gban.json").exists()
+    assert not (home / "supervisor.json").exists()
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        assert os.environ.get(var) in (None, "")
+    assert rel.server_config() == ("", "")
+
+
+def _gban_home(tmp_path, monkeypatch, *, settings=None, keys=None, session=None):
+    home = tmp_path / "gbhome"
+    home.mkdir()
+    if settings is not None:
+        (home / "gban.json").write_text(json.dumps(settings), encoding="utf-8")
+    if keys is not None:
+        (home / "supervisor.json").write_text(json.dumps({"keys": keys}), encoding="utf-8")
+    if session is not None:
+        (home / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GRAPHBAN_HOME", str(home))
+    return home
+
+
+def _ledger(monkeypatch, status="done"):
+    """MCP `get_item_details` answers. The rule posts to `/api/mcp`, not `GET /api/items`."""
+    import io
+
+    seen: list[str] = []
+
+    def fake_open(req, timeout=0):
+        seen.append(req.get_header("X-api-key"))
+        body = _mcp_ok("GRPH-9", status=status, tags=[])
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    return seen
+
+
+def test_publish_reads_the_ledger_with_the_key_gban_setup_stored(tmp_path, monkeypatch, capsys):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "gb_sk_stored", "other": "gb_sk_wrong"})
+    seen = _ledger(monkeypatch)
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                       items=rel.server_item_states)
+    assert rc == 0, capsys.readouterr().err
+    assert seen and set(seen) == {"gb_sk_stored"}
+
+
+def test_graphban_project_env_picks_the_stored_key(tmp_path, monkeypatch):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "gb_sk_stored", "other": "gb_sk_other"})
+    monkeypatch.setenv("GRAPHBAN_PROJECT", "other")
+    assert rel.server_config() == ("http://box:8080", "gb_sk_other")
+
+
+def test_graphban_api_key_wins_over_the_stored_key(tmp_path, monkeypatch, capsys):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "gb_sk_stored"})
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_env")
+    seen = _ledger(monkeypatch)
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                       items=rel.server_item_states)
+    assert rc == 0, capsys.readouterr().err
+    assert seen and set(seen) == {"gb_sk_env"}
+
+
+def test_with_no_key_anywhere_the_refusal_names_the_env_var_and_the_project(
+        tmp_path, monkeypatch, capsys):
+    home = _gban_home(tmp_path, monkeypatch,
+                      settings={"url": "http://box:8080", "project": "proj"}, keys={})
+    seen = _ledger(monkeypatch)
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                        items=rel.server_item_states)
+    assert rc == 1 and not gh.created() and seen == []
+    err = capsys.readouterr().err
+    assert rel.RULE_ITEMS_DONE in err and "not publishing" in err
+    assert "GRAPHBAN_API_KEY" in err
+    assert "'proj'" in err and str(home / "supervisor.json") in err
+
+
+def test_session_json_is_never_read_as_a_key(tmp_path, monkeypatch, capsys):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               session={"refresh_token": "gb_sk_looks_like_a_key", "proj": "gb_sk_x",
+                        "keys": {"proj": "gb_sk_x"}})
+    seen = _ledger(monkeypatch)
+    assert rel.server_config() == ("http://box:8080", "")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                        items=rel.server_item_states)
+    assert rc == 1 and not gh.created() and seen == []
+    assert "GRAPHBAN_API_KEY is not set" in capsys.readouterr().err
+
+
+def test_a_stored_value_that_is_not_an_agent_key_is_not_used(tmp_path, monkeypatch):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "a-refresh-token"})
+    assert rel.server_config() == ("http://box:8080", "")
 
 
 def test_a_tag_that_exists_on_the_remote_is_refused(tmp_path, capsys):
@@ -642,6 +879,12 @@ def test_the_runbook_says_which_rules_are_on_with_no_file_and_how_partial_is_mar
     assert all(r in para for r in on), para
     assert "the tag `partial`" in text
     assert "GRAPHBAN_API_KEY" in text and "GRAPHBAN_URL" in text
+    assert "supervisor.json" in text and "gban setup" in text  # GRPH-2602
+    rule = text[text.index("### Rule: `release.requires_items_done`"):]
+    rule = rule[:rule.index("### Rule: `release.requires_tag_free`")]
+    assert "get_item_details" in rule and "gb_sk_" in rule
+    assert "GET /api/items/{id}" in rule and "user JWT" in rule
+    assert "the key was refused" in rule
     assert f"git push origin :{rel.LOCK_REF}" in text
     assert "GRAPHBAN_RELEASE_HOLDER" in text and "30 minutes" in text
 

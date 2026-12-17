@@ -10,6 +10,7 @@ Ledger rows for the non-PRD governing documents. A PRD stays a PRD: the index re
 | design_review   | only once approved to build       | design-set operations     |
 | canvas          | never (blob only)                 | design-set operations     |
 | reference       | only with `include_reference`     | a person or an agent key  |
+| contract        | never (stored, not embedded)      | `put_contract`            |
 
 A `reference` row (GRPH-1495) is a review, analysis or audit. It is never governing: default
 search excludes it and says so, and an opted-in hit carries `kind: "reference"`. A new body for
@@ -32,7 +33,8 @@ from app.models import Document, DocumentChunk, Prd, Project
 from app.services import prds as prd_svc
 from app.services import spec_alignment
 
-KINDS = ("preamble", "set_constraints", "design_prompt", "design_review", "canvas", "reference")
+KINDS = ("preamble", "set_constraints", "design_prompt", "design_review", "canvas", "reference",
+         "contract")
 # Only these may be written through `put_document`; the rest belong to the design-set
 # operations, so a general ingest can never mint a governing prompt or review.
 PUT_KINDS = ("preamble", "reference")
@@ -41,7 +43,9 @@ PUT_KINDS = ("preamble", "reference")
 ACCEPT_GATED: tuple[str, ...] = ()
 DESIGN_DOCS = ("design_prompt", "design_review")
 # Stored with chunks for `get_document`, but outside the searchable corpus and never embedded.
-NEVER_INDEXED = ("canvas", "preamble", "set_constraints")
+NEVER_INDEXED = ("canvas", "preamble", "set_constraints", "contract")
+# A link contract (GRPH-2580). One lineage per link: `set_id` is the link id, `screen` is "".
+CONTRACT = "contract"
 # Chunked and searchable, but only on request and never as the spec.
 REFERENCE = "reference"
 BLOB_STATUSES = ("none", "pending", "stored")
@@ -286,9 +290,10 @@ def put_document(
         return put_reference(db, project_id=project_id, body=body, title=title, prd_id=prd_id,
                              item_id=item_id, created_by=created_by)
     if kind not in PUT_KINDS:
-        raise errors.Validation(
-            f"put_document does not write {kind!r} rows",
-            hint="prompt, constraint, review and canvas rows come from the design-set operations")
+        hint = "prompt, constraint, review and canvas rows come from the design-set operations"
+        if kind == CONTRACT:
+            hint = "a contract is written with put_contract, by the project that owns the link"
+        raise errors.Validation(f"put_document does not write {kind!r} rows", hint=hint)
     if not created_by.startswith(("key:", "user:")):
         # A registered agent id is not a person. `caller_identity` stamps a bare credential
         # as `key:<name>`, and a signed-in person (the web reader) is `user:<id>`; anything
@@ -336,6 +341,56 @@ def put_document(
 
     design_svc.refresh(db, project_id)  # sets compiled from the old preamble are now stale
     return to_dict(doc)
+
+
+def body_text(doc: Document) -> str:
+    """The row's text, reassembled from its chunks.
+
+    A chunk keeps its heading apart from its text. A chunk with no heading is
+    the text before the first `##`, which for a contract that names no section
+    is the whole body.
+    """
+    parts = []
+    for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+        if not (c.governing or doc.kind == REFERENCE):
+            continue
+        parts.append(f"## {c.heading}\n{c.text}" if c.heading else c.text)
+    return "\n\n".join(parts)
+
+
+def write_contract_version(
+    db: Session, *, project_id: str, set_id: str, body: str, created_by: str,
+) -> tuple[Document, bool]:
+    """Store a new governing contract for this link, or return the current one.
+
+    Does not commit: the caller points the link at the row in the same
+    transaction. The same body hash is not a new version — the bool is whether
+    this call wrote one. An empty body is refused.
+    """
+    text = body or ""
+    if not text.strip():
+        raise errors.Validation("body is empty", hint="a contract needs text")
+    digest = content_hash(text)
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == CONTRACT,
+        Document.set_id == set_id, Document.screen == "",
+    ).order_by(Document.version)))
+    current = next((r for r in reversed(rows) if r.governing), None)
+    if current is not None and current.content_hash == digest:
+        return current, False
+    for r in rows:
+        r.governing = False
+        for c in r.chunks:
+            c.governing = False
+    doc = Document(
+        id=new_id(), project_id=project_id, kind=CONTRACT, title="Contract",
+        set_id=set_id, screen="", version=(rows[-1].version + 1) if rows else 1,
+        status="active", content_hash=digest, governing=True, created_by=created_by or "",
+    )
+    _chunk(doc, text)
+    db.add(doc)
+    db.flush()
+    return doc, True
 
 
 def to_dict(doc: Document) -> dict:

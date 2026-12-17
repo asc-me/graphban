@@ -542,6 +542,12 @@ class Wave:
     #: did not read links — not the same as none gone. "" means it read and none
     #: are gone. "the link is gone" is the sentence when a row's filing says so.
     link_status: str | None = None
+    #: GRPH-2579. `"{item} waiting on {deps}"` for items whose brief names a
+    #: linked project's unlanded work. None means briefs were not read — not the
+    #: same as looked and found no wait, which is []. `cross_project_other` is
+    #: the open items that are not this wait; None is the same unread.
+    cross_project_waits: list[str] | None = None
+    cross_project_other: list[str] | None = None
 
     @property
     def ok(self) -> bool:
@@ -1978,8 +1984,21 @@ def merge_blocker(reason: str) -> str:
 #: Same sentence `deps.HOLD_MARK` writes. Not imported: this module must not take
 #: a dependency on `deps` (the hold writer imports the supervisor). A dependency
 #: hold names the finished-but-unmerged item, so clearing it and the next cycle
-#: writing it back is the rewrite loop GRPH-1645 measured.
+#: writing it back is the rewrite loop GRPH-1645 measured. A hold that names a
+#: linked project's item is the one exception, and only once that work has landed
+#: (GRPH-2579): the other project's commit is never in this repo's base, so the
+#: git re-check cannot lift it.
 _DEPENDENCY_HOLD = "[gbfleet dependency hold]"
+
+#: The blocker a drain writes while an item waits on a linked project's unlanded
+#: work (GRPH-2579). Distinct from a dependency hold: that one is a same-repo git
+#: check, and a cross-project commit will never appear in this repo's base.
+CROSS_PROJECT_WAIT = "[gbfleet cross-project wait]"
+
+#: Typed waits on a person. `wait:merge` is a merge, not a person, and is not here.
+_PERSON_WAIT_TAGS = frozenset({
+    "wait:decision", "wait:secret", "wait:access", "wait:deploy",
+})
 
 
 def _prd_arg_refused(exc: BaseException) -> bool:
@@ -1989,13 +2008,16 @@ def _prd_arg_refused(exc: BaseException) -> bool:
 
 
 def blocker_left_alone(text: str, tags: list | None) -> bool:
-    """A person, a decision, a typed wait, a blocking-fix filing, or a dependency hold.
+    """A person, a decision, a typed wait, a blocking-fix filing, or a fleet hold.
 
     A dependency hold is left alone even when every item it names is `done`: done
     is not merged, and clearing the hold lets the next cycle write the same text
-    back (GRPH-1645).
+    back (GRPH-1645). `clear_stale_blockers` makes one exception: a hold whose
+    named item sits in a project this one live-links to, once that work has landed
+    (GRPH-2579). A cross-project wait mark is left alone here; the brief sync
+    clears it when the server says the wait is over.
     """
-    if _DEPENDENCY_HOLD in (text or ""):
+    if _DEPENDENCY_HOLD in (text or "") or CROSS_PROJECT_WAIT in (text or ""):
         return True
     if _PERSON_OR_DECISION.search(text or ""):
         return True
@@ -2140,6 +2162,64 @@ def removed_link_status(row) -> str | None:
     return None
 
 
+def _live_out_links(client: Graphban) -> set[tuple[str, str]] | None:
+    """`(from_project_id, to_project_id)` of live outbound links, or None if unread.
+
+    None is not an empty set. An empty set means the list was read and no live
+    outbound link was on it. A missing `filing`, a gone sentence, or an inbound
+    row is not a link this project waits through.
+    """
+    allowed = getattr(client, "allowed", ())
+    if "list_project_links" not in allowed:
+        return None
+    try:
+        got = client.call("list_project_links")
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+    rows = got.get("results") if isinstance(got, dict) else None
+    if not isinstance(rows, list):
+        return None
+    live: set[tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("direction") == "in":
+            continue
+        if row.get("filing") != "open":
+            continue
+        frm = str(row.get("from_project_id") or "")
+        to = str(row.get("to_project_id") or "")
+        if frm and to:
+            live.add((frm, to))
+    return live
+
+
+def _hold_reaches_linked(row: dict, named: list[dict | None],
+                         live: set[tuple[str, str]] | None) -> bool:
+    """True when a landed dependency hold names a live-linked other project.
+
+    Unread links, a missing project id, or a same-project name are not this.
+    A same-project hold stays for the git re-check (GRPH-1645).
+    """
+    if not live:
+        return False
+    home = str(row.get("project_id") or "")
+    if not home:
+        return False
+    for dep in named:
+        if not isinstance(dep, dict):
+            continue
+        dep_project = str(dep.get("project_id") or "")
+        if dep_project and dep_project != home and (home, dep_project) in live:
+            return True
+    return False
+
+
+def _parked_on_person(row: dict) -> bool:
+    tags = {str(tag).lower() for tag in row.get("tags") or []}
+    if tags & _PERSON_WAIT_TAGS:
+        return True
+    return bool(_PERSON_OR_DECISION.search(str(row.get("blocker") or "")))
+
+
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:
     """Clear blockers whose named items are done and on the base. Report is the caller's.
 
@@ -2151,6 +2231,11 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
     `done` is not enough when the named item still has an open PR (GRPH-2572).
     The blocker stays until a merge receipt or an owner-close `on_base` says the
     work is on the base. A done item with no PR still clears, as before.
+
+    A dependency hold stays too, with one exception (GRPH-2579): every named
+    item is done and landed, and at least one is in a project this one
+    live-links to. A gone link is not that link. A same-project hold is not
+    that hold. Links that were not read are not a reason to clear.
     """
     allowed = getattr(client, "allowed", ())
     if "update_item" not in allowed or "search_items" not in allowed:
@@ -2160,6 +2245,8 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
     cleared: list[str] = []
     seen: set[str] = set()
     named_items: dict[str, dict | None] = {}
+    live_links: set[tuple[str, str]] | None = None
+    links_asked = False
     for status in _STALE_BLOCKER_STATUSES:
         for row in _search_status(client, status, prd=prd):
             item_id = str(row.get("id") or "")
@@ -2167,7 +2254,16 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 continue
             seen.add(item_id)
             text = str(row.get("blocker") or "").strip()
-            if not text or blocker_left_alone(text, row.get("tags")):
+            if not text:
+                continue
+            is_hold = _DEPENDENCY_HOLD in text
+            if is_hold:
+                if (_PERSON_OR_DECISION.search(text)
+                        or text.endswith(_BLOCKING_FIX_SUFFIX)
+                        or any(str(tag).lower() in _WAIT_TAGS
+                               for tag in (row.get("tags") or []))):
+                    continue
+            elif blocker_left_alone(text, row.get("tags")):
                 continue
             if not _in_prd(row, prd):
                 continue
@@ -2184,12 +2280,21 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 for dep in named
             ):
                 continue
+            if is_hold:
+                if not links_asked:
+                    links_asked = True
+                    live_links = _live_out_links(client)
+                if not _hold_reaches_linked(row, named, live_links):
+                    continue
             fields: dict = {
                 "id": item_id,
                 "blocker": "",
                 "evidence": [{
                     "kind": "note",
-                    "detail": f"blocker cleared: {', '.join(keys)} done",
+                    "detail": (
+                        f"blocker cleared: {', '.join(keys)} landed"
+                        if is_hold else f"blocker cleared: {', '.join(keys)} done"
+                    ),
                 }],
             }
             if str(row.get("status") or status) == "blocked":
@@ -2201,6 +2306,112 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 detail=f"{item_id}: blocker cleared, {', '.join(keys)} done",
             )
     return cleared
+
+
+def cross_project_wait_text(keys: list[str]) -> str:
+    """The blocker sentence that names the other project's items."""
+    return f"waiting on {', '.join(keys)} {CROSS_PROJECT_WAIT}"
+
+
+def _wait_mark_writable(text: str) -> bool:
+    """An empty blocker, this mark, or a dependency hold. Not a person's words."""
+    current = (text or "").strip()
+    if not current or CROSS_PROJECT_WAIT in current:
+        return True
+    if _DEPENDENCY_HOLD in current and not _PERSON_OR_DECISION.search(current):
+        return True
+    return False
+
+
+def sync_cross_project_waits(
+    client: Graphban, *, prd: str | None = None,
+) -> tuple[list[str], list[str]] | None:
+    """Write or clear the cross-project wait mark from each item's brief.
+
+    Returns `(sentences, other_open_ids)`, or None when the briefs were not
+    read. None is not an empty wait list: a brief with no `cross_project_waits`
+    field is a server that does not say, and that must not clear a mark or
+    report the drain as waiting. A person's blocker is left in place; the
+    sentence is still returned so the drain can name the wait.
+
+    `other_open_ids` are next, backlog, blocked, and in-progress items that are
+    not this wait and not parked on a person. Empty means the open build work
+    this pass saw is the wait, or there was none.
+    """
+    allowed = getattr(client, "allowed", ())
+    if ("update_item" not in allowed or "search_items" not in allowed
+            or "get_item_details" not in allowed):
+        return None
+    sentences: list[str] = []
+    other: list[str] = []
+    writes: list[dict] = []
+    seen: set[str] = set()
+    for status in ("next", "backlog", "blocked", "in_progress"):
+        try:
+            rows = _search_status(client, status, prd=prd)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item_id = str(row.get("id") or "")
+            if not item_id or item_id in seen or not _in_prd(row, prd):
+                continue
+            seen.add(item_id)
+            if status == "in_progress":
+                other.append(item_id)
+                continue
+            try:
+                details = client.call("get_item_details", id=item_id) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                return None
+            if not isinstance(details, dict):
+                return None
+            brief = details.get("brief")
+            if not isinstance(brief, dict) or "cross_project_waits" not in brief:
+                return None
+            waits = brief.get("cross_project_waits")
+            if not isinstance(waits, list):
+                return None
+            keys = [str(key) for key in waits if str(key).strip()]
+            if "blocker" in row:
+                blocker = str(row.get("blocker") or "")
+            else:
+                blocker = str(details.get("blocker") or "")
+            if keys:
+                sentences.append(f"{item_id} waiting on {', '.join(keys)}")
+                text = cross_project_wait_text(keys)
+                if _wait_mark_writable(blocker) and blocker.strip() != text:
+                    fields: dict = {
+                        "id": item_id,
+                        "blocker": text,
+                        "evidence": [{
+                            "kind": "note",
+                            "detail": f"waiting on {', '.join(keys)} in a linked project",
+                        }],
+                    }
+                    writes.append(fields)
+                elif not _parked_on_person(row) and not _wait_mark_writable(blocker):
+                    # Someone else's blocker already keeps it out of the drain.
+                    # It is still open work that is not only this wait.
+                    other.append(item_id)
+            elif CROSS_PROJECT_WAIT in blocker:
+                fields = {
+                    "id": item_id,
+                    "blocker": "",
+                    "evidence": [{
+                        "kind": "note",
+                        "detail": f"cross-project wait cleared on {item_id}",
+                    }],
+                }
+                if str(row.get("status") or status) == "blocked":
+                    fields["status"] = "next"
+                writes.append(fields)
+            elif not _parked_on_person(row) and str(row.get("status") or status) != "done":
+                other.append(item_id)
+    for fields in writes:
+        client.call("update_item", **fields)
+    return sentences, other
 
 
 def watch_tick(
@@ -4415,6 +4626,23 @@ def commit_on_default(repo: Path, commit: str, base: str) -> bool | None:
     return answer
 
 
+def _recorded_pr_for_branch(item: dict, branch: str) -> str:
+    """The PR url the item records for `branch` — its `pr` field, or a `url` receipt whose
+    detail names that branch — or "" (GRPH-2588)."""
+    pr = item.get("pr")
+    if isinstance(pr, str) and "/pull/" in pr:
+        return pr.strip()
+    found = ""
+    for e in item.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") != "url":
+            continue
+        url = str(e.get("url") or "").strip()
+        if ("/pull/" in url and branch
+                and propose_mod._receipt_branch(str(e.get("detail") or "")) == branch):
+            found = url
+    return found
+
+
 def _should_leave_done(got: "propose_mod.Merged") -> bool:
     """A terminal miss that must not remain `done` (GRPH-1348).
 
@@ -4839,6 +5067,10 @@ class Merger:
             # IS the branch.
             branch=str(item.get("branch") or ""),
         )
+        if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
+            # GRPH-2588: one drain notice naming the missing credential, not only a
+            # per-item reason. The item is left alone: nothing is reopened or rebuilt.
+            self._notice_gh_unauthenticated(got.reason)
         # GRPH-2598. The call. A `gh` failure is not "no PR": do not propose, and
         # do not take the item out of done. `skipped` false keeps it due. `_say`
         # emits the ordinary merge failure; nothing else is written on the item.
@@ -4850,6 +5082,8 @@ class Merger:
             # stays watched for the next tick. One that cannot be opened is terminal; the
             # caller takes the item out of done (GRPH-1348).
             got = self._propose_unproposed(item_id, item, got)
+            if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
+                self._notice_gh_unauthenticated(got.reason)
         got = propose_mod.close_after_merge(self.repo, got)
         if got.ok and got.commit:
             got = self._require_on_default(got)
@@ -4862,6 +5096,16 @@ class Merger:
         elif _should_leave_done(got):
             self._leave_done(wave, item_id, got)
         return got
+
+    def _notice_gh_unauthenticated(self, reason: str) -> None:
+        """Say ONCE per run that gh holds no credential (GRPH-2588). Repeating it for every
+        item on every tick would bury it; saying it only in per-item reasons hid it."""
+        if getattr(self, "_gh_auth_noticed", False):
+            return
+        self._gh_auth_noticed = True
+        observe.emit("wait", item="", kind="gh_unauthenticated",
+                     detail=f"the merge pass cannot ask GitHub: {reason}. Signed-off items "
+                            f"stay done and nothing is rebuilt; {propose_mod.GH_AUTH_FIX}")
 
     def _propose_unproposed(self, item_id: str, item: dict,
                             got: "propose_mod.Merged") -> "propose_mod.Merged":
@@ -4896,6 +5140,19 @@ class Merger:
                                    head=_branch_head(self.repo, branch) or "",
                                    items=[item_id])
         if not prop.url:
+            if (prop.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
+                # GRPH-2588: gh could not be asked, which says nothing about this branch.
+                # Held, not "done without a PR": the item stays `done` and stays watched.
+                return propose_mod.Merged(item=item_id, selector=got.selector,
+                                          reason=prop.reason)
+            recorded = _recorded_pr_for_branch(item, branch)
+            if recorded:
+                # GRPH-2588: the item records a PR for this very branch. A lookup and a
+                # create that both failed are gh failing, not proof there is no PR.
+                return propose_mod.Merged(
+                    item=item_id, selector=got.selector,
+                    reason=f"held: {item_id} records {recorded} for {branch}, but gh could "
+                           f"not view it or open one ({prop.reason or 'no reason given'})")
             return stuck(prop.reason or "gh opened no PR")
         try:
             self.client.post_observation(item_id=item_id, kind="pr_opened",
