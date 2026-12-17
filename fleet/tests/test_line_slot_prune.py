@@ -320,7 +320,11 @@ def test_the_drain_prunes_at_the_start_of_each_cycle():
 
     src = inspect.getsource(until_mod)
     loop = src.index("    prune_state: dict = {}\n    while True:")
-    call = src.index("_prune_wave_slots(wave, repo, wave_name, base, prune_state)", loop)
+    call = src.index(
+        "_prune_wave_slots(\n"
+        "            wave, repo, wave_name, base, prune_state,\n"
+        "            leases=drain.leases if drain is not None else None)",
+        loop)
     assert call < src.index("watch_tick(wave, children", loop)
 
 

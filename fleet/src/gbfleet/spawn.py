@@ -714,8 +714,14 @@ def await_registration(
     window: float = REGISTRATION_WINDOW,
     poll: float = 1.0,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
     """Block until the child appears on the roster, or kill it and say which adapter.
+
+    `clock` is read for the deadline check only, on the same scale as `child.started_at`
+    (monotonic). Injected so a test can advance time by its polls rather than by the wall
+    clock (GRPH-2586): a loaded runner descheduled for longer than a short window used to
+    give up before the first poll.
 
     **Matched on the worktree, then on which row can be this child.** The worktree is
     what the child reports and what this supervisor created. It is not unique across
@@ -819,7 +825,7 @@ def await_registration(
         if (agent := matched()) is not None:
             return agent
 
-        if time.monotonic() >= deadline:
+        if clock() >= deadline:
             stop(child, Reason.NEVER_REGISTERED)
             raise NeverRegistered(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "

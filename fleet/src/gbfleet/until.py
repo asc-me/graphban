@@ -1669,7 +1669,11 @@ def _loop(
             cycle_owner = sched.CycleOwners(drain.scopes)
         # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
         # only branches that are still live.
-        _prune_wave_slots(wave, repo, wave_name, base, prune_state)
+        # GRPH-2597. The cycle's record read, whole: every live lease's branch, including
+        # hosts serving a scope this run does not seat. A run with no record passes none.
+        _prune_wave_slots(
+            wave, repo, wave_name, base, prune_state,
+            leases=drain.leases if drain is not None else None)
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.
         # Touching here is what keeps a long drain from being read as that.
