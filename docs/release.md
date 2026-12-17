@@ -279,10 +279,12 @@ python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
    recorded (`POST /api/fleet/drain-cycle`) with the fleet, box and CLI versions
    it ran and whether that pass stalled. "Our Beta hosts" are not a separate
    list: they are the hosts that served drain cycles for the project this
-   release is cut for, on a box whose channel is `beta`. The host reports that
-   channel from `GRAPHBAN_RELEASE_CHANNEL` (`beta` or `stable`; anything else,
-   including unset, is stored empty and is not Beta). The cycle has to be of
-   this exact cut — the box CalVer, or the fleet or CLI pre-release `X.Y.Zrc1`.
+   release is cut for, on a box whose channel is `beta`. The host reads that
+   channel from the same `initialize` serverInfo as the box version
+   (`release_channel`, the Updates page choice: `beta` or `stable`). Anything
+   else, including a missing field, is stored empty and is not Beta. The cycle
+   has to be of this exact cut — the box CalVer, or the fleet or CLI
+   pre-release `X.Y.Zrc1`.
    A stalled cycle is not clean. The cycle record's `stalled` flag is the
    no-progress record's `stall` key, so a pass that has been counted as
    no-progress, and has not stalled yet, is recorded as clean. A clean cycle

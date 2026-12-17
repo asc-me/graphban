@@ -11,7 +11,9 @@ from gbfleet.drain_cycle import note_finished_cycle
 
 class _Client:
     def __init__(self, *, info=None, fail=False):
-        self.info = {"version": "2026.12.49"} if info is None else info
+        self.info = (
+            {"version": "2026.12.49", "release_channel": "beta"} if info is None else info
+        )
         self.fail = fail
         self.posts: list[dict] = []
 
@@ -28,7 +30,7 @@ class _Client:
 
 
 def test_a_clean_cycle_posts_stalled_false_and_the_channel(monkeypatch):
-    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "Beta")
+    monkeypatch.delenv("GRAPHBAN_RELEASE_CHANNEL", raising=False)
     client = _Client()
     got = note_finished_cycle(client, drain="main", stalled=False, agent_id="GRPH-A1")
     assert got is not None and got["stalled"] is False
@@ -41,18 +43,22 @@ def test_a_clean_cycle_posts_stalled_false_and_the_channel(monkeypatch):
     assert "fleet_version" in post
 
 
-def test_an_unset_or_unknown_channel_is_stored_empty_which_is_not_beta(monkeypatch):
-    monkeypatch.delenv("GRAPHBAN_RELEASE_CHANNEL", raising=False)
-    client = _Client()
-    note_finished_cycle(client, drain="main", stalled=True, agent_id="GRPH-A1")
-    assert client.posts[0]["channel"] == ""
-    assert client.posts[0]["stalled"] is True
-    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "canary")
-    note_finished_cycle(client, drain="main", stalled=False, agent_id="GRPH-A1")
-    assert client.posts[1]["channel"] == ""
-    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "stable")
-    note_finished_cycle(client, drain="main", stalled=False, agent_id="GRPH-A1")
-    assert client.posts[2]["channel"] == "stable"
+def test_an_unknown_or_missing_channel_is_recorded_empty(monkeypatch):
+    """A box that did not say Beta is not a Beta host. The env var is not the channel."""
+    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "beta")
+    missing = _Client(info={"version": "2026.12.49"})
+    note_finished_cycle(missing, drain="main", stalled=True, agent_id="GRPH-A1")
+    assert missing.posts[0]["channel"] == ""
+    assert missing.posts[0]["stalled"] is True
+    unknown = _Client(info={"version": "2026.12.49", "release_channel": "canary"})
+    note_finished_cycle(unknown, drain="main", stalled=False, agent_id="GRPH-A1")
+    assert unknown.posts[0]["channel"] == ""
+    unpublished = _Client(info={"version": "2026.12.49", "release_channel": "unknown"})
+    note_finished_cycle(unpublished, drain="main", stalled=False, agent_id="GRPH-A1")
+    assert unpublished.posts[0]["channel"] == ""
+    stable = _Client(info={"version": "2026.12.49", "release_channel": "stable"})
+    note_finished_cycle(stable, drain="main", stalled=False, agent_id="GRPH-A1")
+    assert stable.posts[0]["channel"] == "stable"
 
 
 def test_a_stall_that_is_not_a_bool_is_not_recorded():
@@ -62,16 +68,15 @@ def test_a_stall_that_is_not_a_bool_is_not_recorded():
     assert client.posts == []
 
 
-def test_a_post_that_does_not_land_returns_none(monkeypatch):
-    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "beta")
+def test_a_post_that_does_not_land_returns_none():
     assert note_finished_cycle(_Client(fail=True), drain="main", stalled=False,
                                agent_id="GRPH-A1") is None
 
 
-def test_an_unread_box_version_is_empty_and_the_cycle_still_lands(monkeypatch):
-    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "beta")
+def test_an_unread_box_version_is_empty_and_the_cycle_still_lands():
     client = _Client(info="boom")
     got = note_finished_cycle(client, drain="main", stalled=False, agent_id="GRPH-A1")
     assert got is not None
     assert client.posts[0]["box_version"] == ""
+    assert client.posts[0]["channel"] == ""
     assert client.posts[0]["stalled"] is False

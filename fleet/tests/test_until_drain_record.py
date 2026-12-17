@@ -202,7 +202,10 @@ def _drain_clients(workspace: Path, board: Board, **kw):
             if body.get("method") == "initialize":
                 return httpx.Response(200, json={
                     "jsonrpc": "2.0", "id": body.get("id"),
-                    "result": {"serverInfo": {"name": "graphban", "version": RELEASED_WITH}},
+                    "result": {"serverInfo": {
+                        "name": "graphban", "version": RELEASED_WITH,
+                        "release_channel": "beta",
+                    }},
                 })
             if body.get("method") != "tools/call":
                 return inner(request)
@@ -480,7 +483,7 @@ def test_an_idle_drain_records_each_finished_cycle(git_repo, tmp_path, scripts, 
     """The pass that just ended is posted. Dropping `note_finished_cycle` in `_count`
     leaves `cycle_posts` empty, and hardcoding `stalled=False` would still pass this
     idle run — the route test is what catches a hardcoded stall."""
-    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "beta")
+    monkeypatch.delenv("GRAPHBAN_RELEASE_CHANNEL", raising=False)
     board = Board(Ledger([]), {"GRPH-1": {"prd_id": P1}})
     result = _go(git_repo, tmp_path, scripts, state, board)
     assert result.as_json()["reason"] == "idle"
