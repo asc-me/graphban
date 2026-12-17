@@ -74,7 +74,8 @@ from .supervisor import (
 from .until_record import (
     _OPEN_STATUSES, _CONFIG_CODES, ConfigError, read_drain, DrainView, SCOPE_CHECK_SECONDS,
     ScopeWatch, _scope_notice, drain_scope_pass, _drain_capacity, ensure_scope_record,
-    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, _SERVICE_NAME_ENV,
+    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, foreign_record,
+    _SERVICE_NAME_ENV,
     _SERVICE_EVERY_ENV, service_drain, _merge_pending, _prd_open_items, PERSON_WAIT_TAGS,
     _missing_for_build,
     _Repeats, _HEARTBEAT, _prd_arg_refused, _held_on_server, _prd_status, _open_in_prd,
@@ -439,6 +440,8 @@ def run(
             report.drain_reads = view.reads
             report.scopes_left = list(view.watch.left)
             report.drain_spend = view.spend.summary()
+            if view.joined_phrase:
+                report.joined = view.joined_phrase
         # GRPH-2612. Every exit of run() comes through here. Freeze the snapshot so a
         # later recorder change does not rewrite a summary that already printed.
         if report.reservation_waits is None:
@@ -518,13 +521,30 @@ def run(
             # GRPH-1697. From `get_context.maintenance_line`, never `get_prd`.
             line = resolve_line(planner, line)
             observe.emit("line", detail=line)
+        # GRPH-2594. A `--prd` / `--line` unit whose scope is already in another record
+        # joins that record for this run: no one-scope record of its own, seating limited
+        # to the scope the unit was installed for. A read that cannot tell (no drains, a
+        # failure) stays the one-scope run. Checked after the flag refusals above, so a
+        # `--drain` run never reaches it and a `--prd` run is not refused for having both.
+        if view is None and (prd or line is not None) and not pool:
+            found = foreign_record(planner, scope=prd or line,
+                                   own=os.environ.get(_SERVICE_NAME_ENV, ""))
+            if found:
+                scope_key = prd or line
+                view = DrainView(ref=found, joined=True, seat_only=frozenset({scope_key}),
+                                 joined_phrase=f"joined {found}")
+                observe.emit("joined", detail=view.joined_phrase)
         if view is not None:
             # GRPH-2395. The first read, before the lock: a drain this project does not have
             # is a config refusal (raised inside), and a record that cannot be read is said
             # as that. Neither is a drain with no scopes, which would exit `idle`.
+            # GRPH-2594. A join that cannot read the record seats nothing. An explicit
+            # `--drain` stays `server_error`; a join exits `server_unreachable` (or
+            # `config` when the record is gone, which `refresh` raises).
             view.refresh(planner)
             if view.error:
-                raise CapError("server_error",
+                reason = "server_unreachable" if view.joined else "server_error"
+                raise CapError(reason,
                                f"the drain record {view.ref!r} could not be read: {view.error}")
             observe.emit("drain", detail=view.sentence())
             # GRPH-2400. A drain already at its shared cap starts nothing: said here, before
@@ -1298,7 +1318,11 @@ def _loop(
     # remote-tracking ref is only as fresh as the last fetch, so skipping this would measure
     # every dependency as already merged — the same absence-reads-as-clean failure the stale
     # check in `supervisor` exists to avoid, on the check built to stop it.
-    if prd:
+    # A joined host reads the divvy unscoped and seats only its scope, the same way a
+    # `--drain` host does (GRPH-2396, GRPH-2594). The probe below sends `prd_id`, which
+    # that read must not. A one-scope `--prd` still probes: without it a server that
+    # ignores the argument would drain the whole project.
+    if prd and drain is None:
         check_scope_is_honoured(planner, prd)
     # GRPH-988: a wave that builds nothing must be able to mint seats that cannot claim.
     if limits.max_workers <= 0:
@@ -1357,10 +1381,25 @@ def _loop(
     seated_under: dict[str, str] = {}
 
     def _split(found: list[dict]) -> tuple[list[dict], list[dict]]:
-        return drain.split(found) if drain is not None else _split_by_prd(found, prd, line)
+        if drain is None:
+            return _split_by_prd(found, prd, line)
+        inside, outside = drain.split(found)
+        # GRPH-2594. Review seats are seating. A joined host staffs only its scope;
+        # the record's other review rows stay outside it.
+        if not drain.seat_only:
+            return inside, outside
+        kept, rest = [], []
+        for row in inside:
+            key = str(row.get("line_id") or row.get("prd_id") or "")
+            (kept if key in drain.seat_only else rest).append(row)
+        return kept, [*outside, *rest]
 
     def _widened(beyond: list[dict]) -> list[dict]:
-        return drain.widen(beyond) if drain is not None else _widen(beyond, prd, line)
+        extra = drain.widen(beyond) if drain is not None else _widen(beyond, prd, line)
+        if drain is not None and drain.seat_only:
+            extra = [r for r in extra
+                     if str(r.get("line_id") or r.get("prd_id") or "") in drain.seat_only]
+        return extra
 
     def _drain_args(live_now: list) -> dict:
         """What the scheduler needs from this cycle (GRPH-2396); empty for a one-scope run."""
@@ -1376,7 +1415,13 @@ def _loop(
         leased = host_leases.foreign(drain.leases) if host_leases is not None else None
         # GRPH-2400. This cycle's spend verdict, from the same read as the scopes: a scope
         # at its own ceiling is not seated, and after a failed read nothing is.
-        return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
+        # GRPH-2594. A joined host's pool is the record's pool cut down to its scope.
+        # The owner map and the record stay whole; only what is handed to the scheduler
+        # is cut, so dropping this filter seats the record's other scopes.
+        scopes = list(drain.scopes)
+        if drain.seat_only:
+            scopes = [s for s in scopes if s.key in drain.seat_only]
+        return {"scopes": scopes, "ours": ours, "live_scopes": seats,
                 "capacity": cap.seats, "owner": cycle_owner,
                 "spend": drain.spend.verdict(), "leased": leased}
 
@@ -1424,7 +1469,8 @@ def _loop(
     host_leases = (heartbeat_mod.DrainLeases(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
-        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR)
+        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR,
+        scopes=sorted(drain.seat_only) if drain.seat_only else None)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to
         # lease from; every real `Graphban` has the method, so a real drain never skips it.
         if drain is not None and callable(getattr(planner, "post_cluster_lease", None))

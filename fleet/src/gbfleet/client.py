@@ -605,13 +605,19 @@ class Graphban:
     def post_cluster_lease(self, *, agent_id: str, drain: str, items: list[str],
                            host: str = "", takeover: bool = False, release: bool = False,
                            hold: bool = False, reason: str = "",
+                           scopes: list[str] | None = None,
                            timeout: float = 10.0) -> dict:
         """Lease a cluster of this host's drain whole, take a lapsed one, hold one for a
         person, or give one back (GRPH-2411). `granted` in the reply is whether this host may
-        seat it. Raises ObservationRefused when it did not land — an unread lease is not held."""
+        seat it. Raises ObservationRefused when it did not land — an unread lease is not held.
+
+        `scopes` (GRPH-2594) limits this ask to those scope keys. Omitted seats any scope
+        the host's declaration allows."""
         payload = {"agent_id": agent_id, "drain": drain, "items": list(items), "host": host,
                    "takeover": takeover, "release": release, "hold": hold, "reason": reason,
                    "project_id": self.project_id or None}
+        if scopes:
+            payload["scopes"] = list(scopes)
         got = self._post(CLUSTER_LEASE_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{CLUSTER_LEASE_PATH}: empty reply")
@@ -621,6 +627,7 @@ class Graphban:
                         capacity: int | None, adapters: list[str], seats: int,
                         keep: list[dict], host_id: str | None = None,
                         host_proof: str | None = None,
+                        scopes: list[str] | None = None,
                         reservation_waits: dict | None = None,
                         timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
@@ -628,6 +635,8 @@ class Graphban:
         `host_id` (GRPH-2596) is the id this machine saved. None is an older caller and is
         not sent. `host_proof` is the secret the last accepted declaration returned; a
         restart sends it so the saved id is kept. None is not sent.
+        `scopes` (GRPH-2594) is the scope keys this host may seat, replaced every cycle.
+        Omitted seats the whole record.
         `reservation_waits` is this host's measurement (GRPH-2612). Omitted when this process
         has not looked, so an older post does not wipe a summary already stored.
         Raises ObservationRefused when it did not land."""
@@ -636,6 +645,8 @@ class Graphban:
                    "host_id": host_id, "project_id": self.project_id or None}
         if host_proof:
             payload["host_proof"] = host_proof
+        if scopes:
+            payload["scopes"] = list(scopes)
         if reservation_waits is not None:
             payload["reservation_waits"] = reservation_waits
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
