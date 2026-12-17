@@ -40,6 +40,9 @@ LOCAL_TOOLS = {
     # Same deployment, both directions of the record (GRPH-2576). Proxying would
     # remove or list the cloud's links, which are not this box's.
     "remove_project_link", "list_project_links",
+    # The contract is a document on that same local link (GRPH-2580). Proxying
+    # would write or read it on the cloud, against a link that is not this box's.
+    "put_contract", "get_contract",
     # Both names, because the proxy decides local-vs-remote BEFORE the dispatcher
     # normalizes aliases — a retired name must not start proxying to the cloud (AL-262).
     "report_graphban_issue", "report_agentledger_issue",

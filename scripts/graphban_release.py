@@ -19,11 +19,14 @@ and `stamp` does not touch fleet: that package has its own version and its own c
 `fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
-package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds are
-read from the Graphban server gban already uses — `GRAPHBAN_URL` or `url` in
-`~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
-`~/.graphban/supervisor.json`. Unreadable kinds still publish; the command
-says it could not classify features, and why.
+package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
+the items-done rule read the ledger over MCP `get_item_details` (`POST /api/mcp` with
+`X-API-Key`), not `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key
+is refused there (GRPH-2603). The server is the one gban already uses: `GRAPHBAN_URL` or `url`
+in `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
+`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable kinds still publish; the command
+says it could not classify features, and why. A refused key on the items-done rule does not
+publish, and the message says the key was refused.
 """
 from __future__ import annotations
 
@@ -39,7 +42,6 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 CALVER_RE = re.compile(r"^(\d{4})\.(\d{2})\.(\d+)$")
@@ -460,6 +462,15 @@ def no_key_reason() -> str:
     return f"no API key to read items with: GRAPHBAN_API_KEY is not set, and {stored}"
 
 
+class KeyRefused(KindsUnreadable):
+    """The agent key was refused (HTTP 401). The message says the key was refused.
+
+    A subclass so a caller that only knows the ledger was unreadable still catches it, and
+    the items-done rule can say this is not an unread ledger. The key is `GRAPHBAN_API_KEY`
+    or the project key `gban setup` stored; a refusal of either is this, not a missing key.
+    """
+
+
 def server_config() -> tuple[str, str]:
     """(url, key) as gban resolves them: environment first, then `~/.graphban/`.
 
@@ -473,62 +484,49 @@ def server_config() -> tuple[str, str]:
     return url.strip().rstrip("/"), key
 
 
-def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
-    """{item_id: kind} from `GET /api/items/{id}`. Raises KindsUnreadable, never guesses.
-
-    An item the server does not have (404) is recorded as no kind: the ledger answered. Any
-    other failure means the server did not answer, and is the caller's to report.
-    """
+def _require_server(config) -> None:
+    """Raise KindsUnreadable when url or key is missing. The messages are the rule's."""
     url, key = config()
-    if not url:
+    if not (url or "").strip():
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
-    if not key:
+    if not (key or "").strip():
         raise KindsUnreadable(no_key_reason())
-    base = url[:-4] if url.endswith("/api") else url
+
+
+def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
+    """{item_id: kind} from MCP `get_item_details`. Raises KindsUnreadable, never guesses.
+
+    `GET /api/items/{id}` accepts only a user JWT, so an agent key (`GRAPHBAN_API_KEY`, or
+    the project key `gban setup` stored) is refused there. This read posts to `/api/mcp`
+    with `X-API-Key`, which accepts that key (GRPH-2603). An item the server does not have
+    (`not_found`) is recorded as no kind: the ledger answered. Any other failure means the
+    server did not answer. HTTP 401 raises KeyRefused.
+    """
+    _require_server(config)
     kinds: dict[str, str] = {}
     for item in ids:
-        req = urllib.request.Request(f"{base}/api/items/{urllib.parse.quote(item)}",
-                                     headers={"X-API-Key": key, "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                body = json.loads(r.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                kinds[item] = ""
-                continue
-            raise KindsUnreadable(f"{base} answered {e.code} for {item}") from e
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise KindsUnreadable(f"{base} unreachable for {item}: {e}") from e
+        body = _mcp_call("get_item_details", {"id": item}, config=config,
+                         timeout=timeout, missing="absent")
         kinds[item] = str(body.get("kind") or "") if isinstance(body, dict) else ""
     return kinds
 
 
 def server_item_states(ids: list[str], *, config=server_config,
                        timeout: float = 10) -> dict[str, tuple[str, bool]]:
-    """{item_id: (status, partial)} from `GET /api/items/{id}`. Raises KindsUnreadable.
+    """{item_id: (status, partial)} from MCP `get_item_details`. Raises KindsUnreadable.
 
-    `partial` is the ledger's mark: the item carries a `partial` tag. An item the server
-    does not have (404) is absent from the result; the caller decides what that means.
+    Same credential as `server_kinds` (`GRAPHBAN_API_KEY`, else the project key `gban setup`
+    stored) on `POST /api/mcp`, not `GET /api/items/{id}` (GRPH-2603). `partial` is the
+    ledger's mark: the item carries a `partial` tag (or a `partial` boolean). An item the
+    server does not have (`not_found`) is absent from the result; the caller decides what
+    that means. HTTP 401 raises KeyRefused — the key was refused, which is not an unread
+    ledger.
     """
-    url, key = config()
-    if not url:
-        raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
-    if not key:
-        raise KindsUnreadable(no_key_reason())
-    base = url[:-4] if url.endswith("/api") else url
+    _require_server(config)
     states: dict[str, tuple[str, bool]] = {}
     for item in ids:
-        req = urllib.request.Request(f"{base}/api/items/{urllib.parse.quote(item)}",
-                                     headers={"X-API-Key": key, "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                body = json.loads(r.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                continue  # absent from the result; unfinished_items refuses on it
-            raise KindsUnreadable(f"{base} answered {e.code} for {item}") from e
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise KindsUnreadable(f"{base} unreachable for {item}: {e}") from e
+        body = _mcp_call("get_item_details", {"id": item}, config=config,
+                         timeout=timeout, missing="absent")
         if isinstance(body, dict):
             tags = [str(t).lower() for t in (body.get("tags") or [])]
             states[item] = (str(body.get("status") or ""),
@@ -1031,6 +1029,9 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     if rules[RULE_ITEMS_DONE]:
         try:
             bad = unfinished_items(repo, version, sha, git_run=run, items=items)
+        except KeyRefused as e:
+            # A revoked or invalid key is the key, not an unread ledger (GRPH-2603).
+            return _fail(f"rule {RULE_ITEMS_DONE}: {e} — not publishing")
         except KindsUnreadable as e:
             return _fail(f"rule {RULE_ITEMS_DONE}: the ledger could not be read ({e}) — "
                          "not publishing")
@@ -1728,7 +1729,13 @@ def check_releases(repo: pathlib.Path, *, now: float, kinds=server_kinds,
                      f"{hit['by']}, which lands fix {hit['fix']} ({what}); target {QUIET_DAYS}")
 
 
-def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30):
+def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30,
+              missing: str = "raise"):
+    """Call one MCP tool with the agent key. `missing="absent"` returns None on `not_found`.
+
+    HTTP 401 raises KeyRefused: the key was refused. Every other failure raises
+    KindsUnreadable. `GET /api/items/{id}` is not this call — that route rejects the key.
+    """
     url, key = config()
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
@@ -1745,9 +1752,17 @@ def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: floa
             got = json.loads(r.read() or b"{}")
         result = got["result"]
         if result.get("isError"):
-            raise KindsUnreadable(f"{tool} refused: {result['content'][0]['text'][:200]}")
+            text = str(result["content"][0]["text"])
+            structured = result.get("structuredContent")
+            err = structured.get("error") if isinstance(structured, dict) else None
+            code = err.get("code") if isinstance(err, dict) else None
+            if missing == "absent" and (code == "not_found" or text.startswith("not_found:")):
+                return None
+            raise KindsUnreadable(f"{tool} refused: {text[:200]}")
         return json.loads(result["content"][0]["text"])
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise KeyRefused(f"the key was refused ({base} answered 401 for {tool})") from e
         raise KindsUnreadable(f"{base} answered {e.code} for {tool}") from e
     except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
         raise KindsUnreadable(f"{base} did not answer {tool} readably: {e}") from e

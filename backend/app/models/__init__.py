@@ -896,6 +896,16 @@ class Item(Base):
     # because someone dismissed it. NULL means work started before this was recorded, and
     # no claim about which intent it targeted can honestly be made.
     baseline_at_claim: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The contract versions this item's work started against (GRPH-2580). Null
+    # means it did not start against a contract: a first version published later
+    # is not a change of something this item started on. A map of link id to
+    # {spec_id, version, content_hash}, written once and never overwritten.
+    contract_at_start: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # What the holder has acknowledged, per link id: the contract's content hash,
+    # or "" when the contract was gone and that absence was acknowledged. Null
+    # means nobody has acknowledged a contract change. A later version, a new
+    # hash, flags again.
+    contract_ack: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Fidelity (AL-68): `low` = specifiable in words now; `high` = needs a prototype
     # to answer (the grill → prototype → grill handoff). Routes prototype-first work.
     fidelity: Mapped[str] = mapped_column(String, default="low")  # low | high

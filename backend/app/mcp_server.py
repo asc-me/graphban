@@ -207,6 +207,38 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "put_contract",
+        "description": (
+            "Write the contract on a link. The owning side stores a new version; "
+            "the linking side files the change as an item there. The same text is "
+            "not a new version. Both ends; not planner-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "counterparty_project_id": {"type": "string"},
+                "body": {"type": "string"},
+                "link_id": {"type": "string"},
+            },
+            "required": ["counterparty_project_id", "body"],
+        },
+    },
+    {
+        "name": "get_contract",
+        "description": (
+            "Read the contract a link carries. Both ends get the same body. "
+            "No contract is attached false with a reason, never an empty body."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "counterparty_project_id": {"type": "string"},
+                "link_id": {"type": "string"},
+            },
+            "required": ["counterparty_project_id"],
+        },
+    },
+    {
         "name": "setup_project",
         "description": (
             "First-run bootstrap: returns an ordered, resumable checklist to take a fresh project "
@@ -1752,7 +1784,7 @@ _PROJECT_SCOPED = {
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
     "tier_savings", "add_to_drain", "remove_from_drain", "create_project_link",
-    "remove_project_link", "list_project_links",
+    "remove_project_link", "list_project_links", "put_contract", "get_contract",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1813,6 +1845,8 @@ _READ_ONLY = {
     "tier_savings",
     # GRPH-2576: a drain reads whether a link is open or gone. It writes nothing.
     "list_project_links",
+    # GRPH-2580: both ends read the contract. It writes nothing.
+    "get_contract",
 }
 
 _PAGE_META = {  # shared output shape for paged reads (#9)
@@ -1967,6 +2001,31 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
         "properties": {
             "results": {"type": "array", "items": {"type": "object"}},
         },
+    },
+    "put_contract": {
+        "type": "object",
+        "properties": {
+            "edited": {"type": "boolean"},
+            "reason": _STR,
+            "contract": {"type": ["object", "null"]},
+            "filed": {"type": ["object", "null"]},
+        },
+        "required": ["edited", "reason", "contract", "filed"],
+    },
+    "get_contract": {
+        "type": "object",
+        "properties": {
+            "attached": {"type": "boolean"},
+            "reason": _STR,
+            "id": _NULLABLE_STR,
+            "version": {"type": ["integer", "null"]},
+            "content_hash": _NULLABLE_STR,
+            "body": _NULLABLE_STR,
+            "project_id": _NULLABLE_STR,
+            "link_id": _NULLABLE_STR,
+        },
+        "required": ["attached", "reason", "id", "version", "content_hash", "body",
+                     "project_id", "link_id"],
     },
     "add_memory": _SHARD_SCHEMA,
     "publish_memory": {  # the VERDICT is the payload — the caller didn't decide this
@@ -3663,6 +3722,35 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if db.get(Project, pid) is None:
             raise errors.NotFound(f"project {pid!r} not found")
         return {"results": project_links_svc.list_touching(db, pid)}
+    if name == "put_contract":
+        result = project_links_svc.put_contract(
+            db, home_project_id=pid,
+            counterparty_project_id=args["counterparty_project_id"],
+            body=args.get("body") or "",
+            link_id=(args.get("link_id") or None),
+            agent_id=_agent_for_call(db, key, args, session_id),
+            key_id=key.id,
+        )
+        if result.get("audit"):
+            link_id = (result["contract"] or {}).get("link_id")
+            meta = {
+                "from_project_id": result.get("audit_from"),
+                "to_project_id": result.get("audit_to"),
+                "link_id": link_id,
+                "edited": result["edited"],
+                "filed_id": (result.get("filed") or {}).get("id"),
+            }
+            for project_id in (result.get("audit_from"), result.get("audit_to")):
+                if not project_id:
+                    continue
+                events_svc.record_key(
+                    db, key, action=result["audit_action"], target_type="project_link",
+                    target_id=link_id or "", project_id=project_id, meta=meta,
+                )
+        return {k: result[k] for k in ("edited", "reason", "contract", "filed")}
+    if name == "get_contract":
+        return project_links_svc.contract_between(
+            db, pid, args["counterparty_project_id"], args.get("link_id") or None)
     if name == "setup_project":
         return setup_svc.agent_view(db, pid)
     if name == "list_projects":
@@ -3780,7 +3868,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # a row that did not move — the same absence `reach` refuses (GRPH-832).
         _cross_project = bool(key.project_id) and _link_item.project_id != key.project_id
         if _cross_project:
-            _link_mode = authz.linked_item_write(key, _link_item, args)
+            _link_mode = authz.linked_item_write(db, key, _link_item, args)
             _withdrawing = _link_mode == "withdraw"
             _keep = {"id", "agent_id", "evidence"}
             if _link_mode in ("text", "withdraw"):
@@ -4138,6 +4226,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 )
             if ib.filed_from_project_id == key.project_id and not ib.filed_waiting_item_id:
                 ib.filed_waiting_item_id = ia.id
+        if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
+                and ia.project_id == key.project_id):
+            _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
+            if _dep_link is not None and _dep_link.removed_at is None:
+                authz.refuse_if_narrowed(db, _dep_link, "dependency")
         # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
         # like a cycle. What could not be checked is said, not left to read as clean.
         unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
