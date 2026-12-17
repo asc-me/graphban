@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +35,37 @@ CHANNELS = ("context", "skill", "doc")
 #: never derives or overrides it.
 RISKS = ("high", "standard")
 GITOPS_ALL_MODELS = gitops.GITOPS_MODELS
+
+def matches_shared(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """True when `path` is a shared file: exact, a `/` or `/**` prefix, or a glob.
+
+    `**/name` matches `name` at the repo root as well as any directory. `docs/**` matches
+    `docs` and everything under it. The fleet's `worktree.path_matches` is the same rule
+    for the merge-time regeneration; keep them together.
+    """
+    path = (path or "").strip().replace("\\", "/")
+    if not path:
+        return False
+    for raw in patterns or ():
+        pat = (raw or "").strip().replace("\\", "/")
+        if not pat:
+            continue
+        if path == pat or (pat.endswith("/") and path.startswith(pat)):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if prefix and (path == prefix or path.startswith(prefix + "/")):
+                return True
+            continue
+        if pat.startswith("**/"):
+            rest = pat[3:]
+            if rest and (path == rest or path.endswith("/" + rest)
+                         or fnmatch.fnmatchcase(path, rest)):
+                return True
+        if any(c in pat for c in "*?[") and fnmatch.fnmatchcase(path, pat):
+            return True
+    return False
+
 
 REPO_URL = "https://github.com/asc-me/graphban"
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -489,6 +521,7 @@ LIBRARY_RISK: dict[str, str] = {
     "build.found_bug": "standard",
     "build.test_scope": "standard",
     "build.generated_files": "standard",
+    "plan.shared_files": "standard",      # docs, generated files and lockfiles do not chain
     "plan.path_classes": "standard",
 }
 

@@ -60,6 +60,7 @@ INVARIANTS = {
 #: rule id -> primitive, for rules registered without a pack template (the built-in constants).
 _PRIMITIVE_OF = {
     T.EXCLUSIVE_AREAS_RULE: "exclusive_areas", T.GENERATED_FILES_RULE: "generated_files",
+    T.SHARED_FILES_RULE: "shared_files",
     T.DONE_PREDICATES_RULE: "done_predicates", T.PATH_CLASSES_RULE: "path_classes",
     T.TEST_SCOPE_RULE: "test_scope", T.FOUND_BUG_RULE: "found_bug",
     T.UNDECLARED_FILES_RULE: "undeclared_files", T.MEMORY_WRITE_MODE_RULE: "memory_write_mode",

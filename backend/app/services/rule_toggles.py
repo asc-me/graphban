@@ -122,6 +122,13 @@ EXCLUSIVE_AREAS_DEFAULT: tuple[str, ...] = ("backend/alembic/versions",)
 #: Graphban's own project carries that list as a project row (migration 0244).
 GENERATED_FILES_RULE = "build.generated_files"
 GENERATED_FILES_DEFAULT: list[str] = []
+#: GRPH-2610: paths that never put two items in one cluster. They stay declared touchpoints
+#: and still gate the PR. A project sets its own list; these are the defaults. Generated
+#: files from `build.generated_files` are unioned in by `shared_file_patterns`.
+SHARED_FILES_RULE = "plan.shared_files"
+SHARED_FILES_DEFAULT: tuple[str, ...] = (
+    "docs/**", "AGENTS.md", "README.md", "**/uv.lock", "**/pnpm-lock.yaml",
+)
 #: GRPH-1971: library rules whose pack-template params are this repository's own paths
 #: (`alembic/versions/`, `.agents/skills/`, ...). On another project such a default is not the
 #: project's value, so a rules import compares against nothing (`repo_path_default`).
@@ -450,6 +457,48 @@ def generated_files(db: Session, project_id: str | None) -> list[str]:
         return list(GENERATED_FILES_DEFAULT)
     paths = resolve(db, GENERATED_FILES_RULE, project_id)["params"]["value"].get("paths")
     return list(paths) if isinstance(paths, list) else list(GENERATED_FILES_DEFAULT)
+
+
+def shared_file_patterns(db: Session, project_id: str | None) -> tuple[str, ...]:
+    """Paths that never put two items in one cluster (GRPH-2610).
+
+    The project's `plan.shared_files` list when that rule is on, else the defaults. A box
+    whose pack does not carry the rule reads the defaults. While the rule is observing or
+    switched off, the list is empty — those files still chain, which is the behaviour the
+    rule replaces — and `build.generated_files` is still unioned in, because those paths
+    come from their own rule.
+    """
+    if SHARED_FILES_RULE not in LIBRARY:
+        base = list(SHARED_FILES_DEFAULT)
+    elif observing_since(db, SHARED_FILES_RULE, project_id):
+        base = []
+    else:
+        state = resolve(db, SHARED_FILES_RULE, project_id)
+        if not state["on"]["value"]:
+            base = []
+        else:
+            paths = (state["params"]["value"] or {}).get("paths")
+            base = (list(paths) if isinstance(paths, list)
+                    and all(isinstance(p, str) for p in paths)
+                    else list(SHARED_FILES_DEFAULT))
+    for path in generated_files(db, project_id):
+        if path not in base:
+            base.append(path)
+    return tuple(base)
+
+
+def shared_file_generator(db: Session, project_id: str | None) -> str:
+    """The command that rewrites generated files on merge or rebase, or "" when unset.
+
+    Empty is not a generator: the supervisor leaves a conflict for the child, as before.
+    """
+    if SHARED_FILES_RULE not in LIBRARY or observing_since(db, SHARED_FILES_RULE, project_id):
+        return ""
+    state = resolve(db, SHARED_FILES_RULE, project_id)
+    if not state["on"]["value"]:
+        return ""
+    gen = (state["params"]["value"] or {}).get("generator")
+    return gen.strip() if isinstance(gen, str) else ""
 
 
 def path_classes(db: Session | None, project_id: str | None) -> dict[str, list[str]]:

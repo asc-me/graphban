@@ -1,5 +1,5 @@
 {
-  "api_version": "1.13.0",
+  "api_version": "1.14.0",
   "primitives": [
     {
       "id": "done_predicates",
@@ -211,6 +211,26 @@
         }
       ],
       "stage": "Review"
+    },
+    {
+      "id": "shared_files",
+      "level": "checked",
+      "on_direction": "loosen",
+      "params": [
+        {
+          "comparator": null,
+          "name": "generator",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "comparator": "superset_loosens",
+          "name": "paths",
+          "required": false,
+          "type": "list"
+        }
+      ],
+      "stage": "Plan"
     },
     {
       "id": "sign_off_before_done",
