@@ -271,14 +271,18 @@ def test_a_push_that_did_not_happen_does_not_shrink(client, auth, db, outcome):
     assert db.get(Item, item.id).status == "in_progress"
 
 
-def test_a_released_migration_no_longer_blocks_and_a_rework_takes_it_back(client, auth, db):
+def test_a_released_migration_no_longer_blocks_and_a_rework_takes_it_back(
+        client, auth, db, monkeypatch):
     """The hard area is the claim `claim_cluster` actually refuses (GRPH-1389).
+
+    GRPH-2607: the migrations directory is not exclusive unless this test lists it.
 
     After the push missed the migration, the next item claims it. The first item still
     declares that path, so taking the reservation back is refused while the other item
     holds it — the same check, not a new lock. An ordinary file is not that refusal:
     the drain hold above is what the push releases.
     """
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     proj, _planner, agent, item = _seated(
         client, auth, db, "shrink-hard", [MIGRATION, "pkg/x.py"])
     nxt = _item(db, proj, "the other migration", [MIGRATION])

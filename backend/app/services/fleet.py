@@ -6089,10 +6089,13 @@ def describe_pairs(pairs: list[tuple[str, str]], *, cap: int = 3) -> str:
     return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
 
 
-#: Areas whose collisions git cannot see (GRPH-1389). Two new migrations both merge cleanly
-#: and leave two alembic heads, so a lease over these stays exclusive. Every other overlap
-#: is a SOFT lease: git reports a real conflict at merge time, so drains may overlap.
-HARD_AREAS: tuple[str, ...] = ("backend/alembic/versions",)
+#: Areas whose collisions git cannot see (GRPH-1389). Empty since GRPH-2607: two new
+#: migrations are renumbered onto the base head at merge (GRPH-2608), so the migrations
+#: directory is not exclusive during the build and two items that each add one are seated
+#: together. A project that still has a single-writer path lists it on `plan.exclusive_areas`.
+#: A box whose pack lacks that rule reads this tuple. Every other overlap is a SOFT lease:
+#: git reports a real conflict at merge time, so drains may overlap.
+HARD_AREAS: tuple[str, ...] = ()
 
 
 def is_hard_area(area: str, hard_areas: tuple[str, ...] | list[str] | None = None) -> bool:

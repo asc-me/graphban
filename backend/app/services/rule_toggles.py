@@ -112,9 +112,16 @@ UNDECLARED_FILES_MODES: dict[str, tuple[str, str]] = {
 }
 
 #: GRPH-1423: the paths whose leases are exclusive, because git cannot see two agents collide
-#: there (two new migrations merge cleanly and leave two heads). A project sets its own list.
+#: there. GRPH-2607: the platform default is empty. Migrations were the one default path
+#: (`backend/alembic/versions`) because two new files merge cleanly and leave two heads; the
+#: merger renumbers them (GRPH-2608), so two items may each add a migration at once. A project
+#: sets its own list for any path that must stay single-writer.
 EXCLUSIVE_AREAS_RULE = "plan.exclusive_areas"
-EXCLUSIVE_AREAS_DEFAULT: tuple[str, ...] = ("backend/alembic/versions",)
+EXCLUSIVE_AREAS_DEFAULT: tuple[str, ...] = ()
+#: The list `plan.exclusive_areas` shipped before GRPH-2607. A pack template that still
+#: carries exactly this is that retired default and reads as none. A project or org that
+#: set the path keeps it.
+RETIRED_EXCLUSIVE_DEFAULT: tuple[str, ...] = ("backend/alembic/versions",)
 
 #: GRPH-1424: generated files the supervisor's undeclared-file hold ignores. Only the
 #: supervisor honours it (level `checked`). GRPH-2086: the platform default is EMPTY — the list
@@ -198,6 +205,13 @@ def _default_params(rule: LibraryRule) -> dict:
     its template declares none, so the param is known and typed."""
     if rule.id == MEMORY_WRITE_MODE_RULE:
         return {"mode": MEMORY_WRITE_MODE_DEFAULT, **rule.default_params}
+    if rule.id == EXCLUSIVE_AREAS_RULE:
+        # GRPH-2607: the platform default no longer lists the migrations directory, even
+        # when the installed pack still ships that one path. Any other list is kept.
+        params = dict(rule.default_params)
+        if tuple(params.get("paths") or ()) == RETIRED_EXCLUSIVE_DEFAULT:
+            params["paths"] = []
+        return params
     if rule.id in REPO_PATH_DEFAULT_RULES:
         # GRPH-2086: the template's keys and types (so `_check_params` still knows them), none
         # of its values — those name Graphban's own repository, not the project's.

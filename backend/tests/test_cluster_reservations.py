@@ -62,7 +62,8 @@ def _reserve(db, areas, item_id, *, seconds=600):
     db.commit()
 
 
-def test_a_reserved_cluster_names_its_holder(client, auth, db):
+def test_a_reserved_cluster_names_its_holder(client, auth, db, monkeypatch):
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     held = _item(client, auth, "held work", ["backend/alembic/versions/a.py"])
     _reserve(db, ["backend/alembic/versions/a.py"], held)
 
@@ -73,7 +74,8 @@ def test_a_reserved_cluster_names_its_holder(client, auth, db):
     assert mine[0]["held_by"] == [_agent(db)]
 
 
-def test_it_says_when_the_earliest_frees(client, auth, db):
+def test_it_says_when_the_earliest_frees(client, auth, db, monkeypatch):
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     """"Wait" and "give up" are different instructions, and the supervisor cannot tell them
     apart without this."""
     held = _item(client, auth, "held work", ["backend/alembic/versions/b.py"])
