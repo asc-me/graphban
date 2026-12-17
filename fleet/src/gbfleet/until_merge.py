@@ -883,6 +883,10 @@ def _gone_branches(planner, rows: list[dict], repo: Path, base: str, seen: dict,
 
 
 def _note_pr_wait(logged: set, item: str, reason: str, *, head: str = "") -> None:
+    # GRPH-2559. `gh` with no credential ends its refusal on its own GH_TOKEN setup line,
+    # which says nothing about why a box whose deploy key just pushed cannot open a PR.
+    if wt_mod.gh_not_authenticated(reason):
+        reason = wt_mod.GH_NOT_LOGGED_IN
     key = ("review_waits_on_pr", item, head or (reason or "")[:200])
     if key in logged:
         return

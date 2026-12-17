@@ -209,6 +209,19 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-2576).",
          "enforced", _src("app/security/authz.py", "require_write_membership"), "code",
          risk="standard"),
+    Rule("project_links.reach", "plan",
+         "A project link lets the linking side read and file, not build",
+         "Through a live link, an agent holding the linking project may read the linked "
+         "project's items, PRDs and specs, file an item there, and add a dependency from "
+         "one of its own items. Until the linked project claims an item this project filed, "
+         "the linking project may edit its description, acceptance and touchpoints, withdraw "
+         "it, or add a note. Once that project claims it, or the item leaves backlog and next, "
+         "only a note. It never sets status, and an item it did not file stays refused. A "
+         "claim, review, sign-off or PRD edit is refused, naming the link and the tool. A "
+         "removed link refuses a read or a filing with the gone sentence; an update after "
+         "removal stays the scope sentence (GRPH-2577, GRPH-2578).",
+         "enforced", _src("app/security/authz.py", "through_link"), "code",
+         risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
          "Whether this box's secrets and signup are safe to expose is read only by its operator "
          "(hosted) or an owner of one of its projects (self-host); anyone else learns nothing.",

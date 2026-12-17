@@ -112,6 +112,26 @@ def test_get_prd_over_mcp_carries_the_opt_in(client, auth):
     assert _mcp_get_prd(client, key, pid)["watcher_opt_in"] is False
 
 
+def test_get_prd_over_mcp_names_who_set_the_opt_in(client, auth):
+    """`--include-unopted` keeps a person's off only when `get_prd` sends
+    `watcher_opt_in_source`. The fleet tests fake that key onto the reply, so they
+    stay green when the live tool omits it, and a missing key then reads as nobody
+    having set it. The key has to be present even when the value is null."""
+    r = client.post("/api/prds", json={"title": "P", "project_id": "core"}, headers=auth)
+    assert r.status_code in (200, 201), r.text
+    pid = r.json()["id"]
+    key = client.post("/api/api-keys", json={"name": "watcher-source"}, headers=auth).json()["plaintext"]
+
+    fresh = _mcp_get_prd(client, key, pid)
+    assert "watcher_opt_in_source" in fresh
+    assert fresh["watcher_opt_in_source"] is None
+
+    assert _put(client, auth, pid, False).status_code == 200
+    turned_off = _mcp_get_prd(client, key, pid)
+    assert turned_off["watcher_opt_in"] is False
+    assert turned_off["watcher_opt_in_source"] == "person"
+
+
 def test_merge_is_off_by_default_set_by_the_person_and_cleared_on_opt_out(client, auth, prd_id):
     def get():
         return client.get(f"/api/prds/{prd_id}", headers=auth).json()["watcher_merge"]

@@ -7,21 +7,25 @@ alone. A client that cannot write does not pretend it checked.
 import ast
 import inspect
 
+from gbfleet.client import ToolFailed
 from gbfleet.supervisor import (
-    Wave, blocker_left_alone, clear_stale_blockers, removed_link_status, watch_tick,
+    Wave, blocker_left_alone, clear_stale_blockers, removed_link_status,
+    sync_cross_project_waits, watch_tick,
 )
 from gbfleet.until import (
-    drain_link_status, note_removed_links, settle_removed_link,
+    cross_project_covers, cross_project_hold, drain_link_status,
+    note_cross_project_waits, note_removed_links, settle_removed_link,
 )
 from gbfleet.until_notices import Report
 
 
 class _Client:
-    def __init__(self, rows, details, *, allowed=None):
+    def __init__(self, rows, details, *, allowed=None, links=None):
         self.allowed = allowed or frozenset({
             "search_items", "update_item", "get_item_details"})
         self.rows = rows
         self.details = details
+        self.links = links
         self.updates = []
 
     def call(self, tool, **kwargs):
@@ -34,6 +38,10 @@ class _Client:
         if tool == "update_item":
             self.updates.append(kwargs)
             return {}
+        if tool == "list_project_links":
+            if self.links is None:
+                raise AssertionError(tool)
+            return self.links
         raise AssertionError(tool)
 
 
@@ -302,3 +310,245 @@ def test_the_drain_reads_links_after_each_tick():
         src = inspect.getsource(fn)
         assert "note_removed_links" in src
         assert src.index("watch_tick") < src.index("note_removed_links")
+
+
+_WITH_LINKS = frozenset({
+    "search_items", "update_item", "get_item_details", "list_project_links",
+})
+_LIVE = {"results": [{
+    "from_project_id": "alpha",
+    "to_project_id": "beta",
+    "filing": "open",
+    "direction": "out",
+}]}
+_HOLD = "waiting on GRPH-8 [gbfleet dependency hold]"
+_MARK = "waiting on GRPH-8 [gbfleet cross-project wait]"
+
+
+def _hold(dep, *, links, project="alpha", dep_project="beta"):
+    return _Client(
+        rows=[{
+            "id": "GRPH-9",
+            "status": "blocked",
+            "project_id": project,
+            "blocker": _HOLD,
+            "tags": [],
+        }],
+        details={"GRPH-8": {"id": "GRPH-8", "status": "done",
+                            "project_id": dep_project, **dep}},
+        allowed=_WITH_LINKS,
+        links=links,
+    )
+
+
+def test_a_linked_hold_stays_while_the_other_projects_pr_is_open():
+    client = _hold({"pr": {"url": _OPEN_PR}, "evidence": [_OPENED]}, links=_LIVE)
+    assert clear_stale_blockers(client) == []
+    assert client.updates == []
+
+
+def test_a_linked_hold_clears_on_the_first_pass_after_the_merge():
+    """The other project's commit is never in this repo. Landed is the receipt."""
+    client = _hold(
+        {"pr": _OPEN_PR, "evidence": [_OPENED, _MERGED]}, links=_LIVE)
+    assert clear_stale_blockers(client) == ["GRPH-9"]
+    assert client.updates[0]["status"] == "next"
+    assert client.updates[0]["blocker"] == ""
+    assert client.updates[0]["evidence"][0]["detail"] == "blocker cleared: GRPH-8 landed"
+
+
+def test_a_same_project_hold_stays_even_when_some_other_link_is_live():
+    client = _hold(
+        {"evidence": [_MERGED]}, links=_LIVE, dep_project="alpha")
+    assert clear_stale_blockers(client) == []
+    assert client.updates == []
+
+
+def test_a_gone_link_does_not_clear_a_landed_hold():
+    gone = {"results": [{
+        "from_project_id": "alpha", "to_project_id": "beta",
+        "filing": "the link from alpha to beta is gone", "direction": "out",
+    }]}
+    client = _hold({"evidence": [_MERGED]}, links=gone)
+    got = settle_removed_link(client, gone["results"])
+    assert got["cleared"] == []
+    assert client.updates == []
+    assert got["link_status"] == "the link is gone"
+
+
+def test_an_unread_link_list_does_not_clear_a_landed_hold():
+    """No `list_project_links` is not 'no links'. The hold stays."""
+    client = _Client(
+        rows=[{
+            "id": "GRPH-9", "status": "blocked", "project_id": "alpha",
+            "blocker": _HOLD, "tags": [],
+        }],
+        details={"GRPH-8": {
+            "status": "done", "project_id": "beta", "evidence": [_MERGED],
+        }},
+    )
+    assert clear_stale_blockers(client) == []
+    assert client.updates == []
+
+
+def test_the_cross_project_wait_mark_is_left_alone_by_the_clear():
+    assert blocker_left_alone(_MARK, [])
+    client = _Client(
+        rows=[{"id": "GRPH-9", "status": "blocked", "blocker": _MARK, "tags": []}],
+        details={"GRPH-8": {"status": "done"}},
+    )
+    assert clear_stale_blockers(client) == []
+
+
+def test_sync_writes_the_wait_and_names_the_other_item():
+    client = _Client(
+        rows=[{"id": "GRPH-9", "status": "next", "blocker": "", "tags": []}],
+        details={"GRPH-9": {"brief": {"cross_project_waits": ["GRPH-8"]}}},
+    )
+    sentences, other = sync_cross_project_waits(client)
+    assert sentences == ["GRPH-9 waiting on GRPH-8"]
+    assert other == []
+    assert client.updates[0]["blocker"] == _MARK
+    assert "GRPH-8" in client.updates[0]["evidence"][0]["detail"]
+
+
+def test_sync_replaces_a_dependency_hold_and_leaves_a_person_blocker():
+    held = _Client(
+        rows=[{"id": "GRPH-9", "status": "blocked", "blocker": _HOLD, "tags": []}],
+        details={"GRPH-9": {"brief": {"cross_project_waits": ["GRPH-8"]}}},
+    )
+    sentences, other = sync_cross_project_waits(held)
+    assert sentences == ["GRPH-9 waiting on GRPH-8"] and other == []
+    assert held.updates[0]["blocker"] == _MARK
+
+    person = _Client(
+        rows=[{"id": "GRPH-9", "status": "blocked", "blocker": "needs a person",
+               "tags": []}],
+        details={"GRPH-9": {"brief": {"cross_project_waits": ["GRPH-8"]}}},
+    )
+    sentences, other = sync_cross_project_waits(person)
+    assert sentences == ["GRPH-9 waiting on GRPH-8"] and other == []
+    assert person.updates == []
+
+
+def test_sync_clears_the_mark_when_the_brief_says_the_wait_is_over():
+    client = _Client(
+        rows=[{"id": "GRPH-9", "status": "blocked", "blocker": _MARK, "tags": []}],
+        details={"GRPH-9": {"brief": {"cross_project_waits": []}}},
+    )
+    sentences, other = sync_cross_project_waits(client)
+    assert sentences == [] and other == []
+    assert client.updates[0]["blocker"] == ""
+    assert client.updates[0]["status"] == "next"
+    assert client.updates[0]["evidence"][0]["detail"] == (
+        "cross-project wait cleared on GRPH-9")
+
+
+def test_a_brief_missing_the_field_writes_nothing():
+    """One old brief is unread, not 'no waits'. Writes queued earlier are dropped."""
+    client = _Client(
+        rows=[
+            {"id": "GRPH-9", "status": "next", "blocker": "", "tags": []},
+            {"id": "GRPH-7", "status": "next", "blocker": "", "tags": []},
+        ],
+        details={
+            "GRPH-9": {"brief": {"cross_project_waits": ["GRPH-8"]}},
+            "GRPH-7": {"id": "GRPH-7", "brief": {"lane": "backend"}},
+        },
+    )
+    assert sync_cross_project_waits(client) is None
+    assert client.updates == []
+
+
+def test_another_open_item_and_an_in_progress_item_are_not_only_a_wait():
+    client = _Client(
+        rows=[
+            {"id": "GRPH-9", "status": "blocked", "blocker": "", "tags": []},
+            {"id": "GRPH-7", "status": "next", "blocker": "", "tags": []},
+            {"id": "GRPH-3", "status": "in_progress", "tags": []},
+        ],
+        details={
+            "GRPH-9": {"brief": {"cross_project_waits": ["GRPH-8"]}},
+            "GRPH-7": {"brief": {"cross_project_waits": []}},
+        },
+    )
+    sentences, other = sync_cross_project_waits(client)
+    assert sentences == ["GRPH-9 waiting on GRPH-8"]
+    assert other == ["GRPH-7", "GRPH-3"]
+
+
+def test_an_empty_board_was_looked_at():
+    assert sync_cross_project_waits(_Client(rows=[], details={})) == ([], [])
+
+
+def test_sync_does_not_read_when_it_cannot_write():
+    client = _Client(rows=[{"id": "GRPH-9", "status": "next"}], details={},
+                     allowed=frozenset({"fleet_status"}))
+    assert sync_cross_project_waits(client) is None
+
+
+def test_the_report_names_the_wait_and_omits_it_when_unread():
+    unread = Wave()
+    assert "cross_project_waits" not in Report(
+        ok=True, reason="idle", exit=0, wave=unread).as_json()
+
+    client = _Client(
+        rows=[{"id": "GRPH-9", "status": "next", "blocker": _MARK, "tags": []}],
+        details={"GRPH-9": {"brief": {"cross_project_waits": ["GRPH-8"]}}},
+    )
+    looked = Wave()
+    note_cross_project_waits(looked, client)
+    assert looked.cross_project_waits == ["GRPH-9 waiting on GRPH-8"]
+    assert client.updates == []  # the mark already matches
+    assert Report(ok=True, reason="idle", exit=0, wave=looked).as_json()[
+        "cross_project_waits"] == ["GRPH-9 waiting on GRPH-8"]
+
+
+def test_a_failed_read_leaves_the_previous_wait():
+    class _Down:
+        allowed = frozenset({"search_items", "update_item", "get_item_details"})
+
+        def call(self, tool, **kwargs):
+            raise ToolFailed(tool, "error", "down")
+
+    wave = Wave()
+    wave.cross_project_waits = ["GRPH-9 waiting on GRPH-8"]
+    wave.cross_project_other = []
+    note_cross_project_waits(wave, _Down())
+    assert wave.cross_project_waits == ["GRPH-9 waiting on GRPH-8"]
+
+
+def test_a_hold_is_only_a_board_of_waits_and_a_cover_names_every_item():
+    wave = Wave()
+    assert cross_project_hold(wave) is False
+    wave.cross_project_waits = []
+    wave.cross_project_other = []
+    assert cross_project_hold(wave) is False
+    wave.cross_project_waits = ["GRPH-9 waiting on GRPH-8"]
+    assert cross_project_hold(wave) is True
+    wave.cross_project_other = ["GRPH-7"]
+    assert cross_project_hold(wave) is False
+    wave.cross_project_other = []
+    wave.delegate_refused = [{"id": "GRPH-9"}]
+    assert cross_project_hold(wave) is False
+
+    covered = Wave()
+    covered.cross_project_waits = ["GRPH-9 waiting on GRPH-8"]
+    assert cross_project_covers(covered, {"GRPH-9": "blocked"}) is True
+    assert cross_project_covers(covered, {"GRPH-9": "blocked", "GRPH-7": "next"}) is False
+    assert cross_project_covers(covered, {}) is False
+    assert cross_project_covers(Wave(), {"GRPH-9": "blocked"}) is False
+
+
+def test_the_loop_notes_the_wait_and_does_not_count_it_as_empty():
+    """Deleting the call or the hold leaves the pure functions green and the drain idle."""
+    import gbfleet.until as until_mod
+
+    for fn in (until_mod._drain_live, until_mod._loop):
+        src = inspect.getsource(fn)
+        assert src.index("note_removed_links") < src.index("note_cross_project_waits")
+    loop = inspect.getsource(until_mod._loop)
+    assert loop.index("cross_project_hold") < loop.index("empty += 1")
+    finish = inspect.getsource(until_mod._finish)
+    assert "cross_project_covers" in finish
+    assert 'reason = "waiting"' in finish

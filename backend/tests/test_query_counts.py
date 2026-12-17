@@ -40,8 +40,10 @@ FLEET_STATUS_MAX = 23
 FLEET_STATUS_REAL_MAX = 28
 #: 67 since GRPH-2152: `review_queue` reads the agents its rows name and the present ones in
 #: two bounded statements, where it used to build the whole Agent table in one. 68 since
-#: GRPH-2427 (`deadlocks`, one statement).
-FLEET_ROUTE_MAX = 68
+#: GRPH-2427 (`deadlocks`, one statement). 69 since GRPH-2579: `cluster_board` builds
+#: `prioritization.context`, which reads live `project_links` once so a linked-project
+#: dependency stays off the board until that work has landed.
+FLEET_ROUTE_MAX = 69
 ITEM_SELECTS_MAX = 8
 LINK_SELECTS_MAX = 2
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1243.json"
@@ -356,6 +358,12 @@ def test_get_api_fleet_statement_count_is_flat_in_agents(client, auth, db, seede
     # roster, seat, credential and review-queue reads are what this pins.
     sn, bn = _without_embedding(small), _without_embedding(big)
     assert sn == bn <= FLEET_ROUTE_MAX, (sn, bn, big.sql)
+    # The one statement GRPH-2579 added, on both sizes, so a per-agent read
+    # cannot hide inside the ceiling. The board asks which projects this one
+    # links to, once.
+    link_reads = [s for s in big.sql if "project_links" in s]
+    assert len(link_reads) == sum(1 for s in small.sql if "project_links" in s) == 1, (
+        link_reads, small.sql)
 
 
 def test_cluster_board_item_and_link_reads_are_flat_in_items(client, auth, db, seeded):
