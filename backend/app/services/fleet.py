@@ -5888,6 +5888,11 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
 
     released: list[str] = []
     for it in db.scalars(select(Item).where(Item.claimed_by.in_(offline_ids))).all():
+        # GRPH-2637. Releasing this row is the incident: the child exited waiting on CI
+        # for its own push, `on_outcome` recorded released, and the tier escalated.
+        # The claim stays until suite_green is reported at that head.
+        if items_svc.awaiting_own_ci(it):
+            continue
         if items_svc.release_item(db, it.id, it.claimed_by):
             released.append(it.id)
     return released
@@ -8392,10 +8397,12 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     # Once per sha, not once per agent (GRPH-2429): a child that commits again — a merge
     # from main after a conflict send-back — has moved the head, and only a note naming
     # the new sha makes it one `sign_off` will accept.
-    if (_CUT_BASE.fullmatch(sha)
-            and not any(items_svc.same_commit(sha, base) for base in bases)
-            and not any(items_svc.same_commit(sha, seen)
-                        for seen in items_svc.committed_commits(evidence))):
+    on_branch = (
+        bool(_CUT_BASE.fullmatch(sha))
+        and not any(items_svc.same_commit(sha, base) for base in bases)
+    )
+    if (on_branch and not any(items_svc.same_commit(sha, seen)
+                              for seen in items_svc.committed_commits(evidence))):
         evidence = items_svc.append_evidence(evidence, [{
             "kind": "note",
             "detail": f"{items_svc.COMMITTED_MARKER}{sha} on `{branch}` by {who}",
@@ -8404,6 +8411,12 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     values: dict = {"claimed_at": now, "updated_at": kept}
     if evidence is not item.evidence:
         values["evidence"] = evidence
+    # GRPH-2637. The column is what `engine_evidence` used to bind, and only a gate key
+    # could write it. The same raw UPDATE moves it to the push the supervisor observed,
+    # including a later beat of a sha whose note already landed, without moving
+    # `updated_at`. A cut-from base is not this item's head.
+    if on_branch and not items_svc.same_commit(sha, item.head_commit):
+        values["head_commit"] = sha
     db.execute(update(Item).where(Item.id == item.id).values(**values))
     db.expire(item)
 
