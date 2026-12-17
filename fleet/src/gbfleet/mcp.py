@@ -54,7 +54,7 @@ from . import adopt as adopt_mod
 from . import observe
 from .supervisor import (
     Limits, LaunchFactory, Partition, Wave, WaveBase, _reap_exited, _tree_for, item_status,
-    resolve_wave_base, start_one, watch_tick,
+    resolve_wave_base, saved_host_id, start_one, watch_tick,
 )
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -651,7 +651,8 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                 raise ValueError("no free gb/ slot under 1000")
             slot = str(fleet.started)
             try:
-                tree = _tree_for(fleet.repo, fleet.workspace, wave, slot, base=fleet.base.ref)
+                tree = _tree_for(fleet.repo, fleet.workspace, wave, slot, base=fleet.base.ref,
+                                 host=saved_host_id())
             except wt_mod.BranchExists as exc:
                 if isinstance(exc, wt_mod.RemoteBranchTaken):
                     fleet.wave.remote_taken.append(str(exc))

@@ -492,7 +492,8 @@ def test_mint_enrolment_bound_only_needs_an_item_and_echoes_the_flag(
 
 
 def test_mint_bound_only_writes_nothing_when_the_areas_are_held(
-        client, auth, key, proj, db):
+        client, auth, key, proj, db, monkeypatch):
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     planner = _planner(client, auth, key, proj)
     holder = _agent(client, key, "holder")
     _item(client, key, "held", ["backend/alembic/versions/x.py"])

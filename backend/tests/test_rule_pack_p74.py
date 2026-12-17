@@ -37,7 +37,7 @@ primitive = "exclusive_areas"
 claims = "enforced"
 default = "on"
 [params]
-paths = ["backend/alembic/versions"]
+paths = []
 ''',
     "build.generated_files": '''id = "build.generated_files"
 stage = "Build"
