@@ -3404,6 +3404,24 @@ def _authorize_proxied(db: Session, name: str, args: dict[str, Any], key: ApiKey
 TOOL_ALIASES = {"report_agentledger_issue": "report_graphban_issue"}
 
 
+def _builder_head_on_branch(db: Session, _key: ApiKey, args: dict, _session_id: str | None) -> bool:
+    """Whether this call's `head_commit` is the supervisor's newest observed push (GRPH-2637).
+
+    Authority stays here: a write key may pass the field only when that sha is already
+    a push note on the item. The service does not read the agent's worktree.
+    """
+    from app.models import Item
+    from app.services import keys as keys_svc
+
+    ref = args.get("id") or args.get("item_id")
+    if not ref:
+        return False
+    item = db.get(Item, keys_svc.resolve_item(db, ref) or ref)
+    if item is None:
+        return False
+    return items_svc.declared_head_on_branch(item, str(args.get("head_commit") or ""))
+
+
 def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                session_id: str | None = None, defer=None,
                scope_out: dict | None = None, check_only: bool = False) -> Any:
@@ -3455,50 +3473,65 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if writes and (args.get("head_commit") or any(
             (e or {}).get("kind") == "attestation"
             for e in (args.get("evidence") or []) if isinstance(e, dict))):
+        attesting = any(
+            (e or {}).get("kind") == "attestation"
+            for e in (args.get("evidence") or []) if isinstance(e, dict))
         if "gate" not in (key.scopes or []):
-            raise authz.Forbidden(
-                f"api key {key.name!r} has scopes {key.scopes} and cannot write an "
-                "`attestation` receipt or a `head_commit` — those need the 'gate' scope, "
-                "which is held by completion adapters (CI, a reviewer signing off), not by "
-                "building agents",
-                hint="record your proof as `test` or `sabotage` receipts and let an adapter "
-                     "attest the result",
-            )
-        if not authz.key_gate_ids(db, key):
-            raise authz.Forbidden(
-                f"api key {key.name!r} carries the 'gate' scope but its owner has write "
-                "access to no project, so it may not attest anything"
-            )
-        # Authorship (S2 / D-j). The `gate` scope decides who may WRITE an attestation;
-        # this decides whether the identified caller may attest THIS item.  Keyed on the
-        # same `built_by` column `claim_review` (fleet.py:1311) and `sign_off` (fleet.py:1420)
-        # already use — the self-review ban was never held up by the role, it was held up
-        # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
-        # `_agent_for_call` returns None, the comparison has nothing to compare, and the
-        # write proceeds exactly as today.
-        _author = _agent_for_call(db, key, args, session_id)
-        if _author:
-            _item_ref = args.get("id") or args.get("item_id")
-            if _item_ref:
-                from app.services import keys as _keys
-                _resolved = _keys.resolve_item(db, _item_ref) or _item_ref
-                _item_row = db.get(Item, _resolved)
-                # `all-in-one` is outside this check exactly as it is outside the worker
-                # ceiling: in that posture there is no reviewer agent, the human is the
-                # reviewer, and refusing the attestation parks every item in `review` with
-                # nothing saying why — the failure `test_the_capability_the_hint_used_to_
-                # cost_is_kept` was written against (PRD-17; PRD-39 D-j).
-                _author_row = db.get(Agent, _author)
-                _solo = _author_row is not None and _author_row.active_role == fleet_svc.ALL_IN_ONE
-                if _item_row is not None and _item_row.built_by == _author and not _solo:
-                    raise authz.Forbidden(
-                        f"agent {_author!r} built {_item_row.key!r} "
-                        f"(built_by) and cannot attest its own work; "
-                        "another agent must attest it",
-                        hint="pass the attestation through a different agent, or record "
-                             "your proof as `test` or `sabotage` receipts and let an "
-                             "adapter attest the result",
-                    )
+            # An attestation stays gate-only. A head_commit alone is the builder naming
+            # the push the supervisor already recorded (GRPH-2637). An unverified head
+            # is still refused, and the refusal still names `head_commit`.
+            if attesting or not _builder_head_on_branch(db, key, args, session_id):
+                why = (
+                    "the head is not on the item's branch"
+                    if not attesting
+                    else "those need the 'gate' scope, which is held by completion "
+                         "adapters (CI, a reviewer signing off), not by building agents"
+                )
+                raise authz.Forbidden(
+                    f"api key {key.name!r} has scopes {key.scopes} and cannot write an "
+                    f"`attestation` receipt or a `head_commit` — {why}",
+                    hint="record your proof as `test` or `sabotage` receipts and let an adapter "
+                         "attest the result, or declare the push the supervisor already recorded",
+                )
+            # A verified branch tip is the builder's own push. The self-attest ban below
+            # does not apply: the builder is the author, and naming the tip is not an
+            # attestation.
+        else:
+            if not authz.key_gate_ids(db, key):
+                raise authz.Forbidden(
+                    f"api key {key.name!r} carries the 'gate' scope but its owner has write "
+                    "access to no project, so it may not attest anything"
+                )
+            # Authorship (S2 / D-j). The `gate` scope decides who may WRITE an attestation;
+            # this decides whether the identified caller may attest THIS item.  Keyed on the
+            # same `built_by` column `claim_review` (fleet.py:1311) and `sign_off` (fleet.py:1420)
+            # already use — the self-review ban was never held up by the role, it was held up
+            # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
+            # `_agent_for_call` returns None, the comparison has nothing to compare, and the
+            # write proceeds exactly as today.
+            _author = _agent_for_call(db, key, args, session_id)
+            if _author:
+                _item_ref = args.get("id") or args.get("item_id")
+                if _item_ref:
+                    from app.services import keys as _keys
+                    _resolved = _keys.resolve_item(db, _item_ref) or _item_ref
+                    _item_row = db.get(Item, _resolved)
+                    # `all-in-one` is outside this check exactly as it is outside the worker
+                    # ceiling: in that posture there is no reviewer agent, the human is the
+                    # reviewer, and refusing the attestation parks every item in `review` with
+                    # nothing saying why — the failure `test_the_capability_the_hint_used_to_
+                    # cost_is_kept` was written against (PRD-17; PRD-39 D-j).
+                    _author_row = db.get(Agent, _author)
+                    _solo = _author_row is not None and _author_row.active_role == fleet_svc.ALL_IN_ONE
+                    if _item_row is not None and _item_row.built_by == _author and not _solo:
+                        raise authz.Forbidden(
+                            f"agent {_author!r} built {_item_row.key!r} "
+                            f"(built_by) and cannot attest its own work; "
+                            "another agent must attest it",
+                            hint="pass the attestation through a different agent, or record "
+                                 "your proof as `test` or `sabotage` receipts and let an "
+                                 "adapter attest the result",
+                        )
     readable = authz.key_readable_ids(db, key)
     allowed = authz.key_writable_ids(db, key) if writes else readable
     requested = args.get("project_id")
@@ -6061,11 +6094,19 @@ async def mcp_endpoint(
                                "send blocker=\"\" in the same call to clear it, or leave "
                                "the item blocked until what the blocker names is done")
         except items_svc.EvidenceRequired as e:
+            # GRPH-2637. agent_targeted names the head and tells the builder to keep the
+            # claim. The full-suite hint is what made that builder exit and the drain
+            # start another child. Other modes still need the local receipt.
+            hint = ("run the FULL suite on the named engine and attach a test receipt whose "
+                    "detail says so, e.g. 'Postgres full suite: N passed', then send review again")
+            if "waiting for CI" in str(e):
+                hint = ("keep the claim and wait for suite_green at the named head; do not "
+                        "exit. The drain must not start another child while that head has "
+                        "no suite_green")
             return _refused(errors.Refused(
                 409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,
                 meta=fleet_svc.refused_work(e),  # GRPH-2370: the work the rule read
-                hint="run the FULL suite on the named engine and attach a test receipt whose "
-                     "detail says so, e.g. 'Postgres full suite: N passed', then send review again"))
+                hint=hint))
         except items_svc.PRCINotGreen as e:
             # Caught BEFORE its parent (GRPH-1345). CI is red at the PR's head, or the cooldown
             # ran out with no `suite_green` there: neither clears by itself, so the PRCooldown
