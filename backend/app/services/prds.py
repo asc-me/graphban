@@ -841,10 +841,12 @@ def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, b
         context=grill_context(prd, history, _grill_direction(db, prd)),
         question=_grill_question(history),
     )
-    # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
-    acceptance = acceptance_outstanding(db, prd)
-    if acceptance and ACCEPTANCE_QUESTION not in (text or ""):
-        text = f"{(text or '').rstrip()}\n\n- {acceptance}\n"
+    # The model reads the body and may not notice what decompose cannot read (GRPH-2219),
+    # nor that a per-cycle drain pass never said what it costs (GRPH-2616).
+    for held, question in ((acceptance_outstanding(db, prd), ACCEPTANCE_QUESTION),
+                           (missing_drain_cost(prd.body), DRAIN_COST_QUESTION)):
+        if held and question not in (text or ""):
+            text = f"{(text or '').rstrip()}\n\n- {held}\n"
     return text, retried
 
 
@@ -1337,7 +1339,7 @@ def _is_acceptance_question(q: str) -> bool:
 
     Contained, not leading: a list item is stored whole (GRPH-2244), so a model's
     "**Acceptance:** What is …?" or a lead-in sentence before it still holds it."""
-    return ACCEPTANCE_QUESTION in q
+    return ACCEPTANCE_QUESTION in q or DRAIN_COST_QUESTION in q
 
 
 # The unit a stored round's questions are counted in. A round recorded before GRPH-2233
@@ -1512,12 +1514,18 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         )
     ) or 0
     open_questions = unanswered_round_questions(db, prd_id)
-    acceptance = acceptance_outstanding(db, db.get(Prd, prd_id))
+    prd = db.get(Prd, prd_id)
+    acceptance = acceptance_outstanding(db, prd)
     if acceptance:
         # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
         # with an acceptance list does. A round's copy of it is never a round question
         # (`_round_state` drops it), so it is not listed twice and does not outlive the fix.
         open_questions = open_questions + [acceptance]
+    drain_cost = missing_drain_cost(prd.body if prd is not None else "")
+    if drain_cost:
+        # Structural the same way (GRPH-2616): only the section stating its per-run scope
+        # and call cost retires it, not an answer in the transcript.
+        open_questions = open_questions + [drain_cost]
     complete = bool(answered) and not outstanding and not open_questions
     # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
     # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
@@ -1611,6 +1619,65 @@ def acceptance_outstanding(db: Session, prd: Prd | None) -> str:
     if prd is None or baseline_of(db, prd.id) is not None:
         return ""
     return missing_acceptance(prd.body)
+
+
+# ---- per-cycle drain cost (GRPH-2616) ---------------------------------------------------
+# Found on GRPH-P130: "Cross-project waits" said what a wait does but never which items a
+# drain checks or what that costs. The grill asked about contracts, failure modes and scope
+# edges, never cost, and nobody noticed that `--line` and `--drain` runs have no single
+# PRD — so the builder walked every open item in the project on every cycle (GRPH-2614).
+# Every acceptance clause was met and the line drains died. A section that adds work the
+# fleet does on every drain cycle holds the grill until it states, for each run mode, which
+# items it reads and how many calls that costs. Like the acceptance list, it is the body
+# that answers it: a reply in the transcript is not where the builder will look.
+
+#: The one question. Fixed text, so a round that asked it is recognised as having asked it.
+DRAIN_COST_QUESTION = (
+    "Which items does this per-cycle drain work read on a `--prd`, a `--line` and a "
+    "`--drain` run, and how many calls does each cost per cycle?"
+)
+#: What marks a section as adding work done on every drain cycle: the drain loop's own
+#: files, or prose naming a pass the fleet repeats.
+_DRAIN_CYCLE = re.compile(
+    r"gbfleet/until\w*\.py|\buntil\w*\.py\b|\bsupervisor\.py\b|\bdrain[- ]loop\b"
+    r"|\b(?:each|every|per)[- ](?:drain[- ])?(?:pass|cycle)\b",
+    re.IGNORECASE,
+)
+_RUN_MODES = ("--prd", "--line", "--drain")
+_CALL_COST = re.compile(r"\b(?:calls?|quer(?:y|ies)|requests?|round[- ]trips?)\b", re.IGNORECASE)
+
+
+def per_cycle_sections(body: str) -> list[str]:
+    """Implementable sections that add work the fleet does on every drain cycle."""
+    return [
+        title for title, text in section_bodies(body or "").items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and is_implementable_section(title, text) and not section_is_empty(text)
+        and _DRAIN_CYCLE.search(f"{title}\n{text}")
+    ]
+
+
+def _states_drain_cost(text: str) -> bool:
+    """The section names every run mode and what a cycle costs in calls."""
+    lowered = (text or "").lower()
+    return all(mode in lowered for mode in _RUN_MODES) and bool(_CALL_COST.search(text or ""))
+
+
+def missing_drain_cost(body: str) -> str:
+    """The outstanding drain-cost question for this body, or "" when nothing is missing.
+
+    Missing means a section adds per-cycle drain work (`per_cycle_sections`) and does not
+    itself say, for `--prd`, `--line` and `--drain` runs, which items it reads and what
+    that costs in calls. A body with no per-cycle drain work is never asked.
+    """
+    body = body or ""
+    texts = section_bodies(body)
+    unstated = [t for t in per_cycle_sections(body) if not _states_drain_cost(texts.get(t, ""))]
+    if not unstated:
+        return ""
+    named = ", ".join(f"**{t.replace('?', '')}**" for t in unstated)
+    return (f"{DRAIN_COST_QUESTION} State it in {named}: a `--line` or `--drain` run has no "
+            "single PRD, so say what bounds the items read there.")
 
 
 # ---- concluding the grill (AL-298 / PRD-15 D2) ---------------------------------------
