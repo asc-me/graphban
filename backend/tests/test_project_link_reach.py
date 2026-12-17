@@ -582,9 +582,11 @@ def test_until_claim_the_linking_project_edits_text_and_not_status(client, auth)
     _ok(client, w.worker_key, "update_item", {
         "id": filed["id"], "agent_id": w.worker, "withdraw": False,
     })
-    _ok(client, w.worker_key, "update_item", {
+    code, text = _err(client, w.worker_key, "update_item", {
         "id": filed["id"], "agent_id": w.worker, "withdraw": "true",
     })
+    assert code == "validation", text
+    assert "withdraw must be a boolean" in text
     stayed = _row(client, auth, filed["id"])
     assert "link:withdrawn" not in stayed["tags"]
     assert stayed["blocker"] == ""
@@ -761,3 +763,78 @@ def test_no_link_and_a_removed_link_keep_the_scope_sentence_on_update(client, au
     assert "does not allow update_item" not in text
     assert "is gone" not in text
     assert _row(client, auth, filed["id"])["description"] == original
+
+
+WITHDRAW_ONLY = (
+    "withdraw only applies to an item this project filed in another project through a link"
+)
+
+
+def test_update_item_advertises_withdraw_as_a_boolean():
+    """tools/list is the contract. A filing cannot be withdrawn from a paragraph
+    the manifest does not carry. `delegate` already declares `withdraw` as a boolean."""
+    from pathlib import Path
+
+    from app.mcp_server import TOOLS
+
+    props = next(t for t in TOOLS if t["name"] == "update_item")["inputSchema"]["properties"]
+    assert props["withdraw"]["type"] == "boolean"
+    docs = Path(__file__).resolve().parents[2].joinpath("docs/mcp.md").read_text().splitlines()
+    row = next(line for line in docs if line.startswith("| `update_item` |"))
+    assert "`withdraw`" in row.split("|")[2]
+
+
+def test_withdraw_outside_a_link_is_refused_and_writes_nothing(client, auth):
+    """A key in the item's own project, and a key with no project, used to get 200
+    and a row that did not move. That is the absence `reach` refuses.
+
+    Sabotage: drop the `elif args.get("withdraw") is True` refusal in the
+    update_item handler. This returns isError false and the status lands.
+    """
+    w = world(client, auth, source="Home Withdraw", target="Other Withdraw")
+    home = _ok(client, w.worker_key, "create_item", {
+        "title": "Stays here", "kind": "feature", "agent_id": w.worker,
+        "description": "Leave this text.\n## Acceptance\n- still here\n",
+    })
+    assert home["project_id"] == w.source
+    before = _row(client, auth, home["id"])
+
+    code, text = _err(client, w.worker_key, "update_item", {
+        "id": home["id"], "agent_id": w.worker, "withdraw": True,
+        "status": "next",
+        "description": "must not land\n## Acceptance\n- no\n",
+    })
+    assert code == "validation", text
+    assert WITHDRAW_ONLY in text
+    after = _row(client, auth, home["id"])
+    assert after["status"] == before["status"] == "backlog"
+    assert after["description"] == before["description"]
+    assert "must not land" not in after["description"]
+    assert "link:withdrawn" not in (after.get("tags") or [])
+    assert after.get("blocker") in (None, "")
+
+    # false is not a withdrawal. A real edit sent beside it still lands.
+    edited = _ok(client, w.worker_key, "update_item", {
+        "id": home["id"], "agent_id": w.worker, "withdraw": False,
+        "description": "Leave this text.\n## Acceptance\n- still here, edited\n",
+    })
+    assert edited["status"] == "backlog"
+    edited_row = _row(client, auth, home["id"])
+    assert "still here, edited" in edited_row["description"]
+
+    bare = client.post(
+        "/api/api-keys",
+        json={"name": "everywhere", "scopes": ["read", "write"], "project_id": None},
+        headers=auth,
+    )
+    assert bare.status_code == 201, bare.text
+    code, text = _err(client, bare.json()["plaintext"], "update_item", {
+        "id": home["id"], "withdraw": True, "title": "renamed by a key with no project",
+    })
+    assert code == "validation", text
+    assert WITHDRAW_ONLY in text
+    still = _row(client, auth, home["id"])
+    assert still["title"] == before["title"]
+    assert still["status"] == "backlog"
+    assert "link:withdrawn" not in (still.get("tags") or [])
+    assert "still here, edited" in still["description"]

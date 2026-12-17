@@ -255,20 +255,19 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "update_item",
-        "description": "Patch an item's fields or status; returns the updated item.",
+        "description": "Patch an item's fields or status; returns the item.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 # ADVERTISED, and it was not — so the role gate on `status: done` was unreachable through the published schema. A worker wrote `done` on the acceptance walk by simply not sending what it had no way to know it should.
-                "agent_id": {"type": "string", "description": "You. Required to move past `review` when a fleet runs on this key."},
+                "agent_id": {"type": "string", "description": "You. Required to move past review when a fleet runs."},
                 "id": {"type": "string"},
                 "status": {"type": "string", "enum": _STATUS_ENUM},
                 "title": {"type": "string"},
                 "description": {"type": "string", "description": _ITEM_BODY_DESC},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "touchpoints": {"type": "array", "items": {"type": "string"},
-                                "description": "Files/globs it affects. UNIONS — never removes "
-                                               "the rest. Empty is not a write."},
+                                "description": "UNIONS — never removes the rest. Empty is not a write."},
                 "effort": {"type": "integer", "description": _EFFORT_DESC},
                 "blocker": {"type": "string", "description": "Empty string clears it."},
                 "fidelity": {"type": "string", "enum": _FIDELITY_ENUM,
@@ -284,16 +283,16 @@ TOOLS: list[dict[str, Any]] = [
                     # `kind` enum below already carries it, and paying manifest tokens twice
                     # for one fact is what the footprint guard exists to catch. GRPH-1271 cut
                     # these descriptions to pay for the `test` run fields below.
-                    "description": "Proof-on-done receipts. APPENDS — never removes the rest.",
+                    "description": "APPENDS — never removes the rest.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string", "enum": ["test", "url", "screenshot", "health", "note", "sabotage"]},
-                            "detail": {"type": "string", "description": "One-line summary."},
-                            "url": {"type": "string", "description": "Link to the artifact."},
-                            "claim": {"type": "string", "description": "sabotage: what you broke."},
-                            "mutation": {"type": "string", "description": "sabotage: how."},
-                            "tests_failed": {"type": "integer", "description": "sabotage: how many failed. ZERO = the test cannot fail."},
+                            "detail": {"type": "string", "description": "One line."},
+                            "url": {"type": "string", "description": "Artifact link."},
+                            "claim": {"type": "string", "description": "What you broke."},
+                            "mutation": {"type": "string", "description": "How."},
+                            "tests_failed": {"type": "integer", "description": "ZERO = the test cannot fail."},
                             # GRPH-1271: a `test` run as fields, read by build.engine_evidence.
                             "engine": {"type": "string"},
                             "scope": {"enum": ["full", "partial"]},
@@ -303,8 +302,16 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "ack_section_drift": {"type": "boolean",
-                                      "description": "Its PRD section changed and this "
-                                                     "item is still right; stop flagging."},
+                                      "description": "PRD section changed; this item is still right. Stop flagging."},
+                # GRPH-2578. tools/list is the contract: an agent cannot withdraw a
+                # filing it cannot see. `delegate` already declares `withdraw` as a
+                # boolean; this is that shape. Paid for by shortening this tool's
+                # own prose so CORE_TOKENS does not move.
+                "withdraw": {
+                    "type": "boolean",
+                    "description": "Take back an item this project filed in another "
+                                   "project, before that project claims it.",
+                },
             },
             "required": ["id"],
         },
@@ -3768,7 +3775,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # status, a title, or any other field the link does not allow.
         _link_item = _scoped_item(db, args["id"], allowed, key=key, tool="update_item")
         _withdrawing = False
-        if key.project_id and _link_item.project_id != key.project_id:
+        # The cross-project branch is the only place `withdraw` is a write. A key
+        # in the item's own project, or a key with no project, used to get 200 and
+        # a row that did not move — the same absence `reach` refuses (GRPH-832).
+        _cross_project = bool(key.project_id) and _link_item.project_id != key.project_id
+        if _cross_project:
             _link_mode = authz.linked_item_write(key, _link_item, args)
             _withdrawing = _link_mode == "withdraw"
             _keep = {"id", "agent_id", "evidence"}
@@ -3777,6 +3788,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             for _k in list(args):
                 if _k not in _keep:
                     args.pop(_k, None)
+        elif args.get("withdraw") is True:
+            raise errors.Validation(
+                "withdraw only applies to an item this project filed in another "
+                "project through a link",
+                hint="send it on the item this project filed, from that project's key",
+            )
         projects_svc.refuse_if_archived(  # GRPH-1955
             db, _link_item.project_id,
             "update_item")
