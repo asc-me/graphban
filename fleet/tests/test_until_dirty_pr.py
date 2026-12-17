@@ -45,10 +45,12 @@ def _waiting_row() -> dict:
 
 
 def _pr(*, status: str = "CLEAN", mergeable: str = "MERGEABLE",
-        runs: tuple[dict, ...] = (), age_s: float = 0) -> propose.PrHead:
+        runs: tuple[dict, ...] = (), age_s: float = 0,
+        updated_age_s: float | None = None) -> propose.PrHead:
+    updated = None if updated_age_s is None else NOW - updated_age_s
     return propose.PrHead(
         True, mergeable=mergeable, status=status, head=HEAD, base="main",
-        runs=runs, pushed_at=NOW - age_s)
+        runs=runs, pushed_at=NOW - age_s, updated_at=updated)
 
 
 def _install(monkeypatch, pr: propose.PrHead, *, verdict: tuple[str, str, str] | None = None):
@@ -123,9 +125,50 @@ def test_a_clean_pr_with_no_run_after_the_window_bounces(monkeypatch):
     assert _ci_attested([row], Path("."), set(), planner=planner) == ([], [], [row])
     reason = _bounce(planner)["reason"]
     assert reason.startswith(f"no CI ran for {HEAD[:12]} since ")
-    assert reason.endswith("Z")
+    assert "Z (commit time, not push time)" in reason
     assert [ev for ev, _ in seen] == ["review_ci_never_ran"]
     assert "review_waits_on_ci" not in [ev for ev, _ in seen]
+
+
+def test_no_ci_clock_floors_an_old_commit_on_a_recent_update():
+    """committedDate is not push time. A later PR update keeps the window open.
+
+    Sabotage: ignore `updated_at` in `no_ci_clock` and return the commit time.
+    The old commit is already past the window, so this returns True.
+    """
+    recent = _pr(age_s=WINDOW + 3600, updated_age_s=30)
+    assert propose.no_ci_expired(recent, now=NOW, window=WINDOW, run_open=False) is False
+    quiet = _pr(age_s=WINDOW + 3600, updated_age_s=WINDOW + 10)
+    assert propose.no_ci_expired(quiet, now=NOW, window=WINDOW, run_open=False) is True
+    commit_only = _pr(age_s=WINDOW + 1)
+    assert propose.no_ci_expired(commit_only, now=NOW, window=WINDOW, run_open=False) is True
+    _started, source = propose.no_ci_clock(commit_only)
+    assert source == "commit"
+    _started, source = propose.no_ci_clock(recent)
+    assert source == "updated"
+
+
+def test_an_old_commit_on_a_recently_updated_pr_still_waits(monkeypatch):
+    """The caller uses that floor. The row waits; it is not bounced as no CI."""
+    seen = _install(monkeypatch, _pr(age_s=WINDOW + 3600, updated_age_s=30))
+    planner = _Planner()
+    row = _waiting_row()
+    assert _ci_attested([row], Path("."), set(), planner=planner) == ([], [row], [])
+    assert planner.calls == []
+    assert [ev for ev, _ in seen] == ["review_waits_on_ci"]
+
+
+def test_a_quiet_pr_update_bounces_without_calling_the_clock_commit_time(monkeypatch):
+    """Both timestamps are past the window. The later one is the PR update."""
+    seen = _install(monkeypatch, _pr(age_s=WINDOW + 3600, updated_age_s=WINDOW + 10))
+    planner = _Planner()
+    row = _waiting_row()
+    assert _ci_attested([row], Path("."), set(), planner=planner) == ([], [], [row])
+    reason = _bounce(planner)["reason"]
+    assert reason.startswith(f"no CI ran for {HEAD[:12]} since ")
+    assert reason.endswith("Z")
+    assert "(commit time, not push time)" not in reason
+    assert [ev for ev, _ in seen] == ["review_ci_never_ran"]
 
 
 def test_a_clean_pr_inside_the_window_still_waits(monkeypatch):

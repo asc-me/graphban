@@ -1310,7 +1310,8 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                  logged: set, *, repo: Path | None = None, branch: str = "",
                  planner: Graphban | None = None,
-                 base: str = "") -> tuple[str, str, str]:
+                 base: str = "",
+                 agent_id: str = "") -> tuple[str, str, str]:
     """Narrow a `green` / `unknown` rollup by the ledger's `suite_green` (GRPH-2486).
 
     Returns the `(state, head, job)` `_ci_attested` acts on:
@@ -1322,6 +1323,8 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     - `needs_pr`: GitHub named no head, the branch tip (or the newest build-outcome
       note) is a commit no attestation covers, and this box cannot open a PR for it.
       Logged once per head as `review_waits_on_pr`. The item is not reopened.
+    - `bounced`: the PR now exists and CI will not run on this head. The bounce is
+      already recorded. The caller does not log a CI wait.
 
     GitHub naming no head is not the newest attested commit (GRPH-2581). The head
     asked about is the branch tip, else the newest build-outcome note, else
@@ -1358,7 +1361,13 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                 f"no pull request for {head[:12]}; this box cannot open one",
                 head=head)
             return "needs_pr", head, job
-        # The PR is open. CI can answer on this head; wait for that, do not reopen.
+        # The PR exists now. Read it before the wait. A `gh pr view` before this
+        # open names a pull request that was not there yet (GRPH-2591).
+        if _release_if_ci_will_not_run(
+                repo, row, branch=branch, head=head, logged=logged,
+                planner=planner, agent_id=agent_id,
+                allow_no_run=True, run_open=False):
+            return "bounced", head, job
     key = ("review_waits_on_ci", item, head)
     if key not in logged:
         logged.add(key)
@@ -1458,7 +1467,8 @@ def _release_if_ci_will_not_run(
     if not propose.no_ci_expired(
             pr, now=time.time(), window=ci_never_ran_after(), run_open=run_open):
         return False
-    reason = propose.no_ci_reason(at, float(pr.pushed_at or 0))
+    started, source = propose.no_ci_clock(pr)
+    reason = propose.no_ci_reason(at, float(started or 0), source=source)
     return _bounce_review(
         planner, item, at, reason, agent_id, logged, event="review_ci_never_ran")
 
@@ -1490,7 +1500,9 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
     still the fallback, never a wedged row. A returned or reopened row has left `review`,
     so the loop drops it rather than reading it as unsigned work.
 
-    Before a row is treated as waiting on CI (GRPH-2591), the PR is read. A conflicted
+    Before a row is treated as waiting on CI (GRPH-2591), the PR is read. A head
+    GitHub already named is a PR, so that read is first. An empty head has no PR
+    yet: the open path runs, and the read is after the PR exists. A conflicted
     head never gets a run and is bounced on this pass. A clean head the ledger is waiting
     on, with no run registered past `ci_never_ran_after`, is bounced as its own event.
     A queued or running rollup still waits. Green does not read the merge state.
@@ -1508,11 +1520,13 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
         # A rollup already queued or running. The ledger can also turn `unknown`
         # into `pending` when nothing has attested this head; that is not a run.
         github_pending = state == "pending"
-        # GRPH-2591. Read the PR before `_ledger_gate` logs `review_waits_on_ci`.
+        # GRPH-2591. A head GitHub named is a PR: read it before `_ledger_gate`
+        # logs `review_waits_on_ci`. An empty head is not a PR yet — `gh pr view`
+        # here would run before the open, on a branch with nothing to view.
         # A conflict bounces whether or not the ledger is waiting. A clean PR
         # with no run bounces only when the ledger would wait (a repo with no
         # CI stays reviewable) and GitHub has not already opened a run.
-        if state in ("pending", "unknown"):
+        if state in ("pending", "unknown") and (github_pending or (head or "").strip()):
             ledger_state, _detail = ledger_ci(row, head, repo=repo, branch=branch)
             if _release_if_ci_will_not_run(
                     repo, row, branch=branch, head=head, logged=logged,
@@ -1530,7 +1544,11 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             # and waited on by name when it cannot — never reopened off the old red.
             state, head, job = _ledger_gate(
                 row, item, state, head, job, logged,
-                repo=repo, branch=branch, planner=planner, base=base)
+                repo=repo, branch=branch, planner=planner, base=base,
+                agent_id=agent_id)
+        if state == "bounced":
+            blocked.append(row)
+            continue
         if state == "needs_pr":
             waiting.append(row)
             continue

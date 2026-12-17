@@ -322,7 +322,10 @@ class PrHead:
     head: str = ""
     base: str = ""
     runs: tuple[dict, ...] = ()
+    # Head commit's committedDate. Not the push: a commit can be old when it is pushed.
     pushed_at: float | None = None
+    # PR updatedAt. A push moves it, so it floors the no-run window above.
+    updated_at: float | None = None
 
 
 def _commit_epoch(text: str) -> float | None:
@@ -367,7 +370,7 @@ def pr_head_state(repo: Path, branch: str) -> PrHead:
     try:
         done = _gh(repo, "pr", "view", branch, "--json",
                    "mergeable,mergeStateStatus,headRefOid,baseRefName,"
-                   "statusCheckRollup,commits")
+                   "statusCheckRollup,commits,updatedAt")
     except (OSError, subprocess.SubprocessError):
         return PrHead(False)
     if done.returncode != 0:
@@ -389,6 +392,7 @@ def pr_head_state(repo: Path, branch: str) -> PrHead:
         base=str(data.get("baseRefName") or "").strip(),
         runs=runs,
         pushed_at=_head_pushed_at(data.get("commits"), head),
+        updated_at=_commit_epoch(str(data.get("updatedAt") or "")),
     )
 
 
@@ -417,26 +421,50 @@ def review_conflict_reason(branch: str, base: str, files: list[str]) -> str:
     return lead
 
 
-def no_ci_reason(head: str, pushed_at: float) -> str:
-    """Why a review row went back: no check run on this head since the push."""
-    when = datetime.fromtimestamp(pushed_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def no_ci_clock(pr: PrHead) -> tuple[float | None, str]:
+    """`(start, source)` for the no-run window.
+
+    `commit` is the head's committedDate. It is not a push time: an old commit
+    pushed late is already past the window if that is the only clock. `updated`
+    is the PR's updatedAt when that is later — a push moves it — and the window
+    starts at the later of the two. No timestamp is `(None, "")`.
+    """
+    commit_at = pr.pushed_at
+    updated = pr.updated_at
+    if updated is not None and (commit_at is None or updated >= commit_at):
+        return updated, "updated"
+    if commit_at is not None:
+        return commit_at, "commit"
+    return None, ""
+
+
+def no_ci_reason(head: str, at: float, *, source: str = "commit") -> str:
+    """Why a review row went back: no check run on this head since `at`.
+
+    `source="commit"` names that the time is the head's commit time, not the
+    push. A builder reading an old commit date is not told it was the push.
+    """
+    when = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     short = (head or "its head")[:12]
+    if source == "commit":
+        return f"no CI ran for {short} since {when} (commit time, not push time)"
     return f"no CI ran for {short} since {when}"
 
 
 def no_ci_expired(pr: PrHead, *, now: float, window: float, run_open: bool) -> bool:
-    """Whether no check run is registered and the push is older than `window`.
+    """Whether no check run is registered and the clock is older than `window`.
 
     A queued, running, or finished run counts (`pr.runs`). `run_open` is the
     rollup already read as still in progress. Either one is not "no run".
-    An unknown push time is not expired: not knowing when it was pushed is not
-    "the window has passed".
+    The clock is `no_ci_clock`: the later of the head's commit time and the
+    PR's updatedAt. An unknown time is not expired.
     """
     if run_open or not pr.readable or pr.runs:
         return False
-    if pr.pushed_at is None:
+    started, _source = no_ci_clock(pr)
+    if started is None:
         return False
-    return now - pr.pushed_at >= window
+    return now - started >= window
 
 
 def existing_any(repo: Path, branch: str) -> dict:
