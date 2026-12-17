@@ -116,12 +116,19 @@ class Supervisor(FakeSupervisor):
 
     def __call__(self, cmd: list[str], timeout: float = 20.0) -> tuple[int, str]:
         if cmd[:3] == ["launchctl", "kickstart", "-k"]:
+            # GRPH-2601: on a job in "spawn scheduled" kickstart blocks until
+            # ThrottleInterval. Nothing in a restart may reach for it.
             self.calls.append(list(cmd))
-            name = cmd[3].split("/", 2)[2][len(service.LABEL_PREFIX) + 1:]
+            raise AssertionError("launchctl kickstart -k hangs on a throttled job")
+        if cmd[:2] == ["launchctl", "print"]:
+            self.calls.append(list(cmd))
+            return 0, f"{cmd[2]} = {{\n\tstate = spawn scheduled\n}}"
+        if cmd[:2] == ["launchctl", "bootstrap"]:
+            name = Path(cmd[3]).name[len(service.LABEL_PREFIX) + 1:-len(".plist")]
             self.restarted.append(name)
-            self._first_run_launchd(service.unit_path_for(name, "launchd"))
+            code, said = super().__call__(cmd, timeout)
             self._first_call(name)
-            return 0, ""
+            return code, said
         if cmd[:3] == ["systemctl", "--user", "restart"]:
             self.calls.append(list(cmd))
             name = cmd[3][len(service.UNIT_PREFIX):-len(".service")]
@@ -356,7 +363,7 @@ def test_rekey_leaves_the_old_key_alive_when_the_new_one_is_never_used(world, ca
 
 # ---- GRPH-1983: a failed restart never advises revoking the key the old service runs on ----
 
-_RESTARTS = (["launchctl", "kickstart"], ["systemctl", "--user", "restart"])
+_RESTARTS = (["launchctl", "bootout"], ["systemctl", "--user", "restart"])
 _RELOADS = (["launchctl", "bootstrap"], ["systemctl", "--user", "enable", "--now"])
 
 
@@ -432,6 +439,51 @@ def test_a_failed_restart_that_the_reload_recovers_keeps_the_existing_paths(
     assert code == drain.EXIT_MANUAL_REVOKE, (out, err)
     assert f"{drain.MANUAL_REVOKE_LINE} {old_id}" in out
     assert not any(e[0] == "revoke" for e in ledger.events)
+
+
+def test_rekey_of_a_spawn_scheduled_launchd_drain_never_kickstarts(world, capsys):
+    """GRPH-2601: the restart is bootout then bootstrap; kickstart -k would hang."""
+    if world["kind"] != "launchd":
+        pytest.skip("launchd only")
+    ledger = world["ledger"]
+    old = _key(world)
+    _install(world, "d12", old, marker="d12")
+    fake = world["fake"]
+
+    code, out, err = _cli(capsys, "rekey", "d12")
+    assert code == 0, (out, err)
+    assert not any(c[:2] == ["launchctl", "kickstart"] for c in fake.calls), fake.calls
+    verbs = [c[1] for c in fake.calls if c[:1] == ["launchctl"] and c[1] != "print"]
+    assert verbs[-2:] == ["bootout", "bootstrap"], fake.calls
+    assert fake.restarted == ["d12"]
+    assert f"old key: revoked ({ledger.id_of(old)})" in out
+
+
+def test_a_spawn_scheduled_drain_whose_bootstrap_fails_does_not_adopt_the_new_key(
+        world, capsys, monkeypatch):
+    if world["kind"] != "launchd":
+        pytest.skip("launchd only")
+    ledger = world["ledger"]
+    old = _key(world)
+    _install(world, "d13", old, marker="d13")
+    old_id = ledger.id_of(old)
+    fake = world["fake"]
+
+    def run(cmd: list[str], timeout: float = 20.0) -> tuple[int, str]:
+        if cmd[:2] == ["launchctl", "bootstrap"]:
+            fake.calls.append(list(cmd))
+            return 5, "Bootstrap failed: 5: Input/output error"
+        return fake(cmd, timeout)
+
+    monkeypatch.setattr(service, "_run", run)
+    code, out, err = _cli(capsys, "rekey", "d13")
+    assert code == 1, (out, err)
+    assert not any(c[:2] == ["launchctl", "kickstart"] for c in fake.calls), fake.calls
+    assert len([c for c in fake.calls if c[:2] == ["launchctl", "bootstrap"]]) == 2
+    assert "new key was not adopted" in err
+    assert drain._same_key(drain._read_key(service.env_path_for("d13")), old)
+    assert drain.key_id_path("d13").read_text(encoding="utf-8").strip() == old_id
+    assert ("revoke", old_id) not in ledger.events
 
 
 class _ServerError:
