@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.models import Item
+from app.models import DrainHost, Item
 from app.services import drains as drains_svc
 from app.services import keys as keys_svc
 
@@ -35,6 +35,28 @@ def test_a_host_with_no_declaration_is_refused_and_nothing_is_elected(
                                   now=T0)
     assert got["held"] is False and "gh" in got["reason"]
     assert got["in_drain"] is True and got["released"] is False
+    assert _merger(db, proj) is None
+
+
+def test_a_declaration_that_omits_capabilities_is_null_and_refused(
+        db, proj, planner, drain):
+    """The row exists and `capabilities` is NULL: an older client that omits
+    the field, and a row from before 0285. Unread is not "has gh".
+
+    Sabotage: in `_host_declares_gh`, change
+    `return isinstance(caps, list) and "gh" in caps` to
+    `return caps is None or "gh" in caps` and this grant succeeds.
+    """
+    got = drains_svc.declare_host(
+        db, project_id=proj, agent_id=planner, drain_ref="main", host=planner,
+        renew_leases=False, update_offer=False, now=T0)
+    assert got["merger_released"] is False
+    row = db.query(DrainHost).filter(DrainHost.agent_id == planner).one()
+    assert row.capabilities is None
+    held = drains_svc.merger_lease(
+        db, project_id=proj, agent_id=planner, drain_ref="main", now=T0)
+    assert held["held"] is False
+    assert held["reason"] == "merger lease refused: this host's declaration lacks gh"
     assert _merger(db, proj) is None
 
 
