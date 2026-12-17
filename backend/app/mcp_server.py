@@ -2542,6 +2542,9 @@ def _with_finding_grain() -> dict:
 _FLEET_ONLY_ARGS = {
     "collision_clusters": {
         "prd_id": {"type": "string", "description": "Only this PRD's work."},
+        # GRPH-2639. Same gate as prd_id: a --line wave filters before the partition.
+        # The base manifest has no room for another property on every agent.
+        "line_id": {"type": "string", "description": "Only this line's work."},
         # GRPH-833. A fleet-only ARGUMENT rather than a new tool, and not for tidiness: the
         # footprint ceiling has twelve tokens of headroom, so a new name is not available at
         # any price. Riding on this tool is also the right home — the operator asking why a
@@ -2876,7 +2879,12 @@ _FILTER_READS = frozenset({
 #: `[{kind: "prd"|"line", scope: key}]`; an empty list is no items, not the project.
 #: `cross_project_waits: true` puts that field on each row from one prioritization
 #: context. It does not build a brief.
-_SEARCH_WAIT_ARGS = frozenset({"line_id", "scopes", "cross_project_waits"})
+#: `hold: true` (GRPH-2639) is the stale-review read: status, line, the review claim
+#: and `blocked_by` from that same one context, and no brief. `statuses` is the list
+#: of item statuses that read may name. Both are filters, so an unknown value is
+#: refused rather than dropped.
+_SEARCH_WAIT_ARGS = frozenset({
+    "line_id", "scopes", "cross_project_waits", "hold", "statuses"})
 
 
 def _known_args(name: str, props: dict) -> set[str]:
@@ -3156,6 +3164,53 @@ def _fields_with_filing(fields: tuple[str, ...] | None, rows: list) -> tuple[str
 
 def _full(args: dict) -> bool:
     return args.get("fields") == "full"
+
+
+#: What a `hold=true` search row carries (GRPH-2639). Named on the reply so a missing
+#: `blocked_by` cannot be read as "this page does not say". `review_claim_lapse` is in
+#: the list even when a row omits the key: omission then means no lapse, not an older
+#: payload. `blocked_by` is always on the row (empty = looked and found none).
+HOLD_FIELDS = (
+    "id", "status", "line_id", "review_claimed_by", "review_claim_lapse", "blocked_by",
+)
+
+
+def _status_list(raw: Any) -> tuple[str, ...] | None:
+    """`search_items` `statuses`, or None when the caller did not send it.
+
+    Empty is not "no filter": the caller sent a list and a blank one would return
+    every status, which is the misread a filter argument exists to stop.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or not all(
+            isinstance(s, str) and s in items_svc.STATUSES for s in raw):
+        raise errors.Validation(
+            "statuses must be a non-empty list of item statuses",
+            hint="one of " + ", ".join(items_svc.STATUSES),
+        )
+    return tuple(raw)
+
+
+def _hold_item(db: Session, item, ctx, block_scope: list) -> dict:
+    """The light row a stale-review check needs. No brief, no evidence, no description."""
+    from app.services import fleet as fleet_svc
+    from app.services import prioritization
+
+    hold = fleet_svc.review_hold_read(item)
+    row = {
+        "id": item.key,
+        "status": item.status,
+        # The rendered key, the same spelling `item_dict` uses and `--line` compares.
+        # "" is not on a line; the field is present either way.
+        "line_id": item.line_key or "",
+        "review_claimed_by": hold["holder"] or "",
+        "blocked_by": [items_svc.render_ref(db, d, block_scope)
+                       for d in prioritization.blocked_by(ctx, item)],
+    }
+    if hold["lapse"]:
+        row["review_claim_lapse"] = hold["lapse"]
+    return row
 
 
 def _shard_dict(shard) -> dict:
@@ -4077,14 +4132,25 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             stored_line = _backlog_line(db, pid, args.get("line_id"))
         # The wait pass asks once, with no status, and reads every open row in the
         # scope. A caller that also names `status` keeps that narrower filter.
-        open_statuses = None
-        if args.get("cross_project_waits") and not args.get("status"):
+        # `statuses` is explicit and wins: dropping it would return the wider page
+        # and the caller would read that as the filter matching (GRPH-1799).
+        open_statuses = _status_list(args.get("statuses"))
+        if open_statuses is None and args.get("cross_project_waits") and not args.get("status"):
             open_statuses = ("next", "backlog", "blocked", "in_progress")
         rows = items_svc.search_items(
             db, args.get("query", ""), status=args.get("status"), project_id=pid,
             tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
             line_id=stored_line, scopes_union=scope, statuses=open_statuses,
         )
+        if args.get("hold"):
+            # GRPH-2639. One context for the page, no brief. This is the read a
+            # --line cycle uses for stale review holds and line membership.
+            from app.services import prioritization
+
+            block_scope = readable if pid in readable else [*readable, pid]
+            ctx = prioritization.context(db, pid) if rows else None
+            shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
+            return _paginate(shaped, args, fields=HOLD_FIELDS)
         lean = not _full(args)
         # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
         # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
@@ -4240,7 +4306,31 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if details is None:
             raise errors.NotFound(f"item not found: {args['id']}")
         # PRD-35 D2: the delegation brief rides on the read a planner already makes.
-        details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
+        # GRPH-2639. Time the phases. `include_brief: false` skips the build, including
+        # the tier decider. The default stays true: every spawn reads the brief, and a
+        # local stub does not show the decider dominating. `brief_ms` says whether it
+        # does on the server that was asked. Reply-only; not on the manifest.
+        if args.get("include_brief") is False:
+            details["brief_ms"] = {
+                "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
+        else:
+            phases = {"decider": 0.0, "measured": 0.0}
+            token = delegation_svc.brief_phases.set(phases)
+            started = time.perf_counter()
+            try:
+                details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
+            finally:
+                delegation_svc.brief_phases.reset(token)
+            total_ms = (time.perf_counter() - started) * 1000.0
+            decider_ms = phases["decider"] * 1000.0
+            measured_ms = phases["measured"] * 1000.0
+            details["brief_ms"] = {
+                "total": round(total_ms, 3),
+                "decider": round(decider_ms, 3),
+                "measured": round(measured_ms, 3),
+                "other": round(max(0.0, total_ms - decider_ms - measured_ms), 3),
+                "skipped": False,
+            }
         # GRPH-2499. Whether a review seat on THIS credential would be refused the item as
         # not independent of its builder. Only sent when it would: a drain reads it before
         # it starts a reviewer that could only exit.
@@ -4482,8 +4572,15 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if name == "collision_clusters":
         from app.services import collision as collision_svc
 
-        clusters = collision_svc.clusters_for_project(db, pid, args.get("status"),
-                                                      prd_id=_prd_ref(db, pid, args.get("prd_id")))
+        # GRPH-2639. `line_id` is resolved the way `search_items` resolves it: a blank
+        # or unknown line is a validation error, not the whole project.
+        stored_line = None
+        if args.get("line_id") is not None:
+            stored_line = _backlog_line(db, pid, args.get("line_id"))
+        clusters = collision_svc.clusters_for_project(
+            db, pid, args.get("status"),
+            prd_id=_prd_ref(db, pid, args.get("prd_id")),
+            line_id=stored_line)
         # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
         # resolves them (PRD-13). The service layer works in stored ids because that is what
         # is frozen; the boundary is where they become the tag-rendered form.

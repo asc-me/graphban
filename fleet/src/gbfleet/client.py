@@ -200,6 +200,10 @@ class Graphban:
     #: its child never appears on, and the child reads a backlog that is not its own.
     #: Empty means today's behaviour: the server picks.
     project_id: str = ""
+    #: Seconds inside `call`, the RPC only. A refused tool (`NotPermitted`) is not a server
+    #: call and does not count. A `--line` cycle reports this before its first delegation
+    #: (GRPH-2639).
+    server_s: float = 0.0
     _ids: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False)
     _http: httpx.Client | None = field(default=None, repr=False)
 
@@ -247,23 +251,27 @@ class Graphban:
                 "`gbagent.coord.WORKER_TOOLS` for the agent. Say why in the same commit."
             )
 
-        if self.project_id and "project_id" not in arguments:
-            arguments = {**arguments, "project_id": self.project_id}
-        result = self._rpc("tools/call", {"name": tool, "arguments": arguments}, label=tool)
+        started = time.perf_counter()
+        try:
+            if self.project_id and "project_id" not in arguments:
+                arguments = {**arguments, "project_id": self.project_id}
+            result = self._rpc("tools/call", {"name": tool, "arguments": arguments}, label=tool)
 
-        if result.get("isError"):
-            err = (result.get("structuredContent") or {}).get("error") or {}
-            raise ToolFailed(
-                tool,
-                code=str(err.get("code") or "error"),
-                message=str(err.get("message") or _text_of(result)),
-                hint=str(err.get("hint") or ""),
-            )
+            if result.get("isError"):
+                err = (result.get("structuredContent") or {}).get("error") or {}
+                raise ToolFailed(
+                    tool,
+                    code=str(err.get("code") or "error"),
+                    message=str(err.get("message") or _text_of(result)),
+                    hint=str(err.get("hint") or ""),
+                )
 
-        structured = result.get("structuredContent")
-        if isinstance(structured, dict):
-            return structured
-        raise ProtocolError(f"{tool}: reply carried no structuredContent")
+            structured = result.get("structuredContent")
+            if isinstance(structured, dict):
+                return structured
+            raise ProtocolError(f"{tool}: reply carried no structuredContent")
+        finally:
+            self.server_s += time.perf_counter() - started
 
     def post_attempt(self, **payload: Any) -> dict | None:
         """Telemetry, on the ONE REST path this client may reach (PRD-38 D3).

@@ -41,8 +41,14 @@ HOLD_WITHHELD = "withheld"
 #: Reported once per change, not every poll (the GRPH-817 rule).
 _stale_holds = _Repeats()
 
+#: The caller did not pass a row. Distinct from None, which is a batch that was read and
+#: does not contain this item: that stays held and does not fall through to one
+#: `get_item_details` per missing id (GRPH-2639). That fallback is the loop this exists
+#: to remove.
+_UNREAD_ROW = object()
 
-def _stale_review_hold(planner: Graphban, hold: dict) -> tuple[str, str]:
+
+def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW) -> tuple[str, str]:
     """(kind, why) for a review hold no live agent owns, or ("", "") when it is held (GRPH-1832).
 
     A hold the server names a live reviewer for is held. Otherwise the holding item is read
@@ -50,16 +56,22 @@ def _stale_review_hold(planner: Graphban, hold: dict) -> tuple[str, str]:
     has left `review` is HOLD_GONE; one still in review that nobody has claimed is
     HOLD_UNSTAFFED. A hold that names no item, or whose item cannot be read, stays held:
     unknown is not free.
+
+    `row` is that read when the caller already made it (one `search_items` for a `--line`
+    cycle, GRPH-2639). `_UNREAD_ROW` is the old path: one `get_item_details` per hold, which
+    the callers that lift a cluster without a batch still use. A batch that simply lacks
+    this id passes None and stays held — it does not open the per-item loop.
     """
     if hold.get("live_holder"):
         return "", ""
     item = str(hold.get("by") or "").strip()
     if not item:
         return "", ""
-    try:
-        row = planner.call("get_item_details", id=item)
-    except (ToolFailed, NotPermitted, ServerUnreachable):
-        return "", ""
+    if row is _UNREAD_ROW:
+        try:
+            row = planner.call("get_item_details", id=item)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return "", ""
     if not isinstance(row, dict) or not row.get("status"):
         return "", ""
     status = str(row.get("status"))
@@ -73,8 +85,13 @@ def _stale_review_hold(planner: Graphban, hold: dict) -> tuple[str, str]:
     return "", ""
 
 
-def _lift_stale_review_holds(planner: Graphban, got):
+def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
     """Re-read every review hold no live agent owns, each cycle (GRPH-1832).
+
+    `rows`, when passed, is the one items read for this cycle (GRPH-2639): id to the light
+    hold row. A hold whose id is not in it stays held and is not opened with
+    `get_item_details`. Omit `rows` and each hold is still read on its own — the callers
+    that lift a cluster they were handed, with no batch, keep that path.
 
     The supervisor sized its wave off the server's `held_by: ["review"]` and never asked
     whether the review was still there. A reviewer bounced GRPH-1828 to `next`, the cluster
@@ -102,7 +119,14 @@ def _lift_stale_review_holds(planner: Graphban, got):
             continue
         reviews = [h for h in cluster.get("held_because") or []
                    if isinstance(h, dict) and h.get("reserved") == "review"]
-        read = [_stale_review_hold(planner, h) for h in reviews]
+        if rows is None:
+            read = [_stale_review_hold(planner, h) for h in reviews]
+        else:
+            # A missing id is None, not unread: the batch was the read. Do not call
+            # get_item_details once per gap — that is the loop a --line cycle spent
+            # ~7.5s on, per hold (GRPH-2639).
+            read = [_stale_review_hold(
+                planner, h, rows.get(str(h.get("by") or "").strip())) for h in reviews]
         kinds = {k for k, _ in read}
         if not reviews or "" in kinds:
             out.append(cluster)
@@ -559,8 +583,19 @@ def review_refusal(details: dict) -> str:
     refused = " ".join(str(details.get("review_refused") or "").split())
     if refused:
         return f"{REVIEW_REFUSED}: {details.get('id') or '(item)'}: {refused}"
-    brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
-    deps = [str(d).strip() for d in brief.get("blocked_by") or [] if str(d or "").strip()]
+    # A full `get_item_details` carries `brief.blocked_by`. The light hold row (GRPH-2639)
+    # carries `blocked_by` on the row itself and has no brief. A brief that is present wins,
+    # including an empty one: that read looked. A row with no brief and no `blocked_by` key
+    # did not look, and is not "no blockers" — it stays reviewable here, so the lift keeps
+    # the cluster held (unstaffed) rather than freeing siblings on a field nobody sent.
+    brief = details.get("brief")
+    if isinstance(brief, dict):
+        src = brief.get("blocked_by") or []
+    elif "blocked_by" in details:
+        src = details.get("blocked_by") or []
+    else:
+        src = []
+    deps = [str(d).strip() for d in src if str(d or "").strip()]
     if deps:
         return (f"{REVIEW_REFUSED_DEPENDENCY}: depends on {', '.join(deps)}, which "
                 f"{'is' if len(deps) == 1 else 'are'} not done")
