@@ -50,6 +50,9 @@ weighted files (sampled at 0.5-6s, committed sum 96.13), the 34 at 0.506x/0.509x
 new file's median of its three scaled readings committed. No new file varied by more than
 1.5x across the passes. Main was at 26 unweighted against the limit of 25 in
 `test_every_test_file_has_a_weight`, so every PR adding a test file went red on that alone.
+Meanwhile three files landed carrying the median (3.12) instead of a measurement: two were in
+the 26 and take their measured figure; `tests/test_collision_shared_files.py` was measured the
+same way against the same 34 (0.545x/0.533x/0.531x), median 7.10.
 """
 from __future__ import annotations
 

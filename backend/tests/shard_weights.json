@@ -87,7 +87,7 @@
 "tests/test_code_push.py": 3.14,
 "tests/test_collision.py": 3.42,
 "tests/test_collision_decisions.py": 1.45,
-"tests/test_collision_shared_files.py": 3.12,
+"tests/test_collision_shared_files.py": 7.1,
 "tests/test_completeness.py": 3.86,
 "tests/test_completion_does_not_block.py": 6.24,
 "tests/test_completion_standard.py": 2.61,
