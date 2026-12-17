@@ -1285,6 +1285,32 @@ def test_status_reads_a_merge_pending_record_as_not_idle(tmp_path: Path, monkeyp
     assert "drained" not in line
 
 
+def test_exit_zero_waiting_is_not_idle_and_names_the_other_item():
+    """GRPH-2579. A drain whose only remaining work waits on a linked project
+    exits 0 with ``reason: waiting``. That is not idle between runs.
+
+    Sabotage: drop ``waiting`` from ``_NOT_BETWEEN_RUNS`` and this is idle.
+    """
+    waiting = _drain(run_reason="waiting", stall="GRPH-9 waiting on GRPH-8")
+    assert not waiting.idle
+    line = waiting.line()
+    assert "waiting:" in line and "GRPH-8" in line
+    assert "idle between runs" not in line
+
+
+def test_last_run_reads_a_waiting_detail(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    (tmp_path / "logs").mkdir()
+    log = tmp_path / "logs" / "d.log"
+    log.write_text(
+        '{"reason": "waiting", "exit": 0, "detail": "GRPH-9 waiting on GRPH-8"}\n')
+    assert service.last_run("d") == ("waiting", 0, "GRPH-9 waiting on GRPH-8")
+    log.write_text(
+        '{"reason": "waiting", "exit": 0, '
+        '"cross_project_waits": ["GRPH-9 waiting on GRPH-8"]}\n')
+    assert service.last_run("d") == ("waiting", 0, "GRPH-9 waiting on GRPH-8")
+
+
 def test_exit_zero_without_reason_is_unknown_not_idle():
     s = _drain(run_reason="")
     assert not s.idle and "reason unknown" in s.line()

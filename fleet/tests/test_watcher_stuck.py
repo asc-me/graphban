@@ -332,6 +332,35 @@ def test_an_orphaned_in_progress_item_spawns_an_unstick_while_others_move(tmp_pa
     assert [s[:2] for s in started] == [("d", "idle")], logs
 
 
+_WAIT = "waiting on GRPH-8 [gbfleet cross-project wait]"
+
+
+def test_a_drain_whose_build_items_all_wait_on_a_linked_project_names_it():
+    """Sabotage: drop the `cross_project_wait` branch in `cycle_stuck` and the
+    three cycles spawn an unstick child."""
+    row = _one([{"id": "GRPH-9", "status": "blocked", "blocker": _WAIT, "tags": []}])
+    assert row["cross_project_wait"] is True
+    assert "GRPH-9" in row["detail"] and "GRPH-8" in row["detail"]
+    assert row["reason"] == "idle"
+
+
+def test_a_mix_of_a_wait_and_other_build_work_is_not_only_a_wait():
+    row = _one([
+        {"id": "GRPH-9", "status": "blocked", "blocker": _WAIT, "tags": []},
+        {"id": "GRPH-7", "status": "next", "blocker": "", "tags": []},
+    ])
+    assert not row.get("cross_project_wait")
+
+
+def test_a_linked_project_wait_spawns_nothing_for_three_cycles(tmp_path):
+    row = _one([{"id": "GRPH-9", "status": "blocked", "blocker": _WAIT, "tags": []}])
+    started, logs = [], []
+    for _ in range(3):
+        _cycle(FakeView(row), tmp_path, started, logs)
+    assert started == []
+    assert "waiting on a linked project's item" in "\n".join(logs)
+
+
 def test_an_unclaimed_review_is_stuck_while_another_item_has_ci_running():
     row = _one([{"id": "R", "status": "review"},
                 {"id": "C", "status": "in_progress", "claimed_by": "GRPH-A9",

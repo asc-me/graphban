@@ -151,6 +151,11 @@ class Report:
             # read and none are gone; the sentence means one filing says gone.
             **({"link_status": self.wave.link_status}
                if self.wave and self.wave.link_status is not None else {}),
+            # GRPH-2579. Absent when briefs were not read. [] means they were
+            # read and no item waits on a linked project. A sentence names the
+            # other project's item.
+            **({"cross_project_waits": list(self.wave.cross_project_waits)}
+               if self.wave and self.wave.cross_project_waits is not None else {}),
             "review": list(self.review),
             # GRPH-1188: with `--prd`, items in review that belong to another PRD or to none.
             # Informational only — this run neither spawns for them nor fails on them, since
