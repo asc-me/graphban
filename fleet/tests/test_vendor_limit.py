@@ -24,6 +24,7 @@ operator debugging the wrong component:
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,42 @@ def _no_roster():
     return {"agents": []}
 
 
+#: Looks at the stand-in, not a wall-clock budget. A 0.5s registration window used to
+#: bound process startup: on Fleet tests (Windows) the one-line child was still running
+#: when that window elapsed, and the limit on stdout was killed as NeverRegistered
+#: (`still not registered after 0s` — 0.5 formats as 0). A look the host is late for is
+#: not charged. Nothing a passing run does waits out the count; it returns when the
+#: process has exited. The count only ends a child that never exits.
+_EXIT_LOOKS = 6000
+_EXIT_LOOK = 0.02
+
+
+def _until_exited(child) -> None:
+    for _ in range(_EXIT_LOOKS):
+        if child.process.poll() is not None:
+            return
+        time.sleep(_EXIT_LOOK)
+    raise AssertionError(
+        "the stand-in vendor never exited; the registration window is not "
+        "the hang guard for process startup"
+    )
+
+
+def _classify(child) -> None:
+    """Read the exit only after the process has exited, with the window already spent.
+
+    `await_registration` checks the deadline while the child is still running, and
+    checks the exit first once it has stopped. Spending the window here is the
+    Windows failure on purpose: startup took longer than 0.5s. A deadline check
+    that runs before the exit check raises NeverRegistered and these tests go red.
+    """
+    _until_exited(child)
+    spent = lambda: child.started_at + 10.0
+    await_registration(
+        child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None, clock=spent,
+    )
+
+
 # ---- 1. the message is found ------------------------------------------------------------
 
 def test_a_limit_on_stdout_is_reported_as_the_account_not_the_adapter(
@@ -80,12 +117,32 @@ def test_a_limit_on_stdout_is_reported_as_the_account_not_the_adapter(
     )
 
     with pytest.raises(VendorLimit) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        _classify(child)
 
     said = str(exc.value)
     assert "out of quota" in said
     assert "resets 12:20pm" in said, "swallowed the one part that tells you what to do"
     assert exc.value.adapter == "claude"
+
+
+def test_a_start_slower_than_the_window_is_still_the_account(
+    scripts, tmp_path: Path, log_dir: Path
+):
+    """Startup is not the registration window.
+
+    The child sleeps longer than the 0.5s window, which is what a loaded Windows
+    runner did to a one-line process: the limit was on stdout and the report was
+    NeverRegistered. Sabotage: drop `_until_exited` from `_classify` and the spent
+    clock kills this child before it prints."""
+    child = _child_that(
+        scripts, tmp_path, log_dir,
+        f"import sys, time\ntime.sleep(1)\nprint({SAID!r})\nsys.exit(1)\n",
+    )
+
+    with pytest.raises(VendorLimit) as exc:
+        _classify(child)
+
+    assert SAID in str(exc.value)
 
 
 def test_a_limit_on_stderr_is_found_too(scripts, tmp_path: Path, log_dir: Path):
@@ -97,7 +154,7 @@ def test_a_limit_on_stderr_is_found_too(scripts, tmp_path: Path, log_dir: Path):
     )
 
     with pytest.raises(VendorLimit):
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        _classify(child)
 
 
 # ---- 2. a distinguishable type ----------------------------------------------------------
@@ -121,7 +178,7 @@ def test_a_real_crash_is_still_reported_as_a_crash(scripts, tmp_path: Path, log_
     )
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        _classify(child)
 
     assert not isinstance(exc.value, VendorLimit), "guessed from the word 'limit'"
 
@@ -136,7 +193,7 @@ def test_both_streams_are_printed_when_it_is_a_crash(scripts, tmp_path: Path, lo
     )
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        _classify(child)
 
     said = str(exc.value)
     assert "stdout tail:" in said and "a clue nobody could see" in said
@@ -153,7 +210,7 @@ def test_an_adapter_this_package_does_not_know_is_not_a_limit(
     )
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        _classify(child)
 
     assert not isinstance(exc.value, VendorLimit)
 
@@ -181,7 +238,7 @@ def test_the_error_quotes_the_whole_measured_line(scripts, tmp_path: Path, log_d
     )
 
     with pytest.raises(VendorLimit) as exc:
-        await_registration(child, _no_roster, window=0.5, poll=0.05, sleep=lambda _: None)
+        _classify(child)
 
     assert SAID in str(exc.value)
 

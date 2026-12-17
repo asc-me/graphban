@@ -1408,10 +1408,13 @@ def _loop(
     # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
     # its record: it leases each cluster from the server before it seats it, and declares its
     # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
+    # GRPH-2596. Looked up here, not at import, so a test that points CONFIG_DIR at a
+    # temp directory is the directory this process reads its host id from.
+    from .service import CONFIG_DIR
     host_leases = (heartbeat_mod.DrainLeases(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
-        tip=heartbeat_mod.remote_tip(repo))
+        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to
         # lease from; every real `Graphban` has the method, so a real drain never skips it.
         if drain is not None and callable(getattr(planner, "post_cluster_lease", None))

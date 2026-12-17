@@ -619,13 +619,20 @@ class Graphban:
 
     def post_drain_host(self, *, agent_id: str, drain: str, host: str,
                         capacity: int | None, adapters: list[str], seats: int,
-                        keep: list[dict], timeout: float = 10.0) -> dict:
+                        keep: list[dict], host_id: str | None = None,
+                        host_proof: str | None = None,
+                        timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
-        Raises ObservationRefused when it did not land."""
+        `host_id` (GRPH-2596) is the id this machine saved. None is an older caller and is
+        not sent. `host_proof` is the secret the last accepted declaration returned; a
+        restart sends it so the saved id is kept. None is not sent. Raises
+        ObservationRefused when it did not land."""
         payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
                    "adapters": list(adapters), "seats": seats, "keep": list(keep),
-                   "project_id": self.project_id or None}
+                   "host_id": host_id, "project_id": self.project_id or None}
+        if host_proof:
+            payload["host_proof"] = host_proof
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")
