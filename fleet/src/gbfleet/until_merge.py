@@ -1404,7 +1404,8 @@ def _bounce_review(planner, item: str, head: str, reason: str, agent_id: str,
     """
     if planner is None or not item:
         return False
-    args: dict = {"id": item, "reason": reason}
+    # Absent kind is stored as NULL and left out of the review gate rows (GRPH-2369).
+    args: dict = {"id": item, "reason": reason, "kind": "defect"}
     if agent_id:
         args["agent_id"] = agent_id
     try:

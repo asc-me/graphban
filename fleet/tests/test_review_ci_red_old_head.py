@@ -233,6 +233,7 @@ def test_a_pr_opened_for_the_new_head_bounces_when_it_is_dirty(git_repo: Path, m
     assert len(bounce) == 1
     assert "behind origin/main with conflicts; the child resolves them first" in bounce[0]["reason"]
     assert "web/src/App.tsx" in bounce[0]["reason"]
+    assert bounce[0].get("kind") == "defect"
     assert steps.index("propose") < steps.index("pr_view") < steps.index("review_pr_conflict")
     assert "review_waits_on_ci" not in steps
 

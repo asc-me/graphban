@@ -7,7 +7,11 @@ drain used to log `review_waits_on_ci` on every pass.
 Sabotage: make `pr_conflicts` return False — the DIRTY row waits, because the
 merge state was not read. Make `no_ci_expired` return False — the clean row
 past the window waits, because the no-run check was skipped. Each failure is
-the row sitting in the CI wait, not a bounce.
+the row sitting in the CI wait, not a bounce. Pass `allow_no_run=True` from
+`_ci_attested` for every row — the clean PR whose ledger is not waiting gets
+bounced. Delete `if review_held(row): return False` — the DIRTY PR a live
+reviewer holds gets bounced. Drop `kind` from `_bounce_review` — the bounce
+calls no longer carry `defect`.
 """
 from __future__ import annotations
 
@@ -77,6 +81,9 @@ class _Planner:
 def _bounce(planner: _Planner) -> dict:
     bounces = [args for tool, args in planner.calls if tool == "bounce"]
     assert len(bounces) == 1
+    # A bounce with no kind is left out of the review gate rows. Drop `kind`
+    # from `_bounce_review` and this fails.
+    assert bounces[0].get("kind") == "defect"
     return bounces[0]
 
 
@@ -199,6 +206,41 @@ def test_a_running_rollup_is_not_bounced_as_no_ci(monkeypatch):
         monkeypatch, _pr(age_s=WINDOW + 60), verdict=("pending", HEAD, ""))
     planner = _Planner()
     row = {"id": "GRPH-1", "branch": "gb/x", "head_commit": HEAD}
+    assert _ci_attested([row], Path("."), set(), planner=planner) == ([], [row], [])
+    assert planner.calls == []
+    assert [ev for ev, _ in seen] == ["review_waits_on_ci"]
+
+
+def test_a_clean_pr_with_no_ledger_ci_stays_reviewable(monkeypatch):
+    """No CI attestation means the ledger is not waiting. The window does not bounce it.
+
+    A repo with no CI stays reviewable: GitHub's unknown rollup is the whole
+    answer, and a bounce here would send every such PR back 15 minutes after
+    its head, again on every resubmit.
+
+    Sabotage: in `_ci_attested`, pass `allow_no_run=True` instead of
+    `ledger_state == "waiting" and not github_pending`. This row is bounced
+    (`review_ci_never_ran`) and is not reviewable.
+    """
+    seen = _install(monkeypatch, _pr(age_s=WINDOW + 1))
+    planner = _Planner()
+    row = {"id": "GRPH-1", "branch": "gb/x", "head_commit": HEAD, "evidence": []}
+    assert _ci_attested([row], Path("."), set(), planner=planner) == ([row], [], [])
+    assert planner.calls == []
+    assert [ev for ev, _ in seen] == []
+
+
+def test_a_dirty_pr_a_live_reviewer_holds_is_not_bounced(monkeypatch):
+    """A live `review_claimed_by` is left to that reviewer, even when the PR is DIRTY.
+
+    Sabotage: delete `if review_held(row): return False` in
+    `_release_if_ci_will_not_run`. This row is bounced (`review_pr_conflict`)
+    on the first pass.
+    """
+    seen = _install(monkeypatch, _pr(status="DIRTY", mergeable="CONFLICTING", age_s=60))
+    planner = _Planner()
+    row = _waiting_row()
+    row["review_claimed_by"] = "GRPH-R1"
     assert _ci_attested([row], Path("."), set(), planner=planner) == ([], [row], [])
     assert planner.calls == []
     assert [ev for ev, _ in seen] == ["review_waits_on_ci"]
