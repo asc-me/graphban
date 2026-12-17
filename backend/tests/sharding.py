@@ -44,17 +44,22 @@ weights:
 - `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
   2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
 
-GRPH-2628 (2026-12-17) put the 26 files that had landed unweighted since then on the same
-scale the same way, all in one session: three serial Postgres 16 passes of those 26 plus 34
-weighted files (sampled at 0.5-6s, committed sum 96.13), the 34 at 0.506x/0.509x/0.520x, each
-new file's median of its three scaled readings committed. No new file varied by more than
-1.5x across the passes. Main was at 26 unweighted against the limit of 25 in
-`test_every_test_file_has_a_weight`, so every PR adding a test file went red on that alone.
-Meanwhile three files landed carrying the median (3.12) instead of a measurement: two were in
-the 26 and take their measured figure (`tests/test_reservation_shrink.py` 3.8,
-`tests/test_search_wait_scope.py` 1.48); `tests/test_collision_shared_files.py` was measured the
-same way against the same 34 (0.545x/0.533x/0.531x), median 7.10.
-`tests/test_release_channels.py` arrived with GRPH-2620 already scaled (11.19) and is kept.
+On 2026-12-17 the 26 files that still had no weight were put on that same scale,
+not appended raw. One serial Postgres session held those 26 plus 34 reference
+files whose committed weights sit between 1.2s and 3.0s (sum 63.89). Three
+passes; the references ran at 1.320x, 1.252x and 1.305x, so each new file's
+median setup+call was divided by 1.305.
+
+Two files were already in the table at the flat median (3.12), so that session
+left them unmeasured. GRPH-2628 weighed only those two, on this same scale:
+three serial Postgres passes beside the same 34 reference files (committed sum
+63.89). The references ran at 1.316x, 1.272x and 1.303x, so each median
+setup+call was divided by 1.303.
+
+- `tests/test_collision_shared_files.py`: 3.58/3.53/3.73s (median 3.58), so
+  3.58/1.303 = 2.75.
+- `tests/test_reservation_shrink.py`: 3.62/3.65/3.89s (median 3.65), so
+  3.65/1.303 = 2.80.
 """
 from __future__ import annotations
 
