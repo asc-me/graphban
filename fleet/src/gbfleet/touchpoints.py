@@ -18,9 +18,14 @@ that overwrite would have collapsed is why the server unions rather than replace
 
 from __future__ import annotations
 
+import re
 import subprocess
+from dataclasses import replace
 
 from .worktree import Worktree, default_ref, is_seat_relative, remote_for
+
+# New-side hunk: `@@ -old +start[,count] @@`. A count of 0 is a deletion.
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _own_base(tree: Worktree) -> str:
@@ -77,6 +82,92 @@ def measure(tree: Worktree) -> list[str]:
 
     changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     return sorted(f for f in changed if not is_seat_relative(f))
+
+
+def pushed_diff(tree: Worktree, branch: str = "") -> dict | None:
+    """The three-dot diff of one pushed branch, or None when git cannot be read.
+
+    None is not an empty diff. The caller omits the field and the reservation stays
+    whole: a failed read must never free a file (GRPH-2611). An empty `files` list
+    is a diff that was read and changed nothing of this branch's own.
+
+    The left side is the trunk merge-base (`_own_base`), the same point
+    `gbfleet check-touchpoints` measures from. `cut...head` would count commits the
+    branch picked up by merging main. Seat files are excluded. A deletion is stored
+    as `[start, start - 1]` so the server treats that line as unplaced and keeps
+    the file.
+    """
+    try:
+        return _pushed_diff(tree, branch)
+    except Exception:  # noqa: BLE001 — unreadable stays reserved
+        return None
+
+
+def _pushed_diff(tree: Worktree, branch: str) -> dict | None:
+    branch = branch or tree.branch
+    if not tree.base or not branch:
+        return None
+    stand = tree if branch == tree.branch else replace(tree, branch=branch)
+    left = _own_base(stand)
+    if not left:
+        return None
+    spec = f"{left}...{branch}"
+    names = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "--name-status", spec],
+        cwd=str(tree.repo), capture_output=True, text=True,
+    )
+    if names.returncode != 0:
+        return None
+    patch = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "-U0", spec],
+        cwd=str(tree.repo), capture_output=True, text=True,
+    )
+    if patch.returncode != 0:
+        return None
+    files = _status_paths(names.stdout)
+    return {"files": files, "hunks": _hunks(patch.stdout, set(files))}
+
+
+def _status_paths(text: str) -> list[str]:
+    """Every path a name-status line names, rename and copy included.
+
+    A rename touches both sides. Listing only the new name would free the old
+    path, and a file is freed only when the diff does not touch it at all.
+    """
+    out: list[str] = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        for raw in parts[1:]:
+            path = raw.strip()
+            if len(path) >= 2 and path[0] == path[-1] == '"':
+                path = path[1:-1]
+            if path and not is_seat_relative(path) and path not in out:
+                out.append(path)
+    return sorted(out)
+
+
+def _hunks(patch: str, files: set[str]) -> dict[str, list[list[int]]]:
+    current = ""
+    out: dict[str, list[list[int]]] = {}
+    for line in patch.splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+            continue
+        if line.startswith("+++ "):
+            current = ""
+            continue
+        match = _HUNK.match(line)
+        if not match or current not in files:
+            continue
+        start = int(match.group(1))
+        count = int(match.group(2)) if match.group(2) is not None else 1
+        if count <= 0:
+            out.setdefault(current, []).append([start, start - 1])
+        else:
+            out.setdefault(current, []).append([start, start + count - 1])
+    return out
 
 
 def including_stream(adapter: str, git_paths: list[str], stdout: str) -> list[str]:

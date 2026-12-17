@@ -19,6 +19,7 @@ from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
 from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
+from app.schemas import ReservationDiff
 from app.services import events as events_svc
 from app.services import fleet as fleet_svc
 from app.services import fleet_matrix
@@ -818,6 +819,8 @@ class ObservationIn(BaseModel):
     #: `kind="rule_would_have"` (GRPH-1778): the observing rule and the outcome it would have had.
     rule_id: str | None = None
     outcome: str | None = None
+    #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
+    diff: ReservationDiff | None = None
 
 
 @router.post("/observations")
@@ -837,6 +840,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             base=body.base, url=body.url, commit=body.commit, reason=body.reason,
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
+            diff=body.diff.model_dump() if body.diff is not None else None,
         )
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

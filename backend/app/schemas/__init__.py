@@ -726,6 +726,19 @@ class SnoozeIn(BaseModel):
     until: datetime
 
 
+class ReservationDiff(BaseModel):
+    """The files a pushed three-dot diff changed, and the new-side hunks in each (GRPH-2611).
+
+    The supervisor sends this on a `committed` build outcome. Absent means the diff was
+    not read, and the reservation stays whole. `files` empty means the diff was read and
+    changed nothing. A hunk is `[start, end]`, inclusive; an end below its start is a
+    deletion and counts as a line the code map could not place.
+    """
+
+    files: list[str] = []
+    hunks: dict[str, list[list[int]]] = {}
+
+
 class ItemUpdate(BaseModel):
     title: str | None = None
     description: str | None = None

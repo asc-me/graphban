@@ -6063,9 +6063,22 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
             continue
         commit = _branch_head(tree.repo, branch) if item_outcome != "nothing" else ""
         reason = "; ".join(r for r in (item_why, divert if index == 0 else "") if r)
-        _observe(wave, client, item, "build outcome not recorded",
-                 kind="build_outcome", branch=branch, outcome=item_outcome,
-                 commit=commit or None, reason=reason or None)
+        payload = {
+            "kind": "build_outcome", "branch": branch, "outcome": item_outcome,
+            "commit": commit or None, "reason": reason or None,
+        }
+        # GRPH-2611. Only a committed push carries a diff, and only when git could
+        # read it. `nothing` and `stranded` have no push to shrink from. Omitting
+        # `diff` — never sending `[]` — is what leaves the reservation whole.
+        if item_outcome == "committed" and commit:
+            stand = tree if branch == tree.branch else replace(tree, branch=branch)
+            try:
+                diff = tp_mod.pushed_diff(stand)
+            except Exception:  # noqa: BLE001 — an unreadable diff must not free a file
+                diff = None
+            if diff is not None:
+                payload["diff"] = diff
+        _observe(wave, client, item, "build outcome not recorded", **payload)
 
 
 def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:
