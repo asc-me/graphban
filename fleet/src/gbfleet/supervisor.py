@@ -313,6 +313,12 @@ class Wave:
     #: published and NOT proposed is work nobody has been asked to merge, which is the
     #: state this exists to make visible rather than to hide.
     proposed: dict = field(default_factory=dict)
+    #: GRPH-2599. This cycle's measured capabilities (`gh`, `push`, adapters).
+    #: None is not a routed drain host: PR opening stays as it was. A list without
+    #: `gh` still pushes and records the build, and does not open a PR.
+    capabilities: list[str] | None = None
+    #: branch -> why this host left the PR for another host of the same record.
+    pr_handoff: dict[str, str] = field(default_factory=dict)
     #: What became of finishing each signed-off item's merge, by item id (GRPH-846). Only
     #: populated under `--merge`; empty otherwise means "not asked", never "nothing to
     #: merge". `Merged.final` says whether the row is settled or still being re-asked.
@@ -4123,7 +4129,12 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     if pushed.ok and client is not None and child is not None and child.seat_id:
         client.post_attempt(enrolment_id=child.seat_id, branch_published=True)
     if pushed.ok and propose_prs:
-        _propose(wave, tree, client=client, child=child, base_override=base_branch)
+        # GRPH-2599. The call. A measured list without `gh` still pushed, above.
+        # Opening the PR is the next host of this record that declares `gh`.
+        if not propose_mod.opens_prs(wave.capabilities):
+            wave.pr_handoff[target] = propose_mod.NO_GH_HANDOFF
+        else:
+            _propose(wave, tree, client=client, child=child, base_override=base_branch)
     return target if pushed.ok else ""
 
 
@@ -4912,6 +4923,24 @@ def _should_leave_done(got: "propose_mod.Merged") -> bool:
 NO_MERGE_PENDING = "no merge is pending"
 
 
+def _has_pull_url(row: dict) -> bool:
+    """True when the item already names a pull request."""
+    if propose_mod._pr_field_url(row.get("pr")):
+        return True
+    for entry in row.get("evidence") or []:
+        if isinstance(entry, dict) and "/pull/" in str(entry.get("url") or ""):
+            return True
+    return False
+
+
+def _handed_off(row: dict) -> bool:
+    """True when a build outcome says this host has no gh (GRPH-2599)."""
+    for entry in row.get("evidence") or []:
+        if isinstance(entry, dict) and "this host has no gh" in str(entry.get("detail") or ""):
+            return True
+    return False
+
+
 @dataclass
 class Merger:
     """Finishes the merge for items that reach `done` (GRPH-846, GRPH-880). Off unless asked.
@@ -4998,6 +5027,11 @@ class Merger:
     verified_path: Path | None = None
     _verified: dict[str, str] = field(default_factory=dict, repr=False)
     _verified_loaded: bool = field(default=False, repr=False)
+    #: GRPH-2599. The last capability notice this process posted, so a tick that
+    #: sees the same waiting items does not post it again. None means not posted.
+    _capability_notice: tuple | None = None
+    #: Review items this process already opened a handed-off PR for.
+    _handoffs_opened: set[str] = field(default_factory=set, repr=False)
 
     def note_review(self, rows: list[dict]) -> None:
         """Rows currently in `review`. Kept for interface compatibility; candidacy is now
@@ -5024,6 +5058,13 @@ class Merger:
         # GRPH-880: discover candidates from the attestation, not from observing departures.
         if self.discover:
             self._discover_candidates(wave)
+        # GRPH-2599. The call. A measured list without `gh` does not open a PR and
+        # does not take a signed-off item out of `done`. None is not that list.
+        if not propose_mod.opens_prs(getattr(wave, "capabilities", None)):
+            self._notice_missing_gh(wave)
+            return False
+        self._notice_missing_gh(wave)
+        self._open_gh_handoffs(wave)
         merged_any = False
         release: str | None = None
         for item_id in list(self.watching):
@@ -5059,6 +5100,174 @@ class Merger:
             # — the same absence-reads-as-clean failure the check itself exists to avoid.
             wt_mod.refresh_ref(self.repo, self.remote, self.base)
         return merged_any
+
+    def _in_scope(self, row: dict) -> bool:
+        """The same scope `_discover_candidates` uses, for a row this tick read."""
+        item_id = str(row.get("id") or "")
+        if self.prd_id:
+            return str(row.get("prd_id") or "") == self.prd_id or item_id in self.watching
+        if self.line_id:
+            return str(row.get("line_id") or "") == self.line_id or item_id in self.watching
+        if self.scopes is not None:
+            prds, lines = self.scopes
+            return (str(row.get("prd_id") or "") in prds
+                    or str(row.get("line_id") or "") in lines
+                    or item_id in self.watching)
+        return True
+
+    def _drain_hosts(self) -> list | None:
+        """Live-host rows for this merger's drain, or None when the record was not read.
+
+        Unread, or a roster that does not list this drain, is not "nobody has gh".
+        """
+        if not self.drain:
+            return None
+        try:
+            roster = self.client.call("fleet_status")
+        except (NotPermitted, ToolFailed, ServerUnreachable):
+            return None
+        except Exception:  # noqa: BLE001 — a stand-in client raises its own unread
+            return None
+        if not isinstance(roster, dict) or not isinstance(roster.get("drains"), list):
+            return None
+        for row in roster["drains"]:
+            if isinstance(row, dict) and str(row.get("name") or "") == self.drain:
+                hosts = row.get("hosts")
+                return list(hosts) if isinstance(hosts, list) else None
+        return None
+
+    def _search_rows(self, status: str) -> list[dict]:
+        try:
+            payload = self.client.call(
+                "search_items", status=status, fields="full", limit=10_000)
+        except (NotPermitted, ToolFailed, ServerUnreachable):
+            return []
+        except Exception:  # noqa: BLE001 — an unread board is not an empty one to act on
+            return []
+        rows = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return []
+        return [r for r in rows if isinstance(r, dict)]
+
+    def _handed_off_rows(self) -> list[dict]:
+        """Review and in-progress items whose build said this host has no gh, and no PR."""
+        found: list[dict] = []
+        seen: set[str] = set()
+        for status in ("review", "in_progress"):
+            for row in self._search_rows(status):
+                item_id = str(row.get("id") or "")
+                if not item_id or item_id in seen or not self._in_scope(row):
+                    continue
+                if not _handed_off(row) or _has_pull_url(row):
+                    continue
+                if not str(row.get("branch") or "").strip():
+                    continue
+                seen.add(item_id)
+                found.append(row)
+        return found
+
+    def _waiting_on_gh(self) -> list[str]:
+        """Signed-off items still due, plus builds handed off with no PR yet."""
+        ids = list(self.watching)
+        for row in self._handed_off_rows():
+            item_id = str(row.get("id") or "")
+            if item_id and item_id not in ids:
+                ids.append(item_id)
+        return ids
+
+    def _notice_missing_gh(self, wave: Wave) -> None:
+        """One drain notice when no live host of this record declares `gh` (GRPH-2599).
+
+        A list on the wave is what makes this a routed host. None posts nothing.
+        Unread hosts post nothing. A live host that declares `gh` — including this
+        one — clears the notice. Empty waiting items clear it too. Nothing here
+        changes an item's status.
+        """
+        caps = getattr(wave, "capabilities", None)
+        if caps is None or not self.drain:
+            return
+        post = getattr(self.client, "post_drain_notice", None)
+        if not callable(post):
+            return
+        hosts = self._drain_hosts()
+        if hosts is None:
+            return
+        live_gh = any(
+            isinstance(h, dict) and h.get("live") and "gh" in (h.get("capabilities") or [])
+            for h in hosts)
+        if live_gh or "gh" in caps:
+            waiting: list[str] = []
+        else:
+            waiting = self._waiting_on_gh()
+        key = tuple(waiting)
+        if self._capability_notice == key:
+            return
+        try:
+            post(outcome="capability", drain=self.drain, condition="gh",
+                 open_items=[{"item": item_id, "reason": "waiting on gh"}
+                             for item_id in waiting])
+        except Exception as exc:  # noqa: BLE001 — an unread notice is posted next tick
+            observe.emit("wait", item="", kind="capability_notice",
+                         detail=f"capability notice not posted: {exc}")
+            return
+        self._capability_notice = key
+
+    def _open_gh_handoffs(self, wave: Wave) -> None:
+        """Open PRs a host without `gh` pushed and left (GRPH-2599).
+
+        Only the host that holds the merger lease, which already requires `gh`.
+        Status is not changed: the item stays where the build left it.
+        """
+        caps = getattr(wave, "capabilities", None)
+        if caps is None or "gh" not in caps:
+            return
+        if not self._hold_merge_lease():
+            return
+        for row in self._handed_off_rows():
+            item_id = str(row.get("id") or "")
+            if item_id in self._handoffs_opened:
+                continue
+            if self._open_handed_pr(row):
+                self._handoffs_opened.add(item_id)
+
+    def _open_handed_pr(self, item: dict) -> bool:
+        """Propose one handed-off branch. True when a PR url was recorded."""
+        item_id = str(item.get("id") or "")
+        branch = str(item.get("branch") or "").strip()
+        if not item_id or not branch:
+            return False
+        base = self.base or "main"
+        try:
+            ahead = wt_mod.commits_beyond_base(self.repo, branch, base)
+        except Exception as exc:  # noqa: BLE001 — unreadable is not a PR, and not a status change
+            observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                         detail=f"{item_id} waits for a PR: could not compare {branch} "
+                                f"with {base}: {exc}")
+            return False
+        if ahead <= 0:
+            return False
+        title, body = propose_mod.describe(
+            branch, [item_id], propose_mod.title_subject(self.repo, branch, base) or "")
+        prop = propose_mod.propose(
+            self.repo, branch, base, title=title, body=body,
+            head=_branch_head(self.repo, branch) or "", items=[item_id])
+        if not prop.url:
+            observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                         detail=f"{item_id} still has no PR: {prop.reason or 'gh opened no PR'}")
+            return False
+        try:
+            self.client.post_observation(
+                item_id=item_id, kind="pr_opened", branch=branch, url=prop.url)
+        except Exception as exc:  # noqa: BLE001 — the PR exists; the receipt is best-effort
+            observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                         detail=f"proposed {prop.url} but could not record it: {exc}")
+        if hasattr(self.client, "items") and item_id in getattr(self.client, "items", {}):
+            self.client.items[item_id].setdefault("evidence", []).append(
+                {"kind": "url", "detail": f"draft PR opened by gbfleet for {branch}",
+                 "url": prop.url})
+        observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff_opened",
+                     detail=f"{item_id} was left without a PR; proposed {prop.url}")
+        return True
 
     def _discover_candidates(self, wave: Wave | None = None) -> None:
         """Scan for done items with a fleet.sign_off attestation naming a commit.
@@ -6329,7 +6538,10 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
                 f"{item}: build outcome not recorded; its salvage branch was not cut")
             continue
         commit = _branch_head(tree.repo, branch) if item_outcome != "nothing" else ""
-        reason = "; ".join(r for r in (item_why, divert if index == 0 else "") if r)
+        handoff = wave.pr_handoff.get(branch) or (
+            wave.pr_handoff.get(tree.branch) if index == 0 else "") or ""
+        reason = "; ".join(
+            r for r in (item_why, divert if index == 0 else "", handoff) if r)
         payload = {
             "kind": "build_outcome", "branch": branch, "outcome": item_outcome,
             "commit": commit or None, "reason": reason or None,

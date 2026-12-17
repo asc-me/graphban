@@ -1235,6 +1235,24 @@ _GH_UNAUTHENTICATED = re.compile(
 #: How every reason for an unauthenticated `gh` starts, so a caller can tell it from "no PR".
 GH_UNAUTHENTICATED = "gh is not authenticated"
 
+#: Why a host that measured no `gh` left the pull request unopened (GRPH-2599).
+#: The build outcome carries this sentence, and a host of the same record that
+#: declares `gh` opens the PR when it sees it. The marker is the first clause.
+NO_GH_HANDOFF = (
+    "this host has no gh; a host of this record that declares gh opens the PR"
+)
+
+
+def opens_prs(capabilities: list[str] | None) -> bool:
+    """Whether this host opens pull requests (GRPH-2599).
+
+    None is not a routed drain host: nobody measured a list, and opening stays
+    as it was. An explicit list opens only when it names ``gh``.
+    """
+    if capabilities is None:
+        return True
+    return "gh" in capabilities
+
 #: What a person does about it, said once in the drain notice.
 GH_AUTH_FIX = "run `gh auth login` or set GH_TOKEN for the account that runs the drain"
 

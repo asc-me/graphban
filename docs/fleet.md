@@ -303,6 +303,22 @@ declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge 
 fails because `gh` could not run, while the lease is still held, stays a merge
 failure: the item stays `done` and due, and the failure is not read as "no PR".
 
+A host whose measured list lacks `gh` still builds (GRPH-2599). After the child
+pushes, the supervisor records the build outcome and does not open a PR. The
+reason says this host has no `gh`, and a host of the same record that declares
+`gh` opens the PR on its next cycle — the host holding the merger lease — without
+changing the item's status to do it. A host whose list lacks `gh` does not take
+a signed-off item out of `done` because it could not find a PR. When no live
+host of the record declares `gh`, the record carries one drain notice
+(`POST /api/fleet/drain-notices`, outcome `capability`, condition `gh`) naming
+the capability and the items waiting on it. That notice is not a status change
+and it has no timeout: the items stay `done` until a host declaring `gh` serves
+the record, and that host's cycle clears the notice. A declaration that is an
+explicit list without `push` seats nothing. The declaration says so, the host
+logs `this host has no push; seating nothing`, and `POST /api/fleet/cluster-lease`
+is refused with the capability named. A NULL list — the field omitted, or not
+yet stamped — does not refuse.
+
 Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
 each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
 `POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and

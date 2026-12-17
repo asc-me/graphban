@@ -90,3 +90,155 @@ def test_a_branch_with_nothing_beyond_the_base_waits_rather_than_proposing(monke
 
     assert proposals == []
     assert any(kind == "wait" and kw.get("item") == "GRPH-1440" for kind, kw in events)
+
+
+def _pushed(branch):
+    return sup.wt_mod.Pushed(branch=branch, ok=True)
+
+
+class _OutcomeClient:
+    def __init__(self):
+        self.observed = []
+
+    def post_observation(self, **payload):
+        self.observed.append(payload)
+        return {}
+
+
+def test_a_host_without_gh_records_the_build_and_does_not_open_a_pr(monkeypatch):
+    """Sabotage: drop the `opens_prs` branch in `_publish` and this calls `_propose`."""
+    proposed = []
+    monkeypatch.setattr(sup, "_propose", lambda *a, **k: proposed.append(True))
+    monkeypatch.setattr(sup.wt_mod, "push_branch", lambda *a, **k: _pushed("gb/handoff"))
+    monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a, **k: 1)
+    monkeypatch.setattr(sup, "_branch_head", lambda *a: REVIEWED)
+    monkeypatch.setattr(sup.tp_mod, "pushed_diff", lambda *a, **k: None)
+    monkeypatch.setattr(sup.tp_mod, "diff_symbols", lambda *a, **k: [])
+    client = _OutcomeClient()
+    wave = Wave(capabilities=["push"])
+    tree = sup.Worktree(path=REPO, branch="gb/handoff", repo=REPO, base="main")
+
+    sup._publish(wave, tree, client=client, propose_prs=True)
+    sup._record_build_outcome(
+        wave, client, tree, ["GRPH-1440"],
+        sup.Reaped(disposition=sup.wt_mod.Disposition.CLEAN, branch="gb/handoff"))
+
+    assert proposed == []
+    assert wave.pr_handoff["gb/handoff"] == propose_mod.NO_GH_HANDOFF
+    outcomes = [p for p in client.observed if p.get("kind") == "build_outcome"]
+    assert outcomes and outcomes[0]["outcome"] == "committed"
+    assert "this host has no gh" in (outcomes[0].get("reason") or "")
+
+
+def test_a_host_that_was_not_measured_still_opens_a_pr(monkeypatch):
+    """None is not a routed host. Sabotage is the test above: this one stays green."""
+    proposed = []
+    monkeypatch.setattr(sup, "_propose", lambda *a, **k: proposed.append(True))
+    monkeypatch.setattr(sup.wt_mod, "push_branch", lambda *a, **k: _pushed("gb/handoff"))
+    wave = Wave()
+    tree = sup.Worktree(path=REPO, branch="gb/handoff", repo=REPO, base="main")
+
+    sup._publish(wave, tree, propose_prs=True)
+
+    assert proposed == [True]
+    assert wave.pr_handoff == {}
+
+
+class _Record(_Client):
+    def __init__(self, items, hosts):
+        super().__init__(items)
+        self.notices = []
+        self.hosts = hosts
+
+    def post_drain_notice(self, **payload):
+        self.notices.append(payload)
+        return {"posted": True}
+
+    def call(self, tool, **kw):
+        if tool == "fleet_status":
+            return {"agents": [], "release_ref": self.release,
+                    "drains": [{"name": "main", "hosts": self.hosts}]}
+        return super().call(tool, **kw)
+
+
+def test_no_gh_host_leaves_a_signed_off_item_done_and_posts_one_notice(monkeypatch):
+    """Sabotage: drop the `not opens_prs` return in `Merger.tick` and the item leaves done.
+
+    A later tick whose list declares `gh` opens the PR and clears the notice.
+    """
+    events, proposals = _wire(monkeypatch, url="")
+    url = {"value": ""}
+
+    def fake_propose(repo, branch, base, **kw):
+        proposals.append(branch)
+        opened = url["value"]
+        return propose_mod.Proposed(
+            branch=branch, url=opened, ok=bool(opened),
+            reason="" if opened else "gh pr create failed")
+
+    monkeypatch.setattr(propose_mod, "propose", fake_propose)
+    client = _Record(_item(), [{"live": True, "capabilities": ["push"], "host": "box"}])
+    merger = Merger(REPO, client, enabled=True, base="origin/main", drain="main")
+
+    merger.tick(Wave(capabilities=["push"]))
+
+    assert proposals == []
+    assert client.items["GRPH-1440"]["status"] == "done"
+    assert not any(kind == "merge_left_done" for kind, _kw in events)
+    assert len(client.notices) == 1
+    assert client.notices[0]["condition"] == "gh"
+    assert client.notices[0]["open_items"] == [
+        {"item": "GRPH-1440", "reason": "waiting on gh"}]
+    merger.tick(Wave(capabilities=["push"]))
+    assert len(client.notices) == 1, "the same waiting items are one notice"
+
+    url["value"] = "https://github.com/o/r/pull/9"
+    client.hosts = [{"live": True, "capabilities": ["gh", "push"], "host": "mac"}]
+    merger.tick(Wave(capabilities=["gh", "push"]))
+
+    assert proposals == ["gb/p73-118"]
+    assert client.items["GRPH-1440"]["status"] == "done"
+    assert client.notices[-1]["open_items"] == []
+
+
+def test_a_capable_host_opens_the_handed_off_pr_without_changing_status(monkeypatch):
+    """The build finished in review. The host that declares gh opens the PR."""
+    _events, proposals = _wire(monkeypatch)
+    row = _done_item("GRPH-1440", branch="gb/p73-118", status="review")
+    row["evidence"].append({"kind": "note", "detail": propose_mod.NO_GH_HANDOFF, "url": ""})
+    client = _Client({"GRPH-1440": row})
+    merger = Merger(REPO, client, enabled=True, base="origin/main", drain="main")
+
+    merger.tick(Wave(capabilities=["gh", "push"]))
+
+    assert proposals == ["gb/p73-118"]
+    assert client.items["GRPH-1440"]["status"] == "review"
+    assert client.observed and client.observed[0]["kind"] == "pr_opened"
+    assert not any(kw.get("status") for _t, kw in client.calls if _t == "update_item")
+
+
+def test_a_host_without_push_seats_nothing_and_says_so():
+    """Sabotage: drop the `push` check in `DrainLeases.acquire` and this seats."""
+    from gbfleet import heartbeat
+
+    asked = []
+
+    class _Server:
+        def post_cluster_lease(self, **kw):
+            asked.append(kw)
+            return {"granted": True}
+
+    leases = heartbeat.DrainLeases(
+        _Server(), drain="main", agent_id="GRPH-A1", host="box", tip=lambda _b: (True, "abc"))
+    assert leases.acquire("GRPH-1", ["GRPH-1"]) is True
+    assert asked, "a list that was never posted is not 'lacks push'"
+
+    asked.clear()
+    leases.note_capabilities(["gh"])
+    assert leases.acquire("GRPH-1", ["GRPH-1"]) is False
+    assert asked == []
+    assert leases._said.get("no-push", "").find("this host has no push; seating nothing") >= 0
+
+    leases.note_capabilities(["gh", "push"])
+    assert leases.acquire("GRPH-2", ["GRPH-2"]) is True
+    assert asked
