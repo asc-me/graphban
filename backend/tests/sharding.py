@@ -43,6 +43,12 @@ weights:
   5.40/0.71 = 7.57.
 - `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
   2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
+
+On 2026-12-17 the 26 files that still had no weight were put on that same scale,
+not appended raw. One serial Postgres session held those 26 plus 34 reference
+files whose committed weights sit between 1.2s and 3.0s (sum 63.89). Three
+passes; the references ran at 1.320x, 1.252x and 1.305x, so each new file's
+median setup+call was divided by 1.305.
 """
 from __future__ import annotations
 
