@@ -66,8 +66,8 @@ cluster, `gbfleet until` hands up to three of them to ONE worker (`BATCH_CAP` in
 `fleet/src/gbfleet/until_delegate.py`; 1 turns batching off). The worker builds them one
 after another in one session and one worktree. Each item is still delivered alone:
 
-- **A branch per item, cut from the trunk.** The first item keeps the worktree's branch
-  (`gb/<wave>-N`). Each later item gets `gb/<wave>-N--<item>`, cut from `--base` (else the
+- **A branch per item, cut from the trunk.** The first item keeps the worktree's branch.
+  Each later item gets that branch plus `--<item>`, cut from `--base` (else the
   remote's default branch) when the child starts. The log has one `batch_branch` event per
   item, and each cut branch's base is recorded on its item (`cut_from`).
 - **A PR, a CI run and a review per item.** The worker registers each item's seat with that
@@ -85,6 +85,25 @@ touch areas (`predicted: true`), a member on another PRD or line in a multi-scop
 an item that already has a branch of its own to continue from (a bounce, or commits on its
 recorded branch). Each of those keeps a seat of its own, and a `batch_skipped` event says
 which rule left it out. A fourth overlapping item waits for the next worker.
+
+### Branch names carry the host
+
+A branch a supervisor cuts now is `gb/<wave>-<host>-<slot>`. `<host>` is the id this
+machine saved (`fleet/src/gbfleet/host_id.py`, 16 hex characters). It is not the hostname.
+Two machines that use the same wave name cut different branches. `gbfleet up`, `gbfleet
+until`, a bench run and `gbfleet mcp` spawn all pass that saved id.
+
+A resume, a rework or a salvage keeps the branch the item already has. That includes an
+older `gb/<wave>-<slot>` name and a name that was cut on another machine. The host id in
+the name records where the branch was cut. The machine that takes the item over continues
+on that branch. It does not cut a new one, and it does not refuse the seat because the
+name carries a different id. The takeover check is the existing Outposts one: if the
+branch has moved past the last commit the previous host reported, the cluster is held for
+a person.
+
+A new machine, or one whose gbfleet state directory was wiped, draws a new id. Nothing
+maps that id back to the old one. The old id remains only in the names of branches
+already cut.
 
 ### Reusing an installed service's key (`--credential`)
 

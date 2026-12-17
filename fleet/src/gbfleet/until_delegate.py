@@ -37,6 +37,7 @@ from .headroom import Headroom
 from . import scheduler as sched
 from .supervisor import (
     _declared_into, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, _start, item_status,
+    saved_host_id,
 )
 from .until_record import (
     ConfigError, DrainView, _CONFIG_CODES, _Repeats, _dependencies_not_done, _held_on_server,
@@ -646,6 +647,7 @@ def _spawn_one(
     base: str = "",
     ledger: Graphban | None = None,
     rework: "warm_mod.Rework | None" = None,
+    host: str | None = None,
 ) -> None:
     before = len(wave.spawned)
     had = len(children)
@@ -680,6 +682,7 @@ def _spawn_one(
             wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
             limits, debug=debug, occupied=occupied, items=rows,
             into=children, persist=persist, base=base, ledger=ledger,
+            host=saved_host_id() if host is None else host,
         )
 
     start()
