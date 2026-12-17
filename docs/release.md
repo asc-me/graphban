@@ -132,8 +132,12 @@ the machine; this is that refusal.
 fix; the release refuses until the tag is removed or the item is out of the range. Nothing
 else marks an item partial — a "(partial)" in a PR title does not.
 
-The rule reads each item with the project **agent key** over MCP `get_item_details`
-(`POST /api/mcp`, header `X-API-Key`). It also needs the Graphban server gban uses.
+The rule reads the items in the range with the project **agent key** over one paged MCP
+`search_items` call (`fields=full`, `POST /api/mcp`, header `X-API-Key`), and keeps status,
+kind and the `partial` tag. It does not call `get_item_details` per item: that builds the
+whole brief, a cut of about sixty items takes minutes, and one read over the timeout
+refuses the release. A read that times out once is retried; a read that keeps failing still
+refuses, and the message says why. It also needs the Graphban server gban uses.
 `GET /api/items/{id}` accepts only a user JWT, so this rule does not call it — an agent key
 is answered 401 there (GRPH-2603).
 
@@ -151,7 +155,7 @@ key, and the message says the key was refused:
 ```
 release: rule release.requires_items_done: GRPH-2519 is marked partial; GRPH-2520 is review, not done — finish or drop them from the range
 release: rule release.requires_items_done: the ledger could not be read (no API key to read items with: GRAPHBAN_API_KEY is not set, and no key for project 'agentledger' in /home/me/.graphban/supervisor.json (`gban setup`)) — not publishing
-release: rule release.requires_items_done: the key was refused (https://<host> answered 401 for get_item_details) — not publishing
+release: rule release.requires_items_done: the key was refused (https://<host> answered 401 for search_items) — not publishing
 ```
 
 Off: `"release.requires_items_done": false`.
