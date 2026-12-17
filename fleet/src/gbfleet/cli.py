@@ -1455,8 +1455,10 @@ def _until(args) -> int:
         return 0
     from . import until as until_mod
     if not args.drain and (args.prd or args.line is not None):
-        # GRPH-2395. A `--prd` / `--line` run creates or reuses its one-scope drain record,
-        # best effort: whatever the answer, the run below is the run it always was.
+        # GRPH-2395, GRPH-2594. A `--prd` / `--line` run creates or reuses its one-scope
+        # record, best effort, and prints the sentence. When the scope is already in
+        # another record the sentence is `joined <record>` and `run` joins that record;
+        # this call still passes no `--drain`.
         note = until_mod.ensure_scope_record(
             planner, prd=args.prd or None, line=args.line if not args.prd else None,
             name=os.environ.get(until_mod._SERVICE_NAME_ENV, ""))
