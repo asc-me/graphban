@@ -88,6 +88,8 @@ def test_a_hosted_box_refuses_a_channel_change(client, auth, monkeypatch):
     monkeypatch.setattr(quotas, "is_platform_admin", lambda user: True)
     r = client.patch("/api/platform/update-channel", headers=auth, json={"channel": "beta"})
     assert r.status_code == 403, r.text
+    assert r.json()["rule_id"] == "release.hosted_channel"
+    assert r.json()["detail"] == "hosted instances are updated by the operator"
     assert box_channel() == CHANNEL_STABLE
     assert client.get("/health").json()["release_channel"] == "stable"
 
@@ -103,6 +105,8 @@ def test_a_self_host_member_who_is_not_box_admin_cannot_change_the_channel(clien
     member = {"Authorization": f"Bearer {token}"}
     r = client.patch("/api/platform/update-channel", headers=member, json={"channel": "beta"})
     assert r.status_code == 403, r.text
+    assert r.json()["rule_id"] == "release.channel_needs_box_admin"
+    assert r.json()["detail"] == "only a box admin can change the release channel"
     assert box_channel() == CHANNEL_STABLE
     # The operator still can.
     ok = client.patch("/api/platform/update-channel", headers=auth, json={"channel": "beta"})
