@@ -47,9 +47,42 @@ def drain(client, auth, db, proj, key, planner):
     return {"name": "main", "scope": a}
 
 
-def _lease(db, proj, agent, *, now, drain="main", scope="", release=False):
+def _lease(db, proj, agent, *, now, drain="main", scope="", release=False,
+           allowed_project_ids=None):
+    """Ask for the lease. A grant or a renewal declares `gh` first (GRPH-2598).
+
+    The host name is the agent id, so two agents never share one `drain_hosts` row.
+    An explicit release does not declare: giving the lease back is not merging.
+    A scope the server does not know is left to `merger_lease`, which raises.
+    """
+    if not release:
+        try:
+            drains_svc.declare_host(
+                db, project_id=proj, agent_id=agent,
+                drain_ref=drain if str(drain or "").strip() else "",
+                scope_ref="" if str(drain or "").strip() else scope,
+                host=agent, capabilities=["gh"], renew_leases=False,
+                update_offer=False, now=now, allowed_project_ids=allowed_project_ids)
+        except drains_svc.DrainNotFound:
+            pass
     return drains_svc.merger_lease(db, project_id=proj, agent_id=agent, drain_ref=drain,
-                                   scope_ref=scope, release=release, now=now)
+                                   scope_ref=scope, release=release, now=now,
+                                   allowed_project_ids=allowed_project_ids)
+
+
+def _http_gh(client, headers, *, agent, drain="", scope="", project_id=None):
+    """POST the declaration the route's grant now requires. Distinct host per agent."""
+    body = {"agent_id": agent, "host": agent, "capabilities": ["gh"],
+            "renew_leases": False, "update_offer": False}
+    if project_id:
+        body["project_id"] = project_id
+    if drain:
+        body["drain"] = drain
+    if scope:
+        body["scope"] = scope
+    got = client.post("/api/fleet/drain-host", json=body, headers=headers)
+    assert got.status_code == 200, got.text
+    return got
 
 
 def test_one_host_holds_the_lease_and_the_other_is_told_who(db, proj, planner, host_b, drain):
@@ -178,6 +211,10 @@ def test_a_scope_in_a_sibling_projects_drain_is_elected_on_that_drain(
 
 
 def test_a_caller_that_writes_both_projects_is_told_the_drain(db, proj, planner, shared):
+    drains_svc.declare_host(
+        db, project_id=shared["other"], agent_id=shared["host"], host=shared["host"],
+        scope_ref=shared["sibling"], capabilities=["gh"], renew_leases=False,
+        update_offer=False, now=T0, allowed_project_ids=[shared["other"], proj])
     got = drains_svc.merger_lease(db, project_id=shared["other"], agent_id=shared["host"],
                                   scope_ref=shared["sibling"], now=T0,
                                   allowed_project_ids=[shared["other"], proj])
@@ -223,6 +260,9 @@ def test_the_route_elects_a_sibling_projects_scope_through_its_own_key(
     lookup and the first ask answers `in_drain: false`, and the drain's own host is then
     granted too."""
     theirs = {"X-API-Key": shared["key"]}
+    # The sibling key cannot name the drain. It declares by the scope it serves.
+    _http_gh(client, theirs, agent=shared["host"], scope=shared["sibling"])
+    _http_gh(client, {"X-API-Key": key}, agent=planner, drain="main", project_id=proj)
     a = client.post("/api/fleet/merger-lease",
                     json={"agent_id": shared["host"], "scope": shared["sibling"]},
                     headers=theirs)
@@ -268,6 +308,8 @@ def test_fleet_status_names_the_merger(client, db, proj, key, planner, drain):
 def test_the_route_elects_through_the_key(client, auth, proj, key, planner, host_b, drain):
     """The Merger's path: two hosts on the drain's key, through REST."""
     hdr = {"X-API-Key": key}
+    _http_gh(client, hdr, agent=planner, drain="main", project_id=proj)
+    _http_gh(client, hdr, agent=host_b, drain="main", project_id=proj)
     a = client.post("/api/fleet/merger-lease",
                     json={"project_id": proj, "agent_id": planner, "drain": "main"}, headers=hdr)
     assert a.status_code == 200, a.text
@@ -331,6 +373,8 @@ def test_a_key_that_writes_both_projects_is_told_the_drain_through_the_route(
     host = _ok(_mcp(client, wide, "register_agent",
                     {"label": "w", "role_hint": "planner",
                      "project_id": shared["other"]}))["agent_id"]
+    _http_gh(client, {"X-API-Key": wide}, agent=host, scope=shared["sibling"],
+             project_id=shared["other"])
     got = client.post("/api/fleet/merger-lease",
                       json={"project_id": shared["other"], "agent_id": host,
                             "scope": shared["sibling"]}, headers={"X-API-Key": wide})

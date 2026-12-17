@@ -551,6 +551,11 @@ def remove_from_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref
 # holder renews by asking again; a host that dies stops asking, the lease lapses, and the next
 # attached host to ask takes merging over. No host keeps a list of who else is attached.
 
+#: Why a merger-lease grant was not written (GRPH-2598). The word `gh` is the
+#: capability the host's declaration lacked; the fleet logs this sentence as-is.
+MERGER_LACKS_GH = "merger lease refused: this host's declaration lacks gh"
+
+
 def merger_lease_seconds() -> int:
     """How long a grant lasts without renewal: the agent presence timeout (150s), the window
     the PRD gives a dead host's cluster leases, so a dead merger is replaced on the same clock."""
@@ -607,6 +612,37 @@ def _lease_drain_for_scope(db: Session, scope_ref: str,
     return drain, target.key
 
 
+def _host_declares_gh(db: Session, drain: Drain, agent_id: str) -> bool:
+    """True only when this agent's latest declaration on `drain` lists `gh`.
+
+    No row, a NULL list (a row from before the column, or a post that omitted the
+    field) and a list without `gh` are the same answer: this host has not declared
+    the capability. Unread is not "has gh" (GRPH-2598).
+    """
+    rows = list(db.scalars(select(DrainHost).where(
+        DrainHost.drain_id == drain.id, DrainHost.agent_id == agent_id)).all())
+    if not rows:
+        return False
+    row = max(rows, key=lambda r: _aware(r.seen_at) or datetime.min.replace(tzinfo=timezone.utc))
+    caps = row.capabilities
+    return isinstance(caps, list) and "gh" in caps
+
+
+def _refused_lacks_gh(drain: Drain, agent_id: str, allowed: set[str],
+                      now: datetime) -> dict:
+    """The grant was not written. A live holder is still named when this caller may
+    read the drain; the reason names `gh` either way."""
+    state = merger_payload(drain, now=now)
+    holder = (state["agent_id"] if state["live"] and drain.merger_agent_id != agent_id
+              else None)
+    out = {"in_drain": True, "held": False,
+           "expires_at": state["expires_at"] if state["live"] else None,
+           "released": False, "reason": MERGER_LACKS_GH}
+    if drain.project_id not in allowed:
+        return {**out, "drain": None, "drain_id": None, "holder": None}
+    return {**out, "drain": drain.name, "drain_id": drain.id, "holder": holder}
+
+
 def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str = "",
                  scope_ref: str = "", release: bool = False,
                  now: datetime | None = None,
@@ -620,6 +656,11 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
     elect, so the Merger merges as it did before drains existed. A scope that is no PRD or
     line the caller may write (`allowed_project_ids`, default `project_id` alone) raises
     DrainNotFound, which a Merger reads as a lease it does not hold.
+
+    A grant or a renewal is written only when this agent's latest declaration on the
+    drain lists `gh` (GRPH-2598). No row, or a declaration that lacks it, answers
+    `held: false` with a reason naming `gh`, and writes nothing. An explicit release
+    does not need `gh`: giving the lease back is not merging.
 
     `held` is whether `agent_id` holds the lease after this call; `holder` names who does
     when it is somebody else, so the host that is refused can say who merges instead.
@@ -637,6 +678,11 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
             return {"drain": None, "drain_id": None, "in_drain": False, "held": True,
                     "holder": None, "expires_at": None, "released": False,
                     "reason": f"{key} is in no drain"}
+    # GRPH-2598. The grant is the call. A declaration that lacks `gh` — including
+    # no declaration at all — is not granted and not renewed. Release stays open:
+    # a host that lost `gh` can still give the lease back.
+    if not release and not _host_declares_gh(db, drain, agent_id):
+        return _refused_lacks_gh(drain, agent_id, allowed, now)
     if release:
         stmt = (update(Drain).where(Drain.id == drain.id, Drain.merger_agent_id == agent_id)
                 .values(merger_agent_id=None, merger_expires_at=None))
@@ -713,6 +759,8 @@ def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
             "agent_id": row.agent_id,
             "capacity": row.capacity,
             "adapters": list(row.adapters or []),
+            # NULL is not a list this host declared. Report it as none.
+            "capabilities": list(row.capabilities or []),
             "seats": int(row.seats or 0),
             "scopes": list(row.scopes or []),
             "leased_items": held.get(row.agent_id, 0),
@@ -1185,15 +1233,18 @@ def _host_id_row(db: Session, drain_id: str, token: str) -> DrainHost | None:
 def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
                  reason: str | None = None, renewed: list[str] | None = None,
                  released: list[str] | None = None, lost: list[str] | None = None,
-                 expires: datetime | None = None, host_proof: str | None = None) -> dict:
-    out = {"drain": drain.name, "drain_id": drain.id, "host": name,
+                 expires: datetime | None = None, host_proof: str | None = None,
+                 merger_released: bool = False, conceal: bool = False) -> dict:
+    out = {"drain": None if conceal else drain.name,
+           "drain_id": None if conceal else drain.id, "host": name,
            "host_id": token or None, "accepted": accepted,
            "lease_seconds": lease_seconds_for(drain),
            "renewed": sorted(renewed or []), "released": sorted(released or []),
-           "lost": sorted(lost or []),
+           "lost": sorted(lost or []), "merger_released": merger_released,
            "expires_at": expires.isoformat() if expires else None}
     # Only an accepted declaration learns the next secret. A refusal that carried it
-    # would hand a colliding host the means to take the id.
+    # would hand a colliding host the means to take the id. The secret is this caller's,
+    # so concealing the sibling drain's name does not conceal it.
     if accepted and host_proof:
         out["host_proof"] = host_proof
     if reason:
@@ -1201,12 +1252,14 @@ def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
     return out
 
 
-def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
-                 capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
-                 keep: Iterable[dict] = (), host_id: str | None = None,
+def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str = "",
+                 host: str, capacity: int | None = None, adapters: Iterable[str] = (),
+                 seats: int = 0, keep: Iterable[dict] = (), host_id: str | None = None,
                  host_proof: str | None = None, reservation_waits=None,
-                 now: datetime | None = None,
-                 scopes: Iterable[str] | None = None) -> dict:
+                 now: datetime | None = None, scopes: Iterable[str] | None = None,
+                 scope_ref: str = "", capabilities: Iterable[str] | None = None,
+                 renew_leases: bool = True, update_offer: bool = True,
+                 allowed_project_ids: Iterable[str] | None = None) -> dict:
     """One host's cycle on its drain: what it offers, and the leases it still builds.
 
     Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
@@ -1215,6 +1268,22 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     this agent holds on the drain: a cluster whose seat is gone is free again on this cycle,
     not after a timeout. A kept item that is no longer this agent's (it lapsed and another host
     took it) is answered in `lost`, so the host can say its seat now races nobody's lease.
+
+    `capabilities`, when sent, replaces the stored list (usable adapters plus `gh` and/or
+    `push`, measured this cycle). Omitted, the stored list is left as it was — an old
+    client that does not send the field must not wipe a capability or drop the merger
+    lease. An explicit list without `gh` drops the merger lease when this agent holds
+    it (GRPH-2598). No item is touched.
+
+    `renew_leases=False` writes the host row and maybe releases the merger lease, and
+    does not renew or give back cluster leases. The capability stamp that runs before a
+    merge sends it so: an empty `keep` with the default would free every cluster this
+    agent holds. `update_offer=False` leaves capacity, adapters and seats as stored, for
+    that same stamp.
+
+    The drain is named (`drain_ref`) or found through a scope (`scope_ref`), the same
+    standing check as the merger lease, so a host whose key cannot name a sibling
+    project's drain can still declare on it.
 
     `host_id` (GRPH-2596) is the id the host saved. A live row already holding that id for a
     different agent is refused and nothing is written: the first declarer keeps the id and
@@ -1233,19 +1302,32 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     passes, the right is gone and a dead restart's agent cannot take the id. A secret the
     holder has already rotated past, presented by anyone else, is refused outright.
     """
+    if capabilities is not None and isinstance(capabilities, str):
+        raise DrainRefused("capabilities is a list of names, not one string")
     now = now or datetime.now(timezone.utc)
-    drain = _lease_drain(db, project_id, drain_ref)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    if (drain_ref or "").strip():
+        drain = get(db, project_id, drain_ref)
+    elif (scope_ref or "").strip():
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
+        if drain is None:
+            raise DrainNotFound(f"{key} is in no drain")
+    else:
+        raise DrainRefused("name the drain, or the scope this host serves")
     name = (host or "").strip()[:128]
     if not name:
         raise DrainRefused("declare the host this drain runs on")
-    if capacity is not None and (isinstance(capacity, bool) or not isinstance(capacity, int)
-                                 or capacity < 0):
-        raise DrainRefused("capacity must be a whole number of seats, or null")
-    if isinstance(seats, bool) or not isinstance(seats, int) or seats < 0:
-        raise DrainRefused("seats must be a whole number")
+    names: list[str] = []
+    if update_offer:
+        if capacity is not None and (isinstance(capacity, bool) or not isinstance(capacity, int)
+                                     or capacity < 0):
+            raise DrainRefused("capacity must be a whole number of seats, or null")
+        if isinstance(seats, bool) or not isinstance(seats, int) or seats < 0:
+            raise DrainRefused("seats must be a whole number")
+        names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
     token = _host_id_token(host_id)
     proof = _host_proof_token(host_proof) if token else ""
-    names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
+    conceal = drain.project_id not in allowed
     if token:
         row = _host_id_row(db, drain.id, token)
         # Set when this call is the restart, or the displaced agent taking the id back.
@@ -1276,7 +1358,7 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                 # it leases. An expired prior matches this refusal too: the window, not
                 # a later renewal, is what ends the right.
                 return _declaration(
-                    drain, name, token, accepted=False,
+                    drain, name, token, accepted=False, conceal=conceal,
                     reason=f"host id {token} is already declared by a live host")
         if row is None:
             # An older row for this hostname that never carried an id. Stamp the id onto
@@ -1318,11 +1400,13 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                             agent_id=agent_id)
             db.add(row)
         row.agent_id = agent_id
-    row.capacity = capacity
-    row.adapters = names
-    row.seats = seats
+    if update_offer:
+        row.capacity = capacity
+        row.adapters = names
+        row.seats = seats
     # GRPH-2594. Replaced every cycle. Empty (omitted or []) is no seating limit, and
-    # clears a limit this host declared on an earlier cycle.
+    # clears a limit this host declared on an earlier cycle. A capability stamp repeats
+    # the scopes this host already seats, so this write does not drop them.
     row.scopes = _scope_list(scopes)
     row.seen_at = now
     # GRPH-2612. Omitted means "this post did not measure", which must not clear a
@@ -1336,6 +1420,17 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
             by_host[name] = stored
             # A new dict, so SQLAlchemy writes the JSON column instead of missing the mutation.
             drain.reservation_waits = {"by_host": by_host}
+    merger_released = False
+    if capabilities is not None:
+        caps = sorted({str(a).strip() for a in capabilities if str(a or "").strip()})
+        row.capabilities = caps
+        # The next declaration without `gh` drops the lease. Items stay where they are.
+        if "gh" not in caps:
+            landed = db.execute(
+                update(Drain).where(Drain.id == drain.id, Drain.merger_agent_id == agent_id)
+                .values(merger_agent_id=None, merger_expires_at=None)
+                .execution_options(synchronize_session=False)).rowcount
+            merger_released = landed == 1
     # Captured before flush: a unique-constraint rollback expires `drain`, and the
     # refusal must still be able to name the drain without reading it back.
     label, drain_id, window_seconds = drain.name, drain.id, lease_seconds_for(drain)
@@ -1347,16 +1442,28 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
         if not token:
             raise
         # The read above missed a row the other declaration inserted first.
-        return {"drain": label, "drain_id": drain_id, "host": name, "host_id": token,
-                "accepted": False, "lease_seconds": window_seconds, "renewed": [],
-                "released": [], "lost": [], "expires_at": None,
+        return {"drain": None if conceal else label,
+                "drain_id": None if conceal else drain_id, "host": name,
+                "host_id": token, "accepted": False, "lease_seconds": window_seconds,
+                "renewed": [], "released": [], "lost": [], "merger_released": False,
+                "expires_at": None,
                 "reason": f"host id {token} is already declared by a live host"}
+    expires = now + timedelta(seconds=window_seconds)
+    if not renew_leases:
+        db.commit()
+        reply = _declaration(drain, name, token, accepted=True, renewed=[], released=[],
+                             lost=[], expires=expires, host_proof=issued_proof,
+                             merger_released=merger_released, conceal=conceal)
+        # The stamp posts renew_leases false and can still carry a waits payload.
+        # A bad shape was skipped above; say so on this return too.
+        if waits_note:
+            reply["reservation_waits_unrecorded"] = waits_note
+        return reply
     by_key: dict[str, dict] = {}
     for entry in keep or ():
         if isinstance(entry, dict) and str(entry.get("item") or "").strip():
             by_key[str(entry["item"]).strip()] = entry
     ids = {keys_svc.resolve_item(db, k) or k: k for k in by_key}
-    expires = now + timedelta(seconds=lease_seconds_for(drain))
     renewed: list[str] = []
     lost: list[str] = []
     mine = {r.item_id: r for r in db.scalars(
@@ -1388,7 +1495,8 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     db.commit()
     reply = _declaration(drain, name, token, accepted=True, renewed=renewed,
                          released=released, lost=lost, expires=expires,
-                         host_proof=issued_proof)
+                         host_proof=issued_proof, merger_released=merger_released,
+                         conceal=conceal)
     if waits_note:
         reply["reservation_waits_unrecorded"] = waits_note
     return reply

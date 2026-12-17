@@ -565,11 +565,21 @@ class DrainHostIn(BaseModel):
     """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
     leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
     agent on the drain is given back. `host_id` (GRPH-2596) is the id the host saved;
-    absent means an older client, which is still one row per hostname."""
+    absent means an older client, which is still one row per hostname.
+
+    `capabilities` is what this cycle measured (adapter names plus `gh` and/or `push`).
+    Omit it and the stored list is left as it was. `renew_leases` false writes the host
+    row without touching cluster leases. `update_offer` false leaves capacity, adapters
+    and seats as stored. `scopes` (GRPH-2594) is replaced every cycle; empty or omitted
+    seats the whole record. `reservation_waits` (GRPH-2612) is omitted when this post
+    did not measure, so a stamp does not wipe a summary already stored. Name `drain`,
+    or `scope` when this key cannot name the drain.
+    """
 
     project_id: str | None = None
     agent_id: str
-    drain: str
+    drain: str = ""
+    scope: str = ""
     host: str
     host_id: str | None = None
     # The secret the last accepted declaration of host_id returned. A restart sends it
@@ -585,6 +595,10 @@ class DrainHostIn(BaseModel):
     # GRPH-2612. Not typed as `dict`: a bad shape must not 422 the host post. The
     # service skips it, renews the leases, and says the waits were left as they were.
     reservation_waits: Any = None
+    #: None: the field was omitted. [] is a declaration that measured none.
+    capabilities: list[str] | None = None
+    renew_leases: bool = True
+    update_offer: bool = True
 
 
 @router.post("/drain-host")
@@ -599,12 +613,15 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     except fleet_svc.NotYourAgent as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
-        return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
-                                       host=body.host, host_id=body.host_id,
-                                       host_proof=body.host_proof, capacity=body.capacity,
-                                       adapters=body.adapters, seats=body.seats, keep=body.keep,
-                                       scopes=body.scopes,
-                                       reservation_waits=body.reservation_waits)
+        return drains_svc.declare_host(
+            db, project_id=pid, agent_id=agent, drain_ref=body.drain or "",
+            scope_ref=body.scope or "", host=body.host, host_id=body.host_id,
+            host_proof=body.host_proof, capacity=body.capacity,
+            adapters=body.adapters, seats=body.seats, keep=body.keep,
+            scopes=body.scopes, reservation_waits=body.reservation_waits,
+            capabilities=body.capabilities, renew_leases=body.renew_leases,
+            update_offer=body.update_offer,
+            allowed_project_ids=authz.key_writable_ids(db, key))
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:

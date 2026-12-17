@@ -294,6 +294,15 @@ the presence timeout, so another attached host takes merging over when the mergi
 dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
 drain and ask for no lease.
 
+The lease is granted only to a host whose latest declaration on that drain includes
+`gh` (GRPH-2598). `gh` is measured each cycle: logged in, and able to read this repo's
+pull requests. A host with no declaration, or one whose list lacks `gh`, is refused,
+and the reason names the capability (`merger lease refused: this host's declaration
+lacks gh`). The next declaration that lacks `gh` releases the lease; a host that
+declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge that
+fails because `gh` could not run, while the lease is still held, stays a merge
+failure: the item stays `done` and due, and the failure is not read as "no PR".
+
 Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
 each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
 `POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and
@@ -302,9 +311,13 @@ the one scope it was installed for) is granted no cluster outside those scopes. 
 omitted scopes seat the whole record. The limit is seating only: the host still reads the
 whole record and may hold its merger lease. A cluster the record shows another host leasing
 (`drains[].leases`) is held, not counted as free work. Every cycle the host declares its
-capacity, adapters and seats and renews the leases its live seats build
-(`POST /api/fleet/drain-host`); a finished seat's lease is given back on that cycle. A host that
-stops renewing lapses after the presence timeout (150s), or the drain's `lease_seconds`. Another
+capacity, adapters, seats and the capabilities it measured (`gh`, `push`, and the usable
+adapters) and renews the leases its live seats build (`POST /api/fleet/drain-host`); a
+finished seat's lease is given back on that cycle. Omitting `capabilities` does not change
+the stored list. A list without `gh` from the host that holds the merger lease releases
+that lease. `renew_leases: false` updates the host row without giving cluster leases back.
+A host that stops renewing lapses after the presence timeout (150s), or the drain's
+`lease_seconds`. Another
 host then takes its work, after checking that the dead host's branch did not move past the last
 commit it reported; when it moved, the cluster's open items are blocked "held for a person"
 rather than built twice, and an unreadable remote takes nothing.
