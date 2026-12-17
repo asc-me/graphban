@@ -5218,9 +5218,16 @@ class Merger:
         # conflicting files, or the commits when the head moved. A refused note leaves the
         # bounce standing — the item is already `next`.
         try:
+            # GRPH-2608. The next builder reads the notes, not bounce_reason. A renumber
+            # the merger could not do has to start with that phrase, unprefixed, so the
+            # sentence the spec names is the sentence on the item. Every other bounce
+            # keeps the "reopened to next" prefix the existing notes assert.
+            from .migration_renumber import REFUSE_PREFIX
+            detail = got.reason if (got.reason or "").startswith(REFUSE_PREFIX) else (
+                f"gbfleet: reopened to next — {got.reason}")
             self.client.call("update_item", id=item_id, evidence=[{
                 "kind": "note",
-                "detail": f"gbfleet: reopened to next — {got.reason}",
+                "detail": detail,
             }])
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             wave.failures.append(
