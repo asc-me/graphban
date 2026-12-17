@@ -63,11 +63,49 @@ def test_unset_means_everything():
     assert sharding.parse(None) is None and sharding.parse("  ") is None
 
 
+def _weight_gaps(files, weights, limit=25):
+    """None when at most `limit` of `files` are unweighted, else the failure message.
+
+    Unweighted is no entry OR an entry equal to the table median, rounded as the file stores
+    it (GRPH-2630): `partition` already gives an unknown file the median, so a typed median
+    changes nothing about the split and only silences this nudge. The median of an odd table
+    is one of its entries, so a measured file can sit there too — the message says "possibly"."""
+    at = round(median(weights.values()), 2) if weights else None
+    missing = [f for f in files if f not in weights]
+    at_median = [f for f in files if f in weights and round(weights[f], 2) == at]
+    if len(missing) + len(at_median) <= limit:
+        return None
+    return (f"{len(missing) + len(at_median)} files are unweighted (limit {limit}); "
+            f"no entry ({len(missing)}): {missing}; "
+            f"at the median {at}, possibly not measured ({len(at_median)}): {at_median}. "
+            "Re-measure them as REFRESHING in tests/sharding.py says; typing the median "
+            "into shard_weights.json does not count as a weight.")
+
+
 def test_every_test_file_has_a_weight():
     """Not a correctness rule (unknown files get the median), a freshness nudge: a file
-    with no weight means the weights are due a refresh from a timed run."""
-    missing = [f for f in _FILES if f not in sharding.load_weights()]
-    assert len(missing) <= 25, f"{len(missing)} files have no shard weight; refresh shard_weights.json"
+    with no weight means the weights are due a refresh from a timed run. Reads the committed
+    Postgres table, not the SQLite overlay."""
+    weights = json.loads(Path(sharding.__file__).with_name("shard_weights.json").read_text())
+    gaps = _weight_gaps(_FILES, weights)
+    assert gaps is None, gaps
+
+
+def test_a_typed_median_counts_as_unweighted():
+    """GRPH-2630: more than 25 files entered at exactly the median fail the check; the same
+    files at measured values do not count. Sabotage: drop the median comparison in
+    `_weight_gaps` and the first assert fails."""
+    base = {f"tests/test_ref_{i}.py": float(i) for i in range(1, 102)}  # median 51.0
+    typed = [f"tests/test_typed_{i}.py" for i in range(26)]
+    guessed = {**base, **{f: 51.0 for f in typed}}
+    assert round(median(guessed.values()), 2) == 51.0
+    msg = _weight_gaps(typed, guessed)
+    assert msg is not None and "at the median 51.0, possibly not measured (26)" in msg
+    assert "no entry (0)" in msg and "REFRESHING" in msg
+    measured = {**base, **{f: 7.1 + i for i, f in enumerate(typed)}}
+    assert round(median(measured.values()), 2) not in {measured[f] for f in typed}
+    assert _weight_gaps(typed, measured) is None
+    assert "no entry (26)" in _weight_gaps(typed, base)
 
 
 def test_sqlite_overlays_its_own_outliers(monkeypatch):
