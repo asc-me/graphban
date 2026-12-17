@@ -99,6 +99,23 @@ def tools(tmp_path, monkeypatch):
     return bindir
 
 
+@pytest.fixture(autouse=True)
+def isolated_graphban_home(tmp_path, monkeypatch):
+    """Keep `server_config` off this machine's `~/.graphban`.
+
+    A box that has run `gban setup` has a real URL in `gban.json` and a `gb_sk_`
+    key in `supervisor.json`. `publish` classifies features with that key, and the
+    suite's resolver refuses the live host (`ResolverRefused`). CI has no such
+    home, so the same tests stay green there. Tests that mean to read a stored
+    key set `GRAPHBAN_HOME` themselves.
+    """
+    home = tmp_path / "graphban-home"
+    home.mkdir()
+    monkeypatch.setenv("GRAPHBAN_HOME", str(home))
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
                           text=True).stdout.strip()
@@ -484,6 +501,23 @@ def test_items_rule_off_lets_a_partial_item_through(tmp_path):
 
 
 # ---- GRPH-2602: publish reads the ledger with the key gban setup stored -------------------
+
+def test_the_suite_does_not_read_the_machine_graphban_home():
+    """The autouse home is empty, so a kinds read has no URL and no key to call with.
+
+    Removing the fixture makes this fail where CI has no `~/.graphban` (the env var
+    is unset) and on a machine that has run `gban setup` (`server_config` returns
+    that host and key).
+    """
+    real = pathlib.Path.home() / ".graphban"
+    home = pathlib.Path(os.environ["GRAPHBAN_HOME"])
+    assert home != real and home.is_dir()
+    assert not (home / "gban.json").exists()
+    assert not (home / "supervisor.json").exists()
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        assert os.environ.get(var) in (None, "")
+    assert rel.server_config() == ("", "")
+
 
 def _gban_home(tmp_path, monkeypatch, *, settings=None, keys=None, session=None):
     home = tmp_path / "gbhome"
