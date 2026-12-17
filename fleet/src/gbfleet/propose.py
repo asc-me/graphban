@@ -779,6 +779,10 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             return Proposed(
                 branch=branch,
                 reason=f"gh pr create rate limited; REST create failed: {detail}")
+        if gh_unauthenticated(_gh_text(done)):
+            # GRPH-2588: a host fact, not a refusal of this branch.
+            return Proposed(branch=branch,
+                            reason=_unauthenticated_reason(f"a PR for {branch}", done))
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return Proposed(branch=branch,
                         reason=f"gh pr create failed: {tail[-1][:200] if tail else done.returncode}")
@@ -1034,6 +1038,38 @@ _FORGE_TRANSIENT = re.compile(
 def forge_transient(text: str) -> bool:
     """True when `gh`'s output names a GitHub-side failure worth retrying, not a refusal."""
     return bool(text) and _FORGE_TRANSIENT.search(text) is not None
+
+
+#: `gh` output that says this machine holds no usable GitHub credential (GRPH-2588): not
+#: logged in, no `GH_TOKEN`, or a token GitHub rejects. A fact about the HOST, never about
+#: the PR — reading it as "no PR for …" is how a drain reopened four signed-off items whose
+#: open PRs were recorded on them, and rebuilt finished work.
+_GH_UNAUTHENTICATED = re.compile(
+    r"gh auth login"
+    r"|populate the GH_TOKEN"
+    r"|not logged in(?:to)? (?:to )?any (?:GitHub )?hosts?"
+    r"|\bBad credentials\b"
+    r"|\bHTTP 401\b"
+    r"|authentication required",
+    re.IGNORECASE,
+)
+
+#: How every reason for an unauthenticated `gh` starts, so a caller can tell it from "no PR".
+GH_UNAUTHENTICATED = "gh is not authenticated"
+
+#: What a person does about it, said once in the drain notice.
+GH_AUTH_FIX = "run `gh auth login` or set GH_TOKEN for the account that runs the drain"
+
+
+def gh_unauthenticated(text: str) -> bool:
+    """True when `gh`'s output says it holds no usable credential (GRPH-2588)."""
+    return bool(text) and _GH_UNAUTHENTICATED.search(text) is not None
+
+
+def _unauthenticated_reason(what: str, done: subprocess.CompletedProcess) -> str:
+    line = next((ln.strip() for ln in _gh_text(done).splitlines()
+                 if _GH_UNAUTHENTICATED.search(ln)), "")
+    return f"{GH_UNAUTHENTICATED}, so {what} could not be asked: {line[:200]}"
 
 
 @dataclass(frozen=True)
@@ -1423,6 +1459,10 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
+        if gh_unauthenticated(_gh_text(done)):
+            # GRPH-2588: gh could not be asked. That is not "no PR", and every fallback
+            # lookup below needs the same credential, so none is tried.
+            return None, _unauthenticated_reason(f"the PR for {selector}", done)
         other = _url_for_ref(repo, selector)
         if other:
             return view(repo, other)
@@ -1835,6 +1875,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # 404s does not: the item's `pr` field points at a PR that is gone while the branch
     # still has one. Look the branch up before giving up. The selector stays the URL when
     # the branch has nothing, so the reason still names what was asked.
+    if pr is None and err.startswith(GH_UNAUTHENTICATED):
+        # GRPH-2588: neither skipped nor terminal. The item is left as it is — `done`, with
+        # its PR recorded — and stays watched until gh holds a credential again.
+        return Merged(item=item_id, selector=selector, reason=err)
     if pr is None and branch and branch != selector:
         found = existing_any(repo, branch)
         url = str(found.get("url") or "")

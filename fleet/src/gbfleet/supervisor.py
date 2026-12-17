@@ -4415,6 +4415,23 @@ def commit_on_default(repo: Path, commit: str, base: str) -> bool | None:
     return answer
 
 
+def _recorded_pr_for_branch(item: dict, branch: str) -> str:
+    """The PR url the item records for `branch` — its `pr` field, or a `url` receipt whose
+    detail names that branch — or "" (GRPH-2588)."""
+    pr = item.get("pr")
+    if isinstance(pr, str) and "/pull/" in pr:
+        return pr.strip()
+    found = ""
+    for e in item.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") != "url":
+            continue
+        url = str(e.get("url") or "").strip()
+        if ("/pull/" in url and branch
+                and propose_mod._receipt_branch(str(e.get("detail") or "")) == branch):
+            found = url
+    return found
+
+
 def _should_leave_done(got: "propose_mod.Merged") -> bool:
     """A terminal miss that must not remain `done` (GRPH-1348).
 
@@ -4833,11 +4850,17 @@ class Merger:
             # IS the branch.
             branch=str(item.get("branch") or ""),
         )
+        if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
+            # GRPH-2588: one drain notice naming the missing credential, not only a
+            # per-item reason. The item is left alone: nothing is reopened or rebuilt.
+            self._notice_gh_unauthenticated(got.reason)
         if got.skipped and got.reason.startswith("no PR for"):
             # GRPH-1457: commits on a branch with no PR are proposed here. A PR that opens
             # stays watched for the next tick. One that cannot be opened is terminal; the
             # caller takes the item out of done (GRPH-1348).
             got = self._propose_unproposed(item_id, item, got)
+            if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
+                self._notice_gh_unauthenticated(got.reason)
         got = propose_mod.close_after_merge(self.repo, got)
         if got.ok and got.commit:
             got = self._require_on_default(got)
@@ -4850,6 +4873,16 @@ class Merger:
         elif _should_leave_done(got):
             self._leave_done(wave, item_id, got)
         return got
+
+    def _notice_gh_unauthenticated(self, reason: str) -> None:
+        """Say ONCE per run that gh holds no credential (GRPH-2588). Repeating it for every
+        item on every tick would bury it; saying it only in per-item reasons hid it."""
+        if getattr(self, "_gh_auth_noticed", False):
+            return
+        self._gh_auth_noticed = True
+        observe.emit("wait", item="", kind="gh_unauthenticated",
+                     detail=f"the merge pass cannot ask GitHub: {reason}. Signed-off items "
+                            f"stay done and nothing is rebuilt; {propose_mod.GH_AUTH_FIX}")
 
     def _propose_unproposed(self, item_id: str, item: dict,
                             got: "propose_mod.Merged") -> "propose_mod.Merged":
@@ -4884,6 +4917,19 @@ class Merger:
                                    head=_branch_head(self.repo, branch) or "",
                                    items=[item_id])
         if not prop.url:
+            if (prop.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
+                # GRPH-2588: gh could not be asked, which says nothing about this branch.
+                # Held, not "done without a PR": the item stays `done` and stays watched.
+                return propose_mod.Merged(item=item_id, selector=got.selector,
+                                          reason=prop.reason)
+            recorded = _recorded_pr_for_branch(item, branch)
+            if recorded:
+                # GRPH-2588: the item records a PR for this very branch. A lookup and a
+                # create that both failed are gh failing, not proof there is no PR.
+                return propose_mod.Merged(
+                    item=item_id, selector=got.selector,
+                    reason=f"held: {item_id} records {recorded} for {branch}, but gh could "
+                           f"not view it or open one ({prop.reason or 'no reason given'})")
             return stuck(prop.reason or "gh opened no PR")
         try:
             self.client.post_observation(item_id=item_id, kind="pr_opened",
