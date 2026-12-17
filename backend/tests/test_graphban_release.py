@@ -1072,11 +1072,13 @@ def test_both_release_workflows_run_the_check_before_anything_is_published(workf
     publish = next(i for i, s in enumerate(steps)
                    if str(s.get("uses") or "").startswith("pypa/gh-action-pypi-publish"))
     build = next(i for i, r in enumerate(runs) if r.startswith("uv build"))
-    # The tag/pyproject agreement step contains both. beta-pypi has to run after it:
-    # running first rewrites pyproject to X.Y.Zrc1 and the agreement check then refuses
-    # every tag. Running after `uv build` publishes the final version.
+    # check-tag-version runs before beta-pypi. For a final tag with no pre-release,
+    # beta-pypi rewrites pyproject to X.Y.Zrc1; running it first makes the agreement
+    # check refuse that tag. A promotion is accepted while pyproject still says
+    # X.Y.ZrcN, and beta-pypi then sets the version from the tag. Running beta-pypi
+    # after `uv build` publishes whatever pyproject already says.
     agree = next(i for i, r in enumerate(runs)
-                 if "pyproject.toml" in r and "want" in r)
+                 if "check-tag-version" in r and "pyproject.toml" in r)
     beta = next((i for i, r in enumerate(runs) if "beta-pypi" in r), None)
     assert beta is not None, f"{workflow} never runs beta-pypi — the tag publishes a final"
     assert runs[beta].strip() == ('python3 scripts/graphban_release.py beta-pypi '

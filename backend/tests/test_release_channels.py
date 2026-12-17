@@ -8,6 +8,7 @@ is that pre-release's commit. The gban Homebrew formula follows a Stable CLI cut
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -279,3 +280,173 @@ def test_the_cli_workflow_asks_whether_homebrew_follows_before_publishing():
     assert brew < publish
     fleet_runs = [str(s.get("run") or "") for s in _steps("release-fleet.yml")]
     assert not any("homebrew-channel" in r for r in fleet_runs)
+
+
+def test_the_cli_workflow_names_the_homebrew_tap_it_does_not_bump():
+    """The step only prints. The formula bump is a commit in the tap, not a brew command."""
+    text = (REPO / ".github/workflows" / "release-cli.yml").read_text(encoding="utf-8")
+    assert "asc-me/homebrew-tap" in text
+    assert "Formula/gban.rb" in text
+    assert "docs/releasing.md" in text
+    runs = [str(s.get("run") or "") for s in _steps("release-cli.yml")]
+    assert any("homebrew-channel" in r for r in runs)
+    assert not any(r.strip().startswith("brew ") for r in runs)
+
+
+def test_check_major_bump_accepts_an_rc_tag(tmp_path, monkeypatch, capsys):
+    """The bounce: `check-major-bump cli-v0.18.76rc1` exited 1, 'not a package tag'."""
+    repo = _repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-major-bump", "cli-v0.18.76rc1", "--ref", "HEAD"]) == 0
+    err = capsys.readouterr().err
+    assert "not a package tag" not in err
+
+    _git(repo, "tag", "cli-v0.18.75")
+    assert rel.main(["check-major-bump", "cli-v0.18.76rc1", "--ref", "HEAD"]) == 0
+    assert "not a major bump" in capsys.readouterr().out
+
+
+def test_rc_to_final_is_not_a_major_bump(tmp_path, monkeypatch, capsys):
+    """The rc of a new major is held to its notes. The final on that line is not, again."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "cli-v0.9.0")
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-major-bump", "cli-v1.0.0rc1"]) == 1
+    assert "the 1.0 cut" in capsys.readouterr().err
+
+    notes = repo / "docs" / "release-notes" / "cli-v1.0.0rc1.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("See docs/stability.md\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "notes")
+    assert rel.main(["check-major-bump", "cli-v1.0.0rc1"]) == 0
+    capsys.readouterr()
+
+    _git(repo, "tag", "cli-v1.0.0rc1")
+    assert rel.main(["check-major-bump", "cli-v1.0.0"]) == 0
+    out = capsys.readouterr().out
+    assert "not a major bump over cli-v1.0.0rc1" in out
+    assert "1.0 cut" not in out
+
+
+_PACKAGES = {
+    "fleet": ("graphban-fleet", "fleet", "release-fleet.yml"),
+    "cli": ("graphban-cli", "cli", "release-cli.yml"),
+}
+
+
+def _package_repo(tmp_path: pathlib.Path, package: str, version: str) -> pathlib.Path:
+    project, leaf, _workflow = _PACKAGES[package]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / leaf).mkdir()
+    (repo / leaf / "pyproject.toml").write_text(
+        f'[project]\nname = "{project}"\nversion = "{version}"\n', encoding="utf-8")
+    (repo / leaf / "uv.lock").write_text(
+        f'[[package]]\nname = "{project}"\nversion = "{version}"\n', encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "package")
+    return repo
+
+
+def _py_version(repo: pathlib.Path, package: str) -> str:
+    leaf = _PACKAGES[package][1]
+    text = (repo / leaf / "pyproject.toml").read_text(encoding="utf-8")
+    return text.split('version = "', 1)[1].split('"', 1)[0]
+
+
+def _runs_before_build(workflow: str) -> list[str]:
+    runs = []
+    for step in _steps(workflow):
+        run = str(step.get("run") or "").strip()
+        if not run:
+            continue
+        if run.startswith("uv build") or "twine" in run:
+            break
+        runs.append(run)
+    return runs
+
+
+def _run_workflow(repo: pathlib.Path, package: str, tag: str) -> subprocess.CompletedProcess:
+    """The workflow's own commands, in order, with the tag push's environment.
+
+    Stops before `uv build`. The script is the one in this tree, copied in so the
+    commands resolve the way the workflow writes them.
+    """
+    _workflow = _PACKAGES[package][2]
+    script = repo / "scripts" / "graphban_release.py"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text((REPO / "scripts" / "graphban_release.py").read_text(encoding="utf-8"),
+                      encoding="utf-8")
+    sha = _git(repo, "rev-parse", "HEAD")
+    env = os.environ.copy()
+    env.update(TAG=tag, GITHUB_REF_NAME=tag, GITHUB_SHA=sha)
+    out, err = [], []
+    code = 0
+    for run in _runs_before_build(_workflow):
+        proc = subprocess.run(["bash", "-c", run], cwd=repo, env=env,
+                              capture_output=True, text=True)
+        out.append(proc.stdout)
+        err.append(proc.stderr)
+        code = proc.returncode
+        if code != 0:
+            break
+    return subprocess.CompletedProcess(args=[], returncode=code,
+                                       stdout="".join(out), stderr="".join(err))
+
+
+@pytest.mark.parametrize("package", ["fleet", "cli"])
+def test_the_workflow_publishes_an_rc_and_the_final_from_that_commit(tmp_path, package):
+    """An rc tag gets through every step the workflow runs before `uv build`, and the
+    final tag on that commit builds `X.Y.Z` from the rc version still in the commit."""
+    repo = _package_repo(tmp_path, package, "0.18.76rc1")
+    _git(repo, "tag", f"{package}-v0.18.76rc1")
+    rc = _run_workflow(repo, package, f"{package}-v0.18.76rc1")
+    assert rc.returncode == 0, rc.stderr
+    assert _py_version(repo, package) == "0.18.76rc1"
+    assert "not the final version" in rc.stdout
+    assert "not a package tag" not in rc.stderr
+
+    _git(repo, "tag", f"{package}-v0.18.76")
+    final = _run_workflow(repo, package, f"{package}-v0.18.76")
+    assert final.returncode == 0, final.stderr
+    assert "version set from the tag" in final.stdout
+    assert _py_version(repo, package) == "0.18.76"
+    lock = (repo / _PACKAGES[package][1] / "uv.lock").read_text(encoding="utf-8")
+    assert 'version = "0.18.76"' in lock
+    assert "0.18.76rc1" not in lock
+
+
+@pytest.mark.parametrize("package", ["fleet", "cli"])
+def test_the_workflow_refuses_a_final_on_another_commit(tmp_path, package):
+    """A commit that only changes the version is still not the pre-release's commit."""
+    repo = _package_repo(tmp_path, package, "0.18.76rc1")
+    _git(repo, "tag", f"{package}-v0.18.76rc1")
+    leaf = _PACKAGES[package][1]
+    project = _PACKAGES[package][0]
+    (repo / leaf / "pyproject.toml").write_text(
+        f'[project]\nname = "{project}"\nversion = "0.18.76"\n', encoding="utf-8")
+    (repo / leaf / "uv.lock").write_text(
+        f'[[package]]\nname = "{project}"\nversion = "0.18.76"\n', encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "version bump only")
+    _git(repo, "tag", f"{package}-v0.18.76")
+    final = _run_workflow(repo, package, f"{package}-v0.18.76")
+    assert final.returncode != 0
+    assert "pre-release's commit" in final.stderr
+    assert _py_version(repo, package) == "0.18.76"
+
+
+@pytest.mark.parametrize("package", ["fleet", "cli"])
+def test_a_final_tag_with_no_prerelease_still_publishes_the_rc(tmp_path, package):
+    """No Beta tag: the cut is the Beta. The workflow rewrites X.Y.Z to X.Y.Zrc1."""
+    repo = _package_repo(tmp_path, package, "0.18.76")
+    _git(repo, "tag", f"{package}-v0.18.76")
+    published = _run_workflow(repo, package, f"{package}-v0.18.76")
+    assert published.returncode == 0, published.stderr
+    assert _py_version(repo, package) == "0.18.76rc1"
+    assert "not the final version" in published.stdout

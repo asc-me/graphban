@@ -8,19 +8,23 @@ not a release. `publish` creates that Release as a pre-release and passes
 Settings → Updates reads `/releases/latest` and Install applies that tag —
 compose via the host helper, native via `graphban_host.py upgrade`.
 
-A `fleet-vX.Y.Z` or `cli-vX.Y.Z` tag publishes the PyPI pre-release `X.Y.Zrc1`,
-not the final version. `beta-pypi` rewrites the checkout the workflow builds;
-the tag stays the final number.
+A `fleet-vX.Y.ZrcN` or `cli-vX.Y.ZrcN` tag publishes that pre-release. The final
+tag on the same commit publishes `X.Y.Z`: `beta-pypi` sets the version from the
+tag before `uv build`, because the commit still carries `X.Y.ZrcN`. A final tag
+with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
+`X.Y.Zrc1` and the final is not uploaded.
 
     python3 scripts/graphban_release.py next
     python3 scripts/graphban_release.py stamp          # writes the three version files
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
-    python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # X.Y.Z -> X.Y.Zrc1
+    python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # no pre-release: X.Y.Z -> rc1
+    python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # promotion: rcN -> X.Y.Z
     python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
     python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
     python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
+    python3 scripts/graphban_release.py check-tag-version fleet-v0.18.76rc1 --pyproject fleet/pyproject.toml
     python3 scripts/graphban_release.py homebrew-channel cli-v0.18.76
     python3 scripts/graphban_release.py promote-box 2026.12.49
 
@@ -31,10 +35,15 @@ and `stamp` does not touch fleet: that package has its own version and its own c
 Channels (GRPH-2620): a Beta box cut is a GitHub pre-release. `promote-box` clears
 that mark and marks the same release latest. It does not pack and does not upload;
 the tarball checksum must be unchanged, and a release with no checksum is not
-promoted. A Beta fleet or CLI cut is a PyPI pre-release (`0.18.76rc1`).
-`check-promotion` refuses a final tag that is not that pre-release's commit. A
-final with no pre-release is not a promotion — the command says so, and does not
-call it the same commit. The gban Homebrew formula follows a Stable CLI cut only.
+promoted. A Beta fleet or CLI cut is the tag `X.Y.ZrcN` with that version in
+pyproject. Promoting it tags the final `X.Y.Z` on that same commit; the build
+sets the version from the tag, so pyproject can stay `X.Y.ZrcN`. `check-promotion`
+refuses a final tag that is not that pre-release's commit. A final with no
+pre-release is not a promotion — the command says so, and does not call it the
+same commit. `check-major-bump` accepts an rc tag; the rc and the final of the
+same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
+`asc-me/homebrew-tap` (`Formula/gban.rb`) and follows a Stable CLI cut only.
+`release-cli.yml` does not edit that tap.
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
@@ -1168,7 +1177,7 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     return 0
 
 
-FLEET_TAG_RE = re.compile(r"^fleet-v(\d+)\.(\d+)\.(\d+)$")
+FLEET_TAG_RE = re.compile(r"^fleet-v(\d+)\.(\d+)\.(\d+)(?:rc\d+)?$")
 #: Paths whose change means the box's server half moved. A fleet release over these before a
 #: CalVer carries them ships a fleet that talks to a server nobody can install (GRPH-2498).
 BACKEND_PATHS = ("backend/",)
@@ -1252,7 +1261,7 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
     run = git_run or git
     want = parse_fleet_tag(tag)
     if want is None:
-        return False, f"{tag!r} is not a fleet tag (fleet-vX.Y.Z)"
+        return False, f"{tag!r} is not a fleet tag (fleet-vX.Y.Z or fleet-vX.Y.ZrcN)"
     try:
         carrying, last, rng = carrying_calver(repo, want, ref, git_run=run)
     except RuntimeError as e:
@@ -1270,7 +1279,7 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
                            f"the published CalVer that carries this fleet's backend changes "
                            f"— a box on {stamped_with} would not be refused and would stall. "
                            f"Run python3 scripts/graphban_release.py fleet-bump "
-                           f"{tag.removeprefix('fleet-v')}, merge it, then tag {tag}")
+                           f"{'.'.join(str(n) for n in want)}, merge it, then tag {tag}")
         return True, (f"{tag}: backend changes are in published CalVer {carrying}"
                       + (f"; RELEASED_WITH {stamped_with}" if stamped_with else ""))
     why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
@@ -1305,8 +1314,9 @@ def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.dat
     return 0
 
 
-#: A package release tag: `fleet-v1.2.3` / `cli-v1.2.3` (the release-*.yml triggers).
-PACKAGE_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)$")
+#: A package release tag, final or Beta: `fleet-v1.2.3`, `cli-v1.2.3rc1`.
+#: `rcN` is the pre-release. The final of the same numbers is the promotion.
+PACKAGE_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$")
 _BREAKING_RE = re.compile(r"^##\s+Breaking\b[^\n]*\n(?P<body>.*?)(?=^#{1,2}\s|\Z)", re.M | re.S)
 #: Where a package release's notes live: `docs/release-notes/<tag>.md`, read at the tagged
 #: commit (GRPH-2524). A file, not the annotated tag's message: `git tag -a -F notes.md`
@@ -1319,10 +1329,38 @@ _STABILITY_LINK_RE = re.compile(r"\]\([^)\s]*stability\.md|docs/stability\.md")
 
 
 def parse_package_tag(raw: str) -> tuple[str, tuple[int, int, int]] | None:
+    """`(package, (major, minor, patch))` for a final or an `rcN` tag.
+
+    The rc suffix is not part of the numbers. `cli-v1.0.0rc1` and `cli-v1.0.0`
+    are the same version; `package_rc` says which one a tag is.
+    """
     m = PACKAGE_TAG_RE.fullmatch((raw or "").strip())
     if not m:
         return None
     return m.group(1), (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+
+
+def package_rc(raw: str) -> int | None:
+    """The `rcN` number, or None for a final tag or a tag that is not one."""
+    m = PACKAGE_TAG_RE.fullmatch((raw or "").strip())
+    if not m or m.group(5) is None:
+        return None
+    return int(m.group(5))
+
+
+def _package_order(tag: str) -> tuple | None:
+    """Sort key that places every `rcN` before the final of the same `X.Y.Z`.
+
+    `previous_package_tag` of a final is then its pre-release when one exists,
+    so `check-major-bump` compares the promotion with that rc and not with the
+    older line. An rc and its final are not a major bump.
+    """
+    m = PACKAGE_TAG_RE.fullmatch((tag or "").strip())
+    if not m:
+        return None
+    numbers = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    rc = m.group(5)
+    return (*numbers, 1 if rc is None else 0, int(rc) if rc is not None else 0)
 
 
 #: Beta of a fleet/CLI final is that number plus `rc1` (GRPH-P133: `0.18.76` publishes as
@@ -1356,64 +1394,107 @@ def _pypi_prerelease(version: str) -> bool:
     return bool(m and m.group(2))
 
 
-def apply_pypi_beta(repo: pathlib.Path, tag: str) -> tuple[str, str, list[pathlib.Path]]:
-    """Rewrite the package `tag` names to its Beta pre-release, in the working tree.
+def _version_disagreement(tag: str, want: str, where: str, have: str) -> str:
+    return (f"tag {tag} says {want}, {where} says {have}. "
+            "Nothing is published: a version on PyPI can never be reused.")
 
-    The tag stays `fleet-vX.Y.Z` / `cli-vX.Y.Z` and must already match pyproject — the
-    same agreement the release workflows check. What changes is the version `uv build`
-    reads, so the wheel is `X.Y.Zrc1` and the final `X.Y.Z` is not uploaded. Raises
-    ValueError, writing nothing, when the tag, the version, or the lock cannot be read.
-    """
-    parsed = parse_package_tag(tag)
-    if parsed is None:
-        raise ValueError(f"{tag!r} is not a package tag (fleet-vX.Y.Z or cli-vX.Y.Z)")
-    package, parts = parsed
-    final = ".".join(str(n) for n in parts)
-    project, py_rel, lock_rel = _PYPI_BETA[package]
+
+def _read_pyproject_version(repo: pathlib.Path, py_rel: pathlib.Path) -> str:
     try:
-        py_text = (repo / py_rel).read_text(encoding="utf-8")
+        text = (repo / py_rel).read_text(encoding="utf-8")
     except OSError as e:
         raise ValueError(f"could not read {py_rel.as_posix()}: {e}") from e
-    found = _PYPROJECT_VER_RE.search(py_text)
+    found = _PYPROJECT_VER_RE.search(text)
     if not found:
         raise ValueError(f"{py_rel.as_posix()} has no version")
-    have = found.group(1)
-    if have != final:
-        raise ValueError(
-            f"tag {tag} says {final}, {py_rel.as_posix()} says {have}. "
-            "Nothing is published: a version on PyPI can never be reused.")
-    beta = pypi_beta_version(have)
-    if beta == have or not _pypi_prerelease(beta):
-        raise ValueError(f"{have} did not become a pre-release — not publishing")
+    return found.group(1)
+
+
+def _write_package_version(repo: pathlib.Path, project: str, py_rel: pathlib.Path,
+                           lock_rel: pathlib.Path, new: str) -> list[pathlib.Path]:
+    """Write `new` into the package's pyproject and its own lock row. Both, or neither."""
     try:
+        py_text = (repo / py_rel).read_text(encoding="utf-8")
         lock_text = (repo / lock_rel).read_text(encoding="utf-8")
     except OSError as e:
-        raise ValueError(f"could not read {lock_rel.as_posix()}: {e}") from e
+        raise ValueError(f"could not read {py_rel.as_posix()}: {e}") from e
     lock_re = re.compile(
         rf'(?<=\[\[package\]\]\nname = "{re.escape(project)}"\nversion = ")([^"]+)')
-    py_new, n_py = _PYPROJECT_VER_RE.subn(f'version = "{beta}"', py_text, count=1)
-    lock_new, n_lock = lock_re.subn(beta, lock_text, count=1)
+    py_new, n_py = _PYPROJECT_VER_RE.subn(f'version = "{new}"', py_text, count=1)
+    lock_new, n_lock = lock_re.subn(new, lock_text, count=1)
     if n_py != 1 or n_lock != 1:
         missing = py_rel if n_py != 1 else lock_rel
         raise ValueError(f"{missing.as_posix()} has no {project} version to write")
-    # Both substitutions are in hand before either file is written.
     (repo / py_rel).write_text(py_new, encoding="utf-8")
     (repo / lock_rel).write_text(lock_new, encoding="utf-8")
     written = _PYPROJECT_VER_RE.search((repo / py_rel).read_text(encoding="utf-8"))
-    if not written or written.group(1) != beta or not _pypi_prerelease(written.group(1)):
-        raise ValueError(f"{py_rel.as_posix()} does not read back as {beta}")
-    return project, beta, [py_rel, lock_rel]
+    if not written or written.group(1) != new:
+        raise ValueError(f"{py_rel.as_posix()} does not read back as {new}")
+    return [py_rel, lock_rel]
 
 
-def cmd_beta_pypi(repo: pathlib.Path, tag: str) -> int:
+def apply_pypi_beta(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
+                    git_run=None) -> tuple[str, str, list[pathlib.Path]]:
+    """Set the version `uv build` will read for `tag`, in the working tree.
+
+    An `rcN` tag publishes that pre-release. pyproject must already say it, and
+    nothing is rewritten. A final tag on its pre-release's commit publishes the
+    final: pyproject still says `X.Y.ZrcN`, and this writes `X.Y.Z` from the tag.
+    A final tag with no pre-release is not a promotion (GRPH-2626): pyproject must
+    say `X.Y.Z`, and this rewrites it to `X.Y.Zrc1` so the final is not uploaded.
+    Raises ValueError, writing nothing, when the tag and the version disagree.
+    """
+    parsed = parse_package_tag(tag)
+    if parsed is None:
+        raise ValueError(
+            f"{tag!r} is not a package tag (fleet-vX.Y.Z, cli-vX.Y.Z, or rcN)")
+    package, parts = parsed
+    final = ".".join(str(n) for n in parts)
+    project, py_rel, lock_rel = _PYPI_BETA[package]
+    have = _read_pyproject_version(repo, py_rel)
+    where = py_rel.as_posix()
+    rc_n = package_rc(tag)
+    if rc_n is not None:
+        expect = f"{final}rc{rc_n}"
+        if have != expect:
+            raise ValueError(_version_disagreement(tag, expect, where, have))
+        return project, have, []
+    promoted = _promoting_rc(repo, tag, ref, git_run=git_run)
+    if promoted is not None:
+        rc_version = parse_channel_tag(promoted)["version"]
+        if have == final:
+            return project, final, []
+        if have != rc_version:
+            raise ValueError(_version_disagreement(tag, rc_version, where, have))
+        return project, final, _write_package_version(
+            repo, project, py_rel, lock_rel, final)
+    if have != final:
+        raise ValueError(_version_disagreement(tag, final, where, have))
+    beta = pypi_beta_version(have)
+    if beta == have or not _pypi_prerelease(beta):
+        raise ValueError(f"{have} did not become a pre-release — not publishing")
+    written = _write_package_version(repo, project, py_rel, lock_rel, beta)
+    readback = _PYPROJECT_VER_RE.search((repo / py_rel).read_text(encoding="utf-8"))
+    if not readback or not _pypi_prerelease(readback.group(1)):
+        raise ValueError(f"{where} does not read back as {beta}")
+    return project, beta, written
+
+
+def cmd_beta_pypi(repo: pathlib.Path, tag: str, *, ref: str = "HEAD") -> int:
     """What `release-fleet.yml` and `release-cli.yml` run before `uv build`."""
     try:
-        project, beta, written = apply_pypi_beta(repo, tag)
+        project, published, written = apply_pypi_beta(repo, tag, ref=ref)
     except ValueError as e:
         return _fail(str(e))
     parsed = parse_package_tag(tag)
-    final = ".".join(str(n) for n in parsed[1]) if parsed else beta
-    print(f"publishing {project} {beta} (pre-release of {final}); not the final version")
+    final = ".".join(str(n) for n in parsed[1]) if parsed else published
+    if package_rc(tag) is not None or published != final:
+        print(f"publishing {project} {published} (pre-release of {final}); "
+              "not the final version")
+    elif written:
+        print(f"publishing {project} {published}; version set from the tag {tag}")
+    else:
+        print(f"publishing {project} {published}")
     for path in written:
         print(f"  {path.as_posix()}")
     return 0
@@ -1435,20 +1516,26 @@ def read_package_notes(repo: pathlib.Path, tag: str, ref: str, *, git_run=None) 
 
 
 def previous_package_tag(repo: pathlib.Path, tag: str, *, git_run=None) -> str | None:
-    """Highest `<package>-v*` tag strictly before `tag`, local or on origin. None: none seen."""
+    """Highest `<package>-v*` tag strictly before `tag`, local or on origin. None: none seen.
+
+    An `rcN` sorts before the final of the same `X.Y.Z`, so the previous tag of a
+    promotion is its pre-release. That pair is not a major bump.
+    """
+    target = _package_order(tag)
     parsed = parse_package_tag(tag)
-    if parsed is None:
+    if target is None or parsed is None:
         return None
-    package, want = parsed
+    package = parsed[0]
     run = git_run or git
     names = set((run(repo, "tag", "--list", f"{package}-v*", check=False).stdout or "").split())
     remote = run(repo, "ls-remote", "--tags", "origin", f"{package}-v*", check=False)
     for line in (remote.stdout or "").splitlines():
         if "refs/tags/" in line:
             names.add(line.split("refs/tags/", 1)[1].strip().removesuffix("^{}"))
-    earlier = sorted((p[1], t) for t in names
-                     if (p := parse_package_tag(t)) and p[0] == package and p[1] < want)
-    return earlier[-1][1] if earlier else None
+    earlier = [t for t in names
+               if (k := _package_order(t)) is not None
+               and (p := parse_package_tag(t)) and p[0] == package and k < target]
+    return max(earlier, key=_package_order) if earlier else None
 
 
 def has_breaking_section(notes: str) -> bool:
@@ -1463,7 +1550,9 @@ def check_major_bump(tag: str, previous: str | None,
 
     `notes` is the text of `docs/release-notes/<tag>.md`, or None when there is no such file.
 
-    - Not a major bump over `previous`: passes, notes or not.
+    - Not a major bump over `previous`: passes, notes or not. An `rcN` and the final
+      of the same `X.Y.Z` are this case: the rc sorts first, so the promotion is
+      compared with its pre-release and not with the older line.
     - A major bump lands on the next `N.0.0` and nowhere else. `0.18.74 -> 2.0.0` is not the
       1.0 cut and `1.4.2 -> 2.1.0` is not 2.0.0; a version on PyPI can never be reused, so the
       number is refused before the upload rather than explained after it.
@@ -1474,7 +1563,7 @@ def check_major_bump(tag: str, previous: str | None,
     """
     parsed = parse_package_tag(tag)
     if parsed is None:
-        return False, f"{tag!r} is not a package tag (fleet-vX.Y.Z or cli-vX.Y.Z)"
+        return False, f"{tag!r} is not a package tag (fleet-vX.Y.Z, cli-vX.Y.Z, or rcN)"
     package, want = parsed
     path = package_notes_path(tag).as_posix()
     prev = parse_package_tag(previous or "")
@@ -1788,7 +1877,9 @@ def package_release_tags(repo: pathlib.Path, *, git_run=None
     for line in (tags.stdout or "").splitlines():
         name, _, when = line.partition("\t")
         parsed = parse_package_tag(name.strip())
-        if parsed and when.strip().isdigit():
+        # An rc is the Beta of its final, not a separate Stable release. Counting it
+        # would make the promotion look like a hotfix of itself.
+        if parsed and package_rc(name.strip()) is None and when.strip().isdigit():
             found.setdefault(parsed[0], []).append((parsed[1], name.strip(), float(when)))
     if not found:
         raise RuntimeError("no fleet-v* or cli-v* release tags in this clone "
@@ -2054,7 +2145,11 @@ def cmd_v1_ready(repo: pathlib.Path, *, ref: str, fetch: bool, now: float, **kw)
 
 CHANNEL_STABLE = "stable"
 CHANNEL_BETA = "beta"
-_CHANNEL_TAG_RE = re.compile(r"^(fleet|cli)-v(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$")
+#: The gban formula is a file in this tap, not in this repository. release-cli.yml
+#: prints whether a tag should move it and does not commit the formula.
+#: docs/releasing.md, "Then Homebrew".
+HOMEBREW_TAP = "asc-me/homebrew-tap"
+HOMEBREW_FORMULA = "Formula/gban.rb"
 
 
 def parse_channel_tag(raw: str) -> dict | None:
@@ -2062,7 +2157,7 @@ def parse_channel_tag(raw: str) -> dict | None:
 
     `fleet-v0.18.76rc1` is Beta of `0.18.76`. `fleet-v0.18.76` is the Stable final.
     """
-    m = _CHANNEL_TAG_RE.fullmatch((raw or "").strip())
+    m = PACKAGE_TAG_RE.fullmatch((raw or "").strip())
     if not m:
         return None
     package = m.group(1)
@@ -2135,6 +2230,75 @@ def _beta_prereleases(repo: pathlib.Path, parsed: dict, *, git_run) -> list[tupl
     return sorted(found)
 
 
+def _promoting_rc(repo: pathlib.Path, tag: str, ref: str, *, git_run=None) -> str | None:
+    """The newest Beta tag of `tag`'s final, when `ref` is that tag's commit.
+
+    None when `tag` is itself an rc, when no pre-release exists, or when `ref`
+    is a different commit. A version-bump commit is a different commit: the
+    final is built from the pre-release's tree, with the version set at build
+    time, not from a second commit.
+    """
+    parsed = parse_channel_tag(tag)
+    if parsed is None or parsed["channel"] != CHANNEL_STABLE:
+        return None
+    run = git_run or git
+    rcs = _beta_prereleases(repo, parsed, git_run=run)
+    if not rcs:
+        return None
+    _n, rc_tag = rcs[-1]
+    rc_sha = _tag_commit(repo, rc_tag, git_run=run)
+    if not rc_sha:
+        return None
+    resolved = run(repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
+    if resolved.returncode != 0 or (resolved.stdout or "").strip() != rc_sha:
+        return None
+    return rc_tag
+
+
+def check_tag_version(tag: str, have: str, *, rc_version: str | None) -> tuple[bool, str]:
+    """Whether the committed pyproject version may be built for `tag`.
+
+    An rc tag agrees only with that rc version. A final agrees with the final
+    version, and also with its pre-release's version when `rc_version` is set
+    — `ref` is that pre-release's commit, and the build sets the version from
+    the tag. `rc_version` None means this is not that commit.
+    """
+    info = parse_channel_tag(tag)
+    if info is None:
+        return False, (f"{tag!r} is not a package tag "
+                       "(fleet-vX.Y.Z, cli-vX.Y.Z, or rcN)")
+    if info["channel"] == CHANNEL_BETA:
+        if have == info["version"]:
+            return True, f"{tag}: pyproject {have} agrees"
+        return False, _version_disagreement(tag, info["version"], "pyproject", have)
+    if have == info["final"]:
+        return True, f"{tag}: pyproject {have} agrees"
+    if rc_version and have == rc_version:
+        return True, (f"{tag}: pyproject {have} is the Beta of this final; "
+                      "the build sets the version from the tag")
+    return False, _version_disagreement(tag, info["final"], "pyproject", have)
+
+
+def cmd_check_tag_version(repo: pathlib.Path, tag: str, *, pyproject: str,
+                          ref: str = "HEAD", git_run=None) -> int:
+    """The agreement step in `release-fleet.yml` and `release-cli.yml`."""
+    info = parse_channel_tag(tag)
+    if info is None:
+        return _fail(f"{tag!r} is not a package tag (fleet-vX.Y.Z, cli-vX.Y.Z, or rcN)")
+    path = pathlib.Path(pyproject)
+    try:
+        have = _read_pyproject_version(repo, path)
+    except ValueError as e:
+        return _fail(str(e))
+    promoted = _promoting_rc(repo, tag, ref, git_run=git_run)
+    rc_version = parse_channel_tag(promoted)["version"] if promoted else None
+    ok, msg = check_tag_version(tag, have, rc_version=rc_version)
+    if not ok:
+        return _fail(msg.replace("pyproject", path.as_posix(), 1))
+    print(msg.replace("pyproject", path.as_posix(), 1))
+    return 0
+
+
 def cmd_check_promotion(repo: pathlib.Path, tag: str, *, ref: str, git_run=None) -> int:
     """A final fleet or CLI version with a Beta pre-release must be that pre-release's commit.
 
@@ -2170,14 +2334,24 @@ def cmd_check_promotion(repo: pathlib.Path, tag: str, *, ref: str, git_run=None)
     return 0
 
 
+def _homebrew_where() -> str:
+    return (f"The formula bump is {HOMEBREW_FORMULA} in {HOMEBREW_TAP}. "
+            "release-cli.yml does not edit it.")
+
+
 def cmd_homebrew_channel(tag: str) -> int:
-    """Say whether the gban formula follows this tag. Stable CLI only; anything else does not."""
+    """Say whether the gban formula follows this tag. Stable CLI only; anything else does not.
+
+    The formula is not in this repository, so this command gates nothing. It
+    names the tap a person updates after a Stable CLI publish.
+    """
     parsed = parse_channel_tag(tag)
     if parsed is None or parsed["package"] != "cli":
         print("homebrew_follows=false")
         if parsed is None:
             return _fail(f"{tag} is not a CLI release tag — the gban formula follows Stable only")
         print(f"{tag}: the gban formula follows a Stable CLI cut only")
+        print(_homebrew_where())
         return 0
     follows = homebrew_follows(tag)
     print(f"homebrew_follows={'true' if follows else 'false'}")
@@ -2185,6 +2359,7 @@ def cmd_homebrew_channel(tag: str) -> int:
         print(f"{tag}: Stable — the gban formula follows this version")
     else:
         print(f"{tag}: Beta — the gban formula is not updated")
+    print(_homebrew_where())
     return 0
 
 
@@ -2282,7 +2457,7 @@ def main(argv: list[str] | None = None) -> int:
     p_major = sub.add_parser(
         "check-major-bump",
         help="refuse a major fleet-v*/cli-v* tag whose release notes do not say what breaks")
-    p_major.add_argument("tag", help="fleet-vX.Y.Z or cli-vX.Y.Z")
+    p_major.add_argument("tag", help="fleet-vX.Y.Z, cli-vX.Y.Z, or the same with rcN")
     p_major.add_argument("--ref", default="HEAD",
                          help="commit whose docs/release-notes/<tag>.md is read (default HEAD)")
     p_major.add_argument("--notes", default="",
@@ -2291,8 +2466,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_beta = sub.add_parser(
         "beta-pypi",
-        help="rewrite a fleet or CLI package to its PyPI pre-release (X.Y.Zrc1)")
-    p_beta.add_argument("tag", help="fleet-vX.Y.Z or cli-vX.Y.Z, matching pyproject")
+        help="set the version uv build reads: rcN stays, a promotion becomes X.Y.Z, "
+             "a final with no pre-release becomes X.Y.Zrc1")
+    p_beta.add_argument("tag", help="fleet-vX.Y.Z, cli-vX.Y.Z, or the same with rcN")
+    p_beta.add_argument("--ref", default="HEAD")
 
     p_fbump = sub.add_parser("fleet-bump",
                              help="write the fleet version and the box CalVer it ships with")
@@ -2313,6 +2490,14 @@ def main(argv: list[str] | None = None) -> int:
         help="a final fleet/CLI version must be the same commit as its Beta pre-release")
     p_prom.add_argument("tag")
     p_prom.add_argument("--ref", default="HEAD")
+
+    p_agree = sub.add_parser(
+        "check-tag-version",
+        help="the tag and pyproject agree, including an rc tag and a promotion")
+    p_agree.add_argument("tag")
+    p_agree.add_argument("--pyproject", required=True,
+                         help="fleet/pyproject.toml or cli/pyproject.toml")
+    p_agree.add_argument("--ref", default="HEAD")
 
     p_brew = sub.add_parser(
         "homebrew-channel",
@@ -2353,11 +2538,13 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_major_bump(repo, args.tag, ref=args.ref,
                                     notes_path=args.notes or None)
     if args.cmd == "beta-pypi":
-        return cmd_beta_pypi(repo, args.tag)
+        return cmd_beta_pypi(repo, args.tag, ref=args.ref)
     if args.cmd == "fleet-bump":
         return cmd_fleet_bump(repo, args.version, ref=args.ref)
     if args.cmd == "check-promotion":
         return cmd_check_promotion(repo, args.tag, ref=args.ref)
+    if args.cmd == "check-tag-version":
+        return cmd_check_tag_version(repo, args.tag, pyproject=args.pyproject, ref=args.ref)
     if args.cmd == "homebrew-channel":
         return cmd_homebrew_channel(args.tag)
     if args.cmd == "promote-box":
