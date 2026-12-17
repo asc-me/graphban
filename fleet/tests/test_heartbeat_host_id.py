@@ -6,6 +6,7 @@ a collision. A reply with no `accepted` is a server from before this field, and 
 """
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import socket
@@ -48,8 +49,11 @@ def test_a_new_id_is_drawn_as_eight_bytes_and_a_corrupt_file_is_replaced(tmp_pat
     got = host_id.load_or_create(tmp_path)
     assert seen == [host_id.ID_BYTES]
     assert got != "not-an-id" and _ID.fullmatch(got)
-    mode = (tmp_path / "host-id").stat().st_mode & 0o777
-    assert mode == 0o600
+    # Windows reports the file as 0o666 (CI: st_mode & 0o777 == 438). The owner-only
+    # bit is what POSIX keeps; that platform has no such mode to assert.
+    if os.name != "nt":
+        mode = (tmp_path / "host-id").stat().st_mode & 0o777
+        assert mode == 0o600
 
 
 class _Posts:
