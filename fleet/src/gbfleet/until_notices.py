@@ -116,6 +116,9 @@ class Report:
     #: scope over a rolling 24 hours, the cap that binds, `reached`, `over_by`), plus `stopped`,
     #: the sentence for whatever stopped minting ("" when nothing did). None on a one-scope run.
     drain_spend: dict | None = None
+    #: GRPH-2594. `joined <record>` when a `--prd` / `--line` run joined another host's
+    #: record. Absent when this run did not join. One value per start, not per cycle.
+    joined: str | None = None
     #: GRPH-2428. `{count, stalled, reason, stopped}`: passes in a row that spawned children
     #: and moved nothing, whether that reached the limit (with the reason), and the items
     #: the drain no longer spawns for. None when the run ended before a pass could be
@@ -167,6 +170,8 @@ class Report:
                 "drain_reads": self.drain_reads or 0,
                 "scopes_left": list(self.scopes_left or [])}
                if self.drain is not None else {}),
+            # GRPH-2594. Once per start, the record a `--prd` / `--line` run joined.
+            **({"joined": self.joined} if self.joined else {}),
             # GRPH-2400. Only on a `--drain` run: which scope used what, against which cap.
             # Beside `spend` below, which is this RUN's own children; this is the drain's
             # rolling 24 hours as the server counts it, across every host and restart.

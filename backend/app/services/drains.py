@@ -708,6 +708,7 @@ def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
             "capacity": row.capacity,
             "adapters": list(row.adapters or []),
             "seats": int(row.seats or 0),
+            "scopes": list(row.scopes or []),
             "leased_items": held.get(row.agent_id, 0),
             "seen_at": seen.isoformat() if seen else None,
             "live": seen is not None and seen + window > now,
@@ -763,10 +764,94 @@ class _LeaseRaced(Exception):
     """A conditional lease write found the row renewed or taken since it was read."""
 
 
+def _scope_list(scopes: Iterable[str] | None) -> list[str]:
+    """Public scope keys, stripped, de-duplicated, in the order given. Empty is no limit."""
+    out: list[str] = []
+    for raw in scopes or ():
+        text = str(raw or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _host_row(db: Session, drain: Drain, host: str, agent_id: str) -> DrainHost | None:
+    """This host's declaration: the (drain, host) row, else this agent's row on the drain."""
+    name = (host or "").strip()
+    row = None
+    if name:
+        row = db.scalar(select(DrainHost).where(DrainHost.drain_id == drain.id,
+                                                DrainHost.host == name))
+    if row is None and agent_id:
+        row = db.scalar(select(DrainHost).where(DrainHost.drain_id == drain.id,
+                                                DrainHost.agent_id == agent_id).limit(1))
+    return row
+
+
+def _item_scope_keys(db: Session, items: list[Item]) -> dict[str, str]:
+    """Item id -> the public scope key it belongs to. A line wins over a PRD.
+
+    The same rendering `scope_payload` uses. A stored id the project no longer has
+    renders as itself, so a comparison against a declared key still has an answer.
+    """
+    line_ids = {item.line_id for item in items if item.line_id}
+    prd_ids = {item.prd_id for item in items if item.prd_id and not item.line_id}
+    rendered: dict[str, str] = {}
+    for model, kind, ids in ((Line, "line", line_ids), (Prd, "prd", prd_ids)):
+        if not ids:
+            continue
+        rows = db.execute(select(model.id, model.number, Project.tag)
+                          .join(Project, Project.id == model.project_id)
+                          .where(model.id.in_(ids)))
+        rendered.update({id_: tagging.render(tag, kind, number) for id_, number, tag in rows})
+    out: dict[str, str] = {}
+    for item in items:
+        stored = item.line_id or item.prd_id or ""
+        out[item.id] = rendered.get(stored, stored) if stored else ""
+    return out
+
+
+def _seat_limit(db: Session, drain: Drain, *, host: str, agent_id: str,
+                scopes: Iterable[str] | None) -> set[str] | None:
+    """The scopes this host may seat, or None when it may seat the whole record.
+
+    A declared list and a list on this ask intersect when both are non-empty. Either
+    alone is the limit. Both empty (no declaration, or a declaration that names none,
+    and an ask that names none) is no limit. An empty intersection is a limit of nothing.
+    """
+    row = _host_row(db, drain, host, agent_id)
+    declared = _scope_list(row.scopes if row is not None else None)
+    requested = _scope_list(scopes)
+    if declared and requested:
+        return set(declared) & set(requested)
+    if declared or requested:
+        return set(declared or requested)
+    return None
+
+
+def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: str,
+                           wanted: list[tuple[str, str]],
+                           scopes: Iterable[str] | None) -> None:
+    """Refuse the ask, writing nothing, when an item sits outside this host's seating limit."""
+    limit = _seat_limit(db, drain, host=host, agent_id=agent_id, scopes=scopes)
+    if limit is None:
+        return
+    rows = list(db.scalars(select(Item).where(
+        Item.id.in_([item_id for item_id, _ in wanted]))).all())
+    public = _item_scope_keys(db, rows)
+    outside = [f"{key} ({public.get(item_id) or 'no scope'})"
+               for item_id, key in wanted if public.get(item_id, "") not in limit]
+    if not outside:
+        return
+    allowed = ", ".join(sorted(limit)) or "nothing"
+    raise DrainRefused(
+        f"this host seats only {allowed}; {', '.join(outside)} is outside those scopes")
+
+
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                   items: Iterable[str], host: str = "", takeover: bool = False,
                   release: bool = False, now: datetime | None = None,
-                  allowed_project_ids: Iterable[str] | None = None) -> dict:
+                  allowed_project_ids: Iterable[str] | None = None,
+                  scopes: Iterable[str] | None = None) -> dict:
     """Lease a whole cluster to this host, or refuse it whole.
 
     Every item is granted, renewed (the caller already holds it) or taken (its lease lapsed and
@@ -793,6 +878,10 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         db.commit()
         return {"drain": drain.name, "drain_id": drain.id, "granted": False,
                 "released": int(gone or 0), "items": [k for _, k in wanted]}
+    # GRPH-2594. Before any write. A joined host names the one scope it seats; an item
+    # of another scope of this record is refused whole, and nothing is leased.
+    _refuse_outside_scopes(db, drain, host=host, agent_id=agent_id, wanted=wanted,
+                           scopes=scopes)
     expires = now + timedelta(seconds=lease_seconds_for(drain))
     rows = {r.item_id: r for r in db.scalars(
         select(DrainLease).where(DrainLease.item_id.in_(ids))).all()}
@@ -897,7 +986,8 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
 
 def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
                  capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
-                 keep: Iterable[dict] = (), now: datetime | None = None) -> dict:
+                 keep: Iterable[dict] = (), now: datetime | None = None,
+                 scopes: Iterable[str] | None = None) -> dict:
     """One host's cycle on its drain: what it offers, and the leases it still builds.
 
     Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
@@ -928,6 +1018,9 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     row.capacity = capacity
     row.adapters = names
     row.seats = seats
+    # GRPH-2594. Replaced every cycle. Empty (omitted or []) is no seating limit, and
+    # clears a limit this host declared on an earlier cycle.
+    row.scopes = _scope_list(scopes)
     row.seen_at = now
     by_key: dict[str, dict] = {}
     for entry in keep or ():

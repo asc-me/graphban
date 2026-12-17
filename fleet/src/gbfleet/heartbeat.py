@@ -245,13 +245,15 @@ class DrainLeases:
     """
 
     def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
-                 clock=time.monotonic):
+                 clock=time.monotonic, scopes: list[str] | None = None):
         self.client = client
         self.drain = drain
         self.agent_id = agent_id
         self.host = host
         self.tip = tip
         self.clock = clock
+        # GRPH-2594. The scopes this host may seat. None seats the whole record.
+        self.scopes = [s for s in (scopes or []) if s] or None
         self.held: dict[str, list[str]] = {}
         self.lease_seconds = 150
         self._kept_at = 0.0
@@ -267,8 +269,9 @@ class DrainLeases:
 
     def _ask(self, items: list[str], **kw) -> dict | None:
         try:
+            limited = {"scopes": list(self.scopes)} if self.scopes else {}
             got = self.client.post_cluster_lease(agent_id=self.agent_id, drain=self.drain,
-                                                 items=items, host=self.host, **kw)
+                                                 items=items, host=self.host, **limited, **kw)
         except Exception as exc:  # noqa: BLE001 — unread is not granted
             self._say("unread", "cluster_lease_unread",
                       f"cluster lease on drain {self.drain!r} not read ({exc}); "
@@ -402,9 +405,11 @@ class DrainLeases:
             return None
         names = sorted({str(a) for a in adapters or () if a})
         try:
+            limited = {"scopes": list(self.scopes)} if self.scopes else {}
             got = self.client.post_drain_host(agent_id=self.agent_id, drain=self.drain,
                                               host=self.host, capacity=capacity,
-                                              adapters=names, seats=len(running), keep=rows)
+                                              adapters=names, seats=len(running), keep=rows,
+                                              **limited)
         except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
             self._say("keep", "drain_host_unread",
                       f"drain {self.drain!r}: host declaration not recorded ({exc})")

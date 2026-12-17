@@ -605,13 +605,19 @@ class Graphban:
     def post_cluster_lease(self, *, agent_id: str, drain: str, items: list[str],
                            host: str = "", takeover: bool = False, release: bool = False,
                            hold: bool = False, reason: str = "",
+                           scopes: list[str] | None = None,
                            timeout: float = 10.0) -> dict:
         """Lease a cluster of this host's drain whole, take a lapsed one, hold one for a
         person, or give one back (GRPH-2411). `granted` in the reply is whether this host may
-        seat it. Raises ObservationRefused when it did not land — an unread lease is not held."""
+        seat it. Raises ObservationRefused when it did not land — an unread lease is not held.
+
+        `scopes` (GRPH-2594) limits this ask to those scope keys. Omitted seats any scope
+        the host's declaration allows."""
         payload = {"agent_id": agent_id, "drain": drain, "items": list(items), "host": host,
                    "takeover": takeover, "release": release, "hold": hold, "reason": reason,
                    "project_id": self.project_id or None}
+        if scopes:
+            payload["scopes"] = list(scopes)
         got = self._post(CLUSTER_LEASE_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{CLUSTER_LEASE_PATH}: empty reply")
@@ -619,13 +625,19 @@ class Graphban:
 
     def post_drain_host(self, *, agent_id: str, drain: str, host: str,
                         capacity: int | None, adapters: list[str], seats: int,
-                        keep: list[dict], timeout: float = 10.0) -> dict:
+                        keep: list[dict], scopes: list[str] | None = None,
+                        timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
-        Raises ObservationRefused when it did not land."""
+        Raises ObservationRefused when it did not land.
+
+        `scopes` (GRPH-2594) is the scope keys this host may seat, replaced every cycle.
+        Omitted seats the whole record."""
         payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
                    "adapters": list(adapters), "seats": seats, "keep": list(keep),
                    "project_id": self.project_id or None}
+        if scopes:
+            payload["scopes"] = list(scopes)
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")

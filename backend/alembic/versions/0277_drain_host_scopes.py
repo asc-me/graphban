@@ -1,0 +1,24 @@
+"""A host may declare the scopes it seats (GRPH-2594).
+
+`drain_hosts.scopes` is the public scope keys that host may be granted a cluster of.
+NULL and an empty list both mean no seating limit: a full-record host, and every host
+that declared before this column existed, seats the whole record. A joined host writes
+the one scope it was installed for on each declaration, replacing the previous list.
+"""
+from typing import Sequence, Union
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0277"
+down_revision: Union[str, None] = "0276"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    op.add_column("drain_hosts", sa.Column("scopes", sa.JSON(), nullable=True))
+
+
+def downgrade() -> None:
+    op.drop_column("drain_hosts", "scopes")
