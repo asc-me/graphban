@@ -43,6 +43,8 @@ weights:
   5.40/0.71 = 7.57.
 - `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
   2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
+- `tests/test_drains_merger_gh.py`: 3.393/3.451/3.498s (median 3.451), the 34 at 1.76x, so
+  3.451/1.76 = 1.96. Adding the file put the unweighted count at 26, one past the budget.
 """
 from __future__ import annotations
 
