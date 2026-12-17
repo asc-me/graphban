@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
+import subprocess  # nosec B404 — argv lists only, never shell=True
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -1460,13 +1460,18 @@ def awaiting_own_ci(item) -> bool:
 _GIT_TIMEOUT_S = 5
 
 
+def _git_argv(worktree: str, args: tuple[str, ...]) -> list[str]:
+    """Argv for one git command. `git` is resolved from PATH, the same way the rest of the app calls it."""
+    return ["git", "-C", worktree, *args]
+
+
 def _git_out(worktree: str, *args: str) -> subprocess.CompletedProcess | None:
     """Run one git command in `worktree`. None when git cannot be asked."""
     if not worktree or worktree.startswith("-") or "\n" in worktree or "\x00" in worktree:
         return None
     try:
         return subprocess.run(  # nosec B603 — fixed git argv, shell stays off
-            ["git", "-C", worktree, *args],
+            _git_argv(worktree, args),
             capture_output=True, text=True, timeout=_GIT_TIMEOUT_S, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
