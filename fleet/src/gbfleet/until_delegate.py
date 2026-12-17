@@ -2212,6 +2212,15 @@ def _delegate_next(
             missing = _outside_repo(details, tree)
             if missing:
                 _note_outside(candidate, missing, base)
+                # GRPH-2589. The event is the log line; the loop also has to hear the
+                # skip. An outside-repo item stays ready, so `_wanted_workers` keeps
+                # counting its cluster, and nothing else (cooled, refused, stopped)
+                # names the skip. Without this the review branch, which spawns only
+                # at `need <= 0`, never starts.
+                if bound_out is not None:
+                    skipped = bound_out.setdefault("outside_repo", [])
+                    if candidate not in skipped:
+                        skipped.append(candidate)
                 continue
             _settle_outside(candidate)
             # GRPH-1414. Not marked delegated: when that child exits the item is offered again.

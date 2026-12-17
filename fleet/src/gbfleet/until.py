@@ -2131,7 +2131,8 @@ def _loop(
                 if s_notice and not s_fallback_said:
                     s_fallback_said = True
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
-            if (seed is None and (cooled or flags.get("refused") or stopped)
+            if (seed is None and (cooled or flags.get("refused") or stopped
+                                  or flags.get("outside_repo"))
                     and not flags.get("pinned_until")
                     and _unreviewed_rows(rows, live, reviewing_seen)
                     and not _review_busy(live, review_spawned)):
@@ -2147,6 +2148,14 @@ def _loop(
                 # but no seat can ever be minted for it. Counting it toward `need` here
                 # left a line drain exiting `review-unsigned` every cycle over a green
                 # review row it never once spawned a reviewer for.
+                #
+                # GRPH-2589. An item skipped as outside this repo is the same shape.
+                # It is not delegated and not written, so it stays a free cluster and
+                # `_wanted_workers` counts it. The skip is not a refusal: nothing was
+                # asked of the server. `outside_repo` on the delegation flags is how
+                # the loop hears it. Counting that cluster toward `need` left a line
+                # drain exiting `review-unsigned` every cycle over review rows it
+                # never spawned a reviewer for.
                 need = 0
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
