@@ -75,7 +75,8 @@ from .supervisor import (
 from .until_record import (
     _OPEN_STATUSES, _CONFIG_CODES, ConfigError, read_drain, DrainView, SCOPE_CHECK_SECONDS,
     ScopeWatch, _scope_notice, drain_scope_pass, _drain_capacity, ensure_scope_record,
-    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, _SERVICE_NAME_ENV,
+    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, foreign_record,
+    _SERVICE_NAME_ENV,
     _SERVICE_EVERY_ENV, service_drain, _merge_pending, _prd_open_items, PERSON_WAIT_TAGS,
     _missing_for_build,
     _Repeats, _HEARTBEAT, _prd_arg_refused, _held_on_server, _prd_status, _open_in_prd,
@@ -88,7 +89,7 @@ from .until_notices import (
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
-    notify_no_progress, stage_timings_path, time_stages,
+    notify_no_progress, stage_timings_path, reservation_waits_path, time_stages,
     _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
@@ -117,7 +118,8 @@ from .until_merge import (
     ci_verdict,
     EXTERNAL_RED_HOLD_AFTER, EXTERNAL_HOLD_MARK, external_hold_text, _lift_external_hold,
     _external_cycles, _hold_external_red, _take_external_red, _note_branch_mismatch,
-    review_ci_branch, _ci_attested, _TRANSPORT_ERROR, transport_flake_jobs,
+    review_ci_branch, _release_if_ci_will_not_run, _ci_attested, _TRANSPORT_ERROR,
+    transport_flake_jobs,
     _rerun_transport_flake, _ANSI, _JOB_ID, _FAILED_LINE, _TALLY_COUNTS, _TALLY_LINE,
     _TIMEOUT_LINE, _CANCELED_LINE, job_killed, _LOG_STAMP, _VITEST_FAIL, _VITEST_ERROR,
     _VITEST_TALLY, _TSC_ERROR, _FORMATS_LOOKED_FOR, _vitest_and_tsc_from_log,
@@ -147,6 +149,7 @@ from .until_delegate import (
     _refusal_label, _unavailable_reason, _remember_refused, _forget_refused, _note_refused,
     _room_refusal, _cap_children, RESPAWN_CEILING, _children_counted, _roster_read_failed,
     _wanted_workers, _drain_bound, _drain_spend, _spend_gate, _ceilinged, _scope_of,
+    _reservation_waits, reservation_summary,
     _spend_cap_reached, _spend_cap_final, _bound_sentence, _take_seat, _mint, _is_config,
     _fresh_holdings, _same_path_key, _agent_for_child, _in_claim_window, _child_currently_holds,
     _roster_agents, _idle_blocked, _any_holdings,
@@ -438,6 +441,12 @@ def run(
             report.drain_reads = view.reads
             report.scopes_left = list(view.watch.left)
             report.drain_spend = view.spend.summary()
+            if view.joined_phrase:
+                report.joined = view.joined_phrase
+        # GRPH-2612. Every exit of run() comes through here. Freeze the snapshot so a
+        # later recorder change does not rewrite a summary that already printed.
+        if report.reservation_waits is None:
+            report.reservation_waits = _reservation_waits.summary()
         return report
 
     from . import observe
@@ -513,13 +522,30 @@ def run(
             # GRPH-1697. From `get_context.maintenance_line`, never `get_prd`.
             line = resolve_line(planner, line)
             observe.emit("line", detail=line)
+        # GRPH-2594. A `--prd` / `--line` unit whose scope is already in another record
+        # joins that record for this run: no one-scope record of its own, seating limited
+        # to the scope the unit was installed for. A read that cannot tell (no drains, a
+        # failure) stays the one-scope run. Checked after the flag refusals above, so a
+        # `--drain` run never reaches it and a `--prd` run is not refused for having both.
+        if view is None and (prd or line is not None) and not pool:
+            found = foreign_record(planner, scope=prd or line,
+                                   own=os.environ.get(_SERVICE_NAME_ENV, ""))
+            if found:
+                scope_key = prd or line
+                view = DrainView(ref=found, joined=True, seat_only=frozenset({scope_key}),
+                                 joined_phrase=f"joined {found}")
+                observe.emit("joined", detail=view.joined_phrase)
         if view is not None:
             # GRPH-2395. The first read, before the lock: a drain this project does not have
             # is a config refusal (raised inside), and a record that cannot be read is said
             # as that. Neither is a drain with no scopes, which would exit `idle`.
+            # GRPH-2594. A join that cannot read the record seats nothing. An explicit
+            # `--drain` stays `server_error`; a join exits `server_unreachable` (or
+            # `config` when the record is gone, which `refresh` raises).
             view.refresh(planner)
             if view.error:
-                raise CapError("server_error",
+                reason = "server_unreachable" if view.joined else "server_error"
+                raise CapError(reason,
                                f"the drain record {view.ref!r} could not be read: {view.error}")
             observe.emit("drain", detail=view.sentence())
             # GRPH-2400. A drain already at its shared cap starts nothing: said here, before
@@ -618,6 +644,10 @@ def run(
                 float(svc["every"]) if svc else None)
             loop_minted = minted
             stages_path = stage_timings_path(repo, state, scope=drain or line or prd or "")
+            # Beside the stage record, and not before the loop: a run that exits on config
+            # never writes a wait file, and a missing file starts the recorder clean.
+            _reservation_waits.bind(reservation_waits_path(
+                repo, state, scope=drain or line or prd or ""))
             #: Stage timings of the cycles a hold ran before the last one (GRPH-2457).
             held_stages: dict = {"items": {}, "completed": []}
             #: One cycle is one pass. The wave's facts are cumulative over the process, so
@@ -1295,7 +1325,11 @@ def _loop(
     # remote-tracking ref is only as fresh as the last fetch, so skipping this would measure
     # every dependency as already merged — the same absence-reads-as-clean failure the stale
     # check in `supervisor` exists to avoid, on the check built to stop it.
-    if prd:
+    # A joined host reads the divvy unscoped and seats only its scope, the same way a
+    # `--drain` host does (GRPH-2396, GRPH-2594). The probe below sends `prd_id`, which
+    # that read must not. A one-scope `--prd` still probes: without it a server that
+    # ignores the argument would drain the whole project.
+    if prd and drain is None:
         check_scope_is_honoured(planner, prd)
     # GRPH-988: a wave that builds nothing must be able to mint seats that cannot claim.
     if limits.max_workers <= 0:
@@ -1354,10 +1388,25 @@ def _loop(
     seated_under: dict[str, str] = {}
 
     def _split(found: list[dict]) -> tuple[list[dict], list[dict]]:
-        return drain.split(found) if drain is not None else _split_by_prd(found, prd, line)
+        if drain is None:
+            return _split_by_prd(found, prd, line)
+        inside, outside = drain.split(found)
+        # GRPH-2594. Review seats are seating. A joined host staffs only its scope;
+        # the record's other review rows stay outside it.
+        if not drain.seat_only:
+            return inside, outside
+        kept, rest = [], []
+        for row in inside:
+            key = str(row.get("line_id") or row.get("prd_id") or "")
+            (kept if key in drain.seat_only else rest).append(row)
+        return kept, [*outside, *rest]
 
     def _widened(beyond: list[dict]) -> list[dict]:
-        return drain.widen(beyond) if drain is not None else _widen(beyond, prd, line)
+        extra = drain.widen(beyond) if drain is not None else _widen(beyond, prd, line)
+        if drain is not None and drain.seat_only:
+            extra = [r for r in extra
+                     if str(r.get("line_id") or r.get("prd_id") or "") in drain.seat_only]
+        return extra
 
     def _drain_args(live_now: list) -> dict:
         """What the scheduler needs from this cycle (GRPH-2396); empty for a one-scope run."""
@@ -1373,7 +1422,13 @@ def _loop(
         leased = host_leases.foreign(drain.leases) if host_leases is not None else None
         # GRPH-2400. This cycle's spend verdict, from the same read as the scopes: a scope
         # at its own ceiling is not seated, and after a failed read nothing is.
-        return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
+        # GRPH-2594. A joined host's pool is the record's pool cut down to its scope.
+        # The owner map and the record stay whole; only what is handed to the scheduler
+        # is cut, so dropping this filter seats the record's other scopes.
+        scopes = list(drain.scopes)
+        if drain.seat_only:
+            scopes = [s for s in scopes if s.key in drain.seat_only]
+        return {"scopes": scopes, "ours": ours, "live_scopes": seats,
                 "capacity": cap.seats, "owner": cycle_owner,
                 "spend": drain.spend.verdict(), "leased": leased}
 
@@ -1421,7 +1476,8 @@ def _loop(
     host_leases = (heartbeat_mod.DrainLeases(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
-        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR)
+        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR,
+        scopes=sorted(drain.seat_only) if drain.seat_only else None)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to
         # lease from; every real `Graphban` has the method, so a real drain never skips it.
         if drain is not None and callable(getattr(planner, "post_cluster_lease", None))
@@ -1837,6 +1893,21 @@ def _loop(
             # starts no reviewer, is not reported as a person's, and gets one again when
             # `suite_green` lands on its head and the server releases it.
             ci_held = [r for r in rows if review_held_for_ci(r)]
+            # GRPH-2591. A hold that only waits on CI never ends when the PR
+            # conflicts, or when no run was registered for the head. Bounce
+            # those on this pass. An unreadable PR stays the wait it was.
+            kept_held: list[dict] = []
+            for held_row in ci_held:
+                held_branch, held_head = review_ci_branch(repo, held_row, ci_logged)
+                if _release_if_ci_will_not_run(
+                        repo, held_row,
+                        branch=held_branch or str(held_row.get("branch") or ""),
+                        head=held_head or str(held_row.get("head_commit") or ""),
+                        logged=ci_logged, planner=planner, agent_id=agent_id,
+                        allow_no_run=True):
+                    continue
+                kept_held.append(held_row)
+            ci_held = kept_held
             progress["ci_held"] = [{"item": str(r.get("id") or ""),
                                     "branch": str(r.get("branch") or "")} for r in ci_held]
             rows = [r for r in rows if not review_hold_withheld(r)]

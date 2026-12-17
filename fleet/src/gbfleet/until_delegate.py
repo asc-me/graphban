@@ -743,6 +743,312 @@ _contention = _Repeats()
 #: The same, for clusters spawned into ALONGSIDE another drain's soft lease (GRPH-1389).
 _sharing = _Repeats()
 
+# ---- GRPH-2612: how long a reservation held an item back ------------------------------------
+#
+# Contention logs who holds a cluster. They do not say how long an item waited, or which
+# path it waited on. Only this drain knows it looked and did not seat, so the record lives
+# here. A review occupation (`reserved == "review"`) and a host lease with no reserved path
+# are not reservations. The path is stored whole: a file with any unplaceable change stays
+# one file, and splitting on `:` or `#` would turn that fallback into a symbol nobody reserved.
+
+_CLOSED_CAP = 100
+_SUMMARY_ITEMS = 100
+_SUMMARY_PATHS = 40
+_REVIEW_RESERVED = "review"
+
+
+def _unmeasured_waits() -> dict:
+    """Nobody has looked. Not the same answer as "looked, and nothing waited"."""
+    return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+
+
+def _wait_seconds(value: float) -> float:
+    return round(max(0.0, float(value)), 3)
+
+
+def _clean_holds(holds) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for hold in holds or []:
+        if not isinstance(hold, dict):
+            continue
+        reserved = hold.get("reserved")
+        if not isinstance(reserved, str):
+            continue
+        reserved = reserved.strip()
+        if not reserved or reserved == _REVIEW_RESERVED:
+            continue
+        holder = str(hold.get("holder") or hold.get("by") or "").strip() or "another agent"
+        key = (holder, reserved)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"holder": holder, "reserved": reserved})
+    return out
+
+
+def _reservation_holds(cluster: dict) -> list[dict]:
+    """File reservations on a held cluster. Empty when the hold is a review or a host lease."""
+    if not cluster.get("held_by"):
+        return []
+    return _clean_holds(cluster.get("held_because"))
+
+
+def _wait_item_row(item: str, seconds: float, holds: list[dict], *, seated: bool) -> dict:
+    holders = sorted({h["holder"] for h in holds if h.get("holder")})
+    reserved = sorted({h["reserved"] for h in holds if h.get("reserved")})
+    return {
+        "item": item,
+        "seconds": _wait_seconds(seconds),
+        "holder": ", ".join(holders),
+        "reserved": ", ".join(reserved),
+        "seated": seated,
+    }
+
+
+class ReservationWaits:
+    """Open reservation waits, and the episodes this drain has already seated.
+
+    Time starts when the item is first seen blocked and ends when THIS drain's delegate
+    succeeds, not when the reservation clears. An item that leaves the divvy without being
+    seated is dropped with no credit. `measured` becomes true on the first look, including
+    a look that found nothing: an unread recorder is "not measured", and a measured empty
+    summary is "nothing waited".
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.path: Path | None = None
+        self.clock = time.time
+        self.measured = False
+        self.open: dict[str, dict] = {}
+        self.closed: list[dict] = []
+        self.paths: dict[str, dict] = {}
+
+    def bind(self, path) -> None:
+        """Read an existing record, or start clean when the file is not there yet.
+
+        A missing file must not keep the previous run's waits in memory: tests and a fresh
+        `until` share this process-global recorder.
+        """
+        self.path = Path(path) if path else None
+        if self.path is not None and self.path.is_file():
+            self._load()
+            return
+        self.measured = False
+        self.open = {}
+        self.closed = []
+        self.paths = {}
+
+    def observe(self, clusters, now: float | None = None) -> None:
+        moment = self.clock() if now is None else now
+        was = self.measured
+        self.measured = True
+        seen: set[str] = set()
+        changed = False
+        for cluster in clusters or []:
+            if not isinstance(cluster, dict):
+                continue
+            items = [i for i in (cluster.get("items") or []) if isinstance(i, str) and i]
+            seen.update(items)
+            holds = _reservation_holds(cluster)
+            if not holds:
+                continue
+            for item in items:
+                row = self.open.get(item)
+                if row is None:
+                    self.open[item] = {"since": float(moment), "holds": [dict(h) for h in holds]}
+                    changed = True
+                    continue
+                have = {(h["holder"], h["reserved"]) for h in row["holds"]}
+                for hold in holds:
+                    key = (hold["holder"], hold["reserved"])
+                    if key not in have:
+                        row["holds"].append(dict(hold))
+                        have.add(key)
+                        changed = True
+        for item in list(self.open):
+            if item not in seen:
+                self.open.pop(item, None)
+                changed = True
+        if changed or not was:
+            self._save()
+
+    def seated(self, items, now: float | None = None) -> None:
+        """Close open waits for items this drain just delegated. Unknown items are a no-op."""
+        moment = self.clock() if now is None else now
+        changed = False
+        for item in items or []:
+            if not isinstance(item, str) or not item:
+                continue
+            row = self.open.pop(item, None)
+            if row is None:
+                continue
+            changed = True
+            seconds = _wait_seconds(float(moment) - float(row["since"]))
+            holds = [dict(h) for h in row["holds"]]
+            self.closed.append({"item": item, "seconds": seconds, "holds": holds, "seated": True})
+            for hold in holds:
+                bucket = self.paths.setdefault(hold["reserved"], {"waits": 0, "seconds": 0.0})
+                bucket["waits"] += 1
+                bucket["seconds"] = _wait_seconds(bucket["seconds"] + seconds)
+        while len(self.closed) > _CLOSED_CAP:
+            self._forget_oldest()
+            changed = True
+        if changed:
+            self._save()
+
+    def summary(self, now: float | None = None) -> dict:
+        if not self.measured and not self.open and not self.closed:
+            return _unmeasured_waits()
+        moment = self.clock() if now is None else now
+        items: list[dict] = []
+        for episode in self.closed:
+            holds = _clean_holds(episode.get("holds"))
+            if not holds or not isinstance(episode.get("item"), str):
+                continue
+            items.append(_wait_item_row(
+                episode["item"], float(episode.get("seconds") or 0), holds, seated=True))
+        live_paths: dict[str, dict] = {}
+        for item, row in self.open.items():
+            holds = _clean_holds(row.get("holds"))
+            if not holds:
+                continue
+            seconds = _wait_seconds(float(moment) - float(row["since"]))
+            items.append(_wait_item_row(item, seconds, holds, seated=False))
+            for hold in holds:
+                bucket = live_paths.setdefault(hold["reserved"], {"waits": 0, "seconds": 0.0})
+                bucket["waits"] += 1
+                bucket["seconds"] = _wait_seconds(bucket["seconds"] + seconds)
+        items.sort(key=lambda r: (r["seated"], -r["seconds"], r["item"]))
+        total = _wait_seconds(sum(r["seconds"] for r in items))
+        paths = []
+        for path in set(self.paths) | set(live_paths):
+            closed = self.paths.get(path) or {"waits": 0, "seconds": 0.0}
+            live = live_paths.get(path) or {"waits": 0, "seconds": 0.0}
+            paths.append({
+                "path": path,
+                "waits": int(closed["waits"]) + int(live["waits"]),
+                "seconds": _wait_seconds(float(closed["seconds"]) + float(live["seconds"])),
+            })
+        paths.sort(key=lambda r: (-r["waits"], -r["seconds"], r["path"]))
+        return {
+            "measured": True,
+            "total_seconds": total,
+            "items": items[:_SUMMARY_ITEMS],
+            "paths": paths[:_SUMMARY_PATHS],
+        }
+
+    def _forget_oldest(self) -> None:
+        dropped = self.closed.pop(0)
+        seconds = float(dropped.get("seconds") or 0)
+        for hold in _clean_holds(dropped.get("holds")):
+            bucket = self.paths.get(hold["reserved"])
+            if not bucket:
+                continue
+            bucket["waits"] -= 1
+            bucket["seconds"] = _wait_seconds(bucket["seconds"] - seconds)
+            if bucket["waits"] <= 0:
+                self.paths.pop(hold["reserved"], None)
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        body = {
+            "measured": self.measured,
+            "open": self.open,
+            "closed": self.closed[-_CLOSED_CAP:],
+            "paths": self.paths,
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(body), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError as exc:
+            observe.emit("reservation_waits_unrecorded",
+                         detail=f"reservation waits not recorded ({exc})")
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+            observe.emit("reservation_waits_unrecorded",
+                         detail=f"reservation waits not read ({exc})")
+            self.measured = False
+            self.open = {}
+            self.closed = []
+            self.paths = {}
+            return
+        if not isinstance(raw, dict):
+            self.measured = False
+            self.open = {}
+            self.closed = []
+            self.paths = {}
+            return
+        self.measured = raw.get("measured") is True
+        self.open = {}
+        opened = raw.get("open")
+        if isinstance(opened, dict):
+            for item, row in opened.items():
+                if not isinstance(item, str) or not isinstance(row, dict):
+                    continue
+                since = row.get("since")
+                if isinstance(since, bool) or not isinstance(since, (int, float)):
+                    continue
+                holds = _clean_holds(row.get("holds"))
+                if holds:
+                    self.open[item] = {"since": float(since), "holds": holds}
+        self.closed = []
+        for row in (raw.get("closed") or [])[-_CLOSED_CAP:]:
+            if isinstance(row, dict) and isinstance(row.get("item"), str):
+                holds = _clean_holds(row.get("holds"))
+                seconds = row.get("seconds")
+                if not holds or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                    continue
+                self.closed.append({
+                    "item": row["item"], "seconds": _wait_seconds(seconds),
+                    "holds": holds, "seated": True,
+                })
+        self.paths = {}
+        stored = raw.get("paths")
+        if isinstance(stored, dict):
+            for path, bucket in stored.items():
+                if not isinstance(path, str) or not isinstance(bucket, dict):
+                    continue
+                waits = bucket.get("waits")
+                seconds = bucket.get("seconds")
+                if isinstance(waits, bool) or not isinstance(waits, int) or waits < 0:
+                    continue
+                if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                    continue
+                self.paths[path] = {"waits": waits, "seconds": _wait_seconds(seconds)}
+
+
+_reservation_waits = ReservationWaits()
+
+
+def reservation_summary(now: float | None = None) -> dict:
+    """The recorder's summary. Imported lazily by `Report.as_json` so the print cannot omit it."""
+    return _reservation_waits.summary(now)
+
+
+def _seated_ids(seed: str, bound_out: dict | None) -> list[str]:
+    """The seed, plus batch mates when this delegate handed them to the same worker."""
+    batch = bound_out.get("batch") if isinstance(bound_out, dict) else None
+    if not batch:
+        return [seed]
+    ids: list[str] = []
+    for row in batch:
+        item = row[0] if isinstance(row, (tuple, list)) and row else row
+        if isinstance(item, str) and item and item not in ids:
+            ids.append(item)
+    if seed not in ids:
+        ids.insert(0, seed)
+    return ids or [seed]
+
 
 def _free_and_blocked(clusters: dict) -> tuple[list[dict], list[dict]]:
     """Split the divvy into what can be claimed now and what is held (GRPH-803).
@@ -2113,6 +2419,9 @@ def _delegate_next(
                 and str(old_details[old_first].get("status") or "") == "backlog"
             ):
                 bound_out["delegated_reason"] = NEXT_BEFORE_BACKLOG
+            # GRPH-2612. The wait ends when this drain seats the item, including batch mates.
+            # A reservation that merely clears is not a seating.
+            _reservation_waits.seated(_seated_ids(seed, bound_out))
             return seed, code, want
     # No cluster was delegable
     return None, None, None
@@ -2430,6 +2739,10 @@ def _wanted_workers(
     # exited — one real wave burned all ten children and minted nothing, failing purely by
     # arriving early.
     free, blocked = _free_and_blocked(clusters)
+    # GRPH-2612. Every cluster the divvy returned, before review-unstaffed clusters are
+    # dropped from the contention log. A spend-gate return above never got this far: a
+    # failed read is not "nobody waited".
+    _reservation_waits.observe(clusters.get("clusters") or [])
     total = len(free)
     # GRPH-1832: a review hold nobody is reviewing is a wait for a reviewer, which the
     # unheld-review branch staffs. It still spawns no builder, but it is not contention.

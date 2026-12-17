@@ -72,6 +72,9 @@ class Drain(Base):
     # the agent presence timeout (150s by default); a drain whose hosts sit on slow links may
     # set a longer window here.
     lease_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # GRPH-2612. Null is "not measured", not zero waits. Hosts post their own slice
+    # under `by_host` so one declaration does not erase another's.
+    reservation_waits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow,
                                                  onupdate=_utcnow)
@@ -183,6 +186,9 @@ class DrainHost(Base):
     adapters: Mapped[list] = mapped_column(JSON, default=list)
     # Seats (live children) the host runs for this drain now.
     seats: Mapped[int] = mapped_column(Integer, default=0)
+    # GRPH-2594. Public scope keys this host may seat. Empty or NULL seats the whole record.
+    # Replaced on every declaration, so a host that stops naming a limit seats everything again.
+    scopes: Mapped[list] = mapped_column(JSON, nullable=True, default=list)
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 

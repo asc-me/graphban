@@ -34,6 +34,18 @@ function Cut({ version, sha }: { version: string; sha: string }) {
 function StateCopy({ data }: { data: UpdateCheck }) {
   const v = data.running.version;
   const sha = data.running.git_sha;
+  // Before "on the latest". A hold is `current` so Install stays disabled, and the
+  // newest Stable cut is older than what is running. Saying latest would be the lie.
+  if (data.hold === "next_stable") {
+    const sentence = data.note
+      || `This box stays on ${v} and will take the next Stable release newer than it.`;
+    return (
+      <div className="space-y-1">
+        <p className="text-lead font-semibold">Staying on this version</p>
+        <p className="text-[13px] text-fg-2">{sentence}</p>
+      </div>
+    );
+  }
   if (data.state === "current") {
     return (
       <div className="space-y-1">
@@ -259,6 +271,9 @@ function installHint(data: UpdateCheck | undefined): string {
   if (!data || data.state === "unknown") {
     return "Install is disabled until a check succeeds.";
   }
+  if (data.hold === "next_stable") {
+    return "Install is disabled. This box will take the next Stable release newer than the one it is running.";
+  }
   if (data.state === "current") {
     return "Install is disabled — this box is already on the latest release.";
   }
@@ -477,6 +492,103 @@ function useCardSwap(ref: React.RefObject<HTMLDivElement | null>, view: string, 
   );
 }
 
+function ChannelRadio({ value, checked, disabled, hint, onChoose }: {
+  value: "stable" | "beta"; checked: boolean; disabled: boolean; hint: string;
+  onChoose: (next: "stable" | "beta") => void;
+}) {
+  const label = value === "beta" ? "Beta" : "Stable";
+  return (
+    <label className="flex cursor-pointer gap-2.5 text-[13px] text-fg-2">
+      <input
+        type="radio"
+        name="release-channel"
+        className="accent-accent mt-0.5"
+        value={value}
+        checked={checked}
+        disabled={disabled}
+        onChange={() => onChoose(value)}
+      />
+      <span>
+        {label}
+        <span className="mt-0.5 block text-[12px] leading-snug text-faint">{hint}</span>
+      </span>
+    </label>
+  );
+}
+
+function CutLine({ name, state, tag }: { name: string; state: string; tag: string }) {
+  const text = state === "present" && tag
+    ? tag
+    : state === "none"
+      ? "No cut on this channel."
+      : state === "unknown"
+        ? "Could not read this channel."
+        : "The check did not say.";
+  return (
+    <p className="text-[13px] text-fg-2">
+      {name}{" "}
+      <span className="font-mono text-fg">{text}</span>
+    </p>
+  );
+}
+
+/** The box's Stable/Beta choice, and which channel the running version and each newest cut are on. */
+function ChannelBlock({ data, disabled, onChoose }: {
+  data: UpdateCheck; disabled: boolean; onChoose: (next: "stable" | "beta") => void;
+}) {
+  const known = data.channel === "stable" || data.channel === "beta";
+  const runningNamed = data.running.channel === "stable" || data.running.channel === "beta";
+  return (
+    <div className="mt-4">
+      <fieldset disabled={disabled} data-testid="channel-choice">
+        <legend className="mb-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">Channel</legend>
+        {!known ? (
+          <p className="mb-2 text-[13px] text-fg-2">
+            The check did not say which channel this box is on.
+          </p>
+        ) : null}
+        <div className="space-y-2">
+          <ChannelRadio
+            value="stable"
+            checked={data.channel === "stable"}
+            disabled={disabled}
+            hint="Published releases only."
+            onChoose={onChoose}
+          />
+          <ChannelRadio
+            value="beta"
+            checked={data.channel === "beta"}
+            disabled={disabled}
+            hint="Pre-releases and stable releases. Check offers the newest."
+            onChoose={onChoose}
+          />
+        </div>
+      </fieldset>
+      <div className="mt-3 space-y-1" data-testid="channel-facts">
+        <p className="text-[13px] text-fg-2">
+          This running version came from{" "}
+          {runningNamed ? (
+            <span className="font-mono">{data.running.channel === "beta" ? "Beta" : "Stable"}</span>
+          ) : (
+            "a channel the check did not name"
+          )}
+          .
+        </p>
+        {data.cuts && data.cuts_state ? (
+          <>
+            <CutLine name="Newest Stable" state={data.cuts_state.stable} tag={data.cuts.stable?.tag ?? ""} />
+            <CutLine name="Newest Beta" state={data.cuts_state.beta} tag={data.cuts.beta?.tag ?? ""} />
+          </>
+        ) : (
+          <p className="text-[13px] text-fg-2">
+            The check did not say what the newest cut on each channel is.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function UpdatesPanel() {
   const { data: config } = useConfig();
   const { data, isError, isPending, isFetching } = useUpdateCheck();
@@ -494,6 +606,7 @@ export function UpdatesPanel() {
   );
   const tag = data?.latest?.tag ?? "";
   const [confirming, setConfirming] = React.useState(false);
+  const [savingChannel, setSavingChannel] = React.useState(false);
   const [applying, setApplying] = React.useState(false);
   const [applyError, setApplyError] = React.useState("");
   const [phase, setPhase] = React.useState<Phase>("");
@@ -545,6 +658,21 @@ export function UpdatesPanel() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
+
+  async function chooseChannel(next: "stable" | "beta") {
+    if (!data || savingChannel || applying || confirming || data.channel === next) return;
+    setSavingChannel(true);
+    setApplyError("");
+    try {
+      await api.setUpdateChannel(next);
+      await refresh();
+    } catch (err) {
+      const why = refusal(err);
+      setApplyError(why !== null ? `Could not change the channel: ${why}` : "Could not change the channel.");
+    } finally {
+      setSavingChannel(false);
+    }
+  }
 
   async function install() {
     if (!tag) return;
@@ -723,6 +851,13 @@ export function UpdatesPanel() {
         ) : null}
       </div>
       {applyError ? <p className="mt-2 text-[12px] text-danger">{applyError}</p> : null}
+      {data && !applying && !installed ? (
+        <ChannelBlock
+          data={data}
+          disabled={savingChannel || applying || confirming}
+          onChoose={(next) => { void chooseChannel(next); }}
+        />
+      ) : null}
       {data && (
         <div className="mt-4">
           <Label>How this box is deployed</Label>
@@ -737,7 +872,7 @@ export function UpdatesPanel() {
     <div className="max-w-2xl">
       <div className="text-lead font-semibold">Updates</div>
       <p className="mb-3 mt-0.5 text-body text-muted">
-        Whether this box is on the published stable cut.
+        Which channel this box follows, and whether a newer cut is published on it.
       </p>
       <div ref={cardRef} className="rounded-[13px] border border-line-2 bg-surface-2 p-4">
         {swap}
@@ -749,6 +884,7 @@ export function UpdatesPanel() {
         progressError={progress?.state === "failed" ? progress.error : ""}
         progress={applying ? progress : autoProgress ?? null}
         via={data?.via}
+        channel={data ? (data.channel ?? "unknown") : undefined}
       />
     </div>
   );

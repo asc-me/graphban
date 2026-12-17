@@ -237,6 +237,9 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
         "lease_seconds_set": drain.lease_seconds,
         "hosts": hosts_payload(drain),
         "leases": leases_payload(drain),
+        # GRPH-2612. Always present. Null on the row is "not measured", which is not
+        # "nothing waited" — that reading is a measured summary whose lists are empty.
+        "reservation_waits": merge_reservation_waits(drain.reservation_waits),
     }
 
 
@@ -711,6 +714,7 @@ def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
             "capacity": row.capacity,
             "adapters": list(row.adapters or []),
             "seats": int(row.seats or 0),
+            "scopes": list(row.scopes or []),
             "leased_items": held.get(row.agent_id, 0),
             "seen_at": seen.isoformat() if seen else None,
             "live": seen is not None and seen + window > now,
@@ -766,10 +770,109 @@ class _LeaseRaced(Exception):
     """A conditional lease write found the row renewed or taken since it was read."""
 
 
+def _scope_list(scopes: Iterable[str] | None) -> list[str]:
+    """Public scope keys, stripped, de-duplicated, in the order given. Empty is no limit."""
+    out: list[str] = []
+    for raw in scopes or ():
+        text = str(raw or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _host_row(db: Session, drain: Drain, host: str, agent_id: str) -> DrainHost | None:
+    """This host's declaration.
+
+    Hostname is not unique (GRPH-2596): two machines may report the same name, and
+    each row is the one whose host id it declared. Match this agent on that hostname,
+    then this agent's only row. A hostname shared by someone else is not this host's
+    limit: looking the row up by name alone applies the other machine's scopes.
+    """
+    name = (host or "").strip()
+    if name and agent_id:
+        row = db.scalars(select(DrainHost).where(
+            DrainHost.drain_id == drain.id, DrainHost.host == name,
+            DrainHost.agent_id == agent_id).limit(1)).first()
+        if row is not None:
+            return row
+    if agent_id:
+        rows = db.scalars(select(DrainHost).where(
+            DrainHost.drain_id == drain.id, DrainHost.agent_id == agent_id).limit(2)).all()
+        if len(rows) == 1:
+            return rows[0]
+    if name and not agent_id:
+        rows = db.scalars(select(DrainHost).where(
+            DrainHost.drain_id == drain.id, DrainHost.host == name).limit(2)).all()
+        if len(rows) == 1:
+            return rows[0]
+    return None
+
+
+def _item_scope_keys(db: Session, items: list[Item]) -> dict[str, str]:
+    """Item id -> the public scope key it belongs to. A line wins over a PRD.
+
+    The same rendering `scope_payload` uses. A stored id the project no longer has
+    renders as itself, so a comparison against a declared key still has an answer.
+    """
+    line_ids = {item.line_id for item in items if item.line_id}
+    prd_ids = {item.prd_id for item in items if item.prd_id and not item.line_id}
+    rendered: dict[str, str] = {}
+    for model, kind, ids in ((Line, "line", line_ids), (Prd, "prd", prd_ids)):
+        if not ids:
+            continue
+        rows = db.execute(select(model.id, model.number, Project.tag)
+                          .join(Project, Project.id == model.project_id)
+                          .where(model.id.in_(ids)))
+        rendered.update({id_: tagging.render(tag, kind, number) for id_, number, tag in rows})
+    out: dict[str, str] = {}
+    for item in items:
+        stored = item.line_id or item.prd_id or ""
+        out[item.id] = rendered.get(stored, stored) if stored else ""
+    return out
+
+
+def _seat_limit(db: Session, drain: Drain, *, host: str, agent_id: str,
+                scopes: Iterable[str] | None) -> set[str] | None:
+    """The scopes this host may seat, or None when it may seat the whole record.
+
+    A declared list and a list on this ask intersect when both are non-empty. Either
+    alone is the limit. Both empty (no declaration, or a declaration that names none,
+    and an ask that names none) is no limit. An empty intersection is a limit of nothing.
+    """
+    row = _host_row(db, drain, host, agent_id)
+    declared = _scope_list(row.scopes if row is not None else None)
+    requested = _scope_list(scopes)
+    if declared and requested:
+        return set(declared) & set(requested)
+    if declared or requested:
+        return set(declared or requested)
+    return None
+
+
+def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: str,
+                           wanted: list[tuple[str, str]],
+                           scopes: Iterable[str] | None) -> None:
+    """Refuse the ask, writing nothing, when an item sits outside this host's seating limit."""
+    limit = _seat_limit(db, drain, host=host, agent_id=agent_id, scopes=scopes)
+    if limit is None:
+        return
+    rows = list(db.scalars(select(Item).where(
+        Item.id.in_([item_id for item_id, _ in wanted]))).all())
+    public = _item_scope_keys(db, rows)
+    outside = [f"{key} ({public.get(item_id) or 'no scope'})"
+               for item_id, key in wanted if public.get(item_id, "") not in limit]
+    if not outside:
+        return
+    allowed = ", ".join(sorted(limit)) or "nothing"
+    raise DrainRefused(
+        f"this host seats only {allowed}; {', '.join(outside)} is outside those scopes")
+
+
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                   items: Iterable[str], host: str = "", takeover: bool = False,
                   release: bool = False, now: datetime | None = None,
-                  allowed_project_ids: Iterable[str] | None = None) -> dict:
+                  allowed_project_ids: Iterable[str] | None = None,
+                  scopes: Iterable[str] | None = None) -> dict:
     """Lease a whole cluster to this host, or refuse it whole.
 
     Every item is granted, renewed (the caller already holds it) or taken (its lease lapsed and
@@ -796,6 +899,10 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         db.commit()
         return {"drain": drain.name, "drain_id": drain.id, "granted": False,
                 "released": int(gone or 0), "items": [k for _, k in wanted]}
+    # GRPH-2594. Before any write. A joined host names the one scope it seats; an item
+    # of another scope of this record is refused whole, and nothing is leased.
+    _refuse_outside_scopes(db, drain, host=host, agent_id=agent_id, wanted=wanted,
+                           scopes=scopes)
     expires = now + timedelta(seconds=lease_seconds_for(drain))
     rows = {r.item_id: r for r in db.scalars(
         select(DrainLease).where(DrainLease.item_id.in_(ids))).all()}
@@ -898,6 +1005,117 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     return {"drain": drain.name, "held": True, "blocked": blocked, "held_by": []}
 
 
+_WAIT_ITEMS = 100
+_WAIT_PATHS = 40
+
+
+def merge_reservation_waits(stored) -> dict:
+    """One summary from every host that has measured. An absent column is not measured.
+
+    One host's `measured: true` makes the merge measured. Totals and path counts add
+    across those hosts. A host that has not measured does not contribute a zero.
+    """
+    if not isinstance(stored, dict):
+        return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+    by_host = stored.get("by_host")
+    if not isinstance(by_host, dict) or not by_host:
+        return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+    total = 0.0
+    items: list[dict] = []
+    path_acc: dict[str, dict] = {}
+    any_measured = False
+    for summary in by_host.values():
+        if not isinstance(summary, dict) or summary.get("measured") is not True:
+            continue
+        any_measured = True
+        seconds = summary.get("total_seconds")
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            total += float(seconds)
+        for row in summary.get("items") or []:
+            if isinstance(row, dict) and row.get("item"):
+                items.append(dict(row))
+        for row in summary.get("paths") or []:
+            if not isinstance(row, dict):
+                continue
+            path = row.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            bucket = path_acc.setdefault(path, {"waits": 0, "seconds": 0.0})
+            waits = row.get("waits")
+            took = row.get("seconds")
+            if isinstance(waits, int) and not isinstance(waits, bool):
+                bucket["waits"] += waits
+            if isinstance(took, (int, float)) and not isinstance(took, bool):
+                bucket["seconds"] += float(took)
+    if not any_measured:
+        return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+    paths = [{"path": path, "waits": bucket["waits"], "seconds": round(bucket["seconds"], 3)}
+             for path, bucket in path_acc.items()]
+    paths.sort(key=lambda row: (-row["waits"], -row["seconds"], row["path"]))
+    return {
+        "measured": True,
+        "total_seconds": round(total, 3),
+        "items": items[:_WAIT_ITEMS],
+        "paths": paths[:_WAIT_PATHS],
+    }
+
+
+def _sanitize_reservation_waits(raw) -> tuple[dict | None, str | None]:
+    """The slice to store, or `(None, note)` when this post must not touch the stored summary.
+
+    A bad shape does not fail the host declaration and does not wipe a summary already
+    stored. A measurement that cannot be read is not a measurement of zero.
+    """
+    if not isinstance(raw, dict) or not isinstance(raw.get("measured"), bool):
+        return None, ("reservation waits were not a measured summary, so this post left "
+                      "the stored waits as they were")
+    items: list[dict] = []
+    for row in raw.get("items") or []:
+        if len(items) >= _WAIT_ITEMS:
+            break
+        if not isinstance(row, dict):
+            continue
+        item = str(row.get("item") or "").strip()
+        seconds = row.get("seconds")
+        if not item or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            continue
+        items.append({
+            "item": item[:64],
+            "seconds": round(float(seconds), 3),
+            "holder": str(row.get("holder") or "")[:200],
+            "reserved": str(row.get("reserved") or "")[:500],
+            "seated": bool(row.get("seated")),
+        })
+    paths: list[dict] = []
+    for row in raw.get("paths") or []:
+        if len(paths) >= _WAIT_PATHS:
+            break
+        if not isinstance(row, dict):
+            continue
+        path = str(row.get("path") or "").strip()
+        waits = row.get("waits")
+        seconds = row.get("seconds")
+        if not path or isinstance(waits, bool) or not isinstance(waits, int):
+            continue
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            continue
+        paths.append({"path": path[:500], "waits": waits, "seconds": round(float(seconds), 3)})
+    if raw["measured"] is False:
+        total = None
+    else:
+        stated = raw.get("total_seconds")
+        if isinstance(stated, (int, float)) and not isinstance(stated, bool):
+            total = round(float(stated), 3)
+        else:
+            total = round(sum(row["seconds"] for row in items), 3)
+    return {
+        "measured": raw["measured"],
+        "total_seconds": total,
+        "items": items,
+        "paths": paths,
+    }, None
+
+
 #: 16 hex chars is 64 bits, the floor a declared host id must clear (GRPH-2596). Longer
 #: hex is the same kind of id. Anything else is refused rather than stored: a short token
 #: would make the collision check look strict while two hosts could still share it.
@@ -986,7 +1204,9 @@ def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
 def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
                  capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
                  keep: Iterable[dict] = (), host_id: str | None = None,
-                 host_proof: str | None = None, now: datetime | None = None) -> dict:
+                 host_proof: str | None = None, reservation_waits=None,
+                 now: datetime | None = None,
+                 scopes: Iterable[str] | None = None) -> dict:
     """One host's cycle on its drain: what it offers, and the leases it still builds.
 
     Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
@@ -1101,7 +1321,21 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     row.capacity = capacity
     row.adapters = names
     row.seats = seats
+    # GRPH-2594. Replaced every cycle. Empty (omitted or []) is no seating limit, and
+    # clears a limit this host declared on an earlier cycle.
+    row.scopes = _scope_list(scopes)
     row.seen_at = now
+    # GRPH-2612. Omitted means "this post did not measure", which must not clear a
+    # summary already stored. A bad shape is the same: the lease still renews.
+    waits_note = None
+    if reservation_waits is not None:
+        stored, waits_note = _sanitize_reservation_waits(reservation_waits)
+        if stored is not None:
+            current = dict(drain.reservation_waits or {})
+            by_host = dict(current.get("by_host") or {})
+            by_host[name] = stored
+            # A new dict, so SQLAlchemy writes the JSON column instead of missing the mutation.
+            drain.reservation_waits = {"by_host": by_host}
     # Captured before flush: a unique-constraint rollback expires `drain`, and the
     # refusal must still be able to name the drain without reading it back.
     label, drain_id, window_seconds = drain.name, drain.id, lease_seconds_for(drain)
@@ -1152,9 +1386,12 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                           DrainLease.agent_id == agent_id)
                    .execution_options(synchronize_session=False))
     db.commit()
-    return _declaration(drain, name, token, accepted=True, renewed=renewed,
-                        released=released, lost=lost, expires=expires,
-                        host_proof=issued_proof)
+    reply = _declaration(drain, name, token, accepted=True, renewed=renewed,
+                         released=released, lost=lost, expires=expires,
+                         host_proof=issued_proof)
+    if waits_note:
+        reply["reservation_waits_unrecorded"] = waits_note
+    return reply
 
 
 # ---- finished cycles (GRPH-2627) -------------------------------------------------------------

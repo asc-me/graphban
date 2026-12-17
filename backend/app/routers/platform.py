@@ -99,7 +99,8 @@ def update_check(refresh: bool = False, db: Session = Depends(get_db),
     `/health`. Bounded by a 5 s total deadline; a definite answer is cached for
     10 minutes and `?refresh=true` bypasses the cache, not GitHub's rate-limit backoff.
     """
-    out = dict(instance_update.check_cached(refresh=refresh))
+    channel = auto_update_svc.box_channel(db)
+    out = dict(instance_update.check_cached(refresh=refresh, channel=channel, cuts=True))
     latest = out.get("latest")
     compat = None
     if latest and out.get("state") == "available":
@@ -124,17 +125,39 @@ class UpdateApplyIn(BaseModel):
     tag: str
 
 
+class UpdateChannelIn(BaseModel):
+    """Stable or Beta. Anything else is refused, not stored as Stable."""
+    model_config = ConfigDict(extra="forbid")
+    channel: str
+
+
+@router.patch("/update-channel")
+def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
+                         _: User = Depends(get_current_user)):
+    """Store this box's release channel (GRPH-2624). Stable is the default.
+
+    Check and Install, including the nightly auto-install, follow it. A box with
+    no row yet reads as Stable until this is called.
+    """
+    try:
+        channel = auto_update_svc.set_channel(db, body.channel)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return {"channel": channel}
+
+
 @router.post("/update-apply")
-def update_apply(body: UpdateApplyIn, _: User = Depends(get_current_user)):
+def update_apply(body: UpdateApplyIn, db: Session = Depends(get_db),
+                 _: User = Depends(get_current_user)):
     """Start an apply of the advertised latest tag (P32).
 
     JWT operator only — not MCP. Compose: host helper starts `deploy.sh`.
     Native: fetch the GitHub tarball and start `graphban_host.py upgrade`.
     Returns 202 when that has started; this process is about to stop. Hosted
     403. No apply path 503. Feed could not be asked 503. Tag that is not the
-    advertised cut 409.
+    advertised cut 409. The tag is the one Check offered for this box's channel.
     """
-    got = instance_update.apply(body.tag)
+    got = instance_update.apply(body.tag, channel=auto_update_svc.box_channel(db))
     if not got.get("ok"):
         raise HTTPException(got.get("status") or 500, got.get("error") or "apply failed")
     return JSONResponse(got, status_code=202)

@@ -3,14 +3,17 @@
 A Beta host records each finished cycle so `promote` can see that this exact cut ran
 through one cycle without a stall. Existing drains gain no rows: nothing has been
 recorded, which is not a clean cycle.
+
+Renumbered from 0282 after GRPH-2612 took that revision for reservation waits,
+GRPH-2594 took 0283 for host scopes, and GRPH-2624 took 0284 for the box release channel.
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0282"
-down_revision: Union[str, None] = "0281"
+revision: str = "0285"
+down_revision: Union[str, None] = "0284"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

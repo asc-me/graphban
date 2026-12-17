@@ -116,6 +116,9 @@ class Report:
     #: scope over a rolling 24 hours, the cap that binds, `reached`, `over_by`), plus `stopped`,
     #: the sentence for whatever stopped minting ("" when nothing did). None on a one-scope run.
     drain_spend: dict | None = None
+    #: GRPH-2594. `joined <record>` when a `--prd` / `--line` run joined another host's
+    #: record. Absent when this run did not join. One value per start, not per cycle.
+    joined: str | None = None
     #: GRPH-2428. `{count, stalled, reason, stopped}`: passes in a row that spawned children
     #: and moved nothing, whether that reached the limit (with the reason), and the items
     #: the drain no longer spawns for. None when the run ended before a pass could be
@@ -130,6 +133,10 @@ class Report:
     #: length (`events.Wake.record` for the rest). Absent on a run that never waits; `[]`
     #: when it could have and no cycle was held.
     stages: dict | None = None
+    #: GRPH-2612. Time items waited because a reservation held their cluster, and the paths
+    #: they waited on. Always present in `as_json`. `measured: false` is "not looked", not
+    #: "nothing waited". None on the dataclass means "read the live recorder".
+    reservation_waits: dict | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -172,6 +179,8 @@ class Report:
                 "drain_reads": self.drain_reads or 0,
                 "scopes_left": list(self.scopes_left or [])}
                if self.drain is not None else {}),
+            # GRPH-2594. Once per start, the record a `--prd` / `--line` run joined.
+            **({"joined": self.joined} if self.joined else {}),
             # GRPH-2400. Only on a `--drain` run: which scope used what, against which cap.
             # Beside `spend` below, which is this RUN's own children; this is the drain's
             # rolling 24 hours as the server counts it, across every host and restart.
@@ -277,6 +286,14 @@ class Report:
             payload["stages"] = dict(self.stages)
         if self.detail:
             payload["detail"] = self.detail
+        # GRPH-2612. Always present. A missing key reads as "nothing waited", which is the
+        # reading an unmeasured drain must not give. The field, when set, is the snapshot
+        # `run` froze; otherwise the live recorder, which is unmeasured until it looks.
+        waits = self.reservation_waits
+        if waits is None:
+            from .until_delegate import reservation_summary
+            waits = reservation_summary()
+        payload["reservation_waits"] = waits
         return payload
 
 
@@ -750,6 +767,15 @@ def stage_timings_path(repo: Path | str, state: Path | str | None = None, *,
     if state:
         return Path(state) / f"stage-timings.{tag}.json"
     return state_root() / f"{repo_key(repo_root(repo))}.stage-timings.{tag}.json"
+
+
+def reservation_waits_path(repo: Path | str, state: Path | str | None = None, *,
+                           scope: str = "") -> Path:
+    """Where this drain's open reservation waits persist, beside the stage record (GRPH-2612)."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"reservation-waits.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.reservation-waits.{tag}.json"
 
 
 def _pass_items(wave: Wave, progress: dict, record: dict) -> list[str]:

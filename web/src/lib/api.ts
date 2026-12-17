@@ -721,6 +721,12 @@ export const api = {
   // `refresh` bypasses the server's one-minute cache (the Check button).
   updateCheck: (refresh = false) =>
     request<UpdateCheck>(`/platform/update-check${refresh ? "?refresh=true" : ""}`),
+  /** Stable or Beta. Check, Install and the nightly pass follow it. */
+  setUpdateChannel: (channel: "stable" | "beta") =>
+    request<{ channel: string }>("/platform/update-channel", {
+      method: "PATCH",
+      body: JSON.stringify({ channel }),
+    }),
   // The current Install's steps, from its log. Bounded per call: the API is recreated near
   // the end of an install, and a request held by that must not hold the poll.
   updateProgress: async (timeoutMs: number): Promise<UpdateProgress> => {
