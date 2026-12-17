@@ -27,16 +27,19 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
     python3 scripts/graphban_release.py check-tag-version fleet-v0.18.76rc1 --pyproject fleet/pyproject.toml
     python3 scripts/graphban_release.py homebrew-channel cli-v0.18.76
-    python3 scripts/graphban_release.py promote-box 2026.12.49
+    python3 scripts/graphban_release.py promote-box 2026.12.49   # refused; run promote
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
 and `stamp` does not touch fleet: that package has its own version and its own command,
 `fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
 
-Channels (GRPH-2620): a Beta box cut is a GitHub pre-release. `promote-box` clears
-that mark and marks the same release latest. It does not pack and does not upload;
-the tarball checksum must be unchanged, and a release with no checksum is not
-promoted. A Beta fleet or CLI cut is the tag `X.Y.ZrcN` with that version in
+Channels (GRPH-2620): a Beta box cut is a GitHub pre-release. `promote` clears
+that mark and marks the same release latest, after the soak, a clean cycle and
+the blocker check. It does not pack and does not upload; the tarball checksum
+must exist before the edit and match after it, and a release with no checksum
+is not promoted. `promote-box` refuses and names `promote <version>`: it does
+not check the soak, so it is not a second way through. A Beta fleet or CLI cut
+is the tag `X.Y.ZrcN` with that version in
 pyproject. Promoting it tags the final `X.Y.Z` on that same commit; the build
 sets the version from the tag, so pyproject can stay `X.Y.ZrcN`. `check-promotion`
 refuses a final tag that is not that pre-release's commit. A final with no
@@ -2411,11 +2414,19 @@ def _marked_latest(version: str, gh_run) -> bool | None:
     return None
 
 
-def cmd_promote_box(version: str, *, gh_run=None) -> int:
+def cmd_promote_box(version: str, *, gh_run=None, notes: str | None = None,
+                    apply: bool = True) -> int:
     """Clear a Beta box cut's pre-release mark and mark it latest.
 
-    Does not pack and does not upload. The tarball checksum after the edit must equal
-    the checksum before it. A cut with no checksum is not promoted.
+    Does not pack and does not upload. The tarball checksum must exist before the
+    edit and equal the checksum after it. A cut with no checksum is not promoted.
+    A draft is not a Beta cut. After the edit the release is not a pre-release and
+    is marked latest.
+
+    `notes`, when given, is the release body written on the edit (who promoted it).
+    `apply` False runs only the checks that must hold before an edit. `promote`
+    calls this after the soak, the clean cycle and the blocker check. The
+    `promote-box` command does not: it has no soak gate, so it refuses.
     """
     run = gh_run or gh
     version = normalize_tag(version)
@@ -2432,7 +2443,12 @@ def cmd_promote_box(version: str, *, gh_run=None) -> int:
     digest = _asset_digest(before, want)
     if not digest:
         return _fail(f"{version} has no checksum for {want} — not promoting an unmeasured tarball")
-    edited = run(["release", "edit", version, "--prerelease=false", "--latest=true"])
+    if not apply:
+        return 0
+    edit = ["release", "edit", version, "--prerelease=false", "--latest=true"]
+    if notes is not None:
+        edit.extend(["--notes", notes])
+    edited = run(edit)
     if edited.returncode != 0:
         return _fail("gh release edit failed: " + (edited.stderr or edited.stdout or "").strip())
     after = _release_view(version, run)
@@ -2778,16 +2794,19 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
     print(f"promote {tag}: no open blocker")
     if kind == "box":
         body = (release_body.rstrip() + "\n\n" + note).strip() + "\n"
+        # The soak already passed. The box edit still has to keep the tarball: a
+        # checksum before the edit, the same checksum after it, not a draft, and
+        # afterwards not a pre-release and marked latest. A dry run stops before
+        # the edit, so it can only make the checks that do not change the release.
+        promoted = cmd_promote_box(tag, gh_run=gh_run, notes=body, apply=not dry_run)
+        if promoted != 0:
+            return promoted
         if dry_run:
             print(f"would clear the pre-release mark on {tag} and mark it latest")
             print(f"would record: {note}")
             if on_main:
                 return _move_stable(repo, sha, dry_run=True, git_run=run)
             return 0
-        edited = gh_run(["release", "edit", tag, "--prerelease=false", "--latest=true",
-                         "--notes", body])
-        if edited.returncode != 0:
-            return _fail("gh release edit failed: " + (edited.stderr or edited.stdout).strip())
         print(f"promoted {tag} at {sha[:12]} — pre-release mark cleared, marked latest")
         print(note)
         if on_main:
@@ -2896,7 +2915,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_box = sub.add_parser(
         "promote-box",
-        help="promote a Beta box pre-release to Stable without rebuilding the tarball")
+        help="refused: a box cut is promoted with `promote <version>`, which checks the soak")
     p_box.add_argument("version")
 
     p_pub = sub.add_parser("publish",
@@ -2947,7 +2966,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "homebrew-channel":
         return cmd_homebrew_channel(args.tag)
     if args.cmd == "promote-box":
-        return cmd_promote_box(args.version)
+        shown = normalize_tag(args.version)
+        return _fail(
+            "promote-box does not check the soak, the clean cycle, or an open blocker "
+            f"— not promoting {shown}. Run `promote {shown}`")
     if args.cmd == "v1-ready":
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,

@@ -25,6 +25,7 @@ import graphban_release as rel  # noqa: E402
 SHA = "a" * 40
 BOX = "2026.12.49"
 FLEET = "fleet-v0.18.76"
+DIGEST = "sha256:4c6dae91fe4fe54af6ba19ab144497a953b987a7dd2e305803bc9e2e7d52d9f8"
 PUBLISHED = "2026-12-16T00:00:00Z"
 T_PUBLISHED = dt.datetime(2026, 12, 16, tzinfo=dt.timezone.utc).timestamp()
 HOUR = 3600.0
@@ -63,9 +64,23 @@ class Git:
 
 
 class GH:
-    def __init__(self, *, prerelease=True, draft=False, created=PUBLISHED, body="Beta notes"):
-        self.view = {"tagName": BOX, "isDraft": draft, "isPrerelease": prerelease,
-                     "createdAt": created, "body": body}
+    """One box release. After `edit`, the pre-release mark drops and the checksum stays.
+
+    `change_digest` is what the tarball measures as after the edit. A promote that
+    does not read it back returns 0, and the checksum test fails.
+    """
+
+    def __init__(self, *, prerelease=True, draft=False, created=PUBLISHED, body="Beta notes",
+                 digest=DIGEST, change_digest=None, listed=True, latest_after=True):
+        self.prerelease = prerelease
+        self.draft = draft
+        self.created_at = created
+        self.body = body
+        self.digest = digest
+        self.change_digest = change_digest
+        self.listed = listed
+        self.latest_after = latest_after
+        self.edited_flag = False
         self.view_code = 0
         self.edit_code = 0
         self.create_code = 0
@@ -74,9 +89,24 @@ class GH:
     def __call__(self, args):
         self.calls.append(list(args))
         if args[:2] == ["release", "view"]:
-            return _proc(json.dumps(self.view), code=self.view_code)
+            digest = self.digest
+            if self.edited_flag and self.change_digest is not None:
+                digest = self.change_digest
+            assets = [{"name": f"graphban-{BOX}.tar.gz", "digest": digest}] if digest else []
+            view = {"tagName": BOX, "isDraft": self.draft and not self.edited_flag,
+                    "isPrerelease": self.prerelease and not self.edited_flag,
+                    "createdAt": self.created_at, "body": self.body, "assets": assets}
+            return _proc(json.dumps(view), code=self.view_code)
         if args[:2] == ["release", "edit"]:
+            self.edited_flag = True
             return _proc(code=self.edit_code, stderr="edit failed" if self.edit_code else "")
+        if args[:2] == ["release", "list"]:
+            rows = []
+            if self.listed:
+                rows.append({"tagName": BOX,
+                             "isLatest": bool(self.latest_after and self.edited_flag),
+                             "isPrerelease": self.prerelease and not self.edited_flag})
+            return _proc(json.dumps(rows))
         if args[:2] == ["release", "create"]:
             return _proc(code=self.create_code, stderr="create failed" if self.create_code else "")
         return _proc(code=1, stderr=f"unexpected gh {args}")
@@ -263,7 +293,29 @@ def test_a_cut_from_main_moves_stable_to_that_commit(capsys):
     assert "soak 24h met" in out
     assert ("push", "origin", f"{SHA}:refs/heads/stable") in git.calls
     assert "moved stable" in out
+    assert "unchanged" in out
     assert gh.edited() is not None
+
+
+def test_promote_refuses_when_the_checksum_changes(capsys):
+    """The gated edit is `cmd_promote`. Skipping the after-check returns 0 and moves stable."""
+    git, gh = Git(), GH(change_digest="sha256:" + "f" * 64)
+    rc = _promote(git, gh)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert DIGEST in err and "rebuilds nothing" in err
+    assert gh.edited() is not None
+    assert not git.pushed_stable()
+
+
+def test_promote_refuses_an_unmeasured_tarball(capsys):
+    git, gh = Git(), GH(digest="")
+    rc = _promote(git, gh)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "unmeasured" in err
+    assert gh.edited() is None
+    assert not git.pushed_stable()
 
 
 def test_a_stable_move_that_fails_is_said_after_the_cut_is_promoted(capsys):

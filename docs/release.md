@@ -283,10 +283,14 @@ python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
    channel from `GRAPHBAN_RELEASE_CHANNEL` (`beta` or `stable`; anything else,
    including unset, is stored empty and is not Beta). The cycle has to be of
    this exact cut — the box CalVer, or the fleet or CLI pre-release `X.Y.Zrc1`.
-   A stalled cycle is not clean. No cycle of that version on a Beta host is a
-   different refusal from "a Beta host ran it, and every cycle stalled". There
-   is no timeout: no clean cycle means refuse. An unreadable ledger is not an
-   empty list; promote says the cycles were not read.
+   A stalled cycle is not clean. The cycle record's `stalled` flag is the
+   no-progress record's `stall` key, so a pass that has been counted as
+   no-progress, and has not stalled yet, is recorded as clean. A clean cycle
+   is one that did not stall, which is what the soak gate asks for. No cycle
+   of that version on a Beta host is a different refusal from "a Beta host
+   ran it, and every cycle stalled". There is no timeout: no clean cycle
+   means refuse. An unreadable ledger is not an empty list; promote says the
+   cycles were not read.
 
 3. **No open blocker for that cut.** An open item tagged `blocker:<version>`
    blocks promotion. The version is the CalVer, the package tag, the pre-release
@@ -299,7 +303,16 @@ is refused and does not skip them. The reason is written on the release. An
 open blocker still refuses.
 
 When the checks pass, a box cut drops its pre-release mark and becomes
-`/releases/latest`. A fleet or CLI cut publishes the final `X.Y.Z` from that
+`/releases/latest`. That edit is the same one a box promotion has always made,
+and it runs only after the three checks: the release is not a draft, the
+tarball checksum exists before the edit and is the same after it (promotion
+packs nothing and uploads nothing), and afterwards the release is not a
+pre-release and is marked latest. A checksum that changes, or a tarball with
+no checksum, refuses and does not move `stable`. `promote-box` does not do
+this. It refuses and names `promote <version>`, because a second command with
+no soak would skip the gate.
+
+A fleet or CLI cut publishes the final `X.Y.Z` from that
 same commit — not another `rc1` — and records the promotion on the GitHub
 Release for that tag. A cut from `main` also moves `refs/heads/stable` to that
 commit. The notes record who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`,
