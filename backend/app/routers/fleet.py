@@ -558,12 +558,14 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
 class DrainHostIn(BaseModel):
     """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
     leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
-    agent on the drain is given back."""
+    agent on the drain is given back. `host_id` (GRPH-2596) is the id the host saved;
+    absent means an older client, which is still one row per hostname."""
 
     project_id: str | None = None
     agent_id: str
     drain: str
     host: str
+    host_id: str | None = None
     capacity: int | None = None
     adapters: list[str] = []
     seats: int = 0
@@ -583,7 +585,7 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         raise HTTPException(422, str(exc)) from exc
     try:
         return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
-                                       host=body.host, capacity=body.capacity,
+                                       host=body.host, host_id=body.host_id, capacity=body.capacity,
                                        adapters=body.adapters, seats=body.seats, keep=body.keep)
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc

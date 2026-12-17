@@ -145,20 +145,25 @@ class DrainLease(Base):
 
 
 class DrainHost(Base):
-    """What one host attached to a drain declared on its latest cycle (GRPH-2411).
+    """What one host attached to a drain declared on its latest cycle (GRPH-2411, GRPH-2596).
 
-    One row per (drain, host): a host that restarts registers a new supervisor agent and
-    overwrites its own row. `seen_at` older than the drain's lease window is a host that has
-    stopped declaring, and is reported as not live, never dropped silently.
+    One row per (drain, host id) once the host declares an id. Two machines may report the
+    same hostname; the id is what distinguishes them, and it is unique per drain when set.
+    A row with no id is an older client, still one per hostname. `seen_at` older than the
+    drain's lease window is a host that has stopped declaring, and is reported as not live,
+    never dropped silently.
     """
 
     __tablename__ = "drain_hosts"
-    __table_args__ = (UniqueConstraint("drain_id", "host", name="uq_drain_host"),)
+    __table_args__ = (UniqueConstraint("drain_id", "host_id", name="uq_drain_host_id"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
                                           index=True)
     host: Mapped[str] = mapped_column(String)
+    # The random id the host saved. NULL means this declaration carried none — an older
+    # client, not a collision, and not "nobody looked".
+    host_id: Mapped[str | None] = mapped_column(String, nullable=True)
     agent_id: Mapped[str] = mapped_column(String)
     # How many MORE seats the host offered this cycle; NULL is "could not measure".
     capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)
