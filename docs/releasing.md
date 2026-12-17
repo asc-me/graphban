@@ -61,6 +61,31 @@ The refusal is not fussiness. A version number on PyPI **can never be reused**: 
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
 
+## Roll out a new gbfleet: one canary host first
+
+Publishing is not the end of a fleet release. After the PyPI check — `pip index versions
+graphban-fleet` (or the project page) shows the new version — roll it out to **one drain
+host first**, never to every host at once (GRPH-2618). `fleet-bump` prints this step as its
+last line.
+
+1. **Upgrade the canary.** Pick one drain host — the canary — and upgrade gbfleet there
+   only. Every other host stays on the previous version.
+2. **Watch one full `--line` cycle.** Run, or wait for the service to run, one complete cycle
+   of a `--line` drain on the canary: the run kind with no single PRD, which reads every
+   scope a line holds (cross-project waits included). A `--prd` wave does not exercise those
+   passes and does not count. A cycle takes about two minutes.
+3. **Read its exit.** It passes on `idle`, `idle-with-waits`, or a cycle that seated a child
+   on work. It fails on `stall` (the watchdog's `no progress … last action: …`), `stalled`,
+   `server_error`, `config`, or a traceback.
+4. **Only then upgrade the other hosts.** They wait until the canary passes. A failed canary
+   is one host to pin back to the previous version (`pip install graphban-fleet==<previous>`)
+   and a fix to tag, not a fleet to recover.
+
+Why: gbfleet 0.18.75 was tagged and installed on every drain host on both machines in one
+step. Its new cross-project wait pass killed every `--line` and `--drain` run for hours
+(GRPH-2614). One `--line` cycle on one host would have shown `stall … last action: start`
+in two minutes, before the rest were upgraded.
+
 ## Major versions and their release notes
 
 Both workflows also run `scripts/graphban_release.py check-major-bump <tag>` before they

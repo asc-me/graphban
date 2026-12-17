@@ -1649,6 +1649,29 @@ def test_the_fleet_bump_subcommand_is_wired_and_takes_a_tag_or_a_version(tmp_pat
     assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
 
 
+def test_fleet_bump_output_ends_with_the_canary_roll_out_step(tmp_path, capsys, monkeypatch):
+    """GRPH-2618. 0.18.75 went to every drain at once; the bump's last line is the canary."""
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "0.18.2"]) == 0
+    last = capsys.readouterr().out.rstrip().splitlines()[-1]
+    assert last == rel.roll_out_step("0.18.2")
+    assert last.startswith("Roll out") and "0.18.2" in last
+    assert "ONE drain host" in last and "`--line`" in last
+    assert "idle" in last and "stall" in last and "other hosts wait" in last
+
+
+def test_the_package_runbook_has_the_canary_roll_out_section():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    head = "## Roll out a new gbfleet"
+    assert head in text
+    section = text.split(head, 1)[1].split("\n## ", 1)[0]
+    assert "canary" in section and "`--line`" in section
+    for word in rel.ROLL_OUT_FAIL + ("idle", "idle-with-waits"):
+        assert f"`{word}`" in section, word
+    assert "other hosts" in section and "wait until the canary passes" in section
+
+
 def test_this_repos_adapter_matrix_has_the_row_fleet_bump_writes():
     row = rel._GBAGENT_ROW_RE.search((REPO / rel.FLEET_MATRIX).read_text(encoding="utf-8"))
     assert row and rel.fleet_version(REPO) in row.group(0)
