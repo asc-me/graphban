@@ -1668,9 +1668,12 @@ def _start(
                     )
                 else:
                     try:
+                        # GRPH-2610: a conflict that is only generated files is regenerated
+                        # from the project's generator. No generator keeps today's hand-resolve.
+                        generator, generated = _regen_config(client)
                         tree = wt_mod.resume_bounced(
                             repo, workspace / f"{wave_name}-{slot}-bounce", bounced,
-                            base=base,
+                            base=base, generator=generator, generated=generated,
                         )
                         wave.resumed.append(bounced)
                         taken.add(bounced)
@@ -2658,7 +2661,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             wave.touched[child.branch] = tp_mod.including_stream(
                 child.adapter, git_paths, child.stdout_text())
         _note_touchpoints(wave, child, client)
-        _note_staleness(wave, tree)
+        _note_staleness(wave, tree, client)
         salvaged = reaped.disposition is wt_mod.Disposition.SALVAGED
         _publish(wave, tree, client=client, child=child,
                  propose_prs=not salvaged, base_branch=base_branch)
@@ -2686,7 +2689,7 @@ def _declared_into(wave: Wave, items: dict) -> dict:
     return items
 
 
-def _note_staleness(wave: Wave, tree: Worktree) -> None:
+def _note_staleness(wave: Wave, tree: Worktree, client: Graphban | None = None) -> None:
     """How far the trunk moved while this child worked (GRPH-786).
 
     The supervisor is the only party that can answer this. The server has no git; the
@@ -2714,10 +2717,11 @@ def _note_staleness(wave: Wave, tree: Worktree) -> None:
     behind = wt_mod.behind_ref(tree.repo, tree.base, ref)
     if behind:
         wave.stale[tree.branch] = (behind, ref)
-        _classify_behind(wave, tree, behind, ref)
+        _classify_behind(wave, tree, behind, ref, client)
 
 
-def _classify_behind(wave: Wave, tree: Worktree, behind: int, ref: str) -> None:
+def _classify_behind(wave: Wave, tree: Worktree, behind: int, ref: str,
+                     client: Graphban | None = None) -> None:
     """What being `behind` commits behind `ref` does to the proposal (GRPH-1087, GRPH-1236).
 
     The count in `wave.stale` stays either way — the BEHIND line is how far the trunk
@@ -2750,6 +2754,13 @@ def _classify_behind(wave: Wave, tree: Worktree, behind: int, ref: str) -> None:
         )
         return
     if conflicts:
+        # GRPH-2610: a conflict that is only generated files is regenerated on the merge,
+        # not sent back for a hand-merge. Any other file keeps today's refusal. No generator,
+        # or a read that failed, leaves the conflict where it was.
+        generator, patterns = _regen_config(client)
+        if generator and all(wt_mod.path_matches(p, patterns) for p in conflicts):
+            wave.behind_merge[tree.branch] = (behind, ref, list(conflicts))
+            return
         wave.behind_block[tree.branch] = (
             f"{behind} commit(s) behind {ref}; merge-tree conflicts in {_shown(conflicts)}"
         )
@@ -2819,9 +2830,15 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
         return
     refusal = (f"{behind} commit(s) behind {ref}; missed commits also change "
                f"{_shown(shared)}")
-    merged = wt_mod.merge_ref_into(repo, branch, ref)
+    generator, patterns = _regen_config(client)
+    merged = wt_mod.merge_ref_into(repo, branch, ref, generator=generator, generated=patterns)
     if not merged.ok:
         wave.behind_block[branch] = f"{refusal}; {merged.reason}"
+        # A generator that did not rewrite the file sends the item back with that reason.
+        # A real conflict never reaches here: `_classify_behind` only routes generated
+        # conflicts onto this merge.
+        if str(merged.reason or "").startswith("regeneration failed"):
+            wave.behind_conflict[branch] = (ref, list(shared))
         return
     pushed = wt_mod.push_branch(repo, branch, base)
     if not pushed.ok:
@@ -2853,11 +2870,16 @@ def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
     if found is None:
         return
     ref, files = found
-    brief = (
-        f"Branch {branch} conflicts with {ref} ({_shown(files)}). Next attempt: resume "
-        f"from {branch}, `git merge {ref}` (no rebase, no force-push), resolve keeping "
-        "both sides, rerun tests, hand to review."
-    )
+    block = wave.behind_block.get(branch) or ""
+    if "regeneration failed" in block:
+        # The generator ran and did not produce a clean file. The reason is the receipt.
+        brief = block
+    else:
+        brief = (
+            f"Branch {branch} conflicts with {ref} ({_shown(files)}). Next attempt: resume "
+            f"from {branch}, `git merge {ref}` (no rebase, no force-push), resolve keeping "
+            "both sides, rerun tests, hand to review."
+        )
     for item_id in items:
         _observe(wave, client, item_id, "conflict send-back not recorded",
                  kind="behind_conflict", branch=branch, reason=brief)
@@ -3049,6 +3071,67 @@ GENERATED_PREFIXES = (
 #: GRPH-1424: the project's `build.generated_files` rule, `paths` param.
 GENERATED_RULE = "build.generated_files"
 DEFAULT_GENERATED = tuple(sorted(GENERATED_EXACT)) + GENERATED_PREFIXES
+#: GRPH-2610. The command that rewrites generated files on merge or rebase.
+SHARED_FILES_RULE = "plan.shared_files"
+
+
+def _toggle_params(toggle: dict) -> dict:
+    params = toggle.get("params")
+    if isinstance(params, dict) and "value" in params:
+        params = params.get("value")
+    return params if isinstance(params, dict) else {}
+
+
+def _toggle_on(toggle: dict) -> bool:
+    """A toggle that does not say `on` is the platform default, which is on."""
+    on = toggle.get("on")
+    if isinstance(on, dict):
+        return bool(on.get("value"))
+    if isinstance(on, bool):
+        return on
+    return True
+
+
+def _regen_config(client: Graphban | None) -> tuple[str, tuple[str, ...]]:
+    """`(generator, generated-file patterns)` for a merge or rebase (GRPH-2610).
+
+    A failed read returns `("", ())`: a read that did not happen never rewrites a file.
+    An empty generator does the same, and the conflict stays for a hand-resolve.
+    When the generator is set, the patterns are the project's `build.generated_files`
+    list when that rule was read and is on — an empty list included, which means the
+    project named no generated file (GRPH-2086). A rule that is absent falls back to
+    the built-in list. Observing or off skips the project's list: those paths are not
+    regenerated.
+    """
+    allowed = getattr(client, "allowed", None)
+    if client is None or not hasattr(client, "call"):
+        return "", ()
+    if allowed is not None and "get_rule_toggles" not in allowed:
+        return "", ()
+    try:
+        got = client.call("get_rule_toggles")
+    except Exception:  # noqa: BLE001 — a failed read must not rewrite files
+        return "", ()
+    if not isinstance(got, dict):
+        return "", ()
+    toggles = {t.get("rule_id"): t for t in (got.get("toggles") or []) if isinstance(t, dict)}
+    shared = toggles.get(SHARED_FILES_RULE)
+    generator = ""
+    if isinstance(shared, dict) and not _is_observing(shared) and _toggle_on(shared):
+        gen = _toggle_params(shared).get("generator")
+        if isinstance(gen, str):
+            generator = gen.strip()
+    if not generator:
+        return "", ()
+    generated = toggles.get(GENERATED_RULE)
+    if not isinstance(generated, dict):
+        return generator, DEFAULT_GENERATED
+    if _is_observing(generated) or not _toggle_on(generated):
+        return generator, ()
+    paths = _toggle_params(generated).get("paths")
+    if isinstance(paths, list) and all(isinstance(p, str) for p in paths):
+        return generator, tuple(paths)
+    return "", ()
 
 
 def generated_paths(client: Graphban | None) -> tuple[str, ...]:
@@ -5919,7 +6002,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
                 child.adapter, git_paths, child.stdout_text(),
             )
         _note_touchpoints(wave, child, client)
-        _note_staleness(wave, tree)
+        _note_staleness(wave, tree, client)
         salvaged = reaped.disposition is wt_mod.Disposition.SALVAGED
         _publish(wave, tree, client=client, child=child,
                  propose_prs=not salvaged, base_branch=base_branch)
