@@ -9,6 +9,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cn";
+import { filedFromSentence } from "./ItemDetailPanel";
 import { LineBadges, NeedsLine, type LineInfo } from "./LineBadges";
 import { QuestionStateBadge } from "./QuestionStateBadge";
 import { ReporterAvatar } from "./TrackerBoard";
@@ -162,6 +163,15 @@ export function ItemRow({
 
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
         <span className="min-w-0 truncate text-[13.5px] text-fg-2">{item.title}</span>
+        {item.filed_from && (
+          <span
+            data-testid="filed-from-row"
+            className="min-w-0 max-w-[40%] flex-none truncate font-mono text-[10px] text-faint"
+            title={filedFromSentence(item.filed_from)}
+          >
+            {filedFromSentence(item.filed_from)}
+          </span>
+        )}
         <NeedsLine needs={lineInfo?.needs} className="flex-none whitespace-nowrap" />
         <QuestionStateBadge state={item.question_state} />
         <LineBadges item={item} {...lineInfo} />
