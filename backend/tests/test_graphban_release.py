@@ -158,7 +158,9 @@ class FakeGH:
             return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
         if args[:2] == ["release", "create"]:
             self.releases[args[2]] = {
-                "tagName": args[2], "isDraft": False, "isPrerelease": False,
+                "tagName": args[2],
+                "isDraft": "--draft" in args or "--draft=true" in args,
+                "isPrerelease": "--prerelease" in args and "--prerelease=false" not in args,
                 "assets": [{"name": pathlib.Path(args[3]).name}]}
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["release", "upload"] and args[2] in self.releases:
@@ -737,7 +739,7 @@ def test_an_asset_less_release_at_the_same_commit_resumes_with_upload(tmp_path, 
     _git(src, "tag", VER)
     _git(src, "push", "-q", "origin", VER)
     gh = FakeGH()
-    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": False, "assets": []}
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True, "assets": []}
     rc, packed, gh = publish(src, tmp_path, gh=gh)
     assert rc == 0, capsys.readouterr().err
     assert any(c[:2] == ["release", "upload"] for c in gh.calls)
@@ -1055,7 +1057,9 @@ def test_the_notes_flag_tries_a_file_before_it_is_merged(tmp_path, monkeypatch):
 @pytest.mark.parametrize("workflow", ["release-fleet.yml", "release-cli.yml"])
 def test_both_release_workflows_run_the_check_before_anything_is_published(workflow):
     """A package release IS a tag push, so the workflow is the only release path there is.
-    Sabotage: drop the step, and `git push origin fleet-v2.0.0` publishes unchecked."""
+    Sabotage: drop check-major-bump, and `git push origin fleet-v2.0.0` publishes unchecked.
+    Drop beta-pypi, or move it to after `uv build`, and the same tag publishes the final
+    version — pip installs that by default, so the cut reaches Stable."""
     import yaml
     steps = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text())[
         "jobs"]["publish"]["steps"]
@@ -1068,9 +1072,98 @@ def test_both_release_workflows_run_the_check_before_anything_is_published(workf
     publish = next(i for i, s in enumerate(steps)
                    if str(s.get("uses") or "").startswith("pypa/gh-action-pypi-publish"))
     build = next(i for i, r in enumerate(runs) if r.startswith("uv build"))
-    assert check < build < publish
+    # The tag/pyproject agreement step contains both. beta-pypi has to run after it:
+    # running first rewrites pyproject to X.Y.Zrc1 and the agreement check then refuses
+    # every tag. Running after `uv build` publishes the final version.
+    agree = next(i for i, r in enumerate(runs)
+                 if "pyproject.toml" in r and "want" in r)
+    beta = next((i for i, r in enumerate(runs) if "beta-pypi" in r), None)
+    assert beta is not None, f"{workflow} never runs beta-pypi — the tag publishes a final"
+    assert runs[beta].strip() == ('python3 scripts/graphban_release.py beta-pypi '
+                                   '"$GITHUB_REF_NAME"')
+    assert check < agree < beta < build < publish
     checkout = next(s for s in steps if str(s.get("uses") or "").startswith("actions/checkout"))
     assert checkout["with"]["fetch-depth"] == 0     # the earlier tags are what it compares to
+
+
+# ---- GRPH-2626: a fleet or CLI tag publishes a PyPI pre-release, not the final ----
+
+def test_pypi_beta_version_is_rc1_of_a_final_and_keeps_a_prerelease():
+    assert rel.pypi_beta_version("0.18.76") == "0.18.76rc1"
+    assert rel.pypi_beta_version("0.8.44") == "0.8.44rc1"
+    assert rel.pypi_beta_version("0.18.76rc1") == "0.18.76rc1"
+    assert rel.pypi_beta_version("0.18.76rc2") == "0.18.76rc2"
+    assert rel.pypi_beta_version("1.0.0a1") == "1.0.0a1"
+    assert rel.pypi_beta_version("1.0.0b2") == "1.0.0b2"
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("0.18.76.post1")
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("0.18.76.dev1")
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("")
+
+
+def _package_tree(root: pathlib.Path) -> None:
+    """Both packages, each with a dependency line the rewrite must leave alone."""
+    (root / "fleet").mkdir(parents=True)
+    (root / "cli").mkdir()
+    (root / "fleet/pyproject.toml").write_text(
+        '[project]\nname = "graphban-fleet"\nversion = "0.18.76"\n', encoding="utf-8")
+    (root / "cli/pyproject.toml").write_text(
+        '[project]\nname = "graphban-cli"\nversion = "0.8.44"\n', encoding="utf-8")
+    (root / "fleet/uv.lock").write_text(
+        '[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+        '[[package]]\nname = "graphban-fleet"\nversion = "0.18.76"\n', encoding="utf-8")
+    (root / "cli/uv.lock").write_text(
+        '[[package]]\nname = "httpx"\nversion = "0.27.0"\n\n'
+        '[[package]]\nname = "graphban-cli"\nversion = "0.8.44"\n', encoding="utf-8")
+
+
+def _git_top(root: pathlib.Path) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+
+
+@pytest.mark.parametrize("tag,leaf,project,dep,dep_ver,other_leaf,other_ver", [
+    ("fleet-v0.18.76", "fleet", "graphban-fleet", "anyio", "4.0.0", "cli", "0.8.44"),
+    ("cli-v0.8.44", "cli", "graphban-cli", "httpx", "0.27.0", "fleet", "0.18.76"),
+])
+def test_THE_CALL_beta_pypi_rewrites_the_tree_the_workflow_builds(
+        tmp_path, monkeypatch, capsys, tag, leaf, project, dep, dep_ver, other_leaf,
+        other_ver):
+    """`main()` as release-*.yml runs it, before `uv build`. Make the command return 0
+    without rewriting, and the workflow test still sees the step while the wheel is the
+    final version. This is the rewrite the step exists to perform."""
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    monkeypatch.chdir(repo)
+    assert rel.main(["beta-pypi", tag]) == 0
+    out = capsys.readouterr().out
+    beta = tag.split("-v", 1)[1] + "rc1"
+    py = (repo / leaf / "pyproject.toml").read_text(encoding="utf-8")
+    lock = (repo / leaf / "uv.lock").read_text(encoding="utf-8")
+    assert f'version = "{beta}"' in py
+    assert f'name = "{project}"\nversion = "{beta}"' in lock
+    # The dependency's own version line is intact, and the other package is untouched.
+    assert f'name = "{dep}"\nversion = "{dep_ver}"' in lock
+    other = (repo / other_leaf / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{other_ver}"' in other
+    assert beta in out and "not the final version" in out
+
+
+def test_beta_pypi_refuses_a_disagreement_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    monkeypatch.chdir(repo)
+    before = (repo / "fleet/pyproject.toml").read_text(encoding="utf-8")
+    assert rel.main(["beta-pypi", "fleet-v0.18.77"]) == 1
+    assert (repo / "fleet/pyproject.toml").read_text(encoding="utf-8") == before
+    assert "0.18.77" in capsys.readouterr().err
+    assert rel.main(["beta-pypi", "nope"]) == 1
+    assert "not a package tag" in capsys.readouterr().err
 
 
 # ---- GRPH-2526: a fleet release stamps RELEASED_WITH with the box CalVer it ships with ----
