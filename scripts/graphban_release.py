@@ -23,9 +23,10 @@ package's `version =` line, `[feature]` when its GRPH item has `kind == "feature
 the items-done rule read the ledger over MCP `get_item_details` (`POST /api/mcp` with
 `X-API-Key`), not `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key
 is refused there (GRPH-2603). The server is the one gban already uses: `GRAPHBAN_URL` or `url`
-in `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` (a project agent key, `gb_sk_…`). Unreadable
-kinds still publish; the command says it could not classify features, and why. A refused key
-on the items-done rule does not publish, and the message says the key was refused.
+in `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
+`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable kinds still publish; the command
+says it could not classify features, and why. A refused key on the items-done rule does not
+publish, and the message says the key was refused.
 """
 from __future__ import annotations
 
@@ -420,24 +421,67 @@ class KindsUnreadable(Exception):
     """The server's item kinds could not be read; the message says why."""
 
 
+def _graphban_home() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("GRAPHBAN_HOME") or (pathlib.Path.home() / ".graphban"))
+
+
+def _read_json(path: pathlib.Path) -> dict:
+    try:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return blob if isinstance(blob, dict) else {}
+
+
+def _gban_project() -> str:
+    """The project gban works in: `GRAPHBAN_PROJECT`, then `project` in `gban.json`."""
+    env = (os.environ.get("GRAPHBAN_PROJECT") or "").strip()
+    return env or str(_read_json(_graphban_home() / "gban.json").get("project") or "").strip()
+
+
+def _stored_project_key(project: str) -> str:
+    """The agent key `gban setup` stored for `project` in `supervisor.json`, or empty.
+
+    Never `session.json`: that is the login's refresh token, a different credential
+    (cli/src/gban/config.py). Only a minted `gb_sk_…` key counts, as in gban.
+    """
+    if not project:
+        return ""
+    keys = _read_json(_graphban_home() / "supervisor.json").get("keys")
+    key = str((keys if isinstance(keys, dict) else {}).get(project) or "").strip()
+    return key if key.startswith("gb_sk_") else ""
+
+
+def no_key_reason() -> str:
+    """Why no key was found, naming every source tried."""
+    project = _gban_project()
+    where = _graphban_home() / "supervisor.json"
+    stored = (f"no key for project {project!r} in {where} (`gban setup`)" if project else
+              f"no project named by GRAPHBAN_PROJECT or {_graphban_home() / 'gban.json'}, "
+              f"so no key in {where} to use (`gban setup`)")
+    return f"no API key to read items with: GRAPHBAN_API_KEY is not set, and {stored}"
+
+
 class KeyRefused(KindsUnreadable):
-    """`GRAPHBAN_API_KEY` was refused (HTTP 401). The message says the key was refused.
+    """The agent key was refused (HTTP 401). The message says the key was refused.
 
     A subclass so a caller that only knows the ledger was unreadable still catches it, and
-    the items-done rule can say this is not an unread ledger.
+    the items-done rule can say this is not an unread ledger. The key is `GRAPHBAN_API_KEY`
+    or the project key `gban setup` stored; a refusal of either is this, not a missing key.
     """
 
 
 def server_config() -> tuple[str, str]:
-    """(url, key) as gban resolves them: environment first, then `~/.graphban/gban.json`."""
+    """(url, key) as gban resolves them: environment first, then `~/.graphban/`.
+
+    URL: `GRAPHBAN_URL`, then `url` in `gban.json`. Key: `GRAPHBAN_API_KEY`, then the
+    project key `gban setup` stored in `supervisor.json` for the project gban works in.
+    """
     url = (os.environ.get("GRAPHBAN_URL") or "").strip()
     if not url:
-        home = pathlib.Path(os.environ.get("GRAPHBAN_HOME") or (pathlib.Path.home() / ".graphban"))
-        try:
-            url = str(json.loads((home / "gban.json").read_text(encoding="utf-8")).get("url") or "")
-        except (OSError, ValueError, AttributeError):
-            url = ""
-    return url.strip().rstrip("/"), (os.environ.get("GRAPHBAN_API_KEY") or "").strip()
+        url = str(_read_json(_graphban_home() / "gban.json").get("url") or "")
+    key = (os.environ.get("GRAPHBAN_API_KEY") or "").strip() or _stored_project_key(_gban_project())
+    return url.strip().rstrip("/"), key
 
 
 def _require_server(config) -> None:
@@ -446,17 +490,17 @@ def _require_server(config) -> None:
     if not (url or "").strip():
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
     if not (key or "").strip():
-        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+        raise KindsUnreadable(no_key_reason())
 
 
 def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
     """{item_id: kind} from MCP `get_item_details`. Raises KindsUnreadable, never guesses.
 
-    `GET /api/items/{id}` accepts only a user JWT, so an agent key (`GRAPHBAN_API_KEY`) is
-    refused there. This read posts to `/api/mcp` with `X-API-Key`, which accepts that key
-    (GRPH-2603). An item the server does not have (`not_found`) is recorded as no kind: the
-    ledger answered. Any other failure means the server did not answer. HTTP 401 raises
-    KeyRefused.
+    `GET /api/items/{id}` accepts only a user JWT, so an agent key (`GRAPHBAN_API_KEY`, or
+    the project key `gban setup` stored) is refused there. This read posts to `/api/mcp`
+    with `X-API-Key`, which accepts that key (GRPH-2603). An item the server does not have
+    (`not_found`) is recorded as no kind: the ledger answered. Any other failure means the
+    server did not answer. HTTP 401 raises KeyRefused.
     """
     _require_server(config)
     kinds: dict[str, str] = {}
@@ -471,11 +515,12 @@ def server_item_states(ids: list[str], *, config=server_config,
                        timeout: float = 10) -> dict[str, tuple[str, bool]]:
     """{item_id: (status, partial)} from MCP `get_item_details`. Raises KindsUnreadable.
 
-    Same credential as `server_kinds`: `GRAPHBAN_API_KEY` on `POST /api/mcp`, not
-    `GET /api/items/{id}` (GRPH-2603). `partial` is the ledger's mark: the item carries a
-    `partial` tag (or a `partial` boolean). An item the server does not have (`not_found`)
-    is absent from the result; the caller decides what that means. HTTP 401 raises
-    KeyRefused — the key was refused, which is not an unread ledger.
+    Same credential as `server_kinds` (`GRAPHBAN_API_KEY`, else the project key `gban setup`
+    stored) on `POST /api/mcp`, not `GET /api/items/{id}` (GRPH-2603). `partial` is the
+    ledger's mark: the item carries a `partial` tag (or a `partial` boolean). An item the
+    server does not have (`not_found`) is absent from the result; the caller decides what
+    that means. HTTP 401 raises KeyRefused — the key was refused, which is not an unread
+    ledger.
     """
     _require_server(config)
     states: dict[str, tuple[str, bool]] = {}
@@ -1695,7 +1740,7 @@ def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: floa
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
     if not key:
-        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+        raise KindsUnreadable(no_key_reason())
     base = url[:-4] if url.endswith("/api") else url
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": tool, "arguments": arguments}}).encode()
