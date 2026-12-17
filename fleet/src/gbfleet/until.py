@@ -454,6 +454,9 @@ def run(
     # watchdog turns a silent stall into a logged one and a non-zero exit (KeepAlive restarts).
     watchdog_mod.install_stack_dump()
     watchdog_mod.current = watchdog_mod.Watchdog(stall_after, clock)
+    # GRPH-2617. Read where this thread is while it is quiet, so a `stall` names the frame
+    # and the RPC it was stuck in rather than only "last action: start".
+    watchdog_mod.current.start_sampler()
     # GRPH-1786. This thread keeps running when the loop is blocked inside a call, and it
     # still fires when a child is live. `poll` is the interval the loop actually sleeps.
     silence = watchdog_mod.SilenceWatch(poll=poll)
@@ -843,6 +846,7 @@ def run(
                       minted=minted, spawned=len(wave.spawned), waits=pin_lines))
     finally:
         silence.stop()
+        watchdog_mod.current.stop_sampler()
 
 
 def in_flight(children: list[Child], progress: dict) -> list[str]:
