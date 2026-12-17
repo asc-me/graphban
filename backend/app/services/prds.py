@@ -8055,6 +8055,13 @@ def absent_named_paths(db: Session, prd: Prd, section: str, body: str) -> list[s
     return _outright_paths(f"{section}\n{body}", all_nodes, nodes, gone, edges)[2]
 
 
+# Tier-0 evidence from `_resolve_named_things`: the section named a symbol the file defines.
+# The resolver still returns the FILE (its tests pin that). The proposal is where the
+# touchpoint becomes `file::name`, and only when the section did not also name the file
+# (a named file is the whole file, and the symbol beside it changes nothing). GRPH-2609.
+_SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file defines")
+
+
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                         absent: list[str] | None = None) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
@@ -8141,7 +8148,19 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers):
-        add(path, evidence, create)
+        target = path
+        if not create:
+            named_symbol = _SYMBOL_DEFINED.search(evidence or "")
+            token = named_symbol.group(1) if named_symbol else ""
+            if token and "/" not in token:
+                symbol = f"{path}::{token}"
+                if path in found:
+                    # The section also named the file. The file touchpoint stays (the whole
+                    # file wins) and the symbol is recorded beside it.
+                    add(symbol, evidence, create)
+                    continue
+                target = symbol
+        add(target, evidence, create)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
     for path, evidence, create in _view_homes(nodes, raw):

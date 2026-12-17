@@ -170,6 +170,23 @@ def _filename_globs_overlap(x: str, y: str) -> bool:
     return _globs_overlap(x.rstrip("/").rsplit("/", 1)[-1], y.rstrip("/").rsplit("/", 1)[-1])
 
 
+def _symbol_parts(path: str) -> tuple[str, str] | None:
+    """`(file, name)` when `path` is one symbol `file::name`, else None.
+
+    A glob is not a symbol, and a name that itself contains `/` or `::` is not the code
+    map's symbol form. The file may be a directory-looking token; the caller decides.
+    """
+    p = (path or "").strip()
+    if "::" not in p or any(c in p for c in "*?["):
+        return None
+    file, _, name = p.partition("::")
+    file = file.strip().rstrip("/")
+    name = name.strip()
+    if not file or not name or "/" in name or "::" in name:
+        return None
+    return file, name
+
+
 def why_match(x: str, y: str) -> str:
     """WHICH rule relates two touchpoints, or "" for none (GRPH-810).
 
@@ -187,6 +204,24 @@ def why_match(x: str, y: str) -> str:
         return ""
     if x == y:
         return "exact"
+    # GRPH-2609. `path::name` is one function or class. The same symbol, compared
+    # case-insensitively so it agrees with `areas_collide`'s lowercased prefix, is the
+    # same claim. Two different symbols of one file do not relate — falling through into
+    # `directory` would put them in one cluster, which is the queue this exists to split.
+    # A symbol and the file it lives in DO relate (`symbol-file`): naming the whole file
+    # reserves every symbol in it. A symbol the code map cannot place is rewritten to the
+    # file before this runs (`code_graph.resolve_symbol_areas`), so this rule never has to
+    # guess at placement.
+    sx, sy = _symbol_parts(x), _symbol_parts(y)
+    if sx and sy and sx[0].casefold() == sy[0].casefold():
+        if sx[1].casefold() == sy[1].casefold():
+            return "exact"
+        return ""
+    if sx or sy:
+        sym, other = (sx, y) if sx else (sy, x)
+        other_path = other.strip().rstrip("/")
+        if "::" not in other and other_path.casefold() == sym[0].casefold():
+            return "symbol-file"
     if (_has_glob(x) and fnmatch.fnmatch(y, x)) or (_has_glob(y) and fnmatch.fnmatch(x, y)):
         # GRPH-1399: a glob over a test folder and one named test file in it. Named, so the
         # clustering view can say why they did not collide, and in `NON_COLLIDING`, so they

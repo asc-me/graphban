@@ -67,11 +67,25 @@ def predict_touch_areas(db: Session, item: Item, project_id: str | None,
 
 
 def touch_areas(db: Session, item: Item, project_id: str | None,
-                pool: list[Item] | None = None) -> tuple[list[str], str]:
-    """(areas, source): the item's own touchpoints when set (`actual`), else `predicted`."""
+                pool: list[Item] | None = None,
+                index: dict | None = None) -> tuple[list[str], str]:
+    """(areas, source): the item's own touchpoints when set (`actual`), else `predicted`.
+
+    A `path::name` the code map cannot place is rewritten to `path` here, once, so every
+    caller of the partition shares one reading (GRPH-2609). An unknown symbol must reserve
+    the whole file; leaving the string as a symbol would let it miss the file and every
+    other symbol in it. `index` is `code_graph.symbol_index` for the project — pass one
+    when clustering many items so the graph is read once.
+    """
     if item.touchpoints:
-        return list(item.touchpoints), "actual"
-    return predict_touch_areas(db, item, project_id, pool=pool), "predicted"
+        areas, source = list(item.touchpoints), "actual"
+    else:
+        areas, source = predict_touch_areas(db, item, project_id, pool=pool), "predicted"
+    if any("::" in (a or "") for a in areas):
+        if index is None and project_id:
+            index = code_graph.symbol_index(db, project_id)
+        areas = code_graph.resolve_symbol_areas(areas, index)
+    return areas, source
 
 
 def _reasons(a: list[str], b: list[str]) -> list[dict]:
@@ -119,7 +133,8 @@ def serialisation_preview(db: Session, project_id: str | None, prefixes: list[st
     hards = fleet_svc._hard_paths(prefixes)
     pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
     by_id = {it.id: it for it in pool}
-    areas = {it.id: touch_areas(db, it, project_id, pool)[0] for it in pool}
+    index = code_graph.symbol_index(db, project_id) if project_id else None
+    areas = {it.id: touch_areas(db, it, project_id, pool, index=index)[0] for it in pool}
     hit: dict[str, set[str]] = {}
     # GRPH-1742: pairwise over the pool, not only inside colliding clusters — two different
     # files under one candidate prefix never share a cluster by `areas_collide` alone.
@@ -146,8 +161,9 @@ def _areas_for(db: Session, items: list[Item],
     predicted: dict[str, bool] = {}
     pool = (clustering.load_pool(db, project_id)
             if any(not it.touchpoints for it in items) else None)
+    index = code_graph.symbol_index(db, project_id) if project_id else None
     for it in items:
-        a, src = touch_areas(db, it, project_id, pool)
+        a, src = touch_areas(db, it, project_id, pool, index=index)
         areas[it.id] = a
         predicted[it.id] = src == "predicted"
     return areas, predicted
@@ -165,7 +181,10 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
 
     - two glob-free touchpoints relate only when equal (after `strip`), or when they share a
       parent directory and are not both named files — no other branch of `why_match` can fire
-      without a `*` or `?`;
+      without a `*` or `?`. A symbol `file::name` is also indexed under `file` (GRPH-2609):
+      the whole file covers its symbols, and two symbols of one file have to be *compared*
+      so `why_match` can say they do not relate. Indexing the file under `plain` would make
+      them directory-neighbours; the exact map is the only place the file key is added;
     - an area set holding any glob is compared with every other set, as before;
     - with `hards`, two sets that each have an area under one exclusive prefix
       (`fleet.shared_exclusive_prefixes`) are candidates.
@@ -203,6 +222,15 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
         sig[k] = (plain, dirs, prefixes)
         for x in plain:
             exact.setdefault(x, set()).add(k)
+            folded = x.casefold()
+            if folded != x:
+                exact.setdefault(folded, set()).add(k)
+            # The file key, not a second plain entry: a whole-file holder and a symbol
+            # holder must be candidates of each other, and two symbols of one file must
+            # be candidates so the pair test can refuse them (GRPH-2609).
+            ref = clustering._symbol_parts(x)
+            if ref:
+                exact.setdefault(ref[0].casefold(), set()).add(k)
         for d, is_file in dirs:
             (files_in if is_file else others_in).setdefault(d, set()).add(k)
         for h in prefixes:
@@ -221,6 +249,10 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
         near: set = set(wild)
         for x in plain:
             near |= exact.get(x, set())
+            near |= exact.get(x.casefold(), set())
+            ref = clustering._symbol_parts(x)
+            if ref:
+                near |= exact.get(ref[0].casefold(), set())
         for d, is_file in dirs:
             near |= others_in.get(d, set())
             if not is_file:

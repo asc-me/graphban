@@ -1199,9 +1199,10 @@ def test_p92_real_body_files_a_touchpoint_for_every_section(client, auth, monkey
         assert not ({e["path"] for e in proposal["touchpoint_evidence"]}
                     & set(_P92_READ_ONLY)), section
 
-    # A backticked symbol resolves to the file that defines it, and the evidence names it.
+    # A backticked symbol the section does not also name as a file is proposed as
+    # `path::name` (GRPH-2609). The evidence is still the symbol-definition sentence.
     d4 = {e["path"]: e for e in by[_D4]["touchpoint_evidence"]}
-    defined = d4["backend/app/services/rule_proposals.py"]
+    defined = d4["backend/app/services/rule_proposals.py::propose_rule"]
     assert "propose_rule" in defined["evidence"]
     assert "a symbol this file defines" in defined["evidence"]
     assert defined["create"] is False

@@ -7695,7 +7695,8 @@ def park(db: Session, attempt, *, agent_id: str | None = None,
 #: that field, and left on the old name they would read the other item's work.
 OBSERVATION_KINDS = ("cut_from", "pr_opened", "salvage", "withheld", "merged_trunk",
                      "behind_conflict", "undeclared_warned", "undeclared_held",
-                     "rule_would_have", "unpushed", "build_outcome", "moved")
+                     "rule_would_have", "unpushed", "build_outcome", "moved",
+                     "changed_symbols")
 
 #: The prefix of a `moved` note (GRPH-2479), followed by the new branch in backticks.
 BRANCH_MOVED_MARKER = "gbfleet: branch moved to "
@@ -7941,6 +7942,18 @@ def _head_tail(commit: str | None) -> str:
     return f"; {items_svc.HEAD_MARKER}{sha}" if _CUT_BASE.fullmatch(sha) else ""
 
 
+def _changed_symbol_paths(reason: str | None) -> list[str]:
+    """Non-empty lines of a `changed_symbols` reason, in order, duplicates dropped."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in (reason or "").splitlines():
+        path = line.strip()
+        if path and path not in seen:
+            seen.add(path)
+            out.append(path)
+    return out
+
+
 def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str | None,
                          commit: str | None, reason: str | None,
                          outcome: str | None = None) -> dict:
@@ -8018,6 +8031,16 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not why:
             raise ObservationError(422, "undeclared_held names the files outside touchpoints")
         return {"kind": "note", "detail": f"gbfleet: `{branch}` held from review — {why}"}
+    if kind == "changed_symbols":
+        paths = _changed_symbol_paths(reason)
+        if not paths:
+            raise ObservationError(
+                422, "changed_symbols names the paths the diff changed, one per line")
+        shown = ", ".join(paths[:8])
+        more = len(paths) - min(len(paths), 8)
+        if more > 0:
+            shown += f" and {more} more"
+        return {"kind": "note", "detail": f"gbfleet: `{branch}` changed {shown}"}
     raise ObservationError(
         422,
         f"unknown observation kind {kind!r}; this route records "
@@ -8275,6 +8298,12 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         _send_back_behind(db, item, branch=cleaned, reason=(reason or "").strip())
     if kind == "undeclared_held":
         _hold_undeclared(db, item, branch=cleaned, reason=(reason or "").strip())
+    if kind == "changed_symbols":
+        # GRPH-2609. Union only. The declared file touchpoint stays: this records what
+        # the diff changed, and it does not shrink the reservation (that is a later item).
+        # An empty reason is refused in the receipt, before this write.
+        item.touchpoints = items_svc.union_touchpoints(
+            item.touchpoints, _changed_symbol_paths(reason))
     if kind == "moved":
         # GRPH-2479. The old name is another item's ref on the remote. Everything that
         # reads `item.branch` — the PR, a reviewer's fetch, `items_on_branch` in the CI

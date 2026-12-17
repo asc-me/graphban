@@ -18,9 +18,13 @@ that overwrite would have collapsed is why the server unions rather than replace
 
 from __future__ import annotations
 
+import ast
+import re
 import subprocess
 
 from .worktree import Worktree, default_ref, is_seat_relative, remote_for
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _own_base(tree: Worktree) -> str:
@@ -92,6 +96,117 @@ def including_stream(adapter: str, git_paths: list[str], stdout: str) -> list[st
     if not extra:
         return list(git_paths)
     return sorted(set(git_paths) | set(extra))
+
+
+def _new_side_lines(diff: str) -> list[int]:
+    """Line numbers on the new side of a unified diff. A deletion touches its start line."""
+    lines: list[int] = []
+    for raw in diff.splitlines():
+        match = _HUNK.match(raw)
+        if not match:
+            continue
+        start = int(match.group(1))
+        count = int(match.group(2)) if match.group(2) is not None else 1
+        if count <= 0:
+            if start > 0:
+                lines.append(start)
+            continue
+        lines.extend(range(start, start + count))
+    return lines
+
+
+def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
+    """Public top-level functions and classes as `(name, start, end)`, or None on a parse error.
+
+    Same names the code map sends (`cli` `python_symbols`): skip a leading `_`. The range
+    is the whole def, so a method change belongs to its class. None means the file could
+    not be parsed, which the caller records as the whole file.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    out: list[tuple[str, int, int]] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if node.name.startswith("_"):
+            continue
+        end = node.end_lineno or node.lineno
+        out.append((node.name, node.lineno, end))
+    return out
+
+
+def diff_symbols(tree: Worktree) -> list[str] | None:
+    """`path::name` (or the whole file) for each Python file this branch changed.
+
+    None when the diff cannot be read. The caller records nothing then: a failed read
+    must not look like "no symbols changed" (GRPH-2609). An empty list means the diff
+    was read and no Python file in it changed a symbol — non-Python files are the file
+    measure's job, not this one's.
+
+    A changed line inside a public top-level function or class records `path::name`,
+    the tightest such range. A changed line outside every one of them, a file that does
+    not parse, or a file with no public symbol records the whole file. The code map has
+    no line numbers, so the mapping is local; a name the map cannot place is the whole
+    file again when the server clusters.
+    """
+    if not tree.base:
+        return None
+    base = _own_base(tree)
+    spec = f"{base}..{tree.branch}"
+    names = subprocess.run(
+        ["git", "diff", "--name-only", spec],
+        cwd=str(tree.repo), capture_output=True, text=True,
+    )
+    if names.returncode != 0:
+        return None
+    changed = [line.strip() for line in names.stdout.splitlines() if line.strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str) -> None:
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    for path in changed:
+        if is_seat_relative(path) or not path.endswith(".py"):
+            continue
+        diff = subprocess.run(
+            ["git", "diff", "-U0", spec, "--", path],
+            cwd=str(tree.repo), capture_output=True, text=True,
+        )
+        if diff.returncode != 0:
+            return None
+        show = subprocess.run(
+            ["git", "show", f"{tree.branch}:{path}"],
+            cwd=str(tree.repo), capture_output=True, text=True,
+        )
+        if show.returncode != 0:
+            add(path)
+            continue
+        ranges = _public_ranges(show.stdout)
+        lines = _new_side_lines(diff.stdout)
+        if ranges is None or not ranges or not lines:
+            add(path)
+            continue
+        hit: list[str] = []
+        outside = False
+        for line in lines:
+            owners = [r for r in ranges if r[1] <= line <= r[2]]
+            if not owners:
+                outside = True
+                break
+            tight = min(owners, key=lambda r: (r[2] - r[1], r[0]))
+            if tight[0] not in hit:
+                hit.append(tight[0])
+        if outside:
+            add(path)
+            continue
+        for name in hit:
+            add(f"{path}::{name}")
+    return out
 
 
 def covers(area: str, path: str) -> bool:
