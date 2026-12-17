@@ -21,6 +21,14 @@ False`` in ``renumber_only`` and
 after sign-off, whose slug the base does not carry, is marked
 ``migration-renumbered`` and merged. Tightening that check to "any new slug is
 False" fails ``test_a_rebase_inherits_the_base_migration_and_stays_a_renumber``.
+
+Sabotage: replace ``if not paths_unchanged(repo, old, new, other):`` in
+``renumber_only`` with ``if False:`` and
+``test_a_renumber_that_edits_a_non_migration_touchpoint_is_not_a_renumber``
+fails — a renumbered migration whose body is unchanged, plus an edit to a
+declared non-migration touchpoint, is marked ``migration-renumbered`` and
+merged. ``_merge`` only calls ``renumber_only`` after ``paths_unchanged`` has
+already failed on the whole list, so this check is the only guard.
 """
 from __future__ import annotations
 
@@ -553,3 +561,72 @@ def test_a_rebase_inherits_the_base_migration_and_stays_a_renumber(tmp_path, mon
     assert got.ok and not got.rereview
     assert "migration-renumbered" in got.checked
     assert "pr merge" in forge.verbs()
+
+
+_CODE = "fleet/src/gbfleet/propose.py"
+
+
+def test_a_renumber_that_edits_a_non_migration_touchpoint_is_not_a_renumber(tmp_path, monkeypatch):
+    """A head that renumbers the signed-off migration and also edits a declared
+    non-migration touchpoint is not the renumber exemption.
+
+    The migration body is unchanged. Main is merged, not rebased, so the
+    signed-off commit stays an ancestor of the head: a rebase would stop in
+    ``_push_unpushed_descendant`` before this exemption is the thing under test.
+    The inherited base migration is byte-identical. ``propose._merge`` asks
+    ``renumber_only`` only after ``paths_unchanged`` has already failed on the
+    whole touchpoint list, so the byte check on the non-migration paths is the
+    only thing standing between this commit and ``pr merge``.
+
+    Sabotage: replace ``if not paths_unchanged(repo, old, new, other):`` in
+    ``renumber_only`` with ``if False:``. ``renumber_only`` becomes True,
+    ``_merge`` records ``migration-renumbered``, and ``pr merge`` runs.
+    """
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    code = repo / _CODE
+    code.parent.mkdir(parents=True)
+    code.write_text("def merge():\n    return 'reviewed'\n")
+    (versions / "0002_signed.py").write_text(_upgrade("0002", "0001", 'op.create_table("widgets")'))
+    reviewed = _commit(repo, "signed")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_landed.py").write_text(_upgrade("0002", "0001", 'op.create_table("landed")'))
+    _commit(repo, "landed on main")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "gb/w-1")
+    _git(repo, "merge", "-q", "origin/main", "-m", "merge main")
+    (versions / "0002_signed.py").unlink()
+    (versions / "0003_signed.py").write_text(_upgrade("0003", "0002", 'op.create_table("widgets")'))
+    code.write_text("def merge():\n    return 'stolen'\n")
+    moved = _commit(repo, "renumbered and edited a touchpoint")
+    _push(repo, "gb/w-1")
+    inherited = _show(repo, moved, f"{_V}/0002_landed.py")
+    on_base = _show(repo, "origin/main", f"{_V}/0002_landed.py")
+    rewritten = _show(repo, moved, f"{_V}/0003_signed.py")
+    signed_code = _show(repo, reviewed, _CODE)
+    moved_code = _show(repo, moved, _CODE)
+    assert _show(repo, reviewed, f"{_V}/0002_landed.py") is None
+    assert inherited is not None and inherited == on_base
+    assert rewritten is not None and 'revision = "0003"' in rewritten
+    assert 'down_revision = "0002"' in rewritten and 'op.create_table("widgets")' in rewritten
+    assert 'op.create_table("stolen")' not in rewritten
+    assert _show(repo, moved, f"{_V}/0002_signed.py") is None
+    assert signed_code is not None and "return 'reviewed'" in signed_code
+    assert moved_code is not None and "return 'stolen'" in moved_code
+    assert signed_code != moved_code
+    paths = [f"{_V}/0002_signed.py", f"{_V}/0003_signed.py", f"{_V}/0002_landed.py", _V, _CODE]
+
+    assert renumber.renumber_only(repo, reviewed, moved, paths, "origin/main") is False
+
+    forge = _Forge(draft=False, head=moved, files=[f"{_V}/0003_signed.py", _CODE])
+    _wire(monkeypatch, forge)
+    got = _merge(repo, forge, reviewed, green={moved}, paths=paths)
+
+    assert not got.ok and not got.pending and got.rereview
+    assert "migration-renumbered" not in got.checked
+    assert "moved after sign-off" in got.reason
+    assert "pr merge" not in forge.verbs()
