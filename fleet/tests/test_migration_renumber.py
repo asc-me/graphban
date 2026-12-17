@@ -1,0 +1,395 @@
+"""Migrations renumbered onto the base head at merge (GRPH-2608).
+
+The second of two migration PRs is rewritten so its down_revision is the first one's
+revision and its number is the next free one. A migration that imports another
+revision, or a branch that edits an existing migration, is sent back and nothing is
+merged. A base that moves again is rewritten again. CI red on the new head is the
+existing FAILED path.
+
+Sabotage: delete the ``_renumber_before_merge`` call in ``propose._merge`` and
+``test_the_second_migration_pr_is_renumbered_onto_the_first`` fails — the branch
+still carries revision 0002 and ``pr merge`` is attempted on two heads, or the
+single-head backstop refuses without pushing.
+"""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from gbfleet import migration_renumber as renumber
+from gbfleet import propose as propose_mod
+from gbfleet.migration_renumber import REFUSE_PREFIX
+
+from tests.test_propose import _Forge, _att, _only_gh
+
+_CFG = ["-c", "user.email=a@b.c", "-c", "user.name=t"]
+_V = "backend/alembic/versions"
+
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(["git", *_CFG, *args], cwd=repo, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr or done.stdout
+    return done.stdout.strip()
+
+
+def _mig(rev: str, down: str | None, extra: str = "") -> str:
+    down_lit = "None" if down is None else f'"{down}"'
+    return (f"from alembic import op\n"
+            f'revision = "{rev}"\n'
+            f"down_revision = {down_lit}\n"
+            f"\n"
+            f"def upgrade():\n"
+            f"    pass\n"
+            f"\n"
+            f"def downgrade():\n"
+            f"    pass\n"
+            f"{extra}")
+
+
+def _init(tmp_path: Path) -> tuple[Path, Path]:
+    repo = tmp_path / "r"
+    origin = tmp_path / "origin.git"
+    versions = repo / _V
+    versions.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    _git(repo, "remote", "add", "origin", str(origin))
+    return repo, versions
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _push(repo: Path, branch: str) -> None:
+    _git(repo, "push", "-q", "-u", "origin", branch)
+
+
+def _wire(monkeypatch, forge) -> None:
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod.subprocess, "run", _only_gh(forge))
+
+
+def _merge(repo: Path, forge, reviewed: str, *, green: set[str], paths: list[str],
+           red: set[str] | None = None):
+    return propose_mod.merge(
+        repo, "GRPH-2608", forge.pr["url"], reviewed=reviewed, green=green,
+        paths=paths, red=red or set(), branch="gb/w-1")
+
+
+def _remote_sha(repo: Path, branch: str = "gb/w-1") -> str:
+    listed = _git(repo, "ls-remote", "origin", f"refs/heads/{branch}")
+    return listed.split()[0]
+
+
+def _show(repo: Path, sha: str, path: str) -> str | None:
+    done = subprocess.run(["git", "cat-file", "-e", f"{sha}:{path}"], cwd=repo,
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        return None
+    return _git(repo, "show", f"{sha}:{path}")
+
+
+def _second_pr(tmp_path: Path) -> tuple[Path, str]:
+    """main has 0002_first; the branch, cut earlier, adds 0002_second off 0001."""
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_second.py").write_text(_mig("0002", "0001"))
+    reviewed = _commit(repo, "second")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_first.py").write_text(_mig("0002", "0001"))
+    _commit(repo, "first landed")
+    _push(repo, "main")
+    return repo, reviewed
+
+
+_PATHS = [f"{_V}/0002_second.py", _V]
+
+
+def test_the_second_migration_pr_is_renumbered_onto_the_first(tmp_path, monkeypatch):
+    """Acceptance: down_revision is the first PR's revision, the number is the next
+    free one, and the merged tree has exactly one Alembic head. The rewrite tick
+    does not merge; CI on the new head does."""
+    repo, reviewed = _second_pr(tmp_path)
+    forge = _Forge(draft=False, head=reviewed, files=[f"{_V}/0002_second.py"])
+    _wire(monkeypatch, forge)
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=_PATHS)
+
+    assert got.pending and not got.ok and "migration-renumbered" in got.checked
+    assert "waiting for CI" in got.reason
+    assert "pr merge" not in forge.verbs()
+    sha = _remote_sha(repo)
+    text = _show(repo, sha, f"{_V}/0003_second.py")
+    assert text is not None and 'revision = "0003"' in text
+    assert 'down_revision = "0002"' in text
+    assert _show(repo, sha, f"{_V}/0002_second.py") is None
+    assert propose_mod.merged_alembic_heads(repo, "origin/main", sha) == ["0003"]
+
+    forge.pr["headRefOid"] = sha
+    forge.files = [f"{_V}/0003_second.py"]
+    landed = _merge(repo, forge, reviewed, green={reviewed, sha}, paths=_PATHS)
+
+    assert landed.ok and "alembic-heads=1" in landed.checked
+    assert "migration-renumbered" in landed.checked
+    assert "pr merge" in forge.verbs()
+
+
+def test_a_chain_keeps_its_order_on_top_of_the_base_head(tmp_path, monkeypatch):
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_a.py").write_text(_mig("0002", "0001"))
+    (versions / "0003_b.py").write_text(_mig("0003", "0002"))
+    reviewed = _commit(repo, "chain")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_first.py").write_text(_mig("0002", "0001"))
+    _commit(repo, "first")
+    _push(repo, "main")
+    forge = _Forge(draft=False, head=reviewed, files=[f"{_V}/0002_a.py", f"{_V}/0003_b.py"])
+    _wire(monkeypatch, forge)
+    paths = [f"{_V}/0002_a.py", f"{_V}/0003_b.py", _V]
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=paths)
+
+    assert got.pending and "pr merge" not in forge.verbs()
+    sha = _remote_sha(repo)
+    first = _show(repo, sha, f"{_V}/0003_a.py")
+    second = _show(repo, sha, f"{_V}/0004_b.py")
+    assert first is not None and 'revision = "0003"' in first and 'down_revision = "0002"' in first
+    assert second is not None and 'revision = "0004"' in second and 'down_revision = "0003"' in second
+    assert propose_mod.merged_alembic_heads(repo, "origin/main", sha) == ["0004"]
+
+
+def test_an_import_of_another_migration_is_sent_back_and_not_merged(tmp_path, monkeypatch):
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_imports.py").write_text(_mig(
+        "0002", "0001", extra="from alembic.versions.extra import revision as other_revision\n"))
+    reviewed = _commit(repo, "imports")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_first.py").write_text(_mig("0002", "0001"))
+    _commit(repo, "first")
+    _push(repo, "main")
+    path = f"{_V}/0002_imports.py"
+    before = _remote_sha(repo)
+    forge = _Forge(draft=False, head=reviewed, files=[path])
+    _wire(monkeypatch, forge)
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=[path, _V])
+
+    assert not got.ok and not got.pending
+    assert got.conflicts == (path,)
+    assert got.reason.startswith(REFUSE_PREFIX)
+    assert path in got.reason and "imports another migration's revision" in got.reason
+    assert "pr merge" not in forge.verbs()
+    assert _remote_sha(repo) == before
+
+
+def test_THE_CALL_the_merger_bounces_an_unrenumberable_migration(tmp_path, monkeypatch):
+    """Sabotage: drop the renumber refusal's ``conflicts`` and the item stays done.
+    The note the next builder reads starts with the renumber phrase."""
+    from gbfleet.supervisor import Merger, Wave
+    from tests.test_until_rebase_merge import _BounceLedger
+
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    path = f"{_V}/0002_imports.py"
+    (versions / "0002_imports.py").write_text(_mig(
+        "0002", "0001", extra="from alembic.versions.extra import revision as other_revision\n"))
+    reviewed = _commit(repo, "imports")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_first.py").write_text(_mig("0002", "0001"))
+    _commit(repo, "first")
+    _push(repo, "main")
+    forge = _Forge(draft=False, head=reviewed, files=[path])
+    _wire(monkeypatch, forge)
+    ledger = _BounceLedger("GRPH-2608")
+    ledger.item["branch"] = "gb/w-1"
+    ledger.item["touchpoints"] = [path, _V]
+    ledger.item["evidence"] = [
+        _att("github-actions", reviewed, ("suite_green", True)),
+        _att("fleet.sign_off", reviewed, ("independent_review", True)),
+        {"kind": "url", "url": "https://github.com/o/r/pull/9",
+         "detail": "draft PR opened by gbfleet for gb/w-1"},
+    ]
+    merger = Merger(repo, ledger, enabled=True, agent_id="GRPH-A1")
+
+    assert merger.tick(Wave()) is False
+
+    assert [b["id"] for b in ledger.bounces] == ["GRPH-2608"]
+    assert ledger.bounces[0]["agent_id"] == "GRPH-A1"
+    assert ledger.bounces[0]["reason"].startswith(REFUSE_PREFIX)
+    assert path in ledger.bounces[0]["reason"]
+    notes = [e for e in ledger.item["evidence"] if e.get("kind") == "note"]
+    assert notes and notes[-1]["detail"].startswith(REFUSE_PREFIX)
+    assert path in notes[-1]["detail"]
+    assert "pr merge" not in forge.verbs()
+
+
+def test_an_edit_of_an_existing_migration_is_not_rewritten(tmp_path, monkeypatch):
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0001.py").write_text(_mig("0001", None, extra="# branch edit\n"))
+    (versions / "0002_second.py").write_text(_mig("0002", "0001"))
+    reviewed = _commit(repo, "edits 0001 and adds 0002")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_first.py").write_text(_mig("0002", "0001"))
+    _commit(repo, "first")
+    _push(repo, "main")
+    before = _remote_sha(repo)
+    edited = f"{_V}/0001.py"
+    forge = _Forge(draft=False, head=reviewed, files=[edited, f"{_V}/0002_second.py"])
+    _wire(monkeypatch, forge)
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=[edited, f"{_V}/0002_second.py", _V])
+
+    assert got.conflicts == (edited,)
+    assert got.reason.startswith(f"{REFUSE_PREFIX}: {edited} two branches edit")
+    assert "pr merge" not in forge.verbs()
+    assert _remote_sha(repo) == before
+
+
+def test_ci_red_on_the_rewritten_head_is_the_existing_failure(tmp_path, monkeypatch):
+    repo, reviewed = _second_pr(tmp_path)
+    forge = _Forge(draft=False, head=reviewed, files=[f"{_V}/0002_second.py"])
+    _wire(monkeypatch, forge)
+    _merge(repo, forge, reviewed, green={reviewed}, paths=_PATHS)
+    sha = _remote_sha(repo)
+    forge.pr["headRefOid"] = sha
+    forge.files = [f"{_V}/0003_second.py"]
+    forge.calls.clear()
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=_PATHS, red={sha})
+
+    assert not got.ok and not got.pending and not got.rereview
+    assert f"CI attested suite_green FAILED on {sha[:12]}" == got.reason
+    assert "pr merge" not in forge.verbs()
+
+
+def test_a_base_that_moves_again_is_rewritten_again(tmp_path, monkeypatch):
+    repo, reviewed = _second_pr(tmp_path)
+    forge = _Forge(draft=False, head=reviewed, files=[f"{_V}/0002_second.py"])
+    _wire(monkeypatch, forge)
+    first = _merge(repo, forge, reviewed, green={reviewed}, paths=_PATHS)
+    assert first.pending
+    sha = _remote_sha(repo)
+    # Someone else's migration landed. The forge still says CLEAN, so this pass
+    # rewrites instead of taking the BEHIND rebase. Not a failure.
+    (repo / _V / "0003_other.py").write_text(_mig("0003", "0002"))
+    _commit(repo, "other landed")
+    _push(repo, "main")
+    forge.pr["headRefOid"] = sha
+    forge.files = [f"{_V}/0003_second.py"]
+    forge.calls.clear()
+
+    again = _merge(repo, forge, reviewed, green={reviewed, sha}, paths=_PATHS)
+
+    assert again.pending and not again.ok
+    assert "renumbered" in again.reason and not again.reason.startswith(REFUSE_PREFIX)
+    assert "pr merge" not in forge.verbs()
+    new = _remote_sha(repo)
+    text = _show(repo, new, f"{_V}/0004_second.py")
+    assert text is not None and 'revision = "0004"' in text and 'down_revision = "0003"' in text
+
+
+def test_a_base_with_two_heads_is_the_old_refusal(tmp_path, monkeypatch):
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0004_extra.py").write_text(_mig("0004", "0001"))
+    reviewed = _commit(repo, "extra")
+    _push(repo, "gb/w-1")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002.py").write_text(_mig("0002", "0001"))
+    (versions / "0003.py").write_text(_mig("0003", "0001"))
+    _commit(repo, "two heads")
+    _push(repo, "main")
+    forge = _Forge(draft=False, head=reviewed, files=[f"{_V}/0004_extra.py"])
+    _wire(monkeypatch, forge)
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=[f"{_V}/0004_extra.py", _V])
+
+    assert not got.ok and not got.pending and not got.conflicts
+    assert "alembic heads" in got.reason and not got.reason.startswith(REFUSE_PREFIX)
+    assert "pr merge" not in forge.verbs()
+
+
+def test_a_clean_migration_is_not_rewritten(tmp_path, monkeypatch):
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_only.py").write_text(_mig("0002", "0001"))
+    reviewed = _commit(repo, "only")
+    _push(repo, "gb/w-1")
+    before = _remote_sha(repo)
+    forge = _Forge(draft=False, head=reviewed, files=[f"{_V}/0002_only.py"])
+    _wire(monkeypatch, forge)
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=[f"{_V}/0002_only.py", _V])
+
+    assert got.ok and "alembic-heads=1" in got.checked
+    assert "migration-renumbered" not in got.checked
+    assert _remote_sha(repo) == before
+    text = _show(repo, before, f"{_V}/0002_only.py")
+    assert text is not None and 'revision = "0002"' in text and 'down_revision = "0001"' in text
+
+
+def test_duplicate_revision_ids_collapse_in_heads_of_and_are_still_rewritten():
+    """``heads_of`` keeps one entry per revision string, so two files that both say
+    0002 are one head. The renumber still runs: Alembic would reject the tree."""
+    base = {f"{_V}/0001.py": _mig("0001", None), f"{_V}/0002_first.py": _mig("0002", "0001")}
+    head = {f"{_V}/0001.py": _mig("0001", None), f"{_V}/0002_second.py": _mig("0002", "0001")}
+    assert renumber.heads_of({**base, **head}) == ["0002"]
+    planned = renumber.plan(base, head)
+    assert planned is not None and not planned.refused
+    assert planned.rewrites[0].new_rev == "0003"
+    assert planned.rewrites[0].down == "0002"
+
+
+def test_heads_of_matches_propose():
+    files = {f"{_V}/0001.py": _mig("0001", None),
+             f"{_V}/0002.py": _mig("0002", "0001"),
+             f"{_V}/0003.py": _mig("0003", "0001")}
+    assert renumber.heads_of(files) == propose_mod.heads_of(files) == ["0002", "0003"]
+
+
+def test_an_import_on_a_chain_that_already_fits_is_not_a_renumber():
+    base = {f"{_V}/0001.py": _mig("0001", None)}
+    head = {**base, f"{_V}/0002_ok.py": _mig(
+        "0002", "0001", extra="from alembic.versions.extra import revision as other_revision\n")}
+    assert renumber.plan(base, head) is None
+
+
+def test_ordinary_alembic_imports_are_not_another_revision():
+    assert renumber.imports_other_revision(_mig("0002", "0001")) is False
+    assert renumber.imports_other_revision("from .sibling import revision\n") is True
+    assert renumber.imports_other_revision(
+        'import importlib\nimportlib.import_module("alembic.versions.extra")\n') is True
+    # SyntaxError falls back to the import line, not to "the file did not parse".
+    assert renumber.imports_other_revision("from alembic.versions.x import y\n(") is True
+
+
+def test_typed_revision_assignments_are_rewritten():
+    src = 'revision: str = "0278"\ndown_revision: Union[str, None] = "0277"\n'
+    out = renumber.rewrite_source(src, "0279", "0278")
+    assert out == 'revision: str = "0279"\ndown_revision: Union[str, None] = "0278"\n'
