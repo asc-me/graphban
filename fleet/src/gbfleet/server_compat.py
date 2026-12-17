@@ -36,7 +36,30 @@ COMPATIBLE = "compatible"
 TOO_OLD = "too_old"
 UNKNOWN = "unknown"
 
+#: The box's install channel, and this gbfleet's own, read from a version string.
+#: Stable is a final or a post-release. Beta is a pre-release (a/b/rc and the long
+#: spellings). Dev, local (`0+not-installed`), empty and unparseable are unknown —
+#: an unreadable version is not Stable. Copied in `cli/src/gban/doctor.py` because
+#: the CLI cannot import this package; the two copies have to agree.
+CHANNEL_STABLE = "stable"
+CHANNEL_BETA = "beta"
+CHANNEL_UNKNOWN = "unknown"
+
 _CALVER = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d+)$")
+# Longer pre-release tokens first is not required for a match (`a` does not consume
+# `alpha`), but it keeps the pattern readable against PEP 440. A local or dev
+# segment is unknown even when a pre-release segment is also present.
+_PEP440 = re.compile(
+    r"^v?(?P<release>(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))*)"
+    r"(?P<pre>[-_.]?(?:alpha|beta|preview|rc|a|b|c)\d+)?"
+    r"(?P<post>(?:[-_.]?post\d+)|(?:-\d+))?"
+    r"(?P<dev>[-_.]?dev\d+)?"
+    r"(?P<local>\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?$",
+    re.IGNORECASE,
+)
+
+_STABLE_INSTALL = "uv tool install {package}@latest"
+_BETA_INSTALL = "uv tool install --prerelease allow {package}@latest"
 
 
 def parse_calver(text: object) -> tuple[int, int, int] | None:
@@ -58,10 +81,96 @@ class Verdict:
     box: str
     required: str
     detail: str
+    #: What the box published, and what this gbfleet's version classifies as.
+    #: Unknown is the default so `judge()` — which does not know channels — and
+    #: every existing constructor keep working. A channel mismatch never changes
+    #: `outcome` or `refused`: alignment is advice (GRPH-2625).
+    box_channel: str = CHANNEL_UNKNOWN
+    fleet_channel: str = CHANNEL_UNKNOWN
 
     @property
     def refused(self) -> bool:
         return self.outcome == TOO_OLD
+
+
+def version_channel(version: object) -> str:
+    """Stable, Beta, or unknown from a PEP 440 version. Unknown is not Stable."""
+    if not isinstance(version, str):
+        return CHANNEL_UNKNOWN
+    match = _PEP440.match(version.strip())
+    if match is None or match.group("dev") or match.group("local"):
+        return CHANNEL_UNKNOWN
+    if match.group("pre"):
+        return CHANNEL_BETA
+    return CHANNEL_STABLE
+
+
+def install_command(channel: object, package: str = "graphban-fleet") -> str:
+    """The install command for `channel`, or "" when the channel was not read.
+
+    Naming `@latest` for an unknown channel would read as Stable. Beta uses
+    `uv tool install --prerelease allow`: uv's default prerelease strategy prefers
+    a final when one exists, and the box on Beta wants the newest pre-release.
+    """
+    if channel == CHANNEL_STABLE:
+        return _STABLE_INSTALL.format(package=package)
+    if channel == CHANNEL_BETA:
+        return _BETA_INSTALL.format(package=package)
+    return ""
+
+
+def channel_notice(fleet_version: object, box_channel: object) -> str:
+    """A sentence for the drain's start line, or "" when both channels were read and agree.
+
+    Never a refusal. The caller appends this to the CalVer detail and leaves
+    `outcome` alone. An empty string keeps a matching pair's start line as the
+    version sentence; the doctor names the install command on its own line.
+    """
+    fleet = version_channel(fleet_version)
+    box = box_channel if box_channel in (CHANNEL_STABLE, CHANNEL_BETA) else CHANNEL_UNKNOWN
+    if fleet == CHANNEL_UNKNOWN and box == CHANNEL_UNKNOWN:
+        return "neither this gbfleet's channel nor the box's channel was read"
+    if box == CHANNEL_UNKNOWN:
+        return (f"the box did not say which channel it is on; this gbfleet is on {fleet}. "
+                "Carrying on")
+    command = install_command(box)
+    if fleet == CHANNEL_UNKNOWN:
+        return (f"this gbfleet's version is not Stable or Beta, and this box is on {box}. "
+                "Channel alignment is advice; this drain still runs. "
+                f"To follow the box: `{command}`")
+    if fleet == box:
+        return ""
+    return (f"this gbfleet is on {fleet} and this box is on {box}. "
+            "Channel alignment is advice; this drain still runs. "
+            f"To follow the box: `{command}`")
+
+
+def info_channel(server_info: object) -> str:
+    """`release_channel` off an `initialize` serverInfo. Missing or anything else is unknown."""
+    if not isinstance(server_info, dict):
+        return CHANNEL_UNKNOWN
+    raw = server_info.get("release_channel")
+    if raw in (CHANNEL_STABLE, CHANNEL_BETA):
+        return raw
+    return CHANNEL_UNKNOWN
+
+
+def _fleet_version() -> str:
+    """This process's gbfleet version, read at call time so a test can replace it."""
+    from . import __version__
+    return __version__
+
+
+def _with_channels(verdict: Verdict, server_info: object) -> Verdict:
+    """Attach both channels and, when there is something to say, append it. Outcome stays."""
+    fleet_version = _fleet_version()
+    box = info_channel(server_info)
+    notice = channel_notice(fleet_version, box)
+    detail = verdict.detail if not notice else f"{verdict.detail}. {notice}"
+    return Verdict(
+        verdict.outcome, verdict.box, verdict.required, detail,
+        box_channel=box, fleet_channel=version_channel(fleet_version),
+    )
 
 
 def judge(box_version: object, *, required: str = RELEASED_WITH) -> Verdict:
@@ -103,8 +212,9 @@ def check(client: object) -> Verdict:
     ask = getattr(client, "server_info", None)
     if ask is None:
         verdict = judge(None)
-        return Verdict(UNKNOWN, verdict.box, verdict.required,
-                       verdict.detail + " (this client cannot ask the box its version)")
+        return _with_channels(Verdict(
+            UNKNOWN, verdict.box, verdict.required,
+            verdict.detail + " (this client cannot ask the box its version)"), None)
     try:
         info = ask()
     # Broad on purpose. `ServerUnreachable` and `ProtocolError` are what a real box's failure
@@ -115,6 +225,7 @@ def check(client: object) -> Verdict:
     # transport, which is how the suite's mocks answer an `initialize` they never expected.)
     except Exception as exc:  # noqa: BLE001
         verdict = judge(None)
-        return Verdict(UNKNOWN, verdict.box, verdict.required,
-                       f"{verdict.detail} (initialize failed: {type(exc).__name__}: {exc})")
-    return judge(box_version(info))
+        return _with_channels(Verdict(
+            UNKNOWN, verdict.box, verdict.required,
+            f"{verdict.detail} (initialize failed: {type(exc).__name__}: {exc})"), None)
+    return _with_channels(judge(box_version(info)), info)

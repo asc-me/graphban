@@ -32,6 +32,27 @@ from app.services.items import DEFAULT_LEASE_SECONDS
 ROLES = ("planner", "worker")
 DEFAULT_ROLE = "worker"
 
+
+def published_box_channel() -> str:
+    """The channel agents and tools install for (GRPH-2625).
+
+    Callers look this up at call time (`fleet.published_box_channel()`), so a later
+    choice — GRPH-2624, or a test — is what the reply says. The choice itself is
+    `instance_update.box_channel`. A value that is not Stable or Beta is published
+    as unknown: a typo must not go out as the Stable default.
+    """
+    from app.services.instance_update import (
+        CHANNEL_BETA,
+        CHANNEL_STABLE,
+        CHANNEL_UNKNOWN,
+        box_channel,
+    )
+
+    chosen = box_channel()
+    if chosen in (CHANNEL_STABLE, CHANNEL_BETA):
+        return chosen
+    return CHANNEL_UNKNOWN
+
 #: One company, one spelling, for COMPARISON (GRPH-1090; the grok half was
 #: GRPH-1120). The matrix row says the company (`xai`, `anthropic`, `google`,
 #: `alibaba`, `deepseek`, `cursor`, `openai`). A child that copies the adapter

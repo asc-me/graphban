@@ -3680,6 +3680,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 {**e, "prd": prd_id}
                 for prd_id in (db.scalars(select(Prd.id).where(Prd.project_id == pid)).all() if pid else [])
                 for e in link_delivery_svc.pending_for_prd(db, prd_id)],
+            # GRPH-2625. Reply-only, like `repo_url`: declaring it on the output schema
+            # moves CORE_TOKENS (GRPH-146). `gban` reads `/health` and gbfleet reads
+            # `initialize`; this is the same value for an agent that already called here.
+            # Anything other than stable or beta means the box did not say — not Stable.
+            "release_channel": fleet_svc.published_box_channel(),
         }
     if name == "create_project":
         # An AUTHORITY gate, narrowly opened (PRD-14 D4). Both refusals below are the
@@ -5907,7 +5912,12 @@ async def mcp_endpoint(
             {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "graphban", "version": __version__},
+                "serverInfo": {
+                    "name": "graphban",
+                    "version": __version__,
+                    # GRPH-2625. gbfleet reads the channel here, beside the CalVer.
+                    "release_channel": fleet_svc.published_box_channel(),
+                },
             },
         ))
         # E9a. A client that echoes this back lets a later `tools/list` be attributed to ONE
