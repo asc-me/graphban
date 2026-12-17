@@ -263,11 +263,14 @@ def refuse_if_narrowed(db: Session, link, act: str) -> None:
     if found is None:
         return
     rule_id, hint = found
+    # The adopted rule's id is dynamic, so the ratchet cannot resolve it. The
+    # message and meta name that rule; the keyword is the link-reach constant.
     raise Refused(
         403,
         f"{rule_id}: a link from {link.from_project_id} to {link.to_project_id} "
         f"does not allow {act}",
-        rule_id=rule_id,
+        rule_id=LINK_REACH_RULE,
+        meta={"narrowed_by": rule_id, "act": act},
         hint=hint,
     )
 
