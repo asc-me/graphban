@@ -460,16 +460,38 @@ def _mcp_missing(item: str) -> dict:
     }}
 
 
-def _install_ledger(monkeypatch, answers: dict):
-    """A server that 401s `GET /api/items/{id}` and answers MCP `get_item_details`.
+class _Seen(list):
+    """Call log that still compares equal to a list of (url, tool)."""
 
-    `answers` maps an item id to an envelope, or to the int 401 when the key is refused
-    on the MCP route too. Returns the list of (url, tool-or-method) the rule called.
+    def __init__(self):
+        super().__init__()
+        self.arguments: list[dict] = []
+
+
+def _install_ledger(monkeypatch, answers: dict):
+    """A server that 401s `GET /api/items/{id}` and answers MCP `search_items`.
+
+    `answers` maps an item id to a `get_item_details`-shaped envelope, or to the int 401
+    when the key is refused on the MCP route too. A `not_found` envelope is an item the
+    ledger does not have: it is left off the page. `search_items` is paged with the
+    caller's limit and offset, in `answers` order. A `get_item_details` call is still
+    answered per id, so a reader that goes back to that tool is visible in `seen`.
+    Returns the list of (url, tool-or-method) the rule called.
     """
     import io
     import urllib.error
 
-    seen: list[tuple[str, str]] = []
+    seen = _Seen()
+    catalog: list[dict] = []
+    refused = False
+    for answer in answers.values():
+        if answer == 401:
+            refused = True
+            continue
+        result = answer.get("result") or {}
+        if result.get("isError"):
+            continue
+        catalog.append(json.loads(result["content"][0]["text"]))
 
     def fake_open(req, timeout=0):
         if "/api/items/" in req.full_url:
@@ -479,14 +501,26 @@ def _install_ledger(monkeypatch, answers: dict):
                 io.BytesIO(b'{"detail":"missing bearer token"}'))
         body = json.loads(req.data)
         tool = body["params"]["name"]
-        item = body["params"]["arguments"]["id"]
+        arguments = body["params"].get("arguments") or {}
         seen.append((req.full_url, tool))
+        seen.arguments.append(arguments)
         assert req.get_header("X-api-key")
-        answer = answers[item]
-        if answer == 401:
+        if refused:
             raise urllib.error.HTTPError(req.full_url, 401, "no", {},
                                           io.BytesIO(b'{"detail":"invalid api key"}'))
-        return io.BytesIO(json.dumps(answer).encode())
+        if tool == "get_item_details":
+            item = arguments["id"]
+            return io.BytesIO(json.dumps(answers[item]).encode())
+        limit = int(arguments.get("limit") or 25)
+        offset = int(arguments.get("offset") or 0)
+        page_rows = catalog[offset:offset + limit]
+        page = {"results": page_rows, "total": len(catalog), "limit": limit,
+                "offset": offset, "has_more": offset + limit < len(catalog)}
+        envelope = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(envelope).encode())
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
     return seen
@@ -499,8 +533,8 @@ def test_server_kinds_reads_item_kind_over_mcp_and_treats_not_found_as_no_kind(m
     })
     got = rel.server_kinds(["GRPH-1", "GRPH-9"], config=lambda: ("http://box:8080/api", "k"))
     assert got == {"GRPH-1": "feature", "GRPH-9": ""}
-    assert seen == [("http://box:8080/api/mcp", "get_item_details"),
-                    ("http://box:8080/api/mcp", "get_item_details")]
+    assert seen == [("http://box:8080/api/mcp", "search_items")]
+    assert seen.arguments[0]["fields"] == "full"
 
     import io
     import urllib.error
@@ -538,7 +572,8 @@ def test_items_done_reads_status_over_mcp_when_the_jwt_route_rejects_the_agent_k
     assert rc == 0, err
     assert gh.created()
     assert seen
-    assert all(url.endswith("/api/mcp") and tool == "get_item_details" for url, tool in seen)
+    assert all(url.endswith("/api/mcp") and tool == "search_items" for url, tool in seen)
+    assert all(call.get("fields") == "full" for call in seen.arguments)
     assert "could not be read" not in err
     assert "401" not in err
 
@@ -554,12 +589,14 @@ def test_items_done_reads_the_partial_mark(tmp_path, capsys, monkeypatch):
 
 
 def test_a_refused_agent_key_says_the_key_was_refused(tmp_path, capsys, monkeypatch):
-    rc, _packed, gh, _seen = _publish_against_ledger(tmp_path, monkeypatch, {"GRPH-9": 401})
+    rc, _packed, gh, seen = _publish_against_ledger(tmp_path, monkeypatch, {"GRPH-9": 401})
     err = capsys.readouterr().err
     assert rc == 1 and not gh.created()
     assert "the key was refused" in err
     assert "could not be read" not in err
     assert rel.RULE_ITEMS_DONE in err
+    # A refusal is not a timeout: retrying it would call the server twice.
+    assert len(seen) == 1
 
 
 def test_an_item_mcp_does_not_have_is_not_in_the_ledger(tmp_path, capsys, monkeypatch):
@@ -570,6 +607,122 @@ def test_an_item_mcp_does_not_have_is_not_in_the_ledger(tmp_path, capsys, monkey
     assert rc == 1 and not gh.created()
     assert "GRPH-9 is not in the ledger" in err
     assert "could not be read" not in err
+
+
+def test_items_done_reads_sixty_items_in_one_light_call(monkeypatch):
+    """A cut of 60 items is one `search_items` page, not one `get_item_details` each.
+
+    The fake answers in well under a second. One call is what keeps the check well under
+    a minute; sixty brief reads are the refusal this fixes. Point the check back at
+    `get_item_details` per id and `seen` is sixty calls.
+    """
+    ids = [f"GRPH-{n}" for n in range(1, 61)]
+    seen = _install_ledger(monkeypatch, {i: _mcp_ok(i, status="done", tags=[]) for i in ids})
+    got = rel.server_item_states(ids, config=lambda: ("http://box:8080", "k"))
+    assert got == {i: ("done", False) for i in ids}
+    assert seen == [("http://box:8080/api/mcp", "search_items")]
+    assert seen.arguments == [
+        {"query": "", "fields": "full", "limit": rel._LEDGER_PAGE, "offset": 0}]
+
+
+def test_items_done_follows_a_later_page(monkeypatch):
+    """An id past the first page is still read. Stopping after one page reports it missing."""
+    ids = [f"GRPH-{n}" for n in range(1, 102)]
+    target = ids[-1]
+    seen = _install_ledger(monkeypatch, {
+        i: _mcp_ok(i, status="done", tags=["partial"] if i == target else []) for i in ids})
+    got = rel.server_item_states([target], config=lambda: ("http://box:8080", "k"))
+    assert got == {target: ("done", True)}
+    assert len(seen) == 2
+    assert [call["offset"] for call in seen.arguments] == [0, rel._LEDGER_PAGE]
+
+
+def test_a_timed_out_items_read_is_retried_and_the_check_passes(
+        tmp_path, capsys, monkeypatch):
+    """One timeout, then an answer: publish proceeds. Drop the retry and this refuses."""
+    import io
+
+    calls = {"n": 0}
+
+    def fake_open(req, timeout=0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("timed out")
+        page = {"results": [{"id": "GRPH-9", "status": "done", "tags": [], "kind": "fix"}],
+                "total": 1, "limit": 100, "offset": 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert gh.created()
+    assert calls["n"] >= 2
+    assert "timed out" not in err
+    assert "could not be read" not in err
+
+
+def test_a_read_that_keeps_timing_out_refuses_with_the_reason(
+        tmp_path, capsys, monkeypatch):
+    calls = {"n": 0}
+
+    def fake_open(req, timeout=0):
+        calls["n"] += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert calls["n"] == rel._READ_ATTEMPTS
+    assert "timed out" in err
+    assert "could not be read" in err
+    assert rel.RULE_ITEMS_DONE in err and "not publishing" in err
+
+
+def test_a_lean_page_does_not_read_as_not_partial(tmp_path, capsys, monkeypatch):
+    """A page that names its fields and omits tags is not 'not partial'.
+
+    Drop the `fields` check and this publishes: the row says done and carries no tag.
+    """
+    import io
+
+    def fake_open(req, timeout=0):
+        page = {"results": [{"id": "GRPH-9", "title": "a change", "status": "done"}],
+                "fields": ["id", "title", "status"],
+                "total": 1, "limit": 100, "offset": 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "did not report tags" in err
+    assert "could not be read" in err
+    assert "not publishing" in err
 
 
 # ---- GRPH-2519: guardrails are release rules ------------------------------------------
@@ -640,14 +793,19 @@ def _gban_home(tmp_path, monkeypatch, *, settings=None, keys=None, session=None)
 
 
 def _ledger(monkeypatch, status="done"):
-    """MCP `get_item_details` answers. The rule posts to `/api/mcp`, not `GET /api/items`."""
+    """MCP `search_items` answers. The rule posts to `/api/mcp`, not `GET /api/items`."""
     import io
 
     seen: list[str] = []
 
     def fake_open(req, timeout=0):
         seen.append(req.get_header("X-api-key"))
-        body = _mcp_ok("GRPH-9", status=status, tags=[])
+        page = {"results": [{"id": "GRPH-9", "status": status, "tags": [], "kind": ""}],
+                "total": 1, "limit": 100, "offset": 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
         return io.BytesIO(json.dumps(body).encode())
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
@@ -884,7 +1042,8 @@ def test_the_runbook_says_which_rules_are_on_with_no_file_and_how_partial_is_mar
     assert "supervisor.json" in text and "gban setup" in text  # GRPH-2602
     rule = text[text.index("### Rule: `release.requires_items_done`"):]
     rule = rule[:rule.index("### Rule: `release.requires_tag_free`")]
-    assert "get_item_details" in rule and "gb_sk_" in rule
+    assert "search_items" in rule and "fields=full" in rule and "gb_sk_" in rule
+    assert "get_item_details" in rule  # the per-item brief this rule does not call
     assert "GET /api/items/{id}" in rule and "user JWT" in rule
     assert "the key was refused" in rule
     assert f"git push origin :{rel.LOCK_REF}" in text

@@ -47,13 +47,17 @@ same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
-the items-done rule read the ledger over MCP `get_item_details` (`POST /api/mcp` with
-`X-API-Key`), not `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key
-is refused there (GRPH-2603). The server is the one gban already uses: `GRAPHBAN_URL` or `url`
-in `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
-`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable kinds still publish; the command
-says it could not classify features, and why. A refused key on the items-done rule does not
-publish, and the message says the key was refused.
+the items-done rule read the ledger over MCP (`POST /api/mcp` with `X-API-Key`), not
+`GET /api/items/{id}` — that route accepts only a user JWT, so an agent key is refused there
+(GRPH-2603). Both use one paged `search_items` (`fields=full`) for status, kind and the
+partial tag. `get_item_details` per item builds the whole brief and took about 7.5s, so a
+cut of sixty items spent minutes and one read over the 10s timeout refused the release
+(GRPH-2604). A read that times out once is retried; a read that keeps failing still refuses.
+The server is the one gban already uses: `GRAPHBAN_URL` or `url` in `~/.graphban/gban.json`,
+and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in `~/.graphban/supervisor.json`
+(a `gb_sk_…` key). Unreadable kinds still publish; the command says it could not classify
+features, and why. A refused key on the items-done rule does not publish, and the message
+says the key was refused.
 """
 from __future__ import annotations
 
@@ -520,44 +524,114 @@ def _require_server(config) -> None:
         raise KindsUnreadable(no_key_reason())
 
 
-def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
-    """{item_id: kind} from MCP `get_item_details`. Raises KindsUnreadable, never guesses.
+#: One page of `search_items`. Sixty release items fit when the server returns this many;
+#: a larger ledger is followed via `has_more` (GRPH-2604).
+_LEDGER_PAGE = 100
+#: The first timeout is retried. A read that times out again still refuses the release.
+_READ_ATTEMPTS = 2
 
-    `GET /api/items/{id}` accepts only a user JWT, so an agent key (`GRAPHBAN_API_KEY`, or
-    the project key `gban setup` stored) is refused there. This read posts to `/api/mcp`
-    with `X-API-Key`, which accepts that key (GRPH-2603). An item the server does not have
-    (`not_found`) is recorded as no kind: the ledger answered. Any other failure means the
-    server did not answer. HTTP 401 raises KeyRefused.
+
+def _call_timed_out(exc: BaseException) -> bool:
+    """True when `exc` is a read that ran out of time, including the wrapper around it."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, TimeoutError):
+            return True
+        reason = getattr(seen, "reason", None)
+        if reason is not seen and isinstance(reason, TimeoutError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
+def _ledger_rows(ids: list[str], *, config, timeout: float,
+                 need: tuple[str, ...]) -> dict[str, dict]:
+    """{id: row} for `ids` from paged MCP `search_items` (`fields=full`).
+
+    `get_item_details` builds the whole brief (links, lessons, measured cells) and took
+    about 7.5s per item under a 10s timeout, so a cut of sixty items spent minutes and one
+    slow read refused the release (GRPH-2604). `fields=full` carries status, kind and tags
+    — what this check reads — without that brief. An id the pages never contain is absent.
+    A timeout is retried once; a read that still fails raises KindsUnreadable with that
+    reason.
+
+    A page that names `fields` and leaves out something in `need` raises rather than
+    answering. A lean row has status and no tags, and "not partial" would be the reassuring
+    reading of a payload that did not report the mark.
     """
     _require_server(config)
-    kinds: dict[str, str] = {}
-    for item in ids:
-        body = _mcp_call("get_item_details", {"id": item}, config=config,
-                         timeout=timeout, missing="absent")
-        kinds[item] = str(body.get("kind") or "") if isinstance(body, dict) else ""
-    return kinds
+    wanted = list(dict.fromkeys(ids))
+    if not wanted:
+        return {}
+    want = set(wanted)
+    found: dict[str, dict] = {}
+    offset = 0
+    seen_pages: set[tuple[str, ...]] = set()
+    while True:
+        page = _mcp_call(
+            "search_items",
+            {"query": "", "fields": "full", "limit": _LEDGER_PAGE, "offset": offset},
+            config=config, timeout=timeout, attempts=_READ_ATTEMPTS,
+        )
+        if not isinstance(page, dict) or not isinstance(page.get("results"), list):
+            raise KindsUnreadable("search_items did not answer with a page")
+        rows = page["results"]
+        reported = page.get("fields")
+        omitted = [name for name in need
+                   if isinstance(reported, list) and name not in reported]
+        page_ids: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = str(row.get("id") or "")
+            page_ids.append(item)
+            if item not in want or item in found:
+                continue
+            if omitted:
+                raise KindsUnreadable(
+                    "search_items did not report " + ", ".join(omitted)
+                    + ", so a missing mark would read as absent")
+            found[item] = row
+        if len(found) == len(want):
+            break
+        key = tuple(page_ids)
+        if not page.get("has_more") or not rows or key in seen_pages:
+            break
+        seen_pages.add(key)
+        offset += len(rows)
+    return found
+
+
+def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
+    """{item_id: kind} from MCP `search_items` (`fields=full`). Raises KindsUnreadable.
+
+    Same light read as `server_item_states` (GRPH-2604), posted to `/api/mcp` with
+    `X-API-Key`. `GET /api/items/{id}` accepts only a user JWT, so an agent key is refused
+    there (GRPH-2603). An item the pages do not contain is recorded as no kind: the ledger
+    answered. HTTP 401 raises KeyRefused.
+    """
+    rows = _ledger_rows(ids, config=config, timeout=timeout, need=("kind",))
+    return {item: str(rows[item].get("kind") or "") if item in rows else ""
+            for item in dict.fromkeys(ids)}
 
 
 def server_item_states(ids: list[str], *, config=server_config,
                        timeout: float = 10) -> dict[str, tuple[str, bool]]:
-    """{item_id: (status, partial)} from MCP `get_item_details`. Raises KindsUnreadable.
+    """{item_id: (status, partial)} from MCP `search_items` (`fields=full`).
 
     Same credential as `server_kinds` (`GRAPHBAN_API_KEY`, else the project key `gban setup`
-    stored) on `POST /api/mcp`, not `GET /api/items/{id}` (GRPH-2603). `partial` is the
-    ledger's mark: the item carries a `partial` tag (or a `partial` boolean). An item the
-    server does not have (`not_found`) is absent from the result; the caller decides what
-    that means. HTTP 401 raises KeyRefused — the key was refused, which is not an unread
-    ledger.
+    stored) on `POST /api/mcp`, not `GET /api/items/{id}` (GRPH-2603) and not
+    `get_item_details` per item (GRPH-2604). `partial` is the ledger's mark: the item
+    carries a `partial` tag (or a `partial` boolean). An item the pages do not contain is
+    absent from the result; the caller decides what that means. HTTP 401 raises KeyRefused
+    — the key was refused, which is not an unread ledger. A timeout is retried once.
     """
-    _require_server(config)
+    rows = _ledger_rows(ids, config=config, timeout=timeout, need=("status", "tags"))
     states: dict[str, tuple[str, bool]] = {}
-    for item in ids:
-        body = _mcp_call("get_item_details", {"id": item}, config=config,
-                         timeout=timeout, missing="absent")
-        if isinstance(body, dict):
-            tags = [str(t).lower() for t in (body.get("tags") or [])]
-            states[item] = (str(body.get("status") or ""),
-                            bool(body.get("partial")) or "partial" in tags)
+    for item, body in rows.items():
+        tags = [str(t).lower() for t in (body.get("tags") or [])]
+        states[item] = (str(body.get("status") or ""),
+                        bool(body.get("partial")) or "partial" in tags)
     return states
 
 
@@ -1973,12 +2047,31 @@ def check_releases(repo: pathlib.Path, *, now: float, kinds=server_kinds,
 
 
 def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: float = 30,
-              missing: str = "raise"):
+              missing: str = "raise", attempts: int = 1):
     """Call one MCP tool with the agent key. `missing="absent"` returns None on `not_found`.
 
     HTTP 401 raises KeyRefused: the key was refused. Every other failure raises
     KindsUnreadable. `GET /api/items/{id}` is not this call — that route rejects the key.
+    A timeout is tried `attempts` times (GRPH-2604); any other failure is not retried.
     """
+    last: KindsUnreadable | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return _mcp_call_once(tool, arguments, config=config, timeout=timeout,
+                                  missing=missing)
+        except KeyRefused:
+            raise
+        except KindsUnreadable as exc:
+            last = exc
+            if attempt + 1 >= max(1, attempts) or not _call_timed_out(exc):
+                raise
+    assert last is not None
+    raise last
+
+
+def _mcp_call_once(tool: str, arguments: dict, *, config=server_config, timeout: float = 30,
+                   missing: str = "raise"):
+    """One MCP round trip. See `_mcp_call` for which failures are retried."""
     url, key = config()
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
