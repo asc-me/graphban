@@ -166,6 +166,7 @@
 "tests/test_drain_scope_notice.py": 1.24,
 "tests/test_drain_spend.py": 3.33,
 "tests/test_drains.py": 10.44,
+"tests/test_drains_join.py": 1.81,
 "tests/test_drive_export.py": 1.15,
 "tests/test_drive_sync.py": 1.36,
 "tests/test_dropped_scope_promotion.py": 6.16,

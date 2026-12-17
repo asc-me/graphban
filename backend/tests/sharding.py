@@ -43,6 +43,12 @@ weights:
   5.40/0.71 = 7.57.
 - `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
   2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
+- `tests/test_drains_join.py`: 2.331/2.106/2.809s. Each pass divided by that pass's
+  34-file ratio (1.276/1.318/1.550, the third pass ran slower) is 1.827/1.598/1.813,
+  median 1.81.
+- `tests/test_reservation_shrink.py`: 3.567/4.640/4.282s on the same passes, scaled to
+  2.796/3.520/2.763, median 2.80. The two together were the 26th and 27th files with no
+  weight, two past the budget of 25.
 
 On 2026-12-17 the 26 files that still had no weight were put on that same scale,
 not appended raw. One serial Postgres session held those 26 plus 34 reference
@@ -59,7 +65,7 @@ setup+call was divided by 1.303.
 - `tests/test_collision_shared_files.py`: 3.58/3.53/3.73s (median 3.58), so
   3.58/1.303 = 2.75.
 - `tests/test_reservation_shrink.py`: 3.62/3.65/3.89s (median 3.65), so
-  3.65/1.303 = 2.80.
+  3.65/1.303 = 2.80. The same file, measured again, lands on the same 2.80.
 """
 from __future__ import annotations
 
