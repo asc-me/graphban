@@ -215,6 +215,27 @@ KEEP_SHARE = 3
 _UNREAD = object()
 
 
+def _reservation_digest(summary: dict | None) -> tuple:
+    """What makes a posted wait summary NEW, without the open elapsed (GRPH-2612).
+
+    Seconds on an item that is still waiting change every cycle. Putting them in the
+    throttle key would declare the host once a second. The item, whether it has been
+    seated, the path, and how many waits that path has, are the change that matters.
+    """
+    if not isinstance(summary, dict) or summary.get("measured") is not True:
+        return ()
+    items = tuple(sorted(
+        (str(row.get("item") or ""), bool(row.get("seated")))
+        for row in summary.get("items") or []
+        if isinstance(row, dict) and row.get("item")))
+    paths = tuple(sorted(
+        (str(row.get("path") or ""), int(row.get("waits") or 0))
+        for row in summary.get("paths") or []
+        if isinstance(row, dict) and row.get("path")
+        and isinstance(row.get("waits"), int) and not isinstance(row.get("waits"), bool)))
+    return (items, paths)
+
+
 def _worktree_head(child) -> str | None:
     """HEAD of the seat's worktree, the base included: the value a host taking this lease after
     a lapse compares the remote branch against. None when it cannot be read."""
@@ -386,7 +407,7 @@ class DrainLeases:
         return out
 
     def keep(self, live, owners: dict, *, capacity: int | None, adapters, force: bool = False,
-             now: float | None = None) -> dict | None:
+             now: float | None = None, reservation_waits: dict | None = None) -> dict | None:
         """Declare this host and renew the leases its live seats still build.
 
         A seed whose seat is no longer running is dropped here, so its cluster is given back on
@@ -410,14 +431,24 @@ class DrainLeases:
                 if head:
                     row["head"] = head
                 rows.append(row)
+        # GRPH-2612. The page reads the posted summary. Open elapsed changes every cycle,
+        # so the throttle key names items and path counts, not the seconds.
+        posted = reservation_waits
+        if posted is None:
+            from .until_delegate import _reservation_waits
+            measured = _reservation_waits.summary()
+            if measured.get("measured") is True:
+                posted = measured
         key = (tuple(sorted((r["item"], r.get("branch") or "", r.get("head") or "")
-                            for r in rows)), len(running), capacity)
+                            for r in rows)), len(running), capacity,
+               _reservation_digest(posted))
         interval = max(5.0, self.lease_seconds / KEEP_SHARE)
         if (not force and not dropped and key == self._kept_key
                 and moment - self._kept_at < interval):
             return None
         names = sorted({str(a) for a in adapters or () if a})
-        got = self._declare(capacity=capacity, names=names, seats=len(running), rows=rows)
+        got = self._declare(capacity=capacity, names=names, seats=len(running), rows=rows,
+                            reservation_waits=posted)
         if got is _UNREAD:
             return None
         self._kept_at = moment
@@ -459,12 +490,15 @@ class DrainLeases:
             self._say("keep", "host_proof_unwritable",
                       f"drain {self.drain!r}: the host proof could not be saved ({exc})")
 
-    def _post_host(self, *, capacity, names, seats, rows) -> dict:
+    def _post_host(self, *, capacity, names, seats, rows, reservation_waits=None) -> dict:
         proof = self._proof()
+        extra = {"host_proof": proof} if proof else {}
+        if reservation_waits is not None:
+            extra["reservation_waits"] = reservation_waits
         return self.client.post_drain_host(
             agent_id=self.agent_id, drain=self.drain, host=self.host, capacity=capacity,
             adapters=names, seats=seats, keep=rows, host_id=self._token(),
-            **({"host_proof": proof} if proof else {}))
+            **extra)
 
     def _take_reply(self, got) -> dict | None:
         """Record the window and any leases this host lost. A non-dict did not land."""
@@ -484,7 +518,7 @@ class DrainLeases:
                         self.held.pop(seed, None)
         return got
 
-    def _declare(self, *, capacity, names, seats, rows):
+    def _declare(self, *, capacity, names, seats, rows, reservation_waits=None):
         """Post this host. `accepted: false` draws one new id and posts that once.
 
         A second refusal sets `id_blocked` and returns the refusal. An exception is not
@@ -493,7 +527,8 @@ class DrainLeases:
         reply dict or None when the body was not a dict.
         """
         try:
-            got = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows)
+            got = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows,
+                                  reservation_waits=reservation_waits)
         except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
             self._say("keep", "drain_host_unread",
                       f"drain {self.drain!r}: host declaration not recorded ({exc})")
@@ -521,7 +556,8 @@ class DrainLeases:
                       "seating nothing until it can")
             return landed
         try:
-            again = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows)
+            again = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows,
+                                    reservation_waits=reservation_waits)
         except Exception as exc:  # noqa: BLE001 — unread is not a second refusal
             self._say("keep", "drain_host_unread",
                       f"drain {self.drain!r}: host declaration not recorded ({exc})")
