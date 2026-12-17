@@ -381,7 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     drn = sub.add_parser(
         "drain",
-        help="create, remove or rekey a drain for one PRD: its own checkout, key and service",
+        help="create, remove, rekey or show the hosts of a drain",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "`create` clones a checkout for the PRD, mints a key limited to that PRD with your "
@@ -432,6 +432,15 @@ def build_parser() -> argparse.ArgumentParser:
                       "by its recorded id once the new one is in use (unless another drain "
                       "shares it)")
     drn_rekey.add_argument("name", help="the drain's service name")
+    drn_status = drn_do.add_parser(
+        "status",
+        help="print one drain record's hosts, what each declares, and a run that "
+             "has not joined it (GRPH-2600)",
+    )
+    drn_status.add_argument("record", help="the drain's name or id")
+    drn_status.add_argument("--server", default="",
+                            help="Graphban base URL (default: the server `gban login` recorded)")
+    drn_status.add_argument("--project", default="", help="project id")
 
     until = sub.add_parser(
         "until",
@@ -1907,12 +1916,14 @@ def _service(args) -> int:
 
 
 def _drain(args) -> int:
-    """`gbfleet drain create|remove|rekey` (GRPH-1974, GRPH-1976)."""
+    """`gbfleet drain create|remove|rekey|status` (GRPH-1974, GRPH-1976, GRPH-2600)."""
     act = getattr(args, "act", None)
     if act == "remove":
         return drain_mod.remove(args.name)
     if act == "rekey":
         return drain_mod.rekey(args.name)
+    if act == "status":
+        return _drain_status(args)
     if act != "create":
         print("gbfleet drain: no action given. Try `gbfleet drain create --help`.",
               file=sys.stderr)
@@ -1923,6 +1934,31 @@ def _drain(args) -> int:
         max_workers=args.max_workers, allow=list(args.allow), merge=args.merge,
         every=args.every, dry_run=args.dry_run)
     return drain_mod.create(opts, show_status=_service_status)
+
+
+def _drain_status(args) -> int:
+    """`gbfleet drain status <record>`: the same hosts `fleet_status.drains[]` lists."""
+    from .client import gban_url
+
+    api_key = os.environ.get(API_KEY_ENV)
+    if not api_key:
+        print(f"gbfleet drain status: set ${API_KEY_ENV} to an agent key", file=sys.stderr)
+        return 2
+    server = (args.server or "").strip() or gban_url()
+    if not server:
+        print("gbfleet drain status: pass --server (no server recorded by `gban login`)",
+              file=sys.stderr)
+        return 2
+    client = Graphban(server, api_key, allowed=SCRIPTING_READS, project_id=args.project or "")
+    try:
+        code, text = drain_mod.record_status(client, args.record)
+    except (ToolFailed, NotPermitted, ServerUnreachable, ProtocolError) as exc:
+        print(f"gbfleet drain status: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+    print(text, file=sys.stderr if code else sys.stdout)
+    return code
 
 
 def _reload_named_service(args) -> int:

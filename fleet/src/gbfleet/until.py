@@ -1026,8 +1026,14 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
 
 
 def registration_capabilities(drain: dict | None, host: str | None = None,
-                              scope: dict | None = None) -> dict:
+                              scope: dict | None = None, *,
+                              version: str | None = None) -> dict:
     """The `capabilities` `until` registers with: this machine's host, and a service's drain.
+
+    `version`, when passed, is this gbfleet's version (`gbfleet` on the dict). It is
+    omitted when not passed: a caller that compares the dict for equality, and an
+    older binary that never had the argument, must keep the shape they had. A
+    reader treats a missing `gbfleet` as `unknown`, not as no run.
 
     GRPH-2223: a run's `machine` is the supervisor's `capabilities.host`, and `until` never
     sent one, so every real run read "not recorded". A one-off run and a service both declare
@@ -1055,6 +1061,12 @@ def registration_capabilities(drain: dict | None, host: str | None = None,
         # service-only; `scope` is only "I am working this PRD or line right now", which a
         # review-ready watcher reads so it never starts a reviewer that races this run.
         caps["scope"] = scope
+    if version:
+        # GRPH-2600. The Fleet page names this version on a run that is draining a
+        # scope without a host row. Only when the caller measured one.
+        text = str(version).strip().replace("\n", "").replace("\r", "")[:64]
+        if text:
+            caps["gbfleet"] = text
     return caps
 
 
@@ -1095,7 +1107,11 @@ def _identify(planner: Graphban, repo: Path, adapter: str = "",
     ids = sorted({i for v in (wave.entitlements if wave else {}).values() for i in v})
     # GRPH-1649: a service says so, with its interval, on the registration the server keeps.
     drain = service_drain(prd)
-    caps = registration_capabilities(drain, scope=run_scope(prd, line, drain_record))
+    # Local import: this function is the only caller that stamps the version, and
+    # the package root does not import `until`.
+    from . import __version__ as fleet_version
+    caps = registration_capabilities(
+        drain, scope=run_scope(prd, line, drain_record), version=fleet_version)
     extra = {"capabilities": caps} if caps else {}
     try:
         try:

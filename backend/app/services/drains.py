@@ -35,7 +35,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app import tagging
 from app.config import settings as app_settings
-from app.models import AttemptTelemetry, Item, Line, Prd, Project
+from app.models import Agent, AttemptTelemetry, Item, Line, Prd, Project
 from app.models.drain import Drain, DrainHost, DrainLease, DrainScope
 from app.services import keys as keys_svc
 from app.services.delegation import LANES, TIERS
@@ -208,7 +208,8 @@ def spend_payload(drain: Drain, keys: dict[str, str], limits: dict,
 
 
 def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
-            limits: dict | None = None, spend: dict[str, dict] | None = None) -> dict:
+            limits: dict | None = None, spend: dict[str, dict] | None = None,
+            unjoined: list | None = None, now: datetime | None = None) -> dict:
     """The record as every surface returns it. `repo: null` is "the project never said",
     and is stated as `repo_known: false` so it cannot read as "no repo restriction"."""
     if keys is None:
@@ -217,6 +218,12 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
         limits = _spend_limits(db, drain.project_id)
     if spend is None:
         spend = _scope_spend(db, [drain])
+    now = now or datetime.now(timezone.utc)
+    hosts = hosts_payload(drain, now=now)
+    # GRPH-2600. Computed with the hosts so a caller that only asked for one drain
+    # (a write's reply) still names a run that is draining a scope without a host row.
+    if unjoined is None:
+        unjoined = _unjoined_by_drain(db, [drain], keys, now=now).get(drain.id, [])
     return {
         "id": drain.id,
         "name": drain.name,
@@ -230,13 +237,19 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
         "allows": list(drain.allows or []),
         "scopes": [scope_payload(s, keys) for s in drain.scopes],
         "spend": spend_payload(drain, keys, limits, spend),
-        "merger": merger_payload(drain),
+        "merger": merger_payload(drain, now=now),
         # GRPH-2411 ("Outposts"): the window a host's cluster lease lasts without renewal,
         # the hosts attached to the drain and the clusters they hold.
         "lease_seconds": lease_seconds_for(drain),
         "lease_seconds_set": drain.lease_seconds,
-        "hosts": hosts_payload(drain),
-        "leases": leases_payload(drain),
+        "hosts": hosts,
+        # GRPH-2600. False is "the live hosts were read and none declares gh". It is a
+        # field of the record: hosts joining or leaving do not move it onto a host row.
+        "capable_merger": _capable_merger(hosts),
+        # Always a list. [] is "looked, and no unjoined run was seen in the lease
+        # window" — a server that predates the field omits it, which is the other answer.
+        "unjoined": unjoined,
+        "leases": leases_payload(drain, now=now),
         # GRPH-2612. Always present. Null on the row is "not measured", which is not
         # "nothing waited" — that reading is a measured summary whose lists are empty.
         "reservation_waits": merge_reservation_waits(drain.reservation_waits),
@@ -258,7 +271,11 @@ def list_drains(db: Session, project_id: str | None) -> list[dict]:
         return []
     limits = _spend_limits(db, project_id)
     spend = _scope_spend(db, rows)
-    return [payload(db, d, keys, limits=limits, spend=spend) for d in rows]
+    now = datetime.now(timezone.utc)
+    # One agent read for every drain on the poll, not one per scope and not one per drain.
+    unjoined = _unjoined_by_drain(db, rows, keys, now=now)
+    return [payload(db, d, keys, limits=limits, spend=spend,
+                    unjoined=unjoined.get(d.id, []), now=now) for d in rows]
 
 
 # ---- settings --------------------------------------------------------------------------------
@@ -741,29 +758,183 @@ def _live(stamp: datetime | None, now: datetime) -> bool:
     return stamp is not None and stamp > now
 
 
+def _record_needs(drain: Drain) -> list[str]:
+    """Capability names a host of this record is called out for lacking.
+
+    The drain's `allows` (what every seat of the record may use), and `gh` when
+    the record merges — the merger lease is granted only to a declaration that
+    lists `gh`. Stored order, then `gh` if it was not already one of them.
+    """
+    needed = [n for n in (drain.allows or []) if isinstance(n, str) and n.strip()]
+    if drain.merge and "gh" not in needed:
+        needed.append("gh")
+    return needed
+
+
+def _capable_merger(hosts: list[dict]) -> bool:
+    """True when some LIVE host's declaration lists `gh`.
+
+    False is the look that found none: no hosts, a dead host that still lists
+    `gh`, and a live host whose capabilities were never measured are the same
+    answer. NULL capabilities are not "has gh" (GRPH-2598).
+    """
+    return any(h.get("live") and h.get("capabilities_known") and "gh" in (h.get("capabilities") or [])
+               for h in hosts)
+
+
+#: What a `--drain` registration puts in `capabilities.scope` (`watcher.DRAIN_RECORD`).
+#: A run that declares it has joined the record. A `{prd}` or `{line}` scope has not.
+_JOINED_SCOPE = "drain"
+
+
+def _scope_on_drain(scope: dict, drain: Drain, keys: dict[str, str]) -> str | None:
+    """The public scope key this registration is draining, when it is one of `drain`'s.
+
+    `line: "*"` is the maintenance-line declaration (`run_scope` with no key). It
+    matches a drain that holds any line, and is reported as `"*"` — that is what
+    the run said, not a guess at which line.
+    """
+    prd = scope.get("prd")
+    line = scope.get("line")
+    prds: list[tuple[str, str]] = []
+    lines: list[tuple[str, str]] = []
+    for row in drain.scopes:
+        stored = row.prd_id or row.line_id or ""
+        public = keys.get(stored, stored)
+        if row.prd_id:
+            prds.append((stored, public))
+        elif row.line_id:
+            lines.append((stored, public))
+    if isinstance(prd, str) and prd.strip():
+        want = prd.strip()
+        for stored, public in prds:
+            if want in (stored, public):
+                return public
+        return None
+    if not isinstance(line, str):
+        return None
+    want = line.strip()
+    if want == "*":
+        return "*" if lines else None
+    if not want:
+        return None
+    for stored, public in lines:
+        if want in (stored, public):
+            return public
+    return None
+
+
+def _gbfleet_version(caps: dict) -> str:
+    """The version the run declared, or `unknown` when it declared none.
+
+    An older binary omits the field. That is not the same as a run that is
+    absent: the row is here, and the version reads `unknown`.
+    """
+    for key in ("gbfleet", "version"):
+        raw = caps.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return "unknown"
+
+
+def _unjoined_by_drain(db: Session, drains: Iterable[Drain], keys: dict[str, str], *,
+                       now: datetime | None = None) -> dict[str, list]:
+    """Runs seen inside each drain's lease window that drain one of its scopes
+    and have no host row on it (GRPH-2600).
+
+    After a `--prd` / `--line` start joins the record that already holds its
+    scope, the only run still draining that scope with no host row is one that
+    never called `drain-host` — an older gbfleet. A registration whose scope
+    names the drain record (`{"drain": ...}`) has joined and is not listed,
+    even before its host row is written. One query for the project, whatever
+    the number of drains or scopes.
+    """
+    drains = list(drains)
+    out: dict[str, list] = {d.id: [] for d in drains}
+    if not drains:
+        return out
+    now = now or datetime.now(timezone.utc)
+    windows = {d.id: timedelta(seconds=lease_seconds_for(d)) for d in drains}
+    cutoff = now - max(windows.values())
+    agents = db.scalars(select(Agent).where(
+        Agent.project_id == drains[0].project_id,
+        Agent.last_seen_at >= cutoff)).all()
+    for agent in agents:
+        seen = _aware(agent.last_seen_at)
+        if seen is None:
+            continue
+        caps = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+        scope = caps.get("scope")
+        if not isinstance(scope, dict) or _JOINED_SCOPE in scope:
+            continue
+        host = caps.get("host")
+        host = host.strip() if isinstance(host, str) else ""
+        version = _gbfleet_version(caps)
+        for drain in drains:
+            if seen + windows[drain.id] <= now:
+                continue
+            if any(row.agent_id == agent.id for row in drain.hosts):
+                continue
+            matched = _scope_on_drain(scope, drain, keys)
+            if matched is None:
+                continue
+            out[drain.id].append({
+                "host": host,
+                "agent_id": agent.id,
+                "version": version,
+                "scope": matched,
+                "seen_at": seen.isoformat(),
+            })
+    for rows in out.values():
+        rows.sort(key=lambda r: (r["host"], r["agent_id"], r["scope"]))
+    return out
+
+
 def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
     """Each host's latest declaration. `live: false` is a host whose declaration is older than
-    the lease window: it has stopped serving, and its leases lapse on the same clock."""
+    the lease window: it has stopped serving, and its leases lapse on the same clock.
+
+    `serves: "all"` is a host that named no scopes: it seats the whole record
+    (GRPH-2594). An empty scope list is that, not "serves nothing".
+    `capabilities` stays `[]` when the column is NULL so a reader of the list
+    still sees a list; `capabilities_known: false` is what says the list was
+    not measured. `missing` is null in that case — unread is not "missing
+    every capability the record needs".
+    """
     now = now or datetime.now(timezone.utc)
     window = timedelta(seconds=lease_seconds_for(drain))
+    merger = merger_payload(drain, now=now)
     held: dict[str, int] = {}
+    leased: dict[str, list[str]] = {}
     for lease in drain.leases:
         if _live(lease.expires_at, now):
             held[lease.agent_id] = held.get(lease.agent_id, 0) + 1
+            leased.setdefault(lease.agent_id, []).append(lease.item_key)
+    needed = _record_needs(drain)
     out = []
     for row in drain.hosts:
         seen = _aware(row.seen_at)
+        scopes = list(row.scopes or [])
+        known = row.capabilities is not None
+        declared = list(row.capabilities or [])
         out.append({
             "host": row.host,
             "host_id": row.host_id,
             "agent_id": row.agent_id,
             "capacity": row.capacity,
             "adapters": list(row.adapters or []),
-            # NULL is not a list this host declared. Report it as none.
-            "capabilities": list(row.capabilities or []),
+            # NULL is not a list this host declared. Report the list as none,
+            # and say so beside it: `capabilities_known` is the third answer.
+            "capabilities": declared,
+            "capabilities_known": known,
+            "missing": None if not known else [n for n in needed if n not in declared],
             "seats": int(row.seats or 0),
-            "scopes": list(row.scopes or []),
+            "scopes": scopes,
+            # Empty or NULL seats the whole record. "all" is that fact, stated.
+            "serves": "all" if not scopes else scopes,
+            "leases": sorted(leased.get(row.agent_id, [])),
             "leased_items": held.get(row.agent_id, 0),
+            "holds_merger": bool(merger["live"] and merger["agent_id"] == row.agent_id),
             "seen_at": seen.isoformat() if seen else None,
             "live": seen is not None and seen + window > now,
         })
