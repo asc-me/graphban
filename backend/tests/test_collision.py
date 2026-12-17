@@ -297,3 +297,255 @@ def test_a_glob_refusal_names_the_holders_glob_and_the_file_it_covers(db, held_t
     assert e.value.detail["areas"] == "backend/alembic/versions/* vs backend/alembic/versions/0190_b.py"
     got = fleet_svc.claim_cluster(db, agent_id=t.agents["other"].id, project_id=t.pid)
     assert "backend/alembic/versions/* vs backend/alembic/versions/0190_b.py" in got["reason"], got["reason"]
+
+
+# ---- GRPH-2609: function-level overlap -------------------------------------------------------
+
+
+_AGENT_N = 98000
+
+
+def _symbol_project(client, auth, db, name):
+    """A fresh project and two unbound workers. The code map is this project's, not core's."""
+    global _AGENT_N
+    from app.models import Agent
+
+    pid = client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
+    agents = []
+    for n in (1, 2):
+        _AGENT_N += 1
+        agent = Agent(id=f"{name}-A{n}", project_id=pid, number=_AGENT_N,
+                      label=f"w{n}", active_role="worker")
+        db.add(agent)
+        agents.append(agent)
+    db.commit()
+    return pid, agents
+
+
+def _place_symbols(db, pid, *, stale=()):
+    """File nodes plus the public names the code map places on them."""
+    nodes = [
+        {"path": "pkg/a.py", "kind": "file"},
+        {"path": "pkg/a.py::foo", "kind": "symbol", "name": "foo"},
+        {"path": "pkg/a.py::bar", "kind": "symbol", "name": "bar"},
+        {"path": "pkg/b.py", "kind": "file"},
+        {"path": "pkg/b.py::only", "kind": "symbol", "name": "only"},
+        {"path": "pkg/c.py", "kind": "file"},
+        {"path": "pkg/c.py::left", "kind": "symbol", "name": "left"},
+        {"path": "pkg/c.py::right", "kind": "symbol", "name": "right"},
+    ]
+    edges = [
+        {"src": "pkg/a.py", "dst": "pkg/a.py::foo", "type": "owns"},
+        {"src": "pkg/a.py", "dst": "pkg/a.py::bar", "type": "owns"},
+        {"src": "pkg/b.py", "dst": "pkg/b.py::only", "type": "owns"},
+        {"src": "pkg/c.py", "dst": "pkg/c.py::left", "type": "owns"},
+        {"src": "pkg/c.py", "dst": "pkg/c.py::right", "type": "owns"},
+    ]
+    code_graph.describe_code(db, project_id=pid, nodes=nodes, edges=edges, prune=False)
+    if stale:
+        # A second call: this session does not autoflush, so `stale=` in the same call as
+        # the insert does not see the new row. The map marks a path stale after it exists.
+        code_graph.describe_code(db, project_id=pid, stale=list(stale))
+
+
+def _next(db, pid, title, areas):
+    return items_svc.create_item(db, title=title, project_id=pid, status="next",
+                                 touchpoints=areas)
+
+
+def _cluster_sets(db, pid):
+    return {frozenset(c["items"]) for c in collision.clusters_for_project(db, pid)}
+
+
+def test_symbol_rules_name_the_same_symbol_and_the_whole_file_and_leave_test_globs():
+    """The string rule, before any graph. A test-folder glob over a named test symbol stays
+    `test-glob`: `::` must not put GRPH-1399 back."""
+    from app.services import clustering
+    from app.services import fleet as fleet_svc
+
+    assert clustering.why_match("pkg/a.py::foo", "pkg/a.py::bar") == ""
+    assert clustering.why_match("pkg/a.py::Foo", "pkg/a.py::foo") == "exact"
+    assert clustering.why_match("pkg/a.py", "pkg/a.py::foo") == "symbol-file"
+    assert clustering.why_match("pkg/a.py::foo", "pkg/a.py/") == "symbol-file"
+    assert clustering.why_match("Makefile::build", "Makefile::clean") == ""
+    assert fleet_svc.areas_collide(["pkg/a.py::foo"], ["pkg/a.py::bar"]) == []
+    assert fleet_svc.areas_collide(["pkg/a.py"], ["pkg/a.py::foo"]) == ["pkg/a.py"]
+    assert clustering.why_match("backend/tests/*", "backend/tests/test_b.py::foo") == "test-glob"
+    assert fleet_svc.areas_collide(
+        ["backend/tests/*"], ["backend/tests/test_b.py::foo"]) == []
+    # A glob is matched against the symbol's file. `*.py` does not fnmatch
+    # `file.py::name`, and that miss used to split a whole-file name from the
+    # function inside it. A pattern that does not name the file still does not.
+    assert clustering.why_match("pkg/*.py", "pkg/a.py::foo") == "glob"
+    assert clustering.why_match("pkg/a.py::foo", "pkg/*.py") == "glob"
+    assert clustering.why_match("pkg/a.*", "pkg/a.py::foo") == "glob"
+    assert clustering.why_match(
+        "backend/app/services/*.py",
+        "backend/app/services/fleet.py::areas_collide") == "glob"
+    assert clustering.why_match("pkg/b*.py", "pkg/a.py::foo") == ""
+    assert clustering.why_match("pkg/*.py", "other/a.py::foo") == ""
+    assert fleet_svc.areas_collide(["pkg/*.py"], ["pkg/a.py::foo"]) == ["pkg/*.py"]
+    assert fleet_svc.areas_collide(["pkg/a.py::foo"], ["pkg/*.py"]) == ["pkg/a.py::foo"]
+    assert fleet_svc.areas_collide(
+        ["backend/app/services/*.py"],
+        ["backend/app/services/fleet.py::areas_collide"],
+    ) == ["backend/app/services/*.py"]
+    assert fleet_svc.areas_collide(["pkg/b*.py"], ["pkg/a.py::foo"]) == []
+    # A filename pattern over a test file still collides. Only the folder glob
+    # (`backend/tests/*`) is the non-colliding test-glob.
+    assert clustering.why_match(
+        "backend/tests/*.py", "backend/tests/test_b.py::foo") == "glob"
+    assert fleet_svc.areas_collide(
+        ["backend/tests/*.py"], ["backend/tests/test_b.py::foo"],
+    ) == ["backend/tests/*.py"]
+
+
+def test_disjoint_symbols_of_one_file_are_different_clusters_and_seat_together(
+        client, auth, db, monkeypatch):
+    """Two items naming different functions of one file are seated at the same time.
+
+    Sabotage of the seating is the unplaced test below: this pair already did not collide
+    before the symbol rule, so dropping the caller leaves this one green.
+    """
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    pid, agents = _symbol_project(client, auth, db, "SymSeat")
+    _place_symbols(db, pid)
+    foo = _next(db, pid, "edit foo", ["pkg/a.py::foo"])
+    bar = _next(db, pid, "edit bar", ["pkg/a.py::bar"])
+    assert _cluster_sets(db, pid) == {frozenset([foo.id]), frozenset([bar.id])}
+
+    first = fleet_svc.claim_cluster(db, agent_id=agents[0].id, project_id=pid)
+    second = fleet_svc.claim_cluster(db, agent_id=agents[1].id, project_id=pid)
+    assert first["claimed"] and second["claimed"], (first, second)
+    assert len(first["items"]) == 1 and len(second["items"]) == 1
+    seated = {first["items"][0]["stored_id"], second["items"][0]["stored_id"]}
+    assert seated == {foo.id, bar.id}
+
+
+def test_the_same_symbol_or_the_whole_file_stays_one_cluster(client, auth, db, monkeypatch):
+    """Same function, case aside, or one side naming the file: one cluster, one seat."""
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    pid, agents = _symbol_project(client, auth, db, "SymSame")
+    _place_symbols(db, pid)
+    left = _next(db, pid, "foo lower", ["pkg/a.py::foo"])
+    right = _next(db, pid, "foo upper", ["pkg/a.py::Foo"])
+    assert _cluster_sets(db, pid) == {frozenset([left.id, right.id])}
+    got = fleet_svc.claim_cluster(db, agent_id=agents[0].id, project_id=pid)
+    assert {i["stored_id"] for i in got["items"]} == {left.id, right.id}
+
+    pid2, agents2 = _symbol_project(client, auth, db, "SymFile")
+    _place_symbols(db, pid2)
+    whole = _next(db, pid2, "the file", ["pkg/a.py"])
+    symbol = _next(db, pid2, "one function", ["pkg/a.py::foo"])
+    assert _cluster_sets(db, pid2) == {frozenset([whole.id, symbol.id])}
+    got = fleet_svc.claim_cluster(db, agent_id=agents2[0].id, project_id=pid2)
+    assert {i["stored_id"] for i in got["items"]} == {whole.id, symbol.id}
+
+
+def test_a_glob_covering_a_file_stays_one_cluster_with_a_symbol_in_it(
+        client, auth, db, monkeypatch):
+    """`pkg/*.py` names the file `pkg/a.py::foo` lives in, so they are one cluster.
+
+    A symbol in a file the glob does not match stays out. Sabotage: compare the
+    glob to the raw `file::name` again (drop the file-part branch in `why_match`).
+    This cluster splits. The disjoint-symbols test stays green.
+    """
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    pid, agents = _symbol_project(client, auth, db, "SymGlob")
+    _place_symbols(db, pid)
+    wide = _next(db, pid, "every module", ["pkg/*.py"])
+    foo = _next(db, pid, "one function", ["pkg/a.py::foo"])
+    only = _next(db, pid, "the other file", ["pkg/b.py::only"])
+    outside = _next(db, pid, "another tree", ["web/App.tsx::View"])
+    assert _cluster_sets(db, pid) == {
+        frozenset([wide.id, foo.id, only.id]),
+        frozenset([outside.id]),
+    }
+    got = fleet_svc.claim_cluster(db, agent_id=agents[0].id, project_id=pid)
+    assert {i["stored_id"] for i in got["items"]} == {wide.id, foo.id, only.id}
+
+    pid2, _agents2 = _symbol_project(client, auth, db, "SymGlobMiss")
+    _place_symbols(db, pid2)
+    narrow = _next(db, pid2, "only b", ["pkg/b*.py"])
+    other = _next(db, pid2, "function a", ["pkg/a.py::foo"])
+    assert _cluster_sets(db, pid2) == {frozenset([narrow.id]), frozenset([other.id])}
+
+
+def test_an_unplaced_symbol_reserves_the_file_and_only_that_file(client, auth, db, monkeypatch):
+    """A name the map cannot place collides like the whole file.
+
+    The pair that proves placement is an unplaced symbol against a *different* placed
+    symbol of the same file. Unplaced against the bare file already collides by
+    `symbol-file` with no rewrite, so that pair does not prove the caller.
+
+    Sabotage: skip `resolve_symbol_areas` inside `touch_areas`. This test's unplaced-vs-foo
+    pair becomes two clusters and both agents seat. The disjoint-symbols test above stays
+    green — that is the hole of testing only the string rule.
+    """
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    pid, agents = _symbol_project(client, auth, db, "SymMiss")
+    _place_symbols(db, pid)
+    missing = _next(db, pid, "not in the map", ["pkg/a.py::missing"])
+    placed = _next(db, pid, "a placed neighbour", ["pkg/a.py::foo"])
+    areas, _src = collision.touch_areas(db, missing, pid)
+    assert areas == ["pkg/a.py"]
+    assert _cluster_sets(db, pid) == {frozenset([missing.id, placed.id])}
+    got = fleet_svc.claim_cluster(db, agent_id=agents[0].id, project_id=pid)
+    assert {i["stored_id"] for i in got["items"]} == {missing.id, placed.id}
+
+    # A fallback on a.py does not chain a second file's disjoint symbols into the cluster.
+    other_a = _next(db, pid, "missing plus left", ["pkg/a.py::missing", "pkg/c.py::left"])
+    other_b = _next(db, pid, "only plus right", ["pkg/b.py::only", "pkg/c.py::right"])
+    # `missing` and `placed` are claimed, so they are out of the claimable pool only while
+    # the lease holds. Partition the four by the service the divvy uses, over the items
+    # still next: the two new ones.
+    assert _cluster_sets(db, pid) == {
+        frozenset([other_a.id]), frozenset([other_b.id]),
+    }
+
+    # A fresh file the map parsed into no names places nothing: every symbol is the file.
+    bare = client.post("/api/projects", json={"name": "SymEmptyFile"}, headers=auth).json()["id"]
+    code_graph.describe_code(db, project_id=bare, prune=False, nodes=[
+        {"path": "pkg/a.py", "kind": "file"},
+        {"path": "pkg/b.py", "kind": "file"},
+        {"path": "pkg/b.py::only", "kind": "symbol", "name": "only"},
+    ], edges=[{"src": "pkg/b.py", "dst": "pkg/b.py::only", "type": "owns"}])
+    a_foo = _next(db, bare, "unparsed foo", ["pkg/a.py::foo"])
+    a_bar = _next(db, bare, "unparsed bar", ["pkg/a.py::bar"])
+    b_only = _next(db, bare, "parsed only", ["pkg/b.py::only"])
+    assert _cluster_sets(db, bare) == {
+        frozenset([a_foo.id, a_bar.id]), frozenset([b_only.id]),
+    }
+
+    # A stale file places nothing, even while a fresh symbol node is still on the graph.
+    stale_pid, _stale_agents = _symbol_project(client, auth, db, "SymStale")
+    _place_symbols(db, stale_pid, stale=["pkg/a.py"])
+    s_foo = _next(db, stale_pid, "stale foo", ["pkg/a.py::foo"])
+    s_bar = _next(db, stale_pid, "stale bar", ["pkg/a.py::bar"])
+    assert collision.touch_areas(db, s_foo, stale_pid)[0] == ["pkg/a.py"]
+    assert _cluster_sets(db, stale_pid) == {frozenset([s_foo.id, s_bar.id])}
+
+    # No graph at all: every symbol is unplaced. Unknown must not read as no collision.
+    none_pid, _none_agents = _symbol_project(client, auth, db, "SymNone")
+    n_foo = _next(db, none_pid, "no map foo", ["pkg/a.py::foo"])
+    n_bar = _next(db, none_pid, "no map bar", ["pkg/a.py::bar"])
+    n_other = _next(db, none_pid, "no map other file", ["pkg/b.py::only"])
+    assert _cluster_sets(db, none_pid) == {
+        frozenset([n_foo.id, n_bar.id]), frozenset([n_other.id]),
+    }
+
+
+def test_a_symbol_touchpoint_warns_as_its_file():
+    """The warning compares file paths. `path::name` is asked as `path`."""
+    from app.routers.items import _warning_areas
+
+    assert _warning_areas(["pkg/a.py::foo", "pkg/b.py", "web/src/*", "pkg/a.py::foo::bar"]) == [
+        "pkg/a.py", "pkg/b.py", "web/src/*", "pkg/a.py::foo::bar"]

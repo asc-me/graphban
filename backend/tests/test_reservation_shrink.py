@@ -126,10 +126,11 @@ def test_unknown_lines_keep_the_whole_file_and_a_placed_symbol_narrows_only_when
     """
     spans = {"pkg/a.py": [{"name": "foo", "start": 1, "end": 20}]}
     inside = {"pkg/a.py": [[3, 5]]}
-    assert fleet_svc.kept_areas(["pkg/a.py"], ["pkg/a.py"], inside, spans) == ["pkg/a.py"]
-    narrowed = fleet_svc.kept_areas(
-        ["pkg/a.py"], ["pkg/a.py"], inside, spans, holds=lambda _s, _a: True)
-    assert narrowed == ["pkg/a.py::foo"]
+    # `symbol-file` (GRPH-2609) makes the symbol collide with the file, so a placed
+    # hunk narrows. A hold that does not collide would free the file, so the file stays.
+    assert fleet_svc.kept_areas(["pkg/a.py"], ["pkg/a.py"], inside, spans) == ["pkg/a.py::foo"]
+    assert fleet_svc.kept_areas(
+        ["pkg/a.py"], ["pkg/a.py"], inside, spans, holds=lambda _s, _a: False) == ["pkg/a.py"]
     outside = {"pkg/a.py": [[100, 100]]}
     assert fleet_svc.kept_areas(
         ["pkg/a.py"], ["pkg/a.py"], outside, spans, holds=lambda _s, _a: True) == ["pkg/a.py"]
