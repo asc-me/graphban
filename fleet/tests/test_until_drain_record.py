@@ -156,8 +156,15 @@ class Board:
         return {"granted": True, "held_by": [], "lapsed": [], "items": items}
 
     def declare(self, body: dict) -> dict:
-        """`declare_host`: renew what is kept, give back this agent's other leases."""
+        """`declare_host`: renew what is kept, give back this agent's other leases.
+
+        `renew_leases: false` is the capability stamp (GRPH-2598). It records the
+        post and does not give cluster leases back — an empty `keep` on that post
+        is not "this agent holds nothing".
+        """
         self.host_posts.append(body)
+        if body.get("renew_leases") is False:
+            return {"lease_seconds": 150, "renewed": [], "released": [], "lost": []}
         agent = body.get("agent_id")
         kept = {r["item"] for r in body.get("keep") or []}
         released = [i for i, a in self.leases.items() if a == agent and i not in kept]

@@ -189,6 +189,11 @@ class DrainHost(Base):
     # GRPH-2594. Public scope keys this host may seat. Empty or NULL seats the whole record.
     # Replaced on every declaration, so a host that stops naming a limit seats everything again.
     scopes: Mapped[list] = mapped_column(JSON, nullable=True, default=list)
+    # GRPH-2598. What this declaration measured: usable adapter names plus "gh"
+    # and/or "push". NULL is not a list — a row from before the column, or a post
+    # that omitted the field — and the merger lease reads it as lacking gh. An
+    # empty list is a declaration that measured none. Unread is not "has gh".
+    capabilities: Mapped[list | None] = mapped_column(JSON, nullable=True, default=None)
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 

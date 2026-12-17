@@ -49,6 +49,8 @@ weights:
 - `tests/test_reservation_shrink.py`: 3.567/4.640/4.282s on the same passes, scaled to
   2.796/3.520/2.763, median 2.80. The two together were the 26th and 27th files with no
   weight, two past the budget of 25.
+- `tests/test_drains_merger_gh.py`: 3.393/3.451/3.498s (median 3.451), the 34 at 1.76x, so
+  3.451/1.76 = 1.96. Adding the file put the unweighted count at 26, one past the budget.
 
 On 2026-12-17 the 26 files that still had no weight were put on that same scale,
 not appended raw. One serial Postgres session held those 26 plus 34 reference
