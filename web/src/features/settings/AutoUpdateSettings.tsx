@@ -219,8 +219,10 @@ function hostClock(iso: string, tz: string, fallback = "UTC"): string {
   }
 }
 
-export function AutoUpdateSettings({ progressError = "", progress = null, via }: {
+export function AutoUpdateSettings({ progressError = "", progress = null, via, channel }: {
   progressError?: string; progress?: UpdateProgress | null; via?: string;
+  /** The box's channel, once a check has said. Omit the line when no check has completed. */
+  channel?: "stable" | "beta" | "unknown";
 }) {
   const { data, isPending, isError } = useAutoUpdate();
   const save = useUpdateAutoUpdate();
@@ -264,6 +266,15 @@ export function AutoUpdateSettings({ progressError = "", progress = null, via }:
   return (
     <div className="mt-4 rounded-[13px] border border-line-2 bg-surface-2 p-4">
       <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">Auto-update</div>
+      {channel === "stable" || channel === "beta" ? (
+        <p className="mb-2 text-[13px] text-fg-2" data-testid="auto-channel">
+          Nightly check and install follow the {channel === "beta" ? "Beta" : "Stable"} channel.
+        </p>
+      ) : channel === "unknown" ? (
+        <p className="mb-2 text-[13px] text-fg-2" data-testid="auto-channel">
+          The check did not say which channel nightly check and install follow.
+        </p>
+      ) : null}
       {installing && progress ? (
         <div role="status" className="mb-3 rounded-md border border-accent p-3">
           <div className="flex items-center justify-between text-[13px] font-semibold text-fg">
