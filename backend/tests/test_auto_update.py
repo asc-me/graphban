@@ -64,6 +64,44 @@ def run(db, spy, now, **kw):
 
 # ── defaults ──
 
+def test_a_box_with_no_channel_row_reads_stable(db):
+    assert db.get(AutoUpdateConfig, au.SINGLETON_ID) is None
+    assert au.box_channel(db) == "stable"
+    assert db.get(AutoUpdateConfig, au.SINGLETON_ID) is None
+
+
+def test_set_channel_refuses_anything_but_stable_or_beta(db):
+    with pytest.raises(ValueError):
+        au.set_channel(db, "nightly")
+    assert db.get(AutoUpdateConfig, au.SINGLETON_ID) is None
+
+
+def test_the_nightly_pass_follows_the_box_channel(box, monkeypatch):
+    """Sabotage: leave apply_fn as instance_update.apply with no channel. The check
+    still asks Beta and the install then confirms the cut on Stable."""
+    from app.services import instance_update as iu
+
+    au.set_channel(box, "beta")
+    seen = {}
+
+    def fake_check(**kw):
+        seen["check"] = kw
+        return {"state": "available", "latest": {"tag": "2026.12.50"}}
+
+    def fake_apply(tag, **kw):
+        seen["apply"] = (tag, kw)
+        return {"ok": True}
+
+    monkeypatch.setattr(iu, "check_cached", fake_check)
+    monkeypatch.setattr(iu, "apply", fake_apply)
+    got = au.tick(box, now=IN_WINDOW, hosted=False, can_apply=True,
+                  progress_fn=lambda: {"state": "idle"})
+    assert got["checked"] is True
+    assert seen["check"]["channel"] == "beta"
+    assert seen["check"]["cuts"] is True
+    assert seen["apply"] == ("2026.12.50", {"channel": "beta"})
+
+
 def test_defaults_are_disabled_nightly_utc(db):
     c = au.get_config(db)
     assert c.enabled is False and c.timezone == "UTC"

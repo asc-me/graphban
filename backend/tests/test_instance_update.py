@@ -6,11 +6,19 @@ from app.services import instance_update as svc
 _real_fetch_tag = svc.fetch_tag  # before the autouse fixture swaps it out
 
 
+_real_fetch_release_list = svc.fetch_release_list
+
+
 @pytest.fixture(autouse=True)
 def _offline_tag_feed(monkeypatch):
-    """REST tests look up fetch_tag at call time. Do not hit GitHub."""
+    """REST tests look up fetch_tag and the releases list at call time. Do not hit GitHub.
+
+    The Updates check asks for the newest cut on each channel. A list that was not
+    stubbed would open a socket, and on a Beta box an unread list must stay unread.
+    """
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
-    svc._cache.update(at=0.0, payload=None)
+    monkeypatch.setattr(svc, "fetch_release_list", lambda: None)
+    svc._cache.update(at=0.0, payload=None, channel="", cuts=False)
     svc.reset_github_state()
 
 
@@ -1062,3 +1070,163 @@ def test_a_feed_that_cannot_be_asked_is_not_nothing_to_install(monkeypatch):
     got = svc.apply("2026.11.28", native_start=lambda tag, asset: {"ok": True})
     assert got["ok"] is False and got["status"] == 503
     assert "could not confirm" in got["error"]
+
+
+# --- GRPH-2624: the box's Stable / Beta choice -----------------------------------------
+
+def _cut(tag, channel="stable"):
+    return {"tag": tag, "url": f"https://example/{tag}", "channel": channel,
+            "notes_body": "", "asset": ""}
+
+
+def test_unset_channel_is_stable_and_offers_the_same_cut():
+    feed = _cut("2026.10.1")
+    run = {"version": "2026.09.1", "git_sha": "d596e57"}
+    today = svc.check(fetch=lambda: feed, run=run, hosted=False)
+    unset = svc.check(fetch=lambda: feed, run=run, hosted=False, channel=None)
+    assert unset["channel"] == "stable"
+    assert unset["state"] == "available"
+    assert unset["latest"]["tag"] == today["latest"]["tag"] == "2026.10.1"
+    assert unset["hold"] == ""
+
+
+def test_beta_offers_the_newer_prerelease():
+    stable = _cut("2026.12.49", "stable")
+    beta = _cut("2026.12.50", "beta")
+    got = svc.check(
+        fetch=lambda: stable,
+        fetch_releases=lambda: [beta, stable],
+        run={"version": "2026.12.49", "git_sha": "abc"},
+        hosted=False,
+        channel="beta",
+    )
+    assert got["state"] == "available"
+    assert got["channel"] == "beta"
+    assert got["latest"]["tag"] == "2026.12.50"
+    assert got["cuts"]["stable"]["tag"] == "2026.12.49"
+    assert got["cuts"]["beta"]["tag"] == "2026.12.50"
+    assert got["cuts_state"] == {"stable": "present", "beta": "present"}
+
+
+def test_stable_does_not_offer_an_older_cut_and_names_the_next_one():
+    """Sabotage: drop the `order is False and chosen == stable` arm in check(). This
+    offers 2026.12.49, which is older than the version already running."""
+    got = svc.check(
+        fetch=lambda: _cut("2026.12.49", "stable"),
+        fetch_releases=lambda: [_cut("2026.12.50", "beta")],
+        run={"version": "2026.12.50", "git_sha": "abc"},
+        hosted=False,
+        channel="stable",
+    )
+    assert got["state"] == "current"
+    assert got["latest"] is None
+    assert got["hold"] == "next_stable"
+    assert got["note"] == (
+        "This box stays on 2026.12.50 and will take the next Stable release newer than it.")
+    assert got["cuts"]["stable"]["tag"] == "2026.12.49"
+    assert got["cuts"]["beta"]["tag"] == "2026.12.50"
+
+
+def test_beta_does_not_offer_stable_when_the_list_was_not_read():
+    got = svc.check(
+        fetch=lambda: _cut("2026.12.60", "stable"),
+        fetch_releases=lambda: None,
+        run={"version": "2026.12.50", "git_sha": "abc"},
+        channel="beta",
+        hosted=False,
+    )
+    assert got["state"] == "unknown"
+    assert got["latest"] is None
+    assert got["channel"] == "beta"
+    assert "not current" in got["feed_error"]
+    assert got["cuts_state"]["beta"] == "unknown"
+
+
+def test_a_release_without_a_channel_is_not_shown_as_the_newest_stable():
+    got = svc.check(
+        fetch=lambda: {"tag": "2026.10.1", "url": "https://example/x"},
+        run={"version": "2026.09.1", "git_sha": "d"},
+        channel="stable",
+        fetch_releases=lambda: [],
+    )
+    assert got["state"] == "available"
+    assert got["latest"]["tag"] == "2026.10.1"
+    assert got["cuts"]["stable"] is None
+    assert got["cuts_state"]["stable"] == "unknown"
+    assert got["cuts_state"]["beta"] == "none"
+
+
+def test_an_empty_release_list_is_no_beta_cut(monkeypatch):
+    """[] was read. None was not. The real fetch must keep that split."""
+    monkeypatch.setattr(svc, "fetch_release_list", _real_fetch_release_list)
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return []
+
+    monkeypatch.setattr(svc.httpx, "get", lambda *a, **k: _Resp())
+    assert svc.fetch_release_list() == []
+
+
+def test_rest_box_with_no_channel_reads_stable_and_offers_todays_cut(client, auth, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_latest", lambda: _cut("2026.10.1"))
+    monkeypatch.setattr(svc, "fetch_release_list", lambda: [])
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)
+    monkeypatch.setattr(svc, "running", lambda: {"version": "2026.09.1", "git_sha": "d596e57"})
+    body = client.get("/api/platform/update-check", headers=auth).json()
+    assert body["channel"] == "stable"
+    assert body["state"] == "available"
+    assert body["latest"]["tag"] == "2026.10.1"
+
+
+def test_THE_CALL_rest_beta_offers_the_prerelease_not_the_stable_feed(client, auth, monkeypatch):
+    """The page consumes this JSON. Sabotage: drop `channel=` from update_check and the
+    box set to Beta is offered 2026.12.49, the stable feed, instead of the pre-release."""
+    monkeypatch.setattr(svc, "fetch_latest", lambda: _cut("2026.12.49", "stable"))
+    monkeypatch.setattr(svc, "fetch_release_list", lambda: [_cut("2026.12.50", "beta")])
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)
+    monkeypatch.setattr(svc, "running", lambda: {"version": "2026.12.49", "git_sha": "abc"})
+    saved = client.patch("/api/platform/update-channel", headers=auth, json={"channel": "beta"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["channel"] == "beta"
+    body = client.get("/api/platform/update-check?refresh=true", headers=auth).json()
+    assert body["channel"] == "beta"
+    assert body["state"] == "available"
+    assert body["latest"]["tag"] == "2026.12.50"
+    assert body["cuts"]["stable"]["tag"] == "2026.12.49"
+    assert body["cuts"]["beta"]["tag"] == "2026.12.50"
+    assert body["running"]["channel"] == "stable"
+
+
+def test_rest_switching_to_stable_never_offers_the_older_cut(client, auth, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_latest", lambda: _cut("2026.12.49", "stable"))
+    monkeypatch.setattr(svc, "fetch_release_list", lambda: [_cut("2026.12.50", "beta")])
+    monkeypatch.setattr(svc, "running", lambda: {"version": "2026.12.50", "git_sha": "abc"})
+    assert client.patch("/api/platform/update-channel", headers=auth,
+                        json={"channel": "beta"}).status_code == 200
+    assert client.patch("/api/platform/update-channel", headers=auth,
+                        json={"channel": "stable"}).status_code == 200
+    body = client.get("/api/platform/update-check?refresh=true", headers=auth).json()
+    assert body["channel"] == "stable"
+    assert body["state"] == "current"
+    assert body["latest"] is None
+    assert body["hold"] == "next_stable"
+    assert "next Stable release newer" in body["note"]
+    assert body["cuts"]["stable"]["tag"] == "2026.12.49"
+
+
+def test_rest_beta_unread_list_is_unknown_not_the_stable_cut(client, auth, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_latest", lambda: _cut("2026.12.60", "stable"))
+    monkeypatch.setattr(svc, "fetch_release_list", lambda: None)
+    monkeypatch.setattr(svc, "running", lambda: {"version": "2026.12.50", "git_sha": "abc"})
+    client.patch("/api/platform/update-channel", headers=auth, json={"channel": "beta"})
+    body = client.get("/api/platform/update-check?refresh=true", headers=auth).json()
+    assert body["state"] == "unknown"
+    assert body["latest"] is None
+
+
+def test_rest_rejects_a_channel_that_is_not_stable_or_beta(client, auth):
+    r = client.patch("/api/platform/update-channel", headers=auth, json={"channel": "nightly"})
+    assert r.status_code == 422
