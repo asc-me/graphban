@@ -73,3 +73,37 @@ def test_a_stored_beta_choice_is_what_the_three_surfaces_publish(client, auth):
     assert client.get("/health").json()["release_channel"] == "beta"
     assert _mcp(client, key, "get_context", {})["release_channel"] == "beta"
     assert _initialize(client, key)["serverInfo"]["release_channel"] == "beta"
+
+
+def test_a_hosted_box_refuses_a_channel_change(client, auth, monkeypatch):
+    """GRPH-2638: the operator updates a hosted box, so no tenant flips every user to Beta.
+
+    Sabotage: drop the hosted check and the platform admin's PATCH stores Beta.
+    """
+    from app.config import settings
+    from app.services import quotas
+
+    monkeypatch.setattr(settings, "hosted_mode", True)
+    # Even a platform admin: the channel is the deploy's, not a Settings choice.
+    monkeypatch.setattr(quotas, "is_platform_admin", lambda user: True)
+    r = client.patch("/api/platform/update-channel", headers=auth, json={"channel": "beta"})
+    assert r.status_code == 403, r.text
+    assert box_channel() == CHANNEL_STABLE
+    assert client.get("/health").json()["release_channel"] == "stable"
+
+
+def test_a_self_host_member_who_is_not_box_admin_cannot_change_the_channel(client, auth):
+    """Any user may sign up on a self-host; the channel is the box admin's choice."""
+    r = client.post("/api/auth/register", json={
+        "name": "Member", "email": "member@example.com", "handle": "member",
+        "password": "s3cure-pass", "accept_license": True})
+    assert r.status_code == 201, r.text
+    token = client.post("/api/auth/login", json={
+        "email": "member@example.com", "password": "s3cure-pass"}).json()["access_token"]
+    member = {"Authorization": f"Bearer {token}"}
+    r = client.patch("/api/platform/update-channel", headers=member, json={"channel": "beta"})
+    assert r.status_code == 403, r.text
+    assert box_channel() == CHANNEL_STABLE
+    # The operator still can.
+    ok = client.patch("/api/platform/update-channel", headers=auth, json={"channel": "beta"})
+    assert ok.status_code == 200, ok.text

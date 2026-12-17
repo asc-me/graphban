@@ -133,12 +133,22 @@ class UpdateChannelIn(BaseModel):
 
 @router.patch("/update-channel")
 def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
-                         _: User = Depends(get_current_user)):
+                         user: User = Depends(get_current_user)):
     """Store this box's release channel (GRPH-2624). Stable is the default.
 
     Check and Install, including the nightly auto-install, follow it. A box with
     no row yet reads as Stable until this is called.
+
+    The channel is instance-wide — `/health`, `get_context` and `initialize` publish
+    it and fleet and the CLI install from it — so it is the box's choice, not a
+    member's (GRPH-2638). Hosted 403, like update-apply: the operator updates a
+    hosted box. Self-host 403 unless the caller is a box admin.
     """
+    from app.services import code_sync
+    if settings.hosted_mode:
+        raise HTTPException(403, "hosted instances are updated by the operator")
+    if not code_sync.is_box_admin(db, user):
+        raise HTTPException(403, "only a box admin can change the release channel")
     try:
         channel = auto_update_svc.set_channel(db, body.channel)
     except ValueError as e:
