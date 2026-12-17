@@ -29,6 +29,12 @@ fails — a renumbered migration whose body is unchanged, plus an edit to a
 declared non-migration touchpoint, is marked ``migration-renumbered`` and
 merged. ``_merge`` only calls ``renumber_only`` after ``paths_unchanged`` has
 already failed on the whole list, so this check is the only guard.
+
+Sabotage: return ``_update_branch(...)`` at ``status == "BEHIND"`` before
+``_renumber_before_merge`` and
+``test_a_behind_second_migration_is_renumbered_before_the_rebase`` fails —
+``pr update-branch`` runs while the branch still has ``0002_second.py``, and
+the rebased tree never becomes ``0003_second.py``.
 """
 from __future__ import annotations
 
@@ -630,3 +636,78 @@ def test_a_renumber_that_edits_a_non_migration_touchpoint_is_not_a_renumber(tmp_
     assert "migration-renumbered" not in got.checked
     assert "moved after sign-off" in got.reason
     assert "pr merge" not in forge.verbs()
+
+
+class _BehindSecond(_Forge):
+    """BEHIND, and ``pr update-branch --rebase`` really rebases onto ``origin/main``.
+
+    GitHub's update rebases the remote tip. The local branch can still name the
+    commit the rewrite was made from, so this fetches that tip first. Called
+    before the renumber, the rebase keeps ``0002_second.py``.
+    """
+
+    def __init__(self, repo: Path, **kw):
+        super().__init__(status="BEHIND", **kw)
+        self.repo = repo
+        self.rewritten_before_rebase = False
+
+    def __call__(self, argv, **kw):
+        if " ".join(argv[1:3]) == "pr update-branch":
+            self.calls.append(argv)
+            sha = _remote_sha(self.repo)
+            text = _show(self.repo, sha, f"{_V}/0003_second.py")
+            self.rewritten_before_rebase = bool(
+                text is not None and 'revision = "0003"' in text
+                and 'down_revision = "0002"' in text
+                and _show(self.repo, sha, f"{_V}/0002_second.py") is None)
+            _git(self.repo, "fetch", "-q", "origin", "gb/w-1")
+            _git(self.repo, "checkout", "-q", "gb/w-1")
+            _git(self.repo, "reset", "--hard", "-q", "origin/gb/w-1")
+            _git(self.repo, "rebase", "-q", "origin/main")
+            _git(self.repo, "push", "-q", "--force-with-lease", "origin", "HEAD:gb/w-1")
+            self.pr["mergeStateStatus"] = "CLEAN"
+            self.pr["headRefOid"] = _remote_sha(self.repo)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return super().__call__(argv, **kw)
+
+
+def test_a_behind_second_migration_is_renumbered_before_the_rebase(tmp_path, monkeypatch):
+    """A second migration PR that GitHub reports BEHIND is rewritten, then rebased.
+
+    The acceptance tests force ``status=CLEAN``, so they never take the early
+    return at ``if status == "BEHIND": return _update_branch(...)``. That return
+    rebases ``0002_second.py`` onto a base that already has ``0002_first.py``.
+    Both files declare revision 0002. Alembic refuses ``head``, CI goes red, and
+    the red check returns before the rewrite.
+
+    The rewrite is pushed first. ``pr update-branch`` then rebases that commit,
+    so the head CI attests contains ``0002_first.py`` and ``0003_second.py``
+    with ``down_revision`` 0002. Update-branch is not the first mutation: when
+    it runs, the remote already has ``0003_second.py``.
+
+    Sabotage: restore the early return ahead of ``_renumber_before_merge``.
+    ``rewritten_before_rebase`` is false, the branch still has ``0002_second.py``,
+    and ``migration-renumbered`` is not checked.
+    """
+    repo, reviewed = _second_pr(tmp_path)
+    forge = _BehindSecond(repo, draft=False, head=reviewed, files=[f"{_V}/0002_second.py"])
+    _wire(monkeypatch, forge)
+
+    got = _merge(repo, forge, reviewed, green={reviewed}, paths=_PATHS)
+
+    assert forge.rewritten_before_rebase
+    assert "pr update-branch" in forge.verbs()
+    assert forge.verbs().index("pr update-branch") > forge.verbs().index("pr view")
+    assert "pr merge" not in forge.verbs()
+    assert got.pending and not got.ok
+    assert "migration-renumbered" in got.checked
+    assert "rebased" in got.checked
+    assert got.checked[-1] == "rebased"
+    sha = _remote_sha(repo)
+    text = _show(repo, sha, f"{_V}/0003_second.py")
+    assert text is not None and 'revision = "0003"' in text
+    assert 'down_revision = "0002"' in text
+    assert _show(repo, sha, f"{_V}/0002_second.py") is None
+    first = _show(repo, sha, f"{_V}/0002_first.py")
+    assert first is not None and 'revision = "0002"' in first
+    assert propose_mod.merged_alembic_heads(repo, "origin/main", sha) == ["0003"]

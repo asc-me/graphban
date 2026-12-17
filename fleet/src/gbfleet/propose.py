@@ -1648,6 +1648,27 @@ def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: 
                          "to attest the new head before merging")
 
 
+def _pushed_head(repo: Path, branch: str) -> str:
+    """Remote tip of `branch` after a renumber push, or "" when git cannot say.
+
+    The push updates the remote ref. The local branch can still name the commit the
+    rewrite was made on, and a rebase-conflict listing has to read the commit CI will
+    see, which is the one that was pushed.
+    """
+    if not branch or not Path(repo).is_dir():
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if done.returncode != 0:
+        return ""
+    parts = (done.stdout or "").split()
+    return parts[0] if parts else ""
+
+
 def _renumber_before_merge(repo: Path, item_id: str, selector: str, url: str, pr: dict,
                            head: str, checked: list[str], branch: str) -> Merged | None:
     """Rewrite a stale migration chain onto the base head, or None to keep going (GRPH-2608).
@@ -2198,8 +2219,34 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     status = str(pr.get("mergeStateStatus") or "").upper()
     base_ref = str(pr.get("baseRefName") or "").strip()
     if status == "BEHIND":
-        return _update_branch(repo, item_id, selector, url, base_ref, head, checked,
-                              method=method)
+        # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
+        # `pr update-branch`. Rebasing first replays the branch's file beside the
+        # base's, both declaring the same revision. Alembic refuses `head`, CI
+        # goes red, and the red check above returns before the rewrite. A refusal
+        # or a push that did not land is returned as itself: rebasing that tree
+        # does not fix it. A pushed rewrite is then rebased in this same pass.
+        # Waiting for CI on the rewrite alone would attest a head whose
+        # down_revision is not in the branch; the rebased head is the one that
+        # contains both the base migration and the rewritten chain.
+        renumbered = _renumber_before_merge(
+            repo, item_id, selector, url, pr, head, checked, branch)
+        if renumbered is not None and not (
+                renumbered.pending and "migration-renumbered" in renumbered.checked):
+            return renumbered
+        rebase_head = head
+        rebase_checked = checked
+        if renumbered is not None:
+            rebase_checked = list(renumbered.checked)
+            tip = _pushed_head(repo, str(pr.get("headRefName") or branch or "").strip())
+            if tip:
+                rebase_head = tip
+        got = _update_branch(repo, item_id, selector, url, base_ref, rebase_head,
+                             rebase_checked, method=method)
+        if renumbered is not None and got.pending:
+            got = replace(
+                got, reason="migration renumbered onto the base head and the PR was "
+                            "rebased; waiting for CI to attest the new head before merging")
+        return got
     if mergeable == "CONFLICTING" or status == "DIRTY":
         files = rebase_conflicts(repo, f"origin/{base_ref}" if base_ref else "origin/HEAD", head)
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
