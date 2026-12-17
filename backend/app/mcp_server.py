@@ -3230,8 +3230,9 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
     deliberately does not reveal which project an off-scope item belongs to.
 
     `key` and `tool` let a live project link admit a read (`get_item_details`,
-    `related_work`). A write tool on that link raises naming the link and the
-    tool. No row keeps today's sentence.
+    `related_work`) or an `update_item`. The field check for that update is
+    `linked_item_write`, called by the handler: admitting the row here is not
+    admitting every field. No row keeps today's sentence.
     """
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
@@ -3241,6 +3242,8 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
     if key is not None and tool:
         reached = authz.through_link(db, key, tool, item.project_id)
         if reached == "read" and tool in authz.LINKED_READ_TOOLS:
+            return item
+        if reached == "edit" and tool == "update_item":
             return item
     raise authz.Forbidden(f"item {item_id!r} is outside this key's project scope")
 
@@ -3759,8 +3762,23 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 )
         return out
     if name == "update_item":
+        # GRPH-2578. A live link admits the row; the field check is here, before
+        # any write, and a refused call leaves the row as it was. Stripping the
+        # args is the second half: the rest of this handler must not see a
+        # status, a title, or any other field the link does not allow.
+        _link_item = _scoped_item(db, args["id"], allowed, key=key, tool="update_item")
+        _withdrawing = False
+        if key.project_id and _link_item.project_id != key.project_id:
+            _link_mode = authz.linked_item_write(key, _link_item, args)
+            _withdrawing = _link_mode == "withdraw"
+            _keep = {"id", "agent_id", "evidence"}
+            if _link_mode in ("text", "withdraw"):
+                _keep |= {"description", "touchpoints", "touchpoints_remove"}
+            for _k in list(args):
+                if _k not in _keep:
+                    args.pop(_k, None)
         projects_svc.refuse_if_archived(  # GRPH-1955
-            db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item").project_id,
+            db, _link_item.project_id,
             "update_item")
         if args.get("resolution") is not None:
             return _resolve_item_call(db, args, key, allowed, defer)
@@ -3828,6 +3846,26 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         )
         if item is None:
             raise errors.NotFound(f"item not found: {args['id']}")
+        if _withdrawing:
+            # After the text write, so a description sent with the withdrawal is
+            # stored. The tag is the take-back; status stays whatever it was. The
+            # audit is this boundary's, on both ledgers, and only when the tag is
+            # new — a second withdraw is the same act and writes nothing.
+            changed = items_svc.withdraw_filed_item(db, item)
+            if changed:
+                stored_id = item.id
+                meta = {
+                    "from_project_id": item.filed_from_project_id,
+                    "to_project_id": item.project_id,
+                    "agent_id": item.filed_by_agent_id,
+                    "waiting_item_id": item.filed_waiting_item_id,
+                }
+                for project_id in (item.filed_from_project_id, item.project_id):
+                    events_svc.record_key(
+                        db, key, action="withdraw_through_link", target_type="item",
+                        target_id=stored_id, project_id=project_id, meta=meta,
+                    )
+                item = db.get(Item, stored_id) or item
         out = _item_dict(item)
         removed_now: list[str] = []
         rm_req = args.get("touchpoints_remove")

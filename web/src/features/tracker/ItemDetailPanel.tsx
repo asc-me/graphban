@@ -15,13 +15,16 @@ import type { Fidelity, FiledFrom, Item, Reach, Status } from "@/lib/types";
 import { lineNeeds, SecurityChip } from "./LineBadges";
 import { StatusMenu } from "./StatusMenu";
 
-/** The three facts a filed item always shows. Nulls are said, never dropped. */
+/** The three facts a filed item always shows, plus the take-back when it happened.
+ *  Nulls are said, never dropped. `withdrawn` is absent until the linking project
+ *  takes the filing back, so a missing flag is "still filed", not a quiet no. */
 export function filedFromSentence(from: FiledFrom): string {
   const who = from.agent_id ? `agent ${from.agent_id}` : "a key with no agent";
   const waits = from.waiting_item_id
     ? `${from.waiting_item_id} waits on it`
     : "no item in the linking project waits on it";
-  return `Filed from ${from.project_id} by ${who}; ${waits}`;
+  const base = `Filed from ${from.project_id} by ${who}; ${waits}`;
+  return from.withdrawn ? `${base}; withdrawn before the linked project claimed it` : base;
 }
 
 export function ItemDetailPanel({

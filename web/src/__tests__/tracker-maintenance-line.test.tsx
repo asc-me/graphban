@@ -356,6 +356,24 @@ describe("the item sheet", () => {
     );
   });
 
+  it("says when the linking project withdrew the filing before claim", async () => {
+    served = [item({
+      id: "AL-10", title: "Taken back",
+      filed_from: {
+        project_id: "alpha", agent_id: "GRPH-A1", waiting_item_id: "AL-2", withdrawn: true,
+      },
+    })];
+    renderTracker();
+    const row = await screen.findByTestId("filed-from-row");
+    expect(row).toHaveTextContent(
+      "Filed from alpha by agent GRPH-A1; AL-2 waits on it; withdrawn before the linked project claimed it",
+    );
+    const sheet = await openSheet("Taken back");
+    expect(within(sheet).getByTestId("filed-from")).toHaveTextContent(
+      "withdrawn before the linked project claimed it",
+    );
+  });
+
   it("an ordinary item does not show a filing", async () => {
     served = [item({ id: "AL-7", title: "Local work", kind: "feature" })];
     renderTracker();

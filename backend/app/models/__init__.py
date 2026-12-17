@@ -715,6 +715,12 @@ class TeamGrant(Base):
     __table_args__ = (UniqueConstraint("team_id", "project_id", name="uq_team_grant"),)
 
 
+#: A filed item the linking project took back before the linked project claimed
+#: it (GRPH-2578). A tag, not a status: that project never sets status. Claim
+#: skips a row that carries it. Missing means not withdrawn.
+LINK_WITHDRAWN_TAG = "link:withdrawn"
+
+
 class Item(Base):
     __tablename__ = "items"
 
@@ -974,12 +980,17 @@ class Item(Base):
             session = object_session(self)
             other = session.get(Item, self.filed_waiting_item_id) if session is not None else None
             waiting = other.key if other is not None else self.filed_waiting_item_id
-        return {
+        out = {
             "project_id": self.filed_from_project_id,
             "agent_id": self.filed_by_agent_id,
             "key_id": self.filed_by_key_id,
             "waiting_item_id": waiting,
         }
+        # Present only when withdrawn. A missing key is "still filed", and a
+        # false on every other row would read as a check that did not happen.
+        if LINK_WITHDRAWN_TAG in (self.tags or []):
+            out["withdrawn"] = True
+        return out
 
 
 @event.listens_for(Item.status, "set", active_history=True)

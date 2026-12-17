@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.errors import Refused
-from app.models import Agent, Enrolment, Item, Link, Prd, Project, utcnow
+from app.models import (
+    LINK_WITHDRAWN_TAG, Agent, Enrolment, Item, Link, Prd, Project, utcnow,
+)
 from app.services import keys
 from app.services import routing as routing_svc
 
@@ -2749,6 +2751,33 @@ def _check_fix_transition(db: Session, item: Item, fields: dict) -> None:
                 f"link_items(a=<an item on that PRD>, b={item.key}, type=dependency). {FIX_EXITS}")
 
 
+def withdraw_filed_item(db: Session, item: Item) -> bool:
+    """Take back an item filed through a link, without changing its status.
+
+    The linking project never sets status (GRPH-2578). The tag is what claim
+    reads, and the blocker is the sentence a person sees on the item. A second
+    call finds the tag and writes nothing: withdrawing twice is the same act.
+    Does not record the audit event — the boundary does, on both ledgers.
+    """
+    if LINK_WITHDRAWN_TAG in (item.tags or []):
+        return False
+    item.tags = [*(item.tags or []), LINK_WITHDRAWN_TAG]
+    if not (item.blocker or "").strip():
+        item.blocker = (
+            "withdrawn by the linking project before the linked project claimed it"
+        )
+    item.evidence = append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": (
+            f"withdrawn through the link from {item.filed_from_project_id} "
+            "before the linked project claimed it"
+        ),
+    }])
+    db.commit()
+    db.refresh(item)
+    return True
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, **fields) -> Item | None:
     """Patch fields or advance status.
@@ -3787,6 +3816,10 @@ def _is_claimable(it: Item, cutoff) -> bool:
     if it.status == "blocked":
         return False
     if it.blocker:
+        return False
+    # GRPH-2578. The linking project took this filing back. The tag is the
+    # fact; clearing the blocker sentence must not make the row claimable again.
+    if LINK_WITHDRAWN_TAG in (it.tags or []):
         return False
     # GRPH-1650. A decision wait is a question for a person, never build work, whatever
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
