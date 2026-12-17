@@ -14,6 +14,13 @@ single-head backstop refuses without pushing.
 Sabotage: delete the ``_body`` comparison in ``renumber_only`` and
 ``test_a_changed_upgrade_after_sign_off_is_not_a_renumber`` fails — the head
 that also edited ``upgrade()`` is marked ``migration-renumbered`` and merged.
+
+Sabotage: delete ``if base_files is None or base_files.get(path) != src: return
+False`` in ``renumber_only`` and
+``test_a_new_slug_after_sign_off_is_not_a_renumber`` fails — a migration added
+after sign-off, whose slug the base does not carry, is marked
+``migration-renumbered`` and merged. Tightening that check to "any new slug is
+False" fails ``test_a_rebase_inherits_the_base_migration_and_stays_a_renumber``.
 """
 from __future__ import annotations
 
@@ -451,3 +458,98 @@ def test_a_changed_upgrade_after_sign_off_is_not_a_renumber(tmp_path, monkeypatc
     assert "migration-renumbered" not in got.checked
     assert "moved after sign-off" in got.reason
     assert "pr merge" not in forge.verbs()
+
+
+def test_a_new_slug_after_sign_off_is_not_a_renumber(tmp_path, monkeypatch):
+    """A head that moves after sign-off by adding a migration the base does not
+    carry is not the renumber exemption. The signed-off file is byte-identical.
+
+    The new file already chains off the signed migration, which already chains
+    off the base head, so nothing else rewrites it. The only thing standing
+    between this commit and ``pr merge`` is the base-bytes check on a slug that
+    was not on the sign-off.
+
+    Sabotage: delete ``if base_files is None or base_files.get(path) != src:
+    return False`` in ``renumber_only``. ``renumber_only`` becomes True,
+    ``_merge`` records ``migration-renumbered``, and ``pr merge`` runs.
+    """
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    base = _commit(repo, "0001")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_signed.py").write_text(_upgrade("0002", "0001", 'op.create_table("widgets")'))
+    reviewed = _commit(repo, "signed")
+    (versions / "0003_extra.py").write_text(_upgrade("0003", "0002", 'op.create_table("stolen")'))
+    moved = _commit(repo, "new slug after sign-off")
+    _push(repo, "gb/w-1")
+    signed = _show(repo, reviewed, f"{_V}/0002_signed.py")
+    still = _show(repo, moved, f"{_V}/0002_signed.py")
+    extra = _show(repo, moved, f"{_V}/0003_extra.py")
+    assert signed is not None and signed == still and 'op.create_table("widgets")' in signed
+    assert extra is not None and 'revision = "0003"' in extra and 'op.create_table("stolen")' in extra
+    assert _show(repo, base, f"{_V}/0003_extra.py") is None
+    assert _show(repo, "origin/main", f"{_V}/0003_extra.py") is None
+    paths = [f"{_V}/0002_signed.py", f"{_V}/0003_extra.py", _V]
+
+    assert renumber.renumber_only(repo, reviewed, moved, paths, "origin/main") is False
+
+    forge = _Forge(draft=False, head=moved,
+                   files=[f"{_V}/0002_signed.py", f"{_V}/0003_extra.py"])
+    _wire(monkeypatch, forge)
+    got = _merge(repo, forge, reviewed, green={moved}, paths=paths)
+
+    assert not got.ok and not got.pending and got.rereview
+    assert "migration-renumbered" not in got.checked
+    assert "moved after sign-off" in got.reason
+    assert "pr merge" not in forge.verbs()
+
+
+def test_a_rebase_inherits_the_base_migration_and_stays_a_renumber(tmp_path, monkeypatch):
+    """A rebase that brings in the base's own migration is still a renumber.
+
+    The new file's slug was not on the sign-off. It is the base's file, same
+    path and bytes. The signed migration keeps its ``upgrade()`` and is only
+    re-pointed onto that head. ``renumber_only`` stays True, and ``_merge``
+    vouches for the head.
+
+    Sabotage: treat every slug absent from the sign-off as False — return False
+    at the start of the new-file loop in ``renumber_only``. This becomes False,
+    ``_merge`` returns rereview, and ``pr merge`` does not run.
+    """
+    repo, versions = _init(tmp_path)
+    (versions / "0001.py").write_text(_mig("0001", None))
+    _commit(repo, "0001")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "-b", "gb/w-1")
+    (versions / "0002_signed.py").write_text(_upgrade("0002", "0001", 'op.create_table("widgets")'))
+    reviewed = _commit(repo, "signed")
+    _git(repo, "checkout", "-q", "main")
+    (versions / "0002_landed.py").write_text(_upgrade("0002", "0001", 'op.create_table("landed")'))
+    _commit(repo, "landed on main")
+    _push(repo, "main")
+    _git(repo, "checkout", "-q", "gb/w-1")
+    _git(repo, "rebase", "-q", "origin/main")
+    (versions / "0002_signed.py").unlink()
+    (versions / "0003_signed.py").write_text(_upgrade("0003", "0002", 'op.create_table("widgets")'))
+    moved = _commit(repo, "rebase inherited the base migration")
+    _push(repo, "gb/w-1")
+    inherited = _show(repo, moved, f"{_V}/0002_landed.py")
+    on_base = _show(repo, "origin/main", f"{_V}/0002_landed.py")
+    rewritten = _show(repo, moved, f"{_V}/0003_signed.py")
+    assert _show(repo, reviewed, f"{_V}/0002_landed.py") is None
+    assert inherited is not None and inherited == on_base
+    assert rewritten is not None and 'revision = "0003"' in rewritten
+    assert 'down_revision = "0002"' in rewritten and 'op.create_table("widgets")' in rewritten
+    assert _show(repo, moved, f"{_V}/0002_signed.py") is None
+    paths = [f"{_V}/0002_signed.py", f"{_V}/0003_signed.py", f"{_V}/0002_landed.py", _V]
+
+    assert renumber.renumber_only(repo, reviewed, moved, paths, "origin/main") is True
+
+    forge = _Forge(draft=False, head=moved, files=[f"{_V}/0003_signed.py"])
+    _wire(monkeypatch, forge)
+    got = _merge(repo, forge, reviewed, green={moved}, paths=paths)
+
+    assert got.ok and not got.rereview
+    assert "migration-renumbered" in got.checked
+    assert "pr merge" in forge.verbs()
