@@ -133,13 +133,21 @@ fix; the release refuses until the tag is removed or the item is out of the rang
 else marks an item partial — a "(partial)" in a PR title does not.
 
 The ledger is read over REST (`GET /api/items/{id}`), so `publish` needs the Graphban server
-gban uses: **`GRAPHBAN_URL`** (or `url` in `~/.graphban/gban.json`, written by
-`gban login`) and **`GRAPHBAN_API_KEY`**. Without them it refuses — an unread ledger is not a
-done one:
+gban uses and a key, resolved the way gban resolves them:
+
+- **URL:** `GRAPHBAN_URL`, else `url` in `~/.graphban/gban.json` (written by `gban login`).
+- **Key:** `GRAPHBAN_API_KEY`, else the project key **`gban setup`** stored in
+  `~/.graphban/supervisor.json` for the project named by `GRAPHBAN_PROJECT` or `project` in
+  `gban.json`. `session.json` (the login's refresh token) is never used as a key.
+
+So a machine that has run `gban login` and `gban setup` needs nothing passed by hand — no key
+on the command line, none in shell history. `GRAPHBAN_API_KEY`, when set, still wins (and
+`$GRAPHBAN_HOME` moves `~/.graphban`). With no URL or no key it refuses — an unread ledger is
+not a done one — and names the sources it tried:
 
 ```
 release: rule release.requires_items_done: GRPH-2519 is marked partial; GRPH-2520 is review, not done — finish or drop them from the range
-release: rule release.requires_items_done: the ledger could not be read (no GRAPHBAN_API_KEY to read items with) — not publishing
+release: rule release.requires_items_done: the ledger could not be read (no API key to read items with: GRAPHBAN_API_KEY is not set, and no key for project 'agentledger' in /home/me/.graphban/supervisor.json (`gban setup`)) — not publishing
 ```
 
 Off: `"release.requires_items_done": false`.

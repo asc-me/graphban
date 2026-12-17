@@ -21,7 +21,8 @@ and `stamp` does not touch fleet: that package has its own version and its own c
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
 package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds are
 read from the Graphban server gban already uses — `GRAPHBAN_URL` or `url` in
-`~/.graphban/gban.json`, and `GRAPHBAN_API_KEY`. Unreadable kinds still publish; the command
+`~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
+`~/.graphban/supervisor.json`. Unreadable kinds still publish; the command
 says it could not classify features, and why.
 """
 from __future__ import annotations
@@ -418,16 +419,58 @@ class KindsUnreadable(Exception):
     """The server's item kinds could not be read; the message says why."""
 
 
+def _graphban_home() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("GRAPHBAN_HOME") or (pathlib.Path.home() / ".graphban"))
+
+
+def _read_json(path: pathlib.Path) -> dict:
+    try:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return blob if isinstance(blob, dict) else {}
+
+
+def _gban_project() -> str:
+    """The project gban works in: `GRAPHBAN_PROJECT`, then `project` in `gban.json`."""
+    env = (os.environ.get("GRAPHBAN_PROJECT") or "").strip()
+    return env or str(_read_json(_graphban_home() / "gban.json").get("project") or "").strip()
+
+
+def _stored_project_key(project: str) -> str:
+    """The agent key `gban setup` stored for `project` in `supervisor.json`, or empty.
+
+    Never `session.json`: that is the login's refresh token, a different credential
+    (cli/src/gban/config.py). Only a minted `gb_sk_…` key counts, as in gban.
+    """
+    if not project:
+        return ""
+    keys = _read_json(_graphban_home() / "supervisor.json").get("keys")
+    key = str((keys if isinstance(keys, dict) else {}).get(project) or "").strip()
+    return key if key.startswith("gb_sk_") else ""
+
+
+def no_key_reason() -> str:
+    """Why no key was found, naming every source tried."""
+    project = _gban_project()
+    where = _graphban_home() / "supervisor.json"
+    stored = (f"no key for project {project!r} in {where} (`gban setup`)" if project else
+              f"no project named by GRAPHBAN_PROJECT or {_graphban_home() / 'gban.json'}, "
+              f"so no key in {where} to use (`gban setup`)")
+    return f"no API key to read items with: GRAPHBAN_API_KEY is not set, and {stored}"
+
+
 def server_config() -> tuple[str, str]:
-    """(url, key) as gban resolves them: environment first, then `~/.graphban/gban.json`."""
+    """(url, key) as gban resolves them: environment first, then `~/.graphban/`.
+
+    URL: `GRAPHBAN_URL`, then `url` in `gban.json`. Key: `GRAPHBAN_API_KEY`, then the
+    project key `gban setup` stored in `supervisor.json` for the project gban works in.
+    """
     url = (os.environ.get("GRAPHBAN_URL") or "").strip()
     if not url:
-        home = pathlib.Path(os.environ.get("GRAPHBAN_HOME") or (pathlib.Path.home() / ".graphban"))
-        try:
-            url = str(json.loads((home / "gban.json").read_text(encoding="utf-8")).get("url") or "")
-        except (OSError, ValueError, AttributeError):
-            url = ""
-    return url.strip().rstrip("/"), (os.environ.get("GRAPHBAN_API_KEY") or "").strip()
+        url = str(_read_json(_graphban_home() / "gban.json").get("url") or "")
+    key = (os.environ.get("GRAPHBAN_API_KEY") or "").strip() or _stored_project_key(_gban_project())
+    return url.strip().rstrip("/"), key
 
 
 def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -> dict[str, str]:
@@ -440,7 +483,7 @@ def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
     if not key:
-        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+        raise KindsUnreadable(no_key_reason())
     base = url[:-4] if url.endswith("/api") else url
     kinds: dict[str, str] = {}
     for item in ids:
@@ -471,7 +514,7 @@ def server_item_states(ids: list[str], *, config=server_config,
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
     if not key:
-        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+        raise KindsUnreadable(no_key_reason())
     base = url[:-4] if url.endswith("/api") else url
     states: dict[str, tuple[str, bool]] = {}
     for item in ids:
@@ -1690,7 +1733,7 @@ def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: floa
     if not url:
         raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
     if not key:
-        raise KindsUnreadable("no GRAPHBAN_API_KEY to read items with")
+        raise KindsUnreadable(no_key_reason())
     base = url[:-4] if url.endswith("/api") else url
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": tool, "arguments": arguments}}).encode()
