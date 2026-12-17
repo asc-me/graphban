@@ -272,15 +272,35 @@ def settle_removed_link(client, link_rows) -> dict:
     }
 
 
-def note_cross_project_waits(wave, client, *, prd: str | None = None) -> None:
-    """Read briefs and record which items wait on a linked project (GRPH-2579).
+def wait_pass_kwargs(*, prd: str | None = None, line: str | None = None,
+                     drain=None) -> dict:
+    """The scope `note_cross_project_waits` asks for on this run (GRPH-2614).
+
+    A drain names the record's scopes, and an empty record is that empty list:
+    no items, not the project. A line run names the line. A PRD run names the
+    PRD. The pass that names none of them reads every open item, which is the
+    stall a line or drain run used to hit by passing only `prd=None`.
+    """
+    if drain is not None:
+        return {"scopes": list(getattr(drain, "scopes", None) or [])}
+    if line:
+        return {"line": line}
+    return {"prd": prd}
+
+
+def note_cross_project_waits(wave, client, *, prd: str | None = None,
+                             line: str | None = None, scopes=None) -> None:
+    """Read wait fields and record which items wait on a linked project (GRPH-2579).
 
     A read that does not happen leaves the wave's list as it was. None stays
     None: that is not looked, which is not "nothing is waiting". A bug in the
     payload still raises. Only the tool error is swallowed.
+
+    `line` and `scopes` keep the read inside the run. A `--prd` run passes
+    `prd` and still reads briefs (GRPH-2614).
     """
     try:
-        got = sync_cross_project_waits(client, prd=prd)
+        got = sync_cross_project_waits(client, prd=prd, line=line, scopes=scopes)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("cross_project_wait_unread", detail=str(exc))
         return
@@ -714,7 +734,8 @@ def run(
                 # the last live child is reaped and its branch published (not a hand-off to
                 # a successor through the children file).
                 waited = _drain_live(wave, children, persist, planner, supervisor,
-                                     limits, poll, sleep, debug, chosen_base.ref)
+                                     limits, poll, sleep, debug, chosen_base.ref,
+                                     prd=prd, line=line, drain=view)
                 if exc.reason == "cap":
                     # GRPH-2428. A pass that spent every child slot is a pass like any other.
                     _count_pass(planner, mark.since(wave), stall_path, stall, progress,
@@ -945,7 +966,8 @@ def _add_stages(total: dict, got: dict) -> dict:
 
 
 def _drain_live(wave, children, persist, planner, supervisor, limits, poll, sleep, debug,
-                base) -> int:
+                base, *, prd: str | None = None, line: str | None = None,
+                drain=None) -> int:
     """After a cap exit, keep reaping until no spawned child is running (GRPH-1438).
 
     Returns how many live children it waited for. Reaping publishes each child's branch, the
@@ -960,7 +982,8 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
         except (ToolFailed, ServerUnreachable, NotPermitted) as exc:
             observe.emit("drain_retry", detail=str(exc))
         note_removed_links(wave, planner)
-        note_cross_project_waits(wave, planner)
+        note_cross_project_waits(
+            wave, planner, **wait_pass_kwargs(prd=prd, line=line, drain=drain))
         finished = [c for c in children if not c.running]
         if finished:
             _report_exits(finished, supervisor, wave, ledger=planner)
@@ -1386,11 +1409,19 @@ def _loop(
         host = str(registration_capabilities(None).get("host") or "")
         if not host:
             return
+        # The same id `keep` posts, so this stamp updates that row instead of
+        # opening a second one that never carried an id (GRPH-2596, GRPH-2598).
+        extra: dict = {}
+        if host_leases is not None:
+            extra["host_id"] = host_leases._token()
+            proof = host_leases._proof()
+            if proof:
+                extra["host_proof"] = proof
         try:
-            planner.post_drain_host(
+            got = planner.post_drain_host(
                 agent_id=agent_id, drain=drain_ref, host=host, capacity=None,
                 adapters=[], seats=0, keep=[], capabilities=caps, scope=scope_ref,
-                renew_leases=False, update_offer=False)
+                renew_leases=False, update_offer=False, **extra)
         except ObservationRefused as exc:
             if getattr(exc, "status", None) == 404:
                 declared_caps = list(caps)
@@ -1399,6 +1430,13 @@ def _loop(
         except Exception as exc:  # noqa: BLE001 — an unread declaration is not a capability
             observe.emit("drain_host_unread", detail=f"capabilities not declared ({exc})")
             return
+        if isinstance(got, dict) and got.get("accepted") is False:
+            # The id was refused. `keep` draws the replacement; this stamp
+            # tries again next poll rather than remembering a declaration
+            # that did not land.
+            return
+        if host_leases is not None and isinstance(got, dict):
+            host_leases._remember_proof(got)
         declared_caps = list(caps)
 
     def _keep_host(live_now: list) -> None:
@@ -1442,10 +1480,13 @@ def _loop(
     # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
     # its record: it leases each cluster from the server before it seats it, and declares its
     # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
+    # GRPH-2596. Looked up here, not at import, so a test that points CONFIG_DIR at a
+    # temp directory is the directory this process reads its host id from.
+    from .service import CONFIG_DIR
     host_leases = (heartbeat_mod.DrainLeases(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
-        tip=heartbeat_mod.remote_tip(repo))
+        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to
         # lease from; every real `Graphban` has the method, so a real drain never skips it.
         if drain is not None and callable(getattr(planner, "post_cluster_lease", None))
@@ -1723,7 +1764,11 @@ def _loop(
             cycle_owner = sched.CycleOwners(drain.scopes)
         # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
         # only branches that are still live.
-        _prune_wave_slots(wave, repo, wave_name, base, prune_state)
+        # GRPH-2597. The cycle's record read, whole: every live lease's branch, including
+        # hosts serving a scope this run does not seat. A run with no record passes none.
+        _prune_wave_slots(
+            wave, repo, wave_name, base, prune_state,
+            leases=drain.leases if drain is not None else None)
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.
         # Touching here is what keeps a long drain from being read as that.
@@ -1736,7 +1781,8 @@ def _loop(
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
                    base_branch=base, scope_prd=prd)
         note_removed_links(wave, planner)
-        note_cross_project_waits(wave, planner, prd=prd)
+        note_cross_project_waits(
+            wave, planner, **wait_pass_kwargs(prd=prd, line=line, drain=drain))
         # GRPH-834: checked HERE, right after the tick that reads the exit records, and before
         # anything else this pass can spawn. `_cap_children` guards `--max-children` at the
         # spawn site, and that is the wrong shape for a budget: a wave whose last child has

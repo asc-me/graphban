@@ -298,6 +298,9 @@ clear it.
 
 ## 8. The refusals, and what each looks like
 
+A touchpoint may name one function or class as `path::name`, the code map's symbol form, as well as a whole file. Two items that name different symbols of the same file are different clusters, so one drain can seat both. A touchpoint that names the whole file, or a `path::name` the code map cannot place (the file failed to parse, the map is stale for it, or the name is not in the map), reserves the whole file. A real merge conflict still goes back to the builder to rebase.
+
+
 | Symptom | What it means |
 | --- | --- |
 | `delegate` is not in the manifest | The credential lacks the `fleet` tool tier. That is advertisement, not permission — the call still works. Mint a planner or all-in-one key to see it. |

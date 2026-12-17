@@ -558,7 +558,8 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
 class DrainHostIn(BaseModel):
     """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
     leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
-    agent on the drain is given back.
+    agent on the drain is given back. `host_id` (GRPH-2596) is the id the host saved;
+    absent means an older client, which is still one row per hostname.
 
     `capabilities` is what this cycle measured (adapter names plus `gh` and/or `push`).
     Omit it and the stored list is left as it was. `renew_leases` false writes the host
@@ -571,6 +572,10 @@ class DrainHostIn(BaseModel):
     drain: str = ""
     scope: str = ""
     host: str
+    host_id: str | None = None
+    # The secret the last accepted declaration of host_id returned. A restart sends it
+    # so the saved id is kept while the old row is still live. Absent: no proof.
+    host_proof: str | None = None
     capacity: int | None = None
     adapters: list[str] = []
     seats: int = 0
@@ -595,7 +600,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     try:
         return drains_svc.declare_host(
             db, project_id=pid, agent_id=agent, drain_ref=body.drain or "",
-            scope_ref=body.scope or "", host=body.host, capacity=body.capacity,
+            scope_ref=body.scope or "", host=body.host, host_id=body.host_id,
+            host_proof=body.host_proof, capacity=body.capacity,
             adapters=body.adapters, seats=body.seats, keep=body.keep,
             capabilities=body.capabilities, renew_leases=body.renew_leases,
             update_offer=body.update_offer,

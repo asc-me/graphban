@@ -355,6 +355,40 @@ def test_a_moved_branch_re_points_the_item_and_says_why(client, auth, db):
     assert [r["branch"] for r in full["results"] if r["id"] == item] == [new]
 
 
+def test_changed_symbols_are_unioned_and_an_empty_reason_writes_nothing(client, auth, db):
+    """GRPH-2609: a push records the symbols the diff changed. The declared file stays.
+
+    An empty reason is refused before the write, so a failed read that posted blank lines
+    cannot look like a shrink. Sabotage: drop the `union_touchpoints` call in
+    `record_observation` and the symbol is absent from the item.
+    """
+    from app.services import keys as keys_svc
+
+    proj, hand, planner = _project(client, auth)
+    _worker, item = _item(client, hand, title="symbols")
+    _bind(db, proj, item, wave="wave-1")
+    stored = keys_svc.resolve_item(db, item)
+    row = db.get(Item, stored)
+    row.touchpoints = ["pkg/a.py", "pkg/b.py"]
+    db.commit()
+
+    empty = _post(client, planner, item_id=item, kind="changed_symbols", branch="gb/o",
+                  reason="  \n")
+    assert empty.status_code == 422, empty.text
+    db.expire_all()
+    assert db.get(Item, stored).touchpoints == ["pkg/a.py", "pkg/b.py"]
+    assert _notes(client, hand, item) == []
+
+    got = _post(client, planner, item_id=item, kind="changed_symbols", branch="gb/o",
+                reason="pkg/a.py::foo\npkg/a.py::foo\npkg/c.py::bar\n")
+    assert got.status_code == 200, got.text
+    db.expire_all()
+    assert db.get(Item, stored).touchpoints == [
+        "pkg/a.py", "pkg/b.py", "pkg/a.py::foo", "pkg/c.py::bar"]
+    [note] = _notes(client, hand, item)
+    assert note["detail"] == "gbfleet: `gb/o` changed pkg/a.py::foo, pkg/c.py::bar"
+
+
 def test_the_three_build_outcomes_are_told_apart_on_the_item(client, auth, db):
     """GRPH-1021: committed, stranded and nothing-built each leave a distinct note on the
     item, led by `BUILD_OUTCOME_MARKER` and the outcome word. An outcome outside the three

@@ -2323,13 +2323,204 @@ def _wait_mark_writable(text: str) -> bool:
     return False
 
 
-def sync_cross_project_waits(
-    client: Graphban, *, prd: str | None = None,
-) -> tuple[list[str], list[str]] | None:
-    """Write or clear the cross-project wait mark from each item's brief.
+_WAIT_STATUSES = ("next", "backlog", "blocked", "in_progress")
 
-    Returns `(sentences, other_open_ids)`, or None when the briefs were not
-    read. None is not an empty wait list: a brief with no `cross_project_waits`
+
+def _scope_entry(scope) -> tuple[str, str] | None:
+    """`(kind, key)` for a drain scope, a `scheduler.Scope`, or `{kind, scope}`."""
+    if isinstance(scope, dict):
+        kind = scope.get("kind")
+        key = scope.get("scope") or scope.get("key")
+    else:
+        kind = getattr(scope, "kind", None)
+        key = getattr(scope, "key", None)
+    if kind in ("prd", "line") and str(key or "").strip():
+        return str(kind), str(key).strip()
+    return None
+
+
+def _scope_payload(scopes) -> list[dict]:
+    payload = []
+    for scope in scopes or []:
+        got = _scope_entry(scope)
+        if got is not None:
+            payload.append({"kind": got[0], "scope": got[1]})
+    return payload
+
+
+def _row_in_wait_scope(row: dict, *, line: str | None, scopes) -> bool:
+    """True when `row` is inside the line or the drain scopes this pass asked for.
+
+    A row the server labeled as another line or PRD is the server ignoring the
+    filter. A row with neither label is not in the scope: an unlabeled full row
+    is an item on no line and no PRD, which a scoped pass does not read.
+    """
+    if scopes is not None:
+        prds: set[str] = set()
+        lines: set[str] = set()
+        for scope in scopes:
+            got = _scope_entry(scope)
+            if got is None:
+                continue
+            (prds if got[0] == "prd" else lines).add(got[1])
+        if row.get("prd_id") and str(row.get("prd_id")) in prds:
+            return True
+        if row.get("line_id") and str(row.get("line_id")) in lines:
+            return True
+        return False
+    if line:
+        return str(row.get("line_id") or "") == str(line)
+    return True
+
+
+def _search_wait_batch(client: Graphban, *, line: str | None, scopes) -> list[dict]:
+    """One search of the open items in this line or these drain scopes.
+
+    The row carries `cross_project_waits` when the server says (GRPH-2614).
+    That is the light read: one context on the server, not a brief per item.
+    An empty scope list is no search. The project is not the default.
+    """
+    payload = _scope_payload(scopes) if scopes is not None else None
+    if scopes is not None and not payload:
+        return []
+    rows: list[dict] = []
+    offset = 0
+    limit = 5000
+    while offset <= 5000:
+        args: dict = {
+            "fields": "full", "limit": limit, "offset": offset,
+            "cross_project_waits": True,
+        }
+        if payload is not None:
+            args["scopes"] = payload
+        elif line:
+            args["line_id"] = line
+        got = client.call("search_items", **args)
+        page = got.get("results") if isinstance(got, dict) else None
+        if not isinstance(page, list):
+            raise ToolFailed(
+                "search_items", "error", "wait listing carried no results list")
+        rows.extend(row for row in page if isinstance(row, dict))
+        if not (isinstance(got, dict) and got.get("has_more")):
+            break
+        offset += limit
+    return rows
+
+
+def _absorb_wait(client: Graphban, row: dict, status: str, item_id: str, *,
+                 sentences: list[str], other: list[str], writes: list[dict],
+                 brief: bool) -> bool:
+    """Fold one open row into the wait pass. False means the server did not say.
+
+    False drops every write queued so far. A row that already carries
+    `cross_project_waits` is the light read. The brief is `get_item_details`,
+    and a scoped pass does not open one: that call is the stall (GRPH-2614).
+    """
+    if status == "in_progress":
+        other.append(item_id)
+        return True
+    details: dict | None = None
+    if "cross_project_waits" in row:
+        waits = row.get("cross_project_waits")
+    elif not brief:
+        return False
+    else:
+        try:
+            details = client.call("get_item_details", id=item_id) or {}
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return False
+        if not isinstance(details, dict):
+            return False
+        got = details.get("brief")
+        if not isinstance(got, dict) or "cross_project_waits" not in got:
+            return False
+        waits = got.get("cross_project_waits")
+    if not isinstance(waits, list):
+        return False
+    keys = [str(key) for key in waits if str(key).strip()]
+    if "blocker" in row:
+        blocker = str(row.get("blocker") or "")
+    else:
+        blocker = str((details or {}).get("blocker") or "")
+    if keys:
+        sentences.append(f"{item_id} waiting on {', '.join(keys)}")
+        text = cross_project_wait_text(keys)
+        if _wait_mark_writable(blocker) and blocker.strip() != text:
+            fields: dict = {
+                "id": item_id,
+                "blocker": text,
+                "evidence": [{
+                    "kind": "note",
+                    "detail": f"waiting on {', '.join(keys)} in a linked project",
+                }],
+            }
+            writes.append(fields)
+        elif not _parked_on_person(row) and not _wait_mark_writable(blocker):
+            # Someone else's blocker already keeps it out of the drain.
+            # It is still open work that is not only this wait.
+            other.append(item_id)
+    elif CROSS_PROJECT_WAIT in blocker:
+        fields = {
+            "id": item_id,
+            "blocker": "",
+            "evidence": [{
+                "kind": "note",
+                "detail": f"cross-project wait cleared on {item_id}",
+            }],
+        }
+        if str(row.get("status") or status) == "blocked":
+            fields["status"] = "next"
+        writes.append(fields)
+    elif not _parked_on_person(row) and str(row.get("status") or status) != "done":
+        other.append(item_id)
+    return True
+
+
+def _finish_waits(client: Graphban, sentences: list[str], other: list[str],
+                  writes: list[dict]) -> tuple[list[str], list[str]]:
+    for fields in writes:
+        client.call("update_item", **fields)
+    return sentences, other
+
+
+def _sync_scoped_waits(client: Graphban, *, line: str | None, scopes,
+                      ) -> tuple[list[str], list[str]] | None:
+    """The line or drain pass: one batched read, no brief per item."""
+    try:
+        found = _search_wait_batch(client, line=line, scopes=scopes)
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+    sentences: list[str] = []
+    other: list[str] = []
+    writes: list[dict] = []
+    seen: set[str] = set()
+    grouped: dict[str, list[dict]] = {status: [] for status in _WAIT_STATUSES}
+    for row in found:
+        if not isinstance(row, dict) or not _row_in_wait_scope(row, line=line, scopes=scopes):
+            continue
+        status = str(row.get("status") or "")
+        if status in grouped:
+            grouped[status].append(row)
+    for status in _WAIT_STATUSES:
+        for row in grouped[status]:
+            item_id = str(row.get("id") or "")
+            if not item_id or item_id in seen:
+                continue
+            seen.add(item_id)
+            if not _absorb_wait(client, row, status, item_id, sentences=sentences,
+                                other=other, writes=writes, brief=False):
+                return None
+    return _finish_waits(client, sentences, other, writes)
+
+
+def sync_cross_project_waits(
+    client: Graphban, *, prd: str | None = None, line: str | None = None,
+    scopes=None,
+) -> tuple[list[str], list[str]] | None:
+    """Write or clear the cross-project wait mark from each item's wait field.
+
+    Returns `(sentences, other_open_ids)`, or None when the field was not
+    read. None is not an empty wait list: a row with no `cross_project_waits`
     field is a server that does not say, and that must not clear a mark or
     report the drain as waiting. A person's blocker is left in place; the
     sentence is still returned so the drain can name the wait.
@@ -2337,16 +2528,25 @@ def sync_cross_project_waits(
     `other_open_ids` are next, backlog, blocked, and in-progress items that are
     not this wait and not parked on a person. Empty means the open build work
     this pass saw is the wait, or there was none.
+
+    `line` reads that line only. `scopes` reads a drain record's PRDs and lines
+    only; an empty list reads nothing, which is not the project. Neither opens
+    `get_item_details`. A `prd` with neither is the brief pass this function
+    had before those runs existed (GRPH-2614).
     """
     allowed = getattr(client, "allowed", ())
-    if ("update_item" not in allowed or "search_items" not in allowed
-            or "get_item_details" not in allowed):
+    if "update_item" not in allowed or "search_items" not in allowed:
+        return None
+    if scopes is not None or line:
+        return _sync_scoped_waits(client, line=None if scopes is not None else line,
+                                  scopes=scopes)
+    if "get_item_details" not in allowed:
         return None
     sentences: list[str] = []
     other: list[str] = []
     writes: list[dict] = []
     seen: set[str] = set()
-    for status in ("next", "backlog", "blocked", "in_progress"):
+    for status in _WAIT_STATUSES:
         try:
             rows = _search_status(client, status, prd=prd)
         except (ToolFailed, NotPermitted, ServerUnreachable):
@@ -2358,60 +2558,10 @@ def sync_cross_project_waits(
             if not item_id or item_id in seen or not _in_prd(row, prd):
                 continue
             seen.add(item_id)
-            if status == "in_progress":
-                other.append(item_id)
-                continue
-            try:
-                details = client.call("get_item_details", id=item_id) or {}
-            except (ToolFailed, NotPermitted, ServerUnreachable):
+            if not _absorb_wait(client, row, status, item_id, sentences=sentences,
+                                other=other, writes=writes, brief=True):
                 return None
-            if not isinstance(details, dict):
-                return None
-            brief = details.get("brief")
-            if not isinstance(brief, dict) or "cross_project_waits" not in brief:
-                return None
-            waits = brief.get("cross_project_waits")
-            if not isinstance(waits, list):
-                return None
-            keys = [str(key) for key in waits if str(key).strip()]
-            if "blocker" in row:
-                blocker = str(row.get("blocker") or "")
-            else:
-                blocker = str(details.get("blocker") or "")
-            if keys:
-                sentences.append(f"{item_id} waiting on {', '.join(keys)}")
-                text = cross_project_wait_text(keys)
-                if _wait_mark_writable(blocker) and blocker.strip() != text:
-                    fields: dict = {
-                        "id": item_id,
-                        "blocker": text,
-                        "evidence": [{
-                            "kind": "note",
-                            "detail": f"waiting on {', '.join(keys)} in a linked project",
-                        }],
-                    }
-                    writes.append(fields)
-                elif not _parked_on_person(row) and not _wait_mark_writable(blocker):
-                    # Someone else's blocker already keeps it out of the drain.
-                    # It is still open work that is not only this wait.
-                    other.append(item_id)
-            elif CROSS_PROJECT_WAIT in blocker:
-                fields = {
-                    "id": item_id,
-                    "blocker": "",
-                    "evidence": [{
-                        "kind": "note",
-                        "detail": f"cross-project wait cleared on {item_id}",
-                    }],
-                }
-                if str(row.get("status") or status) == "blocked":
-                    fields["status"] = "next"
-                writes.append(fields)
-            elif not _parked_on_person(row) and str(row.get("status") or status) != "done":
-                other.append(item_id)
-    for fields in writes:
-        client.call("update_item", **fields)
-    return sentences, other
+    return _finish_waits(client, sentences, other, writes)
 
 
 def watch_tick(
@@ -6078,6 +6228,31 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
         _observe(wave, client, item, "build outcome not recorded",
                  kind="build_outcome", branch=branch, outcome=item_outcome,
                  commit=commit or None, reason=reason or None)
+        if item_outcome != "nothing":
+            _record_changed_symbols(wave, client, tree, item, branch)
+
+
+def _record_changed_symbols(wave: Wave, client: Graphban | None, tree: Worktree,
+                            item: str, branch: str) -> None:
+    """Record the symbols this item's diff changed (GRPH-2609).
+
+    Per branch: a batch mate's diff is not this item's. A failed read records nothing
+    and notes the failure — it must not post an empty list, which would read as "no
+    symbols changed". An empty list (the diff was read, and no Python symbol changed)
+    is not a post. The server unions the paths; it does not drop the declared file.
+    """
+    try:
+        symbols = tp_mod.diff_symbols(replace(tree, branch=branch))
+    except Exception as exc:  # noqa: BLE001 — a failed read never frees a file
+        wave.failures.append(f"{branch}: changed symbols not read ({exc})")
+        return
+    if symbols is None:
+        wave.failures.append(f"{branch}: changed symbols not read")
+        return
+    if not symbols:
+        return
+    _observe(wave, client, item, "changed symbols not recorded",
+             kind="changed_symbols", branch=branch, reason="\n".join(symbols))
 
 
 def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:

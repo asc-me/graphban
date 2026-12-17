@@ -235,41 +235,85 @@ def test_a_child_that_dies_before_registering_names_the_adapter_and_its_stderr(
     assert "adapter blew up" in message
 
 
-def test_a_child_that_never_registers_is_killed_inside_the_window(
-    tmp_path: Path, scripts, log_dir: Path
-):
-    """The silent drop. A process that runs, burns money and produces nothing, while the
-    roster simply shows one agent fewer than expected."""
-    child = spawn(
-        _launch(scripts, "sleeper", tmp_path / "mcp.json", adapter="grok"), tmp_path, "gb/w", log_dir
-    )
-    slept: list[float] = []
+class _PollClock:
+    """A clock that advances only when `await_registration` polls (GRPH-2586).
 
-    def bounded(seconds: float) -> None:
-        """Turn "never gives up" into a failure instead of a hang.
+    The deadline used to be read off the wall clock, and a runner under `pytest -n auto`
+    that descheduled this process for more than the 0.2s window before the first check
+    saw the loop give up (correctly) without ever sleeping — "never actually polled".
+    Here time is what the loop slept, so a slow start cannot spend the window.
 
-        Sleeps for real, because the deadline is wall-clock: a no-op sleep spins fast
-        enough that two hundred iterations pass in about a millisecond, and the bound
-        would fire long before the window it is meant to be testing. Then bounds the
-        count, because deleting the deadline check otherwise leaves an infinite loop —
-        and a hanging test is not a failing test. A sabotage pass spent five minutes
-        finding that out.
-        """
-        slept.append(seconds)
-        if len(slept) > 100:
+    Two bounds turn a broken loop into a failure instead of a hang:
+    - `sleep` refuses a hundred-and-first poll: deleting the deadline check otherwise
+      polls forever, and a hanging test is not a failing test.
+    - `now` refuses a thousand reads with no poll between them: a loop that never sleeps
+      never advances this clock, so it would otherwise spin forever too.
+    """
+
+    def __init__(self, start: float) -> None:
+        self.at = start
+        self.slept: list[float] = []
+        self._reads_since_sleep = 0
+
+    def now(self) -> float:
+        self._reads_since_sleep += 1
+        if self._reads_since_sleep > 1000:
+            raise AssertionError(
+                "await_registration read the clock 1000 times without polling — "
+                "the loop is spinning instead of sleeping between roster reads"
+            )
+        return self.at
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        if len(self.slept) > 100:
             raise AssertionError(
                 "await_registration polled 100 times without giving up — "
                 "the registration deadline is not being enforced"
             )
-        time.sleep(seconds)
+        self._reads_since_sleep = 0
+        self.at += seconds
+
+
+def _never_registers(tmp_path: Path, scripts, log_dir: Path, *, delay: float = 0.0) -> None:
+    """The silent drop. A process that runs, burns money and produces nothing, while the
+    roster simply shows one agent fewer than expected.
+
+    `delay` is real time spent between the spawn and the call — what a descheduled CI
+    worker does to the test — and must not change the outcome."""
+    child = spawn(
+        _launch(scripts, "sleeper", tmp_path / "mcp.json", adapter="grok"), tmp_path, "gb/w", log_dir
+    )
+    clock = _PollClock(child.started_at)
+    if delay:
+        time.sleep(delay)
 
     with pytest.raises(LaunchFailed) as exc:
-        await_registration(child, _roster(), window=0.2, poll=0.05, sleep=bounded)
+        await_registration(
+            child, _roster(), window=0.2, poll=0.05, sleep=clock.sleep, clock=clock.now
+        )
 
     assert "grok" in str(exc.value)
     assert child.stopped_because is Reason.NEVER_REGISTERED
     assert not child.running
-    assert slept, "never actually polled"
+    assert clock.slept, "never actually polled"
+    # The window is 0.2s of polls at 0.05s: it gave up after about four (five when the float
+    # sum lands a hair short of the deadline), not on the first or the hundredth.
+    assert 4 <= len(clock.slept) <= 5, clock.slept
+
+
+def test_a_child_that_never_registers_is_killed_inside_the_window(
+    tmp_path: Path, scripts, log_dir: Path
+):
+    _never_registers(tmp_path, scripts, log_dir)
+
+
+def test_a_slow_start_does_not_spend_the_registration_window(
+    tmp_path: Path, scripts, log_dir: Path
+):
+    """GRPH-2586: descheduled for longer than the whole window before the loop starts,
+    and the loop still polls its way to the deadline."""
+    _never_registers(tmp_path, scripts, log_dir, delay=0.3)
 
 
 def test_the_window_is_seconds_not_the_seats_thirty_minutes():
