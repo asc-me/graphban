@@ -513,7 +513,7 @@ LIBRARY_RISK: dict[str, str] = {
     "merge.done_predicates": "high",          # done without the predicates (suite_green, ...)
     "review.sign_off_before_done": "high",    # done without review
     "build.undeclared_files": "high",         # a change outside declared files
-    "plan.exclusive_areas": "high",           # colliding migrations: two heads, broken upgrade
+    "plan.exclusive_areas": "high",           # two items on one single-writer path
     # standard: the record was incomplete, or the rule shapes process.
     "review.evidence_attached": "standard",   # missing evidence
     "review.distinct_vendor": "standard",
