@@ -5225,6 +5225,12 @@ class Merger:
         if got.get("held"):
             self._say_lease(f"merging for {named}" if drain or got.get("in_drain") else "")
             return True
+        # GRPH-2598. A refusal that names the missing capability is said as that,
+        # not as "another host holds it" — nobody does, and the reason is the point.
+        why = str(got.get("reason") or "")
+        if "lacks gh" in why:
+            self._say_lease(f"merge waits: {why}")
+            return False
         self._say_lease(f"merge waits: {named} is merged by "
                         f"{got.get('holder') or 'another host'} (lease until "
                         f"{got.get('expires_at') or 'unknown'})")
@@ -5313,6 +5319,12 @@ class Merger:
             # GRPH-2588: one drain notice naming the missing credential, not only a
             # per-item reason. The item is left alone: nothing is reopened or rebuilt.
             self._notice_gh_unauthenticated(got.reason)
+        # GRPH-2598. The call. A `gh` failure is not "no PR": do not propose, and
+        # do not take the item out of done. `skipped` false keeps it due. `_say`
+        # emits the ordinary merge failure; nothing else is written on the item.
+        from .until_merge import gh_merge_failure
+        if gh_merge_failure(got.reason or ""):
+            return replace(got, skipped=False, ok=False)
         if got.skipped and got.reason.startswith("no PR for"):
             # GRPH-1457: commits on a branch with no PR are proposed here. A PR that opens
             # stays watched for the next tick. One that cannot be opened is terminal; the
