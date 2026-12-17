@@ -139,7 +139,7 @@ _FILTERS = {
 # One subject, named by a required id. A dropped extra cannot widen a page.
 _IDENTITY = {
     "get_item_details", "get_prd", "grill_prd", "related_work",
-    "code_neighbors", "get_document", "get_design_set",
+    "code_neighbors", "get_document", "get_design_set", "get_contract",
 }
 # Writes. An unknown field is not a filter of a page. Named so a new tool cannot
 # land here by being forgotten.
@@ -147,7 +147,7 @@ _WRITES = {
     "add_memory", "answer_grill", "answer_wait", "assign_role", "bench", "bounce",
     "claim_cluster", "claim_next", "claim_review", "close_prd", "compile_prompts",
     "confirm_tier", "create_item", "create_line", "create_prd", "create_project",
-    "create_project_link", "remove_project_link",
+    "create_project_link", "remove_project_link", "put_contract",
     "decompose_prd", "delegate", "describe_code", "extract_lessons", "file_finding",
     "heartbeat", "link_code", "link_items", "mint_enrolment", "next_cluster",
     "open_design", "propose_rule", "publish_memory", "put_canvas", "put_document",

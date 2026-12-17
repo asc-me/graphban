@@ -233,10 +233,14 @@ def through_link(db: Session, key: ApiKey, tool: str,
             )
         return None
     if tool in LINKED_READ_TOOLS:
+        refuse_if_narrowed(db, row, "read")
         return "read"
     if tool == "create_item":
+        refuse_if_narrowed(db, row, "file")
         return "file"
     if tool == "update_item":
+        # The specific act (edit, withdraw, note) is checked in `linked_item_write`.
+        # Refusing "edit" here would also refuse a note the rule still allows.
         return "edit"
     _refuse_link(
         home, target, tool,
@@ -247,7 +251,28 @@ def through_link(db: Session, key: ApiKey, tool: str,
     )
 
 
-def linked_item_write(key: ApiKey, item: Item, args: dict) -> str:
+def refuse_if_narrowed(db: Session, link, act: str) -> None:
+    """Refuse `act` when an adopted link rule on this direction excludes it.
+
+    No rule leaves the default sentences in `through_link` to decide. A rule
+    names itself and the acts it still allows.
+    """
+    from app.services import project_links as project_links_svc
+
+    found = project_links_svc.narrowed(db, link, act)
+    if found is None:
+        return
+    rule_id, hint = found
+    raise Refused(
+        403,
+        f"{rule_id}: a link from {link.from_project_id} to {link.to_project_id} "
+        f"does not allow {act}",
+        rule_id=rule_id,
+        hint=hint,
+    )
+
+
+def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     """What this `update_item` may do to an item reached through a live link.
 
     ``text`` — description, acceptance (inside the description) and touchpoints,
@@ -298,8 +323,19 @@ def linked_item_write(key: ApiKey, item: Item, args: dict) -> str:
     if other or (text and not window):
         _refuse_link(home, target, "update_item", hint_closed if not window else hint_open)
     if "withdraw" in sent:
+        act = "withdraw"
+    elif text:
+        act = "edit"
+    else:
+        act = "note"
+    from app.services import project_links as project_links_svc
+
+    row = project_links_svc.find(db, home, target)
+    if row is not None and row.removed_at is None:
+        refuse_if_narrowed(db, row, act)
+    if act == "withdraw":
         return "withdraw"
-    if text:
+    if act == "edit":
         return "text"
     return "note"
 
