@@ -2664,6 +2664,8 @@ class SlotsExhausted(BranchExists):
 KEPT_WORKTREE = "worktree"
 KEPT_OPEN_PR = "open_pr"
 KEPT_UNIQUE = "unique_commits"
+#: GRPH-2597. Another host's live cluster lease names this branch. A lapsed lease does not.
+KEPT_LEASE = "live_lease"
 
 
 @dataclass
@@ -2700,8 +2702,26 @@ def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
     return found
 
 
+def live_lease_branches(leases) -> set[str]:
+    """Branch names on live drain leases (GRPH-2597).
+
+    A row that is not live, or that names no branch, protects nothing. The row's scope
+    and host are not consulted: the record's whole lease list is the set, so a host
+    serving one scope still keeps a branch leased for another scope of the same record.
+    """
+    names: set[str] = set()
+    for row in leases or []:
+        if not isinstance(row, dict) or not row.get("live"):
+            continue
+        name = str(row.get("branch") or "").strip()
+        if name:
+            names.add(name)
+    return names
+
+
 def prune_wave_branches(
     repo: Path | str, wave: str, trunk: str, prs: list[dict] | None,
+    leased: "Iterable[str] | None" = None,
 ) -> Pruned:
     """Delete local `gb/<wave>-*` branches that hold nothing found nowhere else.
 
@@ -2710,6 +2730,7 @@ def prune_wave_branches(
     only when ALL of these hold:
 
     - no worktree has it checked out;
+    - no live cluster lease on the drain record names it (GRPH-2597);
     - no OPEN PR has it as its head branch;
     - its tip is an ancestor of `trunk`, or a MERGED or CLOSED PR has exactly that
       commit as its head.
@@ -2722,8 +2743,15 @@ def prune_wave_branches(
 
     `prs` is the PR listing (`state`, `headRefName`, `headRefOid`), or None when it
     could not be read. Unread is not "no open PR", so then nothing is deleted.
+
+    `leased` is branch names a live cluster lease on the drain record names
+    (GRPH-2597). Those local branches are kept even when the tip is already in trunk
+    and no open PR has them: another host is building on that name. A lapsed lease
+    is not in the set. Only the name is compared, so a lease for a branch this wave
+    does not have locally changes nothing.
     """
     result = Pruned()
+    protected = {str(name).strip() for name in (leased or ()) if str(name).strip()}
     if not trunk:
         result.skipped = "no trunk ref to measure against"
         return result
@@ -2752,6 +2780,8 @@ def prune_wave_branches(
     for name, tip in sorted(branches.items()):
         if name in held:
             result.kept[name] = KEPT_WORKTREE
+        elif name in protected:
+            result.kept[name] = KEPT_LEASE
         elif name in open_names:
             result.kept[name] = KEPT_OPEN_PR
         elif tip.lower() in closed_heads or name in in_trunk:
