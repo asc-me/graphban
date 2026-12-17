@@ -1,0 +1,378 @@
+"""`promote` refuses a Beta cut that has not soaked, and names the check (GRPH-2627).
+
+Three checks, before any edit, upload or `stable` move: the soak for this kind of
+cut, one clean drain cycle of that exact version on a Beta host, and no open item
+tagged `blocker:<version>`. `--override` skips the first two and never the third.
+The reason and the person are written on the release.
+
+These tests drive `cmd_promote` with a fake git, a fake `gh` and injected ledger
+reads, so a green run did not publish anything.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+import graphban_release as rel  # noqa: E402
+
+SHA = "a" * 40
+BOX = "2026.12.49"
+FLEET = "fleet-v0.18.76"
+PUBLISHED = "2026-12-16T00:00:00Z"
+T_PUBLISHED = dt.datetime(2026, 12, 16, tzinfo=dt.timezone.utc).timestamp()
+HOUR = 3600.0
+RULES = (REPO / "scripts/release_rules.json").read_text(encoding="utf-8")
+
+
+def _proc(stdout="", stderr="", code=0):
+    return subprocess.CompletedProcess(args=[], returncode=code, stdout=stdout, stderr=stderr)
+
+
+class Git:
+    def __init__(self, *, on_main=0, rules=RULES, tag=BOX):
+        self.on_main = on_main
+        self.rules = rules
+        self.tag = tag
+        self.tag_time = str(int(T_PUBLISHED))
+        self.push_code = 0
+        self.calls: list[tuple] = []
+
+    def __call__(self, repo, *args, check=False):
+        self.calls.append(args)
+        if args[0] == "ls-remote":
+            return _proc(f"{SHA}\trefs/tags/{self.tag}\n")
+        if args[0] == "show":
+            return _proc(self.rules)
+        if args[0] == "merge-base":
+            return _proc(code=self.on_main)
+        if args[0] == "for-each-ref":
+            return _proc(self.tag_time + "\n")
+        if args[0] == "push":
+            return _proc(code=self.push_code, stderr="rejected" if self.push_code else "")
+        return _proc(code=1, stderr=f"unexpected git {args}")
+
+    def pushed_stable(self) -> bool:
+        return ("push", "origin", f"{SHA}:refs/heads/stable") in self.calls
+
+
+class GH:
+    def __init__(self, *, prerelease=True, draft=False, created=PUBLISHED, body="Beta notes"):
+        self.view = {"tagName": BOX, "isDraft": draft, "isPrerelease": prerelease,
+                     "createdAt": created, "body": body}
+        self.view_code = 0
+        self.edit_code = 0
+        self.create_code = 0
+        self.calls: list[list] = []
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        if args[:2] == ["release", "view"]:
+            return _proc(json.dumps(self.view), code=self.view_code)
+        if args[:2] == ["release", "edit"]:
+            return _proc(code=self.edit_code, stderr="edit failed" if self.edit_code else "")
+        if args[:2] == ["release", "create"]:
+            return _proc(code=self.create_code, stderr="create failed" if self.create_code else "")
+        return _proc(code=1, stderr=f"unexpected gh {args}")
+
+    def edited(self) -> list | None:
+        return next((c for c in self.calls if c[:2] == ["release", "edit"]), None)
+
+    def created(self) -> list | None:
+        return next((c for c in self.calls if c[:2] == ["release", "create"]), None)
+
+
+def _cycles(*rows, governed=True):
+    def read():
+        return {"governed": governed, "cycles": list(rows)}
+    return read
+
+
+def _none():
+    return lambda tags: []
+
+
+def _blocker(*ids):
+    return lambda tags: [{"id": item} for item in ids]
+
+
+def _beta(**kw):
+    row = {"channel": "beta", "box_version": BOX, "fleet_version": "", "cli_version": "",
+           "stalled": False, "host": "box-a"}
+    row.update(kw)
+    return row
+
+
+def _promote(git, gh, *, version=BOX, now=T_PUBLISHED + 25 * HOUR, override="",
+             cycles=None, blockers=None, dry_run=False, holder="ada@box",
+             publish_final=None):
+    if cycles is None:
+        cycles = _cycles(_beta())
+    if blockers is None:
+        blockers = _none()
+    return rel.cmd_promote(
+        REPO, version, override=override, dry_run=dry_run, fetch=False, now=now,
+        git_run=git, gh_run=gh, cycles=cycles, blockers=blockers, holder=holder,
+        publish_final=publish_final)
+
+
+def test_promote_target_names_the_version_a_cycle_ran():
+    assert rel.promote_target("2026.12.49") == ("box", "2026.12.49", "2026.12.49")
+    assert rel.promote_target(FLEET) == ("fleet", FLEET, "0.18.76rc1")
+    assert rel.promote_target("cli-v1.2.3") == ("cli", "cli-v1.2.3", "1.2.3rc1")
+    with pytest.raises(ValueError, match="not a box cut"):
+        rel.promote_target("0.18.76rc1")
+    tags = rel.blocker_tags(FLEET, "0.18.76rc1", "fleet")
+    assert tags == [f"blocker:{FLEET}", "blocker:0.18.76rc1", "blocker:0.18.76"]
+
+
+def test_a_rules_file_without_hours_uses_the_defaults_and_a_bool_is_not_hours():
+    four = json.dumps({rel.RULE_SCANS_CLEAN: True, rel.RULE_ITEMS_DONE: True,
+                       rel.RULE_TAG_FREE: True, rel.RULE_LOCK: True})
+
+    def show(text):
+        return lambda repo, *args, check=False: _proc(text)
+
+    rules, _where = rel.release_rules(REPO, SHA, git_run=show(four))
+    assert rules[rel.RULE_BETA_SOAK] == 24 and rules[rel.RULE_PATCH_SOAK] == 2
+    bad, why = rel.release_rules(
+        REPO, SHA, git_run=show(json.dumps({rel.RULE_BETA_SOAK: True})))
+    assert bad is None and "positive whole number of hours" in why
+    zero, why0 = rel.release_rules(
+        REPO, SHA, git_run=show(json.dumps({rel.RULE_PATCH_SOAK: 0})))
+    assert zero is None and "positive whole number of hours" in why0
+
+
+def test_promote_refuses_a_cut_younger_than_its_soak(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, now=T_PUBLISHED + 3 * HOUR)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "shorter than release.beta_soak_hours (24h)" in err
+    assert "3.0h" in err
+    assert gh.edited() is None and not git.pushed_stable()
+
+
+def test_promote_refuses_when_no_beta_host_has_run_this_exact_cut(capsys):
+    git, gh = Git(), GH()
+    other = _beta(box_version="2026.12.48")
+    stable = _beta(channel="stable")
+    empty_channel = _beta(channel="")
+    rc = _promote(git, gh, cycles=_cycles(other, stable, empty_channel))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"cycle: no Beta host has run {BOX}" in err
+    assert "no clean" not in err
+    assert gh.edited() is None
+
+
+def test_a_stalled_beta_cycle_is_not_a_clean_one(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, cycles=_cycles(_beta(stalled=True), _beta(channel="stable")))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"cycle: no clean drain cycle of {BOX} on a Beta host" in err
+    assert "no Beta host has run" not in err
+    assert gh.edited() is None
+
+
+def test_unreadable_cycles_are_not_read_as_no_host(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, cycles=_cycles(governed=False))
+    err = capsys.readouterr().err
+    assert rc == 1 and "drain cycles were not read" in err
+    assert "no Beta host" not in err
+
+    def unread():
+        raise rel.KindsUnreadable("no API key")
+
+    rc2 = _promote(git, gh, cycles=unread)
+    err2 = capsys.readouterr().err
+    assert rc2 == 1 and "the ledger could not be read" in err2
+    assert "no Beta host" not in err2
+    assert gh.edited() is None
+
+
+def test_override_skips_soak_and_cycle_and_still_refuses_an_open_blocker(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, now=T_PUBLISHED + 1 * HOUR, override="operator saw the box",
+                  cycles=_cycles(), blockers=_blocker("GRPH-9"))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "blocker: open blocker item(s) for 2026.12.49: GRPH-9" in err
+    assert "soak:" not in err and "cycle:" not in err
+    assert gh.edited() is None and not any(c[0] == "push" for c in git.calls)
+
+
+def test_a_blank_override_needs_a_reason_and_does_not_skip_the_soak(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, now=T_PUBLISHED + 3 * HOUR, override="   ")
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "override needs a reason" in err
+    assert "shorter than release.beta_soak_hours" in err
+    assert gh.edited() is None
+
+
+def test_override_records_the_reason_and_who_promoted(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, now=T_PUBLISHED + 1 * HOUR, override="the clock was wrong",
+                  cycles=_cycles())
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    edited = gh.edited()
+    assert edited is not None
+    assert "--prerelease=false" in edited and "--latest=true" in edited
+    notes = edited[edited.index("--notes") + 1]
+    assert "Promoted by ada@box at 2026-12-16T01:00:00Z." in notes
+    assert "Override: the clock was wrong" in notes
+    assert "Beta notes" in notes
+    assert git.pushed_stable()
+    assert "would " not in out
+
+
+def test_a_patch_uses_the_shorter_soak_and_does_not_move_stable(capsys):
+    git, gh = Git(on_main=1), GH()
+    young = _promote(git, gh, now=T_PUBLISHED + 1 * HOUR)
+    err = capsys.readouterr().err
+    assert young == 1
+    assert "shorter than release.patch_soak_hours (2h)" in err
+    assert "beta_soak_hours" not in err
+    assert gh.edited() is None
+
+    git2, gh2 = Git(on_main=1), GH()
+    rc = _promote(git2, gh2, now=T_PUBLISHED + 3 * HOUR)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "soak 2h met" in out
+    assert gh2.edited() is not None
+    assert not any(c[0] == "push" for c in git2.calls)
+
+
+def test_a_cut_from_main_moves_stable_to_that_commit(capsys):
+    git, gh = Git(on_main=0), GH()
+    rc = _promote(git, gh)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "soak 24h met" in out
+    assert ("push", "origin", f"{SHA}:refs/heads/stable") in git.calls
+    assert "moved stable" in out
+    assert gh.edited() is not None
+
+
+def test_a_stable_move_that_fails_is_said_after_the_cut_is_promoted(capsys):
+    git, gh = Git(on_main=0), GH()
+    git.push_code = 1
+    rc = _promote(git, gh)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert gh.edited() is not None
+    assert "promoted" in captured.out
+    assert "stable did not move" in captured.err
+
+
+def test_dry_run_does_not_edit_or_push(capsys):
+    git, gh = Git(on_main=0), GH()
+    rc = _promote(git, gh, dry_run=True)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert gh.edited() is None
+    assert not any(c[0] == "push" for c in git.calls)
+    assert f"would clear the pre-release mark on {BOX}" in out
+    assert "would move stable" in out
+    assert "Promoted by ada@box" in out
+
+
+def test_a_release_that_is_not_beta_is_refused_before_any_ledger_read(capsys):
+    git, gh = Git(), GH(prerelease=False, draft=False)
+
+    def unread():
+        raise AssertionError("cycles were read for a release that is not Beta")
+
+    rc = _promote(git, gh, cycles=unread)
+    err = capsys.readouterr().err
+    assert rc == 1 and "is not a Beta pre-release" in err
+    assert gh.edited() is None
+
+
+def test_an_unreadable_ancestry_does_not_take_the_patch_soak(capsys):
+    git, gh = Git(on_main=2), GH()
+    rc = _promote(git, gh, now=T_PUBLISHED + 3 * HOUR)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"cannot tell whether {BOX} is a cut from main" in err
+    assert "soak:" not in err
+    assert gh.edited() is None
+
+
+def test_an_open_blocker_refuses_a_soaked_cut_with_a_clean_cycle(capsys):
+    git, gh = Git(), GH()
+    rc = _promote(git, gh, blockers=_blocker("GRPH-1", "GRPH-2"))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "GRPH-1" in err and "GRPH-2" in err and "blocker:" in err
+    assert gh.edited() is None
+
+
+def test_fleet_promote_publishes_the_final_version_from_the_same_commit(capsys):
+    git, gh = Git(on_main=1, tag=FLEET), GH()
+    seen = {}
+
+    def upload(repo, sha, kind, final):
+        seen["call"] = (sha, kind, final)
+        return 0
+
+    ran = _beta(fleet_version="0.18.76rc1", box_version="2026.12.1")
+    rc = _promote(git, gh, version=FLEET, cycles=_cycles(ran), publish_final=upload)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["call"] == (SHA, "fleet", "0.18.76")
+    created = gh.created()
+    assert created is not None and FLEET in created
+    notes = created[created.index("--notes") + 1]
+    assert "Promoted by ada@box" in notes
+    assert not any(c[0] == "push" for c in git.calls)
+    assert gh.edited() is None
+
+
+def test_a_fleet_cycle_of_the_final_number_does_not_count(capsys):
+    git, gh = Git(on_main=1, tag=FLEET), GH()
+
+    def upload(*_a, **_k):
+        raise AssertionError("published without a cycle of the pre-release")
+
+    final_only = _beta(fleet_version="0.18.76", box_version="")
+    rc = _promote(git, gh, version=FLEET, cycles=_cycles(final_only), publish_final=upload)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"cycle: no Beta host has run {FLEET}" in err
+
+
+def test_a_failed_final_publish_does_not_write_the_promotion_record(capsys):
+    git, gh = Git(on_main=1, tag=FLEET), GH()
+
+    def upload(*_a, **_k):
+        return 7
+
+    ran = _beta(fleet_version="0.18.76rc1")
+    rc = _promote(git, gh, version=FLEET, cycles=_cycles(ran), publish_final=upload)
+    capsys.readouterr()
+    assert rc == 7
+    assert gh.created() is None and gh.edited() is None
+
+
+def test_a_bool_soak_refuses_before_the_release_is_edited(capsys):
+    rules = json.dumps({rel.RULE_BETA_SOAK: True, rel.RULE_PATCH_SOAK: 2,
+                        rel.RULE_SCANS_CLEAN: True, rel.RULE_ITEMS_DONE: True,
+                        rel.RULE_TAG_FREE: True, rel.RULE_LOCK: True})
+    git, gh = Git(rules=rules), GH()
+    rc = _promote(git, gh)
+    err = capsys.readouterr().err
+    assert rc == 1 and "positive whole number of hours" in err
+    assert gh.edited() is None

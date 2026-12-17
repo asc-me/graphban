@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session, selectinload
 from app import tagging
 from app.config import settings as app_settings
 from app.models import AttemptTelemetry, Item, Line, Prd, Project
-from app.models.drain import Drain, DrainHost, DrainLease, DrainScope
+from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope
 from app.services import keys as keys_svc
 from app.services.delegation import LANES, TIERS
 
@@ -1155,3 +1155,83 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     return _declaration(drain, name, token, accepted=True, renewed=renewed,
                         released=released, lost=lost, expires=expires,
                         host_proof=issued_proof)
+
+
+# ---- finished cycles (GRPH-2627) -------------------------------------------------------------
+#
+# A host's declaration says it is serving. A finished cycle says a pass ended, which versions
+# it ran, and whether that pass stalled. `promote` reads these rows. A row with no channel is
+# not a Beta host, and a row that does not say whether it stalled is refused rather than stored
+# as clean.
+
+_CYCLE_CHANNELS = frozenset({"", "beta", "stable"})
+
+
+def _version_text(value: str | None, *, field: str) -> str:
+    text = str(value or "").strip()
+    if len(text) > 64:
+        raise DrainRefused(f"{field} is longer than 64 characters")
+    return text
+
+
+def _cycle_payload(row: DrainCycle, drain: Drain) -> dict:
+    finished = _aware(row.finished_at)
+    return {
+        "id": row.id,
+        "drain": drain.name,
+        "drain_id": drain.id,
+        "host": row.host,
+        "host_id": row.host_id,
+        "fleet_version": row.fleet_version or "",
+        "box_version": row.box_version or "",
+        "cli_version": row.cli_version or "",
+        "stalled": row.stalled,
+        "channel": row.channel or "",
+        "finished_at": finished.isoformat() if finished else None,
+    }
+
+
+def record_cycle(db: Session, *, project_id: str, drain_ref: str, host: str,
+                 stalled: bool, channel: str = "", fleet_version: str = "",
+                 box_version: str = "", cli_version: str = "",
+                 host_id: str | None = None, now: datetime | None = None) -> dict:
+    """Record one finished cycle on a host of this project's drain.
+
+    `stalled` has to be a bool. A caller that omits it is refused: storing that as not
+    stalled would be a clean cycle nobody observed. `channel` is `beta`, `stable`, or
+    empty. Empty is kept and means the box has not been set; `promote` does not count it
+    as one of our Beta hosts.
+    """
+    now = now or datetime.now(timezone.utc)
+    if not isinstance(stalled, bool):
+        raise DrainRefused("stalled must be true or false — a missing stall is not a clean cycle")
+    side = (channel or "").strip().lower()
+    if side not in _CYCLE_CHANNELS:
+        raise DrainRefused("channel must be beta, stable, or empty when the box has not been set")
+    drain = _lease_drain(db, project_id, drain_ref)
+    name = (host or "").strip()[:128]
+    if not name:
+        raise DrainRefused("name the host this cycle ran on")
+    token = _host_id_token(host_id)
+    row = DrainCycle(
+        id=f"cyc_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
+        host_id=token or None, fleet_version=_version_text(fleet_version, field="fleet_version"),
+        box_version=_version_text(box_version, field="box_version"),
+        cli_version=_version_text(cli_version, field="cli_version"),
+        stalled=stalled, channel=side, finished_at=now)
+    db.add(row)
+    db.commit()
+    return _cycle_payload(row, drain)
+
+
+def list_cycles(db: Session, project_id: str) -> dict:
+    """Every finished cycle on this project's drains. `governed` is true because this looked.
+
+    An empty `cycles` list is "nothing has been recorded", not a clean pass. The caller
+    (`promote`) says which check that fails.
+    """
+    drains = db.scalars(select(Drain).where(Drain.project_id == project_id)
+                        .options(selectinload(Drain.cycles))).all()
+    rows = [_cycle_payload(cycle, drain) for drain in drains for cycle in drain.cycles]
+    rows.sort(key=lambda row: row["finished_at"] or "")
+    return {"governed": True, "cycles": rows, "project_id": project_id}

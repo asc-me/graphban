@@ -21,6 +21,7 @@ import pytest
 from gbfleet import scheduler as sched
 from gbfleet import service, until
 from gbfleet.client import ALLOWED_TOOLS, Graphban, ServerUnreachable, ToolFailed
+from gbfleet.server_compat import RELEASED_WITH
 from gbfleet.supervisor import Limits, Merger, Wave
 from gbfleet.until import ConfigError, DrainView, PLANNER_TOOLS, Report, run
 
@@ -131,10 +132,12 @@ class Board:
         #: Fail the planner's `fleet_status` from this read on (1-based). None: never.
         self.fail_from: int | None = None
         #: GRPH-2411. The server's cluster leases: item -> the agent holding it, and every
-        #: `/api/fleet/cluster-lease` and `/api/fleet/drain-host` body this run posted.
+        #: `/api/fleet/cluster-lease`, `/api/fleet/drain-host` and `/api/fleet/drain-cycle`
+        #: bodies this run posted.
         self.leases: dict[str, str] = {}
         self.lease_posts: list[dict] = []
         self.host_posts: list[dict] = []
+        self.cycle_posts: list[dict] = []
 
     def lease(self, body: dict) -> dict:
         """`cluster_lease` as the server answers it, for one drain: whole or nothing."""
@@ -186,10 +189,21 @@ def _drain_clients(workspace: Path, board: Board, **kw):
                 return httpx.Response(200, json=board.lease(json.loads(request.content)))
             if request.url.path == "/api/fleet/drain-host":
                 return httpx.Response(200, json=board.declare(json.loads(request.content)))
+            if request.url.path == "/api/fleet/drain-cycle":
+                posted = json.loads(request.content)
+                board.cycle_posts.append(posted)
+                return httpx.Response(200, json={
+                    "id": "cyc_1", "stalled": posted.get("stalled"),
+                    "channel": posted.get("channel", "")})
             try:
                 body = json.loads(request.content)
             except ValueError:
                 return inner(request)
+            if body.get("method") == "initialize":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0", "id": body.get("id"),
+                    "result": {"serverInfo": {"name": "graphban", "version": RELEASED_WITH}},
+                })
             if body.get("method") != "tools/call":
                 return inner(request)
             tool = body["params"]["name"]
@@ -459,6 +473,23 @@ def test_a_drain_with_no_scopes_seats_nothing_and_idles(git_repo, tmp_path, scri
     out = result.as_json()
     assert delegations == [] and out["spawned"] == 0
     assert (out["reason"], out["exit"], out["drain"], out["scopes"]) == ("idle", 0, "main", [])
+
+
+def test_an_idle_drain_records_each_finished_cycle(git_repo, tmp_path, scripts, state,
+                                                   monkeypatch):
+    """The pass that just ended is posted. Dropping `note_finished_cycle` in `_count`
+    leaves `cycle_posts` empty, and hardcoding `stalled=False` would still pass this
+    idle run — the route test is what catches a hardcoded stall."""
+    monkeypatch.setenv("GRAPHBAN_RELEASE_CHANNEL", "beta")
+    board = Board(Ledger([]), {"GRPH-1": {"prd_id": P1}})
+    result = _go(git_repo, tmp_path, scripts, state, board)
+    assert result.as_json()["reason"] == "idle"
+    assert board.cycle_posts, "a finished cycle was not recorded"
+    assert all(post["stalled"] is False for post in board.cycle_posts)
+    assert all(post["channel"] == "beta" for post in board.cycle_posts)
+    assert all(post["drain"] == "main" for post in board.cycle_posts)
+    assert all(post["box_version"] == RELEASED_WITH for post in board.cycle_posts)
+    assert all("fleet_version" in post for post in board.cycle_posts)
 
 
 # ---- host capacity ----------------------------------------------------------------------------

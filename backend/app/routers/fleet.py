@@ -598,6 +598,72 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         raise HTTPException(404, str(exc)) from exc
 
 
+class DrainCycleIn(BaseModel):
+    """One finished cycle on a host of a drain (GRPH-2627).
+
+    `stalled` is required: omitting it is not a clean cycle. `channel` is `beta`,
+    `stable`, or empty when the box has not been set. Versions are the exact strings
+    that cycle ran."""
+
+    project_id: str | None = None
+    agent_id: str
+    drain: str
+    host: str
+    host_id: str | None = None
+    fleet_version: str = ""
+    box_version: str = ""
+    cli_version: str = ""
+    stalled: bool
+    channel: str = ""
+
+
+@router.post("/drain-cycle")
+def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
+                     key: ApiKey = Depends(get_agent_key)):
+    """Record a finished cycle: the versions it ran, and whether it stalled."""
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.record_cycle(
+            db, project_id=pid, drain_ref=body.drain, host=body.host, host_id=body.host_id,
+            fleet_version=body.fleet_version, box_version=body.box_version,
+            cli_version=body.cli_version, stalled=body.stalled, channel=body.channel)
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/drain-cycles")
+def get_drain_cycles(project_id: str | None = None, db: Session = Depends(get_db),
+                     who=Depends(get_user_or_agent_key)):
+    """Finished cycles on this project's drains. `governed` is true because this looked.
+
+    An empty list means nothing has been recorded. That is not a clean cycle.
+
+    Same credential split as the other fleet watcher reads (`GET /watchers/paused`):
+    a person names `project_id` and needs read on it; a key reads a project it can
+    write, defaulting to its own. Either refusal is 404, the same answer as a
+    project that does not exist. API-key-only answered 401 to a session, which the
+    cross-org read sweep treats as a leak.
+    """
+    from app.services import drains as drains_svc
+
+    if isinstance(who, ApiKey):
+        pid = _watcher_project(db, who, project_id)
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, who.id, project_id)
+        pid = project_id
+    return drains_svc.list_cycles(db, pid)
+
+
 # ---- GRPH-1003: the tier map -----------------------------------------------------------------
 #
 # Which model each harness runs when. The design draws this as an editable panel and what
