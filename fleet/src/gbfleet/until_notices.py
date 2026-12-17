@@ -379,7 +379,8 @@ def _wave_prs(repo: Path) -> list[dict] | None:
 
 def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
                       *, prs: Callable[[Path], list[dict] | None] = _wave_prs,
-                      clock: Callable[[], float] = time.monotonic):
+                      clock: Callable[[], float] = time.monotonic,
+                      leases=None):
     """Delete this wave's spent local branches at the start of a cycle (GRPH-2234).
 
     The rules are `wt_mod.prune_wave_branches`. Here is only when to ask: not when the
@@ -387,6 +388,9 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
     unchanged and was asked about less than PRUNE_RECHECK_SECONDS ago. One `branch_prune` event per run,
     with the count removed and each kept branch's reason. A failure is logged, never
     raised: a prune that cannot run must not stop the drain.
+
+    `leases` is the drain record's lease rows (`fleet_status.drains[].leases`), every
+    host and every scope. A live row's branch is kept. None is "this run has no record".
     """
     try:
         branches = wt_mod.wave_branches(repo, wave_name)
@@ -397,7 +401,12 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
         if (state.get("fingerprint") == fingerprint
                 and now - state.get("at", float("-inf")) < PRUNE_RECHECK_SECONDS):
             return None
-        pruned = wt_mod.prune_wave_branches(repo, wave_name, base, prs(repo))
+        # GRPH-2597. The record's live leases, not this host's own. Dropping `leased`
+        # here deletes a branch another host is building, including one on a scope
+        # this host does not seat.
+        pruned = wt_mod.prune_wave_branches(
+            repo, wave_name, base, prs(repo),
+            leased=wt_mod.live_lease_branches(leases))
     except Exception as exc:  # noqa: BLE001 — best effort, said once per cycle it fails
         observe.emit("branch_prune_failed", wave=wave_name,
                      detail=f"{type(exc).__name__}: {exc}")
