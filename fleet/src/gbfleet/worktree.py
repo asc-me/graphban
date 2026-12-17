@@ -2659,6 +2659,50 @@ class SlotsExhausted(BranchExists):
         self.remote = remote
 
 
+#: What `gh` says when it holds no credential at all (GRPH-2559). Lower case; matched
+#: as substrings of its stderr/stdout. A deploy key pushes over ssh and is none of these.
+_GH_NO_AUTH_MARKS = (
+    "gh auth login",
+    "populate the gh_token environment variable",
+    "not logged into any github host",
+)
+
+#: The one sentence said instead of `gh`'s own setup text (GRPH-2559). Never carries a token.
+GH_NOT_LOGGED_IN = (
+    "gh on this host is not logged in, so it cannot open or list a PR. A deploy key only "
+    "pushes; it is not the API credential gh needs. Run `gh auth login` on this host, or "
+    "set GH_TOKEN in the service environment (docs/fleet-remote.md)"
+)
+
+
+def gh_not_authenticated(text: str) -> bool:
+    """True when `text` is `gh` refusing for want of a credential (GRPH-2559)."""
+    low = (text or "").lower()
+    return any(mark in low for mark in _GH_NO_AUTH_MARKS)
+
+
+def gh_logged_in(repo: Path | str) -> bool | None:
+    """`gh auth status` on this host: True, False (no credential), or None (unknown).
+
+    Only the exit code and the no-credential text are read; the output, which can name a
+    token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
+    unknown is not "not logged in".
+    """
+    from . import observe
+
+    observe.touch_loop()
+    try:
+        done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
+                              text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return True
+    if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
+        return False
+    return None
+
+
 #: Why a local wave branch was kept by `prune_wave_branches`. Each is a reason the
 #: branch may still be the only copy of something, or still in use.
 KEPT_WORKTREE = "worktree"
@@ -2701,7 +2745,8 @@ def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
 
 
 def prune_wave_branches(
-    repo: Path | str, wave: str, trunk: str, prs: list[dict] | None,
+    repo: Path | str, wave: str, trunk: str, prs: list[dict] | None, *,
+    gh_auth=gh_logged_in,
 ) -> Pruned:
     """Delete local `gb/<wave>-*` branches that hold nothing found nowhere else.
 
@@ -2721,14 +2766,24 @@ def prune_wave_branches(
     between is left alone.
 
     `prs` is the PR listing (`state`, `headRefName`, `headRefOid`), or None when it
-    could not be read. Unread is not "no open PR", so then nothing is deleted.
+    could not be read. Unread is not "no open PR", so then nothing is deleted. When the
+    listing is unread because `gh` holds no credential (`gh_auth` says False), the skip says
+    THAT (GRPH-2559): a deploy key pushes and does not log `gh` in. Any other unread
+    listing stays "could not be read".
     """
     result = Pruned()
     if not trunk:
         result.skipped = "no trunk ref to measure against"
         return result
     if prs is None:
-        result.skipped = "the PR listing could not be read"
+        try:
+            logged_in = gh_auth(repo) if gh_auth is not None else None
+        except Exception:  # noqa: BLE001 — unknown is "could not be read"
+            logged_in = None
+        if logged_in is False:
+            result.skipped = f"the PR listing was not read: {GH_NOT_LOGGED_IN}"
+        else:
+            result.skipped = "the PR listing could not be read"
         return result
     branches = wave_branches(repo, wave)
     if not branches:
