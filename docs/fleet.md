@@ -294,8 +294,11 @@ machines that report the same hostname still have different ids. The id goes on 
 still inside the lease window; it sends the secret the last accepted declaration returned,
 saved beside the id in `host-proof`, and the server accepts the saved id and rotates the
 secret. A clone that copied the files is refused once that secret has rotated. If it copied
-the current secret, the host that held the id takes it back on its next declaration and the
-clone is then refused. The refused host draws one new id, saves it, and declares again in
+the current secret, that declaration is accepted and the secret rotates. The host that held
+the id keeps the right to take it back until its last declaration ages out of the lease
+window, including after the copy declares again; once it does, the copy is refused. A
+restart whose old agent never declares again keeps the id once that window passes. The
+refused host draws one new id, saves it, and declares again in
 the same cycle. A second refusal seats nothing until the next declaration, on the same
 cadence. Wiping the state directory makes the machine a new host. A host whose id was
 accepted is not refused for it later, and a refused declaration changes no leases.

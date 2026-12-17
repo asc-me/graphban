@@ -168,10 +168,13 @@ class DrainHost(Base):
     # restart sends it and keeps the id; it is not part of the hosts list, because a
     # reader of that list could otherwise declare as this machine. NULL: none issued.
     host_proof: Mapped[str | None] = mapped_column(String, nullable=True)
-    # The agent a copied proof displaced, and the proof that agent still holds, for
-    # one declaration. Cleared when the new holder declares again. NULL: nobody to reclaim.
+    # The agent a copied proof displaced, the proof that agent still holds, and that
+    # row's seen_at at the displacement. The agent can take the id back until
+    # prior_seen_at plus the lease window, which is as long as it could still be live.
+    # A renewal by the new holder does not clear it. NULL: nobody to reclaim.
     prior_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     prior_proof: Mapped[str | None] = mapped_column(String, nullable=True)
+    prior_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     agent_id: Mapped[str] = mapped_column(String)
     # How many MORE seats the host offered this cycle; NULL is "could not measure".
     capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)

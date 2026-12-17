@@ -464,6 +464,115 @@ def test_a_clone_with_the_current_proof_loses_the_id_once_the_holder_declares(
     assert host["leased_items"] == 1
 
 
+def test_a_clone_that_declares_twice_before_the_holder_still_loses_the_id(
+        db, proj, planner, host_b, drain):
+    """The clone's second declaration is a same-agent renewal. That renewal must not
+    drop the displaced agent's reclaim: two posts in a row are what `DrainLeases.keep`
+    does whenever its rows change, so the hosts do not alternate.
+
+    Sabotage: clear prior_* on that renewal and the holder's declaration at T0+20s is
+    refused — `back['accepted'] is True` fails, and the clone keeps the id."""
+    i0 = drain["items"][0]
+    assert _ask(db, proj, planner, [i0], now=T0, host="box-a")["granted"] is True
+    first = _keep(db, proj, planner, "box-a", [{"item": i0}], now=T0, host_id=HID_A)
+    proof = first["host_proof"]
+    clone = _keep(db, proj, host_b, "box-b", [], now=T0 + timedelta(seconds=5),
+                  host_id=HID_A, host_proof=proof)
+    assert clone["accepted"] is True and clone["host_proof"] != proof
+    again = _keep(db, proj, host_b, "box-b", [], now=T0 + timedelta(seconds=8),
+                  host_id=HID_A, host_proof=clone["host_proof"])
+    assert again["accepted"] is True and again["host_proof"] != clone["host_proof"]
+    back = _keep(db, proj, planner, "box-a", [{"item": i0}], now=T0 + timedelta(seconds=20),
+                 host_id=HID_A, host_proof=proof)
+    assert back["accepted"] is True and back["host_proof"] != proof
+    assert back["renewed"] == [i0]
+    refused = _keep(db, proj, host_b, "box-b", [], now=T0 + timedelta(seconds=30),
+                    host_id=HID_A, host_proof=again["host_proof"])
+    assert refused["accepted"] is False
+    assert refused["reason"] == f"host id {HID_A} is already declared by a live host"
+    assert refused["renewed"] == [] and refused["released"] == []
+    [host] = _hosts(db, proj, T0 + timedelta(seconds=30))
+    assert host["agent_id"] == planner and host["host_id"] == HID_A
+    assert host["leased_items"] == 1
+
+
+def test_a_displaced_agent_cannot_reclaim_once_its_window_has_passed(
+        db, proj, planner, host_b, drain):
+    """The reclaim lasts prior_seen_at plus the lease window (150s from T0), not until
+    the new holder next renews, and not for the new holder's own window. At T0+150s the
+    displaced agent is no longer live and the restart keeps the id.
+
+    Sabotage: reclaim on a matching prior_proof with no window check and this declaration
+    is accepted — `late['accepted'] is False` fails."""
+    first = _keep(db, proj, planner, "box-a", [], now=T0, host_id=HID_A)
+    proof = first["host_proof"]
+    took = _keep(db, proj, host_b, "box-a", [], now=T0 + timedelta(seconds=5),
+                 host_id=HID_A, host_proof=proof)
+    assert took["accepted"] is True
+    renewed = _keep(db, proj, host_b, "box-a", [], now=T0 + timedelta(seconds=8),
+                    host_id=HID_A, host_proof=took["host_proof"])
+    assert renewed["accepted"] is True
+    # The new holder's row is still live (seen at T0+8s, window 150s). The displaced
+    # agent's window, measured from T0, is not.
+    late = _keep(db, proj, planner, "box-a", [], now=T0 + timedelta(seconds=150),
+                 host_id=HID_A, host_proof=proof)
+    assert late["accepted"] is False
+    assert late["reason"] == f"host id {HID_A} is already declared by a live host"
+    assert "host_proof" not in late
+    [host] = _hosts(db, proj, T0 + timedelta(seconds=150))
+    assert host["agent_id"] == host_b and host["host_id"] == HID_A and host["host"] == "box-a"
+
+
+def test_the_route_keeps_the_holders_reclaim_after_the_clone_declares_twice(
+        client, auth, db, proj, key, planner, host_b, drain):
+    """The HTTP call is the surface a host actually hits. Two posts from the clone,
+    then the original with the proof it saved, then the clone again.
+
+    Caller sabotage: drop `host_proof` on the route's `declare_host` call and the
+    clone's first post is refused — `b.json()['accepted'] is True` fails."""
+    hdr = {"X-API-Key": key}
+    a = client.post("/api/fleet/drain-host",
+                    json={"project_id": proj, "agent_id": planner, "drain": "main",
+                          "host": "box-a", "host_id": HID_A, "seats": 0}, headers=hdr)
+    assert a.status_code == 200, a.text
+    proof = a.json()["host_proof"]
+    b = client.post("/api/fleet/drain-host",
+                    json={"project_id": proj, "agent_id": host_b, "drain": "main",
+                          "host": "box-b", "host_id": HID_A, "host_proof": proof, "seats": 0},
+                    headers=hdr)
+    assert b.status_code == 200, b.text
+    assert b.json()["accepted"] is True and b.json()["host_proof"] != proof
+    b2 = client.post("/api/fleet/drain-host",
+                     json={"project_id": proj, "agent_id": host_b, "drain": "main",
+                           "host": "box-b", "host_id": HID_A,
+                           "host_proof": b.json()["host_proof"], "seats": 0},
+                     headers=hdr)
+    assert b2.status_code == 200, b2.text
+    assert b2.json()["accepted"] is True
+    back = client.post("/api/fleet/drain-host",
+                       json={"project_id": proj, "agent_id": planner, "drain": "main",
+                             "host": "box-a", "host_id": HID_A, "host_proof": proof, "seats": 0},
+                       headers=hdr)
+    assert back.status_code == 200, back.text
+    assert back.json()["accepted"] is True and back.json()["host_id"] == HID_A
+    assert back.json()["host_proof"] != proof
+    refused = client.post("/api/fleet/drain-host",
+                          json={"project_id": proj, "agent_id": host_b, "drain": "main",
+                                "host": "box-b", "host_id": HID_A,
+                                "host_proof": b2.json()["host_proof"], "seats": 0},
+                          headers=hdr)
+    assert refused.status_code == 200, refused.text
+    body = refused.json()
+    assert body["accepted"] is False
+    assert body["reason"] == f"host id {HID_A} is already declared by a live host"
+    assert "host_proof" not in body
+    listed = client.get(f"/api/fleet/drains?project_id={proj}", headers=auth)
+    hosts = listed.json()["drains"][0]["hosts"]
+    assert [(h["host"], h["host_id"], h["agent_id"]) for h in hosts] == [
+        ("box-a", HID_A, planner)]
+    assert "host_proof" not in hosts[0]
+
+
 def test_the_route_passes_host_proof_and_a_restart_keeps_the_id(
         client, auth, db, proj, key, planner, host_b, drain):
     """Caller sabotage: drop `host_proof` on the route's `declare_host` call and the

@@ -943,6 +943,22 @@ def _row_live(row: DrainHost, drain: Drain, now: datetime) -> bool:
     return seen is not None and seen + timedelta(seconds=lease_seconds_for(drain)) > now
 
 
+def _prior_reclaimable(row: DrainHost, drain: Drain, now: datetime) -> bool:
+    """The displaced agent can still be live: its seen_at at displacement plus the lease window.
+
+    A missing `prior_seen_at` is not a reclaim. Keeping it would hand the old proof back
+    with no clock, which reads as a right that never ages out."""
+    seen = _aware(row.prior_seen_at)
+    return (row.prior_agent_id is not None and seen is not None
+            and seen + timedelta(seconds=lease_seconds_for(drain)) > now)
+
+
+def _clear_prior(row: DrainHost) -> None:
+    row.prior_agent_id = None
+    row.prior_proof = None
+    row.prior_seen_at = None
+
+
 def _host_id_row(db: Session, drain_id: str, token: str) -> DrainHost | None:
     return db.scalar(select(DrainHost).where(DrainHost.drain_id == drain_id,
                                              DrainHost.host_id == token))
@@ -990,8 +1006,12 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     `host_proof` is the secret the last accepted declaration of this id returned. A restart
     registers a new agent while the old row is still live; presenting the current secret
     keeps the id and rotates it. A clone that copied the files presents the same secret, so
-    the displaced agent is remembered for one declaration and takes the id back if it
-    declares again. A secret the holder has already rotated past is refused outright.
+    the displaced agent is remembered, with the `seen_at` it had then, and takes the id back
+    for as long as that agent could still be live (that time plus the lease window). The
+    new holder's own renewals do not drop the right: a clone declares again whenever its
+    leases change, and the live original must still be able to reclaim. Once the window
+    passes, the right is gone and a dead restart's agent cannot take the id. A secret the
+    holder has already rotated past, presented by anyone else, is refused outright.
     """
     now = now or datetime.now(timezone.utc)
     drain = _lease_drain(db, project_id, drain_ref)
@@ -1008,29 +1028,33 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
     if token:
         row = _host_id_row(db, drain.id, token)
-        # Set when this call is the restart (or the displaced agent taking the id back).
-        # The other accepted paths rotate the secret and forget that generation.
+        # Set when this call is the restart, or the displaced agent taking the id back.
+        # Those paths rotate the secret themselves. A same-agent renewal also rotates,
+        # and keeps a displaced agent's reclaim until that agent's window has passed.
         succeeded = False
         if row is not None and row.agent_id != agent_id and _row_live(row, drain, now):
             if _proof_matches(row.host_proof, proof):
-                # Same machine, new agent. The old agent can still reclaim once, with
-                # the secret it holds, if it is in fact still declaring.
+                # Same machine, new agent — or a clone holding the current secret. The
+                # old agent can reclaim with the secret it holds until its own window
+                # ends. Remember its seen_at before this call overwrites the row's.
                 row.prior_agent_id = row.agent_id
                 row.prior_proof = row.host_proof
+                row.prior_seen_at = _aware(row.seen_at)
                 row.host_proof = _issue_proof()
                 succeeded = True
             elif (row.prior_agent_id == agent_id
-                  and _proof_matches(row.prior_proof, proof)):
-                # The agent a copied secret displaced is still declaring. It keeps the
-                # id; the copy's secret no longer matches.
-                row.prior_agent_id = None
-                row.prior_proof = None
+                  and _proof_matches(row.prior_proof, proof)
+                  and _prior_reclaimable(row, drain, now)):
+                # The agent a copied secret displaced is still inside its window. It
+                # keeps the id; the copy is not given a reclaim of its own.
+                _clear_prior(row)
                 row.host_proof = _issue_proof()
                 succeeded = True
             else:
                 # Refused before any write. The holder keeps its row and its leases, and
                 # this caller has nothing under the id to release — it declares before
-                # it leases.
+                # it leases. An expired prior matches this refusal too: the window, not
+                # a later renewal, is what ends the right.
                 return _declaration(
                     drain, name, token, accepted=False,
                     reason=f"host id {token} is already declared by a live host")
@@ -1049,10 +1073,13 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                             host_id=token, agent_id=agent_id, host_proof=_issue_proof())
             db.add(row)
         elif not succeeded:
-            # Same agent renewing, or a lapsed row taken by whoever asks. Either way the
-            # previous secret is done: a file copied before this declaration does not match.
-            row.prior_agent_id = None
-            row.prior_proof = None
+            # Same agent renewing, or a lapsed row taken by whoever asks. The current
+            # secret rotates either way, so a file copied before this declaration does
+            # not match it. A renewal does not drop the displaced agent's reclaim: that
+            # lasts until prior_seen_at plus the lease window. A different agent taking
+            # a lapsed row starts clean.
+            if row.agent_id != agent_id or not _prior_reclaimable(row, drain, now):
+                _clear_prior(row)
             row.host_proof = _issue_proof()
         row.host = name
         row.host_id = token
