@@ -631,15 +631,22 @@ class Graphban:
             raise ObservationRefused(f"{CLUSTER_LEASE_PATH}: empty reply")
         return got
 
-    def post_drain_host(self, *, agent_id: str, drain: str, host: str,
+    def post_drain_host(self, *, agent_id: str, drain: str = "", host: str,
                         capacity: int | None, adapters: list[str], seats: int,
-                        keep: list[dict], host_id: str | None = None,
-                        host_proof: str | None = None,
+                        keep: list[dict], capabilities: list[str] | None = None,
+                        scope: str = "", renew_leases: bool | None = None,
+                        update_offer: bool | None = None,
+                        host_id: str | None = None, host_proof: str | None = None,
                         scopes: list[str] | None = None,
                         reservation_waits: dict | None = None,
                         timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
+
+        `capabilities` is what this cycle measured (adapter names plus `gh` / `push`).
+        None omits the field, so the server leaves the stored list alone. `renew_leases`
+        false and `update_offer` false are sent as false: they are values, not absences.
+        `scope` names the PRD or line when this host cannot name the drain.
         `host_id` (GRPH-2596) is the id this machine saved. None is an older caller and is
         not sent. `host_proof` is the secret the last accepted declaration returned; a
         restart sends it so the saved id is kept. None is not sent.
@@ -647,10 +654,15 @@ class Graphban:
         Omitted seats the whole record.
         `reservation_waits` is this host's measurement (GRPH-2612). Omitted when this process
         has not looked, so an older post does not wipe a summary already stored.
-        Raises ObservationRefused when it did not land."""
-        payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
-                   "adapters": list(adapters), "seats": seats, "keep": list(keep),
-                   "host_id": host_id, "project_id": self.project_id or None}
+        Raises ObservationRefused when it did not land.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "host": host,
+                   "capacity": capacity, "adapters": list(adapters), "seats": seats,
+                   "keep": list(keep), "project_id": self.project_id or None,
+                   "scope": scope or None, "host_id": host_id,
+                   "capabilities": (
+                       list(capabilities) if capabilities is not None else None),
+                   "renew_leases": renew_leases, "update_offer": update_offer}
         if host_proof:
             payload["host_proof"] = host_proof
         if scopes:
