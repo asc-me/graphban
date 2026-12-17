@@ -1021,10 +1021,12 @@ the cheap tier through the preference matrix with no --tier flag.
 ## Soft leases and rebase-before-merge (GRPH-1389)
 
 Area leases are **soft by default**. `areas_collide` still groups overlapping items into one
-cluster, but a reservation blocks another drain only where git cannot see the collision:
-`backend/alembic/versions/*` (`HARD_AREAS` in `backend/app/services/fleet.py`). Two new
-migrations both merge cleanly and leave two heads, so those leases stay exclusive. Every
-other overlap may be claimed by two drains at once; git reports a real conflict at merge time.
+cluster, but a reservation blocks another drain only on a project's `plan.exclusive_areas`.
+`HARD_AREAS` in `backend/app/services/fleet.py` is empty (GRPH-2607): migrations are not
+exclusive during the build, so two items that each add a migration are seated at the same
+time in one drain. The merger renumbers the chain onto the base head before merge
+(GRPH-2608). Every other overlap may be claimed by two drains at once; git reports a real
+conflict at merge time. A project that still has a single-writer path lists it on the rule.
 `collision_clusters` marks such a cluster with `soft_overlap` (who holds what) rather than
 `held_by`, and the drain logs a `contention` line saying it is spawning alongside that lease
 instead of "Not spawning". Refusals that do fire (`claim_cluster`, a bound seat) name only

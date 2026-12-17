@@ -141,8 +141,10 @@ def test_a_bound_seat_is_worker_only(db, proj):
         fleet_svc.issue_enrolment(db, project_id=proj, role="planner", item_id="it-r")
 
 
-def test_a_bound_seat_is_refused_when_the_areas_are_held(client, key, proj, db):
+def test_a_bound_seat_is_refused_when_the_areas_are_held(client, key, proj, db, monkeypatch):
     """D13 / risk 1. The divvy's collision check, made at mint time, naming the holder."""
+    # The path under test has to be exclusive. Migrations no longer are, by default (GRPH-2607).
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     planner = _agent(client, key, "planner")
     holder = _agent(client, key, "holder")
     first = _item(client, key, "held", touchpoints=["backend/alembic/versions/x.py"])
@@ -159,8 +161,10 @@ def test_a_bound_seat_is_refused_when_the_areas_are_held(client, key, proj, db):
 
 # ---- 4–9: claim at registration --------------------------------------------------------------
 
-def test_registering_on_a_bound_seat_claims_links_and_reserves_in_one_request(client, key, proj, db):
+def test_registering_on_a_bound_seat_claims_links_and_reserves_in_one_request(
+        client, key, proj, db, monkeypatch):
     """4 / D3, D5. Sabotage: skip the reservation loop and the collision test below fails."""
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     planner = _agent(client, key, "planner")
     item = _item(client, key, touchpoints=["backend/alembic/versions/x.py", "web/src/a.tsx"])
     out = _ok(_delegate(client, key, item, planner))

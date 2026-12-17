@@ -216,9 +216,10 @@ def test_unready_only_pool_reason_names_unready_items_not_collision(client, key,
     assert {u["id"] for u in res["structuredContent"]["unready"]} == {no_acc.key, no_tp.key}
 
 
-def test_real_collision_on_line_seat_keeps_collision_reason(client, key, db, proj):
+def test_real_collision_on_line_seat_keeps_collision_reason(client, key, db, proj, monkeypatch):
     """Control arm: a ready line item whose areas another agent holds still gets the collision
     reason naming the holder, even with an unready item alongside it."""
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
     line = lines_svc.create_line(db, proj)
     holder = _other_agent_holds_areas(client, key, db, proj, line.id, tp=HARD)
     _fix(db, proj, "same migration", line=line.id, tp=(HARD,))
