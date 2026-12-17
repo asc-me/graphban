@@ -153,6 +153,9 @@ def test_capabilities_are_stamped_before_the_merger_asks(
     body = stamps[0]
     assert body["update_offer"] is False
     assert "gh" in body["capabilities"] and "push" in body["capabilities"]
+    # The stamp and the later keep share one host id. Omitting it here opens a
+    # second drain_hosts row that never carried an id (GRPH-2596, GRPH-2598).
+    assert isinstance(body.get("host_id"), str) and len(body["host_id"]) >= 16
 
 
 def _gh_view(monkeypatch, reason_for):
