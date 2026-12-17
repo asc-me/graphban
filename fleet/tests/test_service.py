@@ -20,6 +20,7 @@ import os
 import plistlib
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -659,6 +660,143 @@ def test_install_name_with_no_unit_still_refuses(tmp_path: Path, monkeypatch, ca
     assert "nothing to run" in err
     assert not missing.exists()
     assert called == []
+
+
+# --- service restart does not wait on launchd's spawn throttle (GRPH-2592) -----------
+
+
+def _stamp_throttle(unit: Path, seconds: int) -> None:
+    job = plistlib.loads(unit.read_bytes())
+    job["ThrottleInterval"] = seconds
+    unit.write_bytes(plistlib.dumps(job))
+
+
+def _launchctl_restart_stub(name: str, printed: str, *, code: int = 0):
+    """Record every launchctl call. ``print`` answers ``printed``; nothing waits."""
+    calls: list[list[str]] = []
+
+    def fake(cmd, timeout=20.0):
+        calls.append(list(cmd))
+        if cmd[:2] == ["launchctl", "print"]:
+            return code, printed
+        return 0, "ok"
+
+    return fake, calls
+
+
+def _assert_reloaded_without_kickstart(calls: list[list[str]], unit: Path, name: str) -> None:
+    label = service.label_for(name)
+    bootout = ["launchctl", "bootout", f"gui/501/{label}"]
+    bootstrap = ["launchctl", "bootstrap", "gui/501", str(unit)]
+    assert bootout in calls
+    assert bootstrap in calls
+    assert calls.index(bootout) < calls.index(bootstrap)
+    assert not any(cmd[1] == "kickstart" for cmd in calls if cmd and cmd[0] == "launchctl"), (
+        "kickstart -k blocks until ThrottleInterval on a spawn-scheduled job")
+    printed = [cmd for cmd in calls if cmd[:2] == ["launchctl", "print"]]
+    assert printed and calls.index(bootstrap) < calls.index(printed[0])
+
+
+def test_restart_on_spawn_scheduled_boots_out_and_does_not_kickstart(
+        tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2592. A job launchd reports as "spawn scheduled" is reloaded with
+    bootout and bootstrap, and the command returns with the next start time.
+
+    Sabotage: in `_restart_launchd`, replace `_bootout_and_bootstrap` with
+    `launchctl kickstart -k`. This test fails: kickstart was issued, and
+    bootstrap was not.
+    """
+    name = "gbc-p30"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    _stamp_throttle(unit, 120)
+    original = unit.read_bytes()
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service.time, "time", lambda: 1_700_000_000)
+
+    def _refuse_wait(*_a, **_k):
+        raise AssertionError("restart waited")
+
+    monkeypatch.setattr(service.time, "sleep", _refuse_wait)
+    fake, calls = _launchctl_restart_stub(
+        name, "state = spawn scheduled\npid = 0\n")
+    monkeypatch.setattr(service, "_run", fake)
+
+    started = time.monotonic()
+    code = main(["service", "restart", name])
+    elapsed = time.monotonic() - started
+    out = capsys.readouterr()
+
+    assert code == 0, out.err + out.out
+    assert elapsed < 5, "restart blocked on the spawn throttle"
+    _assert_reloaded_without_kickstart(calls, unit, name)
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_700_000_000 + 120))
+    assert f"{name}: scheduled, next start {when} (spawn scheduled)" in out.out
+    assert unit.read_bytes() == original, "restart rewrote the unit"
+
+
+def test_restart_prints_running_when_launchd_has_a_pid(
+        tmp_path: Path, monkeypatch, capsys):
+    """The same reload, when print shows a process, says running and no next start."""
+    name = "gbc-p30"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    fake, calls = _launchctl_restart_stub(name, "state = running\npid = 4242\n")
+    monkeypatch.setattr(service, "_run", fake)
+
+    code = main(["service", "restart", name])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    _assert_reloaded_without_kickstart(calls, unit, name)
+    assert f"{name}: running (launchd, {unit})" in out.out
+    assert "next start" not in out.out
+    assert "scheduled" not in out.out
+
+
+def test_restart_does_not_call_a_silent_print_running(
+        tmp_path: Path, monkeypatch, capsys):
+    """A print that does not say is unknown, not a clean "running" or "scheduled"."""
+    name = "gbc-p30"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    fake, calls = _launchctl_restart_stub(name, "", code=1)
+    monkeypatch.setattr(service, "_run", fake)
+
+    code = main(["service", "restart", name])
+    out = capsys.readouterr()
+    assert code == 1
+    _assert_reloaded_without_kickstart(calls, unit, name)
+    assert "running unknown" in out.out
+    assert "scheduled" not in out.out
+    assert f"{name}: running (" not in out.out
+
+
+def test_systemd_restart_of_an_idle_drain_returns(
+        tmp_path: Path, monkeypatch, capsys):
+    """systemctl restart into a clean exit is the drain between cycles, not a failure."""
+    name = "gbc-p30"
+    _unit_on_disk(tmp_path, monkeypatch, name, "systemd")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / f"{name}.log").write_text(
+        '{"ok": true, "reason": "idle", "exit": 0}\n')
+    calls: list[list[str]] = []
+
+    def fake(cmd, timeout=20.0):
+        calls.append(list(cmd))
+        if "is-active" in cmd:
+            return 3, "inactive"
+        if any(str(a).startswith("--property=LoadState") for a in cmd):
+            return 0, "LoadState=loaded\nUnitFileState=enabled"
+        if any(str(a).startswith("--property=ExecMainStatus") for a in cmd):
+            return 0, "ExecMainStatus=0"
+        return 0, ""
+
+    monkeypatch.setattr(service, "_run", fake)
+    code = main(["service", "restart", name])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert ["systemctl", "--user", "restart", service.unit_name(name)] in calls
+    assert "idle between runs" in out.out
+    assert not any(c[1] == "kickstart" for c in calls if c and c[0] == "launchctl")
 
 
 # --- uninstall ------------------------------------------------------------------------

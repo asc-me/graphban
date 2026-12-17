@@ -1580,22 +1580,161 @@ def stop_restarting(name: str) -> str:
     return found.why
 
 
-def _load_launchd(plan: Plan) -> str:
+def _bootout_and_bootstrap(label: str, unit: Path) -> str:
+    """Replace a launchd job with the unit on disk. Never ``kickstart``.
+
+    ``launchctl kickstart -k`` on a job whose state is ``spawn scheduled`` blocks
+    until ``ThrottleInterval`` elapses. That interval is the drain's poll, minutes
+    by default, and there is no ``until`` process while launchd waits, so the
+    command looks hung (GRPH-2592). ``bootout`` drops the scheduled spawn;
+    ``bootstrap`` loads the plist again and ``RunAtLoad`` starts it without that wait.
+    """
     domain = _launchd_gui_domain()
     if domain is None:
         raise Refused(
             "launchd domain needs a numeric uid; os.getuid is absent, so this unit "
             "cannot be bootstrapped")
-    # Idempotent: a re-install replaces a running job rather than failing against it. The
-    # error from booting out something that is not loaded is not interesting.
-    _run(["launchctl", "bootout", f"{domain}/{plan.label}"])
-    code, out = _run(["launchctl", "bootstrap", domain, str(plan.unit_path)])
+    # Idempotent: booting out something that is not loaded is not interesting.
+    _run(["launchctl", "bootout", f"{domain}/{label}"])
+    code, out = _run(["launchctl", "bootstrap", domain, str(unit)])
     if code != 0:
         # BOOTOUT IS ASYNCHRONOUS. Bootstrapping into the gap fails with a message that names
         # the wrong problem ("service already loaded"), and an identical retry a moment later
         # succeeds. The server's installer learned this the same way.
-        code, out = _run(["launchctl", "bootstrap", domain, str(plan.unit_path)])
+        code, out = _run(["launchctl", "bootstrap", domain, str(unit)])
     return out
+
+
+def _load_launchd(plan: Plan) -> str:
+    return _bootout_and_bootstrap(plan.label, plan.unit_path)
+
+
+#: What ``launchctl print`` says while KeepAlive is waiting out ThrottleInterval.
+#: ``launchctl list`` shows the same job as ``-`` in the PID column, which is also how an
+#: exited drain looks, so the restart path has to read ``print`` (GRPH-2592).
+_SPAWN_SCHEDULED = "spawn scheduled"
+
+
+@dataclass(frozen=True)
+class Restarted:
+    """What ``gbfleet service restart`` found after the reload, without waiting the throttle.
+
+    ``running is None`` means the supervisor would not say. That is not "not running"
+    and not "scheduled": a missing answer is nobody looked.
+    """
+
+    name: str
+    kind: str
+    running: bool | None = None
+    scheduled: bool = False
+    #: UTC ``YYYY-MM-DDTHH:MM:SSZ``, set only when ``scheduled``.
+    next_start: str = ""
+    detail: str = ""
+    unit_path: Path | None = None
+    #: The reload took and the unit is in a state install already accepts: running,
+    #: idle between cycles, or an unsettled clean exit. Distinct from ``running`` so an
+    #: idle drain is not reported as a failed restart.
+    accepted: bool = False
+
+    def line(self) -> str:
+        if self.running:
+            return f"{self.name}: running ({self.kind}, {self.unit_path})"
+        if self.scheduled and self.next_start:
+            return (f"{self.name}: scheduled, next start {self.next_start} "
+                    f"(spawn scheduled)")
+        if self.running is None:
+            why = self.detail or "the supervisor would not say"
+            return (f"{self.name}: installed at {self.unit_path}, running unknown — {why}")
+        return self.detail or f"{self.name}: NOT running ({self.kind}, {self.unit_path})"
+
+
+def restart(name: str = DEFAULT_NAME, *, kind: str = "") -> Restarted:
+    """Reload an installed service and return without waiting on a spawn throttle.
+
+    On launchd this is bootout then bootstrap, then one ``launchctl print``. A job
+    still in ``spawn scheduled`` is reported with its next start (now plus the
+    unit's ``ThrottleInterval``). It does not call ``kickstart -k`` (GRPH-2592).
+    """
+    found = host()
+    kind = kind or found.kind
+    if not kind:
+        raise Refused(found.why)
+    path = installed_unit_path(name, kind=kind)
+    if kind == "launchd":
+        return _restart_launchd(name, path)
+    if kind == "schtasks":
+        tn = task_name(name)
+        _run(["schtasks", "/End", "/TN", tn])
+        _run(["schtasks", "/Run", "/TN", tn])
+    else:
+        _run(["systemctl", "--user", "restart", unit_name(name)])
+    state = status(name, kind=kind)
+    # Idle and unsettled are what `until` does after a clean exit. systemctl restart
+    # returning into that state is the reload having taken, not a failure.
+    accepted = bool(state.running or state.idle or state.unsettled)
+    return Restarted(name=name, kind=kind, running=state.running, scheduled=False,
+                     accepted=accepted, detail=state.line(), unit_path=path)
+
+
+def _restart_launchd(name: str, path: Path) -> Restarted:
+    label = label_for(name)
+    _bootout_and_bootstrap(label, path)
+    domain = _launchd_gui_domain()
+    target = f"{domain}/{label}" if domain else label
+    code, printed = _run(["launchctl", "print", target])
+    return _restarted_from_launchd_print(name, path, code, printed)
+
+
+def _launchctl_value(text: str, key: str) -> str:
+    """The value of the first ``key = value`` line in ``launchctl print`` output."""
+    want = key.strip().lower()
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        left, _, right = line.partition("=")
+        if left.strip().lower() == want:
+            return right.strip()
+    return ""
+
+
+def _throttle_seconds(unit: Path) -> int:
+    """The unit's ``ThrottleInterval``, or the drain default when the plist does not say."""
+    try:
+        job = plistlib.loads(unit.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return RESTART_SEC
+    raw = job.get("ThrottleInterval") if isinstance(job, dict) else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return RESTART_SEC
+
+
+def _next_start_utc(unit: Path) -> str:
+    """When a throttled spawn is due: now plus the unit's ThrottleInterval, in UTC.
+
+    ``launchctl print`` names the state and not a clock time. The interval is the
+    wait ``kickstart -k`` would have blocked on. After bootout the throttle starts
+    over, so the full interval is the next start, not a leftover of the old wait.
+    """
+    when = time.time() + _throttle_seconds(unit)
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+
+
+def _restarted_from_launchd_print(name: str, path: Path, code: int, printed: str) -> Restarted:
+    state = _launchctl_value(printed, "state").lower()
+    try:
+        pid = int(_launchctl_value(printed, "pid"))
+    except ValueError:
+        pid = 0
+    if state == "running" or pid > 0:
+        return Restarted(name=name, kind="launchd", running=True, accepted=True,
+                         unit_path=path, detail=printed)
+    if state == _SPAWN_SCHEDULED:
+        return Restarted(name=name, kind="launchd", running=False, scheduled=True,
+                         accepted=True, next_start=_next_start_utc(path), unit_path=path,
+                         detail=printed)
+    why = printed or f"launchctl print exited {code}"
+    return Restarted(name=name, kind="launchd", running=None, unit_path=path, detail=why)
 
 
 def _load_systemd(plan: Plan) -> str:
