@@ -521,6 +521,9 @@ class ClusterLeaseIn(BaseModel):
     release: bool = False
     hold: bool = False
     reason: str = ""
+    #: GRPH-2594. Public scope keys this ask may seat. Empty seats whatever the host
+    #: declared; together with a declaration, the limit is the intersection.
+    scopes: list[str] = []
 
 
 @router.post("/cluster-lease")
@@ -548,7 +551,8 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
         return drains_svc.cluster_lease(db, project_id=pid, agent_id=agent,
                                         drain_ref=body.drain, items=body.items,
                                         host=body.host, takeover=body.takeover,
-                                        release=body.release, allowed_project_ids=allowed)
+                                        release=body.release, allowed_project_ids=allowed,
+                                        scopes=body.scopes)
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:
@@ -573,6 +577,9 @@ class DrainHostIn(BaseModel):
     adapters: list[str] = []
     seats: int = 0
     keep: list[dict] = []
+    #: GRPH-2594. Public scope keys this host may seat. Empty or omitted seats the
+    #: whole record, and replaces whatever the previous cycle stored.
+    scopes: list[str] = []
 
 
 @router.post("/drain-host")
@@ -590,7 +597,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
                                        host=body.host, host_id=body.host_id,
                                        host_proof=body.host_proof, capacity=body.capacity,
-                                       adapters=body.adapters, seats=body.seats, keep=body.keep)
+                                       adapters=body.adapters, seats=body.seats, keep=body.keep,
+                                       scopes=body.scopes)
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:

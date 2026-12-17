@@ -278,7 +278,10 @@ drain and ask for no lease.
 Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
 each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
 `POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and
-a refused or unanswered ask seats nothing. A cluster the record shows another host leasing
+a refused or unanswered ask seats nothing. A host that declares `scopes` (a joined host names
+the one scope it was installed for) is granted no cluster outside those scopes. Empty or
+omitted scopes seat the whole record. The limit is seating only: the host still reads the
+whole record and may hold its merger lease. A cluster the record shows another host leasing
 (`drains[].leases`) is held, not counted as free work. Every cycle the host declares its
 capacity, adapters and seats and renews the leases its live seats build
 (`POST /api/fleet/drain-host`); a finished seat's lease is given back on that cycle. A host that
@@ -312,10 +315,12 @@ Host capacity is the memory gate's count plus adapter availability: the run's ow
 any `--tier` lane or matrix harness installed on PATH. With none usable the drain seats
 nothing and logs `drain_bound` with the reason.
 
-`--prd X` and `--line L` keep working unchanged. At start each creates or reuses a one-scope
-record named after the service (or the scope's key for a one-off run): its own record is
-reused, otherwise `add_to_drain` makes it. This is best effort: a refusal (an unapproved PRD,
-coverage gaps, an older server) is one log line, and the run drains its one scope as before.
+`--prd X` and `--line L` keep working when X is in no record, or only in the record named
+after this unit (the service name, else the scope's key). At start each creates or reuses
+that one-scope record: its own record is reused, otherwise `add_to_drain` makes it. This is
+best effort: a refusal (an unapproved PRD, coverage gaps, an older server) or a read that
+fails is one log line, and the run drains its one scope as before. When X is already in a
+different record, the run joins that record instead, below.
 
 **Moving a single-PRD service into a shared drain** is removing the old unit, then one
 `add_to_drain`:
@@ -338,12 +343,18 @@ another drain is left there, and a `--drain` unit's removal never touches the re
 The record of a one-off `until --prd X` (no service) is named after X and is released by
 hand the same way.
 
-A unit whose scope is already in another drain record (an old unit still installed after its
-scope moved, or a second host's new unit whose name differs from the first host's record) does
-not take the scope back and does not stop: its log names the record that holds the scope and
-says `until --drain <that name>` is how this host joins it. It does not tell you to uninstall
-the unit, because on a second host that is the unit you just installed. An old unit left after
-a move is yours to remove.
+A `--prd X` or `--line X` unit that starts while X is already in another drain record joins
+that record (GRPH-2594). It does not create a one-scope record of its own and it does not
+call `add_to_drain`. The log and the JSON summary say `joined <record>` once at start. The
+run then leases each cluster before seating it, declares itself with `drain-host` and
+`scopes: [X]`, and asks for the merger lease by that record. It seats only X: the server
+grants it no cluster whose item sits in another scope of the record. The record's other
+scopes stay for every other host. This host still reads the whole record, posts its
+declaration and notices on it, and may hold the record's merger lease. Two hosts asking for
+the same cluster of X are still decided by the per-cluster lease, first ask wins. A joining
+run that cannot read the record at start seats nothing and exits `server_unreachable`, or
+`config` when the record is gone. It does not tell you to uninstall the unit, because on a
+second host that is the unit you just installed.
 
 ## Harness config
 

@@ -250,7 +250,7 @@ class DrainLeases:
     """
 
     def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
-                 clock=time.monotonic, state_dir=None):
+                 clock=time.monotonic, state_dir=None, scopes: list[str] | None = None):
         self.client = client
         self.drain = drain
         self.agent_id = agent_id
@@ -266,6 +266,8 @@ class DrainLeases:
         # Set when the server refused the id twice in one declaration. Seating waits
         # until a later declaration is accepted.
         self.id_blocked = False
+        # GRPH-2594. The scopes this host may seat. None seats the whole record.
+        self.scopes = [s for s in (scopes or []) if s] or None
         self.held: dict[str, list[str]] = {}
         self.lease_seconds = 150
         self._kept_at = 0.0
@@ -281,8 +283,9 @@ class DrainLeases:
 
     def _ask(self, items: list[str], **kw) -> dict | None:
         try:
+            limited = {"scopes": list(self.scopes)} if self.scopes else {}
             got = self.client.post_cluster_lease(agent_id=self.agent_id, drain=self.drain,
-                                                 items=items, host=self.host, **kw)
+                                                 items=items, host=self.host, **limited, **kw)
         except Exception as exc:  # noqa: BLE001 — unread is not granted
             self._say("unread", "cluster_lease_unread",
                       f"cluster lease on drain {self.drain!r} not read ({exc}); "
@@ -461,10 +464,11 @@ class DrainLeases:
 
     def _post_host(self, *, capacity, names, seats, rows) -> dict:
         proof = self._proof()
+        limited = {"scopes": list(self.scopes)} if self.scopes else {}
         return self.client.post_drain_host(
             agent_id=self.agent_id, drain=self.drain, host=self.host, capacity=capacity,
             adapters=names, seats=seats, keep=rows, host_id=self._token(),
-            **({"host_proof": proof} if proof else {}))
+            **({"host_proof": proof} if proof else {}), **limited)
 
     def _take_reply(self, got) -> dict | None:
         """Record the window and any leases this host lost. A non-dict did not land."""
