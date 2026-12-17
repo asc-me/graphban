@@ -2176,7 +2176,93 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
     )
 
 
-def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Worktree:
+def path_matches(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """True when `path` matches a shared or generated pattern.
+
+    The same rule as `app.services.rules.matches_shared`: exact, a `/` or `/**` prefix,
+    or a glob. `**/name` matches `name` at the repo root. The fleet cannot import the
+    backend, so the two functions are kept in step by the tests on each side.
+    """
+    import fnmatch
+    path = (path or "").strip().replace("\\", "/")
+    if not path:
+        return False
+    for raw in patterns or ():
+        pat = (raw or "").strip().replace("\\", "/")
+        if not pat:
+            continue
+        if path == pat or (pat.endswith("/") and path.startswith(pat)):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if prefix and (path == prefix or path.startswith(prefix + "/")):
+                return True
+            continue
+        if pat.startswith("**/"):
+            rest = pat[3:]
+            if rest and (path == rest or path.endswith("/" + rest)
+                         or fnmatch.fnmatchcase(path, rest)):
+                return True
+        if any(c in pat for c in "*?[") and fnmatch.fnmatchcase(path, pat):
+            return True
+    return False
+
+
+def _run_generator(cwd: Path, generator: str) -> str:
+    """Run the project's generator in `cwd`. "" on success, otherwise the reason."""
+    import shlex
+    try:
+        argv = shlex.split(generator or "")
+    except ValueError as exc:
+        return f"generator command could not be read ({exc})"
+    if not argv:
+        return "no generator command"
+    proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True)
+    if proc.returncode != 0:
+        lines = [ln.strip() for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
+                 if ln.strip()]
+        return lines[-1][:200] if lines else f"exit {proc.returncode}"
+    return ""
+
+
+def _markers_left(cwd: Path, paths: list[str]) -> str:
+    """A generated path that still contains conflict markers, or ""."""
+    for rel in paths:
+        file = cwd / rel
+        if not file.is_file():
+            return rel
+        text = file.read_text(errors="replace")
+        if text.startswith("<<<<<<<") or "\n<<<<<<<" in text:
+            return rel
+    return ""
+
+
+def _complete_generated(cwd: Path, paths: list[str], generator: str) -> str:
+    """Rewrite `paths` with the generator and stage them onto an in-progress merge or rebase.
+
+    "" when they are staged and carry no conflict markers. The caller commits or continues.
+    """
+    reason = _run_generator(cwd, generator)
+    if reason:
+        return reason
+    added = subprocess.run(["git", "add", "--", *paths], cwd=str(cwd),
+                           capture_output=True, text=True)
+    if added.returncode != 0:
+        return ((added.stderr or added.stdout or "git add failed").strip())[:200]
+    unmerged = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=U"],
+        cwd=str(cwd), capture_output=True, text=True)
+    left = [ln.strip() for ln in (unmerged.stdout or "").splitlines() if ln.strip()]
+    if left:
+        return "generator did not rewrite " + ", ".join(left[:5])
+    marked = _markers_left(cwd, paths)
+    if marked:
+        return f"generator left conflict markers in {marked}"
+    return ""
+
+
+def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
+                   generator: str = "", generated: tuple[str, ...] | list[str] = ()) -> Worktree:
     """Checkout the item's bounced branch and merge `base` into it (GRPH-1031).
 
     A bounce of a pushed PR is not a salvage: the head is on the remote, the item is
@@ -2210,7 +2296,12 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
     head = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
                 check=False).strip()
     conflicts = conflicted_paths(repo, base_sha, branch)
-    if conflicts:
+    # GRPH-2610: a conflict that is only generated files is regenerated, not left for a
+    # hand merge. Any other file keeps today's path — the child is told which files clash.
+    # No generator means no regeneration: an empty command must not look like a clean merge.
+    generated_only = bool(generator) and bool(conflicts) and all(
+        path_matches(p, generated) for p in conflicts)
+    if conflicts and not generated_only:
         return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
                         behind_ref=merge_from, behind_conflicts=conflicts,
                         resumed_head=head)
@@ -2221,6 +2312,20 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
         cwd=str(path), capture_output=True, text=True,
     )
     if proc.returncode != 0:
+        if generated_only:
+            reason = _complete_generated(path, list(conflicts or []), generator)
+            if not reason:
+                committed = subprocess.run(
+                    ["git", "commit", "--no-edit"], cwd=str(path),
+                    capture_output=True, text=True, env=_identity_env(path))
+                if committed.returncode == 0:
+                    return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
+                                    merged_ref=merge_from, merged_ref_sha=base_sha,
+                                    resumed_head=head)
+                reason = ((committed.stderr or committed.stdout or "commit failed").strip())[:200]
+            subprocess.run(["git", "merge", "--abort"], cwd=str(path),
+                           capture_output=True, text=True)
+            raise ResumeFailed(f"regeneration failed: {reason}")
         subprocess.run(["git", "merge", "--abort"], cwd=str(path),
                        capture_output=True, text=True)
         raise ResumeFailed(
@@ -2547,7 +2652,9 @@ def _identity_env(cwd: Path | str) -> dict[str, str]:
     return env
 
 
-def merge_ref_into(repo: Path | str, branch: str, ref: str) -> Merged:
+def merge_ref_into(repo: Path | str, branch: str, ref: str, *,
+                   generator: str = "",
+                   generated: tuple[str, ...] | list[str] = ()) -> Merged:
     """Merge `ref` into `branch` with a real merge commit (GRPH-1236). Never a rebase.
 
     The branch's own commits keep their shas, so nothing already pushed is rewritten and
@@ -2574,6 +2681,23 @@ def merge_ref_into(repo: Path | str, branch: str, ref: str) -> Merged:
             cwd=str(tree), capture_output=True, text=True, env=env,
         )
         if proc.returncode != 0:
+            conflicts = conflicted_paths(repo, ref_sha, branch) or []
+            generated_only = bool(generator) and bool(conflicts) and all(
+                path_matches(p, generated) for p in conflicts)
+            if generated_only:
+                reason = _complete_generated(tree, list(conflicts), generator)
+                if not reason:
+                    committed = subprocess.run(
+                        ["git", "commit", "--no-edit"], cwd=str(tree),
+                        capture_output=True, text=True, env=env)
+                    if committed.returncode == 0:
+                        sha = _git(tree, "rev-parse", "HEAD").strip()
+                        return Merged(branch=branch, ref=ref, sha=sha, ref_sha=ref_sha)
+                    reason = ((committed.stderr or committed.stdout or "commit failed").strip())[:200]
+                subprocess.run(["git", "merge", "--abort"], cwd=str(tree),
+                               capture_output=True, text=True)
+                return Merged(branch=branch, ref=ref, ref_sha=ref_sha,
+                              reason=f"regeneration failed: {reason}")
             subprocess.run(["git", "merge", "--abort"], cwd=str(tree),
                            capture_output=True, text=True)
             why = (proc.stderr.strip() or proc.stdout.strip())[:200]
@@ -2600,6 +2724,133 @@ def merge_ref_into(repo: Path | str, branch: str, ref: str) -> Merged:
     except GitError as exc:
         return Merged(branch=branch, ref=ref, ref_sha=ref_sha, reason=str(exc)[:200])
     return Merged(branch=branch, ref=ref, sha=sha, ref_sha=ref_sha)
+
+
+def _rebasing(cwd: Path) -> bool:
+    """True while `git rebase` is in progress in `cwd`."""
+    for name in ("rebase-merge", "rebase-apply"):
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-path", name],
+            cwd=str(cwd), capture_output=True, text=True,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            continue
+        path = Path(raw)
+        if not path.is_absolute():
+            path = Path(cwd) / path
+        if path.is_dir():
+            return True
+    return False
+
+
+def rebase_regenerating(repo: Path | str, branch: str, onto: str, *,
+                        generator: str = "",
+                        generated: tuple[str, ...] | list[str] = ()) -> tuple[str, str]:
+    """Replay `branch` onto `onto`, regenerating conflicts that are only generated files.
+
+    Returns `(new_sha, "")` when the rebase finished, and `("", reason)` when it did not.
+    A failure aborts, so the branch stays at its old tip. An empty generator does not start
+    a rebase. A conflict in any file that is not generated aborts the same way and is not
+    rewritten: a real conflict is still resolved by hand (GRPH-1389).
+    """
+    import shutil
+    import tempfile
+
+    repo = Path(repo)
+    generator = (generator or "").strip()
+    if not generator:
+        return "", "no generator command"
+    old = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+               check=False).strip()
+    onto_sha = _git(repo, "rev-parse", "--verify", "-q", f"{onto}^{{commit}}",
+                    check=False).strip()
+    if not old or not onto_sha:
+        return "", f"could not resolve {branch} or {onto}"
+    held = _checkout_of(repo, branch)
+    owned = False
+    tree = held if held is not None and held.exists() else None
+    if tree is None:
+        tmp = Path(tempfile.mkdtemp(prefix="gbfleet-rebase-"))
+        try:
+            _git(repo, "worktree", "add", "-q", str(tmp), branch)
+        except GitError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return "", f"could not check out {branch} ({exc})"
+        tree = tmp
+        owned = True
+    else:
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(tree),
+                               capture_output=True, text=True)
+        if (dirty.stdout or "").strip():
+            return "", f"{branch} is checked out with uncommitted work; not rebasing"
+
+    def tip() -> str:
+        return _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+                    check=False).strip()
+
+    def abort() -> None:
+        subprocess.run(["git", "rebase", "--abort"], cwd=str(tree),
+                       capture_output=True, text=True)
+
+    env = _identity_env(tree)
+    env["GIT_EDITOR"] = "true"
+    env["GIT_SEQUENCE_EDITOR"] = "true"
+
+    def run(args: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(tree), capture_output=True,
+                              text=True, env=env)
+
+    try:
+        proc = run(["rebase", onto_sha])
+        guard = 0
+        while proc.returncode != 0 and guard < 40:
+            guard += 1
+            if not _rebasing(tree):
+                why = (proc.stderr or proc.stdout or "rebase failed").strip()[:200]
+                if tip() != old:
+                    abort()
+                return "", why or "rebase failed"
+            unmerged = run(["diff", "--name-only", "--diff-filter=U"])
+            conflicts = [ln.strip() for ln in (unmerged.stdout or "").splitlines() if ln.strip()]
+            if not conflicts or not all(path_matches(p, generated) for p in conflicts):
+                abort()
+                shown = ", ".join(conflicts[:5]) or "files git did not name"
+                return "", f"rebase conflicts in {shown}"
+            reason = _complete_generated(tree, conflicts, generator)
+            if reason:
+                abort()
+                return "", f"regeneration failed: {reason}"
+            proc = run(["-c", "core.editor=true", "rebase", "--continue"])
+            # A conflict in the next commit is not an empty one. Git names
+            # `rebase --skip` in that hint too, and skipping it would drop the
+            # commit and report a clean rebase (GRPH-2610).
+            if proc.returncode != 0 and _rebasing(tree):
+                still = run(["diff", "--name-only", "--diff-filter=U"])
+                if any(ln.strip() for ln in (still.stdout or "").splitlines()):
+                    continue
+                text = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+                if ("no changes" in text or "nothing to commit" in text
+                        or "would make it empty" in text or "now empty" in text):
+                    proc = run(["rebase", "--skip"])
+        if proc.returncode != 0:
+            abort()
+            why = (proc.stderr or proc.stdout or "rebase did not finish").strip()[:200]
+            return "", f"regeneration failed: {why}"
+        if _rebasing(tree):
+            abort()
+            return "", "regeneration failed: rebase did not finish"
+        sha = tip()
+        if not sha:
+            return "", "rebase finished but the branch tip could not be read"
+        return sha, ""
+    finally:
+        if _rebasing(tree):
+            abort()
+        if owned:
+            subprocess.run(["git", "worktree", "remove", "--force", str(tree)],
+                           cwd=str(repo), capture_output=True, text=True)
+            shutil.rmtree(tree, ignore_errors=True)
 
 
 def reaches(repo: Path | str, base: str, commit: str) -> bool | None:
