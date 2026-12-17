@@ -16,7 +16,9 @@ calls `bounce` or `update_item` with `status=next`.
 """
 from __future__ import annotations
 
+import json
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 from gbfleet import propose, until, until_merge
@@ -117,10 +119,46 @@ def test_old_red_does_not_reopen_a_branch_that_moved(git_repo: Path, monkeypatch
     assert [ev for ev, _ in seen if ev == "review_waits_on_pr"] == ["review_waits_on_pr"]
 
 
+def _pr_json(*, mergeable: str, status: str, oid: str) -> str:
+    """A PR that exists, with a commit and an update from this moment."""
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return json.dumps({
+        "mergeable": mergeable,
+        "mergeStateStatus": status,
+        "headRefOid": oid,
+        "baseRefName": "main",
+        "statusCheckRollup": [],
+        "updatedAt": when,
+        "commits": [{"oid": oid, "committedDate": when}],
+    })
+
+
+def _gh_after_open(steps: list[str], body: str):
+    """`auth status` until the PR is opened; `pr view` only after that.
+
+    The merge-state read is `gh pr view`. Before `propose` the pull request
+    does not exist, so that call is not a read of it (GRPH-2591).
+    """
+
+    def gh(repo, *args, **_k):
+        if "propose" not in steps:
+            assert args[:2] == ("auth", "status"), args
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+        steps.append("pr_view")
+        assert args[:3] == ("pr", "view", BRANCH), args
+        return subprocess.CompletedProcess(["gh", *args], 0, body, "")
+
+    return gh
+
+
 def test_a_box_that_can_open_a_pr_does_so_before_the_wait(git_repo: Path, monkeypatch):
-    """The PR for the new head is opened before the row is waited on, and it is not reopened."""
+    """The PR for the new head is opened before the merge-state read and the wait.
+
+    A clean PR just opened still waits. The read is `gh pr view` and it follows
+    `propose`: before that, the branch has no pull request.
+    """
     _unknown(monkeypatch)
-    seen = _events(monkeypatch)
+    _events(monkeypatch)
     steps: list[str] = []
     real_emit = until.observe.emit
 
@@ -134,12 +172,8 @@ def test_a_box_that_can_open_a_pr_does_so_before_the_wait(git_repo: Path, monkey
     _commit(git_repo, "moved head")
     _git(git_repo, "remote", "add", "origin", "https://example.invalid/acme/widget.git")
     monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
-
-    def gh(repo, *args, **_k):
-        assert args[:2] == ("auth", "status")
-        return subprocess.CompletedProcess(["gh", *args], 0, "", "")
-
-    monkeypatch.setattr(propose, "_gh", gh)
+    monkeypatch.setattr(propose, "_gh", _gh_after_open(
+        steps, _pr_json(mergeable="MERGEABLE", status="CLEAN", oid="c" * 40)))
 
     def opened(*_a, **_k):
         steps.append("propose")
@@ -153,10 +187,55 @@ def test_a_box_that_can_open_a_pr_does_so_before_the_wait(git_repo: Path, monkey
         [row], git_repo, set(), planner=planner, agent_id="GRPH-P1", base="main")
     assert blocked == [] and ready == [] and waiting == [row]
     assert _reopened(planner) == []
-    assert steps.index("propose") < steps.index("review_waits_on_ci")
+    assert steps.index("propose") < steps.index("pr_view") < steps.index("review_waits_on_ci")
+    assert steps.count("pr_view") == 1
     assert "review_waits_on_pr" not in steps
     assert any(tool == "post_observation" and args.get("url", "").endswith("/pull/9")
                for tool, args in planner.calls)
+
+
+def test_a_pr_opened_for_the_new_head_bounces_when_it_is_dirty(git_repo: Path, monkeypatch):
+    """After the open, a DIRTY merge state bounces on this pass. The CI wait is not logged.
+
+    Sabotage: drop the `_release_if_ci_will_not_run` call after the open. This row
+    waits (`review_waits_on_ci`) and `pr_view` never happens.
+    """
+    _unknown(monkeypatch)
+    steps: list[str] = []
+    real_emit = until.observe.emit
+
+    def emit(ev, **kw):
+        steps.append(ev)
+        real_emit(ev, **kw)
+
+    monkeypatch.setattr(until.observe, "emit", emit)
+    _git(git_repo, "checkout", "-q", "-b", BRANCH)
+    old = _commit(git_repo, "red head")
+    _commit(git_repo, "moved head")
+    _git(git_repo, "remote", "add", "origin", "https://example.invalid/acme/widget.git")
+    monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose, "rebase_conflicts", lambda *a, **k: ["web/src/App.tsx"])
+    monkeypatch.setattr(propose, "_gh", _gh_after_open(
+        steps, _pr_json(mergeable="CONFLICTING", status="DIRTY", oid="d" * 40)))
+
+    def opened(*_a, **_k):
+        steps.append("propose")
+        return propose.Proposed(branch=BRANCH, url="https://example.invalid/acme/widget/pull/9",
+                                ok=True)
+
+    monkeypatch.setattr(propose, "propose", opened)
+    row = {"id": "GRPH-2562", "branch": BRANCH, "evidence": [_red(old)]}
+    planner = _Planner()
+    ready, waiting, blocked = _ci_attested(
+        [row], git_repo, set(), planner=planner, agent_id="GRPH-P1", base="main")
+    assert ready == [] and waiting == [] and blocked == [row]
+    bounce = [args for tool, args in planner.calls if tool == "bounce"]
+    assert len(bounce) == 1
+    assert "behind origin/main with conflicts; the child resolves them first" in bounce[0]["reason"]
+    assert "web/src/App.tsx" in bounce[0]["reason"]
+    assert bounce[0].get("kind") == "defect"
+    assert steps.index("propose") < steps.index("pr_view") < steps.index("review_pr_conflict")
+    assert "review_waits_on_ci" not in steps
 
 
 def test_a_red_suite_green_on_the_branch_tip_still_goes_back(git_repo: Path, monkeypatch):
