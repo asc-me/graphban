@@ -8,8 +8,6 @@ handed to another child.
 """
 from __future__ import annotations
 
-import os
-import subprocess
 from datetime import timedelta
 
 import pytest
@@ -104,15 +102,15 @@ def test_before_ci_reports_the_claim_stays(db, mode):
     assert item.claimed_by == who
 
 
-def test_a_stale_lease_waiting_on_its_own_head_is_not_claimable(db):
+def test_a_live_lease_waiting_on_its_own_head_is_not_claimable(db):
+    """A holder still inside the lease is not replaced. A stale lease is: the hold ends
+    with the holder, or a head CI never reports stays unclaimable."""
     item = _hold(db, [_ci(OLD, passed=False), _pushed(NEW)])
+    assert items_svc.claimable(item) is False
+
     item.claimed_at = utcnow() - timedelta(hours=2)
     db.commit()
     db.refresh(item)
-
-    assert items_svc.claimable(item) is False
-
-    item.evidence = list(item.evidence) + [_ci(NEW, passed=False)]
     assert items_svc.claimable(item) is True
 
 
@@ -168,12 +166,15 @@ def test_a_cut_from_base_does_not_become_the_head(db):
     assert not any(COMMITTED_MARKER in str(e.get("detail")) for e in item.evidence or [])
 
 
-def test_requeue_skips_an_item_waiting_on_its_own_head(db):
+def test_requeue_releases_an_offline_holder_even_while_it_waits(db):
+    """A holder the roster still calls present keeps the item. An offline holder
+    is released, wait or not: that is the deadline on a head CI never reports."""
     item = _hold(db, [_ci(OLD, passed=False), _pushed(NEW)], who="GRPH-A2637")
-    db.add(Agent(
-        id="GRPH-A2637", project_id="core", number=992637, label="offline",
-        last_seen_at=utcnow() - timedelta(days=1), state="working",
-    ))
+    holder = Agent(
+        id="GRPH-A2637", project_id="core", number=992637, label="present",
+        last_seen_at=utcnow(), state="working",
+    )
+    db.add(holder)
     db.commit()
 
     assert fleet_svc.requeue_offline_items(db, project_id="core") == []
@@ -181,42 +182,13 @@ def test_requeue_skips_an_item_waiting_on_its_own_head(db):
     assert item.status == "in_progress"
     assert item.claimed_by == "GRPH-A2637"
 
-    item.evidence = list(item.evidence) + [_ci(NEW, passed=False)]
+    holder.last_seen_at = utcnow() - timedelta(days=1)
     db.commit()
     released = fleet_svc.requeue_offline_items(db, project_id="core")
     assert item.id in released
     db.refresh(item)
     assert item.status == "next"
     assert item.claimed_by is None
-
-
-def _git(cwd, *args, env):
-    subprocess.run(
-        ["git", "-C", str(cwd), "-c", "commit.gpgsign=false", *args],
-        check=True, env=env, capture_output=True, text=True,
-    )
-
-
-def _repo(path):
-    env = os.environ.copy()
-    env.update({
-        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
-    })
-    _git(path, "init", "-b", "gb/head", env=env)
-    _git(path, "config", "user.email", "t@example.com", env=env)
-    _git(path, "config", "user.name", "t", env=env)
-    (path / "f").write_text("old\n")
-    _git(path, "add", "f", env=env)
-    _git(path, "commit", "-m", "old", env=env)
-    old = subprocess.check_output(
-        ["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    (path / "f").write_text("new\n")
-    _git(path, "add", "f", env=env)
-    _git(path, "commit", "-m", "new", env=env)
-    new = subprocess.check_output(
-        ["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-    return old, new
 
 
 def _rpc(client, key, name, arguments):
@@ -239,71 +211,62 @@ def _mint(client, auth):
     }, headers=auth).json()["plaintext"]
 
 
-def test_a_builder_may_declare_the_branch_tip_and_then_waits(client, auth, db, mode, tmp_path):
-    """The tip is accepted as the head under review. CI has not reported, so the claim
-    stays and the refusal names that tip."""
+def test_a_builder_may_declare_the_observed_push_and_then_waits(client, auth, db, mode):
+    """The supervisor's newest push is the head under review. CI has not reported,
+    so the claim stays and the refusal names that push. No worktree is consulted."""
     mode("agent_targeted")
-    old, new = _repo(tmp_path)
     key = _mint(client, auth)
-    registered = _rpc(client, key, "register_agent", {
-        "worktree": str(tmp_path), "branch": "gb/head", "label": "builder",
-    })
+    registered = _rpc(client, key, "register_agent", {"label": "builder", "branch": "gb/head"})
     assert not registered["result"].get("isError"), registered
     agent_id = registered["result"]["structuredContent"]["agent_id"]
-    item = _hold(db, [_ci(old, passed=False)], head=old, who=agent_id)
+    item = _hold(db, [_ci(OLD, passed=False), _pushed(NEW)], head=OLD, who=agent_id)
     item.branch = "gb/head"
     db.commit()
 
     err = _error(_rpc(client, key, "update_item", {
-        "id": item.id, "agent_id": agent_id, "status": "review", "head_commit": new,
+        "id": item.id, "agent_id": agent_id, "status": "review", "head_commit": NEW,
     }))
 
-    assert err, "a verified tip was refused before the CI wait"
+    assert err, "an observed push was refused before the CI wait"
     assert "waiting for CI" in err["message"]
-    assert new[:12] in err["message"]
+    assert NEW[:12] in err["message"]
     assert "do not exit" in err["message"]
     db.refresh(item)
     assert item.status == "in_progress"
     assert item.claimed_by == agent_id
-    assert item.head_commit == old
+    assert item.head_commit == OLD
 
 
-def test_a_head_that_is_not_the_branch_tip_is_refused(client, auth, db, tmp_path):
-    old, new = _repo(tmp_path)
+def test_a_head_the_supervisor_did_not_observe_is_refused(client, auth, db):
     key = _mint(client, auth)
-    registered = _rpc(client, key, "register_agent", {
-        "worktree": str(tmp_path), "branch": "gb/head", "label": "builder",
-    })
+    registered = _rpc(client, key, "register_agent", {"label": "builder", "branch": "gb/head"})
     agent_id = registered["result"]["structuredContent"]["agent_id"]
-    item = _hold(db, [], head=old, who=agent_id)
+    item = _hold(db, [_pushed(NEW)], head=OLD, who=agent_id)
     item.branch = "gb/head"
     db.commit()
 
     err = _error(_rpc(client, key, "update_item", {
-        "id": item.id, "agent_id": agent_id, "head_commit": old,
+        "id": item.id, "agent_id": agent_id, "head_commit": OLD,
     }))
 
     assert err
     assert "head_commit" in err["message"]
     assert "not on" in err["message"]
     db.refresh(item)
-    assert item.head_commit == old
+    assert item.head_commit == OLD
 
 
-def test_a_cut_from_base_and_a_non_ancestor_are_refused(client, auth, db, tmp_path):
-    _old, new = _repo(tmp_path)
+def test_a_cut_from_base_is_not_a_declarable_head(client, auth, db):
     key = _mint(client, auth)
-    registered = _rpc(client, key, "register_agent", {
-        "worktree": str(tmp_path), "branch": "gb/head", "label": "builder",
-    })
+    registered = _rpc(client, key, "register_agent", {"label": "builder", "branch": "gb/head"})
     agent_id = registered["result"]["structuredContent"]["agent_id"]
-    item = _hold(db, [{"kind": "note", "detail": f"{CUT_FROM_MARKER}{new}"}], head="d" * 40,
+    item = _hold(db, [{"kind": "note", "detail": f"{CUT_FROM_MARKER}{NEW}"}], head="d" * 40,
                  who=agent_id)
     item.branch = "gb/head"
     db.commit()
 
     err = _error(_rpc(client, key, "update_item", {
-        "id": item.id, "agent_id": agent_id, "head_commit": new,
+        "id": item.id, "agent_id": agent_id, "head_commit": NEW,
     }))
     assert err and "head_commit" in err["message"] and "not on" in err["message"]
     db.refresh(item)

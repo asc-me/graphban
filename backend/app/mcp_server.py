@@ -3404,27 +3404,22 @@ def _authorize_proxied(db: Session, name: str, args: dict[str, Any], key: ApiKey
 TOOL_ALIASES = {"report_agentledger_issue": "report_graphban_issue"}
 
 
-def _builder_head_on_branch(db: Session, key: ApiKey, args: dict, session_id: str | None) -> bool:
-    """Whether this call's `head_commit` is the tip of the item's branch (GRPH-2637).
+def _builder_head_on_branch(db: Session, _key: ApiKey, args: dict, _session_id: str | None) -> bool:
+    """Whether this call's `head_commit` is the supervisor's newest observed push (GRPH-2637).
 
-    Authority stays here: a write key may pass the field only when the service can
-    see that sha as the branch tip and a descendant of the recorded head. The service
-    does not know who is asking.
+    Authority stays here: a write key may pass the field only when that sha is already
+    a push note on the item. The service does not read the agent's worktree.
     """
     from app.models import Item
     from app.services import keys as keys_svc
 
-    agent_id = _agent_for_call(db, key, args, session_id)
-    if not agent_id:
-        return False
-    agent = db.get(Agent, agent_id)
     ref = args.get("id") or args.get("item_id")
-    if agent is None or not ref:
+    if not ref:
         return False
     item = db.get(Item, keys_svc.resolve_item(db, ref) or ref)
     if item is None:
         return False
-    return items_svc.declared_head_on_branch(item, agent, str(args.get("head_commit") or ""))
+    return items_svc.declared_head_on_branch(item, str(args.get("head_commit") or ""))
 
 
 def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
@@ -3483,9 +3478,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             for e in (args.get("evidence") or []) if isinstance(e, dict))
         if "gate" not in (key.scopes or []):
             # An attestation stays gate-only. A head_commit alone is the builder naming
-            # the commit it just pushed (GRPH-2637); the server checks it is the branch
-            # tip before the field is passed through. An unverified head is still refused,
-            # and the refusal still names `head_commit`.
+            # the push the supervisor already recorded (GRPH-2637). An unverified head
+            # is still refused, and the refusal still names `head_commit`.
             if attesting or not _builder_head_on_branch(db, key, args, session_id):
                 why = (
                     "the head is not on the item's branch"
@@ -3497,7 +3491,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                     f"api key {key.name!r} has scopes {key.scopes} and cannot write an "
                     f"`attestation` receipt or a `head_commit` — {why}",
                     hint="record your proof as `test` or `sabotage` receipts and let an adapter "
-                         "attest the result, or declare the branch tip you just pushed",
+                         "attest the result, or declare the push the supervisor already recorded",
                 )
             # A verified branch tip is the builder's own push. The self-attest ban below
             # does not apply: the builder is the author, and naming the tip is not an

@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import logging
-import re
-import subprocess  # nosec B404 — argv lists only, never shell=True
+import re  # nosec B404 — argv lists only, never shell=True
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -1457,65 +1456,23 @@ def awaiting_own_ci(item) -> bool:
     return False
 
 
-_GIT_TIMEOUT_S = 5
+def declared_head_on_branch(item, sha: str) -> bool:
+    """Whether `sha` is the newest push the supervisor already observed on this item.
 
-
-def _git_argv(worktree: str, args: tuple[str, ...]) -> list[str]:
-    """Argv for one git command. `git` is resolved from PATH, the same way the rest of the app calls it."""
-    return ["git", "-C", worktree, *args]
-
-
-def _git_out(worktree: str, *args: str) -> subprocess.CompletedProcess | None:
-    """Run one git command in `worktree`. None when git cannot be asked."""
-    if not worktree or worktree.startswith("-") or "\n" in worktree or "\x00" in worktree:
-        return None
-    try:
-        return subprocess.run(  # nosec B603 — fixed git argv, shell stays off
-            _git_argv(worktree, args),
-            capture_output=True, text=True, timeout=_GIT_TIMEOUT_S, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-
-
-def _ref_is_safe(ref: str) -> bool:
-    return bool(ref) and not ref.startswith("-") and ".." not in ref and "\n" not in ref
-
-
-def declared_head_on_branch(item, agent, sha: str) -> bool:
-    """Whether `sha` is the tip of `item.branch` in `agent.worktree`, and a forward move.
-
-    A fact, not an authority. The boundary decides who may ask. The sha has to match
-    `git rev-parse` of the item's branch, the agent's registered branch has to be
-    that same branch, and the sha must not be the cut-from base. When a head is
-    already recorded and differs, it has to be an ancestor of `sha`: a builder
-    cannot roll the column back to an older green commit. Unknown is not on the
-    branch — a git failure refuses.
+    A fact, not an authority. The boundary decides who may ask. The server does not
+    read the agent's worktree: that path is on the agent's machine, so a server on
+    another host cannot see it, and on a shared host the agent can point it at a
+    repo it built for the purpose. A `gbfleet: committed` or `gbfleet: head is`
+    note is the observation. The declared sha has to be the newest of those, and
+    not the cut-from base. Anything else is not on the branch.
     """
-    declared = (sha or "").strip().lower()
-    if not _COMMIT.fullmatch(declared) or agent is None or item is None:
-        return False
-    worktree = (getattr(agent, "worktree", None) or "").strip()
-    branch = (getattr(item, "branch", None) or "").strip()
-    agent_branch = (getattr(agent, "branch", None) or "").strip()
-    if not _ref_is_safe(branch) or branch != agent_branch:
+    declared = (sha or "").strip()
+    if not _COMMIT.fullmatch(declared) or item is None:
         return False
     if any(same_commit(declared, base) for base in cut_from_commits(getattr(item, "evidence", None))):
         return False
-    proc = _git_out(worktree, "rev-parse", "--verify", branch)
-    if proc is None or proc.returncode != 0:
-        return False
-    tip = (proc.stdout or "").strip().lower()
-    if not same_commit(tip, declared):
-        return False
-    recorded = (getattr(item, "head_commit", None) or "").strip().lower()
-    if recorded and not same_commit(recorded, declared):
-        if not _COMMIT.fullmatch(recorded):
-            return False
-        ancestor = _git_out(worktree, "merge-base", "--is-ancestor", recorded, declared)
-        if ancestor is None or ancestor.returncode != 0:
-            return False
-    return True
+    pushed = newest_pushed_head(item)
+    return bool(pushed) and same_commit(pushed, declared)
 
 
 def same_commit(a: str | None, b: str | None) -> bool:
@@ -4055,10 +4012,11 @@ def _is_claimable(it: Item, cutoff) -> bool:
     from app.services.waits import is_decision_wait
     if is_decision_wait(it):
         return False
-    # GRPH-2637. A stale lease is claimable, and that is how a second child was handed
-    # an item whose builder had already pushed and was waiting on CI. The hold is the
-    # push, not the lease: it covers every status, including `next` after a release.
-    if awaiting_own_ci(it):
+    # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
+    # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and
+    # keeping the item unclaimable then is how a head CI never reports stays stuck.
+    if (awaiting_own_ci(it) and it.claimed_by and it.claimed_at is not None
+            and _aware(it.claimed_at) >= cutoff):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:

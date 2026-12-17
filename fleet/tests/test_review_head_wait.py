@@ -7,6 +7,7 @@ still fails if `seed_awaits_own_ci` stops reading the row.
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -51,7 +52,8 @@ def _waiting_row(*, reported_at_head=False):
     if reported_at_head:
         evidence.append({"kind": "attestation", "commit": HEAD,
                          "predicates": [{"name": "suite_green", "passed": False}]})
-    return {"claimed_by": "GRPH-A1", "head_commit": OLD, "evidence": evidence}
+    return {"claimed_by": "GRPH-A1", "claimed_at": time.time(), "head_commit": OLD,
+            "evidence": evidence}
 
 
 def _calls(client, tool):
@@ -93,6 +95,13 @@ def test_a_seed_waiting_on_its_own_head_is_not_spawned():
     row = _waiting_row()
     assert until_mod.seed_awaits_own_ci(_Planner(row), "GRPH-1") is True
     assert until_mod.seed_awaits_own_ci(_Planner(_waiting_row(reported_at_head=True)), "GRPH-1") is False
-    fresh = {"head_commit": "", "evidence": [
-        {"kind": "note", "detail": f"gbfleet: committed {HEAD} on `gb/x` by GRPH-A1"}]}
+    fresh = {"head_commit": "", "claimed_by": "GRPH-A1", "claimed_at": time.time(),
+             "evidence": [
+                 {"kind": "note", "detail": f"gbfleet: committed {HEAD} on `gb/x` by GRPH-A1"}]}
     assert until_mod.seed_awaits_own_ci(_Planner(fresh), "GRPH-1") is False
+    gone = _waiting_row()
+    gone["claimed_by"] = ""
+    assert until_mod.seed_awaits_own_ci(_Planner(gone), "GRPH-1") is False
+    stale = _waiting_row()
+    stale["claimed_at"] = time.time() - 3600
+    assert until_mod.seed_awaits_own_ci(_Planner(stale), "GRPH-1") is False

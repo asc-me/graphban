@@ -5888,11 +5888,10 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
 
     released: list[str] = []
     for it in db.scalars(select(Item).where(Item.claimed_by.in_(offline_ids))).all():
-        # GRPH-2637. Releasing this row is the incident: the child exited waiting on CI
-        # for its own push, `on_outcome` recorded released, and the tier escalated.
-        # The claim stays until suite_green is reported at that head.
-        if items_svc.awaiting_own_ci(it):
-            continue
+        # GRPH-2637. This loop only sees holders the roster calls offline. A live
+        # builder waiting on CI is not here, and `_is_claimable` keeps their item.
+        # An offline holder is released even while that wait is open: a dead builder
+        # whose CI never reports must not pin the item past the lease.
         if items_svc.release_item(db, it.id, it.claimed_by):
             released.append(it.id)
     return released

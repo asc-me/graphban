@@ -158,17 +158,37 @@ from .until_delegate import (
 #: against (two terminals on one key are two agents). `search_items` is how idle sees
 #: `review` and typed waits — a read, not a supervisor write. Neither belongs in
 #: `ALLOWED_TOOLS`.
+# items.DEFAULT_LEASE_SECONDS. A holder quiet longer than this is not waiting on CI.
+_LEASE_S = 600
+
+
+def _claim_is_live(row: dict) -> bool:
+    """Whether `row` still has a holder inside the lease.
+
+    `claimed_at` from the ledger is epoch seconds. Missing, blank, or older than
+    the lease is not a live wait: the drain may spawn.
+    """
+    if not str(row.get("claimed_by") or "").strip():
+        return False
+    raw = row.get("claimed_at")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return False
+    return (time.time() - float(raw)) < _LEASE_S
+
+
 def seed_awaits_own_ci(planner, seed: str) -> bool:
     """Whether spawning `seed` would be a second builder on its own unreported push (GRPH-2637).
 
     ``items.awaiting_own_ci`` is canonical; ``awaiting_own_ci`` is the fleet copy.
-    Unreadable is not a wait: a row this client cannot fetch still spawns.
+    Unreadable is not a wait: a row this client cannot fetch still spawns. A wait
+    with no live claim does not hold either — the holder is gone, and CI that never
+    reports must not keep the item out of the drain.
     """
     try:
         row = planner.call("get_item_details", id=seed)
     except Exception:  # noqa: BLE001 — unknown is not a hold; the spawn proceeds
         return False
-    return isinstance(row, dict) and awaiting_own_ci(row)
+    return isinstance(row, dict) and awaiting_own_ci(row) and _claim_is_live(row)
 
 
 PLANNER_TOOLS: frozenset[str] = frozenset({
