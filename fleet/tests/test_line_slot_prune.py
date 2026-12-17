@@ -106,12 +106,60 @@ def test_prune_deletes_only_the_safe_kinds(git_repo: Path, tmp_path: Path):
 def test_prune_never_deletes_on_an_unread_pr_listing(git_repo: Path, tmp_path: Path):
     _kinds(git_repo, tmp_path)
     before = _local(git_repo)
-    pruned = wt_mod.prune_wave_branches(git_repo, "line", "main", None)
+    pruned = wt_mod.prune_wave_branches(git_repo, "line", "main", None,
+                                        gh_auth=lambda _repo: None)
     assert pruned.removed == [] and pruned.skipped
     assert _local(git_repo) == before
     pruned = wt_mod.prune_wave_branches(git_repo, "line", "", [])
     assert pruned.removed == [] and pruned.skipped
     assert _local(git_repo) == before
+
+
+# GRPH-2559. Sabotage: drop the `logged_in is False` branch in prune_wave_branches; the
+# first test goes red. Make it fire on None; the second goes red.
+def test_an_unread_listing_because_gh_is_not_logged_in_says_so(git_repo: Path,
+                                                               tmp_path: Path):
+    _kinds(git_repo, tmp_path)
+    before = _local(git_repo)
+    pruned = wt_mod.prune_wave_branches(git_repo, "line", "main", None,
+                                        gh_auth=lambda _repo: False)
+    assert pruned.removed == []
+    assert _local(git_repo) == before
+    assert "not logged in" in pruned.skipped
+    assert "deploy key only pushes" in pruned.skipped
+    assert "could not be read" not in pruned.skipped
+
+
+def test_a_listing_that_failed_with_gh_logged_in_stays_could_not_be_read(
+        git_repo: Path, tmp_path: Path):
+    _kinds(git_repo, tmp_path)
+    before = _local(git_repo)
+    for answer in (True, None):
+        pruned = wt_mod.prune_wave_branches(git_repo, "line", "main", None,
+                                            gh_auth=lambda _repo, a=answer: a)
+        assert pruned.skipped == "the PR listing could not be read"
+        assert pruned.removed == [] and _local(git_repo) == before
+
+
+def test_gh_logged_in_reads_the_exit_code_and_never_the_token(monkeypatch, tmp_path: Path):
+    import subprocess as sp
+
+    def run(code, out="", err=""):
+        return lambda *a, **k: sp.CompletedProcess([], code, out, err)
+
+    monkeypatch.setattr(wt_mod.subprocess, "run", run(0, err="Token: gho_****"))
+    assert wt_mod.gh_logged_in(tmp_path) is True
+    monkeypatch.setattr(wt_mod.subprocess, "run", run(
+        1, err="You are not logged into any GitHub hosts. To log in, run: gh auth login"))
+    assert wt_mod.gh_logged_in(tmp_path) is False
+    monkeypatch.setattr(wt_mod.subprocess, "run", run(1, err="HTTP 502"))
+    assert wt_mod.gh_logged_in(tmp_path) is None
+
+    def missing(*a, **k):
+        raise FileNotFoundError("gh")
+    monkeypatch.setattr(wt_mod.subprocess, "run", missing)
+    assert wt_mod.gh_logged_in(tmp_path) is None
+    assert "gho_" not in wt_mod.GH_NOT_LOGGED_IN
 
 
 def test_prune_never_touches_a_remote_branch(git_repo: Path, tmp_path: Path):

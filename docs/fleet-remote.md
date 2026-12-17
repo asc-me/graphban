@@ -104,6 +104,16 @@ deploy keys need two SSH `Host` aliases in `~/.ssh/config` (each with `HostName 
 its own `IdentityFile`, plus `IdentitiesOnly yes`), and each clone's remote uses its alias;
 otherwise the first key is offered to both repositories.
 
+### A deploy key pushes; it does not log `gh` in
+
+A deploy key (or any ssh key) is a git credential only. The drain also opens and lists PRs
+through `gh`, which talks to the GitHub API and needs its own credential: run `gh auth login`
+as the service user, or put `GH_TOKEN` in the service's environment file from step 5. Check it
+with `gh auth status`. Without it, `git push --dry-run` above passes and every finished child
+still waits: `review_waits_on_pr` says this host's `gh` is not logged in, `branch_prune` skips
+with the same sentence and deletes nothing, and the CI rollup reads `unknown`. Neither line
+prints a token, and neither should anything you add to the log.
+
 ### The lock wants its own clone
 
 The supervisor's repository lock is keyed on the git **common dir**, so it covers a whole clone
