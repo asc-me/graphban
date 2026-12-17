@@ -640,14 +640,26 @@ def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
 
 @router.get("/drain-cycles")
 def get_drain_cycles(project_id: str | None = None, db: Session = Depends(get_db),
-                     key: ApiKey = Depends(get_agent_key)):
+                     who=Depends(get_user_or_agent_key)):
     """Finished cycles on this project's drains. `governed` is true because this looked.
 
     An empty list means nothing has been recorded. That is not a clean cycle.
+
+    Same credential split as the other fleet watcher reads (`GET /watchers/paused`):
+    a person names `project_id` and needs read on it; a key reads a project it can
+    write, defaulting to its own. Either refusal is 404, the same answer as a
+    project that does not exist. API-key-only answered 401 to a session, which the
+    cross-org read sweep treats as a leak.
     """
     from app.services import drains as drains_svc
 
-    pid = _watcher_project(db, key, project_id)
+    if isinstance(who, ApiKey):
+        pid = _watcher_project(db, who, project_id)
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, who.id, project_id)
+        pid = project_id
     return drains_svc.list_cycles(db, pid)
 
 
