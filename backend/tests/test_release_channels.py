@@ -90,13 +90,26 @@ class PromoteGH:
 
 
 def _promote(monkeypatch, tmp_path, gh: PromoteGH):
+    """The helper `promote` calls after the soak. `main(["promote-box"])` refuses."""
+    monkeypatch.chdir(_repo(tmp_path))
+    return rel.cmd_promote_box(BOX, gh_run=gh)
+
+
+def test_promote_box_refuses_an_unsoaked_cut(tmp_path, monkeypatch, capsys):
+    """The subcommand is the bypass. Wiring it back to the helper promotes with no soak."""
+    gh = PromoteGH()
     monkeypatch.chdir(_repo(tmp_path))
     monkeypatch.setattr(rel, "gh", gh)
-    return rel.main(["promote-box", BOX])
+    assert rel.main(["promote-box", BOX]) == 1
+    err = capsys.readouterr().err
+    assert "soak" in err
+    assert f"`promote {BOX}`" in err
+    assert "not promoting" in err
+    assert gh.edited_with() is None
 
 
 def test_promote_box_keeps_the_tarball_checksum(tmp_path, monkeypatch, capsys):
-    """The call is `main`: a dispatch that returns 0 without editing passes none of this."""
+    """`promote` calls this helper. A helper that edits without reading the checksum passes none of this."""
     gh = PromoteGH()
     assert _promote(monkeypatch, tmp_path, gh) == 0
     assert gh.edited_with() == ["release", "edit", BOX, "--prerelease=false", "--latest=true"]
@@ -147,14 +160,12 @@ def test_promote_box_refuses_when_the_tag_is_absent_from_the_release_list(tmp_pa
     assert "not the latest" in capsys.readouterr().err
 
 
-def test_promote_box_refuses_a_name_that_is_not_a_box_cut(tmp_path, monkeypatch):
-    monkeypatch.chdir(_repo(tmp_path))
-
+def test_promote_box_refuses_a_name_that_is_not_a_box_cut(capsys):
     def boom(args):
         raise AssertionError(args)
 
-    monkeypatch.setattr(rel, "gh", boom)
-    assert rel.main(["promote-box", "fleet-v0.18.76"]) == 1
+    assert rel.cmd_promote_box("fleet-v0.18.76", gh_run=boom) == 1
+    assert "not a box cut" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("package", ["fleet", "cli"])

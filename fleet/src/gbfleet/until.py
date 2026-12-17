@@ -32,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 from . import adopt as adopt_mod
+from . import drain_cycle as drain_cycle_mod
 from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
@@ -718,6 +719,12 @@ def run(
                             claimed=bool(progress.get("claimed")))
                 stall = _count_pass(planner, seen, stall_path, stall, progress,
                                     prd=None if line else prd, on_notice=on_notice)
+                if view is not None:
+                    drain_cycle_mod.note_finished_cycle(
+                        planner, drain=view.ref,
+                        stalled=bool((stall or {}).get("stall")),
+                        agent_id=str(getattr(wave, "planner_agent_id", "") or ""),
+                        state_dir=state)
 
             def _cycle() -> Report:
               nonlocal loop_minted, stall, mark, cycles
