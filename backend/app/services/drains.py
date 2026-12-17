@@ -24,6 +24,7 @@ limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
 from __future__ import annotations
 
 import re
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
@@ -914,6 +915,28 @@ def _host_id_token(host_id: str | None) -> str:
     return token
 
 
+def _host_proof_token(host_proof: str | None) -> str:
+    """The restart secret, or '' when the caller sent none. A present value that is not
+    hex is a broken client, not a missing secret."""
+    token = (host_proof or "").strip().lower()
+    if not token:
+        return ""
+    if _HOST_ID.fullmatch(token) is None:
+        raise DrainRefused("host proof must be at least 64 bits of hex")
+    return token
+
+
+def _proof_matches(have: str | None, sent: str) -> bool:
+    if not sent or not have or len(have) != len(sent):
+        return False
+    return secrets.compare_digest(have, sent)
+
+
+def _issue_proof() -> str:
+    """128 bits. Rotated on every accepted declaration, so a copied file goes stale."""
+    return secrets.token_hex(16)
+
+
 def _row_live(row: DrainHost, drain: Drain, now: datetime) -> bool:
     """The same clock `hosts_payload` uses: a declaration inside the lease window is live."""
     seen = _aware(row.seen_at)
@@ -928,13 +951,17 @@ def _host_id_row(db: Session, drain_id: str, token: str) -> DrainHost | None:
 def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
                  reason: str | None = None, renewed: list[str] | None = None,
                  released: list[str] | None = None, lost: list[str] | None = None,
-                 expires: datetime | None = None) -> dict:
+                 expires: datetime | None = None, host_proof: str | None = None) -> dict:
     out = {"drain": drain.name, "drain_id": drain.id, "host": name,
            "host_id": token or None, "accepted": accepted,
            "lease_seconds": lease_seconds_for(drain),
            "renewed": sorted(renewed or []), "released": sorted(released or []),
            "lost": sorted(lost or []),
            "expires_at": expires.isoformat() if expires else None}
+    # Only an accepted declaration learns the next secret. A refusal that carried it
+    # would hand a colliding host the means to take the id.
+    if accepted and host_proof:
+        out["host_proof"] = host_proof
     if reason:
         out["reason"] = reason
     return out
@@ -943,7 +970,7 @@ def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
 def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
                  capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
                  keep: Iterable[dict] = (), host_id: str | None = None,
-                 now: datetime | None = None) -> dict:
+                 host_proof: str | None = None, now: datetime | None = None) -> dict:
     """One host's cycle on its drain: what it offers, and the leases it still builds.
 
     Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
@@ -959,6 +986,12 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     declaration has lapsed. Two callers inserting one new id are settled by the unique
     column: the insert that loses is the same refusal, not an error. A call that sends no
     id is an older client and is still one row per hostname.
+
+    `host_proof` is the secret the last accepted declaration of this id returned. A restart
+    registers a new agent while the old row is still live; presenting the current secret
+    keeps the id and rotates it. A clone that copied the files presents the same secret, so
+    the displaced agent is remembered for one declaration and takes the id back if it
+    declares again. A secret the holder has already rotated past is refused outright.
     """
     now = now or datetime.now(timezone.utc)
     drain = _lease_drain(db, project_id, drain_ref)
@@ -971,15 +1004,36 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     if isinstance(seats, bool) or not isinstance(seats, int) or seats < 0:
         raise DrainRefused("seats must be a whole number")
     token = _host_id_token(host_id)
+    proof = _host_proof_token(host_proof) if token else ""
     names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
     if token:
         row = _host_id_row(db, drain.id, token)
+        # Set when this call is the restart (or the displaced agent taking the id back).
+        # The other accepted paths rotate the secret and forget that generation.
+        succeeded = False
         if row is not None and row.agent_id != agent_id and _row_live(row, drain, now):
-            # Refused before any write. The holder keeps its row and its leases, and this
-            # caller has nothing under the id to release — it declares before it leases.
-            return _declaration(
-                drain, name, token, accepted=False,
-                reason=f"host id {token} is already declared by a live host")
+            if _proof_matches(row.host_proof, proof):
+                # Same machine, new agent. The old agent can still reclaim once, with
+                # the secret it holds, if it is in fact still declaring.
+                row.prior_agent_id = row.agent_id
+                row.prior_proof = row.host_proof
+                row.host_proof = _issue_proof()
+                succeeded = True
+            elif (row.prior_agent_id == agent_id
+                  and _proof_matches(row.prior_proof, proof)):
+                # The agent a copied secret displaced is still declaring. It keeps the
+                # id; the copy's secret no longer matches.
+                row.prior_agent_id = None
+                row.prior_proof = None
+                row.host_proof = _issue_proof()
+                succeeded = True
+            else:
+                # Refused before any write. The holder keeps its row and its leases, and
+                # this caller has nothing under the id to release — it declares before
+                # it leases.
+                return _declaration(
+                    drain, name, token, accepted=False,
+                    reason=f"host id {token} is already declared by a live host")
         if row is None:
             # An older row for this hostname that never carried an id. Stamp the id onto
             # it when it is this agent, or when it has stopped declaring. A different
@@ -992,8 +1046,14 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                 row = legacy
         if row is None:
             row = DrainHost(id=f"dhs_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
-                            host_id=token, agent_id=agent_id)
+                            host_id=token, agent_id=agent_id, host_proof=_issue_proof())
             db.add(row)
+        elif not succeeded:
+            # Same agent renewing, or a lapsed row taken by whoever asks. Either way the
+            # previous secret is done: a file copied before this declaration does not match.
+            row.prior_agent_id = None
+            row.prior_proof = None
+            row.host_proof = _issue_proof()
         row.host = name
         row.host_id = token
         row.agent_id = agent_id
@@ -1018,6 +1078,7 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     # Captured before flush: a unique-constraint rollback expires `drain`, and the
     # refusal must still be able to name the drain without reading it back.
     label, drain_id, window_seconds = drain.name, drain.id, lease_seconds_for(drain)
+    issued_proof = row.host_proof if token else None
     try:
         db.flush()
     except IntegrityError:
@@ -1065,4 +1126,5 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                    .execution_options(synchronize_session=False))
     db.commit()
     return _declaration(drain, name, token, accepted=True, renewed=renewed,
-                        released=released, lost=lost, expires=expires)
+                        released=released, lost=lost, expires=expires,
+                        host_proof=issued_proof)

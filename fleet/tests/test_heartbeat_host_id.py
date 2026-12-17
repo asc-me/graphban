@@ -157,6 +157,45 @@ def test_a_disk_error_saving_the_new_id_blocks_without_a_second_post(tmp_path, m
     assert (tmp_path / "host-id").read_text(encoding="utf-8").strip() == saved
 
 
+def test_a_restart_sends_the_saved_proof_and_does_not_replace_the_id(tmp_path):
+    """The new process has a new agent id. It posts the secret saved beside the id, the
+    server accepts, and the id file is the one this machine already had.
+
+    Sabotage: stop passing `host_proof` into `post_drain_host` and `declared[0]` has no
+    proof — the server would refuse the id and this host would draw a new one."""
+    saved = "ab" * 8
+    proof = "cd" * 16
+    fresh = "ef" * 16
+    (tmp_path / "host-id").write_text(saved + "\n", encoding="utf-8")
+    (tmp_path / "host-proof").write_text(proof + "\n", encoding="utf-8")
+    server = _Posts([{"accepted": True, "lease_seconds": 90, "lost": [], "host_proof": fresh}])
+    leases = _leases(server, tmp_path)
+    got = leases.keep([], {}, capacity=1, adapters=())
+    assert got["accepted"] is True
+    assert len(server.declared) == 1
+    assert server.declared[0]["host_id"] == saved
+    assert server.declared[0]["host_proof"] == proof
+    assert (tmp_path / "host-id").read_text(encoding="utf-8").strip() == saved
+    assert (tmp_path / "host-proof").read_text(encoding="utf-8").strip() == fresh
+    assert leases.id_blocked is False
+
+
+def test_a_refused_id_does_not_send_its_proof_with_the_replacement(tmp_path):
+    saved = "ab" * 8
+    proof = "cd" * 16
+    (tmp_path / "host-id").write_text(saved + "\n", encoding="utf-8")
+    (tmp_path / "host-proof").write_text(proof + "\n", encoding="utf-8")
+    server = _Posts([_refused(90), {"accepted": True, "lease_seconds": 90, "lost": [],
+                                    "host_proof": "12" * 16}])
+    leases = _leases(server, tmp_path)
+    got = leases.keep([], {}, capacity=1, adapters=())
+    assert got["accepted"] is True
+    assert server.declared[0]["host_proof"] == proof
+    assert not server.declared[1].get("host_proof")
+    assert server.declared[1]["host_id"] != saved
+    assert (tmp_path / "host-proof").read_text(encoding="utf-8").strip() == "12" * 16
+
+
 def test_until_declares_the_id_saved_in_the_state_directory(
         git_repo, tmp_path, scripts, state, monkeypatch):
     """Caller sabotage: build `DrainLeases` without `state_dir` and the posted id is a new

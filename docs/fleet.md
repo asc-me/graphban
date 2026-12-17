@@ -290,11 +290,15 @@ rather than built twice, and an unreadable remote takes nothing.
 Every host has an id drawn once from the operating system's random source, at least 64 bits,
 saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two
 machines that report the same hostname still have different ids. The id goes on every
-`drain-host` declaration. The server refuses a declaration whose id a live host of that drain
-already has; the refused host draws one new id, saves it, and declares again in the same
-cycle. A second refusal seats nothing until the next declaration, on the same cadence. Wiping
-the state directory makes the machine a new host. A host whose id was accepted is not refused
-for it later, and a refused declaration changes no leases.
+`drain-host` declaration. A restart registers a new supervisor agent while the old row is
+still inside the lease window; it sends the secret the last accepted declaration returned,
+saved beside the id in `host-proof`, and the server accepts the saved id and rotates the
+secret. A clone that copied the files is refused once that secret has rotated. If it copied
+the current secret, the host that held the id takes it back on its next declaration and the
+clone is then refused. The refused host draws one new id, saves it, and declares again in
+the same cycle. A second refusal seats nothing until the next declaration, on the same
+cadence. Wiping the state directory makes the machine a new host. A host whose id was
+accepted is not refused for it later, and a refused declaration changes no leases.
 
 Review coverage comes from the record too: a `--drain` planner registers with
 `capabilities.scope = {"drain": <record>}` and no list of PRDs, and the review-ready watcher

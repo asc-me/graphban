@@ -566,6 +566,9 @@ class DrainHostIn(BaseModel):
     drain: str
     host: str
     host_id: str | None = None
+    # The secret the last accepted declaration of host_id returned. A restart sends it
+    # so the saved id is kept while the old row is still live. Absent: no proof.
+    host_proof: str | None = None
     capacity: int | None = None
     adapters: list[str] = []
     seats: int = 0
@@ -585,7 +588,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         raise HTTPException(422, str(exc)) from exc
     try:
         return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
-                                       host=body.host, host_id=body.host_id, capacity=body.capacity,
+                                       host=body.host, host_id=body.host_id,
+                                       host_proof=body.host_proof, capacity=body.capacity,
                                        adapters=body.adapters, seats=body.seats, keep=body.keep)
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc

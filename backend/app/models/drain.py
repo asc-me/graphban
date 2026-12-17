@@ -164,6 +164,14 @@ class DrainHost(Base):
     # The random id the host saved. NULL means this declaration carried none — an older
     # client, not a collision, and not "nobody looked".
     host_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The secret the last accepted declaration of `host_id` returned (GRPH-2596). A
+    # restart sends it and keeps the id; it is not part of the hosts list, because a
+    # reader of that list could otherwise declare as this machine. NULL: none issued.
+    host_proof: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The agent a copied proof displaced, and the proof that agent still holds, for
+    # one declaration. Cleared when the new holder declares again. NULL: nobody to reclaim.
+    prior_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    prior_proof: Mapped[str | None] = mapped_column(String, nullable=True)
     agent_id: Mapped[str] = mapped_column(String)
     # How many MORE seats the host offered this cycle; NULL is "could not measure".
     capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)

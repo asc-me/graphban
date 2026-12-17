@@ -261,6 +261,8 @@ class DrainLeases:
         # only, so a unit test that never passes a directory does not write ~/.config.
         self.state_dir = state_dir
         self._host_id: str | None = None
+        self._host_proof: str | None = None
+        self._host_proof_read = False
         # Set when the server refused the id twice in one declaration. Seating waits
         # until a later declaration is accepted.
         self.id_blocked = False
@@ -432,10 +434,37 @@ class DrainLeases:
             self._host_id = host_id_mod.new_id()
         return self._host_id
 
+    def _proof(self) -> str | None:
+        """The secret saved beside the host id, read once. None when this host has none yet."""
+        if self._host_proof_read:
+            return self._host_proof
+        self._host_proof_read = True
+        if self.state_dir is not None:
+            self._host_proof = host_id_mod.read_proof(self.state_dir)
+        return self._host_proof
+
+    def _remember_proof(self, got: dict) -> None:
+        """Keep the secret the server just issued. A missed write is said once; the next
+        accepted declaration returns the same secret until it rotates, and this retries."""
+        proof = got.get("host_proof")
+        if not isinstance(proof, str) or not proof:
+            return
+        self._host_proof = proof
+        self._host_proof_read = True
+        if self.state_dir is None:
+            return
+        try:
+            host_id_mod.save_proof(self.state_dir, proof)
+        except OSError as exc:
+            self._say("keep", "host_proof_unwritable",
+                      f"drain {self.drain!r}: the host proof could not be saved ({exc})")
+
     def _post_host(self, *, capacity, names, seats, rows) -> dict:
+        proof = self._proof()
         return self.client.post_drain_host(
             agent_id=self.agent_id, drain=self.drain, host=self.host, capacity=capacity,
-            adapters=names, seats=seats, keep=rows, host_id=self._token())
+            adapters=names, seats=seats, keep=rows, host_id=self._token(),
+            **({"host_proof": proof} if proof else {}))
 
     def _take_reply(self, got) -> dict | None:
         """Record the window and any leases this host lost. A non-dict did not land."""
@@ -475,10 +504,16 @@ class DrainLeases:
             return None
         if landed.get("accepted") is not False:
             # Missing `accepted` is a server from before this field: the post landed.
+            self._remember_proof(landed)
             self.id_blocked = False
             return landed
         try:
             self._host_id = host_id_mod.replace(self.state_dir)
+            # The secret belonged to the id just refused. The new id must not send it.
+            self._host_proof = None
+            self._host_proof_read = True
+            if self.state_dir is not None:
+                host_id_mod.clear_proof(self.state_dir)
         except OSError as exc:
             self.id_blocked = True
             self._say("keep", "host_id_unwritable",
@@ -501,5 +536,6 @@ class DrainLeases:
                       f"drain {self.drain!r}: host id refused twice; seating nothing "
                       "until the next declaration")
             return landed
+        self._remember_proof(landed)
         self.id_blocked = False
         return landed
