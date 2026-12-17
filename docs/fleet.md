@@ -287,6 +287,22 @@ host then takes its work, after checking that the dead host's branch did not mov
 commit it reported; when it moved, the cluster's open items are blocked "held for a person"
 rather than built twice, and an unreadable remote takes nothing.
 
+Every host has an id drawn once from the operating system's random source, at least 64 bits,
+saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two
+machines that report the same hostname still have different ids. The id goes on every
+`drain-host` declaration. A restart registers a new supervisor agent while the old row is
+still inside the lease window; it sends the secret the last accepted declaration returned,
+saved beside the id in `host-proof`, and the server accepts the saved id and rotates the
+secret. A clone that copied the files is refused once that secret has rotated. If it copied
+the current secret, that declaration is accepted and the secret rotates. The host that held
+the id keeps the right to take it back until its last declaration ages out of the lease
+window, including after the copy declares again; once it does, the copy is refused. A
+restart whose old agent never declares again keeps the id once that window passes. The
+refused host draws one new id, saves it, and declares again in
+the same cycle. A second refusal seats nothing until the next declaration, on the same
+cadence. Wiping the state directory makes the machine a new host. A host whose id was
+accepted is not refused for it later, and a refused declaration changes no leases.
+
 Review coverage comes from the record too: a `--drain` planner registers with
 `capabilities.scope = {"drain": <record>}` and no list of PRDs, and the review-ready watcher
 reads that record's scopes from `fleet_status.drains` every cycle.

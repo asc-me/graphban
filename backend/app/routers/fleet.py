@@ -20,6 +20,7 @@ from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
 from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
+from app.schemas import ReservationDiff
 from app.services import events as events_svc
 from app.services import fleet as fleet_svc
 from app.services import fleet_matrix
@@ -559,12 +560,17 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
 class DrainHostIn(BaseModel):
     """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
     leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
-    agent on the drain is given back."""
+    agent on the drain is given back. `host_id` (GRPH-2596) is the id the host saved;
+    absent means an older client, which is still one row per hostname."""
 
     project_id: str | None = None
     agent_id: str
     drain: str
     host: str
+    host_id: str | None = None
+    # The secret the last accepted declaration of host_id returned. A restart sends it
+    # so the saved id is kept while the old row is still live. Absent: no proof.
+    host_proof: str | None = None
     capacity: int | None = None
     adapters: list[str] = []
     seats: int = 0
@@ -587,7 +593,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         raise HTTPException(422, str(exc)) from exc
     try:
         return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
-                                       host=body.host, capacity=body.capacity,
+                                       host=body.host, host_id=body.host_id,
+                                       host_proof=body.host_proof, capacity=body.capacity,
                                        adapters=body.adapters, seats=body.seats, keep=body.keep,
                                        reservation_waits=body.reservation_waits)
     except drains_svc.DrainRefused as exc:
@@ -823,6 +830,8 @@ class ObservationIn(BaseModel):
     #: `kind="rule_would_have"` (GRPH-1778): the observing rule and the outcome it would have had.
     rule_id: str | None = None
     outcome: str | None = None
+    #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
+    diff: ReservationDiff | None = None
 
 
 @router.post("/observations")
@@ -842,6 +851,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             base=body.base, url=body.url, commit=body.commit, reason=body.reason,
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
+            diff=body.diff.model_dump() if body.diff is not None else None,
         )
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

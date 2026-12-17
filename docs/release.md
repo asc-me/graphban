@@ -76,9 +76,11 @@ python3 scripts/graphban_release.py notes          # the body, without packing
 
 Packs **that commit** from a detached worktree (same trap as `deploy.sh` —
 cwd is not the cut), attaches `dist-release/graphban-<tag>.tar.gz` to a
-GitHub Release marked latest, and refuses if the tarball is missing. A
-Release that already exists without the tarball gets `gh release upload`,
-which is how you repair a source-zip-only cut.
+GitHub **pre-release** (`--prerelease --latest=false`), and refuses if the
+tarball is missing or the release is not a pre-release. Nothing from
+`publish` is marked latest, so `/releases/latest` stays on the previous
+Stable cut. A pre-release that already exists without the tarball gets
+`gh release upload`. A release that is not a pre-release is left alone.
 
 Notes list every **first-parent** commit since the previous CalVer tag — one
 entry per landing, whichever way it landed — titled by its PR title
@@ -161,7 +163,9 @@ Off: `"release.requires_items_done": false`.
 Refuses a CalVer tag that already exists on origin at another commit — two sessions cutting
 one version, or a version reused. Checked under the release lock, so two sessions cannot both
 see it free. A GitHub Release that exists without its tarball, on a tag at this same commit,
-is the resume path and is allowed (`publish` uploads the tarball onto it).
+is the resume path and is allowed only when that release is already a
+pre-release (`publish` uploads the tarball onto it). A release that is not a
+pre-release is refused: uploading would put the cut on Stable.
 
 ```
 release: rule release.requires_tag_free: tag 2026.12.5 already exists on origin at 1a2b3c4d5e6f, not 9f8e7d6 — pick the next version (`next`), or fetch and inspect that tag
@@ -172,7 +176,7 @@ refusal says so and names the fix — create the Release on that tag, then rerun
 which uploads the tarball onto it:
 
 ```
-release: rule release.requires_tag_free: tag 2026.12.5 is already on origin at this commit (9f8e7d6), with no GitHub Release — an earlier cut tagged and stopped. Create the Release on that tag (`gh release create 2026.12.5 --verify-tag --title 2026.12.5 --notes "$(python3 scripts/graphban_release.py notes 2026.12.5)"`), then rerun publish, which uploads graphban-2026.12.5.tar.gz onto it
+release: rule release.requires_tag_free: tag 2026.12.5 is already on origin at this commit (9f8e7d6), with no GitHub Release — an earlier cut tagged and stopped. Create the Release on that tag as a pre-release (`gh release create 2026.12.5 --verify-tag --prerelease --latest=false --title 2026.12.5 --notes "$(python3 scripts/graphban_release.py notes 2026.12.5)"`), then rerun publish, which uploads graphban-2026.12.5.tar.gz onto it
 ```
 
 Off: `"release.requires_tag_free": false`.
@@ -237,9 +241,9 @@ release: rule release.requires_scans_clean: 1a2b3c4d5e6f does not pass scans_cle
 A real `publish` (no `--dry-run`) uses the same sentence with *not tagging, not creating the
 GitHub Release*. Do not cut a release to see it.
 
-`/releases/latest` can lag a few seconds after create. Check → Install
-seeing the previous tag is that race, not a missed publish. Wait and Check
-again.
+`publish` does not move `/releases/latest`. The new cut is a Beta pre-release.
+A Stable box keeps seeing the previous cut until that pre-release is promoted.
+Seeing the previous tag after publish is that, not a lag.
 
 ## Apply (the operator gate)
 
@@ -342,7 +346,7 @@ Hand steps, if the script is the thing you do not trust yet:
 TAG=$(python3 scripts/graphban_release.py next)  # or the version already on main
 python3 scripts/graphban_pack.py "$TAG"
 gh release create "$TAG" "dist-release/graphban-${TAG}.tar.gz" \
-  --title "$TAG" --target "$(git rev-parse origin/main)" --latest \
+  --title "$TAG" --target "$(git rev-parse origin/main)" --prerelease --latest=false \
   --notes "$(python3 scripts/graphban_release.py notes --no-fetch)"
 ```
 
