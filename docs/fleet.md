@@ -307,7 +307,10 @@ A host whose measured list lacks `gh` still builds (GRPH-2599). After the child
 pushes, the supervisor records the build outcome and does not open a PR. The
 reason says this host has no `gh`, and a host of the same record that declares
 `gh` opens the PR on its next cycle — the host holding the merger lease — without
-changing the item's status to do it. A host whose list lacks `gh` does not take
+changing the item's status to do it. That host fetches the branch another host
+pushed and compares `<remote>/<branch>` (the PR head stays the bare name). A
+branch it cannot read, or one with nothing beyond the base, is a wait naming
+the item, not a silent skip. A host whose list lacks `gh` does not take
 a signed-off item out of `done` because it could not find a PR. When no live
 host of the record declares `gh`, the record carries one drain notice
 (`POST /api/fleet/drain-notices`, outcome `capability`, condition `gh`) naming

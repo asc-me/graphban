@@ -5,6 +5,7 @@ gb/p73-118"}` and nothing else: the item read `done` while its code was on no PR
 """
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from gbfleet import observe
@@ -12,6 +13,7 @@ from gbfleet import propose as propose_mod
 from gbfleet import supervisor as sup
 from gbfleet.supervisor import Merger, Wave
 
+from tests.conftest import _git
 from tests.test_merge_after_sign_off import REPO, _done_item, _Ledger
 from tests.test_propose import REVIEWED
 
@@ -202,8 +204,14 @@ def test_no_gh_host_leaves_a_signed_off_item_done_and_posts_one_notice(monkeypat
 
 
 def test_a_capable_host_opens_the_handed_off_pr_without_changing_status(monkeypatch):
-    """The build finished in review. The host that declares gh opens the PR."""
+    """The build finished in review. The host that declares gh opens the PR.
+
+    The compare ref is stubbed: this repo path is not a clone. The two-clone
+    test is what fails when the bare branch name is what gets compared.
+    """
     _events, proposals = _wire(monkeypatch)
+    monkeypatch.setattr(
+        sup.wt_mod, "handed_compare_ref", lambda _repo, branch: (branch, ""))
     row = _done_item("GRPH-1440", branch="gb/p73-118", status="review")
     row["evidence"].append({"kind": "note", "detail": propose_mod.NO_GH_HANDOFF, "url": ""})
     client = _Client({"GRPH-1440": row})
@@ -215,6 +223,101 @@ def test_a_capable_host_opens_the_handed_off_pr_without_changing_status(monkeypa
     assert client.items["GRPH-1440"]["status"] == "review"
     assert client.observed and client.observed[0]["kind"] == "pr_opened"
     assert not any(kw.get("status") for _t, kw in client.calls if _t == "update_item")
+
+
+def _two_clones(git_repo, tmp_path: Path):
+    """Builder clone plus a second clone that has only what the builder pushed.
+
+    The second clone is the capable host: it must not already have `gb/handed`
+    as a local branch. Returns `(merger_repo, bare)`.
+    """
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    _git(git_repo, "remote", "add", "origin", str(bare))
+    _git(git_repo, "push", "-q", "origin", "main")
+    merger_repo = tmp_path / "merger"
+    subprocess.run(["git", "clone", "-q", str(bare), str(merger_repo)], check=True)
+    return merger_repo
+
+
+def _handed_row():
+    row = _done_item("GRPH-1440", branch="gb/handed", status="review")
+    row["evidence"].append({"kind": "note", "detail": propose_mod.NO_GH_HANDOFF, "url": ""})
+    return row
+
+
+def _tick_handoff(monkeypatch, merger_repo):
+    events = []
+    opened = {}
+    monkeypatch.setattr(observe, "emit", lambda event, **kw: events.append((event, kw)))
+
+    def fake_propose(repo, branch, base, **kw):
+        opened["branch"] = branch
+        opened["head"] = kw.get("head") or ""
+        opened["base"] = base
+        return propose_mod.Proposed(
+            branch=branch, url="https://github.com/o/r/pull/11", ok=True)
+
+    monkeypatch.setattr(propose_mod, "propose", fake_propose)
+    client = _Client({"GRPH-1440": _handed_row()})
+    merger = Merger(merger_repo, client, enabled=True, base="main", drain="main")
+    merger.tick(Wave(capabilities=["gh", "push"]))
+    return events, opened, client
+
+
+def test_a_capable_host_opens_a_pr_for_the_branch_another_host_pushed(
+        git_repo, tmp_path, monkeypatch):
+    """Sabotage: compare the bare branch name in `_open_handed_pr` and this proposes nothing.
+
+    The capable clone has no local `gb/handed`. `rev-list main..gb/handed` is an
+    unknown revision, which `commits_beyond_base` reports as zero. The ref that
+    is ahead is `origin/gb/handed`, and the PR head stays the bare name.
+    """
+    _git(git_repo, "checkout", "-q", "-b", "gb/handed")
+    (git_repo / "work.txt").write_text("from the host without gh\n", encoding="utf-8")
+    _git(git_repo, "add", "work.txt")
+    _git(git_repo, "commit", "-qm", "GRPH-1440: pushed by a host without gh")
+    sha = _git(git_repo, "rev-parse", "HEAD")
+    merger_repo = _two_clones(git_repo, tmp_path)
+    _git(git_repo, "push", "-q", "origin", "gb/handed")
+    missing = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "refs/heads/gb/handed"],
+        cwd=merger_repo, capture_output=True, text=True)
+    assert missing.returncode != 0, "the capable clone must not already have the local branch"
+
+    events, opened, client = _tick_handoff(monkeypatch, merger_repo)
+
+    assert opened["branch"] == "gb/handed"
+    assert opened["head"] == sha
+    assert _git(merger_repo, "rev-parse", "origin/gb/handed") == sha
+    assert client.items["GRPH-1440"]["status"] == "review"
+    assert any(kind == "wait" and kw.get("kind") == "gh_handoff_opened" for kind, kw in events)
+
+
+def test_a_handed_branch_the_capable_host_cannot_read_waits_by_name(
+        git_repo, tmp_path, monkeypatch):
+    """Nothing pushed. A silent False would leave the item with no PR and no wait."""
+    merger_repo = _two_clones(git_repo, tmp_path)
+
+    events, opened, _client = _tick_handoff(monkeypatch, merger_repo)
+
+    assert opened == {}
+    waits = [kw for kind, kw in events if kind == "wait" and kw.get("kind") == "gh_handoff"]
+    assert waits and waits[0]["item"] == "GRPH-1440"
+    assert "could not read" in waits[0]["detail"]
+
+
+def test_a_handed_branch_with_nothing_beyond_the_base_waits_by_name(
+        git_repo, tmp_path, monkeypatch):
+    merger_repo = _two_clones(git_repo, tmp_path)
+    _git(git_repo, "push", "-q", "origin", "main:gb/handed")
+
+    events, opened, _client = _tick_handoff(monkeypatch, merger_repo)
+
+    assert opened == {}
+    waits = [kw for kind, kw in events if kind == "wait" and kw.get("kind") == "gh_handoff"]
+    assert waits and waits[0]["item"] == "GRPH-1440"
+    assert "no commits beyond" in waits[0]["detail"]
 
 
 def test_a_host_without_push_seats_nothing_and_says_so():

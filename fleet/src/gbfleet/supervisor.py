@@ -5231,26 +5231,43 @@ class Merger:
                 self._handoffs_opened.add(item_id)
 
     def _open_handed_pr(self, item: dict) -> bool:
-        """Propose one handed-off branch. True when a PR url was recorded."""
+        """Propose one handed-off branch. True when a PR url was recorded.
+
+        The branch was pushed by a host that is not this clone. Compare and
+        rev-parse `<remote>/<branch>` after fetching it. `gh pr create --head`
+        still gets the bare name. An unreadable ref, or a ref with nothing
+        beyond the base, is a wait naming the item — the same shape as
+        `_propose_unproposed` — not a silent skip that looks like zero commits.
+        """
         item_id = str(item.get("id") or "")
         branch = str(item.get("branch") or "").strip()
         if not item_id or not branch:
             return False
         base = self.base or "main"
+        compare, unread = wt_mod.handed_compare_ref(self.repo, branch)
+        if not compare:
+            observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                         detail=f"{item_id} waits for a PR: could not read {branch}: "
+                                f"{unread}")
+            return False
         try:
-            ahead = wt_mod.commits_beyond_base(self.repo, branch, base)
+            ahead = wt_mod.commits_beyond_base(self.repo, compare, base)
         except Exception as exc:  # noqa: BLE001 — unreadable is not a PR, and not a status change
             observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
-                         detail=f"{item_id} waits for a PR: could not compare {branch} "
+                         detail=f"{item_id} waits for a PR: could not compare {compare} "
                                 f"with {base}: {exc}")
             return False
         if ahead <= 0:
+            observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                         detail=f"{item_id} waits for a PR: {branch} has no commits "
+                                f"beyond {base}")
             return False
         title, body = propose_mod.describe(
-            branch, [item_id], propose_mod.title_subject(self.repo, branch, base) or "")
+            branch, [item_id],
+            propose_mod.title_subject(self.repo, compare, base) or "")
         prop = propose_mod.propose(
             self.repo, branch, base, title=title, body=body,
-            head=_branch_head(self.repo, branch) or "", items=[item_id])
+            head=_branch_head(self.repo, compare) or "", items=[item_id])
         if not prop.url:
             observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
                          detail=f"{item_id} still has no PR: {prop.reason or 'gh opened no PR'}")
