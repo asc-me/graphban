@@ -2869,6 +2869,16 @@ _FILTER_READS = frozenset({
 })
 
 
+#: GRPH-2614. A `--line` or `--drain` wait pass sends these. They are accepted and
+#: not advertised: the fleet manifest has no room for two more properties, and the
+#: dispatcher already reads fleet filters whether or not the schema lists them.
+#: `line_id` is that line only. `scopes` is the drain record's union,
+#: `[{kind: "prd"|"line", scope: key}]`; an empty list is no items, not the project.
+#: `cross_project_waits: true` puts that field on each row from one prioritization
+#: context. It does not build a brief.
+_SEARCH_WAIT_ARGS = frozenset({"line_id", "scopes", "cross_project_waits"})
+
+
 def _known_args(name: str, props: dict) -> set[str]:
     """Arguments this tool may be sent without that being 'unknown'.
 
@@ -2878,6 +2888,8 @@ def _known_args(name: str, props: dict) -> set[str]:
     known = set(props) | set(_FLEET_ONLY_ARGS.get(name, {})) | set(_CALLER_ARGS)
     if name == "update_item":
         known |= set(_GATE_ONLY_ARGS)
+    if name == "search_items":
+        known |= _SEARCH_WAIT_ARGS
     return known
 
 
@@ -3233,6 +3245,45 @@ def _idempotent_get(db: Session, args: dict, tool: str, model) -> Any | None:
 
 def _idempotent_remember(db: Session, args: dict, tool: str, resource_id: str) -> None:
     idem_svc.remember(db, args.get("idempotency_key") or "", tool, resource_id)
+
+
+def _search_scope(db: Session, project_id: str | None, args: dict) -> tuple[list[str], list[str]] | None:
+    """A drain `scopes` argument as stored ids, or None when the caller did not send it.
+
+    None is "no scope filter". An empty list is a filter that matches nothing: a
+    drain record with no scopes is not the whole project (GRPH-2614).
+    """
+    if "scopes" not in args or args.get("scopes") is None:
+        return None
+    raw = args.get("scopes")
+    if not isinstance(raw, list):
+        raise errors.Validation(
+            "scopes must be a list of {kind, scope}",
+            hint='each entry is {"kind": "prd" or "line", "scope": "<key>"}',
+        )
+    prds: list[str] = []
+    lines: list[str] = []
+    for row in raw:
+        if not isinstance(row, dict):
+            raise errors.Validation("scopes must be a list of {kind, scope}")
+        kind = row.get("kind")
+        key = str(row.get("scope") or row.get("key") or "").strip()
+        if kind == "prd":
+            if not key:
+                raise errors.Validation("a prd scope needs a key")
+            stored = _prd_ref(db, project_id, key)
+            if stored:
+                prds.append(stored)
+        elif kind == "line":
+            if not key:
+                raise errors.Validation("a line scope needs a key")
+            lines.append(_backlog_line(db, project_id, key))
+        else:
+            raise errors.Validation(
+                "a scope kind is prd or line",
+                hint='{"kind": "prd"|"line", "scope": "<key>"}',
+            )
+    return prds, lines
 
 
 def _prd_ref(db: Session, project_id: str | None, asked: str | None) -> str | None:
@@ -4008,20 +4059,41 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 out["touchpoint_warnings"] = tw
         return out
     if name == "search_items":
+        # GRPH-2614. `scopes` is a drain record. When it is present, `prd_id` and
+        # `line_id` are not a second filter: the union is the whole question.
+        scope = _search_scope(db, pid, args)
         asked_prd = args.get("prd_id")
         stored_prd = (
             _prd_ref(db, pid, str(asked_prd))
-            if isinstance(asked_prd, str) and asked_prd.strip() else None
+            if scope is None and isinstance(asked_prd, str) and asked_prd.strip() else None
         )
+        stored_line = None
+        if scope is None and args.get("line_id"):
+            stored_line = _backlog_line(db, pid, args.get("line_id"))
+        # The wait pass asks once, with no status, and reads every open row in the
+        # scope. A caller that also names `status` keeps that narrower filter.
+        open_statuses = None
+        if args.get("cross_project_waits") and not args.get("status"):
+            open_statuses = ("next", "backlog", "blocked", "in_progress")
         rows = items_svc.search_items(
             db, args.get("query", ""), status=args.get("status"), project_id=pid,
             tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
+            line_id=stored_line, scopes_union=scope, statuses=open_statuses,
         )
         lean = not _full(args)
         # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
         # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
         shape = _lean_item if lean else (lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
         shaped = [_with_filed_from(shape(i), i) for i in rows]
+        # One context for the page, not one brief per row. `delegation.brief` is what
+        # made a drain's wait pass take ~7.5s times every open item (GRPH-2614).
+        if args.get("cross_project_waits") and rows:
+            from app.services import prioritization
+
+            ctx = prioritization.context(db, pid)
+            for shaped_row, item in zip(shaped, rows):
+                shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
+                    ctx, item)
         return _paginate(shaped, args, fields=_fields_with_filing(
             LEAN_FIELDS if lean else None, shaped))
     if name == "add_memory":
