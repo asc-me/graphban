@@ -135,7 +135,8 @@ def collision_clusters(db: Session, items: list[Item], project_id: str | None) -
     from app.services import fleet as fleet_svc
     areas, predicted = _areas_for(db, items, project_id)
     return _partition([it.id for it in items], areas, predicted,
-                      fleet_svc.project_hard_areas(db, project_id))
+                      fleet_svc.project_hard_areas(db, project_id),
+                      _shared_patterns(db, project_id))
 
 
 def serialisation_preview(db: Session, project_id: str | None, prefixes: list[str]) -> dict:
@@ -287,9 +288,24 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
     return candidates
 
 
+def _comparable(areas: list[str], shared: tuple[str, ...] | list[str]) -> list[str]:
+    """Areas the partition may chain on. Shared files stay on the item; they do not relate
+    two items (GRPH-2610). An empty shared list leaves the areas unchanged."""
+    if not shared:
+        return list(areas or [])
+    from app.services.rules import matches_shared
+    return [a for a in (areas or []) if not matches_shared(a, shared)]
+
+
+def _shared_patterns(db: Session, project_id: str | None) -> tuple[str, ...]:
+    from app.services import rule_toggles
+    return rule_toggles.shared_file_patterns(db, project_id)
+
+
 def _partition(ids: list[str], areas: dict[str, list[str]],
                predicted: dict[str, bool],
-               hards: tuple[str, ...] | list[str] | None = None) -> list[dict]:
+               hards: tuple[str, ...] | list[str] | None = None,
+               shared: tuple[str, ...] | list[str] = ()) -> list[dict]:
     """The union-find behind `collision_clusters`, over areas already computed.
 
     Separate so a cluster split by a review hold (GRPH-951) is re-partitioned by the same rule
@@ -319,18 +335,22 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
     # a few hundred touchpoint sets between them; at 1,200 open items the per-pair form was
     # ~640k `why_match` calls and most of the Fleet and Triage reads' time.
     from app.services import fleet as fleet_svc
-    keys = {i: tuple(areas[i] or ()) for i in ids}
+    # GRPH-2610: compare without shared files. The cluster's `areas` below stays the full
+    # declared list, so a doc still gates the PR and still shows on the cluster.
+    compare = {i: _comparable(areas[i], shared) for i in ids}
+    keys = {i: tuple(compare[i] or ()) for i in ids}
     memo: dict[tuple[tuple[str, ...], tuple[str, ...]], list[dict]] = {}
 
     def pair_reasons(a: str, b: str) -> list[dict]:
         k = (keys[a], keys[b])
         hit = memo.get(k)
         if hit is None:
-            hit = _reasons(areas[a], areas[b])
+            hit = _reasons(compare[a], compare[b])
             if not hit and hards is not None:
                 # GRPH-1742: distinct files under one exclusive prefix still collide.
                 hit = [{"a": p, "b": p, "rule": "exclusive-area"}
-                       for p in fleet_svc.shared_exclusive_prefixes(areas[a], areas[b], hards)]
+                       for p in fleet_svc.shared_exclusive_prefixes(
+                           compare[a], compare[b], hards)]
             memo[k] = hit
         return [dict(r) for r in hit]
 
@@ -426,10 +446,11 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc
     hards = fleet_svc.project_hard_areas(db, project_id)
-    clusters = _partition([it.id for it in pool], areas, predicted, hards)
+    shared = _shared_patterns(db, project_id)
+    clusters = _partition([it.id for it in pool], areas, predicted, hards, shared)
     # Review holds BEFORE reservations: splitting a cluster changes its areas, and a
     # reservation check run on the unsplit cluster would hold the freed siblings anyway.
-    clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards)
+    clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards, shared)
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
     by_id = {it.id: it for it in pool}
     clusters = _with_drain_order(clusters, by_id, ctx)
@@ -508,7 +529,8 @@ def _scoped_order(clusters: list[dict], by_id: dict[str, Item], ctx,
 def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                          areas: dict[str, list[str]] | None = None,
                          predicted: dict[str, bool] | None = None,
-                         hards: tuple[str, ...] | list[str] | None = None) -> list[dict]:
+                         hards: tuple[str, ...] | list[str] | None = None,
+                         shared: tuple[str, ...] | list[str] = ()) -> list[dict]:
     """A member in `review` occupies ITS OWN areas after its reservation is gone (GRPH-886,
     GRPH-951).
 
@@ -544,9 +566,12 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
         # A review member with no areas names nothing to hold by, so it holds all of them.
         stuck = [i for i in siblings
                  if not held_areas or not areas.get(i)
-                 or fleet_svc.areas_collide(areas.get(i, []), held_areas)
+                 or fleet_svc.areas_collide(
+                     _comparable(areas.get(i, []), shared),
+                     _comparable(held_areas, shared))
                  or (hards is not None and fleet_svc.shared_exclusive_prefixes(
-                     areas.get(i, []), held_areas, hards))]
+                     _comparable(areas.get(i, []), shared),
+                     _comparable(held_areas, shared), hards))]
         free = [i for i in siblings if i not in stuck]
 
         occupied = dict(cluster)
@@ -575,9 +600,12 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                 "holds": mine,
                 "held": sorted(by_id[i].key for i in stuck
                                if not mine or not areas.get(i)
-                               or fleet_svc.areas_collide(areas.get(i, []), mine)
+                               or fleet_svc.areas_collide(
+                                   _comparable(areas.get(i, []), shared),
+                                   _comparable(mine, shared))
                                or (hards is not None and fleet_svc.shared_exclusive_prefixes(
-                                   areas.get(i, []), mine, hards))),
+                                   _comparable(areas.get(i, []), shared),
+                                   _comparable(mine, shared), hards))),
                 "rule": (f"{key} is in review and holds {', '.join(mine)}" if mine else
                          f"{key} is in review and declares no areas, so it holds its cluster"),
                 "live_holder": hold["holder"],
@@ -587,7 +615,7 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
         occupied["held_because"] = held_because
         out.append(occupied)
         if free:
-            out.extend(_partition(free, areas, predicted, hards))
+            out.extend(_partition(free, areas, predicted, hards, shared))
     out.sort(key=lambda c: (-len(c["items"]), c["items"][0]))
     return out
 
@@ -617,6 +645,7 @@ def _with_reservations(db: Session, clusters: list[dict], project_id: str | None
     if not taken:
         return clusters
     hards = fleet_svc.project_hard_areas(db, project_id)
+    shared = _shared_patterns(db, project_id)
     for cluster in clusters:
         areas = list(cluster.get("areas") or [])
         holders, soonest = set(), None
@@ -627,7 +656,8 @@ def _with_reservations(db: Session, clusters: list[dict], project_id: str | None
             if not overlap:
                 # A SOFT overlap (GRPH-1389): claimable, but said, so a drain can report that
                 # it spawned alongside another lease instead of looking like it never saw it.
-                soft = fleet_svc.areas_collide(areas, [row.area])
+                soft = fleet_svc.areas_collide(
+                    _comparable(areas, shared), _comparable([row.area], shared))
                 if soft and len(sharing) < 3:
                     sharing.append({"area": soft[0], "reserved": row.area, "by": row.agent_id})
                 continue
@@ -815,7 +845,8 @@ def open_clusters(db: Session, project_id: str | None) -> list[dict]:
     from app.services import fleet as fleet_svc
     areas, predicted = _areas_for(db, pool, project_id)
     return _partition([it.id for it in pool], areas, predicted,
-                      fleet_svc.project_hard_areas(db, project_id))
+                      fleet_svc.project_hard_areas(db, project_id),
+                      _shared_patterns(db, project_id))
 
 
 def _live(db: Session, project_id: str | None, *, clusters: list[dict] | None = None):

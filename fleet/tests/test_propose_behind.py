@@ -178,7 +178,7 @@ def test_a_failed_merge_up_refuses_with_that_reason(tmp_path, opened, monkeypatc
     _on_branch(repo, {"a.txt": "BRANCH\nline2\nline3\n"}, "GRPH-1: edit line 1")
     _trunk_moves(origin, tmp_path, {"a.txt": "line1\nline2\nMAIN\n"}, "edit line 3")
     wave = _measured(repo, base)
-    monkeypatch.setattr(wt_mod, "merge_ref_into", lambda repo, branch, ref: wt_mod.Merged(
+    monkeypatch.setattr(wt_mod, "merge_ref_into", lambda repo, branch, ref, **_kw: wt_mod.Merged(
         branch=branch, ref=ref, reason="git merge origin/main failed: boom"))
     propose_branch(wave, repo, "gb/w-1", ["GRPH-1"], client=None)
 
