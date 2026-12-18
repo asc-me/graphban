@@ -2749,15 +2749,53 @@ export interface FleetPresence {
 export interface FleetDrainHost {
   host: string;
   agent_id: string;
+  /** The id the host saved. Null is "this declaration carried none", not a failed lookup. */
+  host_id?: string | null;
   /** More seats the host offered on its last cycle; `null` is "not measurable", never 0. */
   capacity: number | null;
   adapters: string[];
+  /**
+   * What the host declared (`gh`, `push`, adapter names). `[]` with
+   * `capabilities_known: false` is a NULL column, not a declaration of none.
+   */
+  capabilities?: string[];
+  /** False when the declaration omitted capabilities. Absent on an older server. */
+  capabilities_known?: boolean;
+  /**
+   * Names the record needs that this declaration lacks. Null is "not measured".
+   * Absent on an older server — not "missing nothing".
+   */
+  missing?: string[] | null;
   /** Seats (live children) the host runs for this drain now. */
   seats: number;
   leased_items: number;
+  /** Live item keys this host holds. `leased_items` stays the count. */
+  leases?: string[];
+  /** True only while this host holds the record's live merger lease. */
+  holds_merger?: boolean;
+  /** Scope keys this host named. Empty seats the whole record — read `serves`, not this. */
+  scopes?: string[];
+  /**
+   * `"all"` when the host named no scopes (it seats the whole record). A list is
+   * the scopes it joined for. Absent on an older server — not "serves nothing".
+   */
+  serves?: "all" | string[];
   seen_at: string | null;
   /** False once the host has stopped declaring for longer than the drain's lease window. */
   live: boolean;
+}
+
+/**
+ * A run seen inside the lease window that is draining a scope of the record
+ * and has no host row on it (GRPH-2600). `version` is `unknown` when the run
+ * declared none — the row is still here.
+ */
+export interface FleetDrainUnjoined {
+  host: string;
+  agent_id: string;
+  version: string;
+  scope: string;
+  seen_at?: string | null;
 }
 
 /** Time items waited on a reservation (GRPH-2612). `measured: false` is "not looked". */
@@ -2768,12 +2806,25 @@ export interface FleetReservationWaits {
   paths: { path: string; waits: number; seconds: number }[];
 }
 
-/** A drain record as `GET /fleet` carries it — only the fields the Outposts page reads. */
+/** A drain record as `GET /fleet` carries it — only the fields the Fleet page reads. */
 export interface FleetDrain {
   id: string;
   name: string;
   lease_seconds?: number;
+  /** Capability names every seat of the record may use, e.g. `psql`. */
+  allows?: string[];
+  merge?: boolean;
   hosts?: FleetDrainHost[];
+  /**
+   * False: the live hosts were read and none declares `gh`. Absent on a server
+   * that predates the field — that is not "no capable merger".
+   */
+  capable_merger?: boolean;
+  /**
+   * Runs draining a scope of this record without a host row. `[]` is looked and
+   * none. Absent on an older server — not "no unjoined run".
+   */
+  unjoined?: FleetDrainUnjoined[];
   /** Absent on a server that predates the measurement — not "nothing waited". */
   reservation_waits?: FleetReservationWaits | null;
 }
