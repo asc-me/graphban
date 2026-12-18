@@ -101,6 +101,12 @@ PYPROJECT = pathlib.Path("backend/pyproject.toml")
 #: and checked in, so a stamp that skips it leaves `uv lock --check` red on main (GRPH-1933).
 UV_LOCK = pathlib.Path("backend/uv.lock")
 PACKAGE_JSON = pathlib.Path("web/package.json")
+#: What `stamp()` writes. Touching only these is not a re-stamp: a dependency
+#: bump lands in the same files. `_is_version_restamp` also requires the bytes
+#: to be that stamp of a patch version. Main's next cut stamps a different
+#: version, so a pure re-stamp on `stable` is never in the cut, and a reset
+#: may drop it. A matching `commit_message` is not that evidence.
+STAMP_PATHS = (VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON)
 FLEET_PYPROJECT = pathlib.Path("fleet/pyproject.toml")
 PACK_SCRIPT = pathlib.Path(__file__).resolve().parent / "graphban_pack.py"
 #: The release rules, read at the commit being cut (GRPH-1114). See `release_rules`.
@@ -318,6 +324,40 @@ def _replace_one(path: pathlib.Path, pattern: re.Pattern[str], repl: str, *, lab
     return new
 
 
+def _stamp_edits(version: str) -> tuple[tuple[pathlib.Path, re.Pattern[str], str, str], ...]:
+    """The one substitution `stamp()` writes into each version file.
+
+    The restamp check replays these on `commit^` and requires the commit's
+    files. A second copy of the substitutions would let the two disagree.
+    """
+    edits = (
+        (VERSION_PY, _VERSION_PY_RE, f'__version__ = "{version}"', "__version__"),
+        (PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"', "pyproject version"),
+        (UV_LOCK, _LOCK_VER_RE, version, "uv.lock graphban-api version"),
+        (PACKAGE_JSON, _PACKAGE_VER_RE, f'"version": "{version}"', "package.json version"),
+    )
+    if [path for path, _pattern, _repl, _label in edits] != list(STAMP_PATHS):
+        raise ValueError("stamp edits and STAMP_PATHS disagree")
+    return edits
+
+
+def _text_after_stamp(rel: pathlib.Path, text: str, version: str) -> str | None:
+    """`text` after the substitution `stamp()` would write into `rel`.
+
+    `None` means that substitution does not apply once, which is what `stamp()`
+    refuses. Any other edit in the file stays, so the result is not the commit
+    when the commit changed more than the version scalar.
+    """
+    for path, pattern, repl, _label in _stamp_edits(version):
+        if path != rel:
+            continue
+        new, count = pattern.subn(repl, text, count=1)
+        if count != 1:
+            return None
+        return new
+    return None
+
+
 def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
     """Write the version files. Does not commit, push, tag, or touch fleet.
 
@@ -340,27 +380,17 @@ def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
     if not (repo / UV_LOCK).is_file():
         raise ValueError(f"{UV_LOCK} is missing — the stamp cannot keep its version scalar in step")
 
-    _replace_one(repo / VERSION_PY, _VERSION_PY_RE, f'__version__ = "{version}"',
-                 label="__version__")
-    _replace_one(repo / PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"',
-                 label="pyproject version")
-    _replace_one(repo / UV_LOCK, _LOCK_VER_RE, version,
-                 label="uv.lock graphban-api version")
-    _replace_one(repo / PACKAGE_JSON, _PACKAGE_VER_RE, f'"version": "{version}"',
-                 label="package.json version")
+    edits = _stamp_edits(version)
+    for rel, pattern, repl, label in edits:
+        _replace_one(repo / rel, pattern, repl, label=label)
 
     if fleet_before is not None:
         fleet_after = (repo / FLEET_PYPROJECT).read_text(encoding="utf-8")
         if fleet_after != fleet_before:
             raise ValueError("stamp changed fleet — fleet stays 0.1.0")
-    written = [VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON]
-    for rel in written:
-        got = {
-            VERSION_PY: _VERSION_PY_RE,
-            PYPROJECT: _PYPROJECT_VER_RE,
-            UV_LOCK: _LOCK_VER_RE,
-            PACKAGE_JSON: _PACKAGE_VER_RE,
-        }[rel].search((repo / rel).read_text(encoding="utf-8"))
+    written = list(STAMP_PATHS)
+    for rel, pattern, _repl, _label in edits:
+        got = pattern.search((repo / rel).read_text(encoding="utf-8"))
         if not got or got.group(1) != version:
             raise ValueError(f"{rel} did not stamp {version}")
     return written
@@ -2997,15 +3027,217 @@ def publish_final_package(repo: pathlib.Path, sha: str, package: str, version: s
     return 0
 
 
+def _stable_tip(repo: pathlib.Path, git_run) -> tuple[str | None, str]:
+    """The commit `refs/heads/stable` on origin points at.
+
+    `(None, "")` means the branch is not there yet — a missing ref, not a failed read.
+    `(None, reason)` means the read failed or the answer was not a commit, and a move
+    must stop: an unread tip is not "stable has no patches".
+    """
+    proc = git_run(repo, "ls-remote", "origin", "refs/heads/stable", check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "ls-remote failed").strip()
+        return None, f"could not read origin/stable — not moving it: {detail}"
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None, ""
+    sha, sep, name = lines[0].partition("\t")
+    sha = sha.strip().lower()
+    if (len(lines) != 1 or not sep or name.strip() != "refs/heads/stable"
+            or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
+        return None, ("origin/stable answered unreadable — not moving it: "
+                      + lines[0][:120])
+    return sha, ""
+
+
+def _is_patch_stamp_message(message: str) -> bool:
+    """True when `message` is exactly `commit_message` for a patch version.
+
+    The patch number, the previous cut and the fleet note are read back out of
+    the text and checked by calling `commit_message` again. A subject that only
+    starts with `Stamp patch`, or a product-cut message, is not one.
+    """
+    text = (message or "").strip()
+    subject, sep, rest = text.partition("\n")
+    if not sep:
+        return False
+    matched = re.fullmatch(r"Stamp patch (\d{4}\.\d{2}\.\d+\.\d+)", subject.strip())
+    if not matched:
+        return False
+    version = matched.group(1)
+    box = parse_box_version(version)
+    if box is None or box[3] < 1:
+        return False
+    body = rest.strip()
+    base = format_box_version(box[0], box[1], box[2])
+    untouched = " Fleet is versioned separately and is untouched by this stamp."
+    stays = " Fleet stays "
+    if body.endswith(untouched):
+        fleet = ""
+        head = body[:-len(untouched)]
+    else:
+        at = body.rfind(stays)
+        if at < 0 or not body.endswith("."):
+            return False
+        fleet = body[at + len(stays):-1]
+        if not fleet or "\n" in fleet:
+            return False
+        head = body[:at]
+    prefix = f"Patch {box[3]} of {base}, cut from stable, so a box still on "
+    suffix = " can Install from Settings. git_sha remains identity."
+    if not head.startswith(prefix) or not head.endswith(suffix):
+        return False
+    previous = head[len(prefix):-len(suffix)]
+    if not previous:
+        return False
+    return commit_message(version, previous, fleet).strip() == text
+
+
+def _show_text(repo: pathlib.Path, git_run, spec: str) -> str | None:
+    """Blob text at `spec` (`commit:path`). `None` is an unreadable blob."""
+    proc = git_run(repo, "show", spec, check=False)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout or ""
+
+
+def _is_version_restamp(repo: pathlib.Path, commit: str, git_run) -> bool:
+    """A pure re-stamp of a patch version, so the cut does not have to contain it.
+
+    Both have to hold. Every changed path is one `stamp()` writes, and applying
+    that function's own substitutions for the version read at `commit` to each
+    version file at `commit^` reproduces the commit's files. The version is a
+    patch (`box[3] >= 1`) and it is after the parent's. A dependency bump
+    touches these paths and changes other lines, so it stays a patch the reset
+    must keep. `commit_message` is not a signal: a matching message used to
+    drop a commit that also carried a fix. An unreadable commit is not a
+    restamp, because dropping it would reset past a fix the read did not show.
+    """
+    listed = git_run(
+        repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit, check=False)
+    if listed.returncode != 0:
+        return False
+    paths = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]
+    allowed = {path.as_posix() for path in STAMP_PATHS}
+    if not paths or not set(paths) <= allowed:
+        return False
+    version = read_stamped_at(repo, commit, git_run=git_run)
+    parent_version = read_stamped_at(repo, f"{commit}^", git_run=git_run)
+    parsed = parse_box_version(version)
+    previous = parse_box_version(parent_version)
+    if parsed is None or previous is None or parsed[3] < 1 or parsed <= previous:
+        return False
+    for rel in STAMP_PATHS:
+        before = _show_text(repo, git_run, f"{commit}^:{rel.as_posix()}")
+        after = _show_text(repo, git_run, f"{commit}:{rel.as_posix()}")
+        if before is None or after is None:
+            return False
+        rewritten = _text_after_stamp(rel, before, version)
+        if rewritten is None or rewritten != after:
+            return False
+    return True
+
+
+def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,
+                        git_run) -> tuple[list[str] | None, str]:
+    """Commits reachable from `tip` whose patch is not in the promoted cut `sha`.
+
+    `git cherry <sha> <tip>` marks an equivalent patch `-` and a patch that cut does
+    not have `+`. The upstream is `sha`, not `origin/main`: a fix can merge to main
+    after the cut and be cherry-picked onto stable, and current main then contains
+    the patch while `sha` does not. Resetting stable onto that cut would drop the
+    backport. A `+` commit that only re-stamps the release version is left out: the
+    box patch flow writes that commit on `stable` (`cmd_patch --stamp`), and main's
+    next cut stamps a different version, so cherry always marks it `+`. Empty means
+    every remaining stable-only commit is already in the cut, which is what a reset
+    is allowed to drop. `None` means cherry did not answer: that is not "all in the
+    cut".
+    """
+    proc = git_run(repo, "cherry", sha, tip, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "git cherry failed").strip()
+        return None, ("could not tell whether origin/stable's patches are in "
+                      f"{sha[:12]} — not resetting: {detail}")
+    missing: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        mark, sep, rest = text.partition(" ")
+        commit = rest.split()[0] if rest.strip() else ""
+        if mark not in ("+", "-") or not sep or not commit:
+            return None, ("could not tell whether origin/stable's patches are in "
+                          f"{sha[:12]} — not resetting: {text[:120]}")
+        if mark == "+" and not _is_version_restamp(repo, commit, git_run):
+            missing.append(commit)
+    return missing, ""
+
+
 def _move_stable(repo: pathlib.Path, sha: str, *, dry_run: bool, git_run) -> int:
-    if dry_run:
-        print(f"would move stable to {sha[:12]}")
+    """Point `refs/heads/stable` at `sha`, which is a cut from `main`.
+
+    No branch yet, or one with no commits of its own, is a fast-forward (or the push
+    that creates it). A branch that has its own commits is reset to `sha` only after
+    `git cherry` says each of those patches is already in `sha` — a cherry-pick back
+    onto stable does not share the main commit's id, and dropping one the promoted
+    commit does not have would lose the fix. A commit that only re-stamps the
+    version files is not one of those patches. Current `origin/main` is the wrong
+    upstream for that question: the fix can land there after the cut. The reset is
+    `--force-with-lease` on the tip just read, so a stable that moved in between is
+    left where it is.
+
+    This updates the ref. It does not change branch protection, and it does not tell a
+    drain to build on `stable`: drains keep cutting from the remote's default branch.
+    """
+    tip, unread = _stable_tip(repo, git_run)
+    if unread:
+        return _fail(unread)
+    short = sha[:12]
+    action = "create"
+    if tip == sha:
+        print(f"stable already at {short}")
         return 0
-    pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
+    if tip is not None:
+        fetched = git_run(
+            repo, "fetch", "origin",
+            "refs/heads/stable:refs/remotes/origin/stable", check=False)
+        if fetched.returncode != 0:
+            detail = (fetched.stderr or fetched.stdout or "fetch failed").strip()
+            return _fail(f"could not fetch origin/stable — not moving it: {detail}")
+        ancestor = git_run(repo, "merge-base", "--is-ancestor", tip, sha, check=False)
+        if ancestor.returncode == 0:
+            action = "fast-forward"
+        elif ancestor.returncode != 1:
+            detail = (ancestor.stderr or ancestor.stdout or "merge-base failed").strip()
+            return _fail("could not tell whether origin/stable fast-forwards to "
+                         f"{short} — not moving it: {detail}")
+        else:
+            missing, unread_patches = _patches_not_in_cut(repo, tip, sha, git_run)
+            if unread_patches:
+                return _fail(unread_patches)
+            if missing:
+                shown = ", ".join(commit[:12] for commit in missing)
+                return _fail(f"stable has {shown} which is not in {short} — not resetting")
+            action = "reset"
+    if dry_run:
+        if action == "reset":
+            print(f"would reset stable to {short} (its patches are in the cut)")
+        else:
+            print(f"would move stable to {short}")
+        return 0
+    if action == "reset":
+        pushed = git_run(
+            repo, "push", f"--force-with-lease=refs/heads/stable:{tip}",
+            "origin", f"{sha}:refs/heads/stable", check=False)
+    else:
+        pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
     if pushed.returncode != 0:
         return _fail("stable did not move to "
-                     f"{sha[:12]}: {(pushed.stderr or pushed.stdout).strip()}")
-    print(f"moved stable to {sha[:12]}")
+                     f"{short}: {(pushed.stderr or pushed.stdout).strip()}")
+    if action == "reset":
+        print(f"reset stable to {short} (its patches are in the cut)")
+    else:
+        print(f"moved stable to {short}")
     return 0
 
 
@@ -3051,11 +3283,16 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
 
     A box cut loses its pre-release mark and becomes `/releases/latest`. A fleet or CLI
     cut publishes the final `X.Y.Z` from the same commit the pre-release was built from.
-    A cut from `main` also moves `stable` to that commit. `--override` skips the soak
-    and the clean-cycle check, never an open blocker, and the reason is written on the
-    release with who promoted it. A fleet or CLI cut whose `RELEASED_WITH` box is not
-    on Stable is refused, override or not (`box_order_failure`); `promoted_boxes`
-    names boxes this same call already promoted.
+    A cut from `main` also moves `stable` to that commit: a fast-forward when `stable`
+    has no patches of its own, otherwise a reset once those patches are in that
+    commit. A patch the commit does not contain refuses and leaves `stable` where it
+    is, including a backport of a fix that landed on `main` only after the cut.
+    `--override` skips the soak and the clean-cycle check, never an open blocker, and
+    the reason is written on the release with who promoted it. Drains are not retargeted;
+    they keep building on the remote's default branch. A fleet or CLI cut whose
+    `RELEASED_WITH` box is not on Stable is refused, override or not
+    (`box_order_failure`); `promoted_boxes` names boxes this same call already
+    promoted.
     """
     run = git_run or git
     try:

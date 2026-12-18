@@ -46,10 +46,12 @@
 # this, and by then GitHub has retargeted PR 2 onto main. So the warning arrives at the first
 # moment somebody can act on it, rather than sitting on a PR whose merge it does not describe.
 #
-# Two triggers, because one moment is not enough. A push to main catches every open PR that
-# targets it, which is the moment staleness is CREATED. `pull_request` catches the PR that
-# was opened or updated while already behind, which the push-only version never looked at
-# again until the base happened to move.
+# Two triggers, because one moment is not enough. A push to main or stable catches every
+# open PR that targets the branch that just moved, which is the moment staleness is
+# CREATED. `pull_request` catches the PR that was opened or updated while already behind,
+# which the push-only version never looked at again until the base happened to move.
+# `pull_request` is unfiltered, so a PR into `stable` is warned the same way as one into
+# `main`.
 #
 # NOT a gate. `CI` stays the only required check. CI already tests the merge of the PR into
 # its base — it simply does not re-run when the base moves, and that gap is the subject.
@@ -57,7 +59,7 @@ name: Base freshness
 
 on:
   push:
-    branches: [main]
+    branches: [main, stable]
   pull_request:
     types: [opened, reopened, synchronize]
 
