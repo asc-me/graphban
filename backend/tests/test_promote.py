@@ -71,7 +71,8 @@ class GH:
     """
 
     def __init__(self, *, prerelease=True, draft=False, created=PUBLISHED, body="Beta notes",
-                 digest=DIGEST, change_digest=None, listed=True, latest_after=True):
+                 digest=DIGEST, change_digest=None, listed=True, latest_after=True,
+                 tag=BOX):
         self.prerelease = prerelease
         self.draft = draft
         self.created_at = created
@@ -80,6 +81,7 @@ class GH:
         self.change_digest = change_digest
         self.listed = listed
         self.latest_after = latest_after
+        self.tag = tag
         self.edited_flag = False
         self.view_code = 0
         self.edit_code = 0
@@ -92,8 +94,8 @@ class GH:
             digest = self.digest
             if self.edited_flag and self.change_digest is not None:
                 digest = self.change_digest
-            assets = [{"name": f"graphban-{BOX}.tar.gz", "digest": digest}] if digest else []
-            view = {"tagName": BOX, "isDraft": self.draft and not self.edited_flag,
+            assets = [{"name": f"graphban-{self.tag}.tar.gz", "digest": digest}] if digest else []
+            view = {"tagName": self.tag, "isDraft": self.draft and not self.edited_flag,
                     "isPrerelease": self.prerelease and not self.edited_flag,
                     "createdAt": self.created_at, "body": self.body, "assets": assets}
             return _proc(json.dumps(view), code=self.view_code)
@@ -103,7 +105,7 @@ class GH:
         if args[:2] == ["release", "list"]:
             rows = []
             if self.listed:
-                rows.append({"tagName": BOX,
+                rows.append({"tagName": self.tag,
                              "isLatest": bool(self.latest_after and self.edited_flag),
                              "isPrerelease": self.prerelease and not self.edited_flag})
             return _proc(json.dumps(rows))
@@ -160,6 +162,18 @@ def test_promote_target_names_the_version_a_cycle_ran():
         rel.promote_target("0.18.76rc1")
     tags = rel.blocker_tags(FLEET, "0.18.76rc1", "fleet")
     assert tags == [f"blocker:{FLEET}", "blocker:0.18.76rc1", "blocker:0.18.76"]
+    assert rel.promote_target("2026.12.49.1") == ("box", "2026.12.49.1", "2026.12.49.1")
+    assert rel.promote_target("fleet-v0.18.76.post1") == (
+        "fleet", "fleet-v0.18.76.post1", "0.18.76.post1.dev1")
+    assert rel.promote_target("cli-v1.2.3.post2") == (
+        "cli", "cli-v1.2.3.post2", "1.2.3.post2.dev1")
+    assert rel.homebrew_follows("cli-v1.2.3.post1") is True
+    post_tags = rel.blocker_tags("fleet-v0.18.76.post1", "0.18.76.post1.dev1", "fleet")
+    assert post_tags == [
+        "blocker:fleet-v0.18.76.post1",
+        "blocker:0.18.76.post1.dev1",
+        "blocker:0.18.76.post1",
+    ]
 
 
 def test_a_rules_file_without_hours_uses_the_defaults_and_a_bool_is_not_hours():
@@ -428,3 +442,81 @@ def test_a_bool_soak_refuses_before_the_release_is_edited(capsys):
     err = capsys.readouterr().err
     assert rc == 1 and "positive whole number of hours" in err
     assert gh.edited() is None
+
+
+PATCH = "2026.12.49.1"
+FLEET_POST = "fleet-v0.18.76.post1"
+FLEET_CANARY = "0.18.76.post1.dev1"
+
+
+def test_a_named_patch_uses_the_short_soak_even_when_the_commit_is_on_main(capsys):
+    """Sabotage: in promotion_failures, ignore the suffix and use ancestry only.
+    This commit is on main, so the refusal then names beta_soak_hours (24h)."""
+    git, gh = Git(on_main=0), GH(tag=PATCH)
+    young = _promote(git, gh, version=PATCH, now=T_PUBLISHED + 1 * HOUR,
+                     cycles=_cycles(_beta(box_version=PATCH)))
+    err = capsys.readouterr().err
+    assert young == 1
+    assert "shorter than release.patch_soak_hours (2h)" in err
+    assert "beta_soak_hours" not in err
+    assert gh.edited() is None and not git.pushed_stable()
+
+    git2, gh2 = Git(on_main=0), GH(tag=PATCH)
+    rc = _promote(git2, gh2, version=PATCH, now=T_PUBLISHED + 3 * HOUR,
+                  cycles=_cycles(_beta(box_version=PATCH)))
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "soak 2h met" in out
+    assert f"clean cycle of {PATCH}" in out
+    assert gh2.edited() is not None
+    assert not git2.pushed_stable()
+
+
+def test_a_named_patch_keeps_the_short_soak_when_ancestry_cannot_be_read(capsys):
+    git, gh = Git(on_main=2), GH(tag=PATCH)
+    rc = _promote(git, gh, version=PATCH, now=T_PUBLISHED + 3 * HOUR,
+                  cycles=_cycles(_beta(box_version=PATCH)))
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    assert "soak 2h met" in captured.out
+    assert "cannot tell" not in captured.err
+    assert not git.pushed_stable()
+
+
+def test_fleet_patch_promotes_the_post_after_the_canary_cycle(capsys):
+    """A cycle of the post itself is the final number. It does not count."""
+    git, gh = Git(on_main=0, tag=FLEET_POST), GH()
+    seen = {}
+
+    def upload(repo, sha, kind, final):
+        seen["call"] = (sha, kind, final)
+        return 0
+
+    young = _promote(git, gh, version=FLEET_POST, now=T_PUBLISHED + 1 * HOUR,
+                     cycles=_cycles(_beta(fleet_version=FLEET_CANARY, box_version="")),
+                     publish_final=upload)
+    err = capsys.readouterr().err
+    assert young == 1
+    assert "shorter than release.patch_soak_hours (2h)" in err
+    assert "call" not in seen and not git.pushed_stable()
+
+    git2, gh2 = Git(on_main=0, tag=FLEET_POST), GH()
+    rc = _promote(git2, gh2, version=FLEET_POST, now=T_PUBLISHED + 3 * HOUR,
+                  cycles=_cycles(_beta(fleet_version=FLEET_CANARY, box_version="")),
+                  publish_final=upload)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["call"] == (SHA, "fleet", "0.18.76.post1")
+    assert "soak 2h met" in out
+    assert not git2.pushed_stable()
+
+    def refuse(*_a, **_k):
+        raise AssertionError("published without a cycle of the canary")
+
+    git3, gh3 = Git(on_main=0, tag=FLEET_POST), GH()
+    post_only = _beta(fleet_version="0.18.76.post1", box_version="")
+    rc3 = _promote(git3, gh3, version=FLEET_POST, now=T_PUBLISHED + 3 * HOUR,
+                   cycles=_cycles(post_only), publish_final=refuse)
+    err3 = capsys.readouterr().err
+    assert rc3 == 1
+    assert f"cycle: no Beta host has run {FLEET_POST}" in err3

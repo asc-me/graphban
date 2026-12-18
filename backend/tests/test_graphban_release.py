@@ -1383,10 +1383,13 @@ def test_pypi_beta_version_is_rc1_of_a_final_and_keeps_a_prerelease():
     assert rel.pypi_beta_version("0.18.76rc2") == "0.18.76rc2"
     assert rel.pypi_beta_version("1.0.0a1") == "1.0.0a1"
     assert rel.pypi_beta_version("1.0.0b2") == "1.0.0b2"
-    with pytest.raises(ValueError, match="not a final"):
-        rel.pypi_beta_version("0.18.76.post1")
+    assert rel.pypi_beta_version("0.18.76.post1") == "0.18.76.post1.dev1"
+    assert rel.pypi_beta_version("0.18.76.post2") == "0.18.76.post2.dev1"
+    assert rel.pypi_beta_version("0.18.76.post1.dev1") == "0.18.76.post1.dev1"
     with pytest.raises(ValueError, match="not a final"):
         rel.pypi_beta_version("0.18.76.dev1")
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("0.18.76.post0")
     with pytest.raises(ValueError, match="not a final"):
         rel.pypi_beta_version("")
 
@@ -1452,6 +1455,56 @@ def test_beta_pypi_refuses_a_disagreement_and_writes_nothing(tmp_path, monkeypat
     assert "0.18.77" in capsys.readouterr().err
     assert rel.main(["beta-pypi", "nope"]) == 1
     assert "not a package tag" in capsys.readouterr().err
+
+
+def test_THE_CALL_beta_pypi_rewrites_a_patch_to_its_dev_canary(tmp_path, monkeypatch, capsys):
+    """check-tag-version runs before this step, so pyproject already says the post.
+
+    Drop the rewrite and `uv build` uploads `0.18.76.post1`, which pip installs
+    on Stable during the soak.
+    """
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    for leaf, project, ver in (
+        ("fleet", "graphban-fleet", "0.18.76"),
+        ("cli", "graphban-cli", "0.8.44"),
+    ):
+        py_path = repo / leaf / "pyproject.toml"
+        py_path.write_text(py_path.read_text().replace(
+            f'version = "{ver}"', f'version = "{ver}.post1"'), encoding="utf-8")
+        lock_path = repo / leaf / "uv.lock"
+        lock_path.write_text(lock_path.read_text().replace(
+            f'name = "{project}"\nversion = "{ver}"',
+            f'name = "{project}"\nversion = "{ver}.post1"'), encoding="utf-8")
+    ok, msg = rel.check_tag_version(
+        "fleet-v0.18.76.post1", "0.18.76.post1", rc_version=None)
+    assert ok, msg
+    monkeypatch.chdir(repo)
+    assert rel.main(["beta-pypi", "fleet-v0.18.76.post1"]) == 0
+    out = capsys.readouterr().out
+    beta = "0.18.76.post1.dev1"
+    py = (repo / "fleet/pyproject.toml").read_text(encoding="utf-8")
+    lock = (repo / "fleet/uv.lock").read_text(encoding="utf-8")
+    assert f'version = "{beta}"' in py
+    assert 'version = "0.18.76.post1"' not in py
+    assert f'name = "graphban-fleet"\nversion = "{beta}"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    other = (repo / "cli/pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.8.44.post1"' in other
+    assert beta in out and "not the final version" in out
+
+
+def test_beta_pypi_refuses_a_patch_whose_pyproject_is_still_the_final(
+        tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    monkeypatch.chdir(repo)
+    before = (repo / "fleet/pyproject.toml").read_text(encoding="utf-8")
+    assert rel.main(["beta-pypi", "fleet-v0.18.76.post1"]) == 1
+    assert (repo / "fleet/pyproject.toml").read_text(encoding="utf-8") == before
+    assert "0.18.76.post1" in capsys.readouterr().err
 
 
 # ---- GRPH-2526: a fleet release stamps RELEASED_WITH with the box CalVer it ships with ----
