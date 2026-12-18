@@ -1857,3 +1857,137 @@ def test_the_package_runbook_shows_the_beta_cut_with_the_bump_commands():
     text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
     assert re.search(r"graphban_release\.py fleet-bump \d+\.\d+\.\d+rc1", text)
     assert re.search(r"graphban_release\.py cli-bump \d+\.\d+\.\d+rc1", text)
+
+
+# ---- GRPH-2667: the fleet tag goes on the reviewed bump head, not the merge commit ----
+
+def _bump_squash_merged(repo, version="0.18.2rc1"):
+    """The shape that refused fleet-v0.18.76 and fleet-v0.18.78rc1: a bump PR cut right
+    after the CalVer published, squash-merged after a later backend change landed on main.
+    Returns the bump PR head sha."""
+    _ship_backend_in(repo, "2026.12.4")
+    base = _fg(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    _fg(repo, "checkout", "-q", "-b", "bump")
+    rel.fleet_bump(repo, version)
+    _fg(repo, "commit", "-q", "-am", f"Bump fleet {version}")
+    head = _fg(repo, "rev-parse", "HEAD").strip()
+    _fg(repo, "checkout", "-q", base)
+    _fcommit(repo, {"backend/app/later.py": "later = 1\n"}, "later backend change")
+    _fg(repo, "merge", "--squash", "bump")
+    _fg(repo, "commit", "-q", "-m", f"Bump fleet {version} (#9999)")
+    return head
+
+
+def test_THE_CALL_refusal_on_the_merge_commit_names_the_bump_head_as_the_alternative(tmp_path):
+    """Sabotage: drop the pr_head suggestion in check_fleet_tag — this test goes red."""
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    later = _fg(repo, "rev-parse", "HEAD~1").strip()
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18), pr_head=head)
+    assert not ok
+    assert later[:12] in msg  # the newest backend commit, the one no CalVer contains
+    assert head[:12] in msg
+    assert f"git tag fleet-v0.18.2rc1 {head}" in msg
+    assert "instead of cutting another CalVer" in msg
+    assert "Publish CalVer" not in msg  # the head replaces the cut-another-CalVer advice
+
+
+def test_the_bump_head_itself_is_accepted(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref=head,
+                                  today=dt.date(2026, 12, 18))
+    assert ok, msg
+
+
+def test_without_the_bump_head_the_refusal_still_names_a_calver_to_publish(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18))
+    assert not ok
+    assert "Publish CalVer 2026.12.5 first" in msg
+
+
+def test_a_bump_head_that_also_fails_earns_no_suggestion(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    merge = _fg(repo, "rev-parse", "HEAD").strip()
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18), pr_head=merge)
+    assert not ok
+    assert "Publish CalVer 2026.12.5 first" in msg
+    assert "reviewed bump head" not in msg
+
+
+def test_THE_CALL_check_fleet_tag_pr_takes_the_bump_branch(tmp_path, capsys, monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-fleet-tag", "fleet-v0.18.2rc1", "--pr", "bump"]) == 1
+    err = capsys.readouterr().err
+    assert head[:12] in err
+    assert f"git tag fleet-v0.18.2rc1 {head}" in err
+
+
+def test_THE_CALL_check_fleet_tag_pr_takes_a_pr_number_through_gh(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    calls = []
+
+    def gh_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps({"headRefOid": head}), "")
+
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="3430", gh_run=gh_run)
+    assert rc == 1
+    assert calls == [["pr", "view", "3430", "--json", "headRefOid"]]
+    assert f"git tag fleet-v0.18.2rc1 {head}" in capsys.readouterr().err
+
+
+def test_an_unreadable_pr_head_refuses_rather_than_reading_as_considered(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="no-such-branch")
+    assert rc == 1
+    assert "not readable in this clone" in capsys.readouterr().err
+
+    def gh_fail(args):
+        return subprocess.CompletedProcess(args, 1, "", "not found")
+
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="9999", gh_run=gh_fail)
+    assert rc == 1
+    assert "not readable in this clone" in capsys.readouterr().err
+
+
+def test_THE_CALL_fleet_bump_prints_tagging_the_reviewed_bump_head(tmp_path, capsys,
+                                                                   monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "0.18.2rc1"]) == 0
+    out = capsys.readouterr().out
+    assert "reviewed bump HEAD" in out
+    assert "not the merge commit" in out
+    assert "git tag fleet-v0.18.2rc1 <bump-head-sha>" in out
+    assert "Promotion is the final tag fleet-v0.18.2 on that same commit." in out
+
+
+def test_tag_step_of_a_final_cut_names_no_promotion():
+    step = rel.tag_step("0.18.2")
+    assert "reviewed bump HEAD" in step and "not the merge commit" in step
+    assert "git tag fleet-v0.18.2 <bump-head-sha>" in step
+    assert "Promotion" not in step
+
+
+def test_the_package_runbook_says_tag_the_reviewed_bump_head_and_why():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "reviewed bump head" in text
+    assert "not the squash-merge commit" in text
+    assert "newer than the published CalVer" in text
+    assert "--pr" in text and "instead of cutting another CalVer" in text
+    promo = text.split("Promotion is the final tag", 1)[1].split("\n\n", 1)[0]
+    assert "reviewed bump head" in promo
