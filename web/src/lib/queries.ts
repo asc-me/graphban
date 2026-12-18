@@ -1540,6 +1540,36 @@ export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
 }
 
+/** The caller's seats, including `access` (`write` | `read` | `none`). */
+export function useMyMemberships() {
+  return useQuery({ queryKey: ["my-memberships"], queryFn: () => api.myMemberships() });
+}
+
+/** Links this project is an end of, including removed ones (GRPH-2658). */
+export function useProjectLinks(projectId: string) {
+  return useQuery({
+    queryKey: ["project-links", projectId],
+    queryFn: () => api.projectLinks(projectId),
+    enabled: !!projectId,
+  });
+}
+
+export function useCreateProjectLink(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (toProjectId: string) => api.createProjectLink(projectId, toProjectId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["project-links", projectId] }),
+  });
+}
+
+export function useRemoveProjectLink(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (linkId: string) => api.removeProjectLink(projectId, linkId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["project-links", projectId] }),
+  });
+}
+
 /** PATCH a project and refresh every surface that paints its tile or accent. */
 export function useUpdateProject() {
   const qc = useQueryClient();
