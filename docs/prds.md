@@ -39,6 +39,24 @@ right (a dependency-free renderer handling headings, lists, code, bold/italic/in
 rules). The header has the editable title, a **status** dropdown, the version badge, and
 **Save** / **Snapshot** buttons.
 
+### What the body must say before the grill completes
+
+Two holds are read from the body, not the transcript. An answer in words does not
+clear them. Only an edit to the body does.
+
+- **An acceptance list** (GRPH-2219): an `## Acceptance` section whose list items
+  name the sections they accept, so `decompose_prd` can file them.
+- **Per-cycle drain scope and cost** (GRPH-2616). A section adds work the fleet does
+  on every drain cycle when it names `fleet/src/gbfleet/until*.py`, `supervisor.py`
+  or the drain loop, or says "each pass", "every cycle" or "per cycle". That section
+  must state which items the work reads on a `--prd`, a `--line` and a `--drain` run,
+  and how many calls each costs per cycle. A `--line` or `--drain` run has no single
+  PRD, so say what bounds the items read there. GRPH-P130 left this out, and its
+  builder walked every open item in the project on every cycle (GRPH-2614). Until the
+  section names all three run modes and a call count, the grill asks
+  `DRAIN_COST_QUESTION` and stays incomplete. A section with no per-cycle drain work
+  is never asked.
+
 ### Version history & diff
 
 Toggle the right pane to **History**: a list of every version (number, note, date, "current"
