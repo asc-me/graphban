@@ -97,7 +97,31 @@ branch nobody can review, and the failure surfaces at reap rather than at setup.
 
 Doctor runs that dry-run too. "the remote rejected the key (permission denied)" means GitHub
 refused the deploy key; "the remote is ahead of this clone (fetch first)" means authentication
-worked and the clone is stale (`git pull --rebase`).
+worked and the clone is stale (`git pull --rebase`); "the remote accepted the key but it is
+read-only" means the deploy key was added without write access (next section).
+
+### A drain's deploy key must have write access
+
+GitHub creates a deploy key read-only unless "Allow write access" is ticked when it is added
+(repository Settings > Deploy keys). A read-only key clones and fetches, so the drain starts and
+looks alive, but every child that needs a new branch fails to start: GitHub answers
+`ERROR: Permission to you/yourrepo.git denied to deploy key`. Either tick "Allow write access"
+on the key (delete and re-add it if it was created without), or push over https with the
+host's `gh` login instead of the key:
+
+```bash
+gh auth login                       # as the service user
+gh auth setup-git                   # git uses gh's token for https remotes
+git -C ~/drain remote set-url --push origin https://github.com/you/yourrepo.git
+git -C ~/drain push --dry-run origin HEAD:refs/heads/gbfleet/push-probe   # must succeed
+```
+
+The drain checks this itself. `until` dry-runs a push of a new branch when it starts on a host
+that builds; if the remote refuses, it spawns no builder, logs one `push_denied` event naming
+the cause (`read_only_deploy_key`, `no_credential` or `other`), raises a `stalled` drain notice
+(`gbfleet service status` shows it), and keeps serving the review and merge work it can do.
+`gbfleet service install` and `gbfleet drain create` run the same check before installing and
+print `push check: ...`; a failure is printed again as a `WARNING`, and the install goes ahead.
 
 One GitHub deploy key cannot be attached to two repositories. Two clones on one host with two
 deploy keys need two SSH `Host` aliases in `~/.ssh/config` (each with `HostName github.com` and
