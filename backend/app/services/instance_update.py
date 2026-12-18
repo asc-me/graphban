@@ -60,7 +60,7 @@ CHECK_DEADLINE = 5.0
 # spend GitHub's whole unauthenticated 60/hour on its own. The Check button refreshes.
 CACHE_TTL = 600.0
 _TAG_PREFIX = re.compile(r"^v", re.I)
-_CALVER = re.compile(r"^(\d{4})\.(\d{2})\.(\d+)$")
+_CALVER = re.compile(r"^(\d{4})\.(\d{2})\.(\d+)(?:\.(\d+))?$")
 _GH_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "graphban-api"}
 NOTES_STATES = ("present", "empty", "unknown")
 # Inside the API container. Compose mounts GRAPHBAN_APPLY_DIR here. Not a Settings
@@ -166,22 +166,30 @@ def release_channel(body: dict) -> str:
     return CHANNEL_UNKNOWN
 
 
-def version_key(tag: str) -> tuple[int, int, int] | None:
-    """Box calver `YYYY.MM.N`, or None when the tag is not one.
+def version_key(tag: str) -> tuple[int, int, int, int] | None:
+    """Box calver `YYYY.MM.N` or a patch `YYYY.MM.N.P`, or None when the tag is not one.
 
-    None is unmeasured, not older and not newer.
+    The fourth component is 0 when the tag has no patch suffix, so `2026.12.49.1`
+    is newer than `2026.12.49` and older than `2026.12.50`. None is unmeasured,
+    not older and not newer. A `.0` suffix is neither the base cut nor a patch.
     """
     tag = _TAG_PREFIX.sub("", (tag or "").strip())
     m = _CALVER.fullmatch(tag)
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    year, month, n = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m.group(4) is None:
+        return (year, month, n, 0)
+    patch = int(m.group(4))
+    if patch < 1:
+        return None
+    return (year, month, n, patch)
 
 
 def newer_than(candidate: str, current: str) -> bool | None:
     """True when `candidate` is a newer box calver than `current`.
 
-    None when either tag is not `YYYY.MM.N`.
+    None when either tag is not `YYYY.MM.N` or `YYYY.MM.N.P`.
     """
     a, b = version_key(candidate), version_key(current)
     if a is None or b is None:
@@ -743,7 +751,8 @@ def check(*, fetch=None, fetch_running=None, fetch_releases=None, run=None,
     as before. Beta offers the newer of that cut and the newest pre-release in
     `fetch_releases`. Omitting `fetch_releases` does not look, so a Beta check then
     says the list was not read rather than offering Stable as if it had looked.
-    A Stable cut older than the running version is not offered.
+    A Stable cut older than the running version is not offered. A patch suffix
+    counts: `2026.12.49.1` is newer than `2026.12.49` and older than `2026.12.50`.
     """
     chosen = _box_channel(channel)
     fetch_fn = fetch if fetch is not None else fetch_latest

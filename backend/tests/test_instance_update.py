@@ -1127,6 +1127,49 @@ def test_stable_does_not_offer_an_older_cut_and_names_the_next_one():
     assert got["cuts"]["beta"]["tag"] == "2026.12.50"
 
 
+def test_stable_offers_a_patch_of_the_cut_it_is_running():
+    """Sabotage: drop the patch suffix before `newer_than` in check(). The base
+    and `2026.12.49.1` then compare equal, Stable holds, and the patch is not offered."""
+    assert svc.version_key("2026.12.49") == (2026, 12, 49, 0)
+    assert svc.version_key("2026.12.49.1") == (2026, 12, 49, 1)
+    assert svc.version_key("2026.12.50") == (2026, 12, 50, 0)
+    assert svc.version_key("2026.12.49.0") is None
+    assert svc.version_key("2026.12.49.1") > svc.version_key("2026.12.49")
+    assert svc.version_key("2026.12.49.1") < svc.version_key("2026.12.50")
+    got = svc.check(
+        fetch=lambda: _cut("2026.12.49.1", "stable"),
+        run={"version": "2026.12.49", "git_sha": "abc"},
+        hosted=False,
+        channel="stable",
+    )
+    assert got["state"] == "available"
+    assert got["latest"]["tag"] == "2026.12.49.1"
+    assert got["hold"] == ""
+
+
+def test_beta_offers_whichever_of_the_patch_and_the_main_cut_is_newer():
+    """The pool is the pre-releases plus the stable cut. Drop the stable cut
+    from that pool and a box on Beta never sees the patch when it is newer."""
+    newer_main = svc.check(
+        fetch=lambda: _cut("2026.12.49.1", "stable"),
+        fetch_releases=lambda: [_cut("2026.12.50", "beta")],
+        run={"version": "2026.12.49", "git_sha": "abc"},
+        hosted=False,
+        channel="beta",
+    )
+    assert newer_main["state"] == "available"
+    assert newer_main["latest"]["tag"] == "2026.12.50"
+    older_main = svc.check(
+        fetch=lambda: _cut("2026.12.49.1", "stable"),
+        fetch_releases=lambda: [_cut("2026.12.49", "beta")],
+        run={"version": "2026.12.49", "git_sha": "abc"},
+        hosted=False,
+        channel="beta",
+    )
+    assert older_main["state"] == "available"
+    assert older_main["latest"]["tag"] == "2026.12.49.1"
+
+
 def test_beta_does_not_offer_stable_when_the_list_was_not_read():
     got = svc.check(
         fetch=lambda: _cut("2026.12.60", "stable"),

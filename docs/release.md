@@ -259,6 +259,54 @@ GitHub Release*. Do not cut a release to see it.
 A Stable box keeps seeing the previous cut until that pre-release is promoted.
 Seeing the previous tag after publish is that, not a lag.
 
+## Cut a patch from stable
+
+A patch is the next suffix of whatever `origin/stable` is already stamped with.
+A box goes `2026.12.49`, then `2026.12.49.1`. Fleet and the CLI go `0.18.76`,
+then `0.18.76.post1`. The next cut from `main` is still `2026.12.50` and
+`0.18.77`. A patch does not take that number.
+
+`origin/stable` has to be in this clone. A missing branch is a refusal. It is
+not a cut from `main`, and it is not a cut from the working tree.
+
+```bash
+python3 scripts/graphban_release.py patch                 # 2026.12.49.1
+python3 scripts/graphban_release.py patch --stamp         # write the four box files
+python3 scripts/graphban_release.py patch fleet           # 0.18.76.post1
+python3 scripts/graphban_release.py patch cli
+python3 scripts/graphban_release.py patch fleet --stamp
+```
+
+`patch` prints the next suffix. `patch --stamp` writes it only when this
+checkout already matches `origin/stable`. The box stamp is the four version
+files, and the PR lands on `stable`, not `main`. A fleet or CLI stamp writes
+that package's `pyproject.toml` and `uv.lock`, and the gbagent row in
+`docs/fleet-adapters.md` when that row quotes the old version. It does not
+move `RELEASED_WITH`.
+
+Commit, open a PR into `stable`, and merge. Then publish the box from that
+branch:
+
+```bash
+python3 scripts/graphban_release.py publish 2026.12.49.1 --ref origin/stable
+```
+
+That publish is a Beta pre-release, the same as a cut from `main`. Publishing
+the patch with the default ref (`origin/main`) is refused. Fleet and the CLI
+are a tag, not `publish`:
+
+```bash
+git tag fleet-v0.18.76.post1 && git push origin fleet-v0.18.76.post1
+```
+
+The tag's workflow builds `0.18.76.post1.dev1` and uploads that canary. The
+commit keeps `0.18.76.post1`. After `release.patch_soak_hours`, a person runs
+`promote 2026.12.49.1` or `promote fleet-v0.18.76.post1`, which publishes the
+patch itself. A named patch takes that shorter soak even when the commit is
+also on `main`, and promotion does not move `stable` — the patch was cut from
+it. Once it is promoted, a box on Stable is offered the patch. A box on Beta
+is offered whichever is newer, the patch or the latest Beta cut from `main`.
+
 ## Promote a soaked Beta cut
 
 `promote` is a person's act. It refuses until the soak, a clean cycle on a Beta
@@ -277,10 +325,13 @@ python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
 
 1. **Soak.** A cut from `main` has been on Beta at least `release.beta_soak_hours`
    (24 when the file does not say). A cut that is not an ancestor of `origin/main`
-   is a patch and uses `release.patch_soak_hours` (2). Soak time is the only
-   difference a patch has: the clean cycle and the blocker check apply to it too.
-   When git cannot say whether the commit is on `main`, promote refuses rather
-   than taking the shorter clock. The clock starts at the GitHub Release
+   is a patch and uses `release.patch_soak_hours` (2). A version that names the
+   patch (`YYYY.MM.N.P`, or `fleet-vX.Y.Z.postN` / `cli-vX.Y.Z.postN`) uses that
+   shorter soak even when the commit is also on `main`, and even when git cannot
+   read the ancestry. A 3-part cut whose ancestry cannot be read still refuses,
+   rather than taking the shorter clock. Soak time is the only difference a
+   patch has: the clean cycle and the blocker check apply to it too. Promoting
+   a named patch does not move `stable`. The clock starts at the GitHub Release
    `createdAt` for a box cut, and at the tag's creatordate for a fleet or CLI
    tag. An unreadable time refuses.
 
@@ -292,8 +343,8 @@ python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
    channel from the same `initialize` serverInfo as the box version
    (`release_channel`, the Updates page choice: `beta` or `stable`). Anything
    else, including a missing field, is stored empty and is not Beta. The cycle
-   has to be of this exact cut — the box CalVer, or the fleet or CLI
-   pre-release `X.Y.Zrc1`.
+   has to be of this exact cut — the box CalVer (including a patch suffix), or
+   the fleet or CLI pre-release `X.Y.Zrc1`, or a patch canary `X.Y.Z.postN.dev1`.
    A stalled cycle is not clean. The cycle record's `stalled` flag is the
    no-progress record's `stall` key, so a pass that has been counted as
    no-progress, and has not stalled yet, is recorded as clean. A clean cycle
@@ -323,10 +374,12 @@ no checksum, refuses and does not move `stable`. `promote-box` does not do
 this. It refuses and names `promote <version>`, because a second command with
 no soak would skip the gate.
 
-A fleet or CLI cut publishes the final `X.Y.Z` from that
-same commit — not another `rc1` — and records the promotion on the GitHub
-Release for that tag. A cut from `main` also moves `refs/heads/stable` to that
-commit. The notes record who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`,
+A fleet or CLI cut from `main` publishes the final `X.Y.Z` from that
+same commit — not another `rc1`. A patch publishes `X.Y.Z.postN`, the number
+the commit already carries, not the `.dev1` canary the tag built. Either way
+the promotion is recorded on the GitHub Release for that tag. A cut from
+`main` also moves `refs/heads/stable` to that commit. A named patch does not.
+The notes record who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`,
 else `user@host:pid`), and the override reason when one was used. If the Stable
 ref does not move after the cut is promoted, the command says so and exits 1.
 
