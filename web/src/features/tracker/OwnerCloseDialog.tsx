@@ -13,12 +13,66 @@ import { errorDetail } from "@/lib/errors";
 import { useItem, useOwnerClose, useResolveItem } from "@/lib/queries";
 import type { EvidenceReceipt, Item } from "@/lib/types";
 
+/** Same markers as `items.is_pr_url`: an issue link is not a pull request. */
+const PR_MARKERS = ["/pull/", "/pull-requests/", "/merge_requests/"];
+
+export function isPullRequestUrl(url: string): boolean {
+  const u = (url || "").toLowerCase();
+  return PR_MARKERS.some((marker) => u.includes(marker));
+}
+
 function existingPrUrl(item: Item, evidence: EvidenceReceipt[] = []): string {
   if (item.github_url) return item.github_url;
   for (const e of evidence) {
-    if (e.url && /\/(pull|merge_requests|pull-requests)\//i.test(e.url)) return e.url;
+    if (e.url && isPullRequestUrl(e.url)) return e.url;
   }
   return "";
+}
+
+function storedPrUrl(item: Item): string {
+  const url = (item.pr as { url?: string } | null)?.url;
+  return typeof url === "string" ? url : "";
+}
+
+function prOnRecord(item: Item, evidence: EvidenceReceipt[]): boolean {
+  if (isPullRequestUrl(item.github_url) || isPullRequestUrl(storedPrUrl(item))) return true;
+  return evidence.some((e) => !!e.url && isPullRequestUrl(e.url));
+}
+
+type ReceiptWithPredicates = EvidenceReceipt & {
+  predicates?: { name?: string; passed?: boolean }[] | null;
+};
+
+function onBaseRecorded(e: EvidenceReceipt): boolean {
+  if (e.kind !== "attestation" || e.adapter !== "owner.close") return false;
+  const preds = (e as ReceiptWithPredicates).predicates;
+  return Array.isArray(preds) && preds.some((p) => p?.name === "on_base" && p?.passed === true);
+}
+
+/** A Merger url row that carries the merge commit, or an owner.close on_base (GRPH-2582). */
+export function mergeRecorded(evidence: EvidenceReceipt[] | null | undefined): boolean {
+  for (const e of evidence || []) {
+    if (
+      e.kind === "url" &&
+      String(e.commit || "").trim() &&
+      String(e.detail || "").startsWith("merged by gbfleet")
+    ) {
+      return true;
+    }
+    if (onBaseRecorded(e)) return true;
+  }
+  return false;
+}
+
+/**
+ * A done item whose pull request has no merge receipt yet (GRPH-2582).
+ * Evidence that has not been read is not "no receipt": pass the detail read, and a
+ * missing array stays false so the board does not offer an action it has not checked.
+ * A resolution delivered nothing, so there is no merge to record.
+ */
+export function needsMergeRecord(item: Item, evidence: EvidenceReceipt[] | null | undefined): boolean {
+  if (item.status !== "done" || item.resolution || !Array.isArray(evidence)) return false;
+  return prOnRecord(item, evidence) && !mergeRecorded(evidence);
 }
 
 /** How the owner is closing it. `merged` records the merge (GRPH-1030); the other two close
@@ -62,6 +116,8 @@ export function OwnerCloseDialog({
   const resolve = useResolveItem();
   // The list row carries no evidence (GRPH-1228); a PR link may sit in a receipt.
   const { data: detail } = useItem(item?.id, open);
+  // Sign-off already moved this item to done. The dialog records the merge; it does not close again (GRPH-2582).
+  const recording = item?.status === "done";
   const [mode, setMode] = React.useState<Mode>("merged");
   const [commit, setCommit] = React.useState("");
   const [prUrl, setPrUrl] = React.useState("");
@@ -92,19 +148,24 @@ export function OwnerCloseDialog({
   }, [open, item?.id, detail]); // eslint-disable-line react-hooks/exhaustive-deps -- fill only an empty field
 
   const ready =
-    mode === "merged"
+    mode === "merged" || recording
       ? !!commit.trim()
       : mode === "verified"
       ? !!commit.trim() && !!note.trim()
       : !!of.trim() && (mode === "duplicate" || !!reason.trim());
   const pending = close.isPending || resolve.isPending;
+  const heading = recording ? "Record the merge" : TITLES[mode];
+  const blurb = recording
+    ? "Records the merge on this done item. This is not a close."
+    : DESCRIPTIONS[mode];
+  const modes = recording ? MODES.filter((m) => m.id === "merged") : MODES;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!item || !ready) return;
     setError("");
     try {
-      if (mode === "merged") {
+      if (mode === "merged" || recording) {
         await close.mutateAsync({
           id: item.id,
           commit: commit.trim(),
@@ -128,7 +189,7 @@ export function OwnerCloseDialog({
       }
       onClose();
     } catch (err) {
-      setError(errorDetail(err, `Could not ${TITLES[mode].toLowerCase()}.`));
+      setError(errorDetail(err, `Could not ${heading.toLowerCase()}.`));
     }
   }
 
@@ -136,14 +197,14 @@ export function OwnerCloseDialog({
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{TITLES[mode]}</DialogTitle>
+          <DialogTitle>{heading}</DialogTitle>
           <DialogDescription>
-            {DESCRIPTIONS[mode]}
+            {blurb}
             {item ? ` ${item.id}` : ""}
           </DialogDescription>
         </DialogHeader>
-        <div role="radiogroup" aria-label="How it closed" className="flex gap-1.5">
-          {MODES.map((m) => (
+        <div role="radiogroup" aria-label={recording ? "Merge record" : "How it closed"} className="flex gap-1.5">
+          {modes.map((m) => (
             <Button
               key={m.id}
               type="button"
@@ -161,7 +222,7 @@ export function OwnerCloseDialog({
           ))}
         </div>
         <form onSubmit={submit} className="space-y-3">
-          {mode === "merged" ? (
+          {mode === "merged" || recording ? (
             <>
               <label className="block space-y-1">
                 <span className="font-mono text-[10.5px] uppercase tracking-wide text-faint">
@@ -262,7 +323,7 @@ export function OwnerCloseDialog({
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={!ready || pending}>
-              {TITLES[mode]}
+              {heading}
             </Button>
           </div>
         </form>
