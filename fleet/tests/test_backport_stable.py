@@ -371,6 +371,89 @@ def test_a_conflict_is_rebuilt_on_stable_signed_off_and_merged(git_repo, forge):
     assert ledger.wrote("bounce") == []
 
 
+def _green_conflict(git_repo, forge):
+    """A conflicted item whose stable PR is open and green at the resolution head.
+
+    The column records no PR url, so the next tick finds that PR by listing,
+    the same way a signed-off resolution is landed.
+    """
+    sha = _conflict(git_repo)
+    stable = _git(git_repo, "rev-parse", "stable")
+    gh = forge(_StableGh())
+    item = _marked(sha)
+    ledger = _Remember({item["id"]: item})
+    merger = Merger(git_repo, ledger, enabled=True, agent_id="GRPH-A1")
+    merger.tick(Wave())
+
+    row = ledger.items["GRPH-9"]
+    assert row["backport"]["state"] == "conflict"
+
+    _git(git_repo, "checkout", "-q", "backport/GRPH-9")
+    (git_repo / "README.md").write_text("resolved\n", encoding="utf-8")
+    _git(git_repo, "add", "README.md")
+    _git(git_repo, "commit", "-qm", "GRPH-9: resolve the stable conflict")
+    head = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "checkout", "-q", "main")
+    assert head not in (stable, sha)
+
+    opened = propose_mod.propose(
+        git_repo, "backport/GRPH-9", propose_mod.STABLE_BRANCH,
+        title="GRPH-9: backport to stable",
+        body="Items: GRPH-9\n",
+        head=head,
+    )
+    assert opened.url
+    gh.by_branch["backport/GRPH-9"]["headRefOid"] = head
+
+    row["status"] = "done"
+    row["backport"]["state"] = "conflict"
+    row["backport"]["pr"] = ""
+    row["backport"]["needs_signoff"] = True
+    row["evidence"].append(_att("github-actions", head, ("suite_green", True)))
+    return ledger, merger, gh, sha, head, stable
+
+
+@pytest.mark.parametrize("which", ["missing", "main", "earlier"])
+def test_a_green_conflict_is_not_merged_without_a_sign_off_at_its_head(
+    git_repo, forge, which,
+):
+    """Acceptance point 2. Green CI on the stable PR is not an independent sign-off.
+
+    The latest fleet.sign_off is absent, names the main squash, or names an
+    earlier head of the backport branch. None of those is this head, so there
+    is no `pr merge` and backport.state stays conflict.
+
+    Sabotage: in propose._finish_signed, change
+    `if not head or not reviewed or not same_commit(reviewed, head) or not _is_green(green, head)`
+    to `if not head or not _is_green(green, head)`. Each case then squash-merges.
+    """
+    ledger, merger, gh, sha, head, stable = _green_conflict(git_repo, forge)
+    row = ledger.items["GRPH-9"]
+    if which == "missing":
+        row["evidence"] = [
+            entry for entry in row["evidence"]
+            if not (isinstance(entry, dict) and entry.get("adapter") == "fleet.sign_off")
+        ]
+        # Discovery will not adopt an item with no sign-off. A conflict already
+        # due is still asked, and the hold is in _finish_signed.
+        merger.watching["GRPH-9"] = str(row.get("branch") or "")
+    elif which == "main":
+        row["evidence"].append(
+            _att("fleet.sign_off", sha, ("independent_review", True)))
+    else:
+        row["evidence"].append(
+            _att("fleet.sign_off", stable, ("independent_review", True)))
+    assert propose_mod.reviewed_commit(row) != head
+    assert head in propose_mod.green_commits(row)
+
+    merger.asked_at.clear()
+    merger.tick(Wave())
+
+    assert "pr merge" not in gh.verbs()
+    assert row["backport"]["state"] == "conflict"
+    assert row["backport"]["needs_signoff"] is True
+
+
 def test_item_status_keeps_a_backport_conflict():
     from gbfleet.supervisor import item_status
 
