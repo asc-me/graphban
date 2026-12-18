@@ -335,6 +335,10 @@ def _fake_records(n: int, prefix: str = "GRPH") -> list[dict]:
     return [{"type": "item", "id": f"{prefix}-{i}", "hash": f"sha256:{i:064x}"} for i in range(n)]
 
 
+def _hashes(records: list[dict]) -> list[tuple[str, str, str]]:
+    return [(r["type"], r["id"], r["hash"]) for r in records]
+
+
 def _outbox_count(project_id: str) -> int:
     from sqlalchemy import func, select
 
@@ -355,6 +359,8 @@ def test_a_5000_entity_save_returns_running_at_once_and_the_seed_then_completes(
     records = _fake_records(5000)
     monkeypatch.setattr(backfill, "list_entities", lambda _db, _pid: list(records))
     monkeypatch.setattr(payload, "backfill", lambda _db, _pid: list(records))
+    # The status read lists hashes only (GRPH-2661).
+    monkeypatch.setattr(backfill, "entity_hashes", lambda _db, _pid: _hashes(records))
     jobs: list[tuple] = []
     real_seed = backfill.seed_project
     monkeypatch.setattr(backfill, "seed_project", lambda *a, **kw: jobs.append((a, kw)))
@@ -410,6 +416,7 @@ def test_seeding_and_status_read_the_manifest_and_outbox_in_batched_queries(db, 
                                 hash=record["hash"], version=1))
         db.commit()
         monkeypatch.setattr(backfill, "list_entities", lambda _db, _pid: list(records))
+        monkeypatch.setattr(backfill, "entity_hashes", lambda _db, _pid: _hashes(records))
         seen: list[str] = []
 
         def count(conn, cursor, statement, *args):

@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.models import Project, SyncManifest, SyncOutbox, SyncProject
 from app.services.project_sync_client import register_project
 from app.services.project_sync_outbox import CHANGE_NEW, SYNC_LEVEL_SYNC, _content_hash
-from app.services.project_sync_payload import backfill as list_entities
+from app.services.project_sync_payload import backfill as list_entities, entity_hashes
 
 logger = logging.getLogger(__name__)
 
@@ -90,16 +90,16 @@ def backfill_status(db: Session, project_id: str) -> dict:
     ``refused`` with ``total`` 0: the same numbers on a project that exists and
     has nothing to send are ``done``, and the state is what keeps the two apart.
     """
-    records = list_entities(db, project_id)
+    records = entity_hashes(db, project_id)
     if records is None:
         return {"total": 0, "confirmed": 0, "parked": 0, "state": "refused"}
     manifest = _manifest_hashes(db, project_id)
     queued = _outbox_reasons(db, project_id)
     confirmed = parked = pending = 0
     reasons: list[str] = []
-    for record in records:
-        key = (record["type"], record["id"])
-        if _confirmed(manifest.get(key), record):
+    for type_, entity_id, digest in records:
+        key = (type_, entity_id)
+        if _confirmed(manifest.get(key), {"hash": digest}):
             confirmed += 1
             continue
         reason = queued.get(key, "")

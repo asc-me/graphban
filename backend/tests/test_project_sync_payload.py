@@ -343,3 +343,94 @@ def _user(db) -> str:
     ))
     db.commit()
     return "u_empty_payload"
+
+
+# ---- GRPH-2661: the status-grade listing --------------------------------------------------
+
+def _count_statements(fn):
+    from sqlalchemy import event
+
+    from app.db import engine
+
+    seen: list[str] = []
+
+    def _hook(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _hook)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", _hook)
+    return len(seen)
+
+
+def test_entity_hashes_are_the_exact_body_hashes(db):
+    world = _world(db)
+    pid = world["project"].id
+    expected = [(r["type"], r["id"], r["hash"]) for r in payload.backfill(db, pid)]
+    assert payload.entity_hashes(db, pid) == expected
+    assert payload.entity_hashes(db, "p_missing_2661") is None
+
+
+def _grow(db, pid, count):
+    for n in range(count):
+        item = items_svc.create_item(
+            db, title=f"Grown {n}", project_id=pid, status="next", tags=["grow"],
+        )
+        db.add(Link(project_id=pid, a=item.id, b=f"dangling-{item.id}", type="semantic",
+                    reason="r"))
+        db.add(Event(
+            actor_type="user", actor_id=USER_ID, actor_label="x", surface="rest",
+            action="update_item", target_type="item", target_id=item.id,
+            project_id=pid, meta={"status": "next"},
+        ))
+    db.commit()
+
+
+def test_entity_hashes_query_count_is_bounded_as_entities_grow(db):
+    world = _world(db)
+    pid = world["project"].id
+    _grow(db, pid, 3)
+    db.expire_all()
+    small = _count_statements(lambda: payload.entity_hashes(db, pid))
+    _grow(db, pid, 40)
+    db.expire_all()
+    large = _count_statements(lambda: payload.entity_hashes(db, pid))
+    # Sabotage: a per-entity query in the listing grows this by tens of statements.
+    assert large <= small + 2, (small, large)
+    assert payload.entity_hashes(db, pid) == [
+        (r["type"], r["id"], r["hash"]) for r in payload.backfill(db, pid)]
+
+
+def test_entity_hashes_match_with_holders_on(db, monkeypatch):
+    world = _world(db)
+    pid = world["project"].id
+    monkeypatch.setattr(payload, "holders_allowed", lambda _db, _pid: True)
+    item = world["item"]
+    item.assignee = "boxuser"
+    item.claimed_by = "boxuser"
+    db.commit()
+    expected = [(r["type"], r["id"], r["hash"]) for r in payload.backfill(db, pid)]
+    assert any("held_by" in r["body"] for r in payload.backfill(db, pid))
+    assert payload.entity_hashes(db, pid) == expected
+
+
+def test_entity_hashes_match_for_an_agent_held_item(db, monkeypatch):
+    """Sabotage: empty ``bulk.agents`` and held_by falls back to a bare ``agent`` hold, so
+    the listing's hash stops matching the body ``backfill`` builds."""
+    from app.models import Agent
+
+    world = _world(db)
+    pid = world["project"].id
+    monkeypatch.setattr(payload, "holders_allowed", lambda _db, _pid: True)
+    db.add(Agent(id="ag_p89_payload", project_id=pid, number=91, api_key_id="k_p89_payload",
+                 label="opus @ laptop", capabilities={"vendor": "anthropic"}))
+    world["item"].claimed_by = "ag_p89_payload"
+    db.commit()
+    records = payload.backfill(db, pid)
+    held = next(r["body"]["held_by"] for r in records if r["id"] == world["item"].key)
+    assert held["label"] == "opus @ laptop"
+    assert held["agent_kind"] == "anthropic"
+    assert held["owner"]["id"] == USER_ID
+    assert payload.entity_hashes(db, pid) == [(r["type"], r["id"], r["hash"]) for r in records]
