@@ -3413,6 +3413,10 @@ class AttemptTelemetry(Base):
     # ---- the runner (declared by the child, GRPH-732) ----
     vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: GRPH-2662. The model the vendor's usage record says ran, beside `model`, which
+    #: stays the one the child declared. Null when that record could not be read — not
+    #: a copy of the request, which would name a model that never ran.
+    served_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     binary_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # ---- the work ----

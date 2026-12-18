@@ -825,6 +825,9 @@ class AttemptIn(BaseModel):
     #: GRPH-2447: on the EXIT shape, the adapter's own "context is full" signal. The rework
     #: after a true one starts fresh.
     context_full: bool | None = None
+    #: GRPH-2662. What the vendor's usage record says ran. Beside the declared model,
+    #: which this post does not set. Absent is not the request.
+    served_model: str | None = Field(default=None, max_length=64)
 
 
 @router.post("/attempts")
@@ -867,6 +870,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
             "context_full": body.context_full,
+            "served_model": (body.served_model or "").strip() or None,
         })
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
