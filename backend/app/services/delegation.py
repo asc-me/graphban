@@ -541,11 +541,24 @@ def test_scope_line(mode: str, engines: list[str] | None = None) -> str:
     return line
 
 
+# GRPH-2641. Appended to every mode, so the mode still decides a code defect in the
+# item's files. An operational problem the agent works around by hand (a read-only
+# deploy key, a refused merge, a doctor message, a missing docs step) is filed too,
+# or the next user hits it. Each mode carries its own copy: dropping it from one
+# mode must leave the others intact.
+_USER_COULD_HIT = (
+    "A problem you work around while building (tooling, config, credentials, drains, docs) "
+    "that a user could also hit is filed as a bug, even after a hand fix, naming what failed, "
+    "why nothing surfaced it, and what check would have; a problem in Graphban itself goes "
+    "upstream with `report_graphban_issue`, one this project's users could hit is filed in "
+    "this project."
+)
+
 _FOUND_BUG_BRIEF = {
     "fix_in_build": "a bug in the files of this item is fixed on this item; a bug outside them "
-                    "is a ticket.",
+                    "is a ticket. " + _USER_COULD_HIT,
     "file_ticket": "a bug found during the work is a new ticket, including a bug in this "
-                   "item's files.",
+                   "item's files. " + _USER_COULD_HIT,
 }
 
 
