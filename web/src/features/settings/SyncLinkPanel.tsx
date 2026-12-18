@@ -425,7 +425,7 @@ function ProjectSyncRow({
         <div className="text-small text-st-review" data-testid="backfill-parked">
           <span>{waitingText(fill)}</span>
           {fill.reasons.length > 0 && (
-            <ul className="ml-4 list-disc font-mono text-[11px]">
+            <ul className="ml-4 list-disc font-mono text-small">
               {fill.reasons.map((r) => (
                 <li key={r}>{r}</li>
               ))}

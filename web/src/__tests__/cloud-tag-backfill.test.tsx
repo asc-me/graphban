@@ -227,12 +227,18 @@ describe("Wizard ④ live progress", () => {
   const st = status([proj("core", { name: "Core", cloud_project_tag: "CORE" })]);
 
   it("shows the progress, polls, and says when every chosen project is done", async () => {
+    // Later reads wait on `release`, so the running row is still on screen when it is checked.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const done = { status: "ok", projects: [], mapping: [], local: [local("core", { ...RUNNING, confirmed: 2100, state: "done" })] };
     api.syncCloudProjects
       .mockResolvedValueOnce({ status: "ok", projects: [], mapping: [], local: [local("core", RUNNING)] })
-      .mockResolvedValue({ status: "ok", projects: [], mapping: [], local: [local("core", { ...RUNNING, confirmed: 2100, state: "done" })] });
+      .mockImplementation(() => gate.then(() => done));
     withQuery(<LinkToOrgWizard status={st} initialStep={4} pollMs={20} />);
     const row = await screen.findByText("340 of 2,100 sent");
     expect(row.closest("[data-push-progress]")).toHaveAttribute("data-push-progress", "running");
+    expect(screen.queryByTestId("push-all-sent")).toBeNull();
+    release();
     expect(await screen.findByTestId("push-all-sent")).toHaveTextContent("The chosen project is synced.");
     expect(screen.getByText(/First sync done · 2,100 of 2,100 sent/)).toBeInTheDocument();
   });
