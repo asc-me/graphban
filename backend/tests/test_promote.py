@@ -964,3 +964,111 @@ def test_a_stamp_message_alone_does_not_drop_a_fix(tmp_path, capsys):
     assert refused == 1
     assert fix[:12] in err and f"not in {sha_cut[:12]}" in err
     assert _tip(work, "refs/heads/stable") == fix
+
+
+def _stable_at_base_with_cut(tmp_path, capsys):
+    """Stable sits on base .49. The cut is that base plus one unrelated commit."""
+    work = _remote_repo(tmp_path)
+    _write_version_files(work, "2026.12.49")
+    _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
+    _git(work, "commit", "-m", "base .49")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_base = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert rel._move_stable(work, sha_base, dry_run=False, git_run=rel.git) == 0
+    capsys.readouterr()
+
+    (work / "unrelated").write_text("unrelated\n", encoding="utf-8")
+    _git(work, "add", "unrelated")
+    _git(work, "commit", "-m", "unrelated")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_cut = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    _git(work, "fetch", "origin", "refs/heads/stable:refs/remotes/origin/stable")
+    _git(work, "checkout", "-B", "stable", "origin/stable")
+    return work, sha_cut
+
+
+def _assert_stamp_bytes(work: pathlib.Path, commit: str, version: str) -> None:
+    """The commit's version files are exactly `stamp()`'s substitutions."""
+    for rel_path in rel.STAMP_PATHS:
+        spec = rel_path.as_posix()
+        before = _git(work, "show", f"{commit}^:{spec}").stdout
+        after = _git(work, "show", f"{commit}:{spec}").stdout
+        assert rel._text_after_stamp(rel_path, before, version) == after, spec
+
+
+def _refuse_reset(work, commit: str, sha_cut: str, capsys) -> None:
+    missing, unread = rel._patches_not_in_cut(work, commit, sha_cut, rel.git)
+    assert unread == "", unread
+    assert missing == [commit]
+    assert rel._is_version_restamp(work, commit, rel.git) is False
+
+    refused = rel._move_stable(work, sha_cut, dry_run=False, git_run=rel.git)
+    err = capsys.readouterr().err
+    assert refused == 1
+    assert commit[:12] in err and f"not in {sha_cut[:12]}" in err
+    assert _tip(work, "refs/heads/stable") == commit
+
+
+def test_a_patch_stamp_that_also_bumps_a_dependency_is_not_dropped(tmp_path, capsys):
+    """A .49.1 stamp that also edits a dependency is a fix.
+
+    Stable is the cut's base plus one commit. That commit runs `stamp()` to
+    2026.12.49.1 and appends a dependency line in `backend/pyproject.toml`.
+    The version is a later patch and every path is one `stamp()` writes, so
+    the version check and the path check both pass. The dependency line is
+    the only byte `stamp()` would not have written. Dropping `rewritten !=
+    after` resets stable past the bump.
+    """
+    work, sha_cut = _stable_at_base_with_cut(tmp_path, capsys)
+    rel.stamp(work, "2026.12.49.1")
+    pyproject = work / rel.PYPROJECT
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + 'dependencies = ["x==1.1"]\n',
+        encoding="utf-8")
+    _git(work, "commit", "-am", "stamp .49.1 and bump x to 1.1")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    commit = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    shown = _git(work, "show", f"{commit}:{rel.PYPROJECT.as_posix()}").stdout
+    assert 'dependencies = ["x==1.1"]' in shown
+    assert 'version = "2026.12.49.1"' in shown
+    _refuse_reset(work, commit, sha_cut, capsys)
+
+
+def test_a_pure_stamp_of_a_non_patch_version_is_not_dropped(tmp_path, capsys):
+    """A pure stamp of 2026.12.50 is not a patch re-stamp.
+
+    The bytes are exactly what `stamp()` writes, and the version is after
+    the parent's. Patch 0 is a main cut, not the `.N.P` commit the reset may
+    drop. Removing `parsed[3] < 1` treats it as a re-stamp and resets past it.
+    """
+    work, sha_cut = _stable_at_base_with_cut(tmp_path, capsys)
+    rel.stamp(work, "2026.12.50")
+    _git(work, "commit", "-am", "stamp .50")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    commit = _git(work, "rev-parse", "HEAD").stdout.strip()
+    _assert_stamp_bytes(work, commit, "2026.12.50")
+    _refuse_reset(work, commit, sha_cut, capsys)
+
+
+def test_a_pure_stamp_of_an_older_patch_is_not_dropped(tmp_path, capsys):
+    """A stamp-shaped commit that moves the version backwards is not a re-stamp.
+
+    The bytes match `stamp()`'s substitutions for 2026.12.48.1, and the suffix
+    is a patch, so `parsed[3] < 1` does not catch it. It is older than
+    2026.12.49. Removing `parsed <= previous` treats it as a re-stamp.
+    `stamp()` itself refuses this version; the commit is those substitutions.
+    """
+    work, sha_cut = _stable_at_base_with_cut(tmp_path, capsys)
+    version = "2026.12.48.1"
+    for rel_path, pattern, repl, _label in rel._stamp_edits(version):
+        text = (work / rel_path).read_text(encoding="utf-8")
+        new, count = pattern.subn(repl, text, count=1)
+        assert count == 1, rel_path
+        (work / rel_path).write_text(new, encoding="utf-8")
+    _git(work, "commit", "-am", "stamp .48.1")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    commit = _git(work, "rev-parse", "HEAD").stdout.strip()
+    _assert_stamp_bytes(work, commit, version)
+    _refuse_reset(work, commit, sha_cut, capsys)
