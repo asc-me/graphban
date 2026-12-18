@@ -266,7 +266,8 @@ def update_item(
             items_svc.set_reach(db, existing, declared_reach)
         # Completion fires the judge and the lesson extractor, which are model calls
         # (GRPH-399). Scheduled here so the response does not wait on them.
-        item = items_svc.update_item(db, item_id, defer=background.add_task, **changes)
+        item = items_svc.update_item(
+            db, item_id, defer=background.add_task, actor_role="person", **changes)
     except items_svc.EvidenceRequired as e:
         # GRPH-2370: `meta` carries the work mark the rule read, as the MCP boundary does.
         raise errors.Refused(409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,
