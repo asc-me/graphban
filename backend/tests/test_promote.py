@@ -37,22 +37,53 @@ def _proc(stdout="", stderr="", code=0):
 
 
 class Git:
-    def __init__(self, *, on_main=0, rules=RULES, tag=BOX):
+    def __init__(self, *, on_main=0, rules=RULES, tag=BOX, stable="",
+                 stable_ancestor=0, cherry="", cherry_code=0, fetch_stable_code=0,
+                 stable_ls_code=0):
         self.on_main = on_main
         self.rules = rules
         self.tag = tag
         self.tag_time = str(int(T_PUBLISHED))
         self.push_code = 0
+        # "" is no branch. "same" is already the cut. Anything else is that tip.
+        self.stable = stable
+        self.stable_ancestor = stable_ancestor
+        self.cherry = cherry
+        self.cherry_code = cherry_code
+        self.fetch_stable_code = fetch_stable_code
+        self.stable_ls_code = stable_ls_code
         self.calls: list[tuple] = []
+
+    def stable_tip(self) -> str:
+        if self.stable == "same":
+            return SHA
+        return self.stable
 
     def __call__(self, repo, *args, check=False):
         self.calls.append(args)
         if args[0] == "ls-remote":
+            if "refs/heads/stable" in args:
+                if self.stable_ls_code:
+                    return _proc(code=self.stable_ls_code, stderr="ls-remote failed")
+                tip = self.stable_tip()
+                if not tip:
+                    return _proc("")
+                return _proc(f"{tip}\trefs/heads/stable\n")
             return _proc(f"{SHA}\trefs/tags/{self.tag}\n")
         if args[0] == "show":
             return _proc(self.rules)
+        if args[0] == "fetch":
+            if "refs/heads/stable:refs/remotes/origin/stable" in args:
+                return _proc(code=self.fetch_stable_code,
+                             stderr="fetch failed" if self.fetch_stable_code else "")
+            return _proc(code=1, stderr=f"unexpected git {args}")
         if args[0] == "merge-base":
-            return _proc(code=self.on_main)
+            if "origin/main" in args:
+                return _proc(code=self.on_main)
+            return _proc(code=self.stable_ancestor)
+        if args[0] == "cherry":
+            return _proc(self.cherry, code=self.cherry_code,
+                         stderr="cherry failed" if self.cherry_code else "")
         if args[0] == "for-each-ref":
             return _proc(self.tag_time + "\n")
         if args[0] == "push":
@@ -61,6 +92,11 @@ class Git:
 
     def pushed_stable(self) -> bool:
         return ("push", "origin", f"{SHA}:refs/heads/stable") in self.calls
+
+    def reset_stable(self) -> bool:
+        tip = self.stable_tip()
+        return ("push", f"--force-with-lease=refs/heads/stable:{tip}",
+                "origin", f"{SHA}:refs/heads/stable") in self.calls
 
 
 class GH:
@@ -297,6 +333,70 @@ def test_a_cut_from_main_moves_stable_to_that_commit(capsys):
     assert gh.edited() is not None
 
 
+def test_stable_already_at_the_cut_is_not_pushed_again(capsys):
+    git, gh = Git(on_main=0, stable="same"), GH()
+    rc = _promote(git, gh)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert f"stable already at {SHA[:12]}" in out
+    assert not any(c[0] == "push" for c in git.calls)
+    assert gh.edited() is not None
+
+
+def test_stable_with_no_patches_of_its_own_fast_forwards(capsys):
+    git, gh = Git(on_main=0, stable="b" * 40, stable_ancestor=0), GH()
+    rc = _promote(git, gh)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert git.pushed_stable() and not git.reset_stable()
+    assert "moved stable" in out
+    assert not any(c[0] == "cherry" for c in git.calls)
+
+
+def test_stable_resets_once_its_patches_are_on_main(capsys):
+    patch = "c" * 40
+    git, gh = Git(on_main=0, stable="b" * 40, stable_ancestor=1,
+                  cherry=f"- {patch}\n"), GH()
+    rc = _promote(git, gh)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert git.reset_stable() and not git.pushed_stable()
+    assert "reset stable" in out and "its patches are on main" in out
+
+
+def test_promote_does_not_reset_stable_when_a_patch_is_not_on_main(capsys):
+    """The cut is already promoted. The ref stays: resetting would drop the fix."""
+    patch = "d" * 40
+    git, gh = Git(on_main=0, stable="b" * 40, stable_ancestor=1,
+                  cherry=f"- {'c' * 40}\n+ {patch}\n"), GH()
+    rc = _promote(git, gh)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert gh.edited() is not None
+    assert f"stable has {patch[:12]} which is not on main" in err
+    assert "not resetting" in err
+    assert not any(c[0] == "push" for c in git.calls)
+
+
+def test_an_unreadable_patch_check_does_not_reset_stable(capsys):
+    git, gh = Git(on_main=0, stable="b" * 40, stable_ancestor=1, cherry_code=2), GH()
+    rc = _promote(git, gh)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "not resetting" in err
+    assert "not on main" not in err
+    assert not any(c[0] == "push" for c in git.calls)
+
+
+def test_an_unreadable_stable_tip_does_not_move_it(capsys):
+    git, gh = Git(on_main=0, stable_ls_code=2), GH()
+    rc = _promote(git, gh)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "could not read origin/stable" in err
+    assert not any(c[0] == "push" for c in git.calls)
+
+
 def test_promote_refuses_when_the_checksum_changes(capsys):
     """The gated edit is `cmd_promote`. Skipping the after-check returns 0 and moves stable."""
     git, gh = Git(), GH(change_digest="sha256:" + "f" * 64)
@@ -428,3 +528,84 @@ def test_a_bool_soak_refuses_before_the_release_is_edited(capsys):
     err = capsys.readouterr().err
     assert rc == 1 and "positive whole number of hours" in err
     assert gh.edited() is None
+
+
+def _git(repo, *args, check=True):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
+        check=check, capture_output=True, text=True)
+
+
+def _tip(repo, ref):
+    proc = _git(repo, "ls-remote", "origin", ref, check=False)
+    assert proc.returncode == 0, proc.stderr
+    line = (proc.stdout or "").strip()
+    return line.split()[0] if line else ""
+
+
+def test_moving_stable_on_a_real_repo_fast_forwards_and_refuses_a_patch_main_lacks(tmp_path, capsys):
+    """The fake answers whatever it was told. This one runs git: create, fast-forward,
+    refuse a patch that is not on main, then reset once that patch is on main."""
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                   capture_output=True, text=True)
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
+                   capture_output=True, text=True)
+    _git(work, "config", "user.email", "t@example.com")
+    _git(work, "config", "user.name", "t")
+    (work / "f").write_text("a\n", encoding="utf-8")
+    _git(work, "add", "f")
+    _git(work, "commit", "-m", "a")
+    _git(work, "remote", "add", "origin", str(bare))
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    _git(work, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+    sha_a = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    assert rel._move_stable(work, sha_a, dry_run=False, git_run=rel.git) == 0
+    assert _tip(work, "refs/heads/stable") == sha_a
+    assert "moved stable" in capsys.readouterr().out
+
+    (work / "f").write_text("b\n", encoding="utf-8")
+    _git(work, "commit", "-am", "b")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    _git(work, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+    sha_b = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert rel._move_stable(work, sha_b, dry_run=False, git_run=rel.git) == 0
+    assert _tip(work, "refs/heads/stable") == sha_b
+    assert "moved stable" in capsys.readouterr().out
+
+    _git(work, "fetch", "origin", "refs/heads/stable:refs/remotes/origin/stable")
+    _git(work, "checkout", "-B", "stable", "origin/stable")
+    (work / "f").write_text("patch\n", encoding="utf-8")
+    _git(work, "commit", "-am", "patch only on stable")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    patch = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    _git(work, "checkout", "main")
+    (work / "g").write_text("c\n", encoding="utf-8")
+    _git(work, "add", "g")
+    _git(work, "commit", "-m", "c")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    _git(work, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+    sha_c = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    refused = rel._move_stable(work, sha_c, dry_run=True, git_run=rel.git)
+    err = capsys.readouterr().err
+    assert refused == 1
+    assert patch[:12] in err and "not on main" in err
+    assert _tip(work, "refs/heads/stable") == patch
+
+    _git(work, "cherry-pick", patch)
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    _git(work, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+    reset = rel._move_stable(work, sha_c, dry_run=False, git_run=rel.git)
+    out = capsys.readouterr().out
+    assert reset == 0, out
+    assert "reset stable" in out
+    assert _tip(work, "refs/heads/stable") == sha_c
+
+    again = rel._move_stable(work, sha_c, dry_run=False, git_run=rel.git)
+    assert again == 0
+    assert f"stable already at {sha_c[:12]}" in capsys.readouterr().out
+    assert _tip(work, "refs/heads/stable") == sha_c

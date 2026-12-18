@@ -1,8 +1,13 @@
 name: CI
 
+# `stable` is the long-lived branch beside `main` (GRPH-2621). A push that lands on
+# it runs the same workflow a push to `main` runs. `pull_request` stays unfiltered on
+# purpose: a PR into `stable` then runs these jobs exactly as a PR into `main` does,
+# and so does a PR stacked on another PR. A `branches:` list of only `main` would
+# drop `stable`; a list of only those two would drop the stacked PR.
 on:
   push:
-    branches: [main]
+    branches: [main, stable]
   pull_request:
 
 jobs:
