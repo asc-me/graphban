@@ -29,6 +29,8 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # no pre-release: X.Y.Z -> rc1
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # promotion: rcN -> X.Y.Z
     python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
+    python3 scripts/graphban_release.py fleet-bump 0.18.76rc1  # a Beta cut carries the rc
+    python3 scripts/graphban_release.py cli-bump 0.8.45rc1   # cli/pyproject.toml + cli/uv.lock
     python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
     python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
     python3 scripts/graphban_release.py check-tag-version fleet-v0.18.76rc1 --pyproject fleet/pyproject.toml
@@ -1423,7 +1425,19 @@ SERVER_COMPAT = pathlib.Path("fleet/src/gbfleet/server_compat.py")
 FLEET_LOCK = pathlib.Path("fleet/uv.lock")
 _RELEASED_WITH_RE = re.compile(r'^(RELEASED_WITH\s*=\s*")([^"]*)(")', re.M)
 _FLEET_LOCK_VER_RE = re.compile(r'(?<=\[\[package\]\]\nname = "graphban-fleet"\nversion = ")([^"]+)')
-_FLEET_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+#: A version `fleet-bump` / `cli-bump` writes: a final `X.Y.Z`, or its Beta `X.Y.ZrcN`
+#: (GRPH-2663) — docs/releasing.md has a Beta cut carry the rc version in pyproject, and the
+#: final tag on that same commit promotes it.
+_FLEET_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$")
+
+
+def _bump_order(version: str) -> tuple[int, int, int, int, int] | None:
+    """Sort key of a bump version: every `rcN` before the final of the same `X.Y.Z`."""
+    m = _FLEET_VER_RE.fullmatch(version or "")
+    if not m:
+        return None
+    numbers = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (*numbers, 0, int(m.group(4))) if m.group(4) is not None else (*numbers, 1, 0)
 
 
 def _fleet_range(repo: pathlib.Path, want: tuple[int, int, int], ref: str, run) -> str:
@@ -1881,6 +1895,24 @@ def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
     return 0
 
 
+def _package_version_texts(repo: pathlib.Path, pyproject: pathlib.Path, lock: pathlib.Path,
+                           lock_re: re.Pattern[str], name: str,
+                           version: str) -> dict[pathlib.Path, str]:
+    """The new texts of a package's pyproject and its uv.lock entry, written by nobody yet."""
+    texts: dict[pathlib.Path, str] = {}
+    for rel, pat, val in ((pyproject, _PYPROJECT_VER_RE, f'version = "{version}"'),
+                          (lock, lock_re, version)):
+        try:
+            text = (repo / rel).read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
+        text, count = pat.subn(val, text, count=1)
+        if count != 1:
+            raise ValueError(f"{rel.as_posix()} has no {name} version to write")
+        texts[rel] = text
+    return texts
+
+
 #: The adapter matrix quotes the fleet version in gbagent's row ("exactly `X.Y.Z`" — gbagent is
 #: pinned to the fleet it ships in), and `fleet/tests/test_adapters.py` fails when the row and
 #: the package disagree. So the bump writes that row too, and only that row.
@@ -1893,7 +1925,7 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
     """Write fleet `version` and the box CalVer it ships with, in one change (GRPH-2526).
 
     `fleet/pyproject.toml`, `fleet/uv.lock` and gbagent's row in the adapter matrix take the
-    version; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
+    version — `X.Y.Z`, or `X.Y.ZrcN` for a Beta cut, which sorts before its final; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
     backend changes — never moving back, so a range with no backend change keeps what the
     last release required. Raises ValueError, naming why, when no published CalVer carries
     those changes yet, or when `version` is before the one the tree already carries.
@@ -1902,11 +1934,13 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
     was, never a version in one file and not the next. The same version again is allowed —
     that is how a stale `RELEASED_WITH` is moved after `check-fleet-tag` refused the tag.
     """
-    if not _FLEET_VER_RE.fullmatch(version):
-        raise ValueError(f"{version!r} is not a fleet version (X.Y.Z, no prefix)")
-    want = tuple(int(g) for g in version.split("."))
+    order = _bump_order(version)
+    if order is None:
+        raise ValueError(f"{version!r} is not a fleet version (X.Y.Z or X.Y.ZrcN, no prefix)")
+    want = order[:3]
     before = fleet_version(repo)
-    if _FLEET_VER_RE.fullmatch(before) and want < tuple(int(g) for g in before.split(".")):
+    before_order = _bump_order(before)
+    if before_order is not None and order < before_order:
         raise ValueError(f"{version} is before the fleet version in this tree, {before}")
     try:
         carrying, last, rng = carrying_calver(repo, want, ref, git_run=git_run)  # type: ignore[arg-type]
@@ -1916,17 +1950,8 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
         raise ValueError(f"{rng} has backend changes (newest {last[:12]}) that no published "
                          "CalVer contains: publish that CalVer first, then bump fleet "
                          f"(check-fleet-tag fleet-v{version} names it)")
-    texts: dict[pathlib.Path, str] = {}
-    for rel, pat, val in ((FLEET_PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"'),
-                          (FLEET_LOCK, _FLEET_LOCK_VER_RE, version)):
-        try:
-            text = (repo / rel).read_text(encoding="utf-8")
-        except OSError as e:
-            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
-        text, count = pat.subn(val, text, count=1)
-        if count != 1:
-            raise ValueError(f"{rel.as_posix()} has no graphban-fleet version to write")
-        texts[rel] = text
+    texts = _package_version_texts(repo, FLEET_PYPROJECT, FLEET_LOCK, _FLEET_LOCK_VER_RE,
+                                   "graphban-fleet", version)
     try:
         compat = (repo / SERVER_COMPAT).read_text(encoding="utf-8")
     except OSError as e:
@@ -1985,6 +2010,49 @@ def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) 
           f"git push origin fleet-v{version}")
     print()
     print(roll_out_step(version))
+    return 0
+
+
+CLI_PYPROJECT = PACKAGE_PYPROJECTS["cli"]
+CLI_LOCK = pathlib.Path("cli/uv.lock")
+_CLI_LOCK_VER_RE = re.compile(r'(?<=\[\[package\]\]\nname = "graphban-cli"\nversion = ")([^"]+)')
+
+
+def cli_bump(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
+    """Write CLI `version` (`X.Y.Z` or `X.Y.ZrcN`) to `cli/pyproject.toml` and `cli/uv.lock`.
+
+    GRPH-2663: 0.8.45rc1 was cut by editing both by hand. Both texts are worked out before
+    either is written, and a version before the tree's is refused, as `fleet_bump` does.
+    """
+    order = _bump_order(version)
+    if order is None:
+        raise ValueError(f"{version!r} is not a CLI version (X.Y.Z or X.Y.ZrcN, no prefix)")
+    try:
+        before = _read_pyproject_version(repo, CLI_PYPROJECT)
+    except ValueError:
+        before = ""
+    before_order = _bump_order(before)
+    if before_order is not None and order < before_order:
+        raise ValueError(f"{version} is before the CLI version in this tree, {before}")
+    texts = _package_version_texts(repo, CLI_PYPROJECT, CLI_LOCK, _CLI_LOCK_VER_RE,
+                                   "graphban-cli", version)
+    for rel, text in texts.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    return list(texts)
+
+
+def cmd_cli_bump(repo: pathlib.Path, version: str) -> int:
+    version = normalize_tag(version.strip().removeprefix("cli-v"))
+    try:
+        written = cli_bump(repo, version)
+    except ValueError as e:
+        return _fail(str(e))
+    print(f"graphban-cli {version}")
+    for rel in written:
+        print(f"  {rel.as_posix()}")
+    print()
+    print(f"Commit, open a PR, merge to main, then: git tag cli-v{version} && "
+          f"git push origin cli-v{version}")
     return 0
 
 
@@ -3575,6 +3643,10 @@ def main(argv: list[str] | None = None) -> int:
     p_fbump.add_argument("version")
     p_fbump.add_argument("--ref", default="HEAD")
 
+    p_cbump = sub.add_parser("cli-bump",
+                             help="write the CLI version to cli/pyproject.toml and cli/uv.lock")
+    p_cbump.add_argument("version", help="X.Y.Z or X.Y.ZrcN (a cli-v prefix is dropped)")
+
     p_v1 = sub.add_parser("v1-ready",
                           help="print each 1.0 exit criterion as met or unmet, with evidence")
     p_v1.add_argument("--ref", default="origin/main")
@@ -3652,6 +3724,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_beta_pypi(repo, args.tag, ref=args.ref)
     if args.cmd == "fleet-bump":
         return cmd_fleet_bump(repo, args.version, ref=args.ref)
+    if args.cmd == "cli-bump":
+        return cmd_cli_bump(repo, args.version)
     if args.cmd == "check-promotion":
         return cmd_check_promotion(repo, args.tag, ref=args.ref)
     if args.cmd == "check-tag-version":
