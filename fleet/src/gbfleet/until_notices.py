@@ -242,6 +242,11 @@ class Report:
             # empty by default, so "none observed" cannot be read as "not checked".
             "substituted": {k: list(v) for k, v in (self.wave.substituted.items()
                                                     if self.wave else [])},
+            # GRPH-2662. Always present. "" means this run saw no usage record that
+            # disagreed with its request, not that the ledger was never consulted.
+            # A missing key would read the same way, which is how a free sign-in
+            # would keep serving a model the drain never named.
+            "model_notice": self.wave.model_notice if self.wave else "",
         }
         # GRPH-1247. Every exhausted entitlement with the vendor's own reset text, quoted.
         # GRPH-1346. Always present: 0 means every record landed, not "not counted".
