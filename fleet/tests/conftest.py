@@ -200,7 +200,7 @@ class VendorBinaryRefused(AssertionError):
 #: (20-64s each) and their outcome a report on which vendor CLIs the machine had installed.
 #: The probe's own tests (`test_adapters`, `test_*_adapter`, `test_model_selection`) point it
 #: at stub binaries under the test's temp directory and are not listed here.
-_PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface"}
+_PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface", "test_qwen_model_check"}
 
 
 #: Directories a test has declared to stand for THIS MACHINE's install of the vendor CLIs
