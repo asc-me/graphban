@@ -270,6 +270,11 @@ class Report:
         # GRPH-2118. Always present. adapter -> why this run stopped spawning it (the
         # adapter and the last line its child printed). Empty means none was called dead.
         payload["adapters_dead"] = dict(self.wave.adapters.dead) if self.wave else {}
+        # GRPH-2665. Always present. adapter -> model -> the vendor's reset. Empty means
+        # no model was held; a missing key would read as that, including when a limit
+        # was what stopped the adapter.
+        payload["models_limited"] = (
+            outcome_mod.models_limited_view(self.wave.adapters) if self.wave else {})
         # GRPH-1024. Always present, zero included. `held_in_base` is how many items
         # this wave refused to rebuild because their work is already in the base;
         # `in_base` names each one and the signal it believed. Zero means it looked

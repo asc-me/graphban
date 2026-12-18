@@ -55,8 +55,8 @@ from . import touchpoints as tp_mod
 from .observe import NEVER_REGISTERED, ChildRecord
 from .seat import Seat, instruction_for
 from .spawn import (
-    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, NeverRegistered, Reason, VendorLimit,
-    await_registration, build_holdings, review_holdings,
+    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, ModelLimited, NeverRegistered, Reason,
+    VendorLimit, await_registration, build_holdings, review_holdings,
     spawn, stop,
 )
 from .spawn import _resolved
@@ -431,6 +431,9 @@ class Wave:
     #: called dead after `ADAPTER_DEAD_AFTER` of them. `until` stops spawning a dead adapter
     #: and falls back to another configured one; reported in the terminal JSON.
     adapters: outcome_mod.AdapterHealth = field(default_factory=outcome_mod.AdapterHealth)
+    #: GRPH-2665. Item id -> the notice for a tier whose only model is usage-limited.
+    #: Not a stall and not `adapters.dead`: the other models on that adapter still spawn.
+    model_holds: dict[str, str] = field(default_factory=dict)
     #: GRPH-1372. Adapters a child was started on, and adapters tried that never started
     #: one, in order. Both always reported, so "the wave continued" names who it continued on.
     vendors_launched: list[str] = field(default_factory=list)
@@ -1881,7 +1884,11 @@ def _start(
                 }
             if isinstance(exc, NeverRegistered):
                 _count_unregistered(wave, exc)
-            vendor_limit = isinstance(exc, VendorLimit)
+            elif isinstance(exc, ModelLimited):
+                # GRPH-2665. Not `_count_unregistered`: that keys `dead` on the adapter,
+                # and a Fable limit would then stop Opus. The hold is this model only.
+                _note_model_limited(wave, exc)
+            vendor_limit = isinstance(exc, (VendorLimit, ModelLimited))
             if tree is not None and tree.path.exists() and not any(
                 c.worktree == tree.path for c in started
             ):
@@ -1907,6 +1914,9 @@ def _start(
                 # failure still recorded — the caller decides what a wave does about it, and
                 # a supervisor that quietly kept spawning would burn its whole child budget
                 # on a wall it has already hit.
+                # GRPH-2665. A model limit takes the same door: re-raised so `_spawn_one`
+                # does not turn it into a ConfigError and cool the item toward spawn_failed.
+                # The caller holds that model and keeps spawning the adapter's other tiers.
                 raise exc
             break
 
@@ -1928,6 +1938,21 @@ def _count_unregistered(wave: Wave, exc: NeverRegistered) -> None:
     if dead:
         observe.emit("adapter_dead", adapter=exc.adapter, detail=dead,
                      streak=wave.adapters.streak.get(exc.adapter, 0))
+
+
+def _note_model_limited(wave: Wave, exc: ModelLimited) -> None:
+    """One child hit a model's usage limit. The third holds that model, not the adapter."""
+    hold = wave.adapters.note_model_limit(
+        exc.adapter, exc.model, display=exc.model, reset_text=exc.reset_text,
+        reset_at=exc.reset_at, said=exc.said,
+    )
+    if hold is None:
+        return
+    observe.emit(
+        "model_limited", adapter=exc.adapter, model=exc.model,
+        detail=outcome_mod.hold_sentence(hold),
+        streak=wave.adapters.model_streak.get((exc.adapter, (exc.model or "").casefold()), 0),
+    )
 
 
 def _instruction_file(tree: Worktree, seat: Seat, wave_name: str,
