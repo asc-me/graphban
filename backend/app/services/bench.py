@@ -30,7 +30,7 @@ MAX_TASKS = 200
 #: The column widths in `bench_runs` / `bench_baselines`: a longer value is refused by name
 #: rather than reaching Postgres as a truncation error.
 FIELD_MAX = {"vendor": 32, "model": 64, "binary_version": 32, "suite_id": 64,
-             "suite_version": 32}
+             "suite_version": 32, "adapter": 32, "gbfleet_version": 32}
 
 
 def _text(body: dict, field: str, *, required: bool = True) -> str:
@@ -307,6 +307,7 @@ def view(row) -> dict:
             "binary_version": row.binary_version, "suite_id": row.suite_id,
             "suite_version": row.suite_version, "outcomes": row.outcomes or [],
             "rollups": row.rollups or {}, "tokens": row.tokens,
+            "adapter": row.adapter or None, "gbfleet_version": row.gbfleet_version or None,
             "wall_seconds": row.wall_seconds, "posted_at": row.posted_at.isoformat()}
 
 
@@ -315,6 +316,9 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
     from app.models import BenchBaseline, BenchRun
 
     ident = _identity(body)
+    # Provenance, not identity: a row still accumulates by the identity fields (GRPH-2646).
+    adapter = _text(body, "adapter", required=False) or _text(body, "vendor")
+    gbfleet_version = _text(body, "gbfleet_version", required=False)
     raw = body.get("outcomes")
     if not isinstance(raw, list) or not raw:
         raise AttemptRefused("outcomes is required: one entry per task", status=422)
@@ -387,12 +391,14 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             open_row.planned = planned
             open_row.tokens = int(sum(reported)) if reported else None
             open_row.wall_seconds = float(sum(walls)) if walls else None
+            open_row.adapter = adapter
+            open_row.gbfleet_version = gbfleet_version or open_row.gbfleet_version
             db.flush()
             return view(open_row)
     reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
     walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
     row = BenchBaseline(
-        planned=planned, quick=quick,
+        planned=planned, quick=quick, adapter=adapter, gbfleet_version=gbfleet_version,
         id=f"bnb_{uuid.uuid4().hex[:12]}", source_project_id=project_id, run_id=run_id,
         outcomes=outcomes, rollups=_rollups(outcomes),
         tokens=int(sum(reported)) if reported else None,
