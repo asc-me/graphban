@@ -945,6 +945,18 @@ export interface Item {
   reach: Reach;
   /** Absent unless the item was filed through a project link (GRPH-2577). */
   filed_from?: FiledFrom | null;
+  /** Cherry-pick onto `stable` (GRPH-2622). Absent when this item is not a backport.
+   *  `on_stable` is false until the state is exactly that — a missing field is not landed. */
+  backport?: {
+    target: string;
+    state: string;
+    on_stable: boolean;
+    pr: string;
+    main_commit: string;
+    stable_commit: string;
+    branch: string;
+    needs_signoff: boolean;
+  } | null;
   created_at: string;
   updated_at: string;
   /** When it last reached `done` (GRPH-1134); null while it is not done. */
