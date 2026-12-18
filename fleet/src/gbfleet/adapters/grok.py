@@ -66,7 +66,7 @@ from .. import seat as seat_mod
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning, _fmt, result_record, usage_facts
+from . import Adapter, Support, Tuning, _fmt, parse_version, result_record, usage_facts
 
 #: `grok 2.0.21 (87734434fd21, public 1.0.112) [unified]` — the second version in a 2.x banner.
 _PUBLIC = re.compile(r"\bpublic\s+(\d+(?:\.\d+)+)")
@@ -76,6 +76,11 @@ def public_version(reported: str) -> str:
     """The `public X.Y.Z` token of a grok banner, or "" when the banner has none."""
     match = _PUBLIC.search(reported or "")
     return match.group(1) if match else ""
+
+
+def is_unified(reported: str) -> bool:
+    """Does the banner name grok's unified channel (`... [unified]`)?"""
+    return "[unified]" in (reported or "")
 
 
 def is_grok_banner(reported: str) -> bool:
@@ -108,19 +113,47 @@ class Grok(Adapter):
 
     seat_format = seat_mod.TOML
 
+    def _compares_public(self, reported: str) -> bool:
+        return is_unified(reported) and bool(public_version(reported))
+
+    def compared_version(self, reported: str) -> tuple[int, ...]:
+        """On a `[unified]` banner, the `public` version; otherwise the first dotted run.
+
+        The unified channel (`grok 2.0.21 (87734434fd21, public 1.0.112) [unified]`) numbers
+        its builds 2.x but ships the public 1.x CLI surface, and that surface — `--trust`,
+        `--prompt-file`, the project seat — is what the range guards. It has no 1.x artifacts
+        to pin back to, so comparing the build number refused a CLI inside the range
+        (GRPH-2613). A plain `grok 2.x` banner with no `[unified]` tag is still compared on
+        its first version, as before.
+        """
+        if self._compares_public(reported):
+            return parse_version(public_version(reported))
+        return parse_version(reported)
+
+    def compared_note(self, reported: str) -> str:
+        if not self._compares_public(reported):
+            return ""
+        return (
+            f"public {public_version(reported)} compared, build {_fmt(parse_version(reported))} "
+            "not compared ([unified] channel)"
+        )
+
     def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
         """Quote the whole banner, both of its versions, and the version this was verified on.
 
-        A 2.x banner carries two versions (`grok 2.0.21 (..., public 1.0.112)`). The check
-        compares the FIRST: the ceiling exists because the `--trust` project seat was measured
-        on 1.0.25, and no 2.x build has been re-measured, so the `public` token is named here
-        and deliberately not compared (GRPH-2549).
+        A 2.x banner carries two versions (`grok 2.0.21 (..., public 1.0.112)`). On a
+        `[unified]` banner the `public` token is compared and the build is not (GRPH-2613);
+        on any other banner the first version is compared and `public` is only named
+        (GRPH-2549). The line says which, so an operator can see what was refused.
         """
         public = public_version(reported)
-        tokens = (
-            f"version {_fmt(version)} (compared) and public {public} (not compared)"
-            if public else f"version {_fmt(version)} (compared)"
-        )
+        build = _fmt(parse_version(reported))
+        if self._compares_public(reported):
+            tokens = f"public {public} (compared) and build {build} (not compared, [unified] channel)"
+        elif public:
+            tokens = f"version {_fmt(version)} (compared) and public {public} (not compared)"
+        else:
+            tokens = f"version {_fmt(version)} (compared)"
         return (
             f"adapter {self.name!r}: {found} reports {reported!r}: {tokens}. This adapter "
             f"supports {self.support.describe()} and was verified against "

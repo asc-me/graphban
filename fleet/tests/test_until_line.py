@@ -126,9 +126,9 @@ def test_the_line_drain_staffs_its_own_review_row_with_a_line_seat(
 
 def test_a_line_drain_delegates_line_items_only_and_never_sends_line_to_delegate(
         git_repo, tmp_path, scripts, state):
-    """`collision_clusters` has no `line_id` and `delegate` has no `line`: the server drops
-    both. So the clusters are filtered here to the line's members, and the delegated seat is
-    bound `bound_only` so it cannot claim or review past its line item.
+    """`collision_clusters` takes `line_id` and `delegate` does not take `line`. The
+    clusters are still filtered here to the line's members, so a server that returned
+    another line's work is not delegated, and the seat is bound `bound_only`.
 
     Sabotage: return `got` unfiltered from `_clusters` and the PRD item GRPH-2 is delegated."""
     delegations: list[dict] = []
@@ -146,14 +146,21 @@ def test_a_line_drain_delegates_line_items_only_and_never_sends_line_to_delegate
 
 
 def test_clusters_filter_keeps_only_line_members():
+    """The server is asked for this line. A member it still returned from outside the
+    line is dropped from the one hold read, not from four full searches."""
     class _P:
         def call(self, tool, **kw):
-            assert "line_id" not in kw and "line" not in kw, kw
             if tool == "collision_clusters":
+                assert kw.get("line_id") == "L", kw
                 return {"clusters": [{"items": ["A", "B"]}, {"items": ["C"]}], "total": 2}
-            if kw.get("status") == "next":
-                return {"results": [{"id": "A", "line_id": "L"}, {"id": "C", "prd_id": "P"}]}
-            return {"results": []}
+            assert tool == "search_items" and kw.get("hold") is True, kw
+            assert kw.get("line_id") == "L"
+            return {"results": [
+                {"id": "A", "status": "next", "line_id": "L",
+                 "review_claimed_by": "", "blocked_by": []},
+                {"id": "C", "status": "next", "line_id": "P",
+                 "review_claimed_by": "", "blocked_by": []},
+            ]}
 
     got = until._clusters(_P(), None, "L")
     assert got["clusters"] == [{"items": ["A"]}] and got["total"] == 1
@@ -194,6 +201,12 @@ class _DryP:
         if tool == "collision_clusters":
             return {"clusters": [{"items": ["P-1"]}, {"items": ["L-1"]}], "holds": []}
         if tool == "search_items":
+            if kw.get("hold"):
+                if kw.get("line_id") == "GRPH-L1":
+                    return {"results": [{
+                        "id": "L-1", "status": "next", "line_id": "GRPH-L1",
+                        "review_claimed_by": "", "blocked_by": []}]}
+                return {"results": []}
             if kw.get("status") == "next":
                 return {"results": [{"id": "L-1", "line_id": "GRPH-L1"},
                                     {"id": "P-1", "prd_id": "P"}]}

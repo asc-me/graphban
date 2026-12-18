@@ -260,13 +260,27 @@ class Adapter:
         """
         return asked == answered
 
+    def compared_version(self, reported: str) -> tuple[int, ...]:
+        """The version `resolve` checks against `support`: the first dotted run, by default.
+
+        Overridden only where a banner names another token as the CLI surface the adapter
+        depends on — grok's `[unified]` channel, whose `public` version is that surface and
+        whose leading build number is not (GRPH-2613).
+        """
+        return parse_version(reported)
+
+    def compared_note(self, reported: str) -> str:
+        """Which token of `reported` was compared, when that is not the obvious one. "" by default."""
+        return ""
+
     def version_refusal(self, found: Path, reported: str, version: tuple[int, ...]) -> str:
         """The line `resolve` raises when `version` is outside `support` (GRPH-2549).
 
         Overridden where a banner carries more than one version (grok) or where the binary
         under this adapter's name can turn out to be a different product (cursor-agent), so
         the refusal names what was printed and what was compared rather than a bare number.
-        `version` is still `parse_version(reported)`: the first dotted run, for every adapter.
+        `version` is `compared_version(reported)`: the first dotted run, except where an
+        adapter names another token (grok's `[unified]` public version, GRPH-2613).
         """
         return (
             f"adapter {self.name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
@@ -558,6 +572,84 @@ def context_full(adapter: str, stdout: str, stderr: str = "") -> str:
     return said.strip() if isinstance(said, str) else ""
 
 
+_API_ERROR = "[API Error:"
+
+
+def _api_error_line(value) -> str:
+    """The first line of `value` when that line is a vendor API error, else ""."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    line = value.strip().splitlines()[0].strip()
+    return line if line.startswith(_API_ERROR) else ""
+
+
+def _event_api_error(event) -> str:
+    """An assistant text or `result` on one stream event that starts `[API Error:`."""
+    if not isinstance(event, dict):
+        return ""
+    said = _api_error_line(event.get("result"))
+    if said:
+        return said
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else message
+    if isinstance(content, str):
+        return _api_error_line(content)
+    if isinstance(content, list):
+        for part in content:
+            text = part.get("text") if isinstance(part, dict) else part
+            said = _api_error_line(text)
+            if said:
+                return said
+    return ""
+
+
+def vendor_api_error(stdout: str) -> str:
+    """The vendor's `[API Error:` line from a child's stdout, or "".
+
+    qwen-code prints this and exits 0 (GRPH-2629). Two layouts, both measured: `-o json`
+    is one JSON array of events, and stream-json is one event per line. The line is an
+    assistant text or a `result` that starts `[API Error:`. A bare line of that shape
+    (what `qwen -p` printed when the account lost model access) counts too.
+
+    Stderr is not consulted. This vendor's stderr is the headless `--yolo` warning, and
+    reading it is how a 403 was reported as that warning.
+    """
+    import json as _json
+
+    text = stdout or ""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("["):
+        try:
+            events = _json.loads(stripped)
+        except ValueError:
+            events = None
+        if isinstance(events, list):
+            for event in events:
+                said = _event_api_error(event)
+                if said:
+                    return said
+            return ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        said = _api_error_line(line)
+        if said:
+            return said
+        if not line.startswith("{"):
+            continue
+        try:
+            event = _json.loads(line)
+        except ValueError:
+            continue
+        said = _event_api_error(event)
+        if said:
+            return said
+    return ""
+
+
 def result_record(stdout: str) -> dict | None:
     """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
 
@@ -713,6 +805,10 @@ class Resolved(NamedTuple):
     adapter: "Adapter"
     binary: Path
     version: str
+    #: Which token of the banner the range check compared, when it was not the first dotted
+    #: run (`adapter.compared_note`). The `version` label is fitted to 32 characters and can
+    #: lose that token, so it is carried whole for the doctor (GRPH-2613).
+    compared: str = ""
 
 
 def resolve(
@@ -743,7 +839,7 @@ def resolve(
         )
 
     reported = _run_version(found, adapter.version_argv)
-    version = parse_version(reported)
+    version = adapter.compared_version(reported)
     if not adapter.support.permits(version):
         raise VersionUnsupported(adapter.version_refusal(found, reported, version), parsed=version)
 
@@ -763,7 +859,8 @@ def resolve(
     adapter.check_catalog(found, model, tuning)
 
     # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
-    return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
+    return Resolved(adapter=adapter, binary=found, version=fit_version(reported),
+                    compared=adapter.compared_note(reported))
 
 
 def check_model(name: str, adapter: "Adapter", found: Path, model: str) -> None:
@@ -946,4 +1043,5 @@ __all__ = [
     "resume_launch",
     "context_full",
     "result_record", "result_record_span", "same_model", "usage_facts",
+    "vendor_api_error",
 ]

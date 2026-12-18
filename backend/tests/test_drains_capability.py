@@ -7,7 +7,8 @@ an empty list clears it, and the item's status is not written.
 
 Sabotage: drop the `push` check in `cluster_lease` and the refuse test grants.
 Drop the empty-list clear in `post_capability_notice` and the clear test still
-has a live row.
+has a live row. Drop `_note_lacks_push` on the renew return and the renewing
+declaration no longer carries a reason.
 """
 from __future__ import annotations
 
@@ -45,6 +46,19 @@ def test_an_explicit_list_without_push_seats_nothing(db, proj, planner, drain):
         db, project_id=proj, agent_id=planner, drain_ref="main", items=[item],
         host=planner, now=T0 + timedelta(seconds=3))
     assert took["granted"] is True
+
+
+def test_a_renewing_declaration_without_push_still_says_so(db, proj, planner, drain):
+    """The default cycle renews leases, and that return says the list lacks push.
+
+    The stamp path (`renew_leases=False`) is a different return. Dropping the note
+    on the renew return leaves this green if only the stamp path is asserted.
+    """
+    declared = drains_svc.declare_host(
+        db, project_id=proj, agent_id=planner, drain_ref="main", host=planner,
+        capabilities=["gh"], now=T0)
+    assert declared["accepted"] is True
+    assert declared["reason"] == drains_svc.SEATING_LACKS_PUSH
 
 
 def test_a_null_capability_list_still_grants_a_cluster(db, proj, planner, drain):

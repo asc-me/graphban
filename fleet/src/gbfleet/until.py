@@ -32,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 from . import adopt as adopt_mod
+from . import drain_cycle as drain_cycle_mod
 from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
@@ -63,7 +64,8 @@ from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of, DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger,
-    ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, item_status,
+    ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, awaiting_own_ci,
+    item_status,
     publish_salvaged, reap_stragglers, record_server_error, resolve_wave_base, seats_refusal,
     seats_unrecordable, server_failed, watch_tick, clear_stale_blockers, removed_link_status,
     sync_cross_project_waits,
@@ -158,6 +160,39 @@ from .until_delegate import (
 #: against (two terminals on one key are two agents). `search_items` is how idle sees
 #: `review` and typed waits — a read, not a supervisor write. Neither belongs in
 #: `ALLOWED_TOOLS`.
+# items.DEFAULT_LEASE_SECONDS. A holder quiet longer than this is not waiting on CI.
+_LEASE_S = 600
+
+
+def _claim_is_live(row: dict) -> bool:
+    """Whether `row` still has a holder inside the lease.
+
+    `claimed_at` from the ledger is epoch seconds. Missing, blank, or older than
+    the lease is not a live wait: the drain may spawn.
+    """
+    if not str(row.get("claimed_by") or "").strip():
+        return False
+    raw = row.get("claimed_at")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return False
+    return (time.time() - float(raw)) < _LEASE_S
+
+
+def seed_awaits_own_ci(planner, seed: str) -> bool:
+    """Whether spawning `seed` would be a second builder on its own unreported push (GRPH-2637).
+
+    ``items.awaiting_own_ci`` is canonical; ``awaiting_own_ci`` is the fleet copy.
+    Unreadable is not a wait: a row this client cannot fetch still spawns. A wait
+    with no live claim does not hold either — the holder is gone, and CI that never
+    reports must not keep the item out of the drain.
+    """
+    try:
+        row = planner.call("get_item_details", id=seed)
+    except Exception:  # noqa: BLE001 — unknown is not a hold; the spawn proceeds
+        return False
+    return isinstance(row, dict) and awaiting_own_ci(row) and _claim_is_live(row)
+
+
 PLANNER_TOOLS: frozenset[str] = frozenset({
     "propose_allocation",
     "collision_clusters",
@@ -684,6 +719,12 @@ def run(
                             claimed=bool(progress.get("claimed")))
                 stall = _count_pass(planner, seen, stall_path, stall, progress,
                                     prd=None if line else prd, on_notice=on_notice)
+                if view is not None:
+                    drain_cycle_mod.note_finished_cycle(
+                        planner, drain=view.ref,
+                        stalled=bool((stall or {}).get("stall")),
+                        agent_id=str(getattr(wave, "planner_agent_id", "") or ""),
+                        state_dir=state)
 
             def _cycle() -> Report:
               nonlocal loop_minted, stall, mark, cycles
@@ -1256,6 +1297,12 @@ def _loop(
     agent_id = str(identity.get("agent_id") or identity.get("id"))
     empty = 0
     delegated: set[str] = set()
+    # GRPH-2639. Server time on this planner from here until the first item is actually
+    # handed out. Reset so calls made while resolving the wave do not ride on an earlier
+    # client's accumulator. Logged once, on the `cycle` event, immediately before `delegated`.
+    if hasattr(planner, "server_s"):
+        planner.server_s = 0.0
+    cycle_said = False
     # GRPH-1753. Items whose spawn raised this pass. Skipped until the pass is
     # exhausted so the next item can start; cleared so the next pass retries.
     # Not `delegated`: marking them delegated hides them until the process
@@ -1636,6 +1683,7 @@ def _loop(
         on it; the second stops the walk, the vendor is excluded and the matrix resolves again.
         Ends the wave with `capacity` (not `cap`, not `vendor_limit`) when nothing is left.
         """
+        nonlocal cycle_said
         while True:
             mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats)
             exc: VendorLimit | None = None
@@ -1696,6 +1744,16 @@ def _loop(
                         # GRPH-1849. Present only when this seed jumped a backlog member.
                         # An absent reason is the old walk: first ready member by id.
                         jumped = flags.get("delegated_reason")
+                        if not cycle_said:
+                            # The run's own measurement of server time before the first
+                            # delegation (GRPH-2639). A `--line` cycle on a project this
+                            # size has to seat work inside 120s of this number.
+                            observe.emit(
+                                "cycle",
+                                server_s=round(float(getattr(planner, "server_s", 0.0)), 3),
+                                detail="server time before first delegation",
+                            )
+                            cycle_said = True
                         observe.emit(
                             "delegated", item=seed, tier=want or "",
                             bound=bool(seat.item),
@@ -2270,6 +2328,18 @@ def _loop(
                 # waiting out the pin is the work of this tick.
                 empty = 0
                 wd.progress("pinned")
+                sleep(poll)
+                continue
+            if seed is not None and seed_awaits_own_ci(planner, seed):
+                # GRPH-2637. The server should already refuse the claim. This is the
+                # drain's own check: withdraw the seat and do not start the child.
+                observe.emit(
+                    "own_ci_hold", item=seed,
+                    detail=(f"{seed}: pushed head has no suite_green yet after an earlier "
+                            "CI verdict; not spawning another child"))
+                _withdraw_spawn(seed, want or "cheap")
+                delegated.discard(seed)
+                empty = 0
                 sleep(poll)
                 continue
             if seed is not None:

@@ -155,6 +155,30 @@ def _check_verdict(check: dict) -> str:
     return str(check.get("conclusion") or check.get("state") or "").upper()
 
 
+def _checks_still_running(pr: dict) -> bool:
+    """True when the rollup still has a check that has not finished.
+
+    GitHub reports ``mergeStateStatus`` ``BLOCKED`` both for a missing review and
+    for a required check that is still pending. The required check here is the
+    job named CI, and that job posts ``suite_green`` before it exits, so a green
+    ledger and a ``BLOCKED`` pull request are the same moment. A check whose
+    ``status`` is ``COMPLETED`` has finished even when its conclusion is empty.
+    An empty rollup is not "still running": there is no check to wait for, and
+    ``BLOCKED`` stays branch protection.
+    """
+    rollup = pr.get("statusCheckRollup") or []
+    if not isinstance(rollup, list):
+        return False
+    for check in rollup:
+        if not isinstance(check, dict):
+            continue
+        if str(check.get("status") or "").upper() == "COMPLETED":
+            continue
+        if _check_verdict(check) in _RUNNING:
+            return True
+    return False
+
+
 def _check_name(check: dict) -> str:
     return str(check.get("name") or check.get("context") or "unknown check")
 
@@ -1198,7 +1222,8 @@ SCANS_PREDICATE = "scans_clean"
 #: <branch>` returns whichever PR has that head, and on a shared branch that is
 #: another item's merge (GRPH-1023). The head name is the lookup, not proof.
 _PR_FIELDS = ("number,url,title,body,state,isDraft,mergeable,mergeStateStatus,"
-              "headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit")
+              "headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit,"
+              "statusCheckRollup")
 
 #: `gh` output that says GitHub failed, not that it refused (GRPH-1920). A `gh pr ready`
 #: that fails with one of these is retried next tick; anything else — `HTTP 403`,
@@ -2433,8 +2458,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                                                               "files the forge did not name"))
     if mergeable != "MERGEABLE" or status != "CLEAN":
         if status == "BLOCKED":
-            # Branch protection wants something this process is not: an approval, a check
-            # it does not run. That is the backstop working, and it is reported as such.
+            # A required check still running is the CI job that just posted
+            # suite_green and has not exited. GitHub says BLOCKED for that and for
+            # a missing review with the same word. Only the second is the backstop.
+            if _checks_still_running(pr):
+                return Merged(item=item_id, selector=selector, url=url,
+                              checked=tuple(checked),
+                              reason="not mergeable yet: a required check is still "
+                                     "running (mergeStateStatus BLOCKED)")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
                           reason="branch protection blocks it (mergeStateStatus BLOCKED)")

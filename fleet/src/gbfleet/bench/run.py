@@ -160,6 +160,71 @@ class Result:
     leaves: dict | None = None
 
 
+def _launch_outcome(exc: BaseException) -> tuple[str, str]:
+    """`(outcome, detail)` for a child that died before `register_agent`.
+
+    A vendor API refusal is `vendor_refused`. Every other launch failure stays
+    `never_registered`. The detail is the first 200 characters, which is all the
+    server's task row keeps — the refusal line has to be in that prefix.
+    """
+    from ..spawn import VendorRefused
+
+    outcome = "vendor_refused" if isinstance(exc, VendorRefused) else "never_registered"
+    return outcome, str(exc)[:200]
+
+
+def _vendor_line(detail: str) -> str:
+    """The `[API Error:` sentence inside a launch detail, or the detail's first line."""
+    for line in (detail or "").splitlines():
+        at = line.find("[API Error:")
+        if at >= 0:
+            return line[at:].strip()
+    text = (detail or "").strip()
+    return text.splitlines()[0] if text else "the vendor refused the model and printed no error line"
+
+
+def unmeasured_notice(results) -> str | None:
+    """The stderr line when no task measured the model, or None when one did.
+
+    Every task a vendor refusal: the vendor's own error, not "came back as plumbing".
+    Every task harness_error or never_registered: the plumbing line, unchanged.
+    A mix of those still names the vendor error when one task carries it, because
+    calling the whole run plumbing hides the 403 the same way one task did.
+    """
+    if not results:
+        return None
+    outcomes = [getattr(r, "outcome", None) for r in results]
+    if any(o not in ("harness_error", "never_registered", "vendor_refused") for o in outcomes):
+        return None
+    refused = [r for r in results if getattr(r, "outcome", None) == "vendor_refused"]
+    if refused:
+        lines = []
+        for r in refused:
+            line = _vendor_line(getattr(r, "detail", "") or "")
+            if line not in lines:
+                lines.append(line)
+        said = "; ".join(lines)
+        return f"gbfleet bench run: the vendor refused the model: {said}"
+    return ("gbfleet bench run: every task came back as plumbing (harness_error or "
+            "never_registered); this run measured nothing")
+
+
+def finish_bench(results, *, adapter: str, out=None, err=None) -> int:
+    """Print one line per task and the unmeasured-run notice. Returns the process status."""
+    import sys
+
+    sink = out if out is not None else sys.stdout
+    faults = err if err is not None else sys.stderr
+    for r in results:
+        print(f"{r.task_id}: {r.outcome}" + (f" ({r.detail})" if r.detail else ""), file=sink)
+    print(f"posted {len(results)} outcome(s) for {adapter}", file=sink)
+    notice = unmeasured_notice(results)
+    if notice:
+        print(notice, file=faults)
+        return 1
+    return 0
+
+
 #: Files a build child must not leave in its diff (E2); the server's `_STATE_FILES`.
 STATE_FILES = ("agents.md", "claude.md", ".gbfleet-instruction", ".gitignore", ".cursor/mcp.json",
                ".grok/config.toml", ".grok/mcp.json")
@@ -275,7 +340,7 @@ def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits:
     """
     from ..touchpoints import undeclared
 
-    registered = outcome not in ("never_registered", "harness_error")
+    registered = outcome not in ("never_registered", "harness_error", "vendor_refused")
     if outcome == "no_branch":
         commits = False
     paths = diff_paths(repo, branch, task.base_sha) if registered and commits else None
@@ -356,7 +421,8 @@ def _run_task(task: Task, code: str, *, repo: Path, scratch, start: Start, limit
         child = start(tree, code, task, scratch)
     except LaunchFailed as exc:
         reap(tree)
-        return Result(task.id, "never_registered", str(exc)[:200], wall_seconds=clock() - started)
+        outcome, detail = _launch_outcome(exc)
+        return Result(task.id, outcome, detail, wall_seconds=clock() - started)
     except Exception as exc:  # noqa: BLE001
         reap(tree)
         return Result(task.id, "harness_error", str(exc)[:200], wall_seconds=clock() - started)
@@ -427,7 +493,8 @@ def _run_review(task: Task, code: str, *, repo: Path, scratch, start: Start, lim
         child = start(tree, code, task, scratch, review_skip=review_skip)
     except LaunchFailed as exc:
         reap(tree)
-        return Result(task.id, "never_registered", str(exc)[:200], wall_seconds=clock() - started)
+        outcome, detail = _launch_outcome(exc)
+        return Result(task.id, outcome, detail, wall_seconds=clock() - started)
     except Exception as exc:  # noqa: BLE001
         reap(tree)
         return Result(task.id, "harness_error", str(exc)[:200], wall_seconds=clock() - started)

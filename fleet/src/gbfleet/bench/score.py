@@ -1,8 +1,9 @@
 """Mechanical scoring of bench outcomes (GRPH-P98 section 5 and 8). Pure: no I/O.
 
 A per-task outcome record goes in; the run score and per-capability rollups come out.
-Plumbing outcomes (`never_registered`, `harness_error`) are counted on the run and
-excluded from both the numerator and the denominator.
+Plumbing outcomes (`never_registered`, `harness_error`, `vendor_refused`) are counted
+on the run and excluded from both the numerator and the denominator. `vendor_refused`
+is named apart from the other two: a 403 measured nothing, and it is not a harness failure.
 """
 
 from __future__ import annotations
@@ -15,11 +16,16 @@ from gbfleet.bench.suite import CAPABILITY_LEAVES
 
 BUILD_OUTCOMES = (
     "never_registered", "no_branch", "check_red", "check_green", "timed_out", "harness_error",
+    "vendor_refused",
 )
 #: A review outcome is a verdict, or one of these non-verdict outcomes.
 REVIEW_VERDICTS = ("bounce", "sign_off")
-REVIEW_NON_VERDICTS = ("never_registered", "harness_error", "timed_out", "no_verdict")
-PLUMBING = ("never_registered", "harness_error")
+REVIEW_NON_VERDICTS = ("never_registered", "harness_error", "timed_out", "no_verdict",
+                       "vendor_refused")
+#: Excluded from the score: the run measured nothing about the model. `vendor_refused` is
+#: in this set so a 403 is not charged as a miss, and it is its own outcome so the bench
+#: report does not call it plumbing (GRPH-2629).
+PLUMBING = ("never_registered", "harness_error", "vendor_refused")
 #: PRD-41's floor: a cell under this many scored tasks is grey.
 FLOOR = 5
 #: Leaves the shipped template suite claims (PRD-98 section 2). Others need the repo suite.

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-import re
+import re  # nosec B404 — argv lists only, never shell=True
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -1334,6 +1334,147 @@ def committed_by(evidence, agent_id: str) -> bool:
     return False
 
 
+def newest_pushed_head(item) -> str:
+    """The last supervisor-observed push that is not the branch's cut-from base (GRPH-2637).
+
+    A lease writes `COMMITTED_MARKER` and a reap writes `HEAD_MARKER`. Neither is the
+    column CI last stored. The newest of those shas, skipping a cut-from base, is the
+    commit the builder actually pushed.
+    """
+    evidence = getattr(item, "evidence", None)
+    bases = cut_from_commits(evidence)
+    found = ""
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        sha = _detail_push_sha(str(e.get("detail") or ""))
+        if sha and not any(same_commit(sha, base) for base in bases):
+            found = sha
+    return found
+
+
+def _detail_push_sha(detail: str) -> str:
+    """The last commit marker in one note, or "" when the note names none."""
+    found = ""
+    for marker in (COMMITTED_MARKER, HEAD_MARKER):
+        start = 0
+        while True:
+            idx = detail.find(marker, start)
+            if idx < 0:
+                break
+            m = _SHA.search(detail[idx + len(marker):])
+            if m:
+                found = m.group(1)
+            start = idx + len(marker)
+    return found
+
+
+def suite_reported(evidence, commit: str) -> bool:
+    """Whether any `suite_green` predicate, passed or failed, is bound to `commit`.
+
+    Exact commit equality, the same match `attested_predicates` uses. A run-start
+    marker is not a verdict. A failure counts as reported: CI has answered, and a
+    new child may rebuild. Absence is the wait.
+    """
+    if not commit:
+        return False
+    for a in attestation_receipts(evidence):
+        if a.get("commit") != commit:
+            continue
+        for q in a.get("predicates") or []:
+            if isinstance(q, dict) and q.get("name") == CI_PREDICATE:
+                return True
+    return False
+
+
+def review_commit(item, declared: str | None = None) -> str:
+    """The commit `build.engine_evidence` binds `suite_green` to (GRPH-2637).
+
+    A declared head the boundary already checked wins. Otherwise the column is the
+    adapter's last observation, and a later supervisor push replaces it when that
+    column is not already a passing `suite_green`. A passing column is kept when the
+    push note is older than that attestation, so a stale note cannot point the gate
+    at a commit CI has moved past. A note written after that green attestation is a
+    newer push: the gate waits on that head, and the old green one does not open it.
+    """
+    named = declared.strip() if isinstance(declared, str) else ""
+    if named:
+        return named
+    recorded = (getattr(item, "head_commit", None) or "").strip()
+    pushed = newest_pushed_head(item)
+    if not pushed or same_commit(pushed, recorded):
+        return recorded
+    evidence = getattr(item, "evidence", None)
+    if recorded and CI_PREDICATE in attested_predicates(evidence, commit=recorded):
+        if not _pushed_after_green(evidence, pushed, recorded):
+            return recorded
+    return pushed
+
+
+def _pushed_after_green(evidence, pushed: str, recorded: str) -> bool:
+    """Whether the newest note naming `pushed` sits after a passing `suite_green` at `recorded`."""
+    last_push = -1
+    last_green = -1
+    for i, e in enumerate(evidence or []):
+        if not isinstance(e, dict):
+            continue
+        sha = _detail_push_sha(str(e.get("detail") or ""))
+        if sha and same_commit(sha, pushed):
+            last_push = i
+        if (e.get("kind") == "attestation" and e.get("commit") == recorded
+                and any(isinstance(q, dict) and q.get("name") == CI_PREDICATE
+                        and q.get("passed") is True
+                        for q in (e.get("predicates") or []))):
+            last_green = i
+    return last_push > last_green
+
+
+def awaiting_own_ci(item) -> bool:
+    """Whether a builder's own push is still waiting on CI (GRPH-2637).
+
+    True only when the newest push has no `suite_green` verdict yet and some other
+    commit already has one (or the recorded column does, and it is not that push).
+    A first push with no CI history anywhere is not this wait: a repo with no CI
+    must not hold the item forever. A pass or a fail at the pushed head has been
+    reported, so the hold ends.
+    """
+    pushed = newest_pushed_head(item)
+    evidence = getattr(item, "evidence", None)
+    if not pushed or suite_reported(evidence, pushed):
+        return False
+    for a in attestation_receipts(evidence):
+        commit = str(a.get("commit") or "")
+        if not commit or same_commit(commit, pushed):
+            continue
+        for q in a.get("predicates") or []:
+            if isinstance(q, dict) and q.get("name") == CI_PREDICATE:
+                return True
+    recorded = (getattr(item, "head_commit", None) or "").strip()
+    if (recorded and not same_commit(recorded, pushed)
+            and suite_reported(evidence, recorded)):
+        return True
+    return False
+
+
+def declared_head_on_branch(item, sha: str) -> bool:
+    """Whether `sha` is the newest push the supervisor already observed on this item.
+
+    A fact, not an authority. The boundary decides who may ask. The server does not
+    read the agent's worktree: that path is on the agent's machine, so a server on
+    another host cannot see it, and on a shared host the agent can point it at a
+    repo it built for the purpose. A `gbfleet: committed` or `gbfleet: head is`
+    note is the observation. The declared sha has to be the newest of those, and
+    not the cut-from base. Anything else is not on the branch.
+    """
+    declared = (sha or "").strip()
+    if not _COMMIT.fullmatch(declared) or item is None:
+        return False
+    if any(same_commit(declared, base) for base in cut_from_commits(getattr(item, "evidence", None))):
+        return False
+    pushed = newest_pushed_head(item)
+    return bool(pushed) and same_commit(pushed, declared)
+
+
 def same_commit(a: str | None, b: str | None) -> bool:
     """Do two revisions name the same commit, allowing for abbreviation?
 
@@ -1678,19 +1819,30 @@ def require_engine_evidence(db: Session, item: Item, incoming, head: str | None 
     if _full_engine_run(merged, engine):
         return
     waiting = ""
+    at = ""
     if rule_toggles.test_scope_mode(db, item.project_id) == "agent_targeted":
-        at = (head or item.head_commit or "").strip()
+        # GRPH-2637. The head under review is the pushed commit, not a stale column.
+        # `review_commit` is the call: returning the column here refuses a green push.
+        at = review_commit(item, declared=head)
         if at and CI_PREDICATE in attested_predicates(merged, commit=at):
             return
-        waiting = (f" The project's test scope is agent_targeted, so this item is waiting for "
-                   f"CI's {engine} run: {CI_PREDICATE} must be attested at its current head "
-                   + (f"{at[:12]}" if at else "(none is recorded; push and let CI report)")
-                   + ", and an attestation at another commit or a failing one does not count.")
+        where = f"{at[:12]}" if at else "(none is recorded; push and let CI report)"
+        keep = ""
+        if at:
+            keep = (
+                " Keep the claim; do not exit. The drain must not start another child "
+                f"while CI has not reported {CI_PREDICATE} at this head."
+            )
+        waiting = (
+            f" The project's test scope is agent_targeted, so this item is waiting for "
+            f"CI's {engine} run: {CI_PREDICATE} must be attested at its current head "
+            f"{where}.{keep} An attestation at another commit or a failing one does not count."
+        )
     if state.get("state") == "observing":
         # GRPH-1777: observing records what it would have refused, and lets the item through.
         from app.services import rule_observations
         rule_observations.record(db, item.project_id, ENGINE_EVIDENCE_RULE, "would_refuse",
-                                 item_id=item.id, commit=(head or item.head_commit),
+                                 item_id=item.id, commit=(at or head or item.head_commit),
                                  detail={"path": path, "engine": engine})
         return
     raise EvidenceRequired(
@@ -3859,6 +4011,12 @@ def _is_claimable(it: Item, cutoff) -> bool:
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
     from app.services.waits import is_decision_wait
     if is_decision_wait(it):
+        return False
+    # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
+    # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and
+    # keeping the item unclaimable then is how a head CI never reports stays stuck.
+    if (awaiting_own_ci(it) and it.claimed_by and it.claimed_at is not None
+            and _aware(it.claimed_at) >= cutoff):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:
