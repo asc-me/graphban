@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -338,38 +340,64 @@ def test_the_doctor_command_asks_run_for_the_named_model(monkeypatch, tmp_path):
     assert seen["model"] == "qwen4-max"
 
 
+#: What the stand-in does: ignore `-m` and append one usage row for this session.
+_FAKE_QWEN = """\
+import json, os
+from pathlib import Path
+root = Path(os.environ["QWEN_RUNTIME_DIR"]) / "usage"
+root.mkdir(parents=True, exist_ok=True)
+served = os.environ.get("QWEN_FAKE_SERVED", "qwen3.7-plus")
+row = {"schemaVersion": 1, "sessionId": "probe-session", "model": served,
+       "timestamp": "2026-12-17T01:00:00.000Z"}
+with (root / "token-usage-2026-12.jsonl").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(row) + "\\n")
+print(json.dumps([{"subtype": "init", "session_id": "probe-session",
+                   "model": served}]))
+"""
+
+
+def _qwen_binary(path: Path, source: str) -> Path:
+    """A qwen stand-in the probe executes by path. Returns the path to invoke.
+
+    An extensionless ``#!/usr/bin/env python3`` file is not a Win32 application.
+    CreateProcess reports WinError 193, ``probe_served_model`` treats that as
+    "could not read" and returns None — the Windows fleet failure of
+    ``test_the_probe_reads_what_the_process_recorded`` (the same hole as
+    GRPH-588). A ``.cmd`` that runs this interpreter is the executable there.
+    The returned path is not ``path`` on Windows; callers must use it.
+    """
+    if os.name == "nt":
+        script = path.with_suffix(".py")
+        script.write_text(source, encoding="utf-8")
+        target = path.with_suffix(".cmd")
+        # No ``%*``. The stand-in ignores argv, and forwarding the probe's
+        # prompt through cmd would let a metacharacter in it eat the launch.
+        target.write_text(
+            "@echo off\n"
+            f"\"{sys.executable}\" \"{script}\"\n",
+            encoding="utf-8",
+        )
+        return target
+    path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
 def test_the_probe_reads_what_the_process_recorded(tmp_path, monkeypatch):
     """The reader, end to end, against a binary that ignores `-m` and appends a row.
     Rows already in the file do not answer for this prompt."""
     usage = tmp_path / "runtime" / "usage"
     usage.mkdir(parents=True)
     _ledger(usage, "older", "qwen3.6-plus", stamp="2026-11-01T00:00:00.000Z")
-    script = tmp_path / "qwen"
-    script.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os\n"
-        "from pathlib import Path\n"
-        "root = Path(os.environ['QWEN_RUNTIME_DIR']) / 'usage'\n"
-        "root.mkdir(parents=True, exist_ok=True)\n"
-        "served = os.environ.get('QWEN_FAKE_SERVED', 'qwen3.7-plus')\n"
-        "row = {'schemaVersion': 1, 'sessionId': 'probe-session', 'model': served,\n"
-        "       'timestamp': '2026-12-17T01:00:00.000Z'}\n"
-        "with (root / 'token-usage-2026-12.jsonl').open('a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps(row) + '\\n')\n"
-        "print(json.dumps([{'subtype': 'init', 'session_id': 'probe-session',\n"
-        "                    'model': served}]))\n"
-    )
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    binary = _qwen_binary(tmp_path / "qwen", _FAKE_QWEN)
     monkeypatch.setenv("QWEN_FAKE_SERVED", "qwen3.7-plus")
 
-    assert probe_served_model(str(script), "qwen4-max", usage=usage, timeout=10) \
+    assert probe_served_model(str(binary), "qwen4-max", usage=usage, timeout=10) \
         == "qwen3.7-plus"
 
 
 def test_a_probe_that_writes_nothing_is_not_the_request(tmp_path):
-    script = tmp_path / "qwen"
-    script.write_text("#!/usr/bin/env python3\n")
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    binary = _qwen_binary(tmp_path / "qwen", "raise SystemExit(0)\n")
     assert probe_served_model(
-        str(script), "qwen4-max", usage=tmp_path / "runtime" / "usage", timeout=10,
+        str(binary), "qwen4-max", usage=tmp_path / "runtime" / "usage", timeout=10,
     ) is None
