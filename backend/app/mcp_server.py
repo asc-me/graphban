@@ -3417,7 +3417,11 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
             return item
         if reached == "edit" and tool == "update_item":
             return item
-    raise authz.Forbidden(f"item {item_id!r} is outside this key's project scope")
+    raise authz.Forbidden(
+        f"item {item_id!r} is outside this key's project scope",
+        hint=(authz.missing_link_hint(db, key, tool, item.project_id)
+              if key is not None and tool else None),
+    )
 
 
 def _unregistered_planner_call(tool: str, project_id: str) -> errors.Validation:
@@ -3596,7 +3600,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if authz.through_link(db, key, name, requested) is None:
             raise authz.Forbidden(
                 f"project {requested!r} is outside this key's {'write' if writes else 'read'} scope "
-                f"(in scope: {', '.join(allowed) or 'none'})"
+                f"(in scope: {', '.join(allowed) or 'none'})",
+                # GRPH-2657: only for an owner who can already write the target.
+                hint=authz.missing_link_hint(db, key, name, requested,
+                                             link_type=args.get("type")),
             )
     pid = (
         requested
@@ -3936,6 +3943,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                     f"project {pid!r} is outside this key's write scope "
                     f"(in scope: {', '.join(allowed) or 'none'})",
                     rule_id=authz.LINK_REACH_RULE,
+                    hint=authz.missing_link_hint(db, key, "create_item", pid),
                 )
             filing = {
                 "project_id": key.project_id,
@@ -4409,9 +4417,22 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # A live outbound link makes the far project's items readable for this call
         # only. `writable` stays the key's own projects, so the source must be ours.
         reach = project_links_svc.reaches(db, key.project_id) if key.project_id else []
-        ia, ib = links_svc.link_endpoints(
-            db, args["a"], args["b"],
-            readable=list(dict.fromkeys([*readable, *reach])), writable=allowed)
+        try:
+            ia, ib = links_svc.link_endpoints(
+                db, args["a"], args["b"],
+                readable=list(dict.fromkeys([*readable, *reach])), writable=allowed)
+        except authz.Forbidden as refusal:
+            # GRPH-2657: a dependency from our item onto one in a project with no link.
+            # The hint is added only when the owner can already write that project.
+            far = db.get(Item, keys.resolve_item(db, args["b"]) or args["b"])
+            near = db.get(Item, keys.resolve_item(db, args["a"]) or args["a"])
+            hint = (authz.missing_link_hint(db, key, "link_items", far.project_id,
+                                            link_type=args.get("type"))
+                    if far is not None and near is not None
+                    and near.project_id == key.project_id else None)
+            if hint:
+                refusal.hint = hint
+            raise
         # Stored by RESOLVED id in the source's project — a cross-project edge belongs to the
         # item it constrains, not to whichever project the key happened to default to.
         type_ = args.get("type", "dependency")
