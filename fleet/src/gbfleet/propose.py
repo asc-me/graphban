@@ -3054,6 +3054,10 @@ def _open_cherry_pick(repo: Path, item: dict, main: str, branch: str) -> Backpor
         )
     sha, how = cherry_pick_onto(repo, main, onto)
     if how == "conflict":
+        # The builder's seat is this branch, cut from stable. Leaving it
+        # uncreated is how the next spawn checked out main and opened a PR
+        # there, which the merger will not land while the main receipt stands.
+        _point_branch(repo, branch, onto)
         return Backport(
             state="conflict", main_commit=main, branch=branch, needs_signoff=True,
             reopen=True,

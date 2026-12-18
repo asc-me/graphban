@@ -675,6 +675,9 @@ def item_status(client: Graphban) -> dict[str, dict]:
             # resumes. Absent from the lean projection; `fields=full` carries both.
             "branch": row.get("branch") or "",
             "bounce_reason": row.get("bounce_reason") or "",
+            # GRPH-2622: a conflicted backport is cut from stable. `_start` can
+            # only see that when this snapshot keeps the column.
+            "backport": row.get("backport") if isinstance(row.get("backport"), dict) else {},
         }
     return out
 
@@ -1582,6 +1585,42 @@ def _worktree_in_resume_error(detail: str) -> str:
     return raw.strip()
 
 
+def conflict_backport_resume(repo: Path, row: dict | None) -> tuple[str, str]:
+    """The branch and stable sha a conflicted backport is rebuilt from.
+
+    ``("", "")`` when this row is not a backport conflict. ``(branch, "")``
+    when it is and ``stable`` is not in this clone: the caller must not cut
+    from main. An existing branch is left where the builder put it. A missing
+    one is created at stable, which is the conflicted pick's base.
+    """
+    if not isinstance(row, dict):
+        return "", ""
+    column = row.get("backport")
+    if not isinstance(column, dict) or str(column.get("state") or "") != "conflict":
+        return "", ""
+    item_id = str(row.get("id") or "").strip()
+    named = str(column.get("branch") or "").strip()
+    branch = named if named.startswith("backport/") else propose_mod.backport_branch(item_id)
+    if not branch.startswith("backport/"):
+        return "", ""
+    onto = propose_mod.stable_rev(repo)
+    if not onto:
+        return branch, ""
+    if not wt_mod.branch_exists(repo, branch):
+        try:
+            wt_mod._git(repo, "branch", branch, onto)
+        except wt_mod.GitError:
+            return branch, ""
+    return branch, onto
+
+
+def proposal_base(branch: str, wave_base: str) -> str:
+    """The PR base. A ``backport/`` branch is proposed into ``stable``."""
+    if (branch or "").startswith("backport/"):
+        return propose_mod.STABLE_BRANCH
+    return wave_base
+
+
 def _start(
     wave: Wave,
     seats: Sequence[Seat],
@@ -1652,13 +1691,27 @@ def _start(
             # work. Bound seats know the item; resume THAT branch, merged with the
             # wave base. Unbound seats still take salvage, then a fresh cut.
             row = (items or {}).get(seat.item) if seat.item else None
-            bounced = wt_mod.bounce_branch_of(row)
-            if not bounced:
-                # GRPH-1390: a committed or salvaged prior attempt is continued, never
-                # rebuilt from the base.
-                bounced = wt_mod.prior_branch_of(repo, row, base)
-                if bounced:
-                    observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
+            # GRPH-2622. A conflicted backport is rebuilt on `backport/<id>` from
+            # stable. Resuming the item's main branch, or cutting from the wave
+            # base, opens a PR into main that the merger will not land.
+            resume_base = base
+            conflict_branch, conflict_base = conflict_backport_resume(repo, row)
+            if conflict_branch and not conflict_base:
+                wave.resume_misses.append(
+                    f"{conflict_branch}: stable is not in this clone; not cutting from main"
+                )
+                raise ResumeBlocked(seat.item or "", conflict_branch, "")
+            if conflict_branch:
+                bounced = conflict_branch
+                resume_base = conflict_base
+            else:
+                bounced = wt_mod.bounce_branch_of(row)
+                if not bounced:
+                    # GRPH-1390: a committed or salvaged prior attempt is continued, never
+                    # rebuilt from the base.
+                    bounced = wt_mod.prior_branch_of(repo, row, base)
+                    if bounced:
+                        observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
             if bounced and bounced in taken:
                 # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
                 # branch has no PR, and the item would go to review naming it, refused to
@@ -1694,7 +1747,7 @@ def _start(
                         generator, generated = _regen_config(client)
                         tree = wt_mod.resume_bounced(
                             repo, workspace / f"{wave_name}-{slot}-bounce", bounced,
-                            base=base, generator=generator, generated=generated,
+                            base=resume_base, generator=generator, generated=generated,
                         )
                         wave.resumed.append(bounced)
                         taken.add(bounced)
@@ -4194,6 +4247,9 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     # directory by the time this runs — resolving the repo from a path that no longer
     # exists is how the first version of this failed every wave.
     target = tree.branch
+    # Computed from the child's branch, before a rejected push renames it.
+    # A backport seat is proposed into stable even when the wave base is main.
+    pr_base = proposal_base(tree.branch, base_branch)
     divert_reason = ""
     item = ""
     if child is not None:
@@ -4252,7 +4308,7 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
         if not propose_mod.opens_prs(wave.capabilities):
             wave.pr_handoff[target] = propose_mod.NO_GH_HANDOFF
         else:
-            _propose(wave, tree, client=client, child=child, base_override=base_branch)
+            _propose(wave, tree, client=client, child=child, base_override=pr_base)
     return target if pushed.ok else ""
 
 
@@ -6034,6 +6090,11 @@ class Merger:
         fields: dict = {"id": item_id, "backport": result.column(), "evidence": evidence}
         if result.reopen:
             fields["status"] = "next"
+            # The column is what the next cut reads. `branch` is what a reviewer
+            # fetches, and only a planner may write it. An unidentified fleet key
+            # refuses the whole update, which would also drop the conflict state.
+            if self.agent_id and result.branch:
+                fields["branch"] = result.branch
         try:
             self.client.call("update_item", **fields)
         except NotPermitted as exc:

@@ -224,9 +224,14 @@ def test_a_conflict_reopens_the_same_item_and_does_not_merge(git_repo, forge):
     assert row["status"] == "next"
     assert row["backport"]["state"] == "conflict"
     assert row["backport"]["needs_signoff"] is True
+    assert row["backport"]["branch"] == "backport/GRPH-9"
+    stable = _git(git_repo, "rev-parse", "stable")
+    assert _git(git_repo, "rev-parse", "backport/GRPH-9") == stable
     assert "pr create" not in gh.verbs()
     assert "pr merge" not in gh.verbs()
     assert ledger.wrote("bounce") == []
+    # No planner id on this merger: a branch write would refuse the whole update.
+    assert all("branch" not in kw for kw in ledger.wrote("update_item"))
 
 
 def test_a_diff_that_does_not_match_is_not_auto_merged(git_repo, forge, monkeypatch):
@@ -288,6 +293,201 @@ def test_an_unreadable_diff_is_not_treated_as_a_conflict(git_repo, monkeypatch):
     assert got.write is False
     assert got.reopen is False
     assert got.state != "on_stable"
+
+
+def test_a_conflict_is_rebuilt_on_stable_signed_off_and_merged(git_repo, forge):
+    """Conflict, then a builder commit on the stable branch, then an independent
+    sign-off at that head, then green CI, then the merger lands it on stable.
+
+    The first tick must not open or merge a PR. The main sign-off does not
+    cover the resolution commit.
+    """
+    sha = _conflict(git_repo)
+    stable = _git(git_repo, "rev-parse", "stable")
+    gh = forge(_StableGh())
+    item = _marked(sha)
+    ledger = _Remember({item["id"]: item})
+    merger = Merger(git_repo, ledger, enabled=True, agent_id="GRPH-A1")
+    merger.tick(Wave())
+
+    row = ledger.items["GRPH-9"]
+    assert row["status"] == "next"
+    assert row["backport"]["state"] == "conflict"
+    assert _git(git_repo, "rev-parse", "backport/GRPH-9") == stable
+    assert "pr create" not in gh.verbs()
+    assert "pr merge" not in gh.verbs()
+    assert any(kw.get("branch") == "backport/GRPH-9" for kw in ledger.wrote("update_item"))
+
+    _git(git_repo, "checkout", "-q", "backport/GRPH-9")
+    (git_repo / "README.md").write_text("resolved\n", encoding="utf-8")
+    _git(git_repo, "add", "README.md")
+    _git(git_repo, "commit", "-qm", "GRPH-9: resolve the stable conflict")
+    head = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "checkout", "-q", "main")
+    assert head != stable
+
+    opened = propose_mod.propose(
+        git_repo, "backport/GRPH-9", propose_mod.STABLE_BRANCH,
+        title="GRPH-9: backport to stable",
+        body="Items: GRPH-9\n",
+        head=head,
+    )
+    assert opened.url
+    created = next(call for call in gh.calls if call[1:3] == ["pr", "create"])
+    assert created[created.index("--base") + 1] == "stable"
+    gh.by_branch["backport/GRPH-9"]["headRefOid"] = head
+
+    row["status"] = "done"
+    row["backport"]["state"] = "conflict"
+    row["backport"]["pr"] = opened.url
+    row["evidence"].append(_att("fleet.sign_off", head, ("independent_review", True)))
+    row["evidence"].append(_att("github-actions", head, ("suite_green", True)))
+    merger.asked_at.clear()
+    merger.tick(Wave())
+
+    assert "pr merge" in gh.verbs()
+    assert row["status"] == "done"
+    assert row["backport"]["state"] == "on_stable"
+    assert row["backport"]["stable_commit"] == gh.merge_oid
+    assert row["backport"]["needs_signoff"] is False
+    assert ledger.wrote("bounce") == []
+
+
+def test_item_status_keeps_a_backport_conflict():
+    from gbfleet.supervisor import item_status
+
+    class _Items:
+        def call(self, tool, **_kw):
+            assert tool == "search_items"
+            return {"results": [{
+                "id": "GRPH-9",
+                "status": "next",
+                "branch": "gb/w-1",
+                "backport": {"state": "conflict", "branch": "backport/GRPH-9"},
+            }]}
+
+    got = item_status(_Items())
+    assert got["GRPH-9"]["backport"]["state"] == "conflict"
+    assert got["GRPH-9"]["branch"] == "gb/w-1"
+
+
+def test_a_conflict_seat_is_cut_from_stable_not_the_main_branch(
+    git_repo, tmp_path, scripts,
+):
+    """The caller. The recorded branch is ahead of the wave base, so the
+    ordinary resume would check it out and merge main. A conflict column
+    checks out backport/<id> at stable instead.
+
+    Sabotage: make conflict_backport_resume return ("", "") and this child
+    starts on gb/w-1.
+    """
+    sha = _conflict(git_repo)
+    stable = _git(git_repo, "rev-parse", "stable")
+    _git(git_repo, "checkout", "-q", "-b", "gb/w-1")
+    (git_repo / "extra.txt").write_text("prior\n", encoding="utf-8")
+    _git(git_repo, "add", "extra.txt")
+    _git(git_repo, "commit", "-qm", "prior attempt on main")
+    _git(git_repo, "checkout", "-q", "main")
+
+    row = _marked(sha)
+    row["status"] = "next"
+    row["branch"] = "gb/w-1"
+    row["backport"] = {
+        "target": "stable", "state": "conflict", "pr": "",
+        "main_commit": sha, "stable_commit": "",
+        "branch": "backport/GRPH-9", "needs_signoff": True,
+    }
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Limits, Wave, _start
+    from tests.test_supervisor import _factory, _server
+
+    workspace = tmp_path / "ws"
+    wave = Wave()
+    started: list = []
+    try:
+        started = list(_start(
+            wave, [Seat(code="WORKER-1", server_url="http://gb.invalid",
+                        api_key="k", item="GRPH-9")],
+            _factory(scripts, "works_then_exits"),
+            git_repo, workspace, "wave", _server(workspace),
+            Limits(max_workers=1),
+            items={"GRPH-9": row}, base=sha,
+        ))
+        assert started, (wave.resume_misses, wave.failures, wave.resume_blocked)
+        child = started[0]
+        assert child.branch == "backport/GRPH-9"
+        assert child.base == stable
+        assert _git(Path(child.worktree), "rev-parse", "HEAD") == stable
+        assert "extra.txt" not in _git(Path(child.worktree), "ls-files")
+    finally:
+        for child in started:
+            proc = child.process
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+
+def test_a_conflict_without_stable_is_not_started_on_main(git_repo, tmp_path):
+    sha = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "branch", "gb/w-1")
+    row = {
+        "id": "GRPH-9", "status": "next", "branch": "gb/w-1",
+        "backport": {"state": "conflict", "branch": "backport/GRPH-9"},
+    }
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Limits, Wave, _start
+
+    wave = Wave()
+    started = list(_start(
+        wave, [Seat(code="W", server_url="http://x", api_key="k", item="GRPH-9")],
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("launched")),
+        git_repo, tmp_path / "ws", "wave", None, Limits(max_workers=1),
+        items={"GRPH-9": row}, base=sha,
+    ))
+    assert started == []
+    assert wave.resume_blocked[0]["branch"] == "backport/GRPH-9"
+    assert _git(git_repo, "branch", "--list", "gb/wave-*") == ""
+
+
+def test_publish_proposes_a_backport_branch_into_stable(monkeypatch):
+    """The other caller. Sabotage: pass base_branch through unchanged and
+    this sees main."""
+    from gbfleet import supervisor as sup
+
+    seen: dict = {}
+
+    def capture(wave, tree, *, client=None, child=None, base_override=""):
+        seen["base"] = base_override
+        seen["branch"] = tree.branch
+
+    monkeypatch.setattr(sup, "_propose", capture)
+    monkeypatch.setattr(
+        sup.wt_mod, "push_branch",
+        lambda *a, **k: sup.wt_mod.Pushed(branch="backport/GRPH-9", ok=True),
+    )
+    tree = sup.Worktree(
+        path=Path("/tmp"), branch="backport/GRPH-9", repo=Path("/tmp"), base="abc",
+    )
+    sup._publish(sup.Wave(), tree, propose_prs=True, base_branch="main")
+    assert seen == {"base": "stable", "branch": "backport/GRPH-9"}
+
+
+def test_publish_keeps_the_wave_base_for_an_ordinary_branch(monkeypatch):
+    from gbfleet import supervisor as sup
+
+    seen: dict = {}
+
+    def capture(wave, tree, *, client=None, child=None, base_override=""):
+        seen["base"] = base_override
+
+    monkeypatch.setattr(sup, "_propose", capture)
+    monkeypatch.setattr(
+        sup.wt_mod, "push_branch",
+        lambda *a, **k: sup.wt_mod.Pushed(branch="gb/w-1", ok=True),
+    )
+    tree = sup.Worktree(path=Path("/tmp"), branch="gb/w-1", repo=Path("/tmp"), base="abc")
+    sup._publish(sup.Wave(), tree, propose_prs=True, base_branch="main")
+    assert seen["base"] == "main"
 
 
 def test_a_change_already_on_stable_is_on_stable(git_repo):

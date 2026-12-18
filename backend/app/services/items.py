@@ -102,12 +102,18 @@ def normalize_backport(value) -> dict:
         raw = value.get(key)
         return "" if raw is None else str(raw)
 
+    stable_commit = _text("stable_commit").strip()
+    # A worker may record on_stable (the merger is a worker). The commit is
+    # what makes that claim checkable; an empty one reads as landed.
+    if state == "on_stable" and not stable_commit:
+        raise ValueError("on_stable requires the stable commit")
+
     return {
         "target": "stable",
         "state": state,
         "pr": _text("pr"),
         "main_commit": _text("main_commit"),
-        "stable_commit": _text("stable_commit"),
+        "stable_commit": stable_commit,
         "branch": _text("branch"),
         "needs_signoff": bool(value.get("needs_signoff")),
     }

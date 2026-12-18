@@ -102,6 +102,24 @@ def test_an_unmarked_item_omits_backport_and_only_on_stable_reads_as_landed(db):
     assert items_svc.item_dict(item)["backport"]["on_stable"] is True
 
 
+def test_on_stable_requires_the_stable_commit(db):
+    item = items_svc.create_item(db, title="fix the gate", project_id="core")
+    items_svc.update_item(db, item.id, actor_role="planner", tags=[BACKPORT_TAG])
+    with pytest.raises(ValueError, match="stable commit"):
+        items_svc.update_item(
+            db, item.id, actor_role="worker", backport={"state": "on_stable"})
+    db.refresh(item)
+    assert item.backport["state"] == "marked"
+    assert item.backport["stable_commit"] == ""
+
+    landed = items_svc.update_item(
+        db, item.id, actor_role="worker",
+        backport={"state": "on_stable", "stable_commit": "c" * 40},
+    )
+    assert landed.backport["state"] == "on_stable"
+    assert landed.backport["stable_commit"] == "c" * 40
+
+
 def test_unidentified_and_expired_cannot_mark(db):
     item = items_svc.create_item(db, title="fix", project_id="core")
     for role in ("unidentified", "expired"):
