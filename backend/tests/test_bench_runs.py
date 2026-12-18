@@ -309,3 +309,24 @@ def test_a_seat_for_an_unknown_task_is_refused(client, env):
     r = client.post(f"/api/bench/seat?project_id={env['proj']}", headers=env["h"],
                     json={"run_id": out["id"], "task_id": "nope"})
     assert r.status_code == 404
+
+
+def _archived(project_id):
+    with SessionLocal() as db:
+        return db.get(Project, project_id).archived_at is not None
+
+
+def test_posting_a_run_archives_its_scratch_project_and_keeps_the_baseline(client, env):
+    out = _open(client, env).json()
+    assert _post(client, env, run_id=out["id"]).status_code == 201
+    assert _archived(out["project_id"])
+    from app.security.apikey import verify_api_key
+    with SessionLocal() as db:
+        assert verify_api_key(db, out["api_key"]) is None
+    res = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"])
+    assert res.status_code == 200 and len(res.json()) == 1
+
+
+def test_an_open_run_keeps_its_scratch_project(client, env):
+    out = _open(client, env).json()
+    assert not _archived(out["project_id"])
