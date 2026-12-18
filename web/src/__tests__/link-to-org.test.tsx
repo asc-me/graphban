@@ -446,7 +446,7 @@ describe("LinkToOrgWizard", () => {
     expect(screen.getByText(/UNKNOWN/)).toHaveTextContent("Couldn't reach c.dev: timed out.");
   });
 
-  it("a tag already in use names the owner and keeps the row editable", async () => {
+  it("a tag already in use names the owner on that row; Back keeps the row editable (GRPH-2660)", async () => {
     const user = userEvent.setup();
     api.syncCloudProjects.mockResolvedValue({ status: "ok", projects: [], mapping: [] });
     api.syncSaveProjectMap.mockResolvedValue({ mapping: [] });
@@ -456,10 +456,15 @@ describe("LinkToOrgWizard", () => {
     wizard({ ...signedIn, projects: [proj("north", "North")] }, { initialStep: 3 });
     await screen.findByRole("radio", { name: "Sync to org" });
     await user.click(screen.getByRole("button", { name: "Next →" }));
-    expect(await screen.findByText("Bea already uses this tag.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Next →" })).toBeEnabled();
+    expect(await screen.findByText("Tag NRTH is owned by another box (Bea)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    const cont = screen.getByRole("button", { name: "Continue" });
+    expect(cont).toBeDisabled();
+    expect(cont).toHaveAccessibleDescription("1 project didn't save. Retry it, or go back to change it.");
     expect(screen.queryByRole("button", { name: "Push now" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "← Back" }));
     expect(screen.getByRole("radio", { name: "Local only" })).toBeEnabled();
+    expect(screen.getByRole("radio", { name: "Sync to org" })).toBeChecked();
   });
 
   it("③ saves the tag from the reachable-projects answer with the mapping (GRPH-1562)", async () => {
@@ -475,7 +480,7 @@ describe("LinkToOrgWizard", () => {
     expect(api.syncSaveProjectMap).not.toHaveBeenCalled();
   });
 
-  it("③ keeps a stored digests level: counted as digests and saved as digests, never sync", async () => {
+  it("③ keeps a stored digests level: counted as digests, never saved as sync, and unchanged sends nothing", async () => {
     const user = userEvent.setup();
     api.syncCloudProjects.mockResolvedValue({
       status: "ok", projects: [{ id: CORE_ID, tag: "CORE", name: "Core project" }], mapping: [],
@@ -494,11 +499,10 @@ describe("LinkToOrgWizard", () => {
     expect(screen.getByRole("status").getAttribute("data-tone")).toBe("ok");
     expect(screen.queryByText(/Nothing will sync/)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Next →" }));
-    await waitFor(() => expect(api.putProjectSync).toHaveBeenCalled());
-    expect(api.putProjectSync).toHaveBeenCalledWith("core", {
-      sync_level: "digests", cloud_project_id: CORE_ID, cloud_project_tag: "CORE",
-    });
-    for (const [, body] of api.putProjectSync.mock.calls) expect(body.sync_level).not.toBe("sync");
+    // GRPH-2660: a row left at its stored value sends no PUT.
+    expect(await screen.findByText("Digests on")).toBeInTheDocument();
+    expect(api.putProjectSync).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
   });
 
   it("③ Next waits until the stored levels are applied, so a digests project is never saved as sync", async () => {
@@ -524,8 +528,9 @@ describe("LinkToOrgWizard", () => {
     await screen.findByLabelText("Cloud project for Core");
     expect(screen.getByRole("button", { name: "Next →" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Next →" }));
-    await waitFor(() => expect(api.putProjectSync).toHaveBeenCalled());
-    for (const [, body] of api.putProjectSync.mock.calls) expect(body.sync_level).toBe("digests");
+    // Applied, the row is its stored digests level: nothing changed, so nothing is sent.
+    expect(await screen.findByText("Digests on")).toBeInTheDocument();
+    expect(api.putProjectSync).not.toHaveBeenCalled();
   });
 
   it("③ keeps a mapped project the server reports as local, local", async () => {
@@ -554,7 +559,7 @@ describe("LinkToOrgWizard", () => {
     const box = await screen.findByLabelText("Cloud project for Core");
     await user.selectOptions(box, "Create in org");
     await user.click(screen.getByRole("button", { name: "Next →" }));
-    expect(await screen.findByText("Bea already uses this tag.")).toBeInTheDocument();
+    expect(await screen.findByText("Tag CORE is owned by another box (Bea)")).toBeInTheDocument();
     expect(api.putProjectSync).toHaveBeenCalledWith("core", { sync_level: "sync", create_in_org: true });
     expect(api.syncSaveProjectMap).not.toHaveBeenCalled();
     expect(api.putProjectSync).not.toHaveBeenCalledWith("core", { sync_level: "local" });
