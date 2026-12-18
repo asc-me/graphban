@@ -9076,6 +9076,19 @@ def _piece_override(overrides: dict | None, section: str, heading: str) -> list[
     return None
 
 
+def _piece_named_the_path(evidence: str) -> bool:
+    """Whether `evidence` says the piece's text named this path (GRPH-2654).
+
+    A section-level `touchpoints` override is the planner saying where that section's
+    work lives. A graph guess — "the page shows" landing on `web/src/features/` — must
+    not outrank it: the piece is filed with the override, and the guess is not a
+    touchpoint. A path, file, symbol or command the piece itself names still belongs
+    to that piece (GRPH-2510); those evidence lines say "named" or "names".
+    """
+    text = evidence or ""
+    return " named " in text or " names " in text
+
+
 def _piece_given(piece_text: str, given: list[str]) -> list[str]:
     """The section-level paths this piece names, in the order the caller gave them.
 
@@ -10488,9 +10501,17 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # only cli/ paths), so the piece's own text is proposed on too. Its
                     # own text only, not the preamble every piece shares, which would hand
                     # all of them the same paths again (GRPH-1910).
+                    # GRPH-2654. A guess is not the piece naming a file. "the page shows"
+                    # places `web/src/features/`, and counting that as the piece's own
+                    # used to drop the override: the piece kept the guess and was filed
+                    # unblocked, while siblings the graph placed nothing for inherited
+                    # the caller's paths. Only a path the text names is its own.
                     with _phase("touchpoints"):
-                        own_found = [e["path"] for e in propose_touchpoints(
-                            db, prd, f"{p['section']} {heading}", _without_touches(gbody))]
+                        own_found = [
+                            e["path"] for e in propose_touchpoints(
+                                db, prd, f"{p['section']} {heading}",
+                                _without_touches(gbody))
+                            if _piece_named_the_path(e.get("evidence") or "")]
                     sub_tps = list(dict.fromkeys([*sub_tps, *own_found]))
                     # GRPH-2123. A piece whose text names none of the caller's paths and
                     # places nothing of its own inherits the section's list, as it would
