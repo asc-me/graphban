@@ -7512,6 +7512,79 @@ def _view_name_words(text: str, match: re.Match) -> list[str]:
     return []
 
 
+#: "the hosts view (GRPH-2600)": a surface the section points at an existing item for.
+_SURFACE_CITE = re.compile(
+    r"\b((?:[A-Za-z][\w-]*\s+){0,3}?)(view|page|screen|dashboard|panel)\s*"
+    r"\(\s*([A-Za-z][A-Za-z0-9]{1,3}-[A-Za-z]?\d+)\s*\)",
+    re.IGNORECASE)
+_SURFACE_WORD_STOP = _VIEW_NAME_STOP | {"the", "a", "an", "its", "their"}
+
+
+def _surface_words(qualifier: str) -> list[str]:
+    """The words that name a cited surface, without the determiner or the UI noun."""
+    return [w for w in re.split(r"[^a-z0-9]+", (qualifier or "").lower())
+            if w and w not in _SURFACE_WORD_STOP]
+
+
+def _view_path_words(path: str) -> set[str]:
+    """Words of a view path: `web/src/features/hosts/HostsView.tsx` → {hosts}."""
+    words: set[str] = set()
+    skip = {"view", "tsx", "ts", "jsx", "js", "vue", "src", "web", "features", "pages",
+            "screens", "components", "index"}
+    for seg in re.split(r"[/_.-]+", path or ""):
+        for part in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+|\d+", seg):
+            word = part.lower()
+            if word and word not in skip:
+                words.add(word)
+    return words
+
+
+def cited_open_surfaces(db: Session, text: str) -> list[dict]:
+    """Open items a section cites as the owner of a surface (GRPH-2634).
+
+    "the hosts view (GRPH-2600)" names an item that builds that view. A done item, a
+    PRD key, and a key that resolves to nothing are not that: the surface is not
+    somebody else's open work. Each entry is `{item, item_id, words, why}`.
+    """
+    from app import tagging
+
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    for match in _SURFACE_CITE.finditer(clean):
+        words = _surface_words(match.group(1))
+        if not words:
+            continue
+        key = match.group(3)
+        parsed = tagging.parse(key)
+        if parsed is None or parsed[1] != "item":
+            continue
+        item_id = keys.resolve_item(db, key)
+        if not item_id:
+            continue
+        item = db.get(Item, item_id)
+        if item is None or item.status == "done":
+            continue
+        sig = (tuple(words), item.id)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        surface = " ".join([*words, match.group(2).lower()])
+        out.append({
+            "item": item.key,
+            "item_id": item.id,
+            "words": words,
+            "why": f"the section cites {item.key} for the {surface}",
+        })
+    return out
+
+
+def _cited_view_create(path: str, cited: list[dict]) -> bool:
+    """Whether `path` is a new file for a surface `cited` already assigns to an item."""
+    have = _view_path_words(path)
+    return any(c["words"] and all(w in have for w in c["words"]) for c in cited)
+
+
 def _web_extension(nodes, home: str) -> str:
     """The extension most files under `home` use, `.tsx` when none says."""
     counts: dict[str, int] = {}
@@ -7903,6 +7976,167 @@ def unplaced_names(db: Session, prd: Prd, section: str, body: str) -> list[str]:
     return out[:_UNRESOLVED_MAX]
 
 
+# GRPH-2634. A backticked name the section is introducing ("records one `github_rate_limited`
+# event") is the work, so the graph cannot place it. One the section uses as already there
+# ("calls `missing_hook`") still cannot, and that one stays unresolved.
+_INTRODUCE_OBJECT = frozenset({
+    "record", "records", "recording",
+    "add", "adds", "adding",
+    "create", "creates", "creating",
+    "introduce", "introduces", "introducing",
+    "new",
+})
+_EXISTING_OBJECT = frozenset({
+    "call", "calls", "calling",
+    "read", "reads", "reading",
+    "extend", "extends", "extending",
+})
+_NAME_OBJECT = re.compile(
+    r"\b(records?|recording|adds?|adding|creates?|creating|introduces?|introducing|"
+    r"calls?|calling|reads?|reading|extends?|extending|new)\b",
+    re.IGNORECASE)
+#: Only determiners and a count may sit between the verb and the name it governs.
+#: "reads the reset time … and records one `event`" is governed by records, not reads.
+_OBJECT_GAP = re.compile(
+    r"(?:\s+(?:a|an|the|one|its|their|this|that|new|single|each|every|\d+))*\s*",
+    re.IGNORECASE)
+#: The word after a backtick that names the thing, not a verb the name is the subject of.
+_AFTER_NOUNS = frozenset({
+    "event", "events", "field", "fields", "name", "names", "column", "columns",
+    "setting", "settings", "flag", "flags", "table", "tables", "file", "files",
+    "limit", "limits", "time", "identity", "record", "records", "value", "values",
+    "list", "entry", "entries", "token", "tokens", "key", "keys", "path", "paths",
+    "view", "page", "screen", "notice", "notices", "host", "hosts",
+})
+_SUBJECT_WORD = frozenset({
+    "is", "are", "was", "were", "be", "has", "have", "does", "do",
+    "can", "will", "must", "should", "may",
+})
+
+
+def _object_role(before: str) -> str:
+    """`introduce` or `existing` when the nearest verb before a name governs it, else ""."""
+    cues = list(_NAME_OBJECT.finditer(before or ""))
+    if not cues:
+        return ""
+    cue = cues[-1]
+    if _OBJECT_GAP.fullmatch(before[cue.end():]) is None:
+        return ""
+    word = cue.group(1).lower()
+    if word in _EXISTING_OBJECT:
+        return "existing"
+    if word in _INTRODUCE_OBJECT:
+        return "introduce"
+    return ""
+
+
+def _subject_verb(word: str) -> bool:
+    """Whether `word` is a verb a backticked name can be the subject of.
+
+    "`resolve_project` matches a checkout" uses an existing function. The ending test is
+    the shape of that verb; a noun that follows a name ("event", "field") is not one.
+    """
+    w = (word or "").lower()
+    if not w or w in _AFTER_NOUNS or w in _NOUN_LEAD_STOP:
+        return False
+    if w in _SUBJECT_WORD:
+        return True
+    if len(w) > 4 and (w.endswith("ed") or w.endswith("ing") or w.endswith("es")):
+        return True
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return True
+    return False
+
+
+def _follows_as_subject(after: str) -> bool:
+    match = re.match(r"[\s,;:]*([A-Za-z][\w-]*)", after or "")
+    return bool(match) and _subject_verb(match.group(1))
+
+
+def _mention_spans(text: str, name: str) -> list[tuple[str, str]]:
+    """`(before, after)` inside the sentence of each backticked `name`."""
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    low = name.lower()
+    out: list[tuple[str, str]] = []
+    for span in _BACKTICK_SPAN.finditer(body):
+        if span.group(1).strip().lower() != low:
+            continue
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
+        start = ends[-1] if ends else 0
+        nxt = _PHRASE_SENTENCE_END.search(body, span.end())
+        end = nxt.start() if nxt else len(body)
+        out.append((body[start:span.start()], body[span.end():end]))
+    return out
+
+
+def _graph_mentions(nodes, edges, name: str) -> bool:
+    """Whether the code graph already says `name`, as a whole token or a symbol edge."""
+    low = name.lower()
+    for node in nodes or []:
+        blob = " ".join(
+            getattr(node, attr, "") or "" for attr in ("summary", "name", "path")).lower()
+        if _whole_token(blob, low):
+            return True
+    for _file, symbol in _edge_symbols(edges):
+        if symbol.lower() == low or symbol.rsplit(".", 1)[-1].lower() == low:
+            return True
+    return False
+
+
+def _backticked_in_other_prds(db: Session, prd: Prd, symbols: list[str]) -> set[str]:
+    """Lowercased symbols another PRD of this project backticks. This PRD's own body is not
+    evidence the name already exists: the section is where it is being introduced."""
+    want = {s.lower() for s in symbols}
+    if not want:
+        return set()
+    found: set[str] = set()
+    rows = db.scalars(select(Prd.body).where(
+        Prd.project_id == prd.project_id, Prd.id != prd.id)).all()
+    for body in rows:
+        if not body or found == want:
+            continue
+        for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", body)):
+            token = span.group(1).strip().lower()
+            if token in want:
+                found.add(token)
+    return found
+
+
+def separate_introduced(db: Session, prd: Prd, text: str,
+                        nouns: list[str]) -> tuple[list[str], list[str]]:
+    """`(still unresolved, introduced)` for the names in `nouns` (GRPH-2634).
+
+    A symbol is introduced when a sentence makes it the object of records/adds/creates/
+    introduces/new, or when it occurs only in this PRD and nowhere in the code graph or
+    another PRD. A sentence that calls, reads or extends it, or that makes it the subject
+    of a verb ("`resolve_project` matches"), keeps it unresolved: that name is one the
+    section expects to find. An existing-use mention wins over either introducing signal.
+    Anything that is not a function, class or field name stays where it was, including a
+    path reported as not in this repository.
+    """
+    symbols = [n for n in nouns if _is_symbol_name(n)]
+    if not symbols:
+        return list(nouns), []
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    elsewhere = _backticked_in_other_prds(db, prd, symbols)
+    introduced: list[str] = []
+    for name in symbols:
+        spans = _mention_spans(text, name)
+        roles = {_object_role(before) for before, _after in spans}
+        roles.discard("")
+        if "existing" in roles:
+            continue
+        if "introduce" not in roles and any(
+                _follows_as_subject(after) for _before, after in spans):
+            continue
+        only_here = (name.lower() not in elsewhere
+                     and not _graph_mentions(all_nodes, edges, name))
+        if "introduce" in roles or only_here:
+            introduced.append(name)
+    drop = {n.lower() for n in introduced}
+    return [n for n in nouns if n.lower() not in drop], introduced
+
+
 #: What makes a path the section names one it has to make (GRPH-2529).
 _CREATE_PATH_CUE = re.compile(
     r"\b(?:new|creates?|creating|introduces?|introducing|adds?|adding)\b", re.IGNORECASE)
@@ -8163,7 +8397,15 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         add(target, evidence, create)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
+    # GRPH-2634. "the hosts view (GRPH-2600)" names an open item that builds that view.
+    # The whole PRD is read so a piece that only says "the hosts view shows …" still sees
+    # the citation in the section's other paragraph. A create for that surface is skipped;
+    # a file the graph already has is not.
+    cited_surfaces = cited_open_surfaces(
+        db, f"{getattr(prd, 'body', '') or ''}\n{raw}")
     for path, evidence, create in _view_homes(nodes, raw):
+        if create and _cited_view_create(path, cited_surfaces):
+            continue
         add(path, evidence, create)
     for path, evidence, create in _mcp_home(nodes, raw):
         add(path, evidence, create)
@@ -10104,6 +10346,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 *(n for n in unplaced_nouns if n not in absent_paths
                   and n.rstrip("/") not in {a.rstrip("/") for a in absent_paths}),
             ][:_UNRESOLVED_MAX]
+        # GRPH-2634. This call is what takes an introduced name out of the blocker. A
+        # name the section uses as existing stays in `unplaced_nouns` and still blocks.
+        section_text = f"{p['section']}\n{body}"
+        unplaced_nouns, introduced = separate_introduced(
+            db, prd, section_text, unplaced_nouns)
+        surface_deps = cited_open_surfaces(db, section_text)
         blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
         if unplaced_nouns:
             blocker = (f"{blocker}\nthe code graph placed none of: "
@@ -10429,6 +10677,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # planner can pass `touchpoints`. A section with touchpoints lists only the
             # function, class and field names nothing placed (GRPH-2514).
             "unresolved_nouns": unplaced_nouns,
+            # GRPH-2634. Names the section introduces, moved out of unresolved_nouns.
+            # Empty means the section's unplaced names were all read as existing.
+            "introduced_names": introduced,
+            # Open items this section cites for a surface ("the hosts view (GRPH-2600)").
+            # Empty means it cites none. Not `depends_on`, which is other sections.
+            "depends_on_items": [
+                {"item": d["item"], "why": d["why"]} for d in surface_deps],
             # A split refused for having no pieces blocks: nobody can do a wall of text as
             # one child. One refused because its pieces partition nothing is offered whole
             # (GRPH-1938) — the section's item carries every clause and path already.
@@ -10653,6 +10908,31 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 )
                 links.append({"a": src[1], "b": dst[1], "section": edge["section"],
                               "depends_on": edge["depends_on"], "why": edge["why"]})
+        # GRPH-2634. A section that cites an open item for a surface depends on that item.
+        # Each piece filed for the section carries the edge. A done or missing target is
+        # not that work, so nothing is written.
+        for pr in proposals:
+            for dep in pr.get("depends_on_items") or []:
+                target_id = keys.resolve_item(db, dep["item"])
+                srcs = filed.get(pr["section"]) or []
+                target = db.get(Item, target_id) if target_id else None
+                if not srcs or target is None or target.status == "done":
+                    links_skipped.append({
+                        "section": pr["section"], "depends_on": dep["item"],
+                        "why": dep["why"], "matched": dep["item"],
+                        "reason": "an end of this link was not an open filed item",
+                    })
+                    continue
+                for src in srcs:
+                    if src[0] == target_id:
+                        continue
+                    links_svc.create_link(
+                        db, a=src[0], b=target_id, type_="dependency",
+                        reason=f"decompose_prd: {pr['section']} — {dep['why']}",
+                        project_id=prd.project_id,
+                    )
+                    links.append({"a": src[1], "b": dep["item"], "section": pr["section"],
+                                  "depends_on": dep["item"], "why": dep["why"]})
         if ui_items:
             from app.services import links as links_svc
             for ui in ui_items:

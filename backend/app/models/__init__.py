@@ -5412,4 +5412,4 @@ class RegistrationIntake(Base):
 
 # The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and
 # every `from app.models import ...` see it like any other table.
-from app.models.drain import Drain, DrainHost, DrainLease, DrainScope  # noqa: E402,F401
+from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope  # noqa: E402,F401

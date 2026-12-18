@@ -103,15 +103,18 @@ Does not merge, does not push `main`, does not apply to a box.
 
 ### Release rules: `scripts/release_rules.json`
 
-`publish` obeys four rules. This repo ships every one **on**; the checked-in
-`scripts/release_rules.json` is:
+`publish` obeys four rules. The same file also names how long a cut soaks on
+Beta before `promote` (below). This repo ships every publish rule **on**; the
+checked-in `scripts/release_rules.json` is:
 
 ```json
 {
   "release.requires_scans_clean": true,
   "release.requires_items_done": true,
   "release.requires_tag_free": true,
-  "release.requires_lock": true
+  "release.requires_lock": true,
+  "release.beta_soak_hours": 24,
+  "release.patch_soak_hours": 2
 }
 ```
 
@@ -224,9 +227,11 @@ Turning it **off** is a reviewed PR to `scripts/release_rules.json` that sets th
 commit being cut**, not from cwd, for the same reason the version is: the rule a release
 obeys is part of what was reviewed and merged. It is a checked-in file rather than a flag so
 the rules view (GRPH-1115) has one place to read and change it. No file means every rule at
-its default — this one off, the other three on — and the line says so. A file that does not
-parse, names an unknown rule or gives a non-boolean refuses the publish — that is somebody
-trying to set a rule, not "off".
+its default — this one off, the other three on — and the line says so. The soak hours, which
+`promote` reads from the same file, default to 24 (`release.beta_soak_hours`) and 2
+(`release.patch_soak_hours`). A file that does not parse, names an unknown rule, gives a
+non-boolean to a bool rule, or gives anything but a positive whole number of hours to a soak
+rule refuses the publish — that is somebody trying to set a rule, not "off".
 
 When on, `publish` checks out the exact commit it is about to pack into a detached worktree
 and runs the S3 scanner on it (`scan_ci.evaluate_tree`): every required tool on **every**
@@ -253,6 +258,80 @@ GitHub Release*. Do not cut a release to see it.
 `publish` does not move `/releases/latest`. The new cut is a Beta pre-release.
 A Stable box keeps seeing the previous cut until that pre-release is promoted.
 Seeing the previous tag after publish is that, not a lag.
+
+## Promote a soaked Beta cut
+
+`promote` is a person's act. It refuses until the soak, a clean cycle on a Beta
+host, and the blocker check all pass, and it names every check that failed. A
+refusal changes nothing: the pre-release mark stays, and no final fleet or CLI
+version is uploaded. A bad Beta cut is never promoted on its own. The next cut
+replaces it.
+
+```bash
+python3 scripts/graphban_release.py promote 2026.12.50
+python3 scripts/graphban_release.py promote fleet-v0.18.76
+python3 scripts/graphban_release.py promote cli-v1.2.3
+python3 scripts/graphban_release.py promote 2026.12.50 --override "the clock was wrong"
+python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
+```
+
+1. **Soak.** A cut from `main` has been on Beta at least `release.beta_soak_hours`
+   (24 when the file does not say). A cut that is not an ancestor of `origin/main`
+   is a patch and uses `release.patch_soak_hours` (2). Soak time is the only
+   difference a patch has: the clean cycle and the blocker check apply to it too.
+   When git cannot say whether the commit is on `main`, promote refuses rather
+   than taking the shorter clock. The clock starts at the GitHub Release
+   `createdAt` for a box cut, and at the tag's creatordate for a fleet or CLI
+   tag. An unreadable time refuses.
+
+2. **A clean cycle on one of our Beta hosts.** Each finished drain pass is
+   recorded (`POST /api/fleet/drain-cycle`) with the fleet, box and CLI versions
+   it ran and whether that pass stalled. "Our Beta hosts" are not a separate
+   list: they are the hosts that served drain cycles for the project this
+   release is cut for, on a box whose channel is `beta`. The host reads that
+   channel from the same `initialize` serverInfo as the box version
+   (`release_channel`, the Updates page choice: `beta` or `stable`). Anything
+   else, including a missing field, is stored empty and is not Beta. The cycle
+   has to be of this exact cut — the box CalVer, or the fleet or CLI
+   pre-release `X.Y.Zrc1`.
+   A stalled cycle is not clean. The cycle record's `stalled` flag is the
+   no-progress record's `stall` key, so a pass that has been counted as
+   no-progress, and has not stalled yet, is recorded as clean. A clean cycle
+   is one that did not stall, which is what the soak gate asks for. No cycle
+   of that version on a Beta host is a different refusal from "a Beta host
+   ran it, and every cycle stalled". There is no timeout: no clean cycle
+   means refuse. An unreadable ledger is not an empty list; promote says the
+   cycles were not read.
+
+3. **No open blocker for that cut.** An open item tagged `blocker:<version>`
+   blocks promotion. The version is the CalVer, the package tag, the pre-release
+   `X.Y.Zrc1`, or the final `X.Y.Z`. A closed item does not block. Closing one
+   without a code change leaves this cut, and its earlier clean cycle, as they
+   are. A fix that changed code is a new cut, with its own soak and its own cycle.
+
+`--override "<reason>"` skips only the soak and the cycle check. A blank reason
+is refused and does not skip them. The reason is written on the release. An
+open blocker still refuses.
+
+When the checks pass, a box cut drops its pre-release mark and becomes
+`/releases/latest`. That edit is the same one a box promotion has always made,
+and it runs only after the three checks: the release is not a draft, the
+tarball checksum exists before the edit and is the same after it (promotion
+packs nothing and uploads nothing), and afterwards the release is not a
+pre-release and is marked latest. A checksum that changes, or a tarball with
+no checksum, refuses and does not move `stable`. `promote-box` does not do
+this. It refuses and names `promote <version>`, because a second command with
+no soak would skip the gate.
+
+A fleet or CLI cut publishes the final `X.Y.Z` from that
+same commit — not another `rc1` — and records the promotion on the GitHub
+Release for that tag. A cut from `main` also moves `refs/heads/stable` to that
+commit. The notes record who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`,
+else `user@host:pid`), and the override reason when one was used. If the Stable
+ref does not move after the cut is promoted, the command says so and exits 1.
+
+`--dry-run` prints the checks and what would change. It does not edit, publish,
+or move `stable`.
 
 ## Apply (the operator gate)
 

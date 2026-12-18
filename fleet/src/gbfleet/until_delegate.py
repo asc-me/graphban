@@ -1343,35 +1343,36 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
               owner: "sched.CycleOwners | None" = None,
               leased: dict | None = None, **kw) -> dict:
-    """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697).
+    """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697, GRPH-2639).
 
-    A `--line` wave cannot ask the server to filter: `collision_clusters` takes `prd_id` and
-    no `line_id`, and an argument it does not know is dropped, so the reply would be the whole
-    project's clusters. The line filter is applied here instead, to each cluster's members,
-    from the items' own `line_id`. A cluster left with no members is dropped. A `--prd` or
-    unscoped wave sends exactly what it sent before.
+    A `--line` wave sends `line_id` and asks the server to filter before the partition.
+    It also makes ONE light `search_items` (`hold=true`) for that line. That page is both
+    the membership check and the stale-review-hold read: status, line and the review claim,
+    not one `get_item_details` (and its brief) per held cluster. The same rows still drop a
+    member the server returned from outside the line, so a server that ignored `line_id`
+    cannot hand the rest of the project out. A cluster left with no members is dropped.
+    A `--prd` or unscoped wave sends exactly what it sent before, and still reads each
+    review hold with `get_item_details`.
 
     GRPH-2396. A multi-scope drain passes `scopes` (and `ours`, its live seats' agent ids):
     the divvy is read ONCE, unscoped, so the partition spans the whole project, then
     restricted to the drain's scopes, held where its own seats already are, and put in the
     drain's order (`scheduler`). `prd` and `line` are ignored then — the scopes are the filter.
+    That path is not the `--line` cycle this batches; a single line is `--line`.
     `owner` is the cycle's owner map (GRPH-2410): every call in one cycle shares its one read.
     """
     if scopes is not None:
         got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
         return sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
-    got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **_scope(prd), **kw))
+    scope = dict(_scope(prd))
+    if line:
+        scope["line_id"] = line
+    raw = planner.call("collision_clusters", **scope, **kw)
+    rows = _hold_rows(planner, line) if line else None
+    got = _lift_stale_review_holds(planner, raw, rows)
     if not line:
         return got
-    keys = _line_keys(planner, line)
-    out = []
-    for c in (got or {}).get("clusters") or []:
-        if not isinstance(c, dict):
-            continue
-        members = [i for i in (c.get("items") or []) if i in keys]
-        if members:
-            out.append({**c, "items": members})
-    return {**(got or {}), "clusters": out, "total": len(out)}
+    return _line_clusters(got, rows or {}, line)
 
 
 #: Statuses a collision cluster can hold a member in: the claim pool plus `review`, which
@@ -1379,15 +1380,45 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
 _CLUSTER_STATUSES = ("next", "backlog", "in_progress", "review")
 
 
+def _hold_rows(planner: Graphban, line: str) -> dict[str, dict]:
+    """One light read of this line's cluster-status items (GRPH-2639).
+
+    `hold=true` asks for status, line_id, the review claim and `blocked_by` — not a brief.
+    The same page answers "is this item on the line?" and "is this review hold still a hold?".
+    """
+    got = planner.call(
+        "search_items", line_id=line, hold=True, statuses=list(_CLUSTER_STATUSES), limit=10_000)
+    out: dict[str, dict] = {}
+    for r in (got or {}).get("results") or []:
+        if isinstance(r, dict) and r.get("id"):
+            out[str(r["id"])] = r
+    return out
+
+
+def _line_clusters(got: dict | None, rows: dict[str, dict], line: str) -> dict:
+    """Keep members the one hold read places on this line. A row with no `line_id` is not
+    on the line: absence is not membership."""
+    out = []
+    for c in (got or {}).get("clusters") or []:
+        if not isinstance(c, dict):
+            continue
+        members = []
+        for i in (c.get("items") or []):
+            row = rows.get(str(i))
+            if row is not None and row.get("line_id") == line:
+                members.append(i)
+        if members:
+            out.append({**c, "items": members})
+    return {**(got or {}), "clusters": out, "total": len(out)}
+
+
 def _line_keys(planner: Graphban, line: str) -> set[str]:
-    """The ids of this line's items in any status a cluster can hold (GRPH-1697)."""
-    keys: set[str] = set()
-    for status in _CLUSTER_STATUSES:
-        got = planner.call("search_items", status=status, fields="full", limit=10_000)
-        for r in (got or {}).get("results") or []:
-            if isinstance(r, dict) and r.get("id") and r.get("line_id") == line:
-                keys.add(str(r["id"]))
-    return keys
+    """The ids of this line's items in any status a cluster can hold (GRPH-1697).
+
+    One hold read, the same one `_clusters` uses (GRPH-2639). Four `fields=full` searches
+    were a second copy of the project on every `--line` cycle.
+    """
+    return {i for i, r in _hold_rows(planner, line).items() if r.get("line_id") == line}
 
 
 def _seat_scope(prd: str | None, line: str | None = None) -> dict:
@@ -2212,6 +2243,15 @@ def _delegate_next(
             missing = _outside_repo(details, tree)
             if missing:
                 _note_outside(candidate, missing, base)
+                # GRPH-2589. The event is the log line; the loop also has to hear the
+                # skip. An outside-repo item stays ready, so `_wanted_workers` keeps
+                # counting its cluster, and nothing else (cooled, refused, stopped)
+                # names the skip. Without this the review branch, which spawns only
+                # at `need <= 0`, never starts.
+                if bound_out is not None:
+                    skipped = bound_out.setdefault("outside_repo", [])
+                    if candidate not in skipped:
+                        skipped.append(candidate)
                 continue
             _settle_outside(candidate)
             # GRPH-1414. Not marked delegated: when that child exits the item is offered again.
