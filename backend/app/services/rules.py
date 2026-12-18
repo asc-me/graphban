@@ -194,6 +194,18 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "and cannot change it; the org never turns publishing on for a machine.",
          "enforced", _src("app/routers/platform.py", "_refuse_unless_box_admin"), "code",
          scope="org", risk="standard"),
+    Rule("release.hosted_channel", "build", "A hosted box's channel is the operator's",
+         "The release channel is instance-wide, and fleet and the CLI install from it. On a "
+         "hosted box the operator sets it; a signed-in tenant, platform admin included, is "
+         "refused and the stored channel does not change.",
+         "enforced", _src("app/routers/platform.py", "_refuse_channel_change"), "code",
+         scope="org", risk="standard"),
+    Rule("release.channel_needs_box_admin", "build", "The release channel needs a box admin",
+         "On a self-hosted box the release channel is the box's choice. A signed-in member who "
+         "is not a box admin is refused; the operator, or an owner or admin of one of their "
+         "projects, sets it.",
+         "enforced", _src("app/routers/platform.py", "_refuse_channel_change"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",

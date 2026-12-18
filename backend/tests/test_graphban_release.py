@@ -217,8 +217,9 @@ def test_this_repo_ships_the_rule_on():
     """GRPH-1119 turned the checked-in file on. Absent file is still the code default, off."""
     data = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
     assert data == {RULE: True, rel.RULE_ITEMS_DONE: True, rel.RULE_TAG_FREE: True,
-                    rel.RULE_LOCK: True}
+                    rel.RULE_LOCK: True, rel.RULE_BETA_SOAK: 24, rel.RULE_PATCH_SOAK: 2}
     assert rel.RULE_DEFAULTS[RULE] is False
+    assert rel.RULE_HOUR_DEFAULTS == {rel.RULE_BETA_SOAK: 24, rel.RULE_PATCH_SOAK: 2}
 
 
 @pytest.mark.parametrize("text, why", [

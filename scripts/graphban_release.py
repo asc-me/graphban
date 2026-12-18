@@ -18,6 +18,7 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py stamp          # writes the three version files
     python3 scripts/graphban_release.py notes          # what landed since the previous CalVer
     python3 scripts/graphban_release.py publish        # after the stamp is on origin/main
+    python3 scripts/graphban_release.py promote 2026.12.50   # after the soak, a person
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # no pre-release: X.Y.Z -> rc1
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # promotion: rcN -> X.Y.Z
@@ -26,16 +27,19 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
     python3 scripts/graphban_release.py check-tag-version fleet-v0.18.76rc1 --pyproject fleet/pyproject.toml
     python3 scripts/graphban_release.py homebrew-channel cli-v0.18.76
-    python3 scripts/graphban_release.py promote-box 2026.12.49
+    python3 scripts/graphban_release.py promote-box 2026.12.49   # refused; run promote
 
 Does not merge to main, does not apply to a box (Install is the operator gate),
 and `stamp` does not touch fleet: that package has its own version and its own command,
 `fleet-bump`, which also moves the box CalVer a gbfleet refuses to run below (GRPH-2526).
 
-Channels (GRPH-2620): a Beta box cut is a GitHub pre-release. `promote-box` clears
-that mark and marks the same release latest. It does not pack and does not upload;
-the tarball checksum must be unchanged, and a release with no checksum is not
-promoted. A Beta fleet or CLI cut is the tag `X.Y.ZrcN` with that version in
+Channels (GRPH-2620): a Beta box cut is a GitHub pre-release. `promote` clears
+that mark and marks the same release latest, after the soak, a clean cycle and
+the blocker check. It does not pack and does not upload; the tarball checksum
+must exist before the edit and match after it, and a release with no checksum
+is not promoted. `promote-box` refuses and names `promote <version>`: it does
+not check the soak, so it is not a second way through. A Beta fleet or CLI cut
+is the tag `X.Y.ZrcN` with that version in
 pyproject. Promoting it tags the final `X.Y.Z` on that same commit; the build
 sets the version from the tag, so pyproject can stay `X.Y.ZrcN`. `check-promotion`
 refuses a final tag that is not that pre-release's commit. A final with no
@@ -104,6 +108,13 @@ RULE_TAG_FREE = "release.requires_tag_free"
 RULE_LOCK = "release.requires_lock"
 RULE_DEFAULTS = {RULE_SCANS_CLEAN: False, RULE_ITEMS_DONE: True, RULE_TAG_FREE: True,
                  RULE_LOCK: True}
+#: How long a cut sits on Beta before a person may promote it (GRPH-2627). A patch uses the
+#: shorter one. Hours, not a bool: absent from the file means the default, and a non-integer
+#: or a bool is unreadable — the same as a bool rule that is not true or false.
+RULE_BETA_SOAK = "release.beta_soak_hours"
+RULE_PATCH_SOAK = "release.patch_soak_hours"
+RULE_HOUR_DEFAULTS = {RULE_BETA_SOAK: 24, RULE_PATCH_SOAK: 2}
+_RULE_KEYS = frozenset(RULE_DEFAULTS) | frozenset(RULE_HOUR_DEFAULTS)
 #: The lock is a ref on origin pointing at an empty-tree commit whose message names the
 #: holder and expiry. Pushing it with --force-with-lease is the compare-and-swap: two
 #: sessions racing for an absent lock cannot both win.
@@ -936,8 +947,12 @@ def pack_release(ref: str, out: pathlib.Path, *, api_only: bool = False) -> int:
     return subprocess.run(cmd).returncode
 
 
+def _rule_defaults() -> dict:
+    return {**RULE_DEFAULTS, **RULE_HOUR_DEFAULTS}
+
+
 def release_rules(repo: pathlib.Path, sha: str, *,
-                  git_run=None) -> tuple[dict[str, bool] | None, str]:
+                  git_run=None) -> tuple[dict | None, str]:
     """(rules, where) from `RULES_FILE` at `sha`. None means unreadable — refuse, not off.
 
     Read at the commit being cut, not cwd, for the reason `read_stamped_at` is: the rule a
@@ -946,27 +961,35 @@ def release_rules(repo: pathlib.Path, sha: str, *,
     the rules view (GRPH-1115) one place to read and change it.
 
     No file is every rule at its default and says so. A file that does not parse, or names a
-    rule this script does not know, or gives a non-boolean, is None: somebody meant to set a
-    rule, and guessing "off" would be the quiet reading.
+    rule this script does not know, or gives a non-boolean to a bool rule, or gives anything
+    but a positive whole number of hours to a soak rule, is None: somebody meant to set a
+    rule, and guessing "off" or "soaked" would be the quiet reading. A bool is not an hour
+    (`True` is an int in Python, and it is still not a number of hours).
     """
     run = git_run or git
     where = f"{RULES_FILE.as_posix()} at {sha[:12]}"
     proc = run(repo, "show", f"{sha}:{RULES_FILE.as_posix()}", check=False)
     if proc.returncode != 0:
-        return dict(RULE_DEFAULTS), f"no {where}, defaults"
+        return _rule_defaults(), f"no {where}, defaults"
     try:
         data = json.loads(proc.stdout or "")
     except json.JSONDecodeError as e:
         return None, f"{where} is not JSON ({e})"
     if not isinstance(data, dict):
         return None, f"{where} is not an object"
-    unknown = sorted(set(data) - set(RULE_DEFAULTS))
+    unknown = sorted(set(data) - _RULE_KEYS)
     if unknown:
         return None, f"{where} names unknown rule(s): {', '.join(unknown)}"
-    bad = sorted(k for k, v in data.items() if not isinstance(v, bool))
-    if bad:
-        return None, f"{where}: {', '.join(bad)} must be true or false"
-    return {**RULE_DEFAULTS, **data}, where
+    bad_bool = sorted(k for k in RULE_DEFAULTS if k in data and not isinstance(data[k], bool))
+    if bad_bool:
+        return None, f"{where}: {', '.join(bad_bool)} must be true or false"
+    bad_hours = sorted(
+        k for k in RULE_HOUR_DEFAULTS
+        if k in data and (isinstance(data[k], bool) or not isinstance(data[k], int)
+                          or data[k] < 1))
+    if bad_hours:
+        return None, f"{where}: {', '.join(bad_hours)} must be a positive whole number of hours"
+    return {**_rule_defaults(), **data}, where
 
 
 def scan_release_tree(repo: pathlib.Path, sha: str) -> tuple[bool, str]:
@@ -2520,11 +2543,19 @@ def _marked_latest(version: str, gh_run) -> bool | None:
     return None
 
 
-def cmd_promote_box(version: str, *, gh_run=None) -> int:
+def cmd_promote_box(version: str, *, gh_run=None, notes: str | None = None,
+                    apply: bool = True) -> int:
     """Clear a Beta box cut's pre-release mark and mark it latest.
 
-    Does not pack and does not upload. The tarball checksum after the edit must equal
-    the checksum before it. A cut with no checksum is not promoted.
+    Does not pack and does not upload. The tarball checksum must exist before the
+    edit and equal the checksum after it. A cut with no checksum is not promoted.
+    A draft is not a Beta cut. After the edit the release is not a pre-release and
+    is marked latest.
+
+    `notes`, when given, is the release body written on the edit (who promoted it).
+    `apply` False runs only the checks that must hold before an edit. `promote`
+    calls this after the soak, the clean cycle and the blocker check. The
+    `promote-box` command does not: it has no soak gate, so it refuses.
     """
     run = gh_run or gh
     version = normalize_tag(version)
@@ -2541,7 +2572,12 @@ def cmd_promote_box(version: str, *, gh_run=None) -> int:
     digest = _asset_digest(before, want)
     if not digest:
         return _fail(f"{version} has no checksum for {want} — not promoting an unmeasured tarball")
-    edited = run(["release", "edit", version, "--prerelease=false", "--latest=true"])
+    if not apply:
+        return 0
+    edit = ["release", "edit", version, "--prerelease=false", "--latest=true"]
+    if notes is not None:
+        edit.extend(["--notes", notes])
+    edited = run(edit)
     if edited.returncode != 0:
         return _fail("gh release edit failed: " + (edited.stderr or edited.stdout or "").strip())
     after = _release_view(version, run)
@@ -2557,6 +2593,379 @@ def cmd_promote_box(version: str, *, gh_run=None) -> int:
     if _marked_latest(version, run) is not True:
         return _fail(f"{version} is not the latest Stable release after promotion")
     print(f"promoted {version} to Stable; {want} checksum {digest} unchanged")
+    return 0
+
+
+def promote_target(version: str) -> tuple[str, str, str]:
+    """`(kind, tag, ran)` for `promote <version>`.
+
+    A box cut is a CalVer. `ran` is that CalVer: a cycle counts only when its box version
+    is that exact string. A fleet or CLI cut is `fleet-vX.Y.Z` / `cli-vX.Y.Z`. `ran` is the
+    PyPI pre-release `X.Y.Zrc1` that Beta hosts ran, not the final number and not another cut.
+    """
+    raw = (version or "").strip()
+    calver = parse_calver(normalize_tag(raw))
+    if calver is not None:
+        tag = normalize_tag(raw)
+        return "box", tag, tag
+    parsed = parse_package_tag(raw)
+    if parsed is None:
+        raise ValueError(
+            f"{version!r} is not a box cut (YYYY.MM.N) or a package tag "
+            "(fleet-vX.Y.Z or cli-vX.Y.Z)")
+    package, parts = parsed
+    final = ".".join(str(n) for n in parts)
+    return package, raw, pypi_beta_version(final)
+
+
+def blocker_tags(tag: str, ran: str, kind: str) -> list[str]:
+    """Tags that mark an open item as a blocker for this cut.
+
+    The tag is `blocker:<version>`. The cut's own name counts, and so does the exact
+    version a cycle ran (`X.Y.Zrc1`) and, for a package, the final `X.Y.Z`. A tag for
+    another version does not.
+    """
+    tags = [f"blocker:{tag}", f"blocker:{ran}"]
+    if kind in ("fleet", "cli"):
+        final = ran[:-3] if ran.endswith("rc1") else ran
+        tags.append(f"blocker:{final}")
+    out: list[str] = []
+    for tag_name in tags:
+        if tag_name not in out:
+            out.append(tag_name)
+    return out
+
+
+def _epoch(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip().replace("Z", "+00:00")
+    try:
+        stamp = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=dt.timezone.utc)
+    return stamp.timestamp()
+
+
+def commit_on_main(repo: pathlib.Path, sha: str, *, git_run=None) -> bool | None:
+    """True when `sha` is contained in `origin/main`. None when git could not say.
+
+    None is not "a patch": a patch uses the shorter soak, and an unread ancestry would
+    take that shorter clock without anyone deciding it was a patch.
+    """
+    run = git_run or git
+    proc = run(repo, "merge-base", "--is-ancestor", sha, "origin/main", check=False)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    return None
+
+
+def _cycle_matches(cycle: object, *, kind: str, ran: str) -> bool:
+    if not isinstance(cycle, dict):
+        return False
+    if str(cycle.get("channel") or "") != "beta":
+        return False
+    field = {"box": "box_version", "fleet": "fleet_version", "cli": "cli_version"}[kind]
+    return str(cycle.get(field) or "") == ran
+
+
+def promotion_failures(*, version: str, kind: str, ran: str, on_main: bool | None,
+                       published_at: float | None, now: float, rules: dict,
+                       cycles: list, blockers: list, override: str) -> list[str]:
+    """The checks `promote` names when it refuses. Empty means they passed.
+
+    `override` (a non-empty reason) skips the soak and the cycle check and nothing else.
+    An open blocker still refuses. `on_main is None` refuses before the shorter patch
+    soak can apply.
+    """
+    failed: list[str] = []
+    if on_main is None:
+        failed.append(f"cannot tell whether {version} is a cut from main — not promoting")
+        return failed
+    reason = (override or "").strip()
+    asked = bool(override)
+    if asked and not reason:
+        failed.append("override needs a reason")
+        reason = ""
+    if not reason:
+        rule = RULE_PATCH_SOAK if on_main is False else RULE_BETA_SOAK
+        hours = int(rules[rule])
+        if published_at is None:
+            failed.append(f"soak: cannot read when {version} reached Beta — not promoting")
+        else:
+            age_h = (now - published_at) / 3600
+            if age_h < hours:
+                failed.append(
+                    f"soak: {version} has been on Beta for {age_h:.1f}h, "
+                    f"shorter than {rule} ({hours}h)")
+        ran_here = [c for c in cycles if _cycle_matches(c, kind=kind, ran=ran)]
+        if not ran_here:
+            failed.append(f"cycle: no Beta host has run {version}")
+        elif not any(isinstance(c, dict) and c.get("stalled") is False for c in ran_here):
+            failed.append(f"cycle: no clean drain cycle of {version} on a Beta host")
+    if blockers:
+        ids = ", ".join(str(b.get("id") or "") for b in blockers if isinstance(b, dict))
+        failed.append(f"blocker: open blocker item(s) for {version}: {ids}")
+    return failed
+
+
+def promotion_note(holder: str, when: str, override: str) -> str:
+    lines = [f"Promoted by {holder} at {when}."]
+    reason = (override or "").strip()
+    if reason:
+        lines.append(f"Override: {reason}")
+    return "\n".join(lines)
+
+
+def ledger_cycles(*, config=server_config, timeout: float = 30) -> dict:
+    """Finished drain cycles from the ledger this key already reads.
+
+    `governed` is the server's mark that it looked. A reply without it is unreadable,
+    not an empty list of cycles.
+    """
+    url, key = config()
+    if not url:
+        raise KindsUnreadable("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
+    if not key:
+        raise KindsUnreadable(no_key_reason())
+    base = url[:-4] if url.endswith("/api") else url
+    req = urllib.request.Request(
+        f"{base}/api/fleet/drain-cycles", method="GET",
+        headers={"X-API-Key": key, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            body = json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise KeyRefused("the key was refused "
+                             f"({base} answered 401 for drain cycles)") from exc
+        raise KindsUnreadable(f"{base} answered {exc.code} for drain cycles") from exc
+    except (urllib.error.URLError, OSError, ValueError, TypeError) as exc:
+        raise KindsUnreadable(f"{base} did not answer drain cycles readably: {exc}") from exc
+    if not isinstance(body, dict):
+        raise KindsUnreadable("drain cycles reply was not an object")
+    return body
+
+
+def ledger_blockers(tags: list[str], *, call=_mcp_call) -> list[dict]:
+    """Open items carrying any `blocker:<version>` tag for this cut. Raises KindsUnreadable.
+
+    Closed items are not asked. A blocker closed without a code change is not open, so
+    the cut's earlier clean cycle still counts. A fix that changed code is a new cut,
+    and that cut's own tag is what a later promote reads.
+    """
+    found: dict[str, dict] = {}
+    for tag in tags:
+        for status in _OPEN_STATUSES:
+            offset = 0
+            while True:
+                page = call("search_items", {"query": "", "status": status, "tags": [tag],
+                                              "fields": "lean", "limit": 100, "offset": offset})
+                got = page.get("results") or []
+                for row in got:
+                    if isinstance(row, dict) and row.get("id"):
+                        found[str(row["id"])] = row
+                if not page.get("has_more") or not got:
+                    break
+                offset += len(got)
+    return list(found.values())
+
+
+def publish_final_package(repo: pathlib.Path, sha: str, package: str, version: str) -> int:
+    """Upload the final `X.Y.Z` of `package` from `sha`. Does not rewrite it to `rc1`.
+
+    A detached worktree, so the checkout promote was run from stays on its branch. The
+    version in that commit has to already be the final number: a tree that says `rc1`
+    is still the Beta publish, and uploading it again is not a promotion.
+    """
+    import shutil
+    import tempfile
+
+    _project, py_rel, _lock = _PYPI_BETA[package]
+    dest = pathlib.Path(tempfile.mkdtemp(prefix="gb-promote-"))
+    try:
+        added = git(repo, "worktree", "add", "--detach", str(dest), sha, check=False)
+        if added.returncode != 0:
+            return _fail("could not check out "
+                         f"{sha[:12]} to publish {version}: "
+                         + (added.stderr or added.stdout).strip())
+        try:
+            text = (dest / py_rel).read_text(encoding="utf-8")
+        except OSError as exc:
+            return _fail(f"could not read {py_rel.as_posix()} at {sha[:12]}: {exc}")
+        found = _PYPROJECT_VER_RE.search(text)
+        have = found.group(1) if found else ""
+        if have != version or _pypi_prerelease(have):
+            return _fail(f"{py_rel.as_posix()} at {sha[:12]} says {have or '(empty)'}, "
+                         f"not the final {version} — not publishing")
+        built = subprocess.run(
+            ["uv", "build", "--out-dir", str(dest / "dist"), str(dest / py_rel.parent)],
+            capture_output=True, text=True)
+        if built.returncode != 0:
+            return _fail("uv build failed: " + (built.stderr or built.stdout).strip())
+        published = subprocess.run(
+            ["uv", "publish", str(dest / "dist")], capture_output=True, text=True)
+        if published.returncode != 0:
+            return _fail("uv publish failed: " + (published.stderr or published.stdout).strip())
+    finally:
+        git(repo, "worktree", "remove", "--force", str(dest), check=False)
+        shutil.rmtree(dest, ignore_errors=True)
+    print(f"published {package} {version} from {sha[:12]}")
+    return 0
+
+
+def _move_stable(repo: pathlib.Path, sha: str, *, dry_run: bool, git_run) -> int:
+    if dry_run:
+        print(f"would move stable to {sha[:12]}")
+        return 0
+    pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
+    if pushed.returncode != 0:
+        return _fail("stable did not move to "
+                     f"{sha[:12]}: {(pushed.stderr or pushed.stdout).strip()}")
+    print(f"moved stable to {sha[:12]}")
+    return 0
+
+
+def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run: bool = False,
+                fetch: bool = True, now: float | None = None, git_run=None, gh_run=gh,
+                cycles=None, blockers=None, holder: str | None = None,
+                publish_final=None) -> int:
+    """Promote a Beta cut that has soaked, or refuse and name every check that failed.
+
+    A box cut loses its pre-release mark and becomes `/releases/latest`. A fleet or CLI
+    cut publishes the final `X.Y.Z` from the same commit the pre-release was built from.
+    A cut from `main` also moves `stable` to that commit. `--override` skips the soak
+    and the clean-cycle check, never an open blocker, and the reason is written on the
+    release with who promoted it.
+    """
+    run = git_run or git
+    try:
+        kind, tag, ran = promote_target(version)
+    except ValueError as exc:
+        return _fail(str(exc))
+    if fetch:
+        fetched = run(repo, "fetch", "origin", "main", check=False)
+        if fetched.returncode != 0:
+            return _fail("could not fetch origin/main — promote reads the remote tag, "
+                         "not this working tree")
+        fetched_tag = run(repo, "fetch", "origin",
+                          f"refs/tags/{tag}:refs/tags/{tag}", check=False)
+        if fetched_tag.returncode != 0:
+            return _fail(f"could not fetch {tag} from origin")
+    sha = remote_tag_commit(repo, tag, git_run=run)
+    if not sha:
+        return _fail(f"tag {tag} is not on origin — not promoting")
+    rules, where = release_rules(repo, sha, git_run=run)
+    if rules is None:
+        return _fail(f"release rules: unreadable — {where}. Not promoting")
+    on_main = commit_on_main(repo, sha, git_run=run)
+    published_at: float | None = None
+    release_body = ""
+    if kind == "box":
+        view_proc = gh_run(["release", "view", tag,
+                            "--json", "tagName,isDraft,isPrerelease,createdAt,body"])
+        view = _gh_json(view_proc) if view_proc.returncode == 0 else None
+        if not isinstance(view, dict):
+            return _fail(f"could not read the GitHub release {tag} — not promoting")
+        channel = release_channel(view)
+        if channel == "unreadable":
+            return _fail(f"{tag}: GitHub did not say whether this release is a "
+                         "pre-release — not promoting")
+        if channel != "beta":
+            return _fail(f"{tag} is not a Beta pre-release — not promoting")
+        published_at = _epoch(view.get("createdAt"))
+        release_body = str(view.get("body") or "")
+    else:
+        stamped = run(repo, "for-each-ref", "--format=%(creatordate:unix)",
+                      f"refs/tags/{tag}", check=False)
+        text = (stamped.stdout or "").strip().splitlines()
+        if stamped.returncode == 0 and text and text[0].isdigit():
+            published_at = float(text[0])
+    try:
+        cycle_body = cycles() if cycles else ledger_cycles()
+    except KindsUnreadable as exc:
+        return _fail(f"the ledger could not be read ({exc}) — not promoting")
+    if (not isinstance(cycle_body, dict) or cycle_body.get("governed") is not True
+            or not isinstance(cycle_body.get("cycles"), list)):
+        return _fail("drain cycles were not read — not promoting")
+    tags = blocker_tags(tag, ran, kind)
+    try:
+        open_blockers = blockers(tags) if blockers else ledger_blockers(tags)
+    except KindsUnreadable as exc:
+        return _fail(f"blocker: the ledger could not be read ({exc}) — not promoting")
+    if not isinstance(open_blockers, list):
+        return _fail("blocker: the ledger did not return a list — not promoting")
+    moment = time.time() if now is None else now
+    failed = promotion_failures(
+        version=tag, kind=kind, ran=ran, on_main=on_main, published_at=published_at,
+        now=moment, rules=rules, cycles=cycle_body["cycles"], blockers=open_blockers,
+        override=override)
+    if failed:
+        return _fail("; ".join(failed))
+    who = holder or default_holder()
+    when = dt.datetime.fromtimestamp(moment, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    note = promotion_note(who, when, override)
+    if (override or "").strip():
+        print(f"promote {tag}: override skips the soak and the cycle check "
+              f"({override.strip()})")
+    else:
+        rule = RULE_PATCH_SOAK if on_main is False else RULE_BETA_SOAK
+        print(f"promote {tag}: soak {rules[rule]}h met ({where})")
+        print(f"promote {tag}: clean cycle of {ran} on a Beta host")
+    print(f"promote {tag}: no open blocker")
+    if kind == "box":
+        body = (release_body.rstrip() + "\n\n" + note).strip() + "\n"
+        # The soak already passed. The box edit still has to keep the tarball: a
+        # checksum before the edit, the same checksum after it, not a draft, and
+        # afterwards not a pre-release and marked latest. A dry run stops before
+        # the edit, so it can only make the checks that do not change the release.
+        promoted = cmd_promote_box(tag, gh_run=gh_run, notes=body, apply=not dry_run)
+        if promoted != 0:
+            return promoted
+        if dry_run:
+            print(f"would clear the pre-release mark on {tag} and mark it latest")
+            print(f"would record: {note}")
+            if on_main:
+                return _move_stable(repo, sha, dry_run=True, git_run=run)
+            return 0
+        print(f"promoted {tag} at {sha[:12]} — pre-release mark cleared, marked latest")
+        print(note)
+        if on_main:
+            return _move_stable(repo, sha, dry_run=False, git_run=run)
+        return 0
+    project_name = _PYPI_BETA[kind][0]
+    if dry_run:
+        print(f"would publish {project_name} {tag.split('-v', 1)[-1]} from {sha[:12]} "
+              f"(not {ran})")
+        print(f"would record: {note}")
+        if on_main:
+            return _move_stable(repo, sha, dry_run=True, git_run=run)
+        return 0
+    final = tag.split("-v", 1)[-1]
+    upload = publish_final or publish_final_package
+    uploaded = upload(repo, sha, kind, final)
+    if uploaded != 0:
+        return uploaded if uploaded else _fail(f"did not publish {project_name} {final}")
+    record = gh_run(["release", "create", tag, "--target", sha, "--latest=false",
+                     "--title", tag, "--notes", note + "\n"])
+    if record.returncode != 0:
+        edited = gh_run(["release", "edit", tag, "--latest=false", "--prerelease=false",
+                         "--notes", note + "\n"])
+        if edited.returncode != 0:
+            return _fail(f"published {project_name} {final}, but the promotion record "
+                         "did not land: " + (edited.stderr or edited.stdout or
+                                              record.stderr or record.stdout).strip())
+    print(note)
+    if on_main:
+        return _move_stable(repo, sha, dry_run=False, git_run=run)
     return 0
 
 
@@ -2635,7 +3044,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_box = sub.add_parser(
         "promote-box",
-        help="promote a Beta box pre-release to Stable without rebuilding the tarball")
+        help="refused: a box cut is promoted with `promote <version>`, which checks the soak")
     p_box.add_argument("version")
 
     p_pub = sub.add_parser("publish",
@@ -2648,6 +3057,15 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--api-only", action="store_true",
                        help="pass through to the packer (tests / API-only cut)")
     p_pub.add_argument("--dry-run", action="store_true")
+
+    p_promote = sub.add_parser(
+        "promote",
+        help="promote a soaked Beta cut to Stable, or refuse and name the check")
+    p_promote.add_argument("version", help="YYYY.MM.N, fleet-vX.Y.Z, or cli-vX.Y.Z")
+    p_promote.add_argument("--override", default="",
+                           help="skip the soak and the cycle check, never an open blocker")
+    p_promote.add_argument("--no-fetch", action="store_true")
+    p_promote.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args(argv)
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"],
@@ -2677,7 +3095,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "homebrew-channel":
         return cmd_homebrew_channel(args.tag)
     if args.cmd == "promote-box":
-        return cmd_promote_box(args.version)
+        shown = normalize_tag(args.version)
+        return _fail(
+            "promote-box does not check the soak, the clean cycle, or an open blocker "
+            f"— not promoting {shown}. Run `promote {shown}`")
     if args.cmd == "v1-ready":
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,
@@ -2696,6 +3117,9 @@ def main(argv: list[str] | None = None) -> int:
             api_only=args.api_only,
             dry_run=args.dry_run,
         )
+    if args.cmd == "promote":
+        return cmd_promote(repo, args.version, override=args.override,
+                           dry_run=args.dry_run, fetch=not args.no_fetch)
     return _fail(f"unknown command {args.cmd}")
 
 
