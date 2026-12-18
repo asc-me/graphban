@@ -2978,15 +2978,125 @@ def publish_final_package(repo: pathlib.Path, sha: str, package: str, version: s
     return 0
 
 
+def _stable_tip(repo: pathlib.Path, git_run) -> tuple[str | None, str]:
+    """The commit `refs/heads/stable` on origin points at.
+
+    `(None, "")` means the branch is not there yet — a missing ref, not a failed read.
+    `(None, reason)` means the read failed or the answer was not a commit, and a move
+    must stop: an unread tip is not "stable has no patches".
+    """
+    proc = git_run(repo, "ls-remote", "origin", "refs/heads/stable", check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "ls-remote failed").strip()
+        return None, f"could not read origin/stable — not moving it: {detail}"
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None, ""
+    sha, sep, name = lines[0].partition("\t")
+    sha = sha.strip().lower()
+    if (len(lines) != 1 or not sep or name.strip() != "refs/heads/stable"
+            or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
+        return None, ("origin/stable answered unreadable — not moving it: "
+                      + lines[0][:120])
+    return sha, ""
+
+
+def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,
+                        git_run) -> tuple[list[str] | None, str]:
+    """Commits reachable from `tip` whose patch is not in the promoted cut `sha`.
+
+    `git cherry <sha> <tip>` marks an equivalent patch `-` and a patch that cut does
+    not have `+`. The upstream is `sha`, not `origin/main`: a fix can merge to main
+    after the cut and be cherry-picked onto stable, and current main then contains
+    the patch while `sha` does not. Resetting stable onto that cut would drop the
+    backport. Empty means every stable-only commit is already in the cut, which is
+    what a reset is allowed to drop. `None` means cherry did not answer: that is not
+    "all in the cut".
+    """
+    proc = git_run(repo, "cherry", sha, tip, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "git cherry failed").strip()
+        return None, ("could not tell whether origin/stable's patches are in "
+                      f"{sha[:12]} — not resetting: {detail}")
+    missing: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        mark, sep, rest = text.partition(" ")
+        commit = rest.split()[0] if rest.strip() else ""
+        if mark not in ("+", "-") or not sep or not commit:
+            return None, ("could not tell whether origin/stable's patches are in "
+                          f"{sha[:12]} — not resetting: {text[:120]}")
+        if mark == "+":
+            missing.append(commit)
+    return missing, ""
+
+
 def _move_stable(repo: pathlib.Path, sha: str, *, dry_run: bool, git_run) -> int:
-    if dry_run:
-        print(f"would move stable to {sha[:12]}")
+    """Point `refs/heads/stable` at `sha`, which is a cut from `main`.
+
+    No branch yet, or one with no commits of its own, is a fast-forward (or the push
+    that creates it). A branch that has its own commits is reset to `sha` only after
+    `git cherry` says each of those patches is already in `sha` — a cherry-pick back
+    onto stable does not share the main commit's id, and dropping one the promoted
+    commit does not have would lose the fix. Current `origin/main` is the wrong
+    upstream for that question: the fix can land there after the cut. The reset is
+    `--force-with-lease` on the tip just read, so a stable that moved in between is
+    left where it is.
+
+    This updates the ref. It does not change branch protection, and it does not tell a
+    drain to build on `stable`: drains keep cutting from the remote's default branch.
+    """
+    tip, unread = _stable_tip(repo, git_run)
+    if unread:
+        return _fail(unread)
+    short = sha[:12]
+    action = "create"
+    if tip == sha:
+        print(f"stable already at {short}")
         return 0
-    pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
+    if tip is not None:
+        fetched = git_run(
+            repo, "fetch", "origin",
+            "refs/heads/stable:refs/remotes/origin/stable", check=False)
+        if fetched.returncode != 0:
+            detail = (fetched.stderr or fetched.stdout or "fetch failed").strip()
+            return _fail(f"could not fetch origin/stable — not moving it: {detail}")
+        ancestor = git_run(repo, "merge-base", "--is-ancestor", tip, sha, check=False)
+        if ancestor.returncode == 0:
+            action = "fast-forward"
+        elif ancestor.returncode != 1:
+            detail = (ancestor.stderr or ancestor.stdout or "merge-base failed").strip()
+            return _fail("could not tell whether origin/stable fast-forwards to "
+                         f"{short} — not moving it: {detail}")
+        else:
+            missing, unread_patches = _patches_not_in_cut(repo, tip, sha, git_run)
+            if unread_patches:
+                return _fail(unread_patches)
+            if missing:
+                shown = ", ".join(commit[:12] for commit in missing)
+                return _fail(f"stable has {shown} which is not in {short} — not resetting")
+            action = "reset"
+    if dry_run:
+        if action == "reset":
+            print(f"would reset stable to {short} (its patches are in the cut)")
+        else:
+            print(f"would move stable to {short}")
+        return 0
+    if action == "reset":
+        pushed = git_run(
+            repo, "push", f"--force-with-lease=refs/heads/stable:{tip}",
+            "origin", f"{sha}:refs/heads/stable", check=False)
+    else:
+        pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
     if pushed.returncode != 0:
         return _fail("stable did not move to "
-                     f"{sha[:12]}: {(pushed.stderr or pushed.stdout).strip()}")
-    print(f"moved stable to {sha[:12]}")
+                     f"{short}: {(pushed.stderr or pushed.stdout).strip()}")
+    if action == "reset":
+        print(f"reset stable to {short} (its patches are in the cut)")
+    else:
+        print(f"moved stable to {short}")
     return 0
 
 
@@ -2998,9 +3108,13 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
 
     A box cut loses its pre-release mark and becomes `/releases/latest`. A fleet or CLI
     cut publishes the final `X.Y.Z` from the same commit the pre-release was built from.
-    A cut from `main` also moves `stable` to that commit. `--override` skips the soak
-    and the clean-cycle check, never an open blocker, and the reason is written on the
-    release with who promoted it.
+    A cut from `main` also moves `stable` to that commit: a fast-forward when `stable`
+    has no patches of its own, otherwise a reset once those patches are in that
+    commit. A patch the commit does not contain refuses and leaves `stable` where it
+    is, including a backport of a fix that landed on `main` only after the cut.
+    `--override` skips the soak and the clean-cycle check, never an open blocker, and
+    the reason is written on the release with who promoted it. Drains are not retargeted;
+    they keep building on the remote's default branch.
     """
     run = git_run or git
     try:
