@@ -100,10 +100,11 @@ PYPROJECT = pathlib.Path("backend/pyproject.toml")
 #: and checked in, so a stamp that skips it leaves `uv lock --check` red on main (GRPH-1933).
 UV_LOCK = pathlib.Path("backend/uv.lock")
 PACKAGE_JSON = pathlib.Path("web/package.json")
-#: What `stamp()` writes, and nothing else. A commit that only touches these, or
-#: whose message is `commit_message` for a patch version, is the box-patch stamp
-#: `cmd_patch --stamp` puts on `stable`. Main's next cut stamps a different
-#: version, so that commit is never in the cut, and it is not a fix a reset drops.
+#: What `stamp()` writes. Touching only these is not a re-stamp: a dependency
+#: bump lands in the same files. `_is_version_restamp` also requires the bytes
+#: to be that stamp of a patch version. Main's next cut stamps a different
+#: version, so a pure re-stamp on `stable` is never in the cut, and a reset
+#: may drop it. A matching `commit_message` is not that evidence.
 STAMP_PATHS = (VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON)
 FLEET_PYPROJECT = pathlib.Path("fleet/pyproject.toml")
 PACK_SCRIPT = pathlib.Path(__file__).resolve().parent / "graphban_pack.py"
@@ -322,6 +323,40 @@ def _replace_one(path: pathlib.Path, pattern: re.Pattern[str], repl: str, *, lab
     return new
 
 
+def _stamp_edits(version: str) -> tuple[tuple[pathlib.Path, re.Pattern[str], str, str], ...]:
+    """The one substitution `stamp()` writes into each version file.
+
+    The restamp check replays these on `commit^` and requires the commit's
+    files. A second copy of the substitutions would let the two disagree.
+    """
+    edits = (
+        (VERSION_PY, _VERSION_PY_RE, f'__version__ = "{version}"', "__version__"),
+        (PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"', "pyproject version"),
+        (UV_LOCK, _LOCK_VER_RE, version, "uv.lock graphban-api version"),
+        (PACKAGE_JSON, _PACKAGE_VER_RE, f'"version": "{version}"', "package.json version"),
+    )
+    if [path for path, _pattern, _repl, _label in edits] != list(STAMP_PATHS):
+        raise ValueError("stamp edits and STAMP_PATHS disagree")
+    return edits
+
+
+def _text_after_stamp(rel: pathlib.Path, text: str, version: str) -> str | None:
+    """`text` after the substitution `stamp()` would write into `rel`.
+
+    `None` means that substitution does not apply once, which is what `stamp()`
+    refuses. Any other edit in the file stays, so the result is not the commit
+    when the commit changed more than the version scalar.
+    """
+    for path, pattern, repl, _label in _stamp_edits(version):
+        if path != rel:
+            continue
+        new, count = pattern.subn(repl, text, count=1)
+        if count != 1:
+            return None
+        return new
+    return None
+
+
 def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
     """Write the version files. Does not commit, push, tag, or touch fleet.
 
@@ -344,27 +379,17 @@ def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
     if not (repo / UV_LOCK).is_file():
         raise ValueError(f"{UV_LOCK} is missing — the stamp cannot keep its version scalar in step")
 
-    _replace_one(repo / VERSION_PY, _VERSION_PY_RE, f'__version__ = "{version}"',
-                 label="__version__")
-    _replace_one(repo / PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"',
-                 label="pyproject version")
-    _replace_one(repo / UV_LOCK, _LOCK_VER_RE, version,
-                 label="uv.lock graphban-api version")
-    _replace_one(repo / PACKAGE_JSON, _PACKAGE_VER_RE, f'"version": "{version}"',
-                 label="package.json version")
+    edits = _stamp_edits(version)
+    for rel, pattern, repl, label in edits:
+        _replace_one(repo / rel, pattern, repl, label=label)
 
     if fleet_before is not None:
         fleet_after = (repo / FLEET_PYPROJECT).read_text(encoding="utf-8")
         if fleet_after != fleet_before:
             raise ValueError("stamp changed fleet — fleet stays 0.1.0")
     written = list(STAMP_PATHS)
-    for rel in written:
-        got = {
-            VERSION_PY: _VERSION_PY_RE,
-            PYPROJECT: _PYPROJECT_VER_RE,
-            UV_LOCK: _LOCK_VER_RE,
-            PACKAGE_JSON: _PACKAGE_VER_RE,
-        }[rel].search((repo / rel).read_text(encoding="utf-8"))
+    for rel, pattern, _repl, _label in edits:
+        got = pattern.search((repo / rel).read_text(encoding="utf-8"))
         if not got or got.group(1) != version:
             raise ValueError(f"{rel} did not stamp {version}")
     return written
@@ -3049,24 +3074,49 @@ def _is_patch_stamp_message(message: str) -> bool:
     return commit_message(version, previous, fleet).strip() == text
 
 
-def _is_version_restamp(repo: pathlib.Path, commit: str, git_run) -> bool:
-    """A commit that only re-stamps, so it is not a patch the cut must contain.
+def _show_text(repo: pathlib.Path, git_run, spec: str) -> str | None:
+    """Blob text at `spec` (`commit:path`). `None` is an unreadable blob."""
+    proc = git_run(repo, "show", spec, check=False)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout or ""
 
-    Either signal is enough: every path is one `stamp()` writes, or the message
-    is `commit_message` for a patch version. An unreadable commit is not a
-    restamp — dropping it would reset past a fix the read did not show.
+
+def _is_version_restamp(repo: pathlib.Path, commit: str, git_run) -> bool:
+    """A pure re-stamp of a patch version, so the cut does not have to contain it.
+
+    Both have to hold. Every changed path is one `stamp()` writes, and applying
+    that function's own substitutions for the version read at `commit` to each
+    version file at `commit^` reproduces the commit's files. The version is a
+    patch (`box[3] >= 1`) and it is after the parent's. A dependency bump
+    touches these paths and changes other lines, so it stays a patch the reset
+    must keep. `commit_message` is not a signal: a matching message used to
+    drop a commit that also carried a fix. An unreadable commit is not a
+    restamp, because dropping it would reset past a fix the read did not show.
     """
     listed = git_run(
         repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit, check=False)
-    if listed.returncode == 0:
-        paths = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]
-        allowed = {path.as_posix() for path in STAMP_PATHS}
-        if paths and set(paths) <= allowed:
-            return True
-    shown = git_run(repo, "log", "-1", "--format=%B", commit, check=False)
-    if shown.returncode != 0:
+    if listed.returncode != 0:
         return False
-    return _is_patch_stamp_message(shown.stdout or "")
+    paths = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]
+    allowed = {path.as_posix() for path in STAMP_PATHS}
+    if not paths or not set(paths) <= allowed:
+        return False
+    version = read_stamped_at(repo, commit, git_run=git_run)
+    parent_version = read_stamped_at(repo, f"{commit}^", git_run=git_run)
+    parsed = parse_box_version(version)
+    previous = parse_box_version(parent_version)
+    if parsed is None or previous is None or parsed[3] < 1 or parsed <= previous:
+        return False
+    for rel in STAMP_PATHS:
+        before = _show_text(repo, git_run, f"{commit}^:{rel.as_posix()}")
+        after = _show_text(repo, git_run, f"{commit}:{rel.as_posix()}")
+        if before is None or after is None:
+            return False
+        rewritten = _text_after_stamp(rel, before, version)
+        if rewritten is None or rewritten != after:
+            return False
+    return True
 
 
 def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,

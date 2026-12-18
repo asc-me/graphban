@@ -646,6 +646,33 @@ def _git(repo, *args, check=True):
         check=check, capture_output=True, text=True)
 
 
+def _write_version_files(work: pathlib.Path, version: str) -> None:
+    """Version files with one scalar each, in the shape `stamp()` rewrites."""
+    bodies = {
+        rel.VERSION_PY: f'__version__ = "{version}"\n',
+        rel.PYPROJECT: f'[project]\nname = "graphban-api"\nversion = "{version}"\n',
+        rel.UV_LOCK: f'[[package]]\nname = "graphban-api"\nversion = "{version}"\n',
+        rel.PACKAGE_JSON: f'{{"name": "web", "version": "{version}"}}\n',
+    }
+    for rel_path, body in bodies.items():
+        path = work / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+
+
+def _remote_repo(tmp_path: pathlib.Path) -> pathlib.Path:
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                   capture_output=True, text=True)
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
+                   capture_output=True, text=True)
+    _git(work, "config", "user.email", "t@example.com")
+    _git(work, "config", "user.name", "t")
+    _git(work, "remote", "add", "origin", str(bare))
+    return work
+
+
 def _tip(repo, ref):
     proc = _git(repo, "ls-remote", "origin", ref, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -797,10 +824,7 @@ def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
                    capture_output=True, text=True)
     _git(work, "config", "user.email", "t@example.com")
     _git(work, "config", "user.name", "t")
-    for rel_path in rel.STAMP_PATHS:
-        path = work / rel_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("2026.12.49\n", encoding="utf-8")
+    _write_version_files(work, "2026.12.49")
     _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
     _git(work, "commit", "-m", "base .49")
     _git(work, "remote", "add", "origin", str(bare))
@@ -813,8 +837,7 @@ def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
     _git(work, "add", "fix")
     _git(work, "commit", "-m", "fix")
     sha_fix = _git(work, "rev-parse", "HEAD").stdout.strip()
-    for rel_path in rel.STAMP_PATHS:
-        (work / rel_path).write_text("2026.12.50\n", encoding="utf-8")
+    rel.stamp(work, "2026.12.50")
     _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
     _git(work, "commit", "-m", "stamp .50")
     _git(work, "push", "origin", "HEAD:refs/heads/main")
@@ -832,8 +855,7 @@ def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
         check=True, capture_output=True, text=True, env=picked)
     backport = _git(work, "rev-parse", "HEAD").stdout.strip()
     assert backport != sha_fix
-    for rel_path in rel.STAMP_PATHS:
-        (work / rel_path).write_text("2026.12.49.1\n", encoding="utf-8")
+    rel.stamp(work, "2026.12.49.1")
     message = rel.commit_message("2026.12.49.1", "2026.12.49", "")
     (work / "stamp-msg").write_text(message, encoding="utf-8")
     _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
@@ -855,3 +877,90 @@ def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
     assert reset == 0, captured.out + captured.err
     assert "reset stable" in captured.out
     assert _tip(work, "refs/heads/stable") == sha_cut
+
+
+def test_a_dependency_bump_on_stable_is_not_a_restamp(tmp_path, capsys):
+    """A dependency bump that only edits a stamp path is a fix.
+
+    The cut is main plus one unrelated commit. Stable is the base plus
+    `security: bump x to 1.1`, which edits `backend/pyproject.toml` and does
+    not change the product version. Those paths are what `stamp()` writes, and
+    the reset used to drop the bump.
+    """
+    work = _remote_repo(tmp_path)
+    _write_version_files(work, "2026.12.49")
+    _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
+    _git(work, "commit", "-m", "base .49")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_base = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert rel._move_stable(work, sha_base, dry_run=False, git_run=rel.git) == 0
+    capsys.readouterr()
+
+    (work / "unrelated").write_text("unrelated\n", encoding="utf-8")
+    _git(work, "add", "unrelated")
+    _git(work, "commit", "-m", "unrelated")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_cut = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    _git(work, "fetch", "origin", "refs/heads/stable:refs/remotes/origin/stable")
+    _git(work, "checkout", "-B", "stable", "origin/stable")
+    pyproject = work / rel.PYPROJECT
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + 'dependencies = ["x==1.1"]\n',
+        encoding="utf-8")
+    _git(work, "commit", "-am", "security: bump x to 1.1")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    bump = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    missing, unread = rel._patches_not_in_cut(work, bump, sha_cut, rel.git)
+    assert unread == "", unread
+    assert missing == [bump]
+
+    refused = rel._move_stable(work, sha_cut, dry_run=False, git_run=rel.git)
+    err = capsys.readouterr().err
+    assert refused == 1
+    assert bump[:12] in err and f"not in {sha_cut[:12]}" in err
+    assert _tip(work, "refs/heads/stable") == bump
+
+
+def test_a_stamp_message_alone_does_not_drop_a_fix(tmp_path, capsys):
+    """The patch `commit_message` does not make a commit a re-stamp.
+
+    The commit uses that message and adds a fix file. Resetting would drop
+    the fix. The message used to be enough on its own.
+    """
+    work = _remote_repo(tmp_path)
+    _write_version_files(work, "2026.12.49")
+    _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
+    _git(work, "commit", "-m", "base .49")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_base = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert rel._move_stable(work, sha_base, dry_run=False, git_run=rel.git) == 0
+    capsys.readouterr()
+
+    (work / "unrelated").write_text("unrelated\n", encoding="utf-8")
+    _git(work, "add", "unrelated")
+    _git(work, "commit", "-m", "unrelated")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_cut = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    _git(work, "fetch", "origin", "refs/heads/stable:refs/remotes/origin/stable")
+    _git(work, "checkout", "-B", "stable", "origin/stable")
+    (work / "fix").write_text("fix\n", encoding="utf-8")
+    message = rel.commit_message("2026.12.49.1", "2026.12.49", "")
+    (work / "stamp-msg").write_text(message, encoding="utf-8")
+    _git(work, "add", "fix")
+    _git(work, "commit", "-F", "stamp-msg")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    fix = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert rel._is_patch_stamp_message(message)
+
+    missing, unread = rel._patches_not_in_cut(work, fix, sha_cut, rel.git)
+    assert unread == "", unread
+    assert missing == [fix]
+
+    refused = rel._move_stable(work, sha_cut, dry_run=False, git_run=rel.git)
+    err = capsys.readouterr().err
+    assert refused == 1
+    assert fix[:12] in err and f"not in {sha_cut[:12]}" in err
+    assert _tip(work, "refs/heads/stable") == fix
