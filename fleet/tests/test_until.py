@@ -1961,38 +1961,88 @@ def test_until_waits_for_room_instead_of_spawning_into_a_full_machine(
     Not a `CapError`: memory comes back when a child exits, and ending an unattended drain
     on a passing spike throws away the rest of the backlog.
     """
+    import gbfleet.supervisor as supervisor_mod
     from gbfleet import headroom, hostos
+    from gbfleet.spawn import Reason
 
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(workspace, clusters=4, workers=3, sticky_clusters=True)
     monkeypatch.setattr(hostos, "available_memory", lambda: headroom.RESERVE)
 
-    # GRPH-1608: the live child is held until the gate has refused, not for a 1.0 s wall
-    # clock a loaded runner can spend before the loop comes round to the next spawn — at
-    # which point nothing is live, the first child is never gated, and nothing is refused.
-    # The wall clock only bounds a sabotaged run; the script's own hold (`HELD_LOOKS` in
-    # conftest) is longer than it.
+    # GRPH-1608 holds the script until the gate writes `release`. The 15s cap stayed, and
+    # it is counted from process start. `await_registration` blocks the loop, so on the red
+    # run registration took ~10s and the work before the next `watch_tick` spent the rest:
+    # both children died `wall_clock` and `gated` stayed empty (GRPH-2642). The cap is not
+    # raised. It still bounds a gate that never refuses, and it starts when that gate first
+    # sees a live child — the ordering the assertion is. `already_spent` is that red run
+    # charged up front, so an idle machine fails the same way if the cap is still counted
+    # from process start.
+    cap = 15.0
+    already_spent = cap + 1.0
     release = scripts["works_until_released"].parent / "release"
     refuse = until._room_refusal
+    gate = {"at": None, "refused_while_live": None}
+    real_spawn = supervisor_mod.spawn
+    real_watch = until.watch_tick
+
+    def spawn_already_spent(*args, **kwargs):
+        child = real_spawn(*args, **kwargs)
+        child.started_at -= already_spent
+        return child
+
+    def watch_from_the_gate(wave, children, limits, client, **kwargs):
+        saved = []
+        origin = gate["at"] if gate["at"] is not None else time.monotonic()
+        for child in children:
+            if not child.running:
+                continue
+            saved.append((child, child.started_at))
+            child.started_at = origin
+        try:
+            return real_watch(wave, children, limits, client, **kwargs)
+        finally:
+            for child, started in saved:
+                child.started_at = started
 
     def refuse_then_release(wave, room, live_n):
+        if gate["at"] is None and live_n > 0:
+            gate["at"] = time.monotonic()
         reason = refuse(wave, room, live_n)
         if reason is not None:
+            gate["refused_while_live"] = live_n
             release.write_text("", encoding="utf-8")
         return reason
 
+    monkeypatch.setattr(supervisor_mod, "spawn", spawn_already_spent)
+    monkeypatch.setattr(until, "watch_tick", watch_from_the_gate)
     monkeypatch.setattr(until, "_room_refusal", refuse_then_release)
     result = run(
         git_repo, _factory(scripts, "works_until_released"),
         planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
         state=state, workspace=workspace, poll=0.05, empty_ticks=3,
-        limits=Limits(max_workers=4, max_children=2, child_wall_clock=15.0),
+        limits=Limits(max_workers=4, max_children=2, child_wall_clock=cap),
     )
     payload = result.as_json()
-    assert payload["gated"], "a live child on a full machine must hold the next spawn"
+    assert payload["gated"], "nothing was gated: a live child on a full machine must hold the next spawn"
+    assert gate["refused_while_live"] is not None and gate["refused_while_live"] >= 1, (
+        "the refusal is an ordering: the gate must see a live child"
+    )
     assert "no room" in payload["gated"][0]
     assert payload["headroom_bytes"] == headroom.RESERVE
     assert result.reason != "config", payload
+    kids = list(result.wave.spawned)
+    assert kids and any((c.registration_latency or 0) >= 10 for c in kids), [
+        c.registration_latency for c in kids
+    ]
+    assert all(c.stopped_because != Reason.WALL_CLOCK for c in kids), [
+        (getattr(c.stopped_because, "value", c.stopped_because), c.registration_latency)
+        for c in kids
+    ]
+    assert release.exists()
+    assert (release.parent / "builder-exited").exists(), (
+        "the child must end because the gate wrote release"
+    )
+    assert not (release.parent / "hold-expired").exists()
 
 
 # ---- GRPH-847: --base for stacked slices -----------------------------------------------------
