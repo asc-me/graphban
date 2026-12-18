@@ -85,6 +85,8 @@ class Drain(Base):
         cascade="all, delete-orphan", order_by="DrainLease.granted_at")
     hosts: Mapped[list["DrainHost"]] = relationship(
         cascade="all, delete-orphan", order_by="DrainHost.host")
+    cycles: Mapped[list["DrainCycle"]] = relationship(
+        cascade="all, delete-orphan", order_by="DrainCycle.finished_at")
 
 
 class DrainScope(Base):
@@ -193,3 +195,31 @@ class DrainHost(Base):
     # empty list is a declaration that measured none. Unread is not "has gh".
     capabilities: Mapped[list | None] = mapped_column(JSON, nullable=True, default=None)
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class DrainCycle(Base):
+    """One finished drain cycle on one host (GRPH-2627).
+
+    A row is a cycle that ended, not a declaration still in progress. `stalled` is
+    always set: a missing stall is not a clean cycle, so the column is not nullable.
+    `channel` is `beta`, `stable`, or empty. Empty means the host did not say which
+    channel its box is on, and that is not Beta. Versions are the exact strings the
+    host ran (`0.18.76rc1`, `2026.12.49`); empty means that package was not reported
+    and does not match a cut.
+    """
+
+    __tablename__ = "drain_cycles"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
+                                          index=True)
+    host: Mapped[str] = mapped_column(String)
+    host_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    fleet_version: Mapped[str] = mapped_column(String, default="")
+    box_version: Mapped[str] = mapped_column(String, default="")
+    cli_version: Mapped[str] = mapped_column(String, default="")
+    stalled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    channel: Mapped[str] = mapped_column(String, default="")
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    drain: Mapped[Drain] = relationship(back_populates="cycles")

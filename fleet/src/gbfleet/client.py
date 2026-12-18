@@ -91,6 +91,8 @@ MERGER_LEASE_PATH = "/api/fleet/merger-lease"
 # GRPH-2411 (P122 "Outposts"): a host leases a cluster of its drain, and declares itself on it.
 CLUSTER_LEASE_PATH = "/api/fleet/cluster-lease"
 DRAIN_HOST_PATH = "/api/fleet/drain-host"
+#: One finished cycle: the versions it ran and whether it stalled (GRPH-2627).
+DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
@@ -104,7 +106,7 @@ BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
      UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
-     DRAIN_HOST_PATH, SUITE_ADOPT_PATH,
+     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -672,6 +674,25 @@ class Graphban:
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")
+        return got
+
+    def post_drain_cycle(self, *, agent_id: str, drain: str, host: str, stalled: bool,
+                         channel: str, fleet_version: str = "", box_version: str = "",
+                         cli_version: str = "", host_id: str | None = None,
+                         timeout: float = 10.0) -> dict:
+        """One finished cycle on this host (GRPH-2627): versions, channel, and whether it stalled.
+
+        `stalled` is sent even when false. An omitted stall would read as a clean cycle.
+        `channel` is `beta`, `stable`, or empty when the box has not been set. Raises
+        ObservationRefused when it did not land — an unread cycle is not a recorded one.
+        """
+        payload = {"agent_id": agent_id, "drain": drain, "host": host, "stalled": stalled,
+                   "channel": channel, "fleet_version": fleet_version,
+                   "box_version": box_version, "cli_version": cli_version,
+                   "host_id": host_id, "project_id": self.project_id or None}
+        got = self._post(DRAIN_CYCLE_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{DRAIN_CYCLE_PATH}: empty reply")
         return got
 
     def post_watcher_report(self, *, watcher: str, event: str, every: int,
