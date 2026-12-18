@@ -346,6 +346,31 @@ export interface OwnerCloseBody {
   url?: string;
 }
 
+/** A project-link row (GRPH-2575/2576). Null creator fields are unused identities, not "unknown". */
+export interface ProjectLink {
+  id: string;
+  from_project_id: string;
+  to_project_id: string;
+  created_by_agent_id: string | null;
+  created_by_key_id: string | null;
+  created_by_user_id: string | null;
+  created_at: string | null;
+  removed_at: string | null;
+  removed_by_agent_id: string | null;
+  removed_by_key_id: string | null;
+  removed_by_user_id: string | null;
+  rule_spec_ids: string[];
+  contract_spec_ids: string[];
+  /** `open` while filing works, or the sentence that the link is gone. */
+  filing: string;
+}
+
+/** GET /projects/{id}/links adds which end this project is. */
+export interface ProjectLinkView extends ProjectLink {
+  /** `out` when this project is the source; `in` when it is the target. */
+  direction: "out" | "in";
+}
+
 export const api = {
   async login(email: string, password: string): Promise<User> {
     const data = await request<{ access_token: string; refresh_token: string }>(
@@ -1744,6 +1769,21 @@ export const api = {
 
   updateProject: (id: string, body: Partial<Project>) =>
     request<Project>(`/projects/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  /** Links this project is an end of, removed rows included (GRPH-2658). */
+  projectLinks: (id: string) =>
+    request<{ results: ProjectLinkView[] }>(`/projects/${encodeURIComponent(id)}/links`),
+  /** Outgoing link. 403 detail names a missing write membership on the target. */
+  createProjectLink: (id: string, toProjectId: string) =>
+    request<ProjectLink>(`/projects/${encodeURIComponent(id)}/links`, {
+      method: "POST",
+      body: JSON.stringify({ to_project_id: toProjectId }),
+    }),
+  /** Either end may remove. Items already filed in the target stay. */
+  removeProjectLink: (id: string, linkId: string) =>
+    request<ProjectLink>(
+      `/projects/${encodeURIComponent(id)}/links/${encodeURIComponent(linkId)}`,
+      { method: "DELETE" },
+    ),
   setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean }) =>
     request<Project>(`/projects/${id}/publish-to-org`, { method: "PUT", body: JSON.stringify(body) }),
   /** GRPH-2406: new approvals start opted in to the standing watcher. Owner or admin; changes no existing PRD. */
