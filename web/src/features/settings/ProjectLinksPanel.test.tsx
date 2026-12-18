@@ -1,0 +1,201 @@
+/** Settings → Project → Linked projects (GRPH-2658). Rendered through SettingsView, so a
+ * panel that exists but is never mounted does not pass. */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import { ProjectProvider } from "@/features/ProjectContext";
+import { SettingsView } from "@/features/settings/SettingsView";
+import type { ProjectLinkView } from "@/lib/api";
+import { settingsPath } from "@/lib/routes";
+import type { Project } from "@/lib/types";
+
+const base: Project = {
+  id: "core", tag: "CORE", name: "Core", accent: "#c6f24e",
+  visibility: "private", description: "", share_global_memory: false, auto_extract: true,
+  mcp_enabled: true, embed_model: "", memory_auto_reject: true, memory_write_mode: "review",
+  memory_llm_judge: false, agent_adjudication: false, allow_self_review: false,
+  credential_id: null, model_override: "",
+};
+
+const projects: Project[] = [
+  base,
+  { ...base, id: "other", tag: "OTHR", name: "Other" },
+  { ...base, id: "ledger", tag: "LEDG", name: "Ledger" },
+  { ...base, id: "old", tag: "OLD", name: "Old" },
+  { ...base, id: "ro", tag: "RO", name: "Read only" },
+];
+
+const memberships = [
+  { project_id: "core", project_name: "Core", accent: "#c6f24e", role: "owner", access: "write" },
+  { project_id: "other", project_name: "Other", accent: "#c6f24e", role: "admin", access: "write" },
+  { project_id: "ro", project_name: "Read only", accent: "#c6f24e", role: "member", access: "read" },
+];
+
+function row(over: Partial<ProjectLinkView> & Pick<ProjectLinkView, "id" | "direction">): ProjectLinkView {
+  return {
+    from_project_id: "core",
+    to_project_id: "other",
+    created_by_agent_id: null,
+    created_by_key_id: null,
+    created_by_user_id: null,
+    created_at: "2026-12-01T12:00:00+00:00",
+    removed_at: null,
+    removed_by_agent_id: null,
+    removed_by_key_id: null,
+    removed_by_user_id: null,
+    rule_spec_ids: [],
+    contract_spec_ids: [],
+    filing: "open",
+    ...over,
+  };
+}
+
+const outgoing = row({
+  id: "pjl_out", direction: "out", to_project_id: "other",
+  created_by_user_id: "user_ada", created_at: "2026-12-01T12:00:00+00:00",
+});
+const incoming = row({
+  id: "pjl_in", direction: "in", from_project_id: "ledger", to_project_id: "core",
+  created_by_agent_id: "GRPH-A1", created_at: "2026-11-02T09:00:00+00:00",
+});
+const removed = row({
+  id: "pjl_gone", direction: "out", to_project_id: "old",
+  created_by_key_id: "key_1", created_at: "2026-10-03T09:00:00+00:00",
+  removed_at: "2026-12-10T08:00:00+00:00",
+  filing: "the link from core to old is gone",
+});
+
+const projectLinks = vi.fn(async () => ({ results: [outgoing, incoming, removed] }));
+const createProjectLink = vi.fn(async (_id: string, _to: string) => outgoing);
+const removeProjectLink = vi.fn(async (_id: string, _linkId: string) => removed);
+const myMemberships = vi.fn(async () => memberships);
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => projects),
+    projectsIncludingArchived: vi.fn(async () => projects),
+    myMemberships: () => myMemberships(),
+    projectLinks: () => projectLinks(),
+    createProjectLink: (id: string, to: string) => createProjectLink(id, to),
+    removeProjectLink: (id: string, linkId: string) => removeProjectLink(id, linkId),
+    config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
+    syncStatus: vi.fn(async () => ({ linked: false, url: "", projects: [] })),
+    platform: vi.fn(async () => null),
+    members: vi.fn(async () => []),
+  },
+}));
+
+function renderSettings() {
+  localStorage.setItem("gb_last_project_tag", "CORE");
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[settingsPath("project")]}>
+        <ProjectProvider>
+          <Routes>
+            <Route path="/settings/*" element={<SettingsView />} />
+          </Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  projectLinks.mockReset();
+  projectLinks.mockResolvedValue({ results: [outgoing, incoming, removed] });
+  createProjectLink.mockReset();
+  createProjectLink.mockResolvedValue(outgoing);
+  removeProjectLink.mockReset();
+  removeProjectLink.mockResolvedValue(removed);
+  myMemberships.mockReset();
+  myMemberships.mockResolvedValue(memberships);
+});
+
+afterEach(() => cleanup());
+
+it("lists an outgoing, an incoming and a removed link on project settings", async () => {
+  renderSettings();
+  expect(await screen.findByText(
+    "An outgoing link lets this project's agents read the other project, file items there, and add a dependency from their own item.",
+  )).toBeInTheDocument();
+
+  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  expect(within(out).getByText("outgoing")).toBeInTheDocument();
+  expect(within(out).getByText("Other (OTHR)")).toBeInTheDocument();
+  expect(within(out).getByText("Created by user user_ada")).toBeInTheDocument();
+  expect(within(out).getByText("2026-12-01")).toBeInTheDocument();
+  expect(within(out).getByText("live")).toBeInTheDocument();
+
+  const inc = screen.getByRole("listitem", { name: "incoming Ledger (LEDG)" });
+  expect(within(inc).getByText("incoming")).toBeInTheDocument();
+  expect(within(inc).getByText("Ledger (LEDG)")).toBeInTheDocument();
+  expect(within(inc).getByText("Created by agent GRPH-A1")).toBeInTheDocument();
+  expect(within(inc).getByText("2026-11-02")).toBeInTheDocument();
+  expect(within(inc).getByText("live")).toBeInTheDocument();
+  expect(within(inc).getByRole("button", { name: "Remove incoming link" })).toBeInTheDocument();
+
+  const gone = screen.getByRole("listitem", { name: "outgoing Old (OLD)" });
+  expect(within(gone).getByText("Old (OLD)")).toBeInTheDocument();
+  expect(within(gone).getByText("Created by key key_1")).toBeInTheDocument();
+  expect(within(gone).getByText("2026-10-03")).toBeInTheDocument();
+  expect(within(gone).getByText("removed 2026-12-10")).toBeInTheDocument();
+  expect(within(gone).queryByRole("button", { name: /Remove/ })).toBeNull();
+});
+
+it("adds an outgoing link to a project this person can write, and shows a refusal", async () => {
+  renderSettings();
+  const select = await screen.findByLabelText("Project to link");
+  expect(within(select).getByRole("option", { name: "Other (OTHR)" })).toBeInTheDocument();
+  expect(within(select).queryByRole("option", { name: "Read only (RO)" })).toBeNull();
+  expect(within(select).queryByRole("option", { name: "Core (CORE)" })).toBeNull();
+
+  const user = userEvent.setup();
+  await user.selectOptions(select, "other");
+  await user.click(screen.getByRole("button", { name: "Add outgoing link" }));
+  expect(createProjectLink).toHaveBeenCalledWith("core", "other");
+
+  createProjectLink.mockRejectedValue(new Error(JSON.stringify({
+    detail: "missing membership: write on project secret",
+    rule_id: "project_links.write",
+  })));
+  await user.click(screen.getByRole("button", { name: "Add outgoing link" }));
+  expect(await screen.findByText("missing membership: write on project secret")).toBeInTheDocument();
+});
+
+it("asks before removing a link, then calls delete", async () => {
+  renderSettings();
+  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  const user = userEvent.setup();
+  await user.click(within(out).getByRole("button", { name: "Remove outgoing link" }));
+  expect(screen.getByText(/New filing through it will stop/)).toBeInTheDocument();
+  expect(screen.getByText(/Items already filed stay/)).toBeInTheDocument();
+  expect(removeProjectLink).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Confirm remove" }));
+  expect(removeProjectLink).toHaveBeenCalledWith("core", "pjl_out");
+});
+
+it("does not read a failed links load as no links", async () => {
+  projectLinks.mockRejectedValue(new Error(JSON.stringify({ detail: "links unavailable" })));
+  renderSettings();
+  expect(await screen.findByText("links unavailable")).toBeInTheDocument();
+  expect(screen.queryByText("This project has no links.")).toBeNull();
+});
+
+it("does not read a links reply with no results list as no links", async () => {
+  projectLinks.mockResolvedValue({} as { results: ProjectLinkView[] });
+  renderSettings();
+  expect(await screen.findByText("The links reply did not say whether any links exist.")).toBeInTheDocument();
+  expect(screen.queryByText("This project has no links.")).toBeNull();
+});
+
+it("does not say there is nothing to link when memberships failed", async () => {
+  myMemberships.mockRejectedValue(new Error(JSON.stringify({ detail: "memberships unavailable" })));
+  renderSettings();
+  expect(await screen.findByText("memberships unavailable")).toBeInTheDocument();
+  expect(screen.queryByText("You have write access on no other project.")).toBeNull();
+});
