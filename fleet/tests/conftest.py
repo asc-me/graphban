@@ -859,3 +859,18 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
     )
 
     return {"python": Path(sys.executable), **made}
+
+
+@pytest.fixture(autouse=True)
+def _quiet_github_budget(monkeypatch):
+    """No test asks `gh api rate_limit`, and no auth or listing cache leaks across tests.
+
+    An unread snapshot is None. A cycle that did not read the limit must not log a
+    spend of zero (GRPH-2635).
+    """
+    from gbfleet import github_budget
+
+    github_budget.reset()
+    monkeypatch.setattr(github_budget, "snapshot", lambda _repo: None)
+    yield
+    github_budget.reset()
