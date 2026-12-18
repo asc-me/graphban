@@ -12,7 +12,17 @@ git tag fleet-v0.3.1    && git push origin fleet-v0.3.1     # same commit: publi
 ```
 
 A Beta cut is the tag `cli-vX.Y.ZrcN` or `fleet-vX.Y.ZrcN`, and pyproject carries that
-rc version. The workflow publishes it. `check-major-bump` accepts the rc tag. The rc
+rc version. Bump to the rc with the script, never by hand (GRPH-2663):
+
+```bash
+python3 scripts/graphban_release.py fleet-bump 0.3.1rc1   # fleet: pyproject, uv.lock, gbagent row, RELEASED_WITH
+python3 scripts/graphban_release.py cli-bump 0.2.0rc1     # cli: cli/pyproject.toml and cli/uv.lock
+```
+
+Merge that change, then push the rc tag. An rc sorts before its final, so `fleet-bump
+0.3.1rc1` is refused once the tree says `0.3.1`, and a later `rc2` or the final is accepted.
+Do not tag the final first to let `beta-pypi` upload `rc1`: that spends the final tag's name,
+and the release can never be promoted. The workflow publishes the rc tag. `check-major-bump` accepts the rc tag. The rc
 and the final of the same `X.Y.Z` are not a major bump: the notes were required when
 the rc was tagged, and the promotion is not compared with the older line again.
 
@@ -28,13 +38,14 @@ before that rewrite.
 
 `.github/workflows/release-cli.yml` and `release-fleet.yml` each build one package, **refuse
 when the tag and the pyproject version disagree**, run `twine check`, and upload through PyPI
-trusted publishing. Bump the version in `cli/pyproject.toml` or `fleet/pyproject.toml` first —
-the tag does not set it, it asserts it.
+trusted publishing. Bump the version first — `cli-bump` for `cli/pyproject.toml` and
+`cli/uv.lock`, `fleet-bump` for fleet — the tag does not set it, it asserts it.
 
 **For fleet, bump with the script, not by hand** (GRPH-2526):
 
 ```bash
-python3 scripts/graphban_release.py fleet-bump 0.3.1
+python3 scripts/graphban_release.py fleet-bump 0.3.1rc1   # a Beta cut
+python3 scripts/graphban_release.py fleet-bump 0.3.1      # a final with no Beta
 ```
 
 One change writes `fleet/pyproject.toml`, `fleet/uv.lock`, gbagent's row in

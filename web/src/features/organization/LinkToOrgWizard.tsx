@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { cloudTagText } from "@/components/shell/CloudTag";
+import { backfillProgress, cloudTagText, sentText, SyncProgressBar, waitingText } from "@/components/shell/CloudTag";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { noteGitopsUnlinked } from "@/features/settings/GitopsPanel";
@@ -717,6 +717,41 @@ export function LinkToOrgWizard({
   const toPush = status.projects.filter((p) => rowOf(p.project_id).level !== "local");
   const nothingToPush = toPush.length === 0;
   const refused = pushes?.filter((p) => p.status === "refused").length ?? 0;
+
+  // ④ live progress (GRPH-2659): read each chosen sync project's first sync every few seconds
+  // until all of them are done. A failed read is "unknown" for every row — never 0%.
+  const [pushRead, setPushRead] = React.useState<Record<string, LocalSyncProject> | "unknown" | null>(null);
+  const pushSyncIds = step === 4
+    ? toPush.filter((p) => rowOf(p.project_id).level === "sync").map((p) => p.project_id)
+    : [];
+  const pushSyncKey = pushSyncIds.join(",");
+  const allSent = pushSyncIds.length > 0 && pushRead !== null && pushRead !== "unknown"
+    && pushSyncIds.every((id) => backfillProgress(pushRead[id])?.state === "done");
+  React.useEffect(() => {
+    if (step !== 4 || !pushSyncKey || allSent) return;
+    let gone = false;
+    const read = async () => {
+      try {
+        const r = await api.syncCloudProjects();
+        if (gone) return;
+        if (!r.local) {
+          setPushRead("unknown");
+          return;
+        }
+        const byId: Record<string, LocalSyncProject> = {};
+        for (const l of r.local) byId[l.project_id] = l;
+        setPushRead(byId);
+      } catch {
+        if (!gone) setPushRead("unknown");
+      }
+    };
+    void read();
+    const timer = window.setInterval(() => void read(), pollMs);
+    return () => {
+      gone = true;
+      window.clearInterval(timer);
+    };
+  }, [step, pushSyncKey, allSent, pollMs]);
   const consoleUrl = envUrl || url.trim() || status.cloud_url || CONSOLE_URL;
   const orgLabel = org || status.org || "the org";
   const local = status.projects.length - syncedCount - digestsCount;
@@ -1287,8 +1322,32 @@ export function LinkToOrgWizard({
             const r = pushing ? undefined : pushes?.find((x) => x.project_id === p.project_id);
             const chosen = rowOf(p.project_id);
             const tag = nameOf(chosen.target || p.cloud_project_id || "", p);
+            const isSync = chosen.level === "sync";
+            const read = !isSync || pushRead === null ? undefined : pushRead === "unknown" ? "unknown" : pushRead[p.project_id];
+            const fill = read && read !== "unknown" ? backfillProgress(read) : null;
+            const waiting = !!fill && fill.parked > 0 && fill.state !== "done" && fill.state !== "refused";
+            let progress: React.ReactNode = null;
+            if (isSync && pushRead !== null) {
+              if (!fill) {
+                progress = <span className="text-small text-faint" data-push-progress="unknown">Sync status unknown</span>;
+              } else if (fill.state === "done") {
+                progress = <span className="text-small text-st-done" data-push-progress="done">First sync done · {sentText(fill)}</span>;
+              } else if (fill.state === "refused") {
+                progress = <span className="text-small text-st-blocked" data-push-progress="refused">The box could not read this project&apos;s sync</span>;
+              } else {
+                progress = (
+                  <span className="flex flex-col gap-1" data-push-progress={waiting ? "parked" : "running"}>
+                    <SyncProgressBar fraction={fill.fraction} parked={waiting} label={`${p.name} sent`} />
+                    <span className={cn("text-small", waiting ? "text-st-review" : "text-fg-2")}>
+                      {sentText(fill)}{waiting ? ` · ${waitingText(fill)}` : ""}
+                    </span>
+                  </span>
+                );
+              }
+            }
             return (
-              <div key={p.project_id} data-push-row className="flex items-baseline gap-3 text-body">
+              <div key={p.project_id} data-push-row className="space-y-1">
+              <div className="flex items-baseline gap-3 text-body">
                 <span className="w-32 truncate">{p.name}</span>
                 {pushing && <span className="font-mono text-[10px] uppercase text-muted">◌ PUSHING…</span>}
                 {!pushing && !r && <span className="text-faint">☁ {tag}</span>}
@@ -1308,8 +1367,17 @@ export function LinkToOrgWizard({
                   <span className="text-faint">? UNKNOWN — {unreachableText(consoleUrl, r.reason)}</span>
                 )}
               </div>
+              {progress && <div className="pl-[8.75rem]">{progress}</div>}
+              </div>
             );
           })}
+          {allSent && (
+            <p role="status" className="text-body text-st-done" data-testid="push-all-sent">
+              {pushSyncIds.length === 1
+                ? "The chosen project is synced."
+                : `All ${pushSyncIds.length} chosen projects are synced.`}
+            </p>
+          )}
           {seatRemoved && (
             <p className="text-small text-faint">
               Anyone with a seat in {orgLabel} can sign this box in. Your project choices are kept

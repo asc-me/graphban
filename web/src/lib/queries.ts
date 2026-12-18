@@ -1325,9 +1325,23 @@ export function useSyncOrg(enabled: boolean) {
 
 /** Box project-sync read (`GET /api/sync/projects`). Instance-wide, like the link.
  *  A missing `local` is "this body was not that read", not "there are no projects". */
-export function useSyncLocal() {
-  return useQuery({ queryKey: ["sync-local"], queryFn: () => api.syncCloudProjects(), retry: false });
+export function useSyncLocal(enabled = true) {
+  return useQuery({
+    queryKey: ["sync-local"],
+    queryFn: () => api.syncCloudProjects(),
+    retry: false,
+    enabled,
+    // GRPH-2659: re-read every few seconds while a first sync is still sending, so the
+    // progress shown moves; otherwise the read is on demand.
+    refetchInterval: (query) =>
+      query.state.data?.local?.some((l) => l.sync_level === "sync" && l.backfill?.state === "running")
+        ? SYNC_PROGRESS_POLL_MS
+        : false,
+  });
 }
+
+/** How often a running first sync's progress is re-read. */
+export const SYNC_PROGRESS_POLL_MS = 4000;
 
 /** Live flush budget. Instance-wide. An error is not a budget of zero. */
 export function useSyncBudget(enabled = true) {
