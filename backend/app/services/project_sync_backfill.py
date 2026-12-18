@@ -14,12 +14,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Project, SyncManifest, SyncOutbox, SyncProject
 from app.services.project_sync_client import register_project
 from app.services.project_sync_outbox import CHANGE_NEW, SYNC_LEVEL_SYNC, capture
-from app.services.project_sync_payload import backfill as list_entities
+from app.services.project_sync_payload import backfill as list_entities, entity_hashes
 
 #: A parked row whose reason is one of these was refused as an entity. Anything
 #: else that parks the remainder (``contract``, ``not_home``) refused the call.
@@ -74,17 +75,26 @@ def backfill_status(db: Session, project_id: str) -> dict:
     ``refused`` with ``total`` 0: the same numbers on a project that exists and
     has nothing to send are ``done``, and the state is what keeps the two apart.
     """
-    records = list_entities(db, project_id)
+    records = entity_hashes(db, project_id)
     if records is None:
         return {"total": 0, "confirmed": 0, "parked": 0, "state": "refused"}
+    # Two statements for the whole project, not two per entity.
+    manifests = {
+        (row.entity_type, row.entity_id): row for row in db.scalars(
+            select(SyncManifest).where(SyncManifest.project_id == project_id)).all()
+    }
+    outbox = {
+        (row.entity_type, row.entity_id): row for row in db.scalars(
+            select(SyncOutbox).where(SyncOutbox.project_id == project_id)).all()
+    }
     confirmed = parked = pending = 0
     reasons: list[str] = []
-    for record in records:
-        manifest = db.get(SyncManifest, _key(project_id, record))
-        if _confirmed(manifest, record):
+    for type_, entity_id, digest in records:
+        manifest = manifests.get((type_, entity_id))
+        if manifest is not None and bool(manifest.hash) and manifest.hash == digest:
             confirmed += 1
             continue
-        reason = _parked_reason(db.get(SyncOutbox, _key(project_id, record)))
+        reason = _parked_reason(outbox.get((type_, entity_id)))
         if reason:
             parked += 1
             reasons.append(reason)

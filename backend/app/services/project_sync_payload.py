@@ -155,6 +155,127 @@ def backfill_bytes(db: Session, project_id: str) -> bytes | None:
     return canonical(rows).encode("utf-8")
 
 
+def entity_hashes(db: Session, project_id: str) -> list[tuple[str, str, str]] | None:
+    """``(type, id, hash)`` for every syncable entity, in ``backfill``'s order.
+
+    The hash is the exact ``content_hash`` of the body ``backfill`` would build; only the
+    reads differ. Links, status history, holders, link endpoints and actors are fetched
+    once for the project, so the query count of items, comments and waits does not grow
+    with their number. It carries no body and no version: the status read needs neither.
+    A PRD's body is still built per PRD (coverage and grill state are PRD-wide rollups).
+    None means the project does not exist, as in ``backfill``.
+    """
+    if db.get(Project, project_id) is None:
+        return None
+    items = _items(db, project_id)
+    prds = _prds(db, project_id)
+    comments = _comments(db, project_id)
+    bulk = _Bulk(db, project_id, items, prds, comments)
+    out: list[tuple[str, str, str]] = []
+    for item in items:
+        out.append(("item", item.key, content_hash(_body(db, "item", item, bulk))))
+    for prd in prds:
+        out.append(("prd", prd.key, content_hash(_body(db, "prd", prd))))
+    for comment in comments:
+        out.append(("comment", comment.id, content_hash(_body(db, "comment", comment, bulk))))
+    for item in items:
+        if _is_wait(item):
+            out.append(("wait", item.key, content_hash(_body(db, "wait", item))))
+    return out
+
+
+_CHUNK = 500
+
+
+def _chunks(values) -> list[list]:
+    values = sorted(values)
+    return [values[i:i + _CHUNK] for i in range(0, len(values), _CHUNK)]
+
+
+class _Bulk:
+    """What one project's item and comment bodies read, fetched ahead in a fixed number of
+    statements. Every lookup a body does goes to a dict here instead of a query. Loading a
+    row also puts it in the session's identity map, so the model's own ``key``-style
+    lookups (``prd_key``, ``line_key``, ``project``) find it without a statement."""
+
+    def __init__(self, db: Session, project_id: str, items: list[Item], prds: list[Prd],
+                 comments: list[RequestComment]) -> None:
+        from app.models import Agent, ApiKey, Line, Link
+
+        self.links: dict[str, list] = {}
+        endpoints: set[str] = set()
+        ids = [item.id for item in items]
+        seen: set[int] = set()
+        for chunk in _chunks(ids):
+            for link in db.scalars(select(Link).where(
+                    Link.a.in_(chunk) | Link.b.in_(chunk)).order_by(Link.id)).all():
+                if link.id in seen:
+                    continue
+                seen.add(link.id)
+                endpoints.update((link.a, link.b))
+                for end in {link.a, link.b}:
+                    self.links.setdefault(end, []).append(link)
+        for rows in self.links.values():
+            rows.sort(key=lambda row: row.id)
+        self._refs: dict[str, str] = {item.id: item.key for item in items}
+        missing = endpoints - set(self._refs)
+        for chunk in _chunks(missing):
+            for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
+                self._refs[row.id] = row.key
+        missing = endpoints - set(self._refs)
+        for chunk in _chunks(missing):
+            for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
+                self._refs[row.id] = row.key
+        # Item before request, as ``render_ref`` tries them; an unknown id stands for itself.
+
+        self.events: dict[str, list] = {}
+        for row in db.scalars(select(Event).where(
+                Event.target_type == "item", Event.project_id == project_id,
+        ).order_by(Event.id)).all():
+            self.events.setdefault(row.target_id, []).append(row)
+
+        # The identity map answers ``prd_key`` and ``line_key`` from here on.
+        for chunk in _chunks({i.line_id for i in items if i.line_id}):
+            db.scalars(select(Line).where(Line.id.in_(chunk))).all()
+        for chunk in _chunks({i.prd_id for i in items if i.prd_id} - {p.id for p in prds}):
+            db.scalars(select(Prd).where(Prd.id.in_(chunk))).all()
+
+        self.holders_on = holders_allowed(db, project_id)
+        self.people: dict[str, User] = {}
+        self.agents: dict[str, object] = {}
+        self.api_keys: dict[str, object] = {}
+        self.users: dict[str, User] = {}
+        self._handles: dict[str, str] = {}
+        self._project_id = project_id
+        user_ids = {row.actor_id for rows in self.events.values() for row in rows if row.actor_id}
+        user_ids.update(c.author_user_id for c in comments if c.author_user_id)
+        if self.holders_on:
+            self.people = _assignable_by_handle(db, project_id)
+            user_ids.update(user.id for user in self.people.values())
+            holder_ids = {i.claimed_by.strip() for i in items if (i.claimed_by or "").strip()}
+            for chunk in _chunks(holder_ids):
+                for agent in db.scalars(select(Agent).where(Agent.id.in_(chunk))).all():
+                    self.agents[agent.id] = agent
+            key_ids = {a.api_key_id for a in self.agents.values() if a.api_key_id}
+            for chunk in _chunks(key_ids):
+                for key in db.scalars(select(ApiKey).where(ApiKey.id.in_(chunk))).all():
+                    self.api_keys[key.id] = key
+            user_ids.update(k.user_id for k in self.api_keys.values() if k.user_id)
+        for chunk in _chunks(user_ids):
+            for user in db.scalars(select(User).where(User.id.in_(chunk))).all():
+                self.users[user.id] = user
+
+    def render_ref(self, stored_id: str) -> str:
+        return self._refs.get(stored_id, stored_id)
+
+    def handle(self, db: Session, user: User) -> str:
+        from app.services import handles
+
+        if user.id not in self._handles:
+            self._handles[user.id] = handles.project_handle(db, user, self._project_id) or ""
+        return self._handles[user.id]
+
+
 def allow(source: dict, type: str) -> dict:
     """The allow-listed keys only, each one required.
 
@@ -182,17 +303,17 @@ def _record(db: Session, type: str, row) -> dict:
     }
 
 
-def _body(db: Session, type: str, row) -> dict:
+def _body(db: Session, type: str, row, bulk: "_Bulk | None" = None) -> dict:
     if type == "item":
-        return _item_body(db, row)
+        return _item_body(db, row, bulk)
     if type == "prd":
         return _prd_body(db, row)
     if type == "comment":
-        return _comment_body(db, row)
+        return _comment_body(db, row, bulk)
     return _wait_body(db, row)
 
 
-def _item_body(db: Session, item: Item) -> dict:
+def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
     # Built from the item read, then cut to the allow-list. Returning
     # ``item_dict`` itself puts assignee and claimed_by on the wire; the leak
     # test is the check that this cut happened.
@@ -203,18 +324,18 @@ def _item_body(db: Session, item: Item) -> dict:
         "acceptance": _acceptance(item),
         "evidence": list(rendered.get("evidence") or []),
         "blocker": item.blocker or "",
-        "links": _links(db, item),
+        "links": _links(db, item, bulk),
         "tags": list(rendered.get("tags") or []),
         "touchpoints": list(rendered.get("touchpoints") or []),
         "status": rendered["status"],
         "kind": rendered.get("kind") or "",
         "prd_id": rendered.get("prd_id"),
         "line_id": rendered.get("line_id"),
-        "status_history": _status_history(db, item),
+        "status_history": _status_history(db, item, bulk),
     }
     body = allow(source, "item")
-    if holders_allowed(db, item.project_id):
-        body.update(holders(db, item))
+    if bulk.holders_on if bulk is not None else holders_allowed(db, item.project_id):
+        body.update(holders(db, item, bulk))
     return body
 
 
@@ -228,14 +349,17 @@ def holders_allowed(db: Session, project_id: str | None) -> bool:
     return project_sync_lifecycle.holders_on(db.get(SyncProject, project_id))
 
 
-def _person(db: Session, user: User, project_id: str | None) -> dict:
+def _person(db: Session, user: User, project_id: str | None,
+            bulk: "_Bulk | None" = None) -> dict:
     """``{id, name}`` exactly as ``push_assignable_people`` names the person. A name that is
     itself an address is not a name: the project handle (or the id) stands in."""
     from app.services import handles
 
     name = (user.name or "").strip()
     if not name or _looks_email(name):
-        name = (handles.project_handle(db, user, project_id) or "").strip() or user.id
+        handle = (bulk.handle(db, user) if bulk is not None
+                  else handles.project_handle(db, user, project_id))
+        name = (handle or "").strip() or user.id
     return {"id": user.id, "name": name}
 
 
@@ -252,7 +376,7 @@ def _assignable_by_handle(db: Session, project_id: str) -> dict[str, User]:
     return out
 
 
-def holders(db: Session, item: Item) -> dict:
+def holders(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
     """``assignee`` and ``held_by`` for one item, each only when there is one to name.
 
     ``assignee`` is a person this project lists as assignable; an assignee that is an agent,
@@ -262,24 +386,28 @@ def holders(db: Session, item: Item) -> dict:
     """
     from app.models import Agent, ApiKey
 
-    people = _assignable_by_handle(db, item.project_id)
+    people = bulk.people if bulk is not None else _assignable_by_handle(db, item.project_id)
     out: dict = {}
     assignee = people.get((item.assignee or "").strip())
     if assignee is not None:
-        out["assignee"] = _person(db, assignee, item.project_id)
+        out["assignee"] = _person(db, assignee, item.project_id, bulk)
     holder = (item.claimed_by or "").strip()
     if not holder:
         return out
-    agent = db.get(Agent, holder)
+    agent = bulk.agents.get(holder) if bulk is not None else db.get(Agent, holder)
     if agent is not None:
         label = (agent.label or "").strip()
         if not label or _looks_email(label) or holder in label:
             label = "agent"
         held: dict = {"kind": "agent", "label": label}
-        key = db.get(ApiKey, agent.api_key_id) if agent.api_key_id else None
-        owner = db.get(User, key.user_id) if key is not None and key.user_id else None
+        if bulk is not None:
+            key = bulk.api_keys.get(agent.api_key_id) if agent.api_key_id else None
+            owner = bulk.users.get(key.user_id) if key is not None and key.user_id else None
+        else:
+            key = db.get(ApiKey, agent.api_key_id) if agent.api_key_id else None
+            owner = db.get(User, key.user_id) if key is not None and key.user_id else None
         if owner is not None:
-            held["owner"] = _person(db, owner, item.project_id)
+            held["owner"] = _person(db, owner, item.project_id, bulk)
         vendor = (agent.capabilities or {}).get("vendor") if isinstance(
             agent.capabilities, dict) else None
         if isinstance(vendor, str) and vendor.strip():
@@ -288,7 +416,8 @@ def holders(db: Session, item: Item) -> dict:
         return out
     person = people.get(holder)
     if person is not None:
-        out["held_by"] = {"kind": "person", "label": _person(db, person, item.project_id)["name"]}
+        out["held_by"] = {"kind": "person",
+                          "label": _person(db, person, item.project_id, bulk)["name"]}
     else:
         # A lease under a name this box cannot place (a key name, a removed agent). The
         # string itself may be a seat or key id, so only the fact of the hold goes out.
@@ -313,13 +442,14 @@ def _prd_body(db: Session, prd: Prd) -> dict:
     return allow(source, "prd")
 
 
-def _comment_body(db: Session, comment: RequestComment) -> dict:
+def _comment_body(db: Session, comment: RequestComment,
+                  bulk: "_Bulk | None" = None) -> dict:
     source = {
         "text": comment.body or "",
         "answer": "",
         "timestamps": {"created_at": _iso(comment.created_at)},
         "actor": _display_actor(
-            db, actor_id=comment.author_user_id or "", actor_label="",
+            db, actor_id=comment.author_user_id or "", actor_label="", bulk=bulk,
         ) or (comment.author_kind or ""),
     }
     return allow(source, "comment")
@@ -348,20 +478,25 @@ def _acceptance(item: Item) -> list[str]:
     return extract_acceptance_clauses(item.description or "")
 
 
-def _links(db: Session, item: Item) -> list[dict]:
+def _links(db: Session, item: Item, bulk: "_Bulk | None" = None) -> list[dict]:
     from app.models import Link
 
-    rows = db.scalars(select(Link).where(
-        (Link.a == item.id) | (Link.b == item.id)).order_by(Link.id)).all()
+    if bulk is not None:
+        rows = bulk.links.get(item.id, [])
+    else:
+        rows = db.scalars(select(Link).where(
+            (Link.a == item.id) | (Link.b == item.id)).order_by(Link.id)).all()
+    ref = bulk.render_ref if bulk is not None else (
+        lambda stored: items_svc.render_ref(db, stored))
     return [{
         "type": link.type,
-        "a": items_svc.render_ref(db, link.a),
-        "b": items_svc.render_ref(db, link.b),
+        "a": ref(link.a),
+        "b": ref(link.b),
         "reason": link.reason or "",
     } for link in rows]
 
 
-def _status_history(db: Session, item: Item) -> list[dict]:
+def _status_history(db: Session, item: Item, bulk: "_Bulk | None" = None) -> list[dict]:
     """Status transitions from the audit log, as label, time and status.
 
     The event's ``meta`` is not copied. It carries evidence and the actor's
@@ -369,10 +504,13 @@ def _status_history(db: Session, item: Item) -> list[dict]:
     a status change.
     """
     ids = [item.id] if item.key == item.id else [item.id, item.key]
-    rows = db.scalars(select(Event).where(
-        Event.target_type == "item",
-        Event.target_id.in_(ids),
-    ).order_by(Event.id)).all()
+    if bulk is not None:
+        rows = sorted((e for i in ids for e in bulk.events.get(i, [])), key=lambda e: e.id)
+    else:
+        rows = db.scalars(select(Event).where(
+            Event.target_type == "item",
+            Event.target_id.in_(ids),
+        ).order_by(Event.id)).all()
     out = []
     for row in rows:
         meta = row.meta or {}
@@ -384,6 +522,7 @@ def _status_history(db: Session, item: Item) -> list[dict]:
             "status": status,
             "actor": _display_actor(
                 db, actor_id=row.actor_id or "", actor_label=row.actor_label or "",
+                bulk=bulk,
             ),
         })
     return out
@@ -425,14 +564,18 @@ def _looks_email(value: str) -> bool:
     return bool(local) and "." in domain and " " not in value
 
 
-def _display_actor(db: Session, *, actor_id: str = "", actor_label: str = "") -> str:
+def _display_actor(db: Session, *, actor_id: str = "", actor_label: str = "",
+                   bulk: "_Bulk | None" = None) -> str:
     """A display label, never a box user id.
 
     ``SyncLink`` has the engineer's ``linked_email`` and no org member list.
     Until that list is stored, an email is not a label: a known user is named
     by handle, and a label that is itself an address is dropped.
     """
-    user = db.get(User, actor_id) if actor_id else None
+    if not actor_id:
+        user = None
+    else:
+        user = bulk.users.get(actor_id) if bulk is not None else db.get(User, actor_id)
     if user is not None:
         return (user.handle or user.name or "").strip()
     label = (actor_label or "").strip()
