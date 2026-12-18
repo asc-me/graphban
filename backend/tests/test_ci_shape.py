@@ -520,6 +520,49 @@ def test_no_ci_step_pushes():
     assert pushing == [], pushing
 
 
+def _trigger(path: Path) -> dict:
+    # PyYAML reads GitHub's `on:` as the boolean true.
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return loaded[True]
+
+
+def _covers_stable(event) -> bool:
+    """An unfiltered event runs for every base, including stable. A branch list has to
+    name stable itself — listing only main is the edit that would drop it."""
+    if event is None:
+        return True
+    if isinstance(event, dict):
+        branches = event.get("branches")
+        if not branches:
+            return True
+        return "stable" in branches and "main" in branches
+    return False
+
+
+def test_a_pull_request_into_stable_runs_the_same_ci_as_main():
+    """GRPH-2621. A PR into `stable`, and a push that lands on it, run this workflow.
+
+    `pull_request` stays unfiltered so a stacked PR still runs. The guard is the
+    narrowing: `branches: [main]` would drop `stable`, and that has to fail here.
+    """
+    on = _trigger(WORKFLOW)
+    assert "main" in on["push"]["branches"]
+    assert "stable" in on["push"]["branches"]
+    assert _covers_stable(on["pull_request"])
+    # The jobs are one workflow. A PR into stable does not get a second, smaller one.
+    assert "ci" in _workflow()["jobs"]
+
+
+def test_a_push_to_stable_warns_pull_requests_that_target_it():
+    """The freshness warning keys off the branch that moved. `stable` has to be in that
+    push list or a PR into it goes quiet when stable moves, which is the warning main gets."""
+    path = REPO / ".github" / "workflows" / "stale-base.yml"
+    on = _trigger(path)
+    assert "main" in on["push"]["branches"]
+    assert "stable" in on["push"]["branches"]
+    assert _covers_stable(on["pull_request"])
+
+
 def test_a_windows_fleet_leg_that_dies_without_a_summary_says_so():
     """GRPH-2484: a leg ended from outside (0xC000013A, a console Ctrl-Break) printed only
     `Process completed with exit code -1073741510.` — no FAILED line, no summary — so the
