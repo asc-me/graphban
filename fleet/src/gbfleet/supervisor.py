@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from .adapters import explain_exit
+from .adapters.qwen_code import served_model_of, substitution_notice
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import drain_outcome as outcome_mod
@@ -356,6 +357,14 @@ class Wave:
     #: and empty by default: "no substitution was observed" and "no stream could be read" are
     #: different, and `spend` already says which children reported at all.
     substituted: dict[str, tuple] = field(default_factory=dict)
+    #: branch -> the model Qwen Code's usage record says ran (GRPH-2662). Beside the
+    #: request, which stays on the child and on the attempt's declared model. Absent
+    #: means the ledger was not read, not that the request was served.
+    served: dict[str, str] = field(default_factory=dict)
+    #: One sentence for the whole run when a usage record disagreed with the request.
+    #: Empty means none was seen. Set on the first disagreement and not replaced, so a
+    #: wave of substitutions is one notice rather than one per child.
+    model_notice: str = ""
     #: branch -> (commits behind, the ref it was measured against). How much had landed on
     #: the trunk that this worker never had in front of it (GRPH-786). A reviewer reading a
     #: branch cut from a base the trunk has moved past is reading a diff against a world
@@ -6136,24 +6145,51 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
         # What the vendor's own result record says this run cost (PRD-38 D3). A vendor that
         # prints nothing contributes nothing here and its token fields stay NULL, which the
         # page renders as "not reported" — never as zero.
-        facts = adapters.result_facts(child.adapter, child.stdout_text())
-        if wave is not None and facts:
+        stdout = child.stdout_text()
+        facts = adapters.result_facts(child.adapter, stdout)
+        # GRPH-2662. Qwen's usage ledger is what ran. The `-o json` init event can echo
+        # the request while the ledger records a different model, so the ledger wins when
+        # it can be read and the stream stays the fallback when it cannot. Never copy the
+        # request into this field: a missing file is an absent served model, not a match.
+        served = ""
+        if child.adapter == "qwen-code":
+            found = served_model_of(stdout)
+            served = found or ""
+        if served:
+            facts = {**facts, "served_model": served}
+        if wave is not None and (facts or served):
             # Kept HERE rather than recomputed at the end of the wave: the vendor's record
             # lives only in this child's stdout and the wave summary has no other route to
             # it. It does NOT depend on running before the reap — the log sits in the
             # workspace's `logs/` directory and the reap removes the worktree beside it, so
             # the two are ordered by what the POST needs, not by what this reading needs.
             wave.spend[child.branch] = {"adapter": child.adapter, **facts}
+            if served:
+                wave.served[child.branch] = served
             _report_child_spend(wave, ledger if ledger is not None else client, child, facts)
             # GRPH-982. The model that ANSWERED against the one that was asked for. `-m` is
             # passed through unchecked by at least one vendor and an unknown name is replaced
             # by the configured default with no warning anywhere — so a wave can run a model
-            # nobody chose and report the one they typed. Recorded only when both are known
-            # and they DIFFER: "we could not read the stream" is not a substitution, and
-            # flagging it as one would manufacture a finding out of an absence.
-            swap = substitution(child.model, facts.get("model"), child.adapter)
+            # nobody chose and report the one they typed. The usage record, when present,
+            # is that answer (GRPH-2662); the stream is the answer only when the record is
+            # not. Recorded only when both are known and they DIFFER: "we could not read it"
+            # is not a substitution, and flagging it as one would manufacture a finding
+            # out of an absence.
+            answered = served or facts.get("model")
+            swap = substitution(child.model, answered, child.adapter)
             if swap is not None:
                 wave.substituted[child.branch] = swap
+                if served and served != (child.model or ""):
+                    # One log line per child. The drain notice below is once per run.
+                    observe.emit(
+                        "model_substituted",
+                        requested=child.model or "",
+                        served=served,
+                        branch=child.branch,
+                        adapter=child.adapter,
+                    )
+                    if not wave.model_notice:
+                        wave.model_notice = substitution_notice(child.model or "", served)
         if not child.seat_id:
             # No seat, so there is no attempt row to address — but the run still COST
             # something, and the wave summary is entitled to it (GRPH-834). The seat guard

@@ -209,6 +209,24 @@ def test_the_exit_post_enriches_the_row_and_is_idempotent(client, key, db):
     assert row.tokens_in == 91000 and row.wall_seconds == 812
 
 
+def test_the_exit_post_keeps_the_requested_model_beside_the_one_that_ran(client, key, db):
+    """GRPH-2662. `model` stays what the child declared. `served_model` is the usage
+    record, and a later post that omits it does not wipe the one that landed."""
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "served", vendor="alibaba",
+                               model="qwen4-max")
+    _sign_off(client, key, item, child, label="served")
+
+    got = _post(client, key, {"delegation_id": did, "served_model": "qwen3.7-plus"})
+    assert got["model"] == "qwen4-max"
+    assert got["served_model"] == "qwen3.7-plus"
+    row = _telemetry(db, did)
+    assert row.model == "qwen4-max" and row.served_model == "qwen3.7-plus"
+
+    _post(client, key, {"delegation_id": did, "binary_version": "0.30.6"})
+    assert _telemetry(db, did).served_model == "qwen3.7-plus"
+
+
 def test_an_exit_post_diff_shape_retags_and_a_null_does_not_clear_it(client, key, db):
     """PRD-41 S1 / PRD-38 D3. Null is not zero: a second post without a shape keeps the first."""
     planner = _agent(client, key, "planner")

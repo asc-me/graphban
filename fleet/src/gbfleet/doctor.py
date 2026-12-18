@@ -7,7 +7,9 @@ commits `.grok/config.toml` refuses at worktree creation; a rejected api key arr
 mid-wave looking like a partition; an adapter that cannot honour `--debug` says so after
 it has already spawned.
 
-None of those needs a child running to be answerable.
+None of those needs a child running to be answerable, except one. `gbfleet doctor
+--adapter qwen-code --model <m>` runs a single minimal prompt and reads the model
+Qwen Code recorded for it (GRPH-2662). Every other check still spawns nothing.
 
 **Three outcomes, not two.** A check that could not run reports `UNKNOWN` with the
 reason, and `UNKNOWN` is neither counted as success nor left out of the summary. Two
@@ -38,6 +40,7 @@ from pathlib import Path
 from . import __version__, headroom, hostos, server_compat
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
+from .adapters.qwen_code import FREE_SIGN_IN_CAUSE, probe_served_model
 from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
 from .seat import codes_from_text, parse_seat_line
@@ -412,6 +415,42 @@ def check_adapter(report: Report, name: str) -> None:
     report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
 
 
+def check_qwen_model(report: Report, model: str, *, probe=None) -> None:
+    """One minimal prompt. PASS only when the usage record names `model`.
+
+    An unreadable record is UNKNOWN. PASS would say the sign-in serves what was asked,
+    and that is the reading a free sign-in earns by writing nothing this check can see.
+    """
+    name = "qwen-code served model"
+
+    def _real(asked: str) -> str | None:
+        try:
+            found = resolve("qwen-code")
+        except AdapterError as exc:
+            raise OSError(str(exc)) from exc
+        return probe_served_model(str(found.binary), asked)
+
+    runner = probe if probe is not None else _real
+    try:
+        served = runner(model)
+    except Exception as exc:  # noqa: BLE001 — a probe that could not run is not a pass
+        report.add(name, UNKNOWN, f"the probe could not be read: {exc}",
+                   "an unreadable record is not a pass")
+        return
+    if not isinstance(served, str) or not served.strip():
+        report.add(
+            name, UNKNOWN,
+            f"no usage record named a model after asking for {model}",
+            "an unreadable record is not a pass",
+        )
+        return
+    served = served.strip()
+    if served == model:
+        report.add(name, PASS, f"recorded {served}")
+        return
+    report.add(name, FAIL, f"asked for {model}, {served} served", FREE_SIGN_IN_CAUSE)
+
+
 def check_claude_login(report: Report) -> None:
     """GRPH-2548. Whether a claude child has a login it can carry, as its own line.
 
@@ -776,8 +815,14 @@ def run(
     matrix_path: str | None = None,
     surface: bool = False,
     surface_scan=None,
+    model: str = "",
+    qwen_probe=None,
 ) -> Report:
     """Every check that can be made without spawning anything.
+
+    Except `model` with `adapter="qwen-code"`, which runs one prompt and reads the
+    usage record. Without `model`, nothing is spawned. `qwen_probe` replaces that
+    prompt in tests; production leaves it unset and uses `probe_served_model`.
 
     `out` resolves at CALL time, not as a default. `out=sys.stdout` in the signature
     binds whatever stdout was when this module was imported, so anything that redirects
@@ -808,6 +853,8 @@ def run(
         check_adapter(report, adapter)
         if adapter == "claude":
             check_claude_login(report)
+        if adapter == "qwen-code" and str(model or "").strip():
+            check_qwen_model(report, str(model).strip(), probe=qwen_probe)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")
