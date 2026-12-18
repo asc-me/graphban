@@ -3826,6 +3826,11 @@ class BenchBaseline(Base):
     planned: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: Set by the request, never inferred from which tasks ran. A quick record is never full.
     quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    #: The adapter the run used, as posted before `vendor` folds it to the company (`claude`
+    #: under `anthropic`), and the gbfleet version that ran it (GRPH-2646). Empty: not reported.
+    adapter: Mapped[str] = mapped_column(String(32), default="", server_default="", nullable=False)
+    gbfleet_version: Mapped[str] = mapped_column(String(32), default="", server_default="",
+                                                 nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

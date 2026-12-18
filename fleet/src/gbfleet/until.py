@@ -666,6 +666,14 @@ def run(
                     f"{fruitless} pass(es) in a row spawned children that claimed nothing; "
                     f"waiting {delay:.0f}s before this one"))
                 sleep(delay)
+                # GRPH-2666. The wait is this run's own decision, not silence: a backoff as
+                # long as `stall_after` used to exit every pass `stall` before it seated
+                # anything, and a stall exit never counts the pass, so the persisted count
+                # never reset and the drain looped. The stall timer starts after the wait.
+                watchdog_mod.current.progress("fruitless_backoff")
+                observe.emit("fruitless_backoff_done", detail=(
+                    f"waited {delay:.0f}s out after {fruitless} fruitless pass(es); "
+                    "resuming"))
             # GRPH-2428. The backstop for any cause: passes that spawn children and move
             # nothing are counted, and at the limit their items are stopped and a person is
             # told once. A stop a person has lifted is read here, before anything is seated.
@@ -982,6 +990,9 @@ def hold_cycles(
                 f"than {owed:.0f}s from now"))
         wake = waker.wait(cycle_interest(children, progress), interval, at_least=owed)
         watchdog_mod.current.progress(f"wake:{wake.by}")
+        if owed:
+            observe.emit("fruitless_backoff_done", detail=(
+                f"the fruitless backoff ({owed:.0f}s) is over; resuming"))
         if on_wake is not None:
             on_wake(wake)
 

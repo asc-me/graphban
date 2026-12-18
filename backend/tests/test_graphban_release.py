@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -1749,3 +1750,110 @@ def test_the_carrying_calver_is_picked_by_number_not_by_string(tmp_path):
     assert last and carrying == "2026.12.9"
     rel.fleet_bump(repo, "0.18.2")
     assert 'RELEASED_WITH = "2026.12.9"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+# ---- GRPH-2663: a Beta cut bumps to the rc version with the script, fleet and CLI ----
+
+def test_fleet_bump_writes_an_rc_version_in_all_three_places_and_the_rc_tag_agrees(tmp_path):
+    """0.18.78rc1 was refused as "not a fleet version" and finished by hand (PR #3428)."""
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    written, said = rel.fleet_bump(repo, "0.18.2rc1")
+    assert 'version = "0.18.2rc1"' in (repo / "fleet/pyproject.toml").read_text()
+    assert 'name = "graphban-fleet"\nversion = "0.18.2rc1"' in (repo / "fleet/uv.lock").read_text()
+    matrix = (repo / rel.FLEET_MATRIX).read_text()
+    assert "| `gbagent` | `gbagent 0.18.2rc1` | **exactly `0.18.2rc1`** — a pin" in matrix
+    assert 'RELEASED_WITH = "2026.12.4"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert set(written) == {rel.FLEET_PYPROJECT, rel.FLEET_LOCK, rel.SERVER_COMPAT,
+                            rel.FLEET_MATRIX}
+    _fg(repo, "commit", "-q", "-am", "Bump fleet 0.18.2rc1")
+    assert rel.cmd_check_tag_version(repo, "fleet-v0.18.2rc1",
+                                     pyproject="fleet/pyproject.toml") == 0
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 15))
+    assert ok, msg
+
+
+def test_fleet_bump_from_an_rc_to_its_final_rewrites_the_rc_and_not_back(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    rel.fleet_bump(repo, "0.18.2rc1")
+    rel.fleet_bump(repo, "0.18.2rc2")
+    rel.fleet_bump(repo, "0.18.2")
+    assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
+    assert "**exactly `0.18.2`**" in (repo / rel.FLEET_MATRIX).read_text()
+    assert rel.cmd_fleet_bump(repo, "0.18.2rc3", ref="HEAD") == 1
+    assert "0.18.2rc3 is before the fleet version in this tree, 0.18.2" in capsys.readouterr().err
+
+
+def test_the_fleet_bump_subcommand_takes_an_rc_tag(tmp_path, capsys, monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "fleet-v0.18.2rc1"]) == 0
+    assert "git tag fleet-v0.18.2rc1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["0.18.2.post1", "0.18", "v0.18.2rcx", "0.18.2b1"])
+def test_fleet_bump_still_refuses_what_is_not_a_final_or_an_rc(tmp_path, bad):
+    repo = _fleet_repo(tmp_path)
+    with pytest.raises(ValueError, match="is not a fleet version"):
+        rel.fleet_bump(repo, bad)
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+_CLI_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+             '[[package]]\nname = "graphban-cli"\nversion = "{v}"\nsource = {{ editable = "." }}\n')
+
+
+def _cli_repo(tmp_path):
+    repo = tmp_path / "cli-repo"
+    repo.mkdir()
+    _fg(repo, "init", "-q")
+    _fcommit(repo, {
+        "cli/pyproject.toml": '[project]\nname = "graphban-cli"\nversion = "0.8.44"\n',
+        "cli/uv.lock": _CLI_LOCK.format(v="0.8.44"),
+    }, "base")
+    return repo
+
+
+def test_THE_CALL_cli_bump_writes_an_rc_to_pyproject_and_the_lock_and_the_tag_agrees(
+        tmp_path, capsys, monkeypatch):
+    """0.8.45rc1 was cut by editing both files by hand (PR #3426): there was no command."""
+    repo = _cli_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["cli-bump", "cli-v0.8.45rc1"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("graphban-cli 0.8.45rc1")
+    assert "git tag cli-v0.8.45rc1" in out
+    assert 'version = "0.8.45rc1"' in (repo / "cli/pyproject.toml").read_text()
+    lock = (repo / "cli/uv.lock").read_text()
+    assert 'name = "graphban-cli"\nversion = "0.8.45rc1"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    _fg(repo, "commit", "-q", "-am", "Bump cli")
+    assert rel.cmd_check_tag_version(repo, "cli-v0.8.45rc1", pyproject="cli/pyproject.toml") == 0
+
+
+def test_cli_bump_takes_a_final_and_refuses_going_back(tmp_path, capsys):
+    repo = _cli_repo(tmp_path)
+    assert rel.cli_bump(repo, "0.8.45") == [rel.CLI_PYPROJECT, rel.CLI_LOCK]
+    assert 'version = "0.8.45"' in (repo / "cli/pyproject.toml").read_text()
+    assert rel.cmd_cli_bump(repo, "0.8.45rc1") == 1
+    assert "0.8.45rc1 is before the CLI version in this tree, 0.8.45" in capsys.readouterr().err
+
+
+def test_a_refused_cli_bump_writes_nothing(tmp_path):
+    repo = _cli_repo(tmp_path)
+    _fcommit(repo, {"cli/uv.lock": 'version = 1\n'}, "lock without the package")
+    with pytest.raises(ValueError, match="cli/uv.lock has no graphban-cli version"):
+        rel.cli_bump(repo, "0.8.45rc1")
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+def test_this_repos_cli_files_carry_what_cli_bump_writes():
+    assert rel._PYPROJECT_VER_RE.search((REPO / rel.CLI_PYPROJECT).read_text())
+    assert rel._CLI_LOCK_VER_RE.search((REPO / rel.CLI_LOCK).read_text())
+
+
+def test_the_package_runbook_shows_the_beta_cut_with_the_bump_commands():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert re.search(r"graphban_release\.py fleet-bump \d+\.\d+\.\d+rc1", text)
+    assert re.search(r"graphban_release\.py cli-bump \d+\.\d+\.\d+rc1", text)
