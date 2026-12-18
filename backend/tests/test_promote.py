@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -188,6 +189,17 @@ def _promote(git, gh, *, version=BOX, now=T_PUBLISHED + 25 * HOUR, override="",
         REPO, version, override=override, dry_run=dry_run, fetch=False, now=now,
         git_run=git, gh_run=gh, cycles=cycles, blockers=blockers, holder=holder,
         publish_final=publish_final)
+
+
+def test_a_patch_stamp_message_is_what_commit_message_writes():
+    text = rel.commit_message("2026.12.49.1", "2026.12.49", "0.18.19")
+    untouched = rel.commit_message("2026.12.49.1", "the previous cut", "")
+    assert rel._is_patch_stamp_message(text)
+    assert rel._is_patch_stamp_message(untouched)
+    assert rel._is_patch_stamp_message(text.strip())
+    assert not rel._is_patch_stamp_message(rel.commit_message("2026.12.50", "2026.12.49", ""))
+    assert not rel._is_patch_stamp_message(text.replace("Patch 1 of", "Patch 9 of", 1))
+    assert not rel._is_patch_stamp_message("Stamp patch 2026.12.49.1")
 
 
 def test_promote_target_names_the_version_a_cycle_ran():
@@ -766,3 +778,80 @@ def test_a_fix_that_lands_on_main_after_the_cut_is_not_dropped(tmp_path, capsys)
     assert refused == 1
     assert backport[:12] in err and f"not in {sha_cut[:12]}" in err
     assert _tip(work, "refs/heads/stable") == backport
+
+
+def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
+    """Cut, patch the stable line, then promote the next cut.
+
+    Base .49, then on main a fix and a stamp of .50 (the cut). Stable
+    cherry-picks the fix and stamps .49.1. `git cherry` marks the fix `-` and
+    the stamp `+`, because main never has .49.1. The reset still happens: that
+    commit only re-stamps the version files. A fix the cut lacks still refuses,
+    in the test above this one.
+    """
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                   capture_output=True, text=True)
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
+                   capture_output=True, text=True)
+    _git(work, "config", "user.email", "t@example.com")
+    _git(work, "config", "user.name", "t")
+    for rel_path in rel.STAMP_PATHS:
+        path = work / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("2026.12.49\n", encoding="utf-8")
+    _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
+    _git(work, "commit", "-m", "base .49")
+    _git(work, "remote", "add", "origin", str(bare))
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_base = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert rel._move_stable(work, sha_base, dry_run=False, git_run=rel.git) == 0
+    capsys.readouterr()
+
+    (work / "fix").write_text("fix\n", encoding="utf-8")
+    _git(work, "add", "fix")
+    _git(work, "commit", "-m", "fix")
+    sha_fix = _git(work, "rev-parse", "HEAD").stdout.strip()
+    for rel_path in rel.STAMP_PATHS:
+        (work / rel_path).write_text("2026.12.50\n", encoding="utf-8")
+    _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
+    _git(work, "commit", "-m", "stamp .50")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    sha_cut = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    _git(work, "fetch", "origin", "refs/heads/stable:refs/remotes/origin/stable")
+    _git(work, "checkout", "-B", "stable", "origin/stable")
+    # A frozen committer date would replay the fix as the same object, which is
+    # already in the cut. The backport on stable is a new commit with the same patch.
+    picked = os.environ.copy()
+    picked["GIT_AUTHOR_DATE"] = "2020-01-01T00:00:00 +0000"
+    picked["GIT_COMMITTER_DATE"] = "2020-01-02T00:00:00 +0000"
+    subprocess.run(
+        ["git", "-C", str(work), "-c", "commit.gpgsign=false", "cherry-pick", sha_fix],
+        check=True, capture_output=True, text=True, env=picked)
+    backport = _git(work, "rev-parse", "HEAD").stdout.strip()
+    assert backport != sha_fix
+    for rel_path in rel.STAMP_PATHS:
+        (work / rel_path).write_text("2026.12.49.1\n", encoding="utf-8")
+    message = rel.commit_message("2026.12.49.1", "2026.12.49", "")
+    (work / "stamp-msg").write_text(message, encoding="utf-8")
+    _git(work, "add", *[path.as_posix() for path in rel.STAMP_PATHS])
+    _git(work, "commit", "-F", "stamp-msg")
+    _git(work, "push", "origin", "HEAD:refs/heads/stable")
+    stamp = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    listed = _git(work, "cherry", "-v", sha_cut, stamp)
+    marks = {}
+    for line in listed.stdout.splitlines():
+        mark, _, rest = line.strip().partition(" ")
+        if rest:
+            marks[rest.split()[0]] = mark
+    assert marks.get(backport) == "-", listed.stdout
+    assert marks.get(stamp) == "+", listed.stdout
+
+    reset = rel._move_stable(work, sha_cut, dry_run=False, git_run=rel.git)
+    captured = capsys.readouterr()
+    assert reset == 0, captured.out + captured.err
+    assert "reset stable" in captured.out
+    assert _tip(work, "refs/heads/stable") == sha_cut

@@ -100,6 +100,11 @@ PYPROJECT = pathlib.Path("backend/pyproject.toml")
 #: and checked in, so a stamp that skips it leaves `uv lock --check` red on main (GRPH-1933).
 UV_LOCK = pathlib.Path("backend/uv.lock")
 PACKAGE_JSON = pathlib.Path("web/package.json")
+#: What `stamp()` writes, and nothing else. A commit that only touches these, or
+#: whose message is `commit_message` for a patch version, is the box-patch stamp
+#: `cmd_patch --stamp` puts on `stable`. Main's next cut stamps a different
+#: version, so that commit is never in the cut, and it is not a fix a reset drops.
+STAMP_PATHS = (VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON)
 FLEET_PYPROJECT = pathlib.Path("fleet/pyproject.toml")
 PACK_SCRIPT = pathlib.Path(__file__).resolve().parent / "graphban_pack.py"
 #: The release rules, read at the commit being cut (GRPH-1114). See `release_rules`.
@@ -352,7 +357,7 @@ def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
         fleet_after = (repo / FLEET_PYPROJECT).read_text(encoding="utf-8")
         if fleet_after != fleet_before:
             raise ValueError("stamp changed fleet — fleet stays 0.1.0")
-    written = [VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON]
+    written = list(STAMP_PATHS)
     for rel in written:
         got = {
             VERSION_PY: _VERSION_PY_RE,
@@ -3001,6 +3006,69 @@ def _stable_tip(repo: pathlib.Path, git_run) -> tuple[str | None, str]:
     return sha, ""
 
 
+def _is_patch_stamp_message(message: str) -> bool:
+    """True when `message` is exactly `commit_message` for a patch version.
+
+    The patch number, the previous cut and the fleet note are read back out of
+    the text and checked by calling `commit_message` again. A subject that only
+    starts with `Stamp patch`, or a product-cut message, is not one.
+    """
+    text = (message or "").strip()
+    subject, sep, rest = text.partition("\n")
+    if not sep:
+        return False
+    matched = re.fullmatch(r"Stamp patch (\d{4}\.\d{2}\.\d+\.\d+)", subject.strip())
+    if not matched:
+        return False
+    version = matched.group(1)
+    box = parse_box_version(version)
+    if box is None or box[3] < 1:
+        return False
+    body = rest.strip()
+    base = format_box_version(box[0], box[1], box[2])
+    untouched = " Fleet is versioned separately and is untouched by this stamp."
+    stays = " Fleet stays "
+    if body.endswith(untouched):
+        fleet = ""
+        head = body[:-len(untouched)]
+    else:
+        at = body.rfind(stays)
+        if at < 0 or not body.endswith("."):
+            return False
+        fleet = body[at + len(stays):-1]
+        if not fleet or "\n" in fleet:
+            return False
+        head = body[:at]
+    prefix = f"Patch {box[3]} of {base}, cut from stable, so a box still on "
+    suffix = " can Install from Settings. git_sha remains identity."
+    if not head.startswith(prefix) or not head.endswith(suffix):
+        return False
+    previous = head[len(prefix):-len(suffix)]
+    if not previous:
+        return False
+    return commit_message(version, previous, fleet).strip() == text
+
+
+def _is_version_restamp(repo: pathlib.Path, commit: str, git_run) -> bool:
+    """A commit that only re-stamps, so it is not a patch the cut must contain.
+
+    Either signal is enough: every path is one `stamp()` writes, or the message
+    is `commit_message` for a patch version. An unreadable commit is not a
+    restamp — dropping it would reset past a fix the read did not show.
+    """
+    listed = git_run(
+        repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit, check=False)
+    if listed.returncode == 0:
+        paths = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]
+        allowed = {path.as_posix() for path in STAMP_PATHS}
+        if paths and set(paths) <= allowed:
+            return True
+    shown = git_run(repo, "log", "-1", "--format=%B", commit, check=False)
+    if shown.returncode != 0:
+        return False
+    return _is_patch_stamp_message(shown.stdout or "")
+
+
 def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,
                         git_run) -> tuple[list[str] | None, str]:
     """Commits reachable from `tip` whose patch is not in the promoted cut `sha`.
@@ -3009,9 +3077,12 @@ def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,
     not have `+`. The upstream is `sha`, not `origin/main`: a fix can merge to main
     after the cut and be cherry-picked onto stable, and current main then contains
     the patch while `sha` does not. Resetting stable onto that cut would drop the
-    backport. Empty means every stable-only commit is already in the cut, which is
-    what a reset is allowed to drop. `None` means cherry did not answer: that is not
-    "all in the cut".
+    backport. A `+` commit that only re-stamps the release version is left out: the
+    box patch flow writes that commit on `stable` (`cmd_patch --stamp`), and main's
+    next cut stamps a different version, so cherry always marks it `+`. Empty means
+    every remaining stable-only commit is already in the cut, which is what a reset
+    is allowed to drop. `None` means cherry did not answer: that is not "all in the
+    cut".
     """
     proc = git_run(repo, "cherry", sha, tip, check=False)
     if proc.returncode != 0:
@@ -3028,7 +3099,7 @@ def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,
         if mark not in ("+", "-") or not sep or not commit:
             return None, ("could not tell whether origin/stable's patches are in "
                           f"{sha[:12]} — not resetting: {text[:120]}")
-        if mark == "+":
+        if mark == "+" and not _is_version_restamp(repo, commit, git_run):
             missing.append(commit)
     return missing, ""
 
@@ -3040,7 +3111,8 @@ def _move_stable(repo: pathlib.Path, sha: str, *, dry_run: bool, git_run) -> int
     that creates it). A branch that has its own commits is reset to `sha` only after
     `git cherry` says each of those patches is already in `sha` — a cherry-pick back
     onto stable does not share the main commit's id, and dropping one the promoted
-    commit does not have would lose the fix. Current `origin/main` is the wrong
+    commit does not have would lose the fix. A commit that only re-stamps the
+    version files is not one of those patches. Current `origin/main` is the wrong
     upstream for that question: the fix can land there after the cut. The reset is
     `--force-with-lease` on the tip just read, so a stable that moved in between is
     left where it is.

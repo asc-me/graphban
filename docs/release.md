@@ -385,9 +385,12 @@ own commits, the move is a reset to the promoted commit, and only after each of
 those patches is already in that commit (`git cherry` against the cut, not
 against current `main`: a cherry-pick does not share main's commit id, and a
 fix that landed on `main` after the cut is not in the commit `stable` would
-move to). A patch the cut does not contain refuses, leaves `stable` where it
-is, and exits 1 — the cut can already be promoted by then, and the message
-says the ref did not move. The reset uses `--force-with-lease` on the tip just
+move to). A commit that only re-stamps the release version files is not one of
+those patches: `stamp()` writes those paths, and `cmd_patch --stamp` commits the
+`commit_message` for the patch version on `stable`, which `main` never contains
+(its next cut stamps a different version). A remaining patch the cut does not
+contain refuses, leaves `stable` where it is, and exits 1 — the cut can already
+be promoted by then, and the message says the ref did not move. The reset uses `--force-with-lease` on the tip just
 read, so a `stable` that moved in between is not overwritten. The notes record
 who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`, else `user@host:pid`), and
 the override reason when one was used. If the Stable ref does not move after
