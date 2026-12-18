@@ -18,13 +18,16 @@ import pytest
 
 from gbfleet import drain_outcome
 from gbfleet.drain_outcome import ADAPTER_DEAD, AdapterHealth, parse_model_limit
-from gbfleet.spawn import Launch, LaunchFailed, ModelLimited, NeverRegistered, spawn
+from gbfleet.spawn import (
+    Launch, LaunchFailed, ModelLimited, NeverRegistered, await_registration, spawn,
+)
 from gbfleet.supervisor import Limits
 from gbfleet.tiers import TierTable
 from gbfleet.until import run
 
 from tests.test_supervisor import KEY, _factory
 from tests.test_until import _clients
+from tests.test_vendor_limit import _until_exited
 
 FABLE = "You've hit your Fable limit · resets Dec 20 at 8am (America/New_York)"
 SESSION = "You've hit your session limit · resets 12:20pm (America/New_York)"
@@ -63,7 +66,16 @@ def _launch_for(tmp_path: Path, scripts, calls: list[str], items: dict, *,
                 limit_for: int = 3):
     """Fable's first `limit_for` launches print the limit and are hidden. Later launches work."""
     script = tmp_path / "fable-limit.py"
-    script.write_text(f"import sys\nprint({FABLE!r})\nsys.exit(1)\n", encoding="utf-8")
+    # The real vendor CLI writes UTF-8 on every platform. A Python child on Windows
+    # writes the locale encoding (cp1252), which turns the `·` into a byte the UTF-8
+    # log reader replaces with U+FFFD — the limit then reads as a plain crash. Pin the
+    # child's streams to what it stands in for (tests/test_vendor_limit.py).
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        "sys.stderr.reconfigure(encoding='utf-8')\n"
+        f"print({FABLE!r})\nsys.exit(1)\n",
+        encoding="utf-8")
     limited = _factory({"python": scripts["python"], "limit": script}, "limit", adapter="claude")
     works = _factory(scripts, "works_then_exits", adapter="claude")
 
@@ -237,16 +249,28 @@ def test_three_model_limits_do_not_mark_the_adapter_dead():
 
 def test_a_fable_limit_exit_raises_model_limited(scripts, tmp_path: Path, log_dir: Path):
     script = tmp_path / "vendor.py"
-    script.write_text(f"import sys\nprint({FABLE!r})\nsys.exit(1)\n", encoding="utf-8")
+    # UTF-8 pinned for the same reason as _launch_for: on Windows the locale codec
+    # would replace the `·` and the exit would read as a plain crash, not a limit.
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        "sys.stderr.reconfigure(encoding='utf-8')\n"
+        f"print({FABLE!r})\nsys.exit(1)\n",
+        encoding="utf-8")
     from gbfleet.seat import Seat
     seat = Seat(code="WORKER-X", server_url="https://gb.invalid", api_key="gbk_test")
     launch = Launch(adapter="claude", argv=[str(scripts["python"]), str(script)],
                     seat_path=tmp_path / "mcp.json", config=seat.mcp_config(), instruction="")
     child = spawn(launch, tmp_path, "gb/w", log_dir)
+    # Wait out the exit, then spend the window: on a loaded Windows runner process
+    # startup alone can outlast a short registration window, and a deadline check
+    # before the exit check kills the child as NeverRegistered
+    # (tests/test_vendor_limit.py `_classify`).
+    _until_exited(child)
+    spent = lambda: child.started_at + 10.0
     with pytest.raises(ModelLimited) as raised:
-        from gbfleet.spawn import await_registration
-        await_registration(child, lambda: {"agents": []}, window=5, poll=0.05,
-                           sleep=lambda _: None)
+        await_registration(child, lambda: {"agents": []}, window=0.5, poll=0.05,
+                           sleep=lambda _: None, clock=spent)
     exc = raised.value
     assert isinstance(exc, LaunchFailed)
     assert not isinstance(exc, NeverRegistered)
