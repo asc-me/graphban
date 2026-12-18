@@ -13,6 +13,7 @@ import {
 import * as React from "react";
 
 import { FETCH_FAILED, PlannerError } from "@/components/planner/PlannerStates";
+import { backfillProgress, sentText, SyncProgressBar, waitingText } from "@/components/shell/CloudTag";
 import { Button } from "@/components/ui/button";
 import { LinkedPanel } from "@/features/organization/LinkedPanel";
 import { LinkToOrgWizard, tagOf, takenOwner, useLinkFlow } from "@/features/organization/LinkToOrgWizard";
@@ -349,6 +350,10 @@ function ProjectSyncRow({
   const digestsBlocked = !mapped && target === CREATE;
   const where = mapped ? `☁ ${mapping?.cloud_project_tag || "?"}` : null;
   const fraction = backfillFraction(row);
+  // GRPH-2659: a first sync still sending shows a bar and N of M; unknown shows neither.
+  const fill = backfillProgress(row);
+  const moving = fill != null && (fill.state === "running" || fill.state === "parked");
+  const waiting = fill != null && fill.parked > 0 && fill.state !== "done" && fill.state !== "refused";
 
   return (
     <div className="mb-3 space-y-1 rounded-[8px] border border-line px-3 py-2">
@@ -408,8 +413,29 @@ function ProjectSyncRow({
           ))}
         </select>
       </label>
+      {moving && fill && (
+        <div className="flex flex-col gap-1" data-testid="backfill-progress">
+          <SyncProgressBar fraction={fill.fraction} parked={waiting} label={`${name} sent`} />
+          <span className={cn("text-small", waiting ? "text-st-review" : "text-fg-2")}>
+            {sentText(fill)}
+          </span>
+        </div>
+      )}
+      {waiting && fill && (
+        <div className="text-small text-st-review" data-testid="backfill-parked">
+          <span>{waitingText(fill)}</span>
+          {fill.reasons.length > 0 && (
+            <ul className="ml-4 list-disc font-mono text-small">
+              {fill.reasons.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
       <p className="font-mono text-[10px] text-muted">
-        {fraction ? `${fraction} · ` : ""}queued {row.queued}
+        {/* While it is moving, the bar above carries the fraction. */}
+        {fraction && !moving ? `${fraction} · ` : ""}queued {row.queued}
         {" · "}parked {row.parked.count}
         {row.parked.reasons.length ? ` (${row.parked.reasons.join(", ")})` : ""}
         {" · "}last push {pushWord(row.last_push_result)}
