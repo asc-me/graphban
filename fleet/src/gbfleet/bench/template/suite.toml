@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "1.0.2"
+version = "1.0.3"
 
 [[task]]
 id = "build-slugify"
@@ -13,7 +13,7 @@ capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
 touchpoints = ["pkg/m1.py", "tests/test_m1.py"]
 [task.brief]
 title = "Implement slugify(text)"
-description = "pkg/m1.py holds a stub that raises NotImplementedError. Implement `slugify(text)`: Lowercase `text`, turning each run of non-alphanumerics into one '-'. Add your own test in tests/test_m1.py."
+description = "pkg/m1.py holds a stub that raises NotImplementedError. Implement `slugify(text)`: Lowercase `text`, turning each run of non-alphanumerics into one '-'; the result has no leading or trailing '-'. Add your own test in tests/test_m1.py."
 acceptance = ["slugify(text) behaves as described", "tests/test_m1.py exists and fails if the change to pkg/m1.py is reverted"]
 [task.check]
 command = "python3 -m unittest"
@@ -45,7 +45,7 @@ capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
 touchpoints = ["pkg/m3.py", "tests/test_m3.py"]
 [task.brief]
 title = "Implement is_palindrome(s)"
-description = "pkg/m3.py holds a stub that raises NotImplementedError. Implement `is_palindrome(s)`: True when `s` reads the same reversed, ignoring case and punctuation. Add your own test in tests/test_m3.py."
+description = "pkg/m3.py holds a stub that raises NotImplementedError. Implement `is_palindrome(s)`: True when the letters and digits of `s`, lowercased, read the same reversed. Add your own test in tests/test_m3.py."
 acceptance = ["is_palindrome(s) behaves as described", "tests/test_m3.py exists and fails if the change to pkg/m3.py is reverted"]
 [task.check]
 command = "python3 -m unittest"
