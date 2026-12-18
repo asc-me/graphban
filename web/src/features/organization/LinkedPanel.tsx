@@ -1,17 +1,66 @@
-import { cloudTagText, UNKNOWN_CLOUD_TAG, UNKNOWN_TAG_TOOLTIP } from "@/components/shell/CloudTag";
+import { backfillProgress, cloudTagText, UNKNOWN_CLOUD_TAG, UNKNOWN_TAG_TOOLTIP } from "@/components/shell/CloudTag";
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
-import { useProjects } from "@/lib/queries";
-import type { SyncStatus } from "@/lib/types";
+import { useProjects, useSyncLocal } from "@/lib/queries";
+import type { LocalSyncProject, SyncStatus } from "@/lib/types";
 
 /** The Unlink line, shared by Settings → Sync / Link and the Organization window. */
 export const UNLINK_COPY = "Stops all sync. Every project becomes local only. Cloud items remain.";
 
+/** Zone-less timestamps are UTC (SQLite hands them back naive). */
+function asUtc(iso: string): Date {
+  const zoned = /(Z|[+-]\d{2}:?\d{2})$/.test(iso);
+  return new Date(zoned ? iso : `${iso}Z`);
+}
+
+function epoch(iso: string): number {
+  return asUtc(iso).getTime();
+}
+
 /** Zone-less timestamps are UTC (SQLite hands them back naive). `14:02`. */
 export function clockTime(iso: string): string {
-  const zoned = /(Z|[+-]\d{2}:?\d{2})$/.test(iso);
-  return new Date(zoned ? iso : `${iso}Z`).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return asUtc(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+/**
+ * One line on how the box's syncing projects are doing (GRPH-2659): "Syncing 3 projects · 61% sent"
+ * while a first sync is moving, "All 5 projects synced · last push 14:32" once every one is done.
+ * Null when it is not known — the project-sync read failed, or a syncing project has no reading —
+ * so an unknown status is never a 0% line. Pure so each case is testable without a render.
+ */
+export function syncSummary(status: SyncStatus, local: LocalSyncProject[] | undefined | null): string | null {
+  if (!local) return null;
+  const byId = new Map(local.map((l) => [l.project_id, l]));
+  const rows = status.projects
+    .filter((p) => p.mapped)
+    .map((p) => byId.get(p.project_id))
+    .filter((l): l is LocalSyncProject => l != null && l.sync_level === "sync");
+  if (!rows.length) return null;
+  const fills = rows.map((l) => backfillProgress(l));
+  if (fills.some((f) => f == null || f.state === "refused")) return null;
+  const moving = fills.filter((f) => f && f.state !== "done");
+  const plural = (n: number) => (n === 1 ? "1 project" : `${n} projects`);
+  if (moving.length) {
+    const total = moving.reduce((n, f) => n + (f?.total ?? 0), 0);
+    const confirmed = moving.reduce((n, f) => n + (f?.confirmed ?? 0), 0);
+    const pct = total ? Math.floor((confirmed / total) * 100) : 0;
+    return `Syncing ${plural(moving.length)} · ${pct}% sent`;
+  }
+  const last = rows
+    .map((l) => l.last_push_at)
+    .filter((t): t is string => !!t)
+    .sort((a, b) => epoch(b) - epoch(a))[0];
+  const all = rows.length === 1 ? "1 project synced" : `All ${rows.length} projects synced`;
+  return last ? `${all} · last push ${clockTime(last)}` : all;
+}
+
+/** The summary line, read from the project-sync read. A failed read draws nothing. */
+function SyncSummaryLine({ status }: { status: SyncStatus }) {
+  const localQ = useSyncLocal();
+  const summary = localQ.isError ? null : syncSummary(status, localQ.data?.local);
+  if (!summary) return null;
+  return <p className="text-small text-fg-2" data-testid="sync-summary">{summary}</p>;
 }
 
 /** The Linked panel (GRPH-P67 §5, L5/L6): who the box is signed in as, what syncs, and the
@@ -75,6 +124,8 @@ export function LinkedPanel({
         </p>
       )}
 
+      {/* The backfill is on the box-admin project-sync read: a non-admin gets no summary line. */}
+      {!!status.can_link && mapped.length > 0 && !seatRemoved && <SyncSummaryLine status={status} />}
       <ul className="space-y-1">
         {mapped.map((p) => {
           const result = seatRemoved ? "refused" : p.last_push_result;
