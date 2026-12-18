@@ -17,6 +17,8 @@ clean, in the supervisor itself. This module is the things that close that:
   `stall` names the frame it was stuck in and the RPC in flight, instead of only the last
   action that progressed (GRPH-2617). The loop reaches `check` only after the stuck call
   returns, so the stack at `check` is `check`; the place is read while it is still stuck.
+  Once that window has elapsed, a later call replaces the remembered place only when it
+  has already been in flight longer — the last glimpse after the call returns is not it.
 """
 
 from __future__ import annotations
@@ -150,8 +152,12 @@ class Watchdog:
         self.retries = 0
         #: The thread `check` runs on: the loop. Read by the sampler, never by itself.
         self.thread = threading.get_ident()
-        #: Where the loop was at the sampler's last read since the last progress.
+        #: Where this quiet stretch was spent. Not the sampler's latest glimpse: `check` runs
+        #: after the stuck call returns, and the loop may already be in the next one.
         self.stuck: Where | None = None
+        self._stuck_place: tuple[tuple[str, ...], str] | None = None
+        self._stuck_since = 0.0
+        self._dwell = 0.0
         self._sampling = False
         self._sampler: threading.Thread | None = None
         self._dumped = False
@@ -161,13 +167,54 @@ class Watchdog:
         self.last_action = action
         self.retries = 0
         self.stuck = None
+        self._stuck_place = None
+        self._dwell = 0.0
 
     def sample(self) -> Where | None:
-        """Read where the loop's thread is now, and keep it for the next `stall`."""
+        """Read where the loop's thread is, and keep the place this quiet stretch was spent.
+
+        The latest glimpse is the wrong memory. The wait pass searches the other statuses
+        after a blocked `get_item_details` returns, and `check` runs only then — a sample
+        that lands in that later `search_items` (in flight 0.0s) used to replace the call
+        the stall window was spent in. Once the window has elapsed, a different call
+        replaces the remembered place only when it has already been in flight longer.
+        """
         got = where_is(self.thread)
-        if got is not None:
+        if got is None:
+            return self.stuck
+        now = self.clock()
+        place = (tuple(got.frames), got.rpc)
+        if self.stuck is None:
+            self._remember(got, place, now)
+            return got
+        if place == self._stuck_place:
+            self._dwell = self._dwell_of(got, now)
             self.stuck = got
+            return got
+        # A call that has just started has not had the stall. `rpc_for` is that call's own
+        # clock; a frame with no RPC has been in flight for none of this read.
+        arrived = got.rpc_for if got.rpc_for is not None else 0.0
+        quiet = now - self.last_progress
+        if quiet >= self.stall_after and arrived <= self._dwell:
+            return self.stuck
+        self._remember(got, place, now)
         return got
+
+    def _remember(self, got: Where, place: tuple[tuple[str, ...], str], now: float) -> None:
+        self.stuck = got
+        self._stuck_place = place
+        self._stuck_since = now
+        self._dwell = self._dwell_of(got, now)
+
+    def _dwell_of(self, where: Where, now: float) -> float:
+        """How long this read says the thread has been here.
+
+        An RPC carries its own clock (`_post_within.start`). Anything else counts from the
+        first sight of these frames, so the first sight is zero and a later one is the stay.
+        """
+        if where.rpc_for is not None:
+            return where.rpc_for
+        return max(0.0, now - self._stuck_since)
 
     def start_sampler(self, every: float = SAMPLE_EVERY_S) -> None:
         """Read the loop's stack every `every` seconds on a daemon thread until `stop_sampler`.

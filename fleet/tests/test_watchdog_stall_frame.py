@@ -31,7 +31,13 @@ def _reply(request_id, payload: dict) -> httpx.Response:
 
 
 def _server(request: httpx.Request) -> httpx.Response:
-    """One open item in `next`; its brief takes `BLOCK_S` to come back."""
+    """One open item in `next`; its brief takes `BLOCK_S` to come back.
+
+    The pass then searches the other statuses. Those later calls are instant, and a sample
+    that lands in one of them (in flight 0.0s) is what CI at c3c05dd4 reported instead of
+    this brief. `test_a_later_shorter_call_does_not_replace_where_the_stall_was_spent`
+    pins that without waiting on the scheduler.
+    """
     body = json.loads(request.content)
     params = body.get("params") or {}
     tool, args = params.get("name"), params.get("arguments") or {}
@@ -108,6 +114,38 @@ def test_the_full_stack_goes_to_the_err_log_once(log, err):
     text = err.getvalue()
     assert text.count("gbfleet stall: loop thread stack") == 1, text
     assert "sync_cross_project_waits" in text and "_post_within" in text, text
+
+
+def test_a_later_shorter_call_does_not_replace_where_the_stall_was_spent(log, err, monkeypatch):
+    """The read that made CI red: after the window, a search that just started is not the stall.
+
+    No threads and no sleep. The first read is the blocked brief; the second is the search
+    the wait pass does after that brief returns. `check` only runs once the brief has returned.
+    """
+    clock = [0.0]
+    dog = watchdog_mod.Watchdog(STALL_S, lambda: clock[0])
+    reads = [
+        watchdog_mod.Where(
+            ["supervisor.sync_cross_project_waits", "supervisor._absorb_wait"],
+            "get_item_details", BLOCK_S, "stack-brief"),
+        watchdog_mod.Where(
+            ["supervisor._search_status", "supervisor._search_status_pages"],
+            "search_items", 0.0, "stack-search"),
+    ]
+    monkeypatch.setattr(watchdog_mod, "where_is", lambda ident: reads.pop(0))
+    clock[0] = STALL_S / 2
+    dog.sample()
+    clock[0] = STALL_S + 0.1
+    dog.sample()
+    with pytest.raises(watchdog_mod.Stalled) as exc:
+        dog.check(live=False)
+    detail = str(exc.value)
+    assert "get_item_details" in detail, detail
+    assert "sync_cross_project_waits" in detail, detail
+    assert "search_items" not in detail, detail
+    stall = [e for e in _events(log) if e["event"] == "stall"]
+    assert stall[0]["rpc"] == "get_item_details"
+    assert stall[0]["rpc_in_flight"] >= STALL_S
 
 
 def test_progress_clears_the_place(log, err):
