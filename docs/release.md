@@ -321,7 +321,21 @@ python3 scripts/graphban_release.py promote fleet-v0.18.76
 python3 scripts/graphban_release.py promote cli-v1.2.3
 python3 scripts/graphban_release.py promote 2026.12.50 --override "the clock was wrong"
 python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
+python3 scripts/graphban_release.py promote 2026.12.52 fleet-v0.18.78   # box first, then fleet
 ```
+
+**Order: box first, then fleet and CLI.** A fleet or CLI cut carries
+`RELEASED_WITH` (`fleet/src/gbfleet/server_compat.py` at the cut's commit), the
+box CalVer a gbfleet refuses to run below. Promoting that fleet while its box
+CalVer is still a Beta pre-release would put a fleet on Stable that refuses
+every Stable box, so `promote` refuses it, names that CalVer, and says to
+promote it first. Promote the box CalVer first, or name both in one call:
+`promote` takes several versions and promotes every box cut before any fleet
+or CLI cut, stopping at the first refusal. A box promoted earlier in the same
+call counts as on Stable. An unreadable `RELEASED_WITH`, or a box release whose
+channel GitHub does not report, refuses too. `--override` does not skip this
+check (it covers the soak and the cycle check only, GRPH-P133). A fleet commit
+with no `server_compat.py` is older than the check and names no box.
 
 1. **Soak.** A cut from `main` has been on Beta at least `release.beta_soak_hours`
    (24 when the file does not say). A cut that is not an ancestor of `origin/main`
@@ -362,7 +376,8 @@ python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
 
 `--override "<reason>"` skips only the soak and the cycle check. A blank reason
 is refused and does not skip them. The reason is written on the release. An
-open blocker still refuses.
+open blocker still refuses, and so does a fleet or CLI cut whose
+`RELEASED_WITH` box is not on Stable.
 
 When the checks pass, a box cut drops its pre-release mark and becomes
 `/releases/latest`. That edit is the same one a box promotion has always made,
