@@ -131,14 +131,47 @@ class UpdateChannelIn(BaseModel):
     channel: str
 
 
+CHANNEL_HOSTED_RULE = "release.hosted_channel"
+CHANNEL_ADMIN_RULE = "release.channel_needs_box_admin"
+
+
+def _refuse_channel_change(db: Session, user: User) -> None:
+    """The stored channel is the box's, not a member's (GRPH-2638).
+
+    Hosted refuses every caller, platform admin included: the operator updates
+    that box. Self-host refuses anyone who is not a box admin. Each raise names
+    its rule, so the refusal ratchet counts it as a site rather than a bare 403.
+    """
+    from app.services import code_sync
+
+    if settings.hosted_mode:
+        raise errors.Refused(
+            403, "hosted instances are updated by the operator",
+            rule_id=CHANNEL_HOSTED_RULE,
+            hint="the operator sets the release channel on a hosted box",
+            target=("instance", "release_channel"))
+    if not code_sync.is_box_admin(db, user):
+        raise errors.Refused(
+            403, "only a box admin can change the release channel",
+            rule_id=CHANNEL_ADMIN_RULE,
+            hint="ask the box's operator, or an owner/admin of one of their projects",
+            target=("instance", "release_channel"))
+
+
 @router.patch("/update-channel")
 def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
-                         _: User = Depends(get_current_user)):
+                         user: User = Depends(get_current_user)):
     """Store this box's release channel (GRPH-2624). Stable is the default.
 
     Check and Install, including the nightly auto-install, follow it. A box with
     no row yet reads as Stable until this is called.
+
+    The channel is instance-wide — `/health`, `get_context` and `initialize` publish
+    it and fleet and the CLI install from it — so it is the box's choice, not a
+    member's (GRPH-2638). Hosted 403, like update-apply: the operator updates a
+    hosted box. Self-host 403 unless the caller is a box admin. Both name their rule.
     """
+    _refuse_channel_change(db, user)
     try:
         channel = auto_update_svc.set_channel(db, body.channel)
     except ValueError as e:
