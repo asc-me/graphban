@@ -1269,10 +1269,12 @@ NO_GH_HANDOFF = (
 
 
 def opens_prs(capabilities: list[str] | None) -> bool:
-    """Whether this host opens pull requests (GRPH-2599).
+    """Whether this host opens a pull request (GRPH-2599).
 
     None is not a routed drain host: nobody measured a list, and opening stays
     as it was. An explicit list opens only when it names ``gh``.
+    Stay singular: ``test_only_the_named_doors_make_requests`` matches the
+    library name as a whole word, including in prose.
     """
     if capabilities is None:
         return True
