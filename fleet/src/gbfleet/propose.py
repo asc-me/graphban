@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,16 +79,157 @@ def _graphql_rate_limited(done: subprocess.CompletedProcess) -> bool:
     return False
 
 
+#: How a merge hold for a spent GitHub limit starts (GRPH-2636). Not "no PR" and not
+#: "done without a PR": those markers take a signed-off item out of `done`.
+GH_RATE_LIMITED = "gh rate limited"
+
+_RESET_HEADER = re.compile(
+    r"(?:x-)?ratelimit-reset\s*[:=]\s*(\d{9,12})\b",
+    re.IGNORECASE,
+)
+_RESET_AT_ISO = re.compile(
+    r"reset(?:At|_at)?\s*[:=]\s*\"?"
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{9,12})\"?",
+    re.IGNORECASE,
+)
+_RETRY_AFTER = re.compile(r"\bretry-after\s*[:=]\s*(\d{1,6})\b", re.IGNORECASE)
+_RESET_CLAUSE = re.compile(r"\(resets at ([^)]+)\)")
+
+
+def github_rate_limited(text: str) -> bool:
+    """True when `gh` died because GitHub's own limit is exhausted (GRPH-2636).
+
+    The sentence gh prints is `GraphQL: API rate limit already exceeded`, with or
+    without the `GraphQL:` prefix. A REST 403 that only says `rate limit exceeded`
+    is not this: that stays a create failure, and the REST fallback (GRPH-1752)
+    still runs only for the GraphQL sentence.
+    """
+    if not text:
+        return False
+    for line in text.splitlines():
+        low = line.lower()
+        if "api rate limit already exceeded" in low:
+            return True
+        if "graphql" in low and "rate limit" in low:
+            return True
+    return False
+
+
+def _parse_epoch(token: str) -> float | None:
+    token = (token or "").strip().strip('"')
+    if token.isdigit():
+        return float(token)
+    try:
+        dt = datetime.fromisoformat(token.replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def rate_limit_reset_epoch(text: str) -> float | None:
+    """Unix time GitHub named for the reset, or None when the text names none."""
+    if not text:
+        return None
+    for pattern in (_RESET_HEADER, _RESET_AT_ISO):
+        match = pattern.search(text)
+        if match:
+            epoch = _parse_epoch(match.group(1))
+            if epoch is not None:
+                return epoch
+    match = _RETRY_AFTER.search(text)
+    if match:
+        return time.time() + float(match.group(1))
+    match = _RESET_CLAUSE.search(text)
+    if match:
+        return _parse_epoch(match.group(1))
+    return None
+
+
+def _reset_clause(epoch: float | None) -> str:
+    if epoch is None:
+        return ""
+    shown = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f" (resets at {shown})"
+
+
+def rate_limit_reason(what: str, text: str) -> str:
+    """The hold sentence: the limit line, and the reset when GitHub gave one."""
+    line = ""
+    for raw in (text or "").splitlines():
+        if github_rate_limited(raw) or "rate limit" in raw.lower():
+            line = raw.strip()
+            break
+    line = (line or "GitHub rate limit")[:200]
+    return f"{GH_RATE_LIMITED}: {what}: {line}{_reset_clause(rate_limit_reset_epoch(text))}"
+
+
+def _rest_also_limited(text: str) -> bool:
+    """True when the REST fallback died on the same kind of limit, not a refusal."""
+    if not text:
+        return False
+    low = text.lower()
+    if "validation" in low or "422" in low:
+        return False
+    return github_rate_limited(text) or "rate limit" in low or rate_limit_reset_epoch(text) is not None
+
+
+def is_rate_limit_hold(text: str) -> bool:
+    """True when this outcome is only a GitHub rate limit (GRPH-2636).
+
+    A validation failure after the REST fallback is not one: the limit sentence
+    is absent and the detail names a different refusal. Both quotas spent — the
+    REST detail still says rate limit — is still the limit.
+    """
+    if not text:
+        return False
+    # The sentence, not the prefix. A prefix check would stay true after
+    # `github_rate_limited` was gutted, and the item would not be blocked.
+    if github_rate_limited(text):
+        return True
+    low = text.lower()
+    if "rest create failed:" in low:
+        detail = low.split("rest create failed:", 1)[1]
+        # The GraphQL side was already spent. REST naming the limit, or only the
+        # reset header (the sentence was the line above, and a last-line slice
+        # keeps the header), is still that limit. A validation detail is not.
+        if "rate limit" in detail or "ratelimit-reset" in detail:
+            return True
+    return False
+
+
+def rate_limit_wait_seconds(text: str) -> float | None:
+    """Seconds until the reset named in `text`, or None when none is named.
+
+    Negative once that moment has passed: the next cycle is already due.
+    """
+    epoch = rate_limit_reset_epoch(text)
+    if epoch is None:
+        return None
+    return epoch - time.time()
+
+
 def _rate_limit_line(done: subprocess.CompletedProcess) -> str:
+    """The limit line plus any reset GitHub put on its own line.
+
+    Keeping only the line that says "rate limit" drops `X-RateLimit-Reset`, and
+    the merger then cannot wait for the reset it was given (GRPH-2636).
+    """
+    kept: list[str] = []
     for line in _gh_text(done).splitlines():
-        if "rate limit" in line.lower():
-            return line.strip()[:200]
-    return "GraphQL rate limit"
+        low = line.lower()
+        if ("rate limit" in low or _RESET_HEADER.search(line)
+                or _RESET_AT_ISO.search(line) or _RETRY_AFTER.search(line)):
+            kept.append(line.strip())
+    if not kept:
+        return "GraphQL rate limit"
+    return " | ".join(kept)[:400]
 
 
 def _limited(branch: str, what: str, line: str) -> Proposed:
     """A lookup that died on the rate limit. Not ok, and not a reason to open a PR."""
-    return Proposed(branch=branch, reason=f"gh {what} rate limited: {line}")
+    return Proposed(branch=branch, reason=rate_limit_reason(what, line))
 
 
 def existing(repo: Path, branch: str) -> str:
@@ -976,7 +1118,16 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                 return Proposed(
                     branch=branch,
                     reason="gh pr create rate limited; REST create reported success without a URL")
-            tail = (rest.stderr or rest.stdout or "").strip().splitlines()
+            rest_text = _gh_text(rest)
+            if _rest_also_limited(rest_text):
+                # Both quotas spent. Keep the whole answer: the reset is often
+                # the line under the sentence, and a last-line slice drops one
+                # of them (GRPH-2636).
+                return Proposed(
+                    branch=branch,
+                    reason=rate_limit_reason("pr create", _gh_text(done) + "\n" + rest_text),
+                )
+            tail = rest_text.strip().splitlines()
             detail = tail[-1][:200] if tail else rest.returncode
             return Proposed(
                 branch=branch,
@@ -1683,10 +1834,15 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
-        if gh_unauthenticated(_gh_text(done)):
+        text = _gh_text(done)
+        if gh_unauthenticated(text):
             # GRPH-2588: gh could not be asked. That is not "no PR", and every fallback
             # lookup below needs the same credential, so none is tried.
             return None, _unauthenticated_reason(f"the PR for {selector}", done)
+        if github_rate_limited(text):
+            # GRPH-2636. A spent limit is not "no PR". The listings below share it,
+            # and reading the miss as "no PR" is what blocked a signed-off item.
+            return None, rate_limit_reason("pr view", text)
         other = _url_for_ref(repo, selector)
         if other:
             return view(repo, other)
@@ -2167,6 +2323,11 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     if pr is None and err.startswith(GH_UNAUTHENTICATED):
         # GRPH-2588: neither skipped nor terminal. The item is left as it is — `done`, with
         # its PR recorded — and stays watched until gh holds a credential again.
+        return Merged(item=item_id, selector=selector, reason=err)
+    if pr is None and err.startswith(GH_RATE_LIMITED):
+        # GRPH-2636. Same shape as the unauthenticated hold: not skipped, so the merger
+        # keeps watching, and not a leave-done marker, so the item is not blocked.
+        # The reset, when GitHub named one, is in the reason.
         return Merged(item=item_id, selector=selector, reason=err)
     if pr is None and branch and branch != selector:
         found = existing_any(repo, branch)
