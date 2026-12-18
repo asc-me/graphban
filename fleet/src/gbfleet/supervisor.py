@@ -4248,8 +4248,10 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     # exists is how the first version of this failed every wave.
     target = tree.branch
     # Computed from the child's branch, before a rejected push renames it.
-    # A backport seat is proposed into stable even when the wave base is main.
-    pr_base = proposal_base(tree.branch, base_branch)
+    # A backport seat is proposed into stable. Every other branch keeps the
+    # wave base, and the call below still passes that name: the integration
+    # --base pin reads `base_override=base_branch`.
+    base_branch = proposal_base(tree.branch, base_branch)
     divert_reason = ""
     item = ""
     if child is not None:
@@ -4308,7 +4310,7 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
         if not propose_mod.opens_prs(wave.capabilities):
             wave.pr_handoff[target] = propose_mod.NO_GH_HANDOFF
         else:
-            _propose(wave, tree, client=client, child=child, base_override=pr_base)
+            _propose(wave, tree, client=client, child=child, base_override=base_branch)
     return target if pushed.ok else ""
 
 
