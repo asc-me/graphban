@@ -1283,6 +1283,50 @@ def commits_beyond_base(repo: Path | str, branch: str, base: str) -> int:
         return 0
 
 
+def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
+    """The ref a capable host compares a handed-off branch against (GRPH-2599).
+
+    Another host pushed `branch`. This clone has that work as `<remote>/<branch>`,
+    not as a local head: `rev-list main..gb/x` fails with "unknown revision" and
+    `commits_beyond_base` reads the failure as zero. Fetch the branch and compare
+    `<remote>/<branch>`. The PR is still opened for the bare name.
+
+    Returns `(ref, "")` or `("", why)`. An unreadable ref is not zero commits.
+    A local branch is used only when this clone has no remote, or the fetch did
+    not produce the remote ref and the local head is already here — this host's
+    own checkout, not a substitute for a fetch that failed to find the other
+    host's branch.
+    """
+    try:
+        remote = remote_for(repo)
+    except (OSError, GitError) as exc:
+        return "", f"could not read {branch}: {exc}"
+    if remote:
+        ref = f"{remote}/{branch}"
+        proc = _bounded_git(
+            ["git", "fetch", "--quiet", remote,
+             f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
+            repo,
+        )
+        try:
+            if proc.returncode == 0 and _commit_sha(repo, ref):
+                return ref, ""
+            if _commit_sha(repo, branch):
+                return branch, ""
+        except OSError as exc:
+            return "", f"could not read {ref}: {exc}"
+        detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+        if len(detail) > 200:
+            detail = detail[:200]
+        return "", detail or f"could not read {ref}"
+    try:
+        if _commit_sha(repo, branch):
+            return branch, ""
+    except OSError as exc:
+        return "", f"could not read {branch}: {exc}"
+    return "", f"{branch} is not in this clone and it has no remote"
+
+
 def remote_name(repo: Path | str, branch: str) -> RemoteName:
     """Ask the remote whether `branch` is already a head.
 

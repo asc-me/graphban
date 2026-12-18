@@ -555,6 +555,13 @@ def remove_from_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref
 #: capability the host's declaration lacked; the fleet logs this sentence as-is.
 MERGER_LACKS_GH = "merger lease refused: this host's declaration lacks gh"
 
+#: Why a cluster was not leased (GRPH-2599). NULL capabilities are not this:
+#: an omitted list, or a row not yet stamped, still grants.
+LACKS_PUSH = "cluster lease refused: this host's declaration lacks push"
+
+#: Said on the declaration itself when the posted list has no `push`.
+SEATING_LACKS_PUSH = "this host's declaration lacks push; seating nothing"
+
 
 def merger_lease_seconds() -> int:
     """How long a grant lasts without renewal: the agent presence timeout (150s), the window
@@ -610,6 +617,23 @@ def _lease_drain_for_scope(db: Session, scope_ref: str,
     if target.project_id not in allowed and (drain is None or drain.project_id not in allowed):
         raise unknown
     return drain, target.key
+
+
+def _host_capability_list(db: Session, drain: Drain, agent_id: str) -> list | None:
+    """This agent's latest stored capability list, or None when it declared none.
+
+    No row and a NULL column are None. None is not "lacks push": an older
+    client and the first cycle before a stamp still lease (GRPH-2599).
+    """
+    rows = list(db.scalars(select(DrainHost).where(
+        DrainHost.drain_id == drain.id, DrainHost.agent_id == agent_id)).all())
+    if not rows:
+        return None
+    row = max(rows, key=lambda r: _aware(r.seen_at) or datetime.min.replace(tzinfo=timezone.utc))
+    caps = row.capabilities
+    if isinstance(caps, list):
+        return list(caps)
+    return None
 
 
 def _host_declares_gh(db: Session, drain: Drain, agent_id: str) -> bool:
@@ -951,6 +975,13 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
     # of another scope of this record is refused whole, and nothing is leased.
     _refuse_outside_scopes(db, drain, host=host, agent_id=agent_id, wanted=wanted,
                            scopes=scopes)
+    # GRPH-2599. The call. An explicit list without `push` seats nothing. NULL
+    # (no row, or the field omitted) is not that list and still grants.
+    stored = _host_capability_list(db, drain, agent_id)
+    if stored is not None and "push" not in stored:
+        return {"drain": drain.name, "drain_id": drain.id, "granted": False,
+                "held_by": [], "lapsed": [], "items": [k for _, k in wanted],
+                "expires_at": None, "reason": LACKS_PUSH}
     expires = now + timedelta(seconds=lease_seconds_for(drain))
     rows = {r.item_id: r for r in db.scalars(
         select(DrainLease).where(DrainLease.item_id.in_(ids))).all()}
@@ -1230,6 +1261,20 @@ def _host_id_row(db: Session, drain_id: str, token: str) -> DrainHost | None:
                                              DrainHost.host_id == token))
 
 
+def _note_lacks_push(reply: dict, capabilities) -> dict:
+    """Say so on the declaration when the posted list has no `push` (GRPH-2599).
+
+    Omitted capabilities are not a list and say nothing. A reason already set
+    (a refused host id) stays: that refusal is why the declaration did not land.
+    """
+    if capabilities is None or reply.get("reason"):
+        return reply
+    posted = {str(a).strip() for a in capabilities if str(a or "").strip()}
+    if "push" not in posted:
+        reply["reason"] = SEATING_LACKS_PUSH
+    return reply
+
+
 def _declaration(drain: Drain, name: str, token: str, *, accepted: bool,
                  reason: str | None = None, renewed: list[str] | None = None,
                  released: list[str] | None = None, lost: list[str] | None = None,
@@ -1458,7 +1503,7 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
         # A bad shape was skipped above; say so on this return too.
         if waits_note:
             reply["reservation_waits_unrecorded"] = waits_note
-        return reply
+        return _note_lacks_push(reply, capabilities)
     by_key: dict[str, dict] = {}
     for entry in keep or ():
         if isinstance(entry, dict) and str(entry.get("item") or "").strip():
@@ -1499,7 +1544,7 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
                          conceal=conceal)
     if waits_note:
         reply["reservation_waits_unrecorded"] = waits_note
-    return reply
+    return _note_lacks_push(reply, capabilities)
 
 
 # ---- finished cycles (GRPH-2627) -------------------------------------------------------------

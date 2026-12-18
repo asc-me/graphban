@@ -1510,6 +1510,10 @@ def _loop(
         if not callable(getattr(planner, "post_drain_host", None)):
             return
         caps = cap_cache.current(_offer_names(live_now))
+        # Unread push is not "lacks push" (GRPH-2598). Only a decided probe arms
+        # the local seating gate; the server still sees the posted list.
+        if host_leases is not None and cap_cache.push is not None:
+            host_leases.note_capabilities(caps)
         if declared_caps == caps and not cap_cache.probed:
             return
         host = str(registration_capabilities(None).get("host") or "")
@@ -1557,7 +1561,7 @@ def _loop(
         measured = (cap_cache.current(names)
                     if callable(getattr(planner, "post_drain_host", None)) else None)
         host_leases.keep(live_now, owners, capacity=cap.seats, adapters=names,
-                         capabilities=measured)
+                         capabilities=measured, push_absent=cap_cache.push is False)
 
     #: GRPH-2410. The scheduler's owner map for THIS cycle, made fresh after each record read:
     #: the seat count, its re-read before a mint and the delegation share one sweep.
@@ -1895,6 +1899,12 @@ def _loop(
         # Touching here is what keeps a long drain from being read as that.
         if wave.lock is not None:
             wave.lock.touch()
+        # GRPH-2599. Measured before the reap, so a host without `gh` pushes and
+        # records the build instead of opening the PR. A run with no drain record
+        # leaves this None, and opening stays as it was.
+        if drain is not None:
+            wave.capabilities = cap_cache.current(
+                _offer_names([c for c in children if getattr(c, "running", False)]))
         # GRPH-869: planner, not supervisor. `watch_tick` → `_reap_exited` → `_publish`
         # → `propose_branch` → `update_item`. The supervisor allowlist is two reads;
         # `update_item` is on the planner. Passing supervisor here opened the PR and
@@ -2139,6 +2149,8 @@ def _loop(
         # candidate on the first tick.
         # GRPH-2598. This cycle's measurement lands before the ask, so a host that
         # lost `gh` is not granted on a declaration from the previous cycle.
+        if drain is not None:
+            wave.capabilities = cap_cache.current(_offer_names(live))
         _declare_capabilities(live)
         if merger.tick(wave):
             # The base moved. A hold whose dependency is done is offered again — the

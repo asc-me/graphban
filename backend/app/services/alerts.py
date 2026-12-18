@@ -176,6 +176,75 @@ def post_stuck_alert(db: Session, project_id: str, key: str, *, title: str, body
     return {"posted": bool(ids), "alerts": ids, "push": list(ids)}
 
 
+#: One notice per drain and missing capability (GRPH-2599). Not a stall: a stall
+#: is one live alert per PRD, and this names a capability the record is waiting on.
+CAPABILITY_KIND = "drain_capability"
+
+
+def capability_alert_key(drain: str, capability: str) -> str:
+    return f"capability:{drain}:{capability}"
+
+
+def _capability_text(drain: str, capability: str, open_items: list[str]) -> tuple[str, str]:
+    title = f"drain {drain} waits on {capability}"
+    body = (f"No host of drain {drain} declares {capability}. "
+            f"Waiting: {', '.join(open_items)}. "
+            f"Items stay where they are until a host that declares {capability} "
+            f"serves this record.")
+    return title, body
+
+
+def post_capability_notice(db: Session, project_id: str, *, drain: str, capability: str,
+                           open_items: list[str], prd_id: str | None = None) -> dict:
+    """One drain notice naming a missing capability and the items waiting on it.
+
+    Empty `open_items` clears it. A second post of the same text writes nothing.
+    A changed list updates the live row. No item status is written here.
+    Commits. Returns posted, cleared, alerts and the sentence.
+    """
+    from app.services.question_recipients import question_recipients
+
+    key = capability_alert_key(drain, capability)
+    names = []
+    for item in open_items:
+        text = str(item or "").strip()
+        if text and text not in names:
+            names.append(text)
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == CAPABILITY_KIND, Alert.item_id == key,
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))
+    now = utcnow()
+    if not names:
+        for row in live:
+            row.cleared_at = now
+        if live:
+            db.commit()
+        return {"posted": False, "cleared": len(live), "alerts": [], "text": ""}
+    title, body = _capability_text(drain, capability, names)
+    if live and all(row.title == title and row.body == body for row in live):
+        return {"posted": False, "cleared": 0, "alerts": [r.id for r in live], "text": body}
+    users = question_recipients(
+        db, SimpleNamespace(project_id=project_id, prd_id=prd_id))["users"]
+    by_user = {row.user_id: row for row in live}
+    ids = []
+    for row in live:
+        if row.user_id not in users:
+            row.cleared_at = now
+    for uid in dict.fromkeys(users):
+        row = by_user.get(uid)
+        if row is not None and row.cleared_at is None:
+            row.title, row.body = title, body
+            ids.append(row.id)
+            continue
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=CAPABILITY_KIND, item_id=key, prd_id=prd_id or None, title=title,
+                    body=body, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"posted": bool(ids), "cleared": 0, "alerts": ids, "text": body}
+
+
 def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
     """Clear the live alert for this drain and reason: the reason is gone. Commits."""
     live = _live_stuck(db, project_id, key)

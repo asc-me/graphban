@@ -989,13 +989,16 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 
     if body.outcome == CAP_OUTCOME:
         return _post_cap_notice(body, db, key)
+    if body.outcome == CAPABILITY_OUTCOME:
+        return _post_capability_notice(body, db, key)
     if body.outcome == REFUSED_OUTCOME:
         return _post_refused_notice(body, db, key)
     if body.outcome in WATCHER_OUTCOMES:
         return _post_watcher_notice(body, db, key)
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
         raise HTTPException(422, "outcome is one of " + ", ".join(
-            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
+            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, CAPABILITY_OUTCOME,
+             REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -1023,6 +1026,10 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 #: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no
 #: Response Needed — hitting the cap is the limit working, not a fault.
 CAP_OUTCOME = "cap"
+
+#: A record waiting on a capability no live host declares (GRPH-2599). One notice
+#: on the drain, not a status change on the items. `condition` is the capability.
+CAPABILITY_OUTCOME = "capability"
 
 
 #: A watcher's start/idle/stuck notices (GRPH-2292, P115 D3), posted as `outcome`.
@@ -1142,6 +1149,31 @@ def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:
     if pid not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such project")
     return pid
+
+
+def _post_capability_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    """One notice on the drain naming the missing capability and who is waiting.
+
+    Empty `open_items` clears it. The items' statuses are not written.
+    """
+    from app.services import alerts as alerts_svc
+
+    drain = (body.drain or "").strip()
+    capability = (body.condition or "").strip()
+    if not drain or not capability:
+        raise HTTPException(422, "a capability notice names the drain and the capability")
+    pid = _watcher_project(db, key, body.project_id)
+    items = []
+    for row in body.open_items:
+        if row.item.strip() and row.item.strip() not in items:
+            items.append(row.item.strip())
+    out = alerts_svc.post_capability_notice(
+        db, pid, drain=drain, capability=capability, open_items=items)
+    text = out["text"] or (
+        f"drain {drain} no longer waits on {capability}" if not items else "")
+    return {"outcome": CAPABILITY_OUTCOME, "drain": drain, "capability": capability,
+            "items": items, "alerts": len(out["alerts"]), "cleared": out["cleared"],
+            "posted": out["posted"], "text": text}
 
 
 def _post_cap_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:

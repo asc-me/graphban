@@ -305,13 +305,22 @@ class CapabilityCache:
         self._at = -1e9
         self._extras: list[str] = []
         self._known = False
+        # Last `can_push` result. None is unread, which is not "cannot push".
+        self.push: bool | None = None
 
     def current(self, adapters=()) -> list[str]:
         self.probed = False
         moment = self.clock()
         if not self._known or moment - self._at >= self.interval:
-            self._extras = measured_capabilities(
-                self.repo, (), gh_probe=self.gh_probe, push_probe=self.push_probe)
+            gh = _probe(self.gh_probe or wt_mod.gh_can_read_prs, self.repo)
+            push = _probe(self.push_probe or wt_mod.can_push, self.repo)
+            self.push = push
+            extras: list[str] = []
+            if gh is True:
+                extras.append("gh")
+            if push is True:
+                extras.append("push")
+            self._extras = extras
             self._at = moment
             self._known = True
             self.probed = True
@@ -350,6 +359,9 @@ class DrainLeases:
         # GRPH-2594. The scopes this host may seat. None seats the whole record.
         self.scopes = [s for s in (scopes or []) if s] or None
         self.held: dict[str, list[str]] = {}
+        #: GRPH-2599. The last explicit capability list this host posted. None has
+        #: not been measured, and is not "lacks push".
+        self.capabilities: list[str] | None = None
         self.lease_seconds = 150
         self._kept_at = 0.0
         self._kept_key: tuple | None = None
@@ -392,9 +404,22 @@ class DrainLeases:
             return True
         return not _same_commit(sha, head)
 
+    def note_capabilities(self, capabilities: list[str] | None) -> None:
+        """Remember an explicit list. None does not clear one already posted."""
+        if capabilities is None:
+            return
+        self.capabilities = list(capabilities)
+
     def acquire(self, seed: str, items: list[str]) -> bool:
         """Lease the cluster `items` (seated under `seed`) for this host. True when granted."""
         if self.id_blocked:
+            return False
+        # GRPH-2599. The call. An explicit list without `push` seats nothing,
+        # and says so once. NULL (not yet stamped) still asks.
+        caps = self.capabilities
+        if isinstance(caps, list) and "push" not in caps:
+            self._say("no-push", "seating",
+                      f"drain {self.drain!r}: this host has no push; seating nothing")
             return False
         items = sorted({i for i in items if i})
         if not items:
@@ -403,6 +428,10 @@ class DrainLeases:
             return True
         got = self._ask(items)
         if got is None:
+            return False
+        if "lacks push" in str(got.get("reason") or ""):
+            self._say("no-push", "seating",
+                      f"drain {self.drain!r}: this host has no push; seating nothing")
             return False
         if got.get("granted"):
             self.held[seed] = items
@@ -471,7 +500,7 @@ class DrainLeases:
 
     def keep(self, live, owners: dict, *, capacity: int | None, adapters, force: bool = False,
              now: float | None = None, reservation_waits: dict | None = None,
-             capabilities: list | None = None) -> dict | None:
+             capabilities: list | None = None, push_absent: bool = False) -> dict | None:
         """Declare this host and renew the leases its live seats still build.
 
         A seed whose seat is no longer running is dropped here, so its cluster is given back on
@@ -481,6 +510,10 @@ class DrainLeases:
         does not measure leaves the stored list alone. Returns the server's reply, or None
         when nothing was posted or it did not land."""
         moment = self.clock() if now is None else now
+        # Unread push does not arm the seating gate. A list that contains `push`,
+        # or a probe that returned false (`push_absent`), does.
+        if capabilities is not None and (push_absent or "push" in capabilities):
+            self.note_capabilities(capabilities)
         running = [c for c in live if getattr(c, "running", False)]
         rows: list[dict] = []
         dropped = False
