@@ -1641,8 +1641,20 @@ export interface SyncBudget {
 }
 
 export interface ProjectSyncResult {
-  project: LocalSyncProject;
-  backfill: (SyncBackfill & { seeded?: number; skipped?: number; reason?: string | null; owner_label?: string | null }) | null;
+  /** GRPH-2660: a move to sync answers `{state: running, seeding: true}` at once — the seed runs
+   *  after the response, so there are no counts yet (not 0 of 0). The status read has them. */
+  project: Omit<LocalSyncProject, "backfill"> & { backfill: SyncBackfill | { state: "running"; seeding: true } };
+  backfill: ({
+    state: "running" | "done" | "parked" | "refused";
+    total?: number;
+    confirmed?: number;
+    parked?: number;
+    seeding?: boolean;
+    seeded?: number;
+    skipped?: number;
+    reason?: string | null;
+    owner_label?: string | null;
+  }) | null;
 }
 
 export interface CloudProjectsResult {

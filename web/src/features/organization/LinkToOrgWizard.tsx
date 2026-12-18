@@ -12,6 +12,7 @@ import { CONSOLE_URL } from "@/lib/routes";
 import type {
   CloudProject,
   LinkStartResult,
+  LocalSyncProject,
   ProjectPushResult,
   SyncProjectState,
   SyncStatus,
@@ -61,6 +62,57 @@ function storedChoice(projects: SyncProjectState[]): Record<string, SyncChoice> 
       : { level: "local", target: LOCAL };
   }
   return out;
+}
+
+/** How often ③'s live list reads `GET /api/sync/projects` while a row is saving or sending. */
+export const LIVE_POLL_MS = 2500;
+
+/** One row of ③'s live list (GRPH-2660). `pending` has not been sent yet; `saving` is in flight. */
+type LiveRow = { phase: "pending" | "saving" | "saved" | "failed"; reason?: string };
+
+function reducedMotion(): boolean {
+  // No matchMedia (jsdom, old browsers) is treated as reduced: the row is removed at once.
+  return typeof window === "undefined" || typeof window.matchMedia !== "function"
+    || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/** The reason a row's save failed, named for a person. Never the bare "Failed to fetch". */
+export function saveFailure(e: unknown, tag: string): string {
+  const owner = takenOwner(e);
+  if (owner !== null) return `Tag ${tag} is owned by another box (${owner})`;
+  const raw = e instanceof Error ? e.message : "";
+  if (e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(raw)) {
+    return "This box didn't answer";
+  }
+  const detail = errorDetail(e, "");
+  if (/could not reach the console|timed out|timeout/i.test(detail)) return "Console didn't answer";
+  return detail || "Couldn't save";
+}
+
+/** The row's live status line once its save is stored. `null` status is "not read yet". */
+function liveStatus(
+  level: SyncLevel,
+  status: LocalSyncProject | undefined | "unknown" | null,
+): { text: string; tone: "muted" | "ok" | "warn" | "fail"; bar?: number; parked?: boolean } {
+  if (level === "digests") return { text: "Digests on", tone: "ok" };
+  if (status === null) return { text: "Queued", tone: "muted" };
+  // A failed read, or a project the read did not report, is unknown — never 0%.
+  if (status === "unknown" || status === undefined) return { text: "Status unknown", tone: "muted" };
+  const b = status.backfill;
+  if (!b || b.state === "off") return { text: "Status unknown", tone: "muted" };
+  if (!("total" in b)) return { text: "Queued", tone: "muted" };
+  if (b.state === "done") return { text: "Synced", tone: "ok" };
+  if (b.state === "refused") return { text: "The console refused this project's sync", tone: "fail" };
+  const sent = `Sending ${b.confirmed.toLocaleString("en-US")} of ${b.total.toLocaleString("en-US")}`;
+  if (b.state === "parked") {
+    const why = status.parked?.reasons?.[0];
+    return {
+      text: `${sent} · ${b.parked.toLocaleString("en-US")} waiting${why ? ` · ${why}` : ""}`,
+      tone: "warn", bar: b.total ? b.confirmed / b.total : undefined, parked: true,
+    };
+  }
+  if (b.confirmed === 0) return { text: "Queued", tone: "muted" };
+  return { text: sent, tone: "muted", bar: b.total ? b.confirmed / b.total : undefined };
 }
 
 /** `409 tag_taken` carries the owner. Anything else is a normal save error. */
@@ -267,12 +319,15 @@ export function LinkToOrgWizard({
   readOnly = false,
   onLinked,
   onDone,
+  pollMs = LIVE_POLL_MS,
 }: {
   status: SyncStatus;
   initialStep?: WizardStep;
   readOnly?: boolean;
   onLinked?: () => void;
   onDone?: () => void;
+  /** ③'s live-list read interval. Tests shorten it. */
+  pollMs?: number;
 }) {
   const [step, setStep] = React.useState<WizardStep>(initialStep ?? resumeStep(status));
   // The env URL comes from console_url_env, set even on an unlinked box (GRPH-1537).
@@ -395,8 +450,16 @@ export function LinkToOrgWizard({
   // cloud list and the local tags have both been read.
   const [rows, setRows] = React.useState<Record<string, SyncChoice>>(() => storedChoice(status.projects));
   const [applied, setApplied] = React.useState(false);
-  const [owners, setOwners] = React.useState<Record<string, string>>({});
-  const [progress, setProgress] = React.useState<Record<string, { confirmed: number; total: number }>>({});
+  // ③ after Next (GRPH-2660): the live sync list. `null` is the editable list.
+  const [live, setLive] = React.useState<Record<string, LiveRow> | null>(null);
+  // The per-project status the box reports, read while the live list is open.
+  // `null` is not read yet; "unknown" is a failed read, shown as unknown and never as 0%.
+  const [liveRead, setLiveRead] = React.useState<Record<string, LocalSyncProject> | "unknown" | null>(null);
+  const [leaving, setLeaving] = React.useState<string[]>([]);
+  const [showLocal, setShowLocal] = React.useState(false);
+  const [saveCount, setSaveCount] = React.useState({ at: 0, of: 0 });
+  // Rows saved since the last status read started: a read from before the save is stale.
+  const awaiting = React.useRef<Set<string>>(new Set());
   const touched = React.useRef<Record<string, boolean>>({});
   const [pushes, setPushes] = React.useState<ProjectPushResult[] | null>(null);
   const [pushing, setPushing] = React.useState(false);
@@ -434,6 +497,53 @@ export function LinkToOrgWizard({
     setApplied(true);
   }, [step, cloud, projectsQ.isFetched, projectsQ.data, status.projects]);
 
+  // ③ live list: read the per-project status every few seconds while a row is saving or
+  // sending. A failed read is "unknown" for every row — it is never shown as 0%.
+  const liveSyncIds = live
+    ? status.projects.filter((p) => rows[p.project_id]?.level === "sync").map((p) => p.project_id)
+    : [];
+  const stillMoving = !!live && (
+    Object.values(live).some((r) => r.phase === "pending" || r.phase === "saving")
+    || liveSyncIds.some((id) => {
+      if (live[id]?.phase !== "saved") return false;
+      if (liveRead === null || liveRead === "unknown" || awaiting.current.has(id)) return true;
+      const b = liveRead[id]?.backfill;
+      // `off` on a row just saved as sync is the box not caught up yet: keep reading.
+      return !b || b.state === "running" || b.state === "off";
+    })
+  );
+  React.useEffect(() => {
+    if (step !== 3 || !live || !stillMoving) return;
+    let gone = false;
+    const read = async () => {
+      const asked = new Set(awaiting.current);
+      try {
+        const r = await api.syncCloudProjects();
+        if (gone) return;
+        if (!r.local) {
+          for (const id of asked) awaiting.current.delete(id);
+          setLiveRead("unknown");
+          return;
+        }
+        const byId: Record<string, LocalSyncProject> = {};
+        for (const l of r.local) byId[l.project_id] = l;
+        // Only a read that began after a row's save speaks for that row.
+        for (const id of asked) awaiting.current.delete(id);
+        setLiveRead(byId);
+      } catch {
+        if (gone) return;
+        // A failed read is unknown for every row, the ones just saved included.
+        for (const id of asked) awaiting.current.delete(id);
+        setLiveRead("unknown");
+      }
+    };
+    const timer = window.setInterval(() => void read(), pollMs);
+    return () => {
+      gone = true;
+      window.clearInterval(timer);
+    };
+  }, [step, live, stillMoving, pollMs]);
+
   const rowOf = (id: string): SyncChoice => rows[id] ?? { level: "local", target: LOCAL };
   const syncedCount = status.projects.filter((p) => rowOf(p.project_id).level === "sync").length;
   const digestsCount = status.projects.filter((p) => rowOf(p.project_id).level === "digests").length;
@@ -449,12 +559,6 @@ export function LinkToOrgWizard({
   function writeRow(id: string, row: SyncChoice) {
     touched.current[id] = true;
     setRows((prev) => ({ ...prev, [id]: row }));
-    setOwners((prev) => {
-      if (!prev[id]) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
   }
 
   function onSelect(id: string, value: string) {
@@ -477,62 +581,119 @@ export function LinkToOrgWizard({
       touched.current[p.project_id] = true;
     }
     setRows(next);
-    setOwners({});
   }
 
+  /** The level and target this project already has on the box, or null when it is not known. */
+  function unchanged(p: SyncProjectState, row: SyncChoice): boolean {
+    const stored = cloud.levels[p.project_id];
+    const mapped = !!(p.mapped && p.cloud_project_id);
+    if (row.level === "local") return !mapped || stored === "local";
+    if (!mapped || row.target === CREATE || !stored) return false;
+    return stored === row.level && p.cloud_project_id === row.target;
+  }
+
+  function bodyOf(row: SyncChoice) {
+    return row.target === CREATE
+      ? { sync_level: "sync", create_in_org: true }
+      : !row.target
+        ? { sync_level: row.level }
+        : {
+          sync_level: row.level,
+          cloud_project_id: row.target,
+          cloud_project_tag: cloud.projects.find((c) => c.id === row.target)?.tag ?? "",
+        };
+  }
+
+  const setLiveRow = (id: string, row: LiveRow) =>
+    setLive((prev) => (prev ? { ...prev, [id]: row } : prev));
+
+  /** Save one project. A failure is that row's, with its reason; the other rows go on. */
+  async function saveOne(p: SyncProjectState): Promise<boolean> {
+    const row = rowOf(p.project_id);
+    setLiveRow(p.project_id, { phase: "saving" });
+    try {
+      const saved = await api.putProjectSync(
+        p.project_id, row.level === "local" ? { sync_level: "local" } : bodyOf(row),
+      );
+      // A create the console never answered stores nothing: the save is not done.
+      const started = saved?.backfill;
+      if (started && started.reason && !started.seeding) {
+        setLiveRow(p.project_id, { phase: "failed", reason: saveFailure(new Error(started.reason), tagFor(p)) });
+        return false;
+      }
+      awaiting.current.add(p.project_id);
+      setLiveRow(p.project_id, { phase: "saved" });
+      return true;
+    } catch (e) {
+      setLiveRow(p.project_id, { phase: "failed", reason: saveFailure(e, tagFor(p)) });
+      return false;
+    }
+  }
+
+  /** ③ Next: turn the list into the live sync list and save only what changed. */
   async function saveAndPush() {
     setSaving(true);
     setErr(null);
+    setLiveRead(null);
+    setShowLocal(false);
     const entries = status.projects.map((p) => ({ p, row: rowOf(p.project_id) }));
+    const changed = entries.filter(({ p, row }) => !unchanged(p, row));
+    const first: Record<string, LiveRow> = {};
+    for (const { p } of entries) {
+      first[p.project_id] = { phase: changed.some((c) => c.p.project_id === p.project_id) ? "pending" : "saved" };
+    }
+    setLive(first);
+    const locals = entries.filter(({ row }) => row.level === "local").map(({ p }) => p.project_id);
+    if (!reducedMotion() && locals.length) {
+      setLeaving(locals);
+      window.setTimeout(() => setLeaving([]), 300);
+    } else {
+      setLeaving([]);
+    }
+    let failed = 0;
     try {
-      // Local first, while the mapping row still exists, so leaving sync can purge.
-      for (const { p, row } of entries) {
-        if (row.level === "local") await api.putProjectSync(p.project_id, { sync_level: "local" });
+      // Local first, while the mapping row still exists, so leaving sync can purge. Each
+      // project is saved on its own: nothing replaces the whole map, so a refused create
+      // leaves every stored mapping, its own included, where it was.
+      const order = [...changed.filter(({ row }) => row.level === "local"), ...changed.filter(({ row }) => row.level !== "local")];
+      for (const [i, { p }] of order.entries()) {
+        setSaveCount({ at: i + 1, of: order.length });
+        if (!(await saveOne(p))) failed += 1;
       }
-      // Each project is saved on its own. Nothing replaces the whole map, so a refused
-      // create leaves every stored mapping, its own included, where it was.
-      const found: Record<string, string> = {};
-      const prog: Record<string, { confirmed: number; total: number }> = {};
-      for (const { p, row } of entries) {
-        if (row.level === "local") continue;
-        const body = row.target === CREATE
-          ? { sync_level: "sync", create_in_org: true }
-          : !row.target
-            ? { sync_level: row.level }
-            : {
-              sync_level: row.level,
-              cloud_project_id: row.target,
-              cloud_project_tag: cloud.projects.find((c) => c.id === row.target)?.tag ?? "",
-            };
-        try {
-          const saved = await api.putProjectSync(p.project_id, body);
-          const started = saved?.backfill;
-          if (started && "total" in started && typeof started.total === "number"
-              && typeof started.confirmed === "number") {
-            prog[p.project_id] = { confirmed: started.confirmed, total: started.total };
-          }
-        } catch (e) {
-          const owner = takenOwner(e);
-          if (owner !== null) {
-            found[p.project_id] = owner;
-            continue;
-          }
-          throw e;
-        }
-      }
-      setProgress(prog);
-      if (Object.keys(found).length) {
-        setOwners(found);
-        return;
-      }
-      // Choosing nothing at ③ is a finished link: reopening shows Linked, not ③.
-      setLinkFinished(entries.every(({ row }) => row.level === "local"));
-      setStep(4);
-    } catch (e) {
-      setErr(errorDetail(e, "Could not save the project choices."));
     } finally {
       setSaving(false);
     }
+    // Choosing nothing at ③ is a finished link: reopening shows Linked, not ③.
+    if (!failed && entries.every(({ row }) => row.level === "local")) {
+      setLinkFinished(true);
+      setLive(null);
+      setStep(4);
+    }
+  }
+
+  async function retryRow(p: SyncProjectState) {
+    setSaving(true);
+    setSaveCount({ at: 1, of: 1 });
+    try {
+      await saveOne(p);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function retryParked(p: SyncProjectState) {
+    try {
+      await api.retryParked(p.project_id);
+    } catch (e) {
+      setLiveRow(p.project_id, { phase: "failed", reason: saveFailure(e, tagFor(p)) });
+    }
+  }
+
+  /** ③ Continue: every row is saved. Sending carries on in the background. */
+  function continueOn() {
+    setLinkFinished(status.projects.every((p) => rowOf(p.project_id).level === "local"));
+    setLive(null);
+    setStep(4);
   }
 
   async function push() {
@@ -655,6 +816,22 @@ export function LinkToOrgWizard({
           : "Sign in first."
       : "";
     onNext = () => setStep(3);
+  } else if (step === 3 && live) {
+    const failedRows = Object.values(live).filter((r) => r.phase === "failed").length;
+    if (saving) {
+      nextOff = true;
+      nextWhy = `Saving ${saveCount.at} of ${saveCount.of}…`;
+    } else if (failedRows) {
+      nextLabel = "Continue";
+      nextOff = true;
+      nextWhy = failedRows === 1
+        ? "1 project didn't save. Retry it, or go back to change it."
+        : `${failedRows} projects didn't save. Retry them, or go back to change them.`;
+    } else {
+      nextLabel = "Continue";
+      nextOff = readOnly;
+      onNext = continueOn;
+    }
   } else if (step === 3) {
     // Next waits for the rows to carry the stored levels: until `applied`, every mapped
     // row is still the storedChoice placeholder (sync), and saving would rewrite a
@@ -880,7 +1057,134 @@ export function LinkToOrgWizard({
             </>
           )}
           {cloud.state === "ok" && !applied && <p className="text-body text-faint">Reading projects…</p>}
-          {cloud.state === "ok" && applied && (
+          {live && (
+            <div className="space-y-2" data-testid="live-sync-list">
+              <div role="list" aria-label="Syncing projects" className="space-y-2">
+                {status.projects.map((p) => {
+                  const row = rowOf(p.project_id);
+                  const st = live[p.project_id] ?? { phase: "saved" };
+                  // A Local only row leaves the list once it is saved; a failed one stays to say why.
+                  if (row.level === "local" && st.phase !== "failed" && !leaving.includes(p.project_id)) return null;
+                  const out = row.level === "local" && st.phase !== "failed";
+                  let body: React.ReactNode;
+                  if (st.phase === "failed") {
+                    body = (
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span className="text-small text-st-blocked" data-live-status="failed">{st.reason}</span>
+                        <Button size="sm" variant="ghost" onClick={() => void retryRow(p)} disabled={readOnly || saving}>
+                          Retry
+                        </Button>
+                      </span>
+                    );
+                  } else if (st.phase === "pending" || st.phase === "saving") {
+                    const creating = st.phase === "saving" && row.target === CREATE;
+                    body = (
+                      <span className="text-small text-muted" data-live-status={st.phase}>
+                        {creating ? `Creating in ${orgLabel}…` : "Saving…"}
+                      </span>
+                    );
+                  } else if (out) {
+                    body = <span className="text-small text-faint">Local only</span>;
+                  } else {
+                    const read = awaiting.current.has(p.project_id) || liveRead === null
+                      ? null
+                      : liveRead === "unknown" ? liveRead : liveRead[p.project_id];
+                    const shown = liveStatus(row.level, read);
+                    body = (
+                      <span className="flex min-w-0 flex-1 flex-col gap-1">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span
+                            data-live-status={shown.text}
+                            className={cn(
+                              "text-small",
+                              shown.tone === "ok" && "text-st-done",
+                              shown.tone === "warn" && "text-st-wait",
+                              shown.tone === "fail" && "text-st-blocked",
+                              shown.tone === "muted" && "text-muted",
+                            )}
+                          >
+                            {shown.text}
+                          </span>
+                          {(shown.parked || shown.tone === "fail") && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={readOnly || saving}
+                              onClick={() => void (shown.parked ? retryParked(p) : retryRow(p))}
+                            >
+                              Retry
+                            </Button>
+                          )}
+                        </span>
+                        {shown.bar !== undefined && (
+                          <span
+                            role="progressbar"
+                            aria-label={`${tagFor(p)} sent`}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={Math.round(shown.bar * 100)}
+                            className="block h-0.5 w-full max-w-[220px] overflow-hidden rounded-full bg-line-2"
+                          >
+                            <span className="block h-full bg-accent" style={{ width: `${Math.round(shown.bar * 100)}%` }} />
+                          </span>
+                        )}
+                      </span>
+                    );
+                  }
+                  return (
+                    <div
+                      key={p.project_id}
+                      role="listitem"
+                      data-live-row={p.project_id}
+                      data-leaving={out ? "true" : undefined}
+                      className={cn(
+                        "flex flex-wrap items-center gap-3 transition-all duration-300 motion-reduce:transition-none",
+                        out && "max-h-0 overflow-hidden opacity-0",
+                      )}
+                    >
+                      <span className="w-32 min-w-0 truncate font-mono text-body" title={p.name}>
+                        {tagFor(p)}
+                      </span>
+                      {body}
+                    </div>
+                  );
+                })}
+              </div>
+              {(() => {
+                const locals = status.projects.filter(
+                  (p) => rowOf(p.project_id).level === "local" && live[p.project_id]?.phase !== "failed",
+                );
+                if (!locals.length) return null;
+                return (
+                  <>
+                    <p className="text-small text-faint" data-testid="stay-local">
+                      {locals.length === 1 ? "1 project stays local" : `${locals.length} projects stay local`}
+                      {" · "}
+                      <button
+                        type="button"
+                        className="text-accent underline-offset-2 hover:underline"
+                        aria-expanded={showLocal}
+                        onClick={() => setShowLocal((v) => !v)}
+                      >
+                        {showLocal ? "Hide" : "Show"}
+                      </button>
+                    </p>
+                    {showLocal && (
+                      <div role="list" aria-label="Local projects (read-only)" className="space-y-1">
+                        {locals.map((p) => (
+                          <div key={p.project_id} role="listitem" className="flex items-center gap-3 text-small text-faint">
+                            <span className="w-32 truncate font-mono" title={p.name}>{tagFor(p)}</span>
+                            <span>Local only</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          )}
+          {cloud.state === "ok" && applied && !live && (
             <>
               <p className="text-body text-muted">
                 {cloud.projects.length === 0
@@ -954,11 +1258,6 @@ export function LinkToOrgWizard({
                               : `☁ ${nameOf(row.target, p)}`}
                         </span>
                       </div>
-                      {owners[p.project_id] && (
-                        <p className="text-small text-st-blocked">
-                          {owners[p.project_id]} already uses this tag.
-                        </p>
-                      )}
                     </div>
                   );
                 })}
@@ -988,7 +1287,6 @@ export function LinkToOrgWizard({
             const r = pushing ? undefined : pushes?.find((x) => x.project_id === p.project_id);
             const chosen = rowOf(p.project_id);
             const tag = nameOf(chosen.target || p.cloud_project_id || "", p);
-            const back = progress[p.project_id];
             return (
               <div key={p.project_id} data-push-row className="flex items-baseline gap-3 text-body">
                 <span className="w-32 truncate">{p.name}</span>
@@ -1008,11 +1306,6 @@ export function LinkToOrgWizard({
                 )}
                 {r?.status === "unknown" && (
                   <span className="text-faint">? UNKNOWN — {unreachableText(consoleUrl, r.reason)}</span>
-                )}
-                {back && (
-                  <span className="font-mono text-[10px] text-muted">
-                    backfill {back.confirmed} of {back.total}
-                  </span>
                 )}
               </div>
             );
@@ -1069,7 +1362,13 @@ export function LinkToOrgWizard({
           </Button>
         )}
         {step > 1 && (
-          <Button size="sm" variant="ghost" onClick={() => setStep((step - 1) as WizardStep)} disabled={pushing || saving}>
+          <Button
+            size="sm"
+            variant="ghost"
+            // From ③'s live list, Back returns to the editable list with the choices kept.
+            onClick={() => (step === 3 && live ? setLive(null) : setStep((step - 1) as WizardStep))}
+            disabled={pushing || saving}
+          >
             ← Back
           </Button>
         )}

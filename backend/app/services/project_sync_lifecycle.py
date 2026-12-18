@@ -90,24 +90,56 @@ def _resume(db: Session, project_id: str, now: datetime) -> int:
     it, which is the relink skipping a full re-backfill. ``None`` from
     ``backfill`` means the project itself is missing — not an empty project —
     and queues nothing rather than reporting it caught up.
+
+    The manifest and the outbox are each read once (GRPH-2660). An entity
+    already queued is captured as before (its version climbs). New rows are
+    added after those, so ``capture``'s scan of the session's pending rows
+    stays empty instead of growing with every entity.
     """
     records = payload.backfill(db, project_id)
     if not records:
         return 0
+    confirmed = {
+        (kind, entity): digest for kind, entity, digest in db.execute(
+            select(SyncManifest.entity_type, SyncManifest.entity_id, SyncManifest.hash)
+            .where(SyncManifest.project_id == project_id)).all()
+    }
+    pending = {
+        (row.entity_type, row.entity_id): row for row in db.scalars(
+            select(SyncOutbox).where(SyncOutbox.project_id == project_id)).all()
+    }
+    mapping = db.get(SyncProject, project_id)
+    syncing = mapping is not None and mapping.sync_level == outbox.SYNC_LEVEL_SYNC
     queued = 0
+    fresh: list[SyncOutbox] = []
     for record in records:
-        manifest = db.get(SyncManifest, (project_id, record["type"], record["id"]))
-        if manifest is not None and manifest.hash == record["hash"]:
-            stale = db.get(SyncOutbox, (project_id, record["type"], record["id"]))
+        key = (record["type"], record["id"])
+        digest = confirmed.get(key)
+        if digest is not None and digest == record["hash"]:
+            stale = pending.get(key)
             if stale is not None:
                 db.delete(stale)
             continue
-        outbox.capture(
-            db, project_id=project_id, entity_type=record["type"], entity_id=record["id"],
-            change_class=outbox.CHANGE_EDIT, action="resume", now=now,
-        )
         queued += 1
+        if key in pending:
+            outbox.capture(
+                db, project_id=project_id, entity_type=record["type"], entity_id=record["id"],
+                change_class=outbox.CHANGE_EDIT, action="resume", now=now,
+            )
+        elif syncing:
+            fresh.append(SyncOutbox(
+                project_id=project_id, entity_type=record["type"], entity_id=record["id"],
+                version=1, hash=outbox._content_hash(record["type"], record["id"], "resume", None),
+                dirty_at=now, first_dirty_at=now, attempts=0, change_class=outbox.CHANGE_EDIT,
+            ))
+    if fresh:
+        db.add_all(fresh)
     return queued
+
+
+def resume(db: Session, project_id: str, now: datetime | None = None) -> int:
+    """``_resume`` for a caller that moved the level with ``resume=False``. Does not commit."""
+    return _resume(db, project_id, _now(now))
 
 
 def _finish_purge(db: Session, mapping: SyncProject, requested: str, *,
@@ -150,13 +182,16 @@ def _finish_purge(db: Session, mapping: SyncProject, requested: str, *,
 
 
 def set_level(db: Session, project_id: str, level: str, purge: bool = True, *,
-              user: User, now: datetime | None = None, transport=None) -> dict:
+              user: User, now: datetime | None = None, transport=None,
+              resume: bool = True) -> dict:
     """Move a project between ``sync``, ``digests``, and local only.
 
     ``purged`` is true only after DELETE returns 200. ``pending_purge`` is true
     when the console gave no answer; the manifest is still there and
     ``retry_pending_purges`` will try again. A box admin is required. The
-    change records ``enabled_by`` and ``enabled_at``.
+    change records ``enabled_by`` and ``enabled_at``. ``resume=False`` moves
+    the level and queues nothing: the save request (GRPH-2660) runs ``resume``
+    off the request, in ``project_sync_backfill.seed_project``.
     """
     if level not in _LEVELS:
         raise ValueError(
@@ -175,7 +210,8 @@ def set_level(db: Session, project_id: str, level: str, purge: bool = True, *,
         # still there; deleting it later would throw away the sync just turned on.
         mapping.pending_purge = None
         _audit(mapping, user, moment)
-        _resume(db, project_id, moment)
+        if resume:
+            _resume(db, project_id, moment)
         db.commit()
         return _answer(project_id, level, purged=False, pending=False)
 
