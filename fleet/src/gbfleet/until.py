@@ -54,7 +54,7 @@ from . import heartbeat as heartbeat_mod
 from .heartbeat import lapsed_under_live
 from . import spend as spend_mod
 from . import touchpoints as tp_mod
-from .spawn import LaunchFailed, VendorLimit
+from .spawn import LaunchFailed, ModelLimited, VendorLimit
 from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
@@ -132,7 +132,8 @@ from .until_merge import (
 )
 from .until_delegate import (
     CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, _effort_of, _fall_back,
-    notify_adapter_dead, _records_for, _ENTITLEMENT_LADDER, _ENTITLEMENT_USABLE, _aware, _rung_of,
+    notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
+    _ENTITLEMENT_USABLE, _aware, _rung_of,
     _adapter_vendors, _refresh_entitlement_registry, _ledger_row_for_record, _budget_spent_row,
     _record_sort_key, _ordered_records, _next_record, _mark_exhausted, _selecting,
     _capacity_detail, _report_capacity_utilization, _line_idle_for_bench, _need_past_refusals,
@@ -362,6 +363,28 @@ def cross_project_hold(wave) -> bool:
     return True
 
 
+def _tier_lane(want: str, tiers: TierTable | None) -> tuple[str, str] | None:
+    """`(adapter, model)` when `want` is a configured tier that names a model.
+
+    An unmapped tier, or a lane with no model, is not "the limited model": holding it
+    would stop every child on that adapter (GRPH-2665).
+    """
+    if tiers is None or not want or want not in tiers.lanes:
+        return None
+    lane = tiers.resolve(want)
+    if not lane.adapter or not lane.model:
+        return None
+    return lane.adapter, lane.model
+
+
+def _model_hold_covers(wave, unfinished: dict) -> bool:
+    """True when every unfinished item is held on a model usage limit (GRPH-2665)."""
+    held = getattr(wave, "model_holds", None) or {}
+    if not held or not unfinished:
+        return False
+    return all(item in held for item in unfinished)
+
+
 def cross_project_covers(wave, unfinished: dict) -> bool:
     """True when every unfinished item is one of this wave's cross-project waits.
 
@@ -464,6 +487,9 @@ def run(
     pool = list(seats or [])
     minted = 0
     wave = Wave()
+    # GRPH-2665. A previous process of this service already learned a model's reset.
+    # Loaded before the first delegate, so that model is not spawned again until then.
+    outcome_mod.load_model_limits(wave.adapters, state)
     view = DrainView(ref=drain) if drain else None
 
     def _stamp(report: Report) -> Report:
@@ -765,6 +791,7 @@ def run(
                 on_notice=on_notice,
                 drain=view,
                 progress=progress,
+                state=state,
               )
               loop_minted = got.minted
               return got
@@ -1300,6 +1327,7 @@ def _loop(
     on_notice: Callable[[dict], None] | None = None,
     drain: "DrainView | None" = None,
     progress: dict | None = None,
+    state: Path | None = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -1328,6 +1356,8 @@ def _loop(
     # Not `delegated`: marking them delegated hides them until the process
     # restarts, and the restart is what the open row then refuses.
     cooled: set[str] = set()
+    # GRPH-2665. (adapter, model) pairs whose usage-limit notice was already sent.
+    announced_limits: set[tuple[str, str]] = set()
     # GRPH-2349. The cooled items whose spawn failed on something transient (origin did
     # not answer). Uncooled at the end of the next exhausted pass whether or not a child
     # is live: clearing `cooled` only when nothing was live kept such an item out of a
@@ -1782,6 +1812,27 @@ def _loop(
                     if chosen[0] and chosen[0] not in wave.vendors_launched:
                         wave.vendors_launched.append(chosen[0])
                     return "spawned"
+                except ModelLimited as caught:
+                    # GRPH-2665. Not a ConfigError and not a cooled failure: the same item
+                    # is offered again until this model has been limited three times, and
+                    # then only that model is held. Withdrawing keeps the delegation from
+                    # sitting open while the next tier on this adapter still spawns.
+                    outcome_mod.save_model_limits(wave.adapters, state)
+                    if seed:
+                        _withdraw_spawn(seed, want or "cheap")
+                        delegated.discard(seed)
+                        retry.discard(seed)
+                    key = (caught.adapter, (caught.model or "").casefold())
+                    hold = wave.adapters.limited.get(key)
+                    if hold is not None and key not in announced_limits:
+                        announced_limits.add(key)
+                        sentence = outcome_mod.hold_sentence(hold)
+                        if seed:
+                            wave.model_holds[seed] = sentence
+                        notify_model_limited(
+                            planner, wave, None if line else prd, hold,
+                            item=seed or "", on_notice=on_notice)
+                    return "limited"
                 except VendorLimit as caught:
                     exc = caught
                     _mark_exhausted(wave, caught, chosen[0], record)
@@ -1879,11 +1930,29 @@ def _loop(
 
     # GRPH-2263: why the bench is still closed, logged once per distinct reason this run.
     bench_wait = _BenchWait()
+
+    def _model_hold_reason(_candidate: str, _details: dict, want: str) -> str | None:
+        """The notice when `want` maps only to a model this run is holding (GRPH-2665)."""
+        lane = _tier_lane(want, tiers)
+        if lane is None:
+            return None
+        hold = wave.adapters.matching_hold(lane[0], lane[1], outcome_mod.wall_now())
+        if hold is None:
+            return None
+        sentence = outcome_mod.hold_sentence(hold)
+        wave.model_holds[_candidate] = sentence
+        return sentence
     prune_state: dict = {}
     while True:
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        # GRPH-2665. A reset that arrived between polls puts the item back on offer.
+        # Sentences are rewritten by the next delegate pass, so a lifted hold is not
+        # still reported as the reason the run is waiting.
+        if wave.adapters.release_expired(outcome_mod.wall_now()):
+            outcome_mod.save_model_limits(wave.adapters, state)
+            wave.model_holds.clear()
         if drain is not None:
             # GRPH-2395. The record is read at the START of every cycle, before anything is
             # reaped, classified or seated against it: a scope a planner added since the
@@ -2275,6 +2344,7 @@ def _loop(
                                               acknowledge_reach=acknowledge_reach,
                                               leases=host_leases,
                                               refused_text=refused_text,
+                                              model_hold=_model_hold_reason,
                                               **{k: v for k, v in _drain_args(live).items()
                                                  if k != "capacity"})
             # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
@@ -2889,6 +2959,13 @@ def _finish(
                 reason = "waiting"
                 exit_code = 0
                 waiting_detail = "; ".join(wave.cross_project_waits or [])
+            elif unfinished and _model_hold_covers(wave, unfinished):
+                # GRPH-2665. Every remaining build item is waiting on a model's reset.
+                # That is waiting, not stuck: the adapter's other models already ran.
+                reason = "waiting"
+                exit_code = 0
+                waiting_detail = "; ".join(
+                    f"{item}: {wave.model_holds[item]}" for item in sorted(unfinished))
             elif unfinished:
                 reason = outcome_mod.STUCK
                 exit_code = 1

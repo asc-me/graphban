@@ -183,6 +183,43 @@ def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
     return notice
 
 
+def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *,
+                         item: str = "",
+                         on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """A notice that one model is usage-limited, not that the drain stalled (GRPH-2665).
+
+    The outcome is `waiting`: the item is held until the vendor's reset and the other
+    tiers on the same adapter keep spawning. A `stalled` outcome would read as the
+    adapter death this hold exists to avoid. Sent once, by the caller, when the hold
+    is first stored.
+    """
+    from .drain_outcome import hold_sentence
+
+    sentence = hold_sentence(hold)
+    open_items = [{"item": item or hold.display, "reason": sentence}]
+    notice = {
+        "prd": prd or None,
+        "outcome": "waiting",
+        "open": open_items,
+        "reason": sentence,
+        "model": hold.display,
+        "adapter": hold.adapter,
+        "reset": hold.reset_text if hold.reset_at is not None else "",
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if prd:
+        try:
+            planner.post_drain_notice(prd=prd, outcome="waiting", open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            observe.emit("drain_notice_failed", detail=str(exc))
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
+
+
 def _records_for(wave: Wave, adapter: str, matrix) -> list:
     """The stored records an adapter can launch: vendor text naming the adapter or its row's vendor."""
     names = {adapter}
@@ -666,7 +703,8 @@ def _spawn_one(
                                    post=getattr(planner, "post_observation", None),
                                    subagents=limits.subagents)
     mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats,
-            dict(wave.adapters.streak), dict(wave.adapters.dead))
+            dict(wave.adapters.streak), dict(wave.adapters.dead),
+            dict(wave.adapters.model_streak), dict(wave.adapters.limited))
 
     def start() -> None:
         # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides
@@ -709,6 +747,8 @@ def _spawn_one(
         wave.unused_seats = mark[2]
         wave.adapters.streak = dict(mark[3])
         wave.adapters.dead = dict(mark[4])
+        wave.adapters.model_streak = dict(mark[5])
+        wave.adapters.limited = dict(mark[6])
         warm.force_fresh = why
         warm.resumed = ""
         start()
@@ -2063,6 +2103,7 @@ def _delegate_next(
     leases: "heartbeat_mod.DrainLeases | None" = None,
     refused_text: dict[str, str] | None = None,
     batch_cap: int | None = None,
+    model_hold: Callable[[str, dict, str], str | None] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -2340,6 +2381,18 @@ def _delegate_next(
                              detail=f"{candidate}: last bounce needs_tier={suggested['value']}; "
                                     f"requesting it instead of {want}")
                 want = str(suggested["value"])
+            # GRPH-2665. A tier whose only model is usage-limited is not delegated until
+            # the vendor's reset. The next candidate — another model on the same adapter —
+            # is still seated. Not marked delegated: after the reset the same walk offers it.
+            if model_hold is not None:
+                held_reason = model_hold(candidate, details, want)
+                if held_reason:
+                    observe.emit("model_limited_hold", item=candidate, detail=held_reason)
+                    if bound_out is not None:
+                        held_ids = bound_out.setdefault("model_holds", [])
+                        if candidate not in held_ids:
+                            held_ids.append(candidate)
+                    continue
             note = f"gbfleet until, wave {wave_name}"
             code: str | None = None
             seed_delegation = ""

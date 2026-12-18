@@ -205,6 +205,24 @@ class VendorRefused(NeverRegistered):
     """
 
 
+class ModelLimited(LaunchFailed):
+    """One model's usage limit, not a dead adapter and not the whole account (GRPH-2665).
+
+    Not a `NeverRegistered`: three of those mark the adapter dead, and a Fable limit is
+    not Opus being broken. `reset_at` is the parsed instant the model can be offered
+    again; None means the vendor's clock could not be read and the hold lasts this process.
+    """
+
+    def __init__(self, message: str, adapter: str = "", said: str = "", model: str = "",
+                 reset_text: str = "", reset_at=None) -> None:
+        super().__init__(message)
+        self.adapter = adapter
+        self.said = said
+        self.model = model
+        self.reset_text = reset_text
+        self.reset_at = reset_at
+
+
 class VendorLimit(LaunchFailed):
     """The VENDOR ACCOUNT is out of quota — not a broken adapter (GRPH-829).
 
@@ -541,6 +559,19 @@ def _resolved(path: str) -> str:
         return path
 
 
+def _model_limit(line: str):
+    """A named-model usage limit in the child's last line, or None (GRPH-2665).
+
+    Imported here: `drain_outcome` does not import `spawn`, and a module-level import
+    the other way would close that loop the first time both load.
+    """
+    if not line:
+        return None
+    from .drain_outcome import parse_model_limit
+
+    return parse_model_limit(line)
+
+
 def _account_limit(child: Child) -> str:
     """What the child's adapter makes of its output, or "" when the adapter is unknown here.
 
@@ -846,6 +877,16 @@ def await_registration(
                     f"adapter {child.adapter!r}: the vendor account is out of quota, so no "
                     f"child can start until it resets. It said: {said}",
                     adapter=child.adapter, said=said,
+                )
+            # GRPH-2665. A named model's usage limit (Fable, not the session) is that model
+            # only. Checked after the account limit so "session limit" stays VendorLimit.
+            limited = _model_limit(last)
+            if limited is not None:
+                raise ModelLimited(
+                    f"adapter {child.adapter!r}: model {limited.model!r} is at its usage "
+                    f"limit until {limited.reset_text}. It said: {last[:240]}",
+                    adapter=child.adapter, said=last[:240], model=limited.model,
+                    reset_text=limited.reset_text, reset_at=limited.reset_at,
                 )
             # Both streams named, and both PRINTED. An empty stderr used to be rendered as
             # an empty tail with no hint that the other stream existed, which is how a
