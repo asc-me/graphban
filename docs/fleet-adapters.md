@@ -38,6 +38,14 @@ by default for exactly that reason: it reaches outside the worktree with the cre
 whoever started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a
 failure, and the summary says what to install.
 
+**The drain wants gh 2.97.0 or later.** It reads a red check's Actions log with
+`gh api .../actions/jobs/<id>/logs --allow-escape-sequences`; from 2.97.0 gh refuses a log
+carrying pytest colour without that flag (GHSA-3m3g-3wcr-px46). An older gh — Ubuntu packages
+2.46 — does not know the flag and answers `unknown flag`, so the read is retried without it and
+the escapes are stripped in Python; the CI-red note still names the failing tests (GRPH-2606).
+`gbfleet doctor` prints a `gh version` line that FAILs below 2.97.0, naming both versions, so
+the host owner upgrades rather than relying on the fallback.
+
 Neither travels on argv. The key comes from the environment and the seats from a file,
 because argv is world-readable.
 

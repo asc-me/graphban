@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -726,6 +727,42 @@ def check_gh_login(report: Report) -> None:
                    "run `gh auth login`; a working git push does not stand in for it")
 
 
+_GH_VERSION = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
+
+
+def check_gh_version(report: Report) -> None:
+    """GRPH-2606. A gh older than the one the drain's CI-log read is written for.
+
+    The drain reads Actions logs with `gh api --allow-escape-sequences`, a flag gh gained in
+    v2.97.0. An older gh (Ubuntu packages 2.46) refuses it; the drain falls back to a read
+    without it, but this names both versions so the host owner can upgrade rather than learn
+    it from a bounce note. Not installed adds no line, as for `gh login`.
+    """
+    if shutil.which("gh") is None:
+        return
+    from .until_merge import GH_ESCAPE_FLAG_VERSION
+    need = ".".join(map(str, GH_ESCAPE_FLAG_VERSION))
+    name = "gh version"
+    try:
+        proc = subprocess.run(["gh", "--version"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        report.add(name, UNKNOWN, "could not run `gh --version`")
+        return
+    m = _GH_VERSION.search(proc.stdout or "")
+    if proc.returncode != 0 or not m:
+        report.add(name, UNKNOWN, f"could not read a version from `gh --version`; need {need}+")
+        return
+    have = tuple(int(g) for g in m.groups())
+    shown = ".".join(m.groups())
+    if have >= GH_ESCAPE_FLAG_VERSION:
+        report.add(name, PASS, f"gh {shown} (need {need}+)")
+    else:
+        report.add(name, FAIL,
+                   f"gh {shown} is older than {need}, which the drain's CI-log read needs "
+                   "(`gh api --allow-escape-sequences`)",
+                   f"upgrade gh to {need} or later (cli.github.com); distro packages lag")
+
+
 def run(
     *,
     repo: Path,
@@ -785,6 +822,7 @@ def run(
     check_setup_executables(report, root)
     check_required_servers(report, root)
     check_gh_login(report)
+    check_gh_version(report)
     check_supervision_mode(report)
     check_service(report)
     check_installed_matches_checkout(report, root, box_channel)
