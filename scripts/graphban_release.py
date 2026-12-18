@@ -25,6 +25,7 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py promote 2026.12.50   # after the soak, a person
     python3 scripts/graphban_release.py promote 2026.12.49.1 # a patch, after patch_soak_hours
     python3 scripts/graphban_release.py promote fleet-v0.18.76.post1
+    python3 scripts/graphban_release.py promote 2026.12.52 fleet-v0.18.78  # box first
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # no pre-release: X.Y.Z -> rc1
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # promotion: rcN -> X.Y.Z
@@ -3008,17 +3009,53 @@ def _move_stable(repo: pathlib.Path, sha: str, *, dry_run: bool, git_run) -> int
     return 0
 
 
+def box_order_failure(tag: str, required: str | None, *, gh_run,
+                      promoted: frozenset[str] = frozenset()) -> str:
+    """Why a fleet or CLI cut `tag` cannot reach Stable before its box, or "".
+
+    `required` is `RELEASED_WITH` at the cut's commit (`released_with_at`): "" when
+    the file is not there (a fleet older than the check), None when it is there and
+    unreadable. A gbfleet refuses every box older than that CalVer, so Stable would
+    hold a fleet that refuses every Stable box until that CalVer is promoted. The box
+    is on Stable when its release is neither a draft nor a pre-release, or when it is
+    in `promoted` (promoted earlier in this same `promote` call). `--override` does
+    not reach this: it covers the soak and the cycle check only (GRPH-P133).
+    """
+    if required == "":
+        return ""
+    if required is None:
+        return (f"box first: {SERVER_COMPAT.as_posix()} at {tag} has no readable "
+                "RELEASED_WITH — cannot tell which box it needs; not promoting")
+    if required in promoted:
+        return ""
+    proc = gh_run(["release", "view", required, "--json", "tagName,isDraft,isPrerelease"])
+    view = _gh_json(proc) if proc.returncode == 0 else None
+    draft = view.get("isDraft") if isinstance(view, dict) else None
+    pre = view.get("isPrerelease") if isinstance(view, dict) else None
+    if not isinstance(draft, bool) or not isinstance(pre, bool):
+        return (f"box first: {tag} needs box {required} (its RELEASED_WITH), and GitHub "
+                f"did not say whether {required} is on Stable — not promoting")
+    if draft or pre:
+        return (f"box first: {tag} needs box {required} (its RELEASED_WITH), which is "
+                f"not on Stable yet — a Stable fleet would refuse every Stable box. "
+                f"Promote {required} first, or both in one call: "
+                f"`promote {required} {tag}`")
+    return ""
+
+
 def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run: bool = False,
                 fetch: bool = True, now: float | None = None, git_run=None, gh_run=gh,
                 cycles=None, blockers=None, holder: str | None = None,
-                publish_final=None) -> int:
+                publish_final=None, promoted_boxes: frozenset[str] = frozenset()) -> int:
     """Promote a Beta cut that has soaked, or refuse and name every check that failed.
 
     A box cut loses its pre-release mark and becomes `/releases/latest`. A fleet or CLI
     cut publishes the final `X.Y.Z` from the same commit the pre-release was built from.
     A cut from `main` also moves `stable` to that commit. `--override` skips the soak
     and the clean-cycle check, never an open blocker, and the reason is written on the
-    release with who promoted it.
+    release with who promoted it. A fleet or CLI cut whose `RELEASED_WITH` box is not
+    on Stable is refused, override or not (`box_order_failure`); `promoted_boxes`
+    names boxes this same call already promoted.
     """
     run = git_run or git
     try:
@@ -3083,6 +3120,11 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
         version=tag, kind=kind, ran=ran, on_main=on_main, published_at=published_at,
         now=moment, rules=rules, cycles=cycle_body["cycles"], blockers=open_blockers,
         override=override)
+    if kind != "box":
+        order = box_order_failure(tag, released_with_at(repo, sha, git_run=run),
+                                  gh_run=gh_run, promoted=promoted_boxes)
+        if order:
+            failed.append(order)
     if failed:
         return _fail("; ".join(failed))
     who = holder or default_holder()
@@ -3096,6 +3138,8 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
         print(f"promote {tag}: soak {rules[rule]}h met ({where})")
         print(f"promote {tag}: clean cycle of {ran} on a Beta host")
     print(f"promote {tag}: no open blocker")
+    if kind != "box":
+        print(f"promote {tag}: the box its RELEASED_WITH names is on Stable")
     if kind == "box":
         body = (release_body.rstrip() + "\n\n" + note).strip() + "\n"
         # The soak already passed. The box edit still has to keep the tarball: a
@@ -3141,6 +3185,35 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
     print(note)
     if on_main and not patch:
         return _move_stable(repo, sha, dry_run=False, git_run=run)
+    return 0
+
+
+def promote_order(versions: list[str]) -> list[str]:
+    """Box cuts first, then fleet and CLI, each group in the order given.
+
+    A fleet or CLI cut needs its `RELEASED_WITH` box on Stable, so `promote <box>
+    <fleet>` and `promote <fleet> <box>` both promote the box first.
+    """
+    boxes, rest = [], []
+    for v in versions:
+        (boxes if parse_box_version(normalize_tag((v or "").strip())) else rest).append(v)
+    return boxes + rest
+
+
+def cmd_promote_many(repo: pathlib.Path, versions: list[str], **kw) -> int:
+    """Promote each version, boxes first; stop at the first refusal.
+
+    A box promoted here counts as on Stable for a fleet or CLI cut later in the same
+    call (a dry run counts what it would promote).
+    """
+    promoted: set[str] = set()
+    for v in promote_order(versions):
+        rc = cmd_promote(repo, v, promoted_boxes=frozenset(promoted), **kw)
+        if rc != 0:
+            return rc
+        box = parse_box_version(normalize_tag(v.strip()))
+        if box is not None:
+            promoted.add(format_box_version(*box))
     return 0
 
 
@@ -3387,7 +3460,9 @@ def main(argv: list[str] | None = None) -> int:
         "promote",
         help="promote a soaked Beta cut to Stable, or refuse and name the check")
     p_promote.add_argument(
-        "version", help="YYYY.MM.N, YYYY.MM.N.P, fleet-vX.Y.Z, fleet-vX.Y.Z.postN, or cli-v…")
+        "version", nargs="+",
+        help="YYYY.MM.N, YYYY.MM.N.P, fleet-vX.Y.Z, fleet-vX.Y.Z.postN, or cli-v…; "
+             "several are promoted box first")
     p_promote.add_argument("--override", default="",
                            help="skip the soak and the cycle check, never an open blocker")
     p_promote.add_argument("--no-fetch", action="store_true")
@@ -3446,8 +3521,8 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
     if args.cmd == "promote":
-        return cmd_promote(repo, args.version, override=args.override,
-                           dry_run=args.dry_run, fetch=not args.no_fetch)
+        return cmd_promote_many(repo, args.version, override=args.override,
+                                dry_run=args.dry_run, fetch=not args.no_fetch)
     return _fail(f"unknown command {args.cmd}")
 
 

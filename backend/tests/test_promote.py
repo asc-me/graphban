@@ -37,8 +37,10 @@ def _proc(stdout="", stderr="", code=0):
 
 
 class Git:
-    def __init__(self, *, on_main=0, rules=RULES, tag=BOX):
+    def __init__(self, *, on_main=0, rules=RULES, tag=BOX, compat=None):
         self.on_main = on_main
+        # `RELEASED_WITH` in SERVER_COMPAT at the cut's commit; None: no such file.
+        self.compat = compat
         self.rules = rules
         self.tag = tag
         self.tag_time = str(int(T_PUBLISHED))
@@ -49,6 +51,10 @@ class Git:
         self.calls.append(args)
         if args[0] == "ls-remote":
             return _proc(f"{SHA}\trefs/tags/{self.tag}\n")
+        if args[0] == "show" and args[1].endswith(":" + rel.SERVER_COMPAT.as_posix()):
+            if self.compat is None:
+                return _proc(code=128, stderr="no such path")
+            return _proc(f'RELEASED_WITH = "{self.compat}"\n')
         if args[0] == "show":
             return _proc(self.rules)
         if args[0] == "merge-base":
@@ -72,8 +78,10 @@ class GH:
 
     def __init__(self, *, prerelease=True, draft=False, created=PUBLISHED, body="Beta notes",
                  digest=DIGEST, change_digest=None, listed=True, latest_after=True,
-                 tag=BOX):
+                 tag=BOX, boxes=None):
         self.prerelease = prerelease
+        # Other box releases by CalVer: {calver: is_prerelease}. A fleet's RELEASED_WITH.
+        self.boxes = dict(boxes or {})
         self.draft = draft
         self.created_at = created
         self.body = body
@@ -90,6 +98,9 @@ class GH:
 
     def __call__(self, args):
         self.calls.append(list(args))
+        if args[:2] == ["release", "view"] and args[2] in self.boxes:
+            return _proc(json.dumps({"tagName": args[2], "isDraft": False,
+                                     "isPrerelease": self.boxes[args[2]]}))
         if args[:2] == ["release", "view"]:
             digest = self.digest
             if self.edited_flag and self.change_digest is not None:
@@ -520,3 +531,144 @@ def test_fleet_patch_promotes_the_post_after_the_canary_cycle(capsys):
     err3 = capsys.readouterr().err
     assert rc3 == 1
     assert f"cycle: no Beta host has run {FLEET_POST}" in err3
+
+
+BETA_BOX = "2026.12.52"
+FLEET_RC = "fleet-v0.18.78"
+
+
+def _fleet_cycle():
+    return _cycles(_beta(fleet_version="0.18.78rc1", box_version=BETA_BOX))
+
+
+def test_a_fleet_whose_released_with_box_is_still_beta_is_refused(capsys):
+    """GRPH-2664. Sabotage: drop the box_order_failure call in cmd_promote; this
+    publishes the fleet and the test fails."""
+    git = Git(on_main=1, tag=FLEET_RC, compat=BETA_BOX)
+    gh = GH(boxes={BETA_BOX: True})
+
+    def upload(*_a, **_k):
+        raise AssertionError("published a fleet whose box is still Beta")
+
+    rc = _promote(git, gh, version=FLEET_RC, cycles=_fleet_cycle(), publish_final=upload)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"needs box {BETA_BOX} (its RELEASED_WITH), which is not on Stable" in err
+    assert f"Promote {BETA_BOX} first" in err
+    assert gh.created() is None and not git.pushed_stable()
+
+
+def test_override_does_not_skip_the_box_order(capsys):
+    git = Git(on_main=1, tag=FLEET_RC, compat=BETA_BOX)
+    gh = GH(boxes={BETA_BOX: True})
+
+    def upload(*_a, **_k):
+        raise AssertionError("override published a fleet whose box is still Beta")
+
+    rc = _promote(git, gh, version=FLEET_RC, override="operator saw it", cycles=_cycles(),
+                  publish_final=upload)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"needs box {BETA_BOX}" in err
+    assert "soak:" not in err and "cycle:" not in err
+
+
+def test_the_same_fleet_after_its_box_is_promoted_is_accepted(capsys):
+    git = Git(on_main=1, tag=FLEET_RC, compat=BETA_BOX)
+    gh = GH(boxes={BETA_BOX: False})
+    seen = {}
+
+    def upload(repo, sha, kind, final):
+        seen["call"] = (sha, kind, final)
+        return 0
+
+    rc = _promote(git, gh, version=FLEET_RC, cycles=_fleet_cycle(), publish_final=upload)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["call"] == (SHA, "fleet", "0.18.78")
+    assert "RELEASED_WITH names is on Stable" in out
+
+
+def test_a_cli_cut_is_held_to_the_same_box_order(capsys):
+    git = Git(on_main=1, tag="cli-v1.2.3", compat=BETA_BOX)
+    gh = GH(boxes={BETA_BOX: True})
+    rc = _promote(git, gh, version="cli-v1.2.3",
+                  cycles=_cycles(_beta(cli_version="1.2.3rc1")),
+                  publish_final=lambda *_a, **_k: 0)
+    err = capsys.readouterr().err
+    assert rc == 1 and f"needs box {BETA_BOX}" in err
+
+
+def test_an_unreadable_released_with_or_box_release_refuses(capsys):
+    git = Git(on_main=1, tag=FLEET_RC, compat="not-a-calver")
+    rc = _promote(git, GH(), version=FLEET_RC, cycles=_fleet_cycle(),
+                  publish_final=lambda *_a, **_k: 0)
+    err = capsys.readouterr().err
+    assert rc == 1 and "no readable RELEASED_WITH" in err
+
+    git2 = Git(on_main=1, tag=FLEET_RC, compat=BETA_BOX)
+    gh2 = GH()
+    gh2.boxes = {}
+    gh2.view_code = 1
+    rc2 = _promote(git2, gh2, version=FLEET_RC, cycles=_fleet_cycle(),
+                   publish_final=lambda *_a, **_k: 0)
+    err2 = capsys.readouterr().err
+    assert rc2 == 1 and f"did not say whether {BETA_BOX} is on Stable" in err2
+
+
+class TwoTags(Git):
+    """One remote with both the box tag and the fleet tag on the same commit."""
+
+    def __call__(self, repo, *args, check=False):
+        if args[0] == "ls-remote":
+            self.calls.append(args)
+            name = args[-1].rsplit("/", 1)[-1]
+            return _proc(f"{SHA}\trefs/tags/{name}\n")
+        return super().__call__(repo, *args, check=check)
+
+
+def test_box_and_fleet_in_one_call_promote_the_box_first(capsys):
+    assert rel.promote_order([FLEET_RC, BETA_BOX, "cli-v1.2.3"]) == [
+        BETA_BOX, FLEET_RC, "cli-v1.2.3"]
+    git = TwoTags(on_main=1, compat=BETA_BOX)
+    gh = GH(tag=BETA_BOX)
+    uploads: list[str] = []
+    rc = rel.cmd_promote_many(
+        REPO, [FLEET_RC, BETA_BOX], override="", dry_run=False, fetch=False,
+        now=T_PUBLISHED + 25 * HOUR, git_run=git, gh_run=gh,
+        cycles=_cycles(_beta(box_version=BETA_BOX),
+                       _beta(fleet_version="0.18.78rc1", box_version=BETA_BOX)),
+        blockers=_none(), holder="ada@box",
+        publish_final=lambda repo, sha, kind, final: uploads.append(final) or 0)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert out.index(f"promoted {BETA_BOX}") < out.index(f"promote {FLEET_RC}:")
+    assert gh.edited() is not None and uploads == ["0.18.78"]
+
+
+def test_a_box_promoted_earlier_in_the_call_counts_without_reading_it_again(capsys):
+    git = Git(on_main=1, tag=FLEET_RC, compat=BETA_BOX)
+    gh = GH(boxes={BETA_BOX: True})
+    rc = rel.cmd_promote(
+        REPO, FLEET_RC, fetch=False, now=T_PUBLISHED + 25 * HOUR, git_run=git, gh_run=gh,
+        cycles=_fleet_cycle(), blockers=_none(), holder="ada@box",
+        publish_final=lambda *_a, **_k: 0, promoted_boxes=frozenset({BETA_BOX}))
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert not any(c[:3] == ["release", "view", BETA_BOX] for c in gh.calls)
+
+
+def test_a_refused_box_in_one_call_stops_before_the_fleet(capsys):
+    git = Git(on_main=1, tag=BETA_BOX)
+    gh = GH(tag=BETA_BOX)
+
+    def upload(*_a, **_k):
+        raise AssertionError("published the fleet after its box was refused")
+
+    rc = rel.cmd_promote_many(
+        REPO, [FLEET_RC, BETA_BOX], override="", dry_run=False, fetch=False,
+        now=T_PUBLISHED + 1 * HOUR, git_run=git, gh_run=gh,
+        cycles=_cycles(_beta(box_version=BETA_BOX)), blockers=_none(), holder="ada@box",
+        publish_final=upload)
+    err = capsys.readouterr().err
+    assert rc == 1 and f"{BETA_BOX} has been on Beta for 1.0h, shorter than" in err
