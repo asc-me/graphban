@@ -1925,6 +1925,22 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
     return list(texts), "; ".join(said)
 
 
+#: GRPH-2618. After a fleet tag publishes, one drain host proves a full cycle before the rest
+#: upgrade. fleet 0.18.75 went to every drain at once and its cross-project wait pass stalled
+#: every `--line` and `--drain` run for hours; one `--line` cycle on one host would have shown
+#: `stall … last action: start` in two minutes. docs/releasing.md "Roll out a new gbfleet".
+ROLL_OUT_PASS = ("idle", "idle-with-waits", "a seated child")
+ROLL_OUT_FAIL = ("stall", "stalled", "server_error", "config")
+
+
+def roll_out_step(version: str) -> str:
+    """The last line `fleet-bump` prints: the canary roll-out of the published version."""
+    return (f"Roll out (docs/releasing.md): once graphban-fleet {version} is on PyPI, upgrade ONE "
+            f"drain host (the canary), run or wait for one full cycle of a `--line` drain there, "
+            f"and pass only on {', '.join(ROLL_OUT_PASS)}; {', '.join(ROLL_OUT_FAIL)} fails it. "
+            f"The other hosts wait until the canary passes.")
+
+
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
     version = normalize_tag(version.strip().removeprefix("fleet-v"))
     try:
@@ -1937,6 +1953,8 @@ def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) 
     print()
     print(f"Commit, open a PR, merge to main, then: git tag fleet-v{version} && "
           f"git push origin fleet-v{version}")
+    print()
+    print(roll_out_step(version))
     return 0
 
 
