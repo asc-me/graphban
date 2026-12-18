@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -27,7 +29,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "1.0.2" and len(tpl.tasks) >= 16
+    assert tpl.version == "1.0.3" and len(tpl.tasks) >= 16
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -115,3 +117,88 @@ def test_built_wheel_contains_template():
         names = zipfile.ZipFile(wheel).namelist()
     for rel in ("suite.toml", "fixture.py", "README.md", "hash.toml"):
         assert f"gbfleet/bench/template/{rel}" in names
+
+
+# GRPH-2643: a build brief must state everything its held-out tests check. Each entry is the
+# most literal implementation of one brief's rule, written from its wording alone and keyed by
+# that wording. A reworded brief has no entry until someone writes one from the new text.
+LITERAL = {
+    "Lowercase `text`, turning each run of non-alphanumerics into one '-'; the result has no "
+    "leading or trailing '-'.":
+        "import re\n\n\ndef slugify(text):\n"
+        "    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')\n",
+    "Limit `x` to the closed range [lo, hi].":
+        "def clamp(x, lo, hi):\n    return lo if x < lo else hi if x > hi else x\n",
+    "True when the letters and digits of `s`, lowercased, read the same reversed.":
+        "def is_palindrome(s):\n    t = ''.join(c for c in s if c.isalnum()).lower()\n    return t == t[::-1]\n",
+    "Split `xs` into lists of at most `n`; ValueError when n < 1.":
+        "def chunk(xs, n):\n    if n < 1:\n        raise ValueError(n)\n"
+        "    return [list(xs[i:i + n]) for i in range(0, len(xs), n)]\n",
+    "Map each lowercased whitespace-separated word of `s` to its count.":
+        "from collections import Counter\n\n\ndef word_count(s):\n    return dict(Counter(s.lower().split()))\n",
+    "Roman numeral for 1..3999; ValueError outside that range.":
+        "def roman(n):\n    if not 1 <= n <= 3999:\n        raise ValueError(n)\n"
+        "    out = ''\n    for v, s in ((1000, 'M'), (900, 'CM'), (500, 'D'), (400, 'CD'), (100, 'C'),\n"
+        "                 (90, 'XC'), (50, 'L'), (40, 'XL'), (10, 'X'), (9, 'IX'), (5, 'V'), (4, 'IV'),\n"
+        "                 (1, 'I')):\n        while n >= v:\n            out += s\n            n -= v\n    return out\n",
+}
+
+#: Briefs that understated their held-out tests before 1.0.3, with their literal readings.
+UNDERSTATED = {
+    "Lowercase `text`, turning each run of non-alphanumerics into one '-'.":
+        "import re\n\n\ndef slugify(text):\n    return re.sub(r'[^a-z0-9]+', '-', text.lower())\n",
+    "True when `s` reads the same reversed, ignoring case and punctuation.":
+        "import string\n\n\ndef is_palindrome(s):\n"
+        "    t = ''.join(c for c in s if c not in string.punctuation).lower()\n    return t == t[::-1]\n",
+}
+
+_BUILD_TASKS = [t for t in load(suite_mod.template_manifest()).tasks if t.kind == "build"]
+
+
+def _rule(task) -> str:
+    """The rule a build brief states: the text after `sig`: and before the test instruction."""
+    m = re.search(r"Implement `[^`]+`: (.*) Add your own test", task.description)
+    assert m, f"{task.id}: brief does not read 'Implement `sig`: <rule> Add your own test'"
+    return m.group(1)
+
+
+def _held_out_passes(repo: Path, task, impl: str, work: Path) -> tuple[bool, str]:
+    """Run `task`'s held-out tests (from its reference ref) against `impl` in place of the stub."""
+    (mod,) = [p for p in task.touchpoints if p.startswith("pkg/")]
+    for rel in ("pkg/__init__.py", "tests/__init__.py"):
+        (work / rel).parent.mkdir(parents=True, exist_ok=True)
+        (work / rel).write_text("", encoding="utf-8")
+    (work / mod).write_text(impl, encoding="utf-8")
+    for test in task.check.tests:
+        held = subprocess.run(["git", "-C", str(repo), "show", f"{task.reference}:{test}"],
+                              capture_output=True, text=True, check=True).stdout
+        (work / test).write_text(held, encoding="utf-8")
+    done = subprocess.run([sys.executable, "-m", "unittest", *task.check.tests], cwd=work,
+                          capture_output=True, text=True)
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def test_every_template_build_task_is_checked_literally():
+    assert len(_BUILD_TASKS) == fixture.BUILD_COUNT
+
+
+@pytest.mark.parametrize("task", _BUILD_TASKS, ids=lambda t: t.id)
+def test_literal_reading_of_build_brief_passes_held_out_tests(task, repo, tmp_path):
+    rule = _rule(task)
+    n = int(task.reference.removeprefix("m").removesuffix("-ref"))
+    # The stub's docstring is the brief too: it must say the same thing.
+    assert fixture.BUILD[n][2] == rule, f"{task.id}: suite.toml brief and fixture stub disagree"
+    assert rule in LITERAL, (f"{task.id}: no literal implementation of its brief {rule!r}; "
+                             "write one from the wording alone, then make the held-out tests agree")
+    ok, out = _held_out_passes(repo, task, LITERAL[rule], tmp_path)
+    assert ok, f"{task.id}: a literal reading of the brief fails its held-out tests\n{out}"
+
+
+@pytest.mark.parametrize("rule", sorted(UNDERSTATED))
+def test_understated_briefs_fail_held_out_tests(rule, repo, tmp_path):
+    """The check catches the briefs this suite used to ship: their literal readings go red."""
+    name = re.search(r"def (\w+)\(", UNDERSTATED[rule]).group(1)
+    (task,) = [t for t in _BUILD_TASKS if t.title.startswith(f"Implement {name}(")]
+    assert _rule(task) != rule
+    ok, _ = _held_out_passes(repo, task, UNDERSTATED[rule], tmp_path)
+    assert not ok
