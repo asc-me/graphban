@@ -327,3 +327,158 @@ def test_a_refused_create_keeps_the_existing_mapping(client, auth, db, monkeypat
     with SessionLocal() as check:
         row = check.get(SyncProject, "core")
         assert row is not None and row.cloud_project_id == "cloud-1"
+
+
+# --- GRPH-2660: the save returns at once; seeding runs off the request ---------------------
+
+def _fake_records(n: int, prefix: str = "GRPH") -> list[dict]:
+    return [{"type": "item", "id": f"{prefix}-{i}", "hash": f"sha256:{i:064x}"} for i in range(n)]
+
+
+def _outbox_count(project_id: str) -> int:
+    from sqlalchemy import func, select
+
+    with SessionLocal() as check:
+        return check.scalar(
+            select(func.count()).select_from(SyncOutbox).where(SyncOutbox.project_id == project_id))
+
+
+def test_a_5000_entity_save_returns_running_at_once_and_the_seed_then_completes(
+        client, auth, db, monkeypatch):
+    """Moving the seed back into the request puts rows on the outbox before the PUT
+    returns, and the first count fails."""
+    import time
+
+    from app.services import project_sync_backfill as backfill
+    from app.services import project_sync_payload as payload
+
+    records = _fake_records(5000)
+    monkeypatch.setattr(backfill, "list_entities", lambda _db, _pid: list(records))
+    monkeypatch.setattr(payload, "backfill", lambda _db, _pid: list(records))
+    jobs: list[tuple] = []
+    real_seed = backfill.seed_project
+    monkeypatch.setattr(backfill, "seed_project", lambda *a, **kw: jobs.append((a, kw)))
+    _stub_console(monkeypatch)
+    _link(db)
+    db.add(SyncProject(local_project_id="core", cloud_project_id="cloud-1", sync_level="digests"))
+    db.commit()
+
+    began = time.monotonic()
+    saved = client.put("/api/sync/projects/core", headers=auth, json={"sync_level": "sync"})
+    took = time.monotonic() - began
+    assert saved.status_code == 200, saved.text
+    assert took < 1.0, f"the save took {took:.2f}s"
+    assert saved.json()["project"]["backfill"] == {"state": "running", "seeding": True}
+    assert saved.json()["backfill"]["state"] == "running"
+    assert "total" not in saved.json()["backfill"]
+    with SessionLocal() as check:
+        assert check.get(SyncProject, "core").sync_level == "sync"
+    # Stored and committed, nothing seeded yet: the seed is the deferred job.
+    assert _outbox_count("core") == 0
+    assert jobs == [(("core",), {"resume": True})]
+
+    # Resume queues every unconfirmed entity; the seed then finds each one queued.
+    began = time.monotonic()
+    assert real_seed("core", resume=True) == {"seeded": 0, "skipped": 0}
+    assert time.monotonic() - began < 10
+    assert _outbox_count("core") == 5000
+    listed = _local(client.get("/api/sync/projects", headers=auth).json())
+    assert listed["backfill"] == {"total": 5000, "confirmed": 0, "parked": 0, "state": "running"}
+    # A second seed queues nothing twice.
+    assert real_seed("core") == {"seeded": 0, "skipped": 0}
+    assert _outbox_count("core") == 5000
+
+
+def test_seeding_and_status_read_the_manifest_and_outbox_in_batched_queries(db, monkeypatch):
+    """One query per entity (the old ``db.get`` loop) makes the large count climb."""
+    from sqlalchemy import event
+
+    from app.db import engine
+    from app.models import SyncManifest
+    from app.services import project_sync_backfill as backfill
+
+    db.add(SyncProject(local_project_id="core", cloud_project_id="cloud-1", sync_level="sync"))
+    db.commit()
+
+    def measure(n: int) -> tuple[int, int]:
+        records = _fake_records(n, prefix=f"N{n}")
+        db.query(SyncOutbox).filter(SyncOutbox.project_id == "core").delete()
+        db.query(SyncManifest).filter(SyncManifest.project_id == "core").delete()
+        # Half confirmed, so both branches run.
+        for record in records[: n // 2]:
+            db.add(SyncManifest(project_id="core", entity_type="item", entity_id=record["id"],
+                                hash=record["hash"], version=1))
+        db.commit()
+        monkeypatch.setattr(backfill, "list_entities", lambda _db, _pid: list(records))
+        seen: list[str] = []
+
+        def count(conn, cursor, statement, *args):
+            seen.append(statement)
+
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            seeded, skipped = backfill._seed(db, "core", records, T0)
+            db.flush()
+            seed_queries = len([q for q in seen if not q.lstrip().upper().startswith("INSERT")])
+            seen.clear()
+            status = backfill.backfill_status(db, "core")
+            status_queries = len(seen)
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        db.commit()
+        assert (seeded, skipped) == (n - n // 2, n // 2)
+        assert status["total"] == n and status["confirmed"] == n // 2
+        return seed_queries, status_queries
+
+    small = measure(10)
+    large = measure(600)
+    assert large[0] <= small[0], (small, large)
+    assert large[1] <= small[1], (small, large)
+    assert large[1] <= 4
+
+
+def test_a_request_that_dies_after_the_console_201_finishes_on_retry(client, auth, db, monkeypatch):
+    """The mapping is committed as soon as the console answers. The retry finds it,
+    registers nothing again, and finishes the link."""
+    from app.services import project_sync_admin as admin
+
+    fake = FakeConsole()
+    fake.add_deployment(TOKEN, engineer="eng-ada", label="Ada")
+    _bind_transport(monkeypatch, fake)
+    _link(db)
+    items_svc.create_item(db, project_id="web", title="to seed", status="next")
+    calls: list[str] = []
+    real_register = client_mod.register_project
+
+    def counted(*a, **kw):
+        calls.append("register")
+        return real_register(*a, **kw)
+
+    from app.services import project_sync_backfill as backfill
+    monkeypatch.setattr(backfill, "register_project", counted)
+
+    def dies(*a, **kw):
+        raise RuntimeError("the request died after the console answered")
+
+    real_view = admin.project_view
+    monkeypatch.setattr(admin, "project_view", dies)
+    with pytest.raises(RuntimeError):
+        client.put("/api/sync/projects/web", headers=auth,
+                   json={"sync_level": "sync", "create_in_org": True})
+    with SessionLocal() as check:
+        stored = check.get(SyncProject, "web")
+        assert stored is not None and stored.cloud_project_id
+        cloud_id = stored.cloud_project_id
+    assert calls == ["register"]
+
+    monkeypatch.setattr(admin, "project_view", real_view)
+    retried = client.put("/api/sync/projects/web", headers=auth,
+                         json={"sync_level": "sync", "create_in_org": True})
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["project"]["sync_level"] == "sync"
+    assert retried.json()["project"]["backfill"]["state"] == "running"
+    assert calls == ["register"]
+    with SessionLocal() as check:
+        assert check.get(SyncProject, "web").cloud_project_id == cloud_id
+    # The background seed ran after the retry's response.
+    assert _outbox_count("web") >= 1

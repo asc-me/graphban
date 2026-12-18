@@ -73,13 +73,15 @@ def _reported_backfill(db: Session, project_id: str, level: str) -> dict:
     return backfill.backfill_status(db, project_id)
 
 
-def project_view(db: Session, project_id: str) -> dict:
+def project_view(db: Session, project_id: str, *, backfill_now: dict | None = None) -> dict:
     """One local project's sync state. A missing row is local only, not digests.
 
     ``backlog_full`` is the whole outbox against ``CAP_BYTES`` (D11), not this
     project's own rows. An empty ``project_id`` was not scanned, so the flag is
     null rather than false. ``backfill`` is ``{state: off}`` unless the level
-    is ``sync``.
+    is ``sync``. ``backfill_now`` replaces the computed backfill: the save
+    request passes ``{state: running, seeding: true}`` rather than reading every
+    entity of a project whose seed has not run yet (GRPH-2660).
     """
     mapping = db.get(SyncProject, project_id)
     queue = outbox.project_queue(db, project_id)
@@ -96,7 +98,8 @@ def project_view(db: Session, project_id: str) -> dict:
         "project_id": project_id,
         "sync_level": level,
         "cloud_permission": permission,
-        "backfill": _reported_backfill(db, project_id, level),
+        "backfill": (backfill_now if backfill_now is not None and level == outbox.SYNC_LEVEL_SYNC
+                     else _reported_backfill(db, project_id, level)),
         "queued": queue["queued"],
         "parked": {"count": queue["parked"], "reasons": queue["reasons"]},
         "backlog_bytes": queue["backlog_bytes"],
@@ -121,18 +124,26 @@ def local_projects(db: Session) -> list[dict]:
 
 
 def _backfill_body(started: dict | None) -> dict | None:
+    """The start answer. A seed handed off the request has no counts yet, and
+    none are invented: ``seeding: true`` and no ``total`` is not ``0 of 0``."""
     if started is None:
         return None
-    return {
-        "total": started.get("total", 0),
-        "confirmed": started.get("confirmed", 0),
-        "parked": started.get("parked", 0),
+    body = {
         "state": started.get("state"),
         "seeded": started.get("seeded", 0),
         "skipped": started.get("skipped", 0),
         "reason": started.get("reason"),
         "owner_label": started.get("owner_label"),
     }
+    if started.get("seeding"):
+        body["seeding"] = True
+        return body
+    body.update({
+        "total": started.get("total", 0),
+        "confirmed": started.get("confirmed", 0),
+        "parked": started.get("parked", 0),
+    })
+    return body
 
 
 def _raise_if_refused(started: dict) -> None:
@@ -178,8 +189,15 @@ def _point(db: Session, project_id: str, cloud_project_id: str, tag: str) -> Non
 def configure_project(db: Session, project_id: str, *, sync_level: str | None,
                       cloud_permission: str | None, create_in_org: bool,
                       purge: bool, user: User, cloud_project_id: str | None = None,
-                      cloud_project_tag: str = "") -> dict:
+                      cloud_project_tag: str = "", defer=None) -> dict:
     """Apply one project's level, create-in-org or cloud target, and permission.
+
+    ``defer(fn, *args)`` schedules the outbox seed after the response (the
+    router passes ``BackgroundTasks.add_task``). The request then stores the
+    mapping and level, commits, and answers ``backfill.state = running``. It
+    never seeds, and never holds a transaction across the console call
+    (GRPH-2660). With no ``defer`` the seed runs before this returns — for a
+    caller with no request to answer.
 
     ``tag_taken`` raises ``TagTaken`` and stores no mapping. A project that is
     already mapped keeps its mapping: create-in-org then syncs to the cloud
@@ -199,6 +217,7 @@ def configure_project(db: Session, project_id: str, *, sync_level: str | None,
         _point(db, project_id, target, (cloud_project_tag or "").strip())
 
     started: dict | None = None
+    resumes = False
     if sync_level == lifecycle.LEVEL_LOCAL:
         lifecycle.set_level(
             db, project_id, lifecycle.LEVEL_LOCAL, purge=purge, user=user)
@@ -209,12 +228,14 @@ def configure_project(db: Session, project_id: str, *, sync_level: str | None,
         mapping = db.get(SyncProject, project_id)
         has_cloud = bool(mapping and (mapping.cloud_project_id or "").strip())
         if create_in_org and not has_cloud:
-            started = backfill.start_backfill(db, project_id, True)
+            started = backfill.start_backfill(db, project_id, True, seed=defer is None)
             _raise_if_refused(started)
         elif has_cloud:
             lifecycle.set_level(
-                db, project_id, outbox.SYNC_LEVEL_SYNC, purge=False, user=user)
-            started = backfill.start_backfill(db, project_id, False)
+                db, project_id, outbox.SYNC_LEVEL_SYNC, purge=False, user=user,
+                resume=defer is None)
+            resumes = defer is not None
+            started = backfill.start_backfill(db, project_id, False, seed=defer is None)
             _raise_if_refused(started)
         else:
             raise ValueError("a local-only project has no cloud project to sync")
@@ -226,4 +247,14 @@ def configure_project(db: Session, project_id: str, *, sync_level: str | None,
     if cloud_permission is not None:
         lifecycle.set_cloud_permission(db, project_id, cloud_permission, user=user)
 
-    return {"project": project_view(db, project_id), "backfill": _backfill_body(started)}
+    seeding = started is not None and bool(started.get("seeding"))
+    db.commit()
+    if seeding:
+        if resumes:
+            defer(backfill.seed_project, project_id, resume=True)
+        else:
+            defer(backfill.seed_project, project_id)
+    view = project_view(
+        db, project_id,
+        backfill_now={"state": "running", "seeding": True} if seeding else None)
+    return {"project": view, "backfill": _backfill_body(started)}

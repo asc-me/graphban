@@ -91,9 +91,12 @@ def test_local_with_purge_reports_backfill_off_not_running(client, auth, db, mon
     _link(db)
     project = _project(db, "SLOC", "Local purge")
     started = _put(client, auth, project.id, {"sync_level": "sync", "create_in_org": True})
-    assert started["project"]["backfill"]["state"] == "running"
-    assert started["project"]["backfill"]["confirmed"] == 0
-    assert started["project"]["backfill"]["total"] >= 2
+    # GRPH-2660: the save answers running at once and counts nothing; the read has the numbers.
+    assert started["project"]["backfill"] == {"state": "running", "seeding": True}
+    listed = _status(client, auth, project.id)["backfill"]
+    assert listed["state"] == "running"
+    assert listed["confirmed"] == 0
+    assert listed["total"] >= 2
 
     saved = _put(client, auth, project.id, {"sync_level": "local", "purge": True})
     assert saved["project"]["sync_level"] == "local"
@@ -169,11 +172,11 @@ def test_returning_to_sync_runs_a_fresh_backfill_then_done(client, auth, db, mon
     again = _put(client, auth, project.id, {
         "sync_level": "sync", "cloud_project_id": cloud_id, "cloud_project_tag": "SBAK",
     })
-    running = again["project"]["backfill"]
+    assert again["project"]["backfill"] == {"state": "running", "seeding": True}
+    running = _status(client, auth, project.id)["backfill"]
     assert running["state"] == "running"
     assert running["confirmed"] == 0
     assert running["total"] >= 2
-    assert _status(client, auth, project.id)["backfill"]["state"] == "running"
 
     flush.reset_runtime()
     try:
