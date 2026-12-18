@@ -373,25 +373,24 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     """Every PR's state and head, or None when `gh` cannot answer (GRPH-2234).
 
     None is "unknown", and the prune then deletes nothing: an unread listing is not
-    "no open PR".
+    "no open PR". Read over conditional REST (GRPH-2635): a 304 reuses the rows this
+    run already has and spends no GraphQL points and no REST quota.
     """
-    try:
+    from . import github_budget
+
+    def _run(argv, timeout=120.0):
         done = subprocess.run(
-            ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
-             "--json", "state,headRefName,headRefOid"],
-            cwd=str(repo), capture_output=True, text=True, timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if done.returncode != 0:
-        return None
+            argv, cwd=str(repo), capture_output=True, text=True, timeout=timeout)
+        github_budget.note_call(argv)
+        github_budget.note_result(done)
+        return done
+
     try:
-        rows = json.loads(done.stdout or "[]")
-    except ValueError:
+        rows, _line = github_budget.listing(
+            repo, "all", "state,headRefName,headRefOid", PRUNE_PR_LIMIT, run=_run)
+    except (OSError, subprocess.SubprocessError):
         return None
-    if not isinstance(rows, list):
-        return None
-    return [r for r in rows if isinstance(r, dict)]
+    return rows
 
 
 def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,

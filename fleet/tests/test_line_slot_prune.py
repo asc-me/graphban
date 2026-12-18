@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from gbfleet import github_budget
 from gbfleet import observe
 from gbfleet import supervisor as sup
 from gbfleet import until as until_mod
@@ -149,14 +150,18 @@ def test_gh_logged_in_reads_the_exit_code_and_never_the_token(monkeypatch, tmp_p
 
     monkeypatch.setattr(wt_mod.subprocess, "run", run(0, err="Token: gho_****"))
     assert wt_mod.gh_logged_in(tmp_path) is True
+    # The answer is cached for the run. Each scenario is a fresh probe.
+    github_budget.reset()
     monkeypatch.setattr(wt_mod.subprocess, "run", run(
         1, err="You are not logged into any GitHub hosts. To log in, run: gh auth login"))
     assert wt_mod.gh_logged_in(tmp_path) is False
+    github_budget.reset()
     monkeypatch.setattr(wt_mod.subprocess, "run", run(1, err="HTTP 502"))
     assert wt_mod.gh_logged_in(tmp_path) is None
 
     def missing(*a, **k):
         raise FileNotFoundError("gh")
+    github_budget.reset()
     monkeypatch.setattr(wt_mod.subprocess, "run", missing)
     assert wt_mod.gh_logged_in(tmp_path) is None
     assert "gho_" not in wt_mod.GH_NOT_LOGGED_IN

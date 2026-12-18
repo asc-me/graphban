@@ -3029,20 +3029,35 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     Only the exit code and the no-credential text are read; the output, which can name a
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
+
+    Asked at most once per run per host (GRPH-2635). A later `gh` call that fails on
+    authentication forgets the answer, and the next check probes again. A cache hit
+    still touches the loop, so a quiet auth check is not a silent drain.
     """
+    from . import github_budget
     from . import observe
 
     observe.touch_loop()
+    host = github_budget.host_of(repo)
+    hit = github_budget.cached_auth(host)
+    if hit is not github_budget.MISS:
+        return hit
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
                               text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
+        github_budget.store_auth(host, None)
+        github_budget.note_call(("auth", "status"))
         return None
     if done.returncode == 0:
-        return True
-    if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
-        return False
-    return None
+        result: bool | None = True
+    elif gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
+        result = False
+    else:
+        result = None
+    github_budget.store_auth(host, result)
+    github_budget.note_call(("auth", "status"))
+    return result
 
 
 #: How long a capability probe may block the until loop. A real push or a `gh`
@@ -3092,6 +3107,9 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    from . import github_budget
+    github_budget.note_call(("pr", "list"))
+    github_budget.note_result(done)
     if done.returncode == 0:
         return True
     text = f"{done.stderr or ''}\n{done.stdout or ''}"
