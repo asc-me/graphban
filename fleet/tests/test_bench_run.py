@@ -485,6 +485,9 @@ def test_bench_run_posts_the_binary_version_the_adapter_resolved(tmp_path, monke
     assert source.opened["binary_version"] == "2.1.37"
     assert source.posted["binary_version"] == "2.1.37"
     assert source.posted["vendor"] == "claude" and source.posted["model"] == "sonnet"
+    from gbfleet import __version__
+    assert source.posted["gbfleet_version"] == __version__
+    assert source.posted["adapter"] == "claude"
 
 
 def leafy(repo, caps=("A1", "E1", "E2", "H5")):
