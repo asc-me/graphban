@@ -5035,6 +5035,11 @@ def _should_leave_done(got: "propose_mod.Merged") -> bool:
     if got.ok or got.pending or got.conflicts or got.rereview:
         return False
     reason = got.reason or ""
+    # GRPH-2636. A spent GitHub limit resets on its own. The reason can still
+    # contain "no PR for" when the lookup's last line is the limit sentence;
+    # that marker must not take the item out of done.
+    if propose_mod.is_rate_limit_hold(reason):
+        return False
     return any(marker in reason for marker in _LEAVE_DONE_MARKERS)
 
 
@@ -5124,6 +5129,10 @@ class Merger:
     asked_at: dict[str, float] = field(default_factory=dict)
     #: The last reason reported per item, so a wave's log says a thing once, not per tick.
     said: dict[str, str] = field(default_factory=dict)
+    #: The last rate-limit sentence logged per item (GRPH-2636). Distinct from `said`,
+    #: which keys the merge line: a limit that has not reset must not be said again
+    #: on every tick, and saying it must not swallow the merge line.
+    _rate_said: dict[str, str] = field(default_factory=dict, repr=False)
     #: The ref children are cut from, and the remote it lives on — re-fetched after a
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
@@ -5211,6 +5220,13 @@ class Merger:
                 continue
             wave.merged[item_id] = got
             self._say(item_id, got)
+            if propose_mod.is_rate_limit_hold(got.reason or ""):
+                # GRPH-2636. Ask again on the first cycle after the reset GitHub
+                # named. With no reset, MERGE_RECHECK_S is the next cycle.
+                self._say_rate_limit(item_id, got.reason)
+                delay = propose_mod.rate_limit_wait_seconds(got.reason)
+                if delay is not None and delay > MERGE_RECHECK_S:
+                    self.asked_at[item_id] = stamp + delay - MERGE_RECHECK_S
             if got.ok:
                 merged_any = True
             if got.final:
@@ -5669,10 +5685,17 @@ class Merger:
         # GRPH-2598. The call. A `gh` failure is not "no PR": do not propose, and
         # do not take the item out of done. `skipped` false keeps it due. `_say`
         # emits the ordinary merge failure; nothing else is written on the item.
+        # This is checked before the rate-limit hold: an auth failure is this host,
+        # and a spent GitHub limit is the account. Neither is "no PR".
         from .until_merge import gh_merge_failure
         if gh_merge_failure(got.reason or ""):
             return replace(got, skipped=False, ok=False)
-        if got.skipped and got.reason.startswith("no PR for"):
+        if propose_mod.is_rate_limit_hold(got.reason or ""):
+            # GRPH-2636. Reading the PR died on the limit. Do not open another, and
+            # do not leave `done`: the limit resets, and the item stays watched.
+            if got.skipped:
+                got = replace(got, skipped=False)
+        elif got.skipped and got.reason.startswith("no PR for"):
             # GRPH-1457: commits on a branch with no PR are proposed here. A PR that opens
             # stays watched for the next tick. One that cannot be opened is terminal; the
             # caller takes the item out of done (GRPH-1348).
@@ -5691,6 +5714,13 @@ class Merger:
         elif _should_leave_done(got):
             self._leave_done(wave, item_id, got)
         return got
+
+    def _say_rate_limit(self, item_id: str, reason: str) -> None:
+        """Log a spent GitHub limit once per distinct sentence (GRPH-2636)."""
+        if self._rate_said.get(item_id) == reason:
+            return
+        self._rate_said[item_id] = reason
+        observe.emit("wait", item=item_id, kind="github_rate_limited", detail=reason)
 
     def _notice_gh_unauthenticated(self, reason: str) -> None:
         """Say ONCE per run that gh holds no credential (GRPH-2588). Repeating it for every
@@ -5740,6 +5770,13 @@ class Merger:
                 # Held, not "done without a PR": the item stays `done` and stays watched.
                 return propose_mod.Merged(item=item_id, selector=got.selector,
                                           reason=prop.reason)
+            if propose_mod.is_rate_limit_hold(prop.reason or ""):
+                # GRPH-2636. Opening the PR died on the limit. Not "done without a PR":
+                # that sentence is what `_leave_done` blocks a person for.
+                reason = prop.reason or ""
+                if not reason.startswith(propose_mod.GH_RATE_LIMITED):
+                    reason = propose_mod.rate_limit_reason("pr create", reason)
+                return propose_mod.Merged(item=item_id, selector=got.selector, reason=reason)
             recorded = _recorded_pr_for_branch(item, branch)
             if recorded:
                 # GRPH-2588: the item records a PR for this very branch. A lookup and a
