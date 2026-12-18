@@ -100,7 +100,20 @@ class _StableGh:
                     argv, 1, "", "no pull requests found for branch")
             return subprocess.CompletedProcess(argv, 0, json.dumps(pr), "")
         if args[:2] == ["pr", "list"]:
-            return subprocess.CompletedProcess(argv, 0, "[]", "")
+            # An unscoped list stays empty: `propose` uses one to decide
+            # whether this head already has a PR, and a hit there skips create.
+            # `--base stable` is what `_finish_signed` uses when the column has
+            # no PR url yet — the state a conflict leaves behind.
+            rows = []
+            if "--base" in args:
+                base = args[args.index("--base") + 1]
+                rows = [pr for pr in self.by_branch.values()
+                        if pr.get("baseRefName") == base]
+            elif "--head" in args:
+                head = args[args.index("--head") + 1]
+                rows = [pr for pr in self.by_branch.values()
+                        if pr.get("headRefName") == head]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
         if args[:2] == ["pr", "create"]:
             head = args[args.index("--head") + 1]
             base = args[args.index("--base") + 1]
@@ -300,7 +313,10 @@ def test_a_conflict_is_rebuilt_on_stable_signed_off_and_merged(git_repo, forge):
     sign-off at that head, then green CI, then the merger lands it on stable.
 
     The first tick must not open or merge a PR. The main sign-off does not
-    cover the resolution commit.
+    cover the resolution commit. The conflict column records no stable PR, so
+    the landing tick has to find the builder's open PR into stable by listing
+    it — stuffing `backport.pr` would pass while that lookup still returned
+    nothing.
     """
     sha = _conflict(git_repo)
     stable = _git(git_repo, "rev-parse", "stable")
@@ -339,12 +355,14 @@ def test_a_conflict_is_rebuilt_on_stable_signed_off_and_merged(git_repo, forge):
 
     row["status"] = "done"
     row["backport"]["state"] = "conflict"
-    row["backport"]["pr"] = opened.url
+    row["backport"]["pr"] = ""
     row["evidence"].append(_att("fleet.sign_off", head, ("independent_review", True)))
     row["evidence"].append(_att("github-actions", head, ("suite_green", True)))
     merger.asked_at.clear()
     merger.tick(Wave())
 
+    listed = [c for c in gh.calls if c[1:3] == ["pr", "list"] and "--base" in c]
+    assert listed and listed[-1][listed[-1].index("--base") + 1] == "stable"
     assert "pr merge" in gh.verbs()
     assert row["status"] == "done"
     assert row["backport"]["state"] == "on_stable"
