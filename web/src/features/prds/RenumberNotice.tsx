@@ -31,7 +31,7 @@ export function RenumberNotice({
           <div className="min-w-0 flex-1">
             <p className="text-small leading-relaxed text-fg-2">{notice.message}</p>
             <ul
-              className="mt-1 space-y-0.5 font-mono text-[11px] leading-relaxed text-fg-2"
+              className="mt-1 space-y-0.5 font-mono text-small leading-relaxed text-fg-2"
               data-testid="prd-renumber-citations"
             >
               {(notice.citations ?? []).length === 0 ? (
