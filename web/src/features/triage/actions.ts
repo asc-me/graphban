@@ -37,7 +37,8 @@ export const TABS: { id: TriageTab; label: string; key: string; dot: string | nu
 export function inTab(row: TriageFeedRow, tab: TriageTab): boolean {
   if (tab === "all") return true;
   if (tab === "bugs") return row.kind === "bug";
-  if (tab === "requests") return row.kind === "feature" || row.kind === "enhancement";
+  if (tab === "requests")
+    return row.kind === "feature" || row.kind === "enhancement" || row.kind === "prd_link";
   if (tab === "blockers") return row.kind === "blocker" || row.kind === "answered";
   return row.kind === "collision";
 }
@@ -110,6 +111,9 @@ export function actionsFor(
 ): TriageAction[] {
   // Already answered: nothing to act on, the row only says who answered and what happens next.
   if (row.kind === "answered") return [];
+  // A PRD-link request is decided in Link oversight (accept/decline live there, GRPH-2668);
+  // the Triage row is the inbox notice and links to that decision surface, so no inline action.
+  if (row.kind === "prd_link") return [];
   if (row.kind === "blocker") {
     const owner = row.owner ?? "the agent";
     const escalate: TriageAction = {
