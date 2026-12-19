@@ -688,15 +688,17 @@ def list_for_user(db: Session, user_id: str) -> dict:
     # D6: access is checked at read time, so an alert for a project the user lost is hidden.
     # Checked ONCE for the list, in the query, never again per alert (GRPH-1535, GRPH-1897).
     readable = readable_project_ids(db, user_id)
-    # GRPH-P104 S5: a PRD-link stale alert falls back to the org's owners when nobody on the
+    # GRPH-P104 S5: a PRD-link alert falls back to the org's owners when nobody on the
     # receiving project can be found, so an org owner sees it for any project of their org.
+    # Both the stale reminder and the request-time notice (GRPH-2668) use that fallback.
     owned_org_projects = select(Project.id).where(Project.org_id.in_(
         select(OrgMembership.org_id).where(OrgMembership.user_id == user_id,
                                            OrgMembership.role == "owner")))
     rows = db.scalars(select(Alert).where(
         Alert.user_id == user_id, Alert.cleared_at.is_(None), Alert.kind != PAUSE_KIND,
         or_(Alert.project_id.in_(readable),
-            and_(Alert.kind == "link_stale", Alert.project_id.in_(owned_org_projects))))
+            and_(Alert.kind.in_(("link_stale", "link_request")),
+                 Alert.project_id.in_(owned_org_projects))))
                       .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
     lookup = _Lookup(db, rows)
     return {"unread": sum(r.read_at is None for r in rows),

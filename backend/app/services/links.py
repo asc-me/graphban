@@ -429,6 +429,10 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
     db.refresh(link)
     events_svc.record_prd_link(db, caller, action="prd_link_request", link=link,
                                meta={"reason": reason})
+    # GRPH-2668: the receiving project hears about the request now — its Triage reads the
+    # pending link directly, and its recipients get a bell notice before the stale sweep.
+    from app.services import oversight
+    oversight.raise_request_alerts(db, link)
     return link
 
 
@@ -471,6 +475,8 @@ def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
                           "receiving project; this organization does not let an agent accept")
     _decide_once(db, link, status="accepted", decided_by=caller.who)
     events_svc.record_prd_link(db, caller, action="prd_link_accept", link=link)
+    from app.services import oversight
+    oversight._clear_for_links(db, [link.id])
     return link
 
 
@@ -486,6 +492,8 @@ def decline_prd_link(db: Session, caller: Caller, link_id: str, *, reason: str) 
     _decide_once(db, link, status="declined", decided_by=caller.who, decision_reason=reason)
     events_svc.record_prd_link(db, caller, action="prd_link_decline", link=link,
                                meta={"reason": reason})
+    from app.services import oversight
+    oversight._clear_for_links(db, [link.id])
     return link
 
 

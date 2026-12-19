@@ -6,7 +6,7 @@ import { Link, useLocation } from "react-router-dom";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { TriageAnsweredRow, TriageFeedRow } from "@/lib/types";
+import type { TriageAnsweredRow, TriageFeedRow, TriagePrdLinkRow } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
 
@@ -168,7 +168,9 @@ export function TriageDetail({
         ? `detected ${formatAge(row.age_seconds)} ago`
         : row.kind === "answered"
           ? `answered ${formatAge(row.age_seconds)} ago`
-          : `${row.by || "anonymous"} · ${row.source} · ↑ ${row.votes} · ${formatAge(row.age_seconds)}`;
+          : row.kind === "prd_link"
+            ? `asked by ${row.by || "anonymous"} · ${formatAge(row.age_seconds)} ago`
+            : `${row.by || "anonymous"} · ${row.source} · ↑ ${row.votes} · ${formatAge(row.age_seconds)}`;
 
   return (
     <div className="px-6 py-5">
@@ -302,7 +304,10 @@ export function TriageDetail({
 
       {row.kind === "answered" && <AnsweredCard row={row} />}
 
-      {row.kind !== "blocker" && row.kind !== "collision" && row.kind !== "answered" && (
+      {row.kind === "prd_link" && <PrdLinkCard row={row} />}
+
+      {row.kind !== "blocker" && row.kind !== "collision" && row.kind !== "answered"
+        && row.kind !== "prd_link" && (
         <>
           {row.body && <p className="mt-5 text-body leading-relaxed text-fg-2">{row.body}</p>}
           {row.duplicate && (
@@ -375,6 +380,35 @@ function SourceLine({ row }: { row: TriageAnsweredRow }) {
     default:
       return <>answered by {agent}</>;
   }
+}
+
+/** A pending PRD-link request (GRPH-2668): the facts, and the path to where it is decided.
+ *  Accept/decline live in Link oversight; this row is the receiving project's inbox notice. */
+function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
+  const { pathname } = useLocation();
+  const tag = tagFromPath(pathname);
+  const oversightHref = tag ? projectPath(tag, "oversight") : "/oversight";
+  return (
+    <div className="mt-5 rounded-lg border border-st-next/30 bg-st-next/[0.07] px-3 py-2.5">
+      <div className="font-mono text-micro uppercase tracking-[0.07em] text-st-next">
+        PRD LINK REQUEST
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-small text-fg-2">
+        <span className="font-mono text-meta">{row.from.id}</span>
+        <span className="text-muted">→</span>
+        <span className="font-mono text-meta">{row.to.id}</span>
+        {row.to.title && <span className="min-w-0 flex-1 truncate text-muted">{row.to.title}</span>}
+      </div>
+      <p className="mt-2 text-body leading-relaxed text-fg-2">{row.reason}</p>
+      <p className="mt-1 text-small text-muted">Asked by {row.by || "anonymous"}.</p>
+      <Link
+        to={oversightHref}
+        className="mt-3 inline-block text-small text-accent underline-offset-2 hover:underline"
+      >
+        Decide in Link oversight
+      </Link>
+    </div>
+  );
 }
 
 function AnsweredCard({ row }: { row: TriageAnsweredRow }) {
