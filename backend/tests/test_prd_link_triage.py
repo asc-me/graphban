@@ -53,6 +53,12 @@ def test_request_puts_a_row_on_receiving_triage_and_alerts_at_request_time(world
     db, a, b = world
     link = L.request_prd_link(db, _a(), a.id, b.id, reason="need the console contract")
 
+    # Link oversight still lists the request. That page listing it is the old path.
+    # The inbox row and the bell below are what this item adds: dropping either write
+    # fails this test while this oversight row remains.
+    view = O.overview(db, db.get(User, "u_owner"), "o1")
+    assert any(t["link"]["id"] == link.id for t in view["threads"])
+
     feed = triage_svc.feed(db, "pb")
     row = next(r for r in feed["rows"] if r["id"] == link.id)
     assert row["kind"] == "prd_link"
