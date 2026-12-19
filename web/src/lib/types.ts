@@ -1361,11 +1361,23 @@ export interface TriageAnsweredRow extends TriageFeedBase {
   blocks?: { id: string; title: string };
 }
 
+/** A pending PRD-link request addressed to this project (GRPH-2668). The receiving project's
+ *  Triage is its inbox; the decision is taken in Link oversight. `from` is the requesting PRD
+ *  (key only — a pending link shares no title); `to` is this project's own PRD. */
+export interface TriagePrdLinkRow extends TriageFeedBase {
+  kind: "prd_link";
+  by: string;
+  reason: string;
+  from: { id: string };
+  to: { id: string; title: string | null };
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
-  | TriageAnsweredRow;
+  | TriageAnsweredRow
+  | TriagePrdLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];

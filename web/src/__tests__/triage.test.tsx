@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
 import { TriageView } from "@/features/triage/TriageView";
-import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow } from "@/lib/types";
+import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow, TriagePrdLinkRow } from "@/lib/types";
 
 /**
  * GRPH-1148. The assertions that matter are the ways this screen can lie: "Triage clear"
@@ -879,5 +879,58 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
       expect(await screen.findByText("Triage clear")).toBeInTheDocument();
       expect(screen.getByRole("tabpanel")).toHaveTextContent("Triage clear");
     });
+  });
+});
+
+describe("Triage PRD-link request row (GRPH-2668)", () => {
+  const prdLink: TriagePrdLinkRow = {
+    id: "plk_abc123", kind: "prd_link", title: "PRD link request: need the contract",
+    age_seconds: 600, paths: [], by: "agent-a (Ann)", reason: "need the contract",
+    from: { id: "PAA-P1" }, to: { id: "PBB-P2", title: "B two" },
+  };
+  const linkFeed: TriageFeed = {
+    rows: [prdLink],
+    counts: { all: 1, bugs: 0, requests: 1, blockers: 0, collisions: 0 },
+    failed_sources: [],
+  };
+
+  it("names both PRDs, the reason and who asked, and links to where it is decided", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    renderTriage();
+    expect(await screen.findByRole("heading", { name: "PRD link request: need the contract" }))
+      .toBeInTheDocument();
+    expect(screen.getByText("PRD link")).toBeInTheDocument();
+    expect(screen.getByText(/PAA-P1 → PBB-P2 · asked by agent-a/)).toBeInTheDocument();
+    expect(screen.getByText("PRD LINK REQUEST")).toBeInTheDocument();
+    expect(screen.getByText("need the contract")).toBeInTheDocument();
+    expect(screen.getByText(/Asked by agent-a \(Ann\)/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Decide in Link oversight" }))
+      .toHaveAttribute("href", "/p/CORE/oversight");
+    // The decision lives in Link oversight; the inbox row carries no inline action.
+    expect(screen.getByRole("toolbar", { name: "Actions" }).children).toHaveLength(0);
+  });
+
+  it("sits under the Requests tab", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    renderTriage();
+    await screen.findByRole("heading", { name: "PRD link request: need the contract" });
+    await userEvent.setup().keyboard("3");
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("heading", { name: "PRD link request: need the contract" }))
+      .toBeInTheDocument();
+  });
+
+  it("a bell link (?item=<link id>) opens on the request row", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    renderTriage("/p/CORE/triage?item=plk_abc123");
+    await screen.findAllByRole("option");
+    expect(selected()).toHaveTextContent("PRD link request: need the contract");
+  });
+
+  it("on a flat (self-host) path the oversight link has no project prefix", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    renderTriage("/triage");
+    expect(await screen.findByRole("link", { name: "Decide in Link oversight" }))
+      .toHaveAttribute("href", "/oversight");
   });
 });

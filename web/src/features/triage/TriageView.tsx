@@ -47,7 +47,8 @@ const KIND_DOT: Record<string, string> = {
 };
 const kindText = (r: TriageFeedRow) => KIND_TEXT[r.kind] ?? "text-muted";
 const kindDot = (r: TriageFeedRow) => KIND_DOT[r.kind] ?? "bg-faint-2";
-const kindWord = (r: TriageFeedRow) => r.kind[0].toUpperCase() + r.kind.slice(1);
+const kindWord = (r: TriageFeedRow) =>
+  r.kind === "prd_link" ? "PRD link" : r.kind[0].toUpperCase() + r.kind.slice(1);
 
 /** The tag and left edge a row wears. A question wears its state, not "Blocker". */
 function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
@@ -68,6 +69,8 @@ function metaOf(r: TriageFeedRow): ReactNode {
     const copy = answeredMetaCopy(r.by, r.answered_by);
     return r.by?.agent ? <span data-testid="answered-meta" className="text-purple">{copy}</span> : copy;
   }
+  if (r.kind === "prd_link")
+    return `${r.from.id} → ${r.to.id} · asked by ${r.by || "anonymous"}`;
   return `↑ ${r.votes} · ${r.by || "anonymous"}${r.duplicate ? ` · ${duplicateHintCopy(r.duplicate.id, r.duplicate.score)}` : ""}`;
 }
 
