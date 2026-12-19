@@ -333,9 +333,11 @@ def build_parser() -> argparse.ArgumentParser:
         "install", help="write the unit, load it, and check it is actually running",
         add_help=False)
     svc_install.add_argument(
-        "--name", default=service_mod.DEFAULT_NAME,
-        help=f"one service per name (default {service_mod.DEFAULT_NAME}), so two clones of a "
-             "repository can each have a drain")
+        "--name", default=None,
+        help=f"one service per name (default {service_mod.DEFAULT_NAME}, or the first free "
+             f"{service_mod.DEFAULT_NAME}-N when {service_mod.DEFAULT_NAME} drains another "
+             "repository or project), so two clones of a repository can each have a drain. "
+             "A name given here that drains another repository or project is refused")
     svc_install.add_argument(
         "--dry-run", action="store_true",
         help="print the unit that WOULD be written and change nothing. Read it before you "
@@ -1856,6 +1858,8 @@ def _service(args) -> int:
     # has to load the unit as written (GRPH-1872). A name with no unit still falls
     # through to the refusal inside this branch.
     if not rest:
+        if args.name is None:
+            args.name = service_mod.DEFAULT_NAME
         return _reload_named_service(args)
     try:
         plan = service_mod.make_plan(rest, name=args.name, every=args.every,
@@ -1865,6 +1869,9 @@ def _service(args) -> int:
         print(f"gbfleet service: {exc}", file=sys.stderr)
         return 2
 
+    if plan.renamed:
+        print(f"name  {plan.name} ({service_mod.DEFAULT_NAME} is installed for another "
+              f"repository or project; use --name {plan.name} with status and uninstall)")
     if args.dry_run:
         _print_observations_warning(_observations_warning_for_plan(plan))
         print(f"# would write {plan.unit_path}")
