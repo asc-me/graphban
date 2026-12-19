@@ -70,7 +70,9 @@ def _status(db: Session, user: User) -> dict:
         for pid in order
     ]
     can_link = code_sync.is_box_admin(db, user)
+    from app.services import spec_ids
     return {**link, **deployment, "projects": projects,
+            "renumbers": spec_ids.open_notices(db, project_ids=readable),
             "can_link": can_link,
             # The code in flight is for the person who may approve it: a box admin (GRPH-1575).
             "pending_sign_in": link_device.pending_code(db) if can_link else None,

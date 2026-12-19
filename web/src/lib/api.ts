@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
 import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1245,6 +1245,13 @@ export const api = {
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
   prd: (id: string) => request<Prd>(`/prds/${id}`),
+  prdRenumbers: (id: string) =>
+    request<PrdRenumberNotice[]>(`/prds/${encodeURIComponent(id)}/renumbers`),
+  dismissPrdRenumber: (id: string, noticeId: number) =>
+    request<{ dismissed: boolean }>(
+      `/prds/${encodeURIComponent(id)}/renumbers/${noticeId}/dismiss`,
+      { method: "POST" },
+    ),
   /** GRPH-2307: the PRD's watcher opt-in, and whether this person may switch it. */
   prdWatcherOptIn: (id: string) =>
     request<WatcherOptIn>(`/prds/${encodeURIComponent(id)}/watcher-opt-in`),

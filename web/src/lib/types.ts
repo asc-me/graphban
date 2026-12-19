@@ -1566,6 +1566,20 @@ export interface SyncStatus {
     expires_at?: string | null;
     interval?: number | null;
   } | null;
+  /** GRPH-2537: undismissed PRD renames. Absent on an older API, empty when none are open. */
+  renumbers?: PrdRenumberNotice[];
+}
+
+export interface PrdRenumberNotice {
+  id: number;
+  project_id: string;
+  prd_id: string;
+  old_id: string;
+  new_id: string;
+  /** pending until the pull after the rename, then held or absent. */
+  console_spec: "pending" | "held" | "absent" | string;
+  citations: { where: string; id: string; owner: string }[];
+  message: string;
 }
 
 export interface LinkStartResult {

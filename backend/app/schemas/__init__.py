@@ -1405,6 +1405,9 @@ class SyncStatusOut(BaseModel):
     # GRPH-1575: the sign-in in flight, shown only to a box admin — the code a person types,
     # never the device code. None when nothing is in flight (or the viewer cannot link).
     pending_sign_in: "SyncPendingSignIn | None" = None
+    # GRPH-2537: undismissed PRD renames for the projects this person can read.
+    # Empty is "none open", which is a different fact from a client that predates the field.
+    renumbers: list[dict] = []
 
 
 class SyncOrgIdentity(BaseModel):

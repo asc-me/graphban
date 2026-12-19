@@ -2,13 +2,81 @@ import logging
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy import select
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
 
 connect_args = {"check_same_thread": False} if settings.is_sqlite else {}
 engine = create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+class LedgerSession(Session):
+    """``get(Prd, stored_id)`` still resolves when that stored id is unique on the box.
+
+    PRDs, pulled specs and spec-publish rows are unique per ``(project, id)`` (GRPH-2537).
+    A string that matches one row is that row. Zero rows and two rows are both None: an
+    ambiguous ``PRD-1`` is not a silent pick of one project. A tuple is the composite key
+    and goes to the ordinary lookup.
+    """
+
+    def get(self, entity, ident, **kwargs):
+        cls, attr = _composite_string_attr(entity)
+        if cls is not None and isinstance(ident, str):
+            return _get_unique_string(self, cls, attr, ident, kwargs)
+        return super().get(entity, ident, **kwargs)
+
+
+def _composite_string_attr(entity):
+    from app.models import Prd, RemoteSpec, SpecPublish
+
+    cls = entity if isinstance(entity, type) else None
+    if cls is None:
+        try:
+            from sqlalchemy.orm import inspect as sa_inspect
+
+            cls = sa_inspect(entity).class_
+        except Exception:  # noqa: BLE001 — not a mapped class; ordinary get decides
+            return None, None
+    if cls is Prd:
+        return Prd, "id"
+    if cls is RemoteSpec or cls is SpecPublish:
+        return cls, "prd_id"
+    return None, None
+
+
+def _get_unique_string(session: Session, cls, attr: str, ident: str, kwargs: dict):
+    """The one row whose id column equals ``ident``, or None when it is missing or shared."""
+    found: list = []
+    seen: set[int] = set()
+    for obj in session.new:
+        if isinstance(obj, cls) and getattr(obj, attr, None) == ident and id(obj) not in seen:
+            found.append(obj)
+            seen.add(id(obj))
+    stmt = select(cls).where(getattr(cls, attr) == ident).limit(2)
+    options = kwargs.get("options")
+    if options:
+        stmt = stmt.options(*options)
+    locked = kwargs.get("with_for_update")
+    if locked:
+        stmt = stmt.with_for_update() if locked is True else stmt.with_for_update(
+            **(locked if isinstance(locked, dict) else {}))
+    for obj in session.scalars(stmt):
+        if id(obj) not in seen:
+            found.append(obj)
+            seen.add(id(obj))
+    if len(found) != 1:
+        return None
+    obj = found[0]
+    if kwargs.get("populate_existing"):
+        from sqlalchemy import inspect as sa_inspect
+
+        if sa_inspect(obj).persistent:
+            session.refresh(obj)
+    return obj
+
+
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, class_=LedgerSession)
 
 
 # SQLite ships with foreign keys OFF, so it accepts writes Postgres refuses — an orphaned
