@@ -811,12 +811,19 @@ _UNLINKED_PROJECT_REFS = (
     ("alerts", "project_id"),
     ("code_sync_state", "project_id"),
     ("document_chunks", "project_id"),
+    ("grill_dimensions", "project_id"),
+    ("grill_turns", "project_id"),
     ("prd_link_messages", "project_id"),
+    # No foreign key at all: the append-only old→new map would outlive its project.
+    ("prd_renumbers", "project_id"),
+    ("prd_request_links", "project_id"),
+    ("prd_versions", "project_id"),
     ("remote_spec", "project_id"),
     ("sync_manifest", "project_id"),
     ("sync_outbox", "project_id"),
     ("sync_project", "local_project_id"),
     ("sync_proposal", "project_id"),
+    ("verdicts", "project_id"),
     ("watcher_reports", "project_id"),
 )
 
