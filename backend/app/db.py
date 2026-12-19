@@ -53,18 +53,30 @@ def _get_unique_string(session: Session, cls, attr: str, ident: str, kwargs: dic
         if isinstance(obj, cls) and getattr(obj, attr, None) == ident and id(obj) not in seen:
             found.append(obj)
             seen.add(id(obj))
-    stmt = select(cls).where(getattr(cls, attr) == ident).limit(2)
-    options = kwargs.get("options")
-    if options:
-        stmt = stmt.options(*options)
-    locked = kwargs.get("with_for_update")
-    if locked:
-        stmt = stmt.with_for_update() if locked is True else stmt.with_for_update(
-            **(locked if isinstance(locked, dict) else {}))
-    for obj in session.scalars(stmt):
-        if id(obj) not in seen:
-            found.append(obj)
-            seen.add(id(obj))
+    # A caller that loaded EVERY row holding these ids (items.batched_row_lookups) registers
+    # them here, and the identity map can answer without a statement. Outside that
+    # registration a loaded row proves nothing: another project may hold the same id
+    # unloaded, and picking the loaded one would be the silent guess this get refuses.
+    complete = session.info.get("gb_complete_ids", {}).get(cls)
+    if (complete is not None and ident in complete
+            and not kwargs.get("options") and not kwargs.get("with_for_update")):
+        for obj in session.identity_map.values():
+            if isinstance(obj, cls) and getattr(obj, attr, None) == ident and id(obj) not in seen:
+                found.append(obj)
+                seen.add(id(obj))
+    else:
+        stmt = select(cls).where(getattr(cls, attr) == ident).limit(2)
+        options = kwargs.get("options")
+        if options:
+            stmt = stmt.options(*options)
+        locked = kwargs.get("with_for_update")
+        if locked:
+            stmt = stmt.with_for_update() if locked is True else stmt.with_for_update(
+                **(locked if isinstance(locked, dict) else {}))
+        for obj in session.scalars(stmt):
+            if id(obj) not in seen:
+                found.append(obj)
+                seen.add(id(obj))
     if len(found) != 1:
         return None
     obj = found[0]
