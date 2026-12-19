@@ -1,5 +1,12 @@
 import type { PrdRenumberNotice } from "@/lib/types";
 
+/** Same shape as ``_citation_label`` in spec_ids.py: ``where (id)``. */
+function citationLabel(citation: PrdRenumberNotice["citations"][number]): string {
+  const where = citation.where || "unknown";
+  if (citation.id === undefined || citation.id === "") return where;
+  return `${where} (${citation.id})`;
+}
+
 /** The rename stays on the page until a person dismisses it (GRPH-2537). */
 export function RenumberNotice({
   notices,
@@ -21,7 +28,21 @@ export function RenumberNotice({
           className="flex items-start gap-3 rounded-lg border border-line bg-surface-2 px-3 py-2"
           data-testid="prd-renumber-notice"
         >
-          <p className="min-w-0 flex-1 text-small leading-relaxed text-fg-2">{notice.message}</p>
+          <div className="min-w-0 flex-1">
+            <p className="text-small leading-relaxed text-fg-2">{notice.message}</p>
+            <ul
+              className="mt-1 space-y-0.5 font-mono text-[11px] leading-relaxed text-fg-2"
+              data-testid="prd-renumber-citations"
+            >
+              {(notice.citations ?? []).length === 0 ? (
+                <li>No citation was changed.</li>
+              ) : (
+                notice.citations.map((citation, index) => (
+                  <li key={`${citation.where}:${citation.id}:${index}`}>{citationLabel(citation)}</li>
+                ))
+              )}
+            </ul>
+          </div>
           {onDismiss && (
             <button
               type="button"

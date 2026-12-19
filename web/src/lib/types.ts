@@ -1590,7 +1590,8 @@ export interface PrdRenumberNotice {
   new_id: string;
   /** pending until the pull after the rename, then held or absent. */
   console_spec: "pending" | "held" | "absent" | string;
-  citations: { where: string; id: string; owner: string }[];
+  /** ``id`` is the row that was rewritten: a PRD or item id, or a version's integer id. */
+  citations: { where: string; id: string | number; owner: string }[];
   message: string;
 }
 

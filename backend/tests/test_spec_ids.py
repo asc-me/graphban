@@ -201,6 +201,18 @@ def _hang_references(db, project_id, other_project, stored_id, other_id):
     return successor
 
 
+def _notice_lists_its_citations(notice: dict) -> None:
+    """The page and the sync status both read ``message``. It names old, new, and each citation."""
+    message = notice["message"]
+    assert notice["old_id"] in message and notice["new_id"] in message
+    citations = notice["citations"]
+    if not citations:
+        assert "No citation was changed." in message
+        return
+    for citation in citations:
+        assert f"{citation['where']} ({citation['id']})" in message
+
+
 def test_a_renumber_rewrites_every_reference_and_keeps_the_map(client, auth, db, monkeypatch):
     fake = _fake(monkeypatch)
     _link(db)
@@ -276,10 +288,16 @@ def test_a_renumber_rewrites_every_reference_and_keeps_the_map(client, auth, db,
     assert [(n["old_id"], n["new_id"]) for n in page] == [
         ("PRD-1", "PRD-9"), ("PRD-9", "PRD-10")]
     assert "Renamed PRD-9 to PRD-10" in page[1]["message"]
+    assert "prds.title (PRD-1)" in page[0]["message"]
+    assert "items.title (it-2537)" in page[0]["message"]
+    for notice in page:
+        _notice_lists_its_citations(notice)
     status = client.get("/api/sync/status", headers=auth).json()
-    open_ids = [(n["old_id"], n["new_id"]) for n in status["renumbers"]
-                if n["project_id"] == home["id"]]
+    home_notices = [n for n in status["renumbers"] if n["project_id"] == home["id"]]
+    open_ids = [(n["old_id"], n["new_id"]) for n in home_notices]
     assert open_ids == [("PRD-1", "PRD-9"), ("PRD-9", "PRD-10")]
+    for notice in home_notices:
+        _notice_lists_its_citations(notice)
     gone = client.post(
         f"/api/prds/{rendered}/renumbers/{page[1]['id']}/dismiss", headers=auth)
     assert gone.status_code == 200
@@ -392,9 +410,11 @@ def test_pull_settles_whether_the_console_still_holds_the_old_id(
     db.expire_all()
     notice = db.scalar(select(PrdRenumber).where(PrdRenumber.new_id == "PRD-9"))
     assert notice.console_spec == "absent"
-    message = spec_ids.notice_dict(notice)["message"]
+    rendered = spec_ids.notice_dict(notice)
+    message = rendered["message"]
     assert "holds no spec under PRD-1" in message
     assert "local citations of PRD-1 point at nothing" in message
+    _notice_lists_its_citations(rendered)
 
 
 def test_a_pull_without_the_old_id_says_the_console_holds_nothing(

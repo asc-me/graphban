@@ -302,14 +302,38 @@ def settle_notices(db: Session, project_id: str) -> None:
     db.commit()
 
 
+def _citation_label(citation: dict) -> str:
+    """One changed citation, ``where (id)``. The notice on the page uses the same shape."""
+    where = citation.get("where") or "unknown"
+    ident = citation.get("id")
+    if ident is None or ident == "":
+        return str(where)
+    return f"{where} ({ident})"
+
+
+def _changed_citations(citations) -> str:
+    """Name every citation the rewrite changed. An empty list was looked at and changed none."""
+    labels = [
+        _citation_label(item)
+        for item in (citations or [])
+        if isinstance(item, dict)
+    ]
+    if not labels:
+        return "No citation was changed."
+    return "Changed citations: " + ", ".join(labels) + "."
+
+
 def _message(row: PrdRenumber) -> str:
-    base = f"Renamed {row.old_id} to {row.new_id}."
+    renamed = f"Renamed {row.old_id} to {row.new_id}."
+    changed = _changed_citations(row.citations)
     if row.console_spec == "held":
-        return (f"{base} The console still holds a spec under {row.old_id}.")
-    if row.console_spec == "absent":
-        return (f"{base} The console holds no spec under {row.old_id}; "
-                f"local citations of {row.old_id} point at nothing.")
-    return f"{base} The next sync checks whether the console still holds {row.old_id}."
+        settlement = f"The console still holds a spec under {row.old_id}."
+    elif row.console_spec == "absent":
+        settlement = (f"The console holds no spec under {row.old_id}; "
+                      f"local citations of {row.old_id} point at nothing.")
+    else:
+        settlement = f"The next sync checks whether the console still holds {row.old_id}."
+    return f"{renamed} {changed} {settlement}"
 
 
 def notice_dict(row: PrdRenumber) -> dict:

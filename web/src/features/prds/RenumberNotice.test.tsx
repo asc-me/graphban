@@ -24,8 +24,16 @@ describe("RenumberNotice", () => {
     expect(screen.getByTestId("prd-renumber-notice").textContent).toContain(
       "holds no spec under PRD-1",
     );
+    expect(screen.getByTestId("prd-renumber-citations")).toHaveTextContent("prds.body (PRD-4)");
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(onDismiss).toHaveBeenCalledWith(4);
+  });
+
+  it("says when the rewrite changed no citation", () => {
+    render(<RenumberNotice notices={[{ ...notice, citations: [] }]} />);
+    expect(screen.getByTestId("prd-renumber-citations")).toHaveTextContent(
+      "No citation was changed.",
+    );
   });
 
   it("renders nothing when no rename is open", () => {
