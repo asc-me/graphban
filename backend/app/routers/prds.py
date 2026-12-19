@@ -508,6 +508,30 @@ def decompose_job(prd_id: str, job_id: str, db: Session = Depends(get_db),
     return decompose_svc.read_job(job, prd.key)
 
 
+@router.get("/{prd_id}/renumbers")
+def prd_renumbers(prd_id: str, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """Undismissed renames of this PRD (GRPH-2537). The id in the path is the one it holds now."""
+    from app.services import spec_ids
+
+    prd = _require_readable_prd(db, user, prd_id)
+    return spec_ids.open_notices(db, project_id=prd.project_id, prd_id=prd.id)
+
+
+@router.post("/{prd_id}/renumbers/{notice_id}/dismiss")
+def dismiss_prd_renumber(prd_id: str, notice_id: int, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    """A person dismisses one rename notice. It leaves the PRD page and the sync status."""
+    from app.services import spec_ids
+
+    prd = _require_writable_prd(db, user, prd_id)
+    # _require_writable_prd returns None; reload the row it already checked.
+    row_prd = prd_svc.get_prd(db, prd_id)
+    if spec_ids.dismiss(db, row_prd.project_id, notice_id) is None:
+        raise HTTPException(404, "renumber notice not found")
+    return {"dismissed": True}
+
+
 @router.get("/{prd_id}", response_model=PrdOut)
 def get_prd(prd_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return _require_readable_prd(db, user, prd_id)

@@ -17,7 +17,7 @@ import { cn } from "@/lib/cn";
 import { lineDiff } from "@/lib/diff";
 import { Markdown } from "@/lib/markdown";
 import { publicApi } from "@/lib/publicApi";
-import { keys, useGrillState, useIntentDiff, useItems, usePrd, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
+import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, usePrd, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
 import { useProjectCtx } from "@/features/ProjectContext";
 import type { Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
 
@@ -32,6 +32,7 @@ import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
 import { DesignSetSummary, HashChip, LinkedItemsList, ReaderHeader, errText } from "./SpecReaderView";
+import { RenumberNotice } from "./RenumberNotice";
 
 const AI_COMMANDS = [
   { key: "expand", label: "Expand" },
@@ -60,6 +61,8 @@ export function PrdEditorView() {
   const qc = useQueryClient();
   const { activeId } = useProjectCtx();
   const { data: prd } = usePrd(id);
+  const { data: renumbers = [] } = usePrdRenumbers(id);
+  const dismissRenumber = useDismissPrdRenumber(id);
   const { data: facts } = useSpecPrd(prd?.project_id ?? "", id);
   const { data: versions = [] } = usePrdVersions(id);
   const { data: grill } = useGrillState(id);
@@ -182,6 +185,11 @@ export function PrdEditorView() {
       </ReaderHeader>
 
       <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
+      <RenumberNotice
+        notices={renumbers}
+        busy={dismissRenumber.isPending}
+        onDismiss={(noticeId) => dismissRenumber.mutate(noticeId)}
+      />
       <WatcherOptInBand prdId={id} />
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
 

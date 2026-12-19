@@ -370,13 +370,24 @@ def batched_row_lookups(db: Session, items: list[Item]):
     Yields the referenced PRDs, and holding them IS the fix rather than a formality: the
     identity map keeps objects weakly, so a PRD nothing else references is collected the
     moment its key is rendered and the next row queries it again.
+
+    The select takes EVERY row holding these ids, across all projects, and registers that
+    completeness on the session: a stored PRD id can be shared by two projects (GRPH-2537),
+    so `LedgerSession.get` answers a string id from the identity map only while this
+    registration says the map holds the whole set — one row is the row, two are the
+    ambiguity it must refuse. Without it the get queries per rendered row and the page is
+    N+1 again.
     """
     from app.services import waits as waits_svc
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
     held = list(db.scalars(select(Prd).where(Prd.id.in_(prd_ids)))) if prd_ids else []
-    with waits_svc.batched(db, items):
-        yield held
+    db.info.setdefault("gb_complete_ids", {})[Prd] = prd_ids
+    try:
+        with waits_svc.batched(db, items):
+            yield held
+    finally:
+        db.info.get("gb_complete_ids", {}).pop(Prd, None)
 
 
 def get_item(db: Session, item_id: str) -> Item | None:
