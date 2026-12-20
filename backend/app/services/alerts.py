@@ -245,6 +245,64 @@ def post_capability_notice(db: Session, project_id: str, *, drain: str, capabili
     return {"posted": bool(ids), "cleared": 0, "alerts": ids, "text": body}
 
 
+#: One notice per drain held by a GitHub rate limit (GRPH-2633, P134 "Seeing the GitHub
+#: budget"). Not a stall: the build continues; only GitHub calls wait for the reset. The
+#: notice is raised the first time a run is held and clears when the reset passes.
+RATE_LIMIT_KIND = "drain_rate_limited"
+
+
+def rate_limit_alert_key(drain: str) -> str:
+    return f"ratelimit:{drain}"
+
+
+def post_rate_limit_notice(db: Session, project_id: str, *, drain: str, text: str,
+                           prd_id: str | None = None) -> dict:
+    """One drain notice naming the GitHub rate-limit wait, once per run. Commits.
+
+    `text` is the sentence the drain composes from its active holds (identity, limit,
+    reset). Empty `text` clears the notice — the reset passed. A second post of the same
+    text writes nothing; a changed text updates the live row. No item status is written.
+    Returns posted, cleared, alerts and the sentence.
+    """
+    from app.services.question_recipients import question_recipients
+
+    key = rate_limit_alert_key(drain)
+    body = " ".join(str(text or "").split())
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == RATE_LIMIT_KIND, Alert.item_id == key,
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))
+    now = utcnow()
+    if not body:
+        for row in live:
+            row.cleared_at = now
+        if live:
+            db.commit()
+        return {"posted": False, "cleared": len(live), "alerts": [], "text": ""}
+    title = f"drain {drain} waits on GitHub's rate limit"
+    if live and all(row.title == title and row.body == body for row in live):
+        return {"posted": False, "cleared": 0, "alerts": [r.id for r in live], "text": body}
+    users = question_recipients(
+        db, SimpleNamespace(project_id=project_id, prd_id=prd_id))["users"]
+    by_user = {row.user_id: row for row in live}
+    ids = []
+    for row in live:
+        if row.user_id not in users:
+            row.cleared_at = now
+    for uid in dict.fromkeys(users):
+        row = by_user.get(uid)
+        if row is not None and row.cleared_at is None:
+            row.title, row.body = title, body
+            ids.append(row.id)
+            continue
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=RATE_LIMIT_KIND, item_id=key, prd_id=prd_id or None, title=title,
+                    body=body, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"posted": bool(ids), "cleared": 0, "alerts": ids, "text": body}
+
+
 def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
     """Clear the live alert for this drain and reason: the reason is gone. Commits."""
     live = _live_stuck(db, project_id, key)
