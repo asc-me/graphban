@@ -1,4 +1,5 @@
 import { BoxNotice } from "@/features/home/BoxHealth";
+import { LinkedProjectsCard } from "@/features/home/LinkedProjectsCard";
 import { StartupPromptsWidget, graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
 import {
   Activity,
@@ -178,6 +179,9 @@ export function ProjectHome() {
       {active.description && (
         <p className="mt-1.5 max-w-[76ch] text-body leading-relaxed text-muted">{active.description}</p>
       )}
+
+      {/* In ProjectHome, not HomeView: hosted /p/:tag does not mount HomeView. */}
+      <LinkedProjectsCard />
 
       {stale && (
         <div className="mt-4 rounded-[11px] border border-st-review/30 bg-st-review/[0.06] px-3 py-2 font-mono text-small uppercase tracking-wide text-st-review">
