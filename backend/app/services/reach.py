@@ -284,8 +284,11 @@ _SABOTAGE_LINE = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?sabotage(?:\*\*)?\s*:", re.
 #: How many signals a caller is shown. Enough to judge, few enough to read. A description that
 #: trips nine rules is not nine times more informative than one that trips three.
 MAX_SIGNALS = 3
-#: How much of the matching line is quoted. Long enough to carry the sentence, short enough
-#: that a refusal stays a refusal rather than becoming a paste of the item.
+#: How much of the matching line is quoted. Long enough to carry the words that fired, short
+#: enough that a refusal stays a refusal rather than becoming a paste of the item. A long line
+#: is windowed around the match, not clipped from the sentence start: the opening of a long
+#: sentence can sit a whole clause before the words that fired, and a quote that shows only
+#: the opening tells a planner nothing about which phrase to edit (GRPH-2670).
 QUOTE_MAX = 160
 
 
@@ -341,24 +344,48 @@ def signals(text: str | None) -> list[dict]:
             # added to the grammar list every platform shares. Other rules
             # see the original line: scrubbing must not hide them.
             if name == "platform-command":
-                haystack = _LEGEND_SPAN.sub(" ", stripped)
-                haystack = _PREDICATIVE_SPAN.sub(" ", haystack)
-                haystack = _ATTRIBUTIVE_SPAN.sub(" ", haystack)
+                haystack = _LEGEND_SPAN.sub(_blank, stripped)
+                haystack = _PREDICATIVE_SPAN.sub(_blank, haystack)
+                haystack = _ATTRIBUTIVE_SPAN.sub(_blank, haystack)
             else:
                 haystack = stripped
-            if pattern.search(haystack):
+            match = pattern.search(haystack)
+            if match:
                 seen.add(name)
-                found.append({"rule": name, "means": means, "quote": _quote(stripped)})
+                found.append({"rule": name, "means": means,
+                              "quote": _quote(stripped, match.start(), match.end())})
                 if len(found) >= MAX_SIGNALS:
                     return found
     return found
 
 
-def _quote(line: str) -> str:
-    line = " ".join(line.split())
-    if len(line) <= QUOTE_MAX:
-        return line
-    return line[: QUOTE_MAX - 1].rstrip() + "…"
+def _blank(match: re.Match[str]) -> str:
+    # Same length as the span it scrubs, so a match offset in the scrubbed line
+    # still indexes the original line the quote is cut from (GRPH-2670).
+    return " " * len(match.group(0))
+
+
+def _quote(line: str, start: int, end: int) -> str:
+    flat = " ".join(line.split())
+    if len(flat) <= QUOTE_MAX:
+        return flat
+    # A long line is windowed around the match, with an ellipsis on each clipped
+    # side. Offsets index the raw line; the scrubs above are length-preserving.
+    budget = QUOTE_MAX - 2  # room for both ellipses
+    if end - start >= budget:
+        lo, hi = start, start + budget
+    else:
+        extra = budget - (end - start)
+        lo, hi = start - extra // 2, end + (extra - extra // 2)
+        if lo < 0:
+            hi -= lo
+            lo = 0
+        if hi > len(line):
+            lo -= hi - len(line)
+            hi = len(line)
+        lo = max(lo, 0)
+    window = " ".join(line[lo:hi].split())
+    return ("…" if lo > 0 else "") + window + ("…" if hi < len(line) else "")
 
 
 def describe(item_reach: str, found: list[dict]) -> dict:
