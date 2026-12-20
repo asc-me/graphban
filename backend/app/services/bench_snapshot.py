@@ -23,6 +23,13 @@ expires: there is no SLA and no row is dropped for age. A row whose suite versio
 version is older than the newest one in the snapshot for that suite and adapter is labelled
 "older suite version" (GRPH-2648) — it stays published, but a reader sees it was superseded.
 
+Publication (GRPH-2650, "Publish snapshot"): a person names the runs to publish
+(`POST /api/bench/snapshot`, session only); a run not named is absent. The snapshot carries
+its `schema_version`, the box CalVer that made it (`box_version`) and the time it was made
+(`generated_at`); the website builds its pages from that file. It holds no API key, agent id,
+user or org name, and no absolute file path from the machine that ran the bench: a final
+`scrub` pass nulls any string carrying one and lists where under `redacted` (never what).
+
 Read-only: building a snapshot writes nothing.
 """
 from __future__ import annotations
@@ -35,6 +42,7 @@ from sqlalchemy.orm import Session
 
 from app.services.bench import PLUMBING, _is_green, _rollups, baseline_status
 from app.services.harness import FLOOR
+from app.version import __version__ as BOX_VERSION
 
 SCHEMA_VERSION = 1
 
@@ -117,6 +125,72 @@ def snapshot_row(row, dropped: set[str] = frozenset()) -> dict:
     }
 
 
+#: Patterns no published string may carry: an API key (ours or a vendor's), an agent id
+#: (`GRPH-A60199`), an absolute path (POSIX roots, `~/`, a Windows drive).
+_FORBIDDEN = [
+    re.compile(r"\b(?:gb|al)_sk_[0-9A-Za-z]+"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"\b[A-Z][A-Z0-9]{1,9}-A\d+\b"),
+    re.compile(r"(?:^|[\s\"'=(:,])(?:/[^\s/]+/|~/)"),
+    re.compile(r"\b[A-Za-z]:\\"),
+]
+
+#: Fields that name a public suite (`repo:asc-me/graphban`): checked for keys and paths, not
+#: for user or org names — publishing Graphban's own public repo suite is the point.
+_NAME_EXEMPT = {"suite_id"}
+
+
+def _box_names(db: Session) -> list[str]:
+    """Every user's name, handle and email and every org's name and membership handle on the
+    box: none may appear in a snapshot. Names shorter than 3 characters are skipped (a
+    whole-word "al" would null every row)."""
+    from app.models import OrgMembership, Organization, User
+
+    names: set[str] = set()
+    for n, h, e in db.execute(select(User.name, User.handle, User.email)):
+        names.update(x for x in (n, h, e) if x)
+        if e and "@" in e:
+            names.add(e.split("@", 1)[0])
+    names.update(n for (n,) in db.execute(select(Organization.name)) if n)
+    names.update(h for (h,) in db.execute(select(OrgMembership.handle)) if h)
+    return sorted({x.strip().lower() for x in names if len(x.strip()) >= 3},
+                  key=len, reverse=True)
+
+
+def _leaks(value: str, names: list[str], check_names: bool) -> bool:
+    if any(p.search(value) for p in _FORBIDDEN):
+        return True
+    if check_names:
+        low = value.lower()
+        return any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", low) for n in names)
+    return False
+
+
+def scrub(snapshot: dict, names: list[str]) -> dict:
+    """Null every string in `snapshot` that carries a forbidden value, in place, and list
+    each nulled location under `redacted` as `{row, field}` (the row id, or null for a
+    top-level field). The value itself is never echoed."""
+    redacted: list[dict] = []
+
+    def walk(node, row_id, path):
+        items = node.items() if isinstance(node, dict) else enumerate(node)
+        for k, v in list(items):
+            here = (f"{path}.{k}" if path else str(k)) if isinstance(node, dict) \
+                else f"{path}[{k}]"
+            if isinstance(v, str):
+                if _leaks(v, names, k not in _NAME_EXEMPT):
+                    node[k] = None
+                    redacted.append({"row": row_id, "field": here})
+            elif isinstance(v, (dict, list)):
+                walk(v, row_id, here)
+
+    for r in snapshot.get("rows", []):
+        walk(r, r.get("id"), "")
+    walk({k: v for k, v in snapshot.items() if k != "rows"}, None, "")
+    snapshot["redacted"] = redacted
+    return snapshot
+
+
 def _flagged(rows, invalid: dict[tuple[str, str], str]) -> list[dict]:
     """Tasks red in every chosen run that scored them (plumbing is not a score), per suite."""
     seen: dict[tuple[str, str], dict] = {}
@@ -162,10 +236,13 @@ def build_snapshot(db: Session, project_id: str, run_ids: list[str],
                "rows": sorted(r.id for r in rows if r.suite_id == s
                               and any(o["task_id"] == t for o in r.outcomes or []))}
               for (s, t), why in sorted(bad.items())]
-    snapshot_date = (now or datetime.now(timezone.utc)).date().isoformat()
-    return {"schema_version": SCHEMA_VERSION, "snapshot_date": snapshot_date,
+    made = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    snap = {"schema_version": SCHEMA_VERSION, "box_version": BOX_VERSION,
+            "generated_at": made.isoformat().replace("+00:00", "Z"),
+            "snapshot_date": made.date().isoformat(),
             "floor": FLOOR, "rows": out,
             "suites": [{"suite_id": s, "mode": m, "rows": ids}
                        for (s, m), ids in sorted(groups.items())],
             "missing": [i for i in wanted if i not in found],
             "invalid": listed, "flagged": _flagged(rows, bad)}
+    return scrub(snap, _box_names(db))
