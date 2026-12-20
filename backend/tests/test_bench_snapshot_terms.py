@@ -95,3 +95,26 @@ def test_a_repo_suite_row_pins_each_tasks_suite_version_base_sha_and_brief(clien
         # Not in the manifest: pinned null, never guessed.
         {"task_id": "gone-task", "suite_id": "repo:asc-me/graphban", "suite_version": "7",
          "base_sha": None, "title": None, "brief": None}]
+
+
+def test_a_brief_naming_a_route_is_kept_and_one_naming_a_machine_path_is_scrubbed(client, auth):
+    """The publish scrub (GRPH-2650) reads a pinned brief as prose: a route or repo path stays,
+    a path on the machine that ran the bench does not."""
+    proj, h = _env(client, auth)
+    _terms(client, auth, proj, "claude")
+    tasks = [{"id": tid, "kind": "build", "base_sha": "b" * 40, "title": tid, "description": d,
+              "capabilities": ["B3"], "quick": True,
+              "check": {"command": "pytest", "tests": ["tests/test_x.py"]}}
+             for tid, d in (("route", "POST /api/bench/snapshot returns tests/test_x.py rows."),
+                            ("leak", "Copy /Users/someone/work/notes.md into the repo."))]
+    assert client.post(f"/api/bench/suite/adopt?project_id={proj}", headers=h, json={
+        "expected_version": 0, "tasks": tasks}).status_code == 200
+    run = _post(client, proj, h, suite_id="repo:asc-me/graphban", suite_version="1",
+                outcomes=[{"task_id": t, "outcome": "check_green", "capabilities": ["B3"]}
+                          for t in ("route", "leak")])
+    snap = _snap(proj, [run["id"]])
+    pins = {t["task_id"]: t for t in snap["rows"][0]["tasks"]}
+    assert pins["route"]["brief"] == "POST /api/bench/snapshot returns tests/test_x.py rows."
+    assert pins["leak"]["brief"] is None
+    assert {"row": run["id"], "field": "tasks[1].brief"} in snap["redacted"]
+    assert "/Users/" not in str(snap)

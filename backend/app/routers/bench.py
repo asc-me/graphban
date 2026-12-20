@@ -111,6 +111,24 @@ def remove(body: dict, project_id: str | None = None, db: Session = Depends(get_
     return _suite_write(bench_svc.remove_tasks, body, project_id, db, key)
 
 
+@router.post("/snapshot")
+def publish_snapshot(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)):
+    """The published snapshot of the runs a person names (GRPH-P135 "Publish snapshot",
+    GRPH-2650). Session only: a person chooses what is published; an API key is 401.
+    Body `{run_ids: [...]}`. Read-only: it writes nothing."""
+    from app.services import bench_snapshot
+
+    if not project_id:
+        raise HTTPException(422, "name a project_id")
+    authz.require_writable(db, user.id, project_id)
+    run_ids = body.get("run_ids")
+    if not isinstance(run_ids, list) or not run_ids or \
+            not all(isinstance(i, str) and i for i in run_ids):
+        raise HTTPException(422, "name the runs to publish: run_ids is a non-empty list of ids")
+    return bench_snapshot.build_snapshot(db, project_id, run_ids)
+
+
 # --- Bench requests (GRPH-P108 S1) -----------------------------------------------------------
 
 def _req_project(project_id: str | None, db: Session, user_id: str, *, write: bool) -> str:
