@@ -107,8 +107,10 @@ function CreateFlow({ data }: { data: GitHubAppView }) {
     if (prepared) formRef.current?.submit();
   }, [prepared]);
 
-  const create = async () => {
-    setPrepared(await manifest.mutateAsync({ org: org.trim(), name: name.trim() }));
+  // mutate, not mutateAsync: a refusal belongs to the mutation's error state, and an
+  // awaited rejection here would escape the click handler as an unhandled rejection.
+  const create = () => {
+    manifest.mutate({ org: org.trim(), name: name.trim() }, { onSuccess: setPrepared });
   };
   const err = manifest.error as Error | null;
 

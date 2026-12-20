@@ -139,11 +139,24 @@ describe("GitHubAppPanel", () => {
   });
 
   it("never shows an unchecked repository as one the App cannot reach", async () => {
-    vi.mocked(api.githubApp).mockResolvedValue(view({ reach_checked_at: null }));
+    // What the server actually answers before any check: every GitHub repository is
+    // `unknown` / "not checked yet". `reachable` and `not_installed` are measured answers
+    // and cannot exist beside a null reach_checked_at; only no_repository / not_github
+    // are answered without asking GitHub.
+    vi.mocked(api.githubApp).mockResolvedValue(view({
+      reach_checked_at: null,
+      projects: view().projects.map((p) =>
+        p.state === "no_repository" || p.state === "not_github"
+          ? p
+          : { ...p, state: "unknown" as const, installation_id: "", detail: "not checked yet" }),
+    }));
     mount();
     expect(await screen.findByTestId("reach-checked")).toHaveTextContent("Not checked yet");
     const chips = await screen.findAllByTestId("reach-chip");
-    expect(chips.map((c) => c.textContent)).not.toContain("Reaches it");
+    const labels = chips.map((c) => c.textContent);
+    expect(labels).not.toContain("Reaches it");
+    expect(labels).not.toContain("Not installed");
+    expect(screen.getAllByText("not checked yet")).toHaveLength(3);
   });
 
   it("shows the reason a repository could not be checked", async () => {
