@@ -14,6 +14,10 @@ def _env(client, auth):
     proj = client.post("/api/projects", json={"name": "PubSrc"}, headers=auth).json()["id"]
     key = client.post("/api/api-keys", json={"name": "p", "scopes": ["read", "write"]},
                       headers=auth).json()["plaintext"]
+    # A person has approved anthropic's terms (GRPH-2651): its rows are publishable.
+    r = client.post(f"/api/bench/vendor-terms?project_id={proj}", headers=auth,
+                    json={"vendor": "claude", "terms_url": "https://www.anthropic.com/legal"})
+    assert r.status_code == 200, r.text
     return proj, key, {"X-API-Key": key}
 
 

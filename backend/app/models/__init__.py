@@ -3853,6 +3853,22 @@ class BenchBaseline(Base):
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class BenchVendorTerms(Base):
+    """A person's record that a vendor's terms allow publishing its bench rows (GRPH-P135
+    "Publish snapshot", GRPH-2651), with a link to those terms. One per project and vendor
+    (the canonical vendor: `claude` is `anthropic`). A published snapshot omits every vendor
+    without one and lists it as withheld.
+    """
+
+    __tablename__ = "bench_vendor_terms"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(32), primary_key=True)
+    terms_url: Mapped[str] = mapped_column(String(512))
+    recorded_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class BenchRequest(Base):
     """A person's request that the line's drain benchmark every available harness (GRPH-P108 D1).
 

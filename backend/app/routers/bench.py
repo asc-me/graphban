@@ -237,3 +237,30 @@ def request_progress(request_id: str, body: dict, project_id: str | None = None,
         db, project_id=pid, request_id=request_id, body=body))
     db.commit()
     return out
+
+
+# --- Vendor terms for publication (GRPH-P135 "Publish snapshot", GRPH-2651) -----------------
+
+@router.post("/vendor-terms")
+def record_vendor_terms(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user)):
+    """A person records that a vendor's terms allow publishing its rows, with a link to them.
+    Session only: an API key is 401."""
+    from app.services import bench_snapshot
+
+    pid = _req_project(project_id, db, user.id, write=True)
+    out = _refusable(lambda: bench_snapshot.record_vendor_terms(
+        db, project_id=pid, user_id=user.id, body=body))
+    db.commit()
+    return out
+
+
+@router.get("/vendor-terms")
+def list_vendor_terms(project_id: str | None = None, db: Session = Depends(get_db),
+                      principal=Depends(get_user_or_agent_key)):
+    from app.services import bench_snapshot
+
+    user_id = principal.id if isinstance(principal, User) else principal.user_id
+    pid = _req_project(project_id or getattr(principal, "project_id", None), db, user_id,
+                       write=False)
+    return {"vendor_terms": bench_snapshot.list_vendor_terms(db, pid)}

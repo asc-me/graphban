@@ -23,6 +23,21 @@ expires: there is no SLA and no row is dropped for age. A row whose suite versio
 version is older than the newest one in the snapshot for that suite and adapter is labelled
 "older suite version" (GRPH-2648) — it stays published, but a reader sees it was superseded.
 
+Vendor terms (GRPH-2651): before a vendor's rows are first published, a person records that
+its terms allow it, with a link to those terms (`record_vendor_terms`). A snapshot omits every
+row of a vendor with no such record and lists the vendor under `withheld`; the approved
+vendors and their terms links are listed under `vendor_terms`.
+
+Task pins (GRPH-2651): each row lists the tasks it ran under `tasks`, each pinned to the row's
+suite id and version and, for a repo-suite task, the task's `base_sha` and brief (`title`,
+`brief`) from the project's suite manifest. `gbfleet bench run` posts a repo run as suite
+`repo` (version `repo@7`) and a run of both as `all` (`template@1.0.4+repo@7`); those and a
+repo-qualified id (`repo:asc-me/graphban`) read the manifest. The manifest keeps only its
+current tasks, so a pin is given only for a task adopted before the run was posted: a task
+removed since, or adopted again since (its brief or base sha may have changed), pins null
+rather than a guess, as does a template-suite task, whose manifest ships with gbfleet. A
+row names the `manifest_version` the pins were read from.
+
 Publication (GRPH-2650, "Publish snapshot"): a person names the runs to publish
 (`POST /api/bench/snapshot`, session only); a run not named is absent. The snapshot carries
 its `schema_version`, the box CalVer that made it (`box_version`) and the time it was made
@@ -30,7 +45,7 @@ its `schema_version`, the box CalVer that made it (`box_version`) and the time i
 user or org name, and no absolute file path from the machine that ran the bench: a final
 `scrub` pass nulls any string carrying one and lists where under `redacted` (never what).
 
-Read-only: building a snapshot writes nothing.
+Building a snapshot writes nothing; recording vendor terms is the one write here.
 """
 from __future__ import annotations
 
@@ -41,7 +56,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.services.bench import PLUMBING, _is_green, _rollups, baseline_status
-from app.services.harness import FLOOR
+from app.services.harness import FLOOR, AttemptRefused
 from app.version import __version__ as BOX_VERSION
 
 SCHEMA_VERSION = 1
@@ -125,14 +140,109 @@ def snapshot_row(row, dropped: set[str] = frozenset()) -> dict:
     }
 
 
+#: Suite ids whose tasks may be in the project's repo-suite manifest: what `gbfleet bench run`
+#: posts for `--suite repo` and `--suite all`, and a repo-qualified id (`repo:<owner>/<name>`).
+REPO_SUITES = ("repo", "all")
+REPO_SUITE_PREFIX = "repo:"
+
+
+def _reads_manifest(suite_id: str) -> bool:
+    return suite_id in REPO_SUITES or suite_id.startswith(REPO_SUITE_PREFIX)
+
+
+def _utc(dt: datetime) -> datetime:
+    """SQLite hands a stored time back naive; both engines store UTC."""
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def record_vendor_terms(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
+    """Record (or replace) a person's approval that `vendor`'s terms allow publication."""
+    from app.models import BenchVendorTerms
+    from app.services.fleet import canonical_vendor
+
+    vendor = body.get("vendor")
+    url = body.get("terms_url")
+    if not isinstance(vendor, str) or not vendor.strip():
+        raise AttemptRefused("name the vendor whose terms allow publication", status=422)
+    if not isinstance(url, str) or not re.match(r"^https?://\S+$", url.strip()) \
+            or len(url.strip()) > 512:
+        raise AttemptRefused("terms_url must be an http(s) link to the vendor's terms",
+                             status=422)
+    vendor = canonical_vendor(vendor.strip())
+    row = db.get(BenchVendorTerms, (project_id, vendor))
+    if row is None:
+        row = BenchVendorTerms(project_id=project_id, vendor=vendor)
+        db.add(row)
+    row.terms_url = url.strip()
+    row.recorded_by = user_id
+    row.recorded_at = datetime.now(timezone.utc)
+    db.flush()
+    return _terms_view(row)
+
+
+def _terms_view(row) -> dict:
+    return {"vendor": row.vendor, "terms_url": row.terms_url,
+            "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None}
+
+
+def list_vendor_terms(db: Session, project_id: str) -> list[dict]:
+    from app.models import BenchVendorTerms
+
+    return [_terms_view(r) for r in db.scalars(select(BenchVendorTerms).where(
+        BenchVendorTerms.project_id == project_id).order_by(BenchVendorTerms.vendor))]
+
+
+def _pin_tasks(db: Session, project_id: str, rows: list, out: list[dict]) -> None:
+    """Pin each row's tasks to its suite id and version, and a repo-suite task to the
+    manifest's base sha and brief when the manifest still holds the task as the run ran it."""
+    from app.models import BenchSuite, BenchSuiteTask
+
+    manifest: dict[str, object] = {}
+    manifest_version = None
+    if any(_reads_manifest(r.suite_id) for r in rows):
+        suite = db.get(BenchSuite, project_id)
+        manifest_version = suite.version if suite else None
+        manifest = {t.task_id: t for t in db.scalars(select(BenchSuiteTask).where(
+            BenchSuiteTask.project_id == project_id))}
+    by_id = {r.id: r for r in rows}
+    for o in out:
+        src = by_id[o["id"]]
+        repo = _reads_manifest(src.suite_id)
+        o["manifest_version"] = manifest_version if repo else None
+        tasks = []
+        for tid in dict.fromkeys(x.get("task_id") for x in (src.outcomes or [])
+                                 if x.get("task_id")):
+            t = manifest.get(tid) if repo else None
+            # Adopting an id again replaces its row: one adopted after the run was posted is
+            # not the task the run was given.
+            if t is not None and _utc(t.adopted_at) > _utc(src.posted_at):
+                t = None
+            tasks.append({"task_id": tid, "suite_id": src.suite_id,
+                          "suite_version": src.suite_version,
+                          "base_sha": t.base_sha if t else None,
+                          "title": t.title if t else None,
+                          "brief": t.description if t else None})
+        o["tasks"] = tasks
+
+
 #: Patterns no published string may carry: an API key (ours or a vendor's), an agent id
 #: (`GRPH-A60199`), an absolute path (POSIX roots, `~/`, a Windows drive).
-_FORBIDDEN = [
+_SECRETS = [
     re.compile(r"\b(?:gb|al)_sk_[0-9A-Za-z]+"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"),
     re.compile(r"\b[A-Z][A-Z0-9]{1,9}-A\d+\b"),
-    re.compile(r"(?:^|[\s\"'=(:,])(?:/[^\s/]+/|~/)"),
-    re.compile(r"\b[A-Za-z]:\\"),
+]
+_DRIVE = re.compile(r"\b[A-Za-z]:\\")
+_FORBIDDEN = _SECRETS + [re.compile(r"(?:^|[\s\"'=(:,])(?:/[^\s/]+/|~/)"), _DRIVE]
+
+#: Prose fields (a task's title and brief, an invalid task's reason) may name a route or a
+#: repo path (`/api/bench/snapshot`): only a machine root, `~/` or a drive marks a path there.
+_PROSE = {"title", "brief", "reason"}
+_FORBIDDEN_IN_PROSE = _SECRETS + [
+    re.compile(r"(?:^|[\s\"'=(:,`])/(?:Users|home|root|var|tmp|private|opt|Volumes|mnt|srv|"
+               r"usr|etc|workspace|builds?)/"),
+    re.compile(r"(?:^|[\s\"'=(:,`])~/"),
+    _DRIVE,
 ]
 
 #: Fields that name a public suite (`repo:asc-me/graphban`): checked for keys and paths, not
@@ -157,8 +267,8 @@ def _box_names(db: Session) -> list[str]:
                   key=len, reverse=True)
 
 
-def _leaks(value: str, names: list[str], check_names: bool) -> bool:
-    if any(p.search(value) for p in _FORBIDDEN):
+def _leaks(value: str, names: list[str], check_names: bool, prose: bool = False) -> bool:
+    if any(p.search(value) for p in (_FORBIDDEN_IN_PROSE if prose else _FORBIDDEN)):
         return True
     if check_names:
         low = value.lower()
@@ -178,7 +288,7 @@ def scrub(snapshot: dict, names: list[str]) -> dict:
             here = (f"{path}.{k}" if path else str(k)) if isinstance(node, dict) \
                 else f"{path}[{k}]"
             if isinstance(v, str):
-                if _leaks(v, names, k not in _NAME_EXEMPT):
+                if _leaks(v, names, k not in _NAME_EXEMPT, k in _PROSE):
                     node[k] = None
                     redacted.append({"row": row_id, "field": here})
             elif isinstance(v, (dict, list)):
@@ -217,9 +327,17 @@ def build_snapshot(db: Session, project_id: str, run_ids: list[str],
     from app.models import BenchBaseline
 
     wanted = list(dict.fromkeys(run_ids))
-    rows = db.scalars(select(BenchBaseline).where(
+    named = db.scalars(select(BenchBaseline).where(
         BenchBaseline.source_project_id == project_id,
         BenchBaseline.id.in_(wanted))).all() if wanted else []
+    terms = {t["vendor"]: t for t in list_vendor_terms(db, project_id)}
+    withheld: dict[str, list[str]] = {}
+    rows = []
+    for r in named:
+        if r.vendor in terms:
+            rows.append(r)
+        else:
+            withheld.setdefault(r.vendor, []).append(r.id)
     bad = _invalid_index(invalid)
     drop: dict[str, set[str]] = {}
     for suite_id, task_id in bad:
@@ -227,11 +345,12 @@ def build_snapshot(db: Session, project_id: str, run_ids: list[str],
     out = sorted((snapshot_row(r, drop.get(r.suite_id, set())) for r in rows),
                  key=lambda r: (r["suite_id"], r["vendor"], r["model"], r["run_date"], r["id"]))
     _label_older(out)
+    _pin_tasks(db, project_id, rows, out)
     # One group per suite AND mode: a quick run is never listed beside full ones.
     groups: dict[tuple[str, str], list[str]] = {}
     for r in out:
         groups.setdefault((r["suite_id"], r["mode"]), []).append(r["id"])
-    found = {r["id"] for r in out}
+    found = {r.id for r in named}
     listed = [{"suite_id": s, "task_id": t, "reason": why,
                "rows": sorted(r.id for r in rows if r.suite_id == s
                               and any(o["task_id"] == t for o in r.outcomes or []))}
@@ -244,5 +363,9 @@ def build_snapshot(db: Session, project_id: str, run_ids: list[str],
             "suites": [{"suite_id": s, "mode": m, "rows": ids}
                        for (s, m), ids in sorted(groups.items())],
             "missing": [i for i in wanted if i not in found],
-            "invalid": listed, "flagged": _flagged(rows, bad)}
+            "invalid": listed, "flagged": _flagged(rows, bad),
+            # Vendors whose terms no person has approved: their rows are not published.
+            "withheld": [{"vendor": v, "rows": sorted(ids)} for v, ids in sorted(withheld.items())],
+            "vendor_terms": [{"vendor": v, "terms_url": terms[v]["terms_url"]}
+                             for v in sorted({r["vendor"] for r in out})]}
     return scrub(snap, _box_names(db))

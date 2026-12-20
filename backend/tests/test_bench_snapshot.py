@@ -10,6 +10,10 @@ def _env(client, auth):
     proj = client.post("/api/projects", json={"name": "SnapSrc"}, headers=auth).json()["id"]
     key = client.post("/api/api-keys", json={"name": "s", "scopes": ["read", "write"]},
                       headers=auth).json()["plaintext"]
+    # A person has approved anthropic's terms (GRPH-2651): its rows are publishable.
+    r = client.post(f"/api/bench/vendor-terms?project_id={proj}", headers=auth,
+                    json={"vendor": "claude", "terms_url": "https://www.anthropic.com/legal"})
+    assert r.status_code == 200, r.text
     return proj, {"X-API-Key": key}
 
 
@@ -47,6 +51,9 @@ def test_a_snapshot_row_carries_every_published_field(client, auth):
             "B3": {"n": 2, "green": 1, "excluded": 0, "rate": None, "shown": "not enough data"},
             "H4": {"n": 1, "green": 0, "excluded": 1, "rate": None, "shown": "not enough data"}},
         "label": None,
+        "manifest_version": None,
+        "tasks": [{"task_id": t, "suite_id": "template", "suite_version": "0.4.0",
+                   "base_sha": None, "title": None, "brief": None} for t in ("t1", "t2", "t3")],
     }
 
 
