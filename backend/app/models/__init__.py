@@ -3195,6 +3195,58 @@ class TlsCustom(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class GitHubApp(Base):
+    """The org's own GitHub App, connected to this box (GRPH-2631, P134). ONE row under the
+    fixed id `box`, like `TlsAuthority`: the App is a fact about the deployment, not about a
+    project, and every drain host serving any of its projects acts as the same App.
+
+    `private_key` goes through `security.secrets.encrypt` and no API returns it — only
+    `key_fingerprint`, which is stored beside it so the page can name the key even when
+    `SECRET_ENCRYPTION_KEY` has been rotated and the ciphertext no longer opens.
+
+    The manifest flow's CSRF `state` lives here too, single-use and expiring: the callback is
+    a browser redirect from GitHub and carries no bearer token, so the state is the only thing
+    tying it to the operator who started the flow.
+
+    `reach` is the last measured answer per repository, not a live read. Opening the page must
+    not spend the App's own rate allowance, and "never checked" has to stay distinguishable
+    from "checked, and the App is not installed there".
+    """
+
+    __tablename__ = "github_app"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    app_id: Mapped[str] = mapped_column(String(32), default="", server_default="", nullable=False)
+    slug: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    name: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    #: The org login the App was created in. The App belongs to that org, not to Graphban.
+    owner: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    html_url: Mapped[str] = mapped_column(String(300), default="", server_default="", nullable=False)
+    private_key: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    key_fingerprint: Mapped[str] = mapped_column(String(120), default="", server_default="",
+                                                nullable=False)
+    key_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manifest_state: Mapped[str] = mapped_column(String(64), default="", server_default="",
+                                               nullable=False)
+    manifest_org: Mapped[str] = mapped_column(String(120), default="", server_default="",
+                                              nullable=False)
+    #: Who started the flow. The callback is a browser redirect with no bearer token, so this
+    #: is the only way the connection it completes is attributed to a person rather than to
+    #: nobody — an audit row with an empty actor reads as "no one did this".
+    manifest_started_by: Mapped[str] = mapped_column(String, default="", server_default="",
+                                                     nullable=False)
+    manifest_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                                 nullable=True)
+    #: `{"owner/repo": {state, installation_id, detail}}` from the last reach check.
+    reach: Mapped[dict] = mapped_column(JSON, default=dict)
+    reach_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reach_problem: Mapped[str] = mapped_column(String(300), default="", server_default="",
+                                               nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
 class IdempotencyKey(Base):
     """Maps an agent-supplied idempotency key to the resource a create tool produced,
     so a retried call returns the original resource instead of a duplicate."""

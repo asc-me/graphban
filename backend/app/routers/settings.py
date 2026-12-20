@@ -1,9 +1,10 @@
 """Deployment settings — the "This box" surfaces with no project to be scoped by.
 
-Log export is the only one here today (PRD-47 S15 / GRPH-966). It gets a router of its own
-rather than a block in `platform.py` because everything in `platform.py` resolves through a
-project the authz layer has already vetted, and this record has no project: one collector
-endpoint, one exporter, one queue for the whole instance.
+Log export (PRD-47 S15 / GRPH-966) and the org's GitHub App (GRPH-2631 / PRD-134) live here.
+They get a router of their own rather than a block in `platform.py` because everything in
+`platform.py` resolves through a project the authz layer has already vetted, and these records
+have no project: one collector endpoint, one exporter, one queue, one App for the whole
+instance.
 
 **Gated the way the other "This box" panels are** — `get_current_user`, a logged-in operator,
 never an API key. That is `/platform/update-check` and `/platform/update-apply`'s gate, and it
@@ -17,7 +18,10 @@ only fail.
 """
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -26,7 +30,7 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import logexport
+from app.services import github_app, logexport
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -141,3 +145,130 @@ def get_log_export_sample(redact_summaries: bool | None = None,
     red = logexport.Redaction.of(cfg, summaries=redact_summaries, client_ips=redact_client_ips,
                                  api_keys=mask_api_keys)
     return {"sample": logexport.sample_record(db, red), "redaction": red.dict()}
+
+
+# ---- The org's GitHub App (GRPH-2631, PRD-134) ----------------------------------------------
+
+APP_HOSTED_REFUSED = ("This is a hosted instance: its operator connects the box's GitHub App, "
+                      "not a tenant of it.")
+APP_PAGE = "/settings/deployment/github"
+
+
+class AppManifestIn(BaseModel):
+    """Where the App should be created, and what it should be called.
+
+    No permissions field: the manifest asks for exactly `github_app.PERMISSIONS`, and a caller
+    that could widen it would defeat the point of the App being the least drains need.
+    """
+
+    org: str
+    name: str
+
+
+class AppKeyIn(BaseModel):
+    """A private key a person generated on GitHub for the App already connected here."""
+
+    private_key: str
+
+
+def _app_page(query: str) -> str:
+    return f"{(settings.app_base_url or '').rstrip('/')}{APP_PAGE}{query}"
+
+
+@router.get("/github-app")
+def get_github_app(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """The whole panel: the App, its key's fingerprint, and each project's repository with
+    whether the App's installation reaches it. Never the key itself."""
+    del user
+    return github_app.view(db)
+
+
+@router.post("/github-app/manifest")
+def start_github_app_manifest(body: AppManifestIn, db: Session = Depends(get_db),
+                              user: User = Depends(_operator)):
+    """Prepare the manifest and the one-click URL the operator opens in their own org.
+
+    The box never creates the App: GitHub does, in the operator's org, from a manifest this
+    box prepared. That is what keeps a self-hosted box from holding a key someone else owns.
+    """
+    try:
+        out = github_app.manifest(db, org=body.org, name=body.name, started_by=user.id)
+    except github_app.GitHubAppError as exc:
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="github_app_manifest", target_type="deployment",
+                           target_id=github_app.SINGLETON_ID, meta={"org": body.org})
+    db.commit()
+    return out
+
+
+@router.get("/github-app/callback")
+def github_app_callback(code: str = "", state: str = "", db: Session = Depends(get_db)):
+    """Where GitHub sends the operator's browser after they create the App.
+
+    **No bearer token arrives here** — this is a top-level redirect from github.com, not an
+    XHR from the panel — so the single-use `state` this box issued is what ties the call to
+    the operator who started the flow. A refusal redirects back to the panel with its reason
+    rather than answering JSON at a browser that navigated here.
+    """
+    if settings.hosted_mode:
+        raise HTTPException(403, APP_HOSTED_REFUSED)
+    try:
+        row = github_app.complete_manifest(db, code=code, state=state)
+    except github_app.GitHubAppError as exc:
+        return RedirectResponse(_app_page(f"?app=refused&reason={quote(str(exc))}"),
+                                status_code=302)
+    starter = db.get(User, row.manifest_started_by) if row.manifest_started_by else None
+    if starter is not None:
+        events_svc.record_user(db, starter, action="github_app_connected",
+                               target_type="deployment", target_id=github_app.SINGLETON_ID,
+                               meta={"app_id": row.app_id})
+    else:
+        events_svc.record(db, actor_type="user", actor_id=row.manifest_started_by,
+                          surface="rest", action="github_app_connected",
+                          target_type="deployment", target_id=github_app.SINGLETON_ID,
+                          meta={"app_id": row.app_id})
+    return RedirectResponse(_app_page("?app=connected"), status_code=302)
+
+
+@router.post("/github-app/key")
+def rotate_github_app_key(body: AppKeyIn, db: Session = Depends(get_db),
+                          user: User = Depends(_operator)):
+    """Rotation: a person generated a new key on GitHub and pastes it here. The App id stays."""
+    try:
+        github_app.rotate_key(db, pem=body.private_key)
+    except github_app.GitHubAppError as exc:
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="github_app_key_rotated", target_type="deployment",
+                           target_id=github_app.SINGLETON_ID, meta={})
+    db.commit()
+    return github_app.view(db)
+
+
+@router.post("/github-app/reach")
+def check_github_app_reach(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Ask GitHub whether the App's installation reaches each project's repository.
+
+    Always 200 with the panel's view: a repository GitHub could not be asked about is
+    `unknown` with its reason, which is a different answer from `not_installed`. Only "no App
+    is connected" is a refusal, because there is nothing to ask with.
+    """
+    try:
+        out = github_app.check_reach(db)
+    except github_app.GitHubAppError as exc:
+        raise HTTPException(409, str(exc)) from None
+    events_svc.record_user(db, user, action="github_app_reach_checked", target_type="deployment",
+                           target_id=github_app.SINGLETON_ID,
+                           meta={"projects": len(out.get("projects") or [])})
+    db.commit()
+    return out
+
+
+@router.delete("/github-app")
+def disconnect_github_app(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Forget the App and its key on this box. The App keeps existing in the org: deleting it
+    there is a person's act, and this box cannot do it for them."""
+    github_app.disconnect(db)
+    events_svc.record_user(db, user, action="github_app_disconnected", target_type="deployment",
+                           target_id=github_app.SINGLETON_ID, meta={})
+    db.commit()
+    return github_app.view(db)
