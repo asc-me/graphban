@@ -45,11 +45,36 @@ def resolve(db: Session, key: str, kind: str) -> str | None:
 
     None is the caller's 404 — it means "no such entity", not "malformed input".
     """
-    model = MODELS[kind]
     key = (key or "").strip()
     if not key:
         return None
+    found = _match_row(db, key, kind)
+    if found is not None:
+        return found.id
+    # A legacy key still names its id when that id is no longer a unique row. Callers
+    # that need the row (``find``) get None; callers that need the id keep the map.
+    legacy = db.get(LegacyEntityKey, key)
+    if legacy is not None and legacy.entity_type == kind:
+        return legacy.entity_id
+    return None
 
+
+def find(db: Session, key: str, kind: str):
+    """The row ``key`` names, or None.
+
+    A rendered key returns the row the grammar found, including when its stored id is
+    shared by another project (GRPH-2537: two projects can both hold ``PRD-1``). A bare
+    stored id returns a row only when exactly one exists — an ambiguous id is not a guess.
+    """
+    key = (key or "").strip()
+    if not key:
+        return None
+    return _match_row(db, key, kind)
+
+
+def _match_row(db: Session, key: str, kind: str):
+    """The row for a key that was already stripped. None when it names nothing unique."""
+    model = MODELS[kind]
     parsed = tagging.parse(key)
     if parsed and parsed[1] == kind:
         tag, _kind, number = parsed
@@ -60,7 +85,7 @@ def resolve(db: Session, key: str, kind: str) -> str | None:
                 select(model).where(model.project_id == project.id, model.number == number)
             )
             if found is not None:
-                return found.id
+                return found
 
         # A tag the project used to hold. Reuse is forbidden per deployment (AL-258),
         # which is what keeps this lookup unambiguous.
@@ -72,13 +97,15 @@ def resolve(db: Session, key: str, kind: str) -> str | None:
                 )
             )
             if found is not None:
-                return found.id
+                return found
 
     legacy = db.get(LegacyEntityKey, key)
     if legacy is not None and legacy.entity_type == kind:
-        return legacy.entity_id
+        # Do not fall through to the identity rung: the legacy key and a live stored id
+        # can be the same string, and the legacy map is the one that was asked for.
+        return db.get(model, legacy.entity_id)
 
-    return key if db.get(model, key) is not None else None
+    return db.get(model, key)
 
 
 def mint(db: Session, project_id: str, kind: str) -> tuple[str, int]:
@@ -112,7 +139,12 @@ def mint(db: Session, project_id: str, kind: str) -> tuple[str, int]:
     # owned by a different project even though *this* project has no number 101. The
     # id is a primary key, so walk forward until it is free. Numbers only ever
     # increase, which keeps them unique within the project.
-    while db.get(model, stored_id) is not None:
+    # A PRD id is unique per project (GRPH-2537), so another project's copy of the same
+    # stored id does not consume this one. Every other kind is still a box-wide primary key.
+    while (
+        db.get(Prd, (project_id, stored_id)) is not None if model is Prd
+        else db.get(model, stored_id) is not None
+    ):
         number += 1
         stored_id = tagging.render(project.tag, kind, number)
 

@@ -12,6 +12,12 @@ check) is passed in with its reason; its outcomes are dropped from every row's r
 task is listed under `invalid` with that reason. A task every chosen run scored red is listed
 under `flagged` with those run ids for a person to look at; it is not dropped.
 
+A cell is read the way the bench view reads one (GRPH-2647): below `FLOOR` scored tasks it is
+"not enough data", never a percentage. Plumbing outcomes (`PLUMBING`: harness_error,
+never_registered, vendor_refused) never reach `n` — the server's rollup counts them as
+`excluded`, so a vendor 403 is not a failure of the model. A quick or partial run is grouped
+apart from full runs on the same suite, so it is never shown beside them as if comparable.
+
 Read-only: building a snapshot writes nothing.
 """
 from __future__ import annotations
@@ -20,15 +26,26 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.services.bench import PLUMBING, _is_green, _rollups, baseline_status
+from app.services.harness import FLOOR
 
 SCHEMA_VERSION = 1
 
+#: What a cell below the floor shows in place of a rate.
+NOT_ENOUGH_DATA = "not enough data"
+
+
+def _cell(c: dict) -> dict:
+    """One capability cell: scored `n`, `green`, the `excluded` plumbing count, and what is
+    shown — a rate only at `n >= FLOOR`, else "not enough data" with `rate` null."""
+    n, green = int(c.get("n", 0)), int(c.get("green", 0))
+    enough = n >= FLOOR
+    rate = round(green / n, 3) if enough else None
+    return {"n": n, "green": green, "excluded": int(c.get("excluded", 0)), "rate": rate,
+            "shown": f"{round(100 * green / n)}%" if enough else NOT_ENOUGH_DATA}
+
 
 def _cells(rollups: dict | None) -> dict:
-    """Per capability: the scored `n`, `green` and the `excluded` plumbing count."""
-    return {cap: {"n": int(c.get("n", 0)), "green": int(c.get("green", 0)),
-                  "excluded": int(c.get("excluded", 0))}
-            for cap, c in sorted((rollups or {}).items())}
+    return {cap: _cell(c) for cap, c in sorted((rollups or {}).items())}
 
 
 def _invalid_index(invalid) -> dict[tuple[str, str], str]:
@@ -97,15 +114,17 @@ def build_snapshot(db: Session, project_id: str, run_ids: list[str],
         drop.setdefault(suite_id, set()).add(task_id)
     out = sorted((snapshot_row(r, drop.get(r.suite_id, set())) for r in rows),
                  key=lambda r: (r["suite_id"], r["vendor"], r["model"], r["run_date"], r["id"]))
-    suites: dict[str, list[str]] = {}
+    # One group per suite AND mode: a quick run is never listed beside full ones.
+    groups: dict[tuple[str, str], list[str]] = {}
     for r in out:
-        suites.setdefault(r["suite_id"], []).append(r["id"])
+        groups.setdefault((r["suite_id"], r["mode"]), []).append(r["id"])
     found = {r["id"] for r in out}
     listed = [{"suite_id": s, "task_id": t, "reason": why,
                "rows": sorted(r.id for r in rows if r.suite_id == s
                               and any(o["task_id"] == t for o in r.outcomes or []))}
               for (s, t), why in sorted(bad.items())]
-    return {"schema_version": SCHEMA_VERSION, "rows": out,
-            "suites": [{"suite_id": s, "rows": ids} for s, ids in sorted(suites.items())],
+    return {"schema_version": SCHEMA_VERSION, "floor": FLOOR, "rows": out,
+            "suites": [{"suite_id": s, "mode": m, "rows": ids}
+                       for (s, m), ids in sorted(groups.items())],
             "missing": [i for i in wanted if i not in found],
             "invalid": listed, "flagged": _flagged(rows, bad)}

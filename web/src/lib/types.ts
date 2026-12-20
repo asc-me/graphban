@@ -1361,11 +1361,23 @@ export interface TriageAnsweredRow extends TriageFeedBase {
   blocks?: { id: string; title: string };
 }
 
+/** A pending PRD-link request addressed to this project (GRPH-2668). The receiving project's
+ *  Triage is its inbox; the decision is taken in Link oversight. `from` is the requesting PRD
+ *  (key only — a pending link shares no title); `to` is this project's own PRD. */
+export interface TriagePrdLinkRow extends TriageFeedBase {
+  kind: "prd_link";
+  by: string;
+  reason: string;
+  from: { id: string };
+  to: { id: string; title: string | null };
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
-  | TriageAnsweredRow;
+  | TriageAnsweredRow
+  | TriagePrdLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
@@ -1566,6 +1578,21 @@ export interface SyncStatus {
     expires_at?: string | null;
     interval?: number | null;
   } | null;
+  /** GRPH-2537: undismissed PRD renames. Absent on an older API, empty when none are open. */
+  renumbers?: PrdRenumberNotice[];
+}
+
+export interface PrdRenumberNotice {
+  id: number;
+  project_id: string;
+  prd_id: string;
+  old_id: string;
+  new_id: string;
+  /** pending until the pull after the rename, then held or absent. */
+  console_spec: "pending" | "held" | "absent" | string;
+  /** ``id`` is the row that was rewritten: a PRD or item id, or a version's integer id. */
+  citations: { where: string; id: string | number; owner: string }[];
+  message: string;
 }
 
 export interface LinkStartResult {

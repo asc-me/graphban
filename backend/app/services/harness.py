@@ -980,6 +980,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "item_id": row.item_id,
         "vendor": row.vendor,
         "model": row.model,
+        "served_model": row.served_model,
         "binary_version": row.binary_version,
         "lane": row.lane,
         "tier_requested": row.tier_requested,

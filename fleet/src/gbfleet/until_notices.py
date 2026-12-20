@@ -242,6 +242,11 @@ class Report:
             # empty by default, so "none observed" cannot be read as "not checked".
             "substituted": {k: list(v) for k, v in (self.wave.substituted.items()
                                                     if self.wave else [])},
+            # GRPH-2662. Always present. "" means this run saw no usage record that
+            # disagreed with its request, not that the ledger was never consulted.
+            # A missing key would read the same way, which is how a free sign-in
+            # would keep serving a model the drain never named.
+            "model_notice": self.wave.model_notice if self.wave else "",
         }
         # GRPH-1247. Every exhausted entitlement with the vendor's own reset text, quoted.
         # GRPH-1346. Always present: 0 means every record landed, not "not counted".
@@ -270,6 +275,11 @@ class Report:
         # GRPH-2118. Always present. adapter -> why this run stopped spawning it (the
         # adapter and the last line its child printed). Empty means none was called dead.
         payload["adapters_dead"] = dict(self.wave.adapters.dead) if self.wave else {}
+        # GRPH-2665. Always present. adapter -> model -> the vendor's reset. Empty means
+        # no model was held; a missing key would read as that, including when a limit
+        # was what stopped the adapter.
+        payload["models_limited"] = (
+            outcome_mod.models_limited_view(self.wave.adapters) if self.wave else {})
         # GRPH-1024. Always present, zero included. `held_in_base` is how many items
         # this wave refused to rebuild because their work is already in the base;
         # `in_base` names each one and the signal it believed. Zero means it looked

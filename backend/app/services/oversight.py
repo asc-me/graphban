@@ -24,6 +24,9 @@ from app.services.links import Caller
 from app.services.question_recipients import link_recipients
 
 KIND = "link_stale"
+#: The request-time notice (GRPH-2668): a pending link request alerts the receiving PRD's
+#: recipients when it is made, not only once it goes stale. `item_id` is the link id.
+REQUEST_KIND = "link_request"
 DEFAULT_STALE_HOURS = 72
 
 
@@ -96,16 +99,46 @@ def on_prd_closed(db: Session, prd_id: str) -> int:
 
 
 def _clear_for_links(db: Session, link_ids: list[str]) -> int:
-    """Clear every live stale alert on these links: the thing it named was decided or withdrawn."""
+    """Clear every live link alert on these links — the request-time notice and the stale
+    reminder alike: the thing they named was decided or withdrawn (GRPH-2668)."""
     if not link_ids:
         return 0
     ids = set(link_ids)
     now, n = utcnow(), 0
-    for row in db.scalars(select(Alert).where(Alert.kind == KIND, Alert.cleared_at.is_(None))):
+    for row in db.scalars(select(Alert).where(
+            Alert.kind.in_((KIND, REQUEST_KIND)), Alert.cleared_at.is_(None))):
         if (row.item_id or "").split(":")[0] in ids:
             row.cleared_at, n = now, n + 1
     db.commit()
     return n
+
+
+def raise_request_alerts(db: Session, link: PrdLink) -> int:
+    """Alert the receiving PRD's recipients that a link request is waiting (GRPH-2668).
+
+    `request_prd_link` calls this in the request itself, so the bell rings at request time —
+    before `prd_link_stale_hours` — and not only at the stale sweep. One live alert per
+    (link, recipient); a re-request of a still-pending link writes nothing. Commits."""
+    if link.status != "pending":
+        return 0
+    prd = db.get(Prd, link.prd_b_id)
+    recipients = link_recipients(db, prd, link.project_b_id)["users"]
+    have = set(db.scalars(select(Alert.user_id).where(
+        Alert.kind == REQUEST_KIND, Alert.item_id == link.id, Alert.cleared_at.is_(None))))
+    pa = db.get(Prd, link.prd_a_id)
+    a_key = pa.key if pa is not None else link.prd_a_id
+    b_key = prd.key if prd is not None else link.prd_b_id
+    raised = 0
+    for uid in recipients:
+        if uid in have:
+            continue
+        db.add(Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid,
+                     project_id=link.project_b_id, kind=REQUEST_KIND, item_id=link.id,
+                     title=f"link request: {link.reason}",
+                     body=f"{link.requested_by} asks to link PRD {a_key} to {b_key}."))
+        raised += 1
+    db.commit()
+    return raised
 
 
 # ---- what is waiting on a person ---------------------------------------------------------------

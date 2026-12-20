@@ -1,4 +1,5 @@
-"""The published bench snapshot carries every field a row names (GRPH-P135, GRPH-2646)."""
+"""The published bench snapshot (GRPH-P135 "What is published"): every field a row names
+(GRPH-2646); a thin cell, plumbing exclusions and quick runs read honestly (GRPH-2647)."""
 from datetime import datetime, timezone
 
 from app.db import SessionLocal
@@ -41,8 +42,9 @@ def test_a_snapshot_row_carries_every_published_field(client, auth):
         "id": posted["id"], "vendor": "anthropic", "model": "opus", "adapter": "claude",
         "harness_version": "2.1.37", "gbfleet_version": "2026.12.3",
         "suite_id": "template", "suite_version": "0.4.0", "run_date": today, "mode": "full",
-        "capabilities": {"B3": {"n": 2, "green": 1, "excluded": 0},
-                         "H4": {"n": 1, "green": 0, "excluded": 1}},
+        "capabilities": {
+            "B3": {"n": 2, "green": 1, "excluded": 0, "rate": None, "shown": "not enough data"},
+            "H4": {"n": 1, "green": 0, "excluded": 1, "rate": None, "shown": "not enough data"}},
     }
 
 
@@ -69,8 +71,9 @@ def test_suites_are_listed_apart_and_a_run_not_named_is_absent(client, auth):
     snap = _snap(proj, [tmpl["id"], repo["id"]])
     assert {r["id"] for r in snap["rows"]} == {tmpl["id"], repo["id"]}
     assert other["id"] not in str(snap)
-    assert snap["suites"] == [{"suite_id": "repo:asc-me/graphban", "rows": [repo["id"]]},
-                              {"suite_id": "template", "rows": [tmpl["id"]]}]
+    assert snap["suites"] == [
+        {"suite_id": "repo:asc-me/graphban", "mode": "full", "rows": [repo["id"]]},
+        {"suite_id": "template", "mode": "full", "rows": [tmpl["id"]]}]
     assert "score" not in str(snap)
 
 
@@ -80,3 +83,50 @@ def test_a_run_on_another_project_is_not_published(client, auth):
     foreign = _post(client, other, h2)
     snap = _snap(proj, [foreign["id"]])
     assert snap["rows"] == [] and snap["missing"] == [foreign["id"]]
+
+
+def _scored(k: int, green: int) -> list[dict]:
+    return [{"task_id": f"s{i}", "outcome": "check_green" if i < green else "check_red",
+             "capabilities": ["B3"]} for i in range(k)]
+
+
+def test_a_cell_below_the_floor_is_not_enough_data_and_at_the_floor_is_a_rate(client, auth):
+    proj, h = _env(client, auth)
+    floor = bench_snapshot.FLOOR
+    thin = _post(client, proj, h, model="thin", outcomes=_scored(floor - 1, floor - 1))
+    enough = _post(client, proj, h, model="enough", outcomes=_scored(floor, floor - 1))
+    snap = _snap(proj, [thin["id"], enough["id"]])
+    assert snap["floor"] == floor
+    rows = {r["model"]: r["capabilities"]["B3"] for r in snap["rows"]}
+    # n = floor - 1, every task green: still not a percentage.
+    assert rows["thin"] == {"n": floor - 1, "green": floor - 1, "excluded": 0,
+                            "rate": None, "shown": "not enough data"}
+    assert rows["enough"]["n"] == floor
+    assert rows["enough"]["rate"] == round((floor - 1) / floor, 3)
+    assert rows["enough"]["shown"] == f"{round(100 * (floor - 1) / floor)}%"
+
+
+def test_plumbing_outcomes_are_excluded_from_n_and_counted_as_excluded(client, auth):
+    proj, h = _env(client, auth)
+    scored = _scored(6, 4)
+    plumbing = [{"task_id": f"p-{o}", "outcome": o, "capabilities": ["B3"]}
+                for o in ("harness_error", "never_registered", "vendor_refused")]
+    clean = _post(client, proj, h, model="clean", outcomes=scored)
+    noisy = _post(client, proj, h, model="noisy", outcomes=scored + plumbing)
+    rows = {r["model"]: r["capabilities"]["B3"] for r in _snap(proj, [clean["id"],
+                                                                      noisy["id"]])["rows"]}
+    assert rows["noisy"]["n"] == rows["clean"]["n"] == 6
+    assert rows["noisy"]["green"] == rows["clean"]["green"] == 4
+    assert rows["noisy"]["excluded"] == 3 and rows["clean"]["excluded"] == 0
+    # Never a failure of the model: the rate is the same with or without the plumbing.
+    assert rows["noisy"]["rate"] == rows["clean"]["rate"] == round(4 / 6, 3)
+
+
+def test_a_quick_run_is_never_grouped_beside_a_full_run(client, auth):
+    proj, h = _env(client, auth)
+    full = _post(client, proj, h)
+    quick = _post(client, proj, h, model="sonnet", quick=True)
+    snap = _snap(proj, [full["id"], quick["id"]])
+    assert snap["suites"] == [
+        {"suite_id": "template", "mode": "full", "rows": [full["id"]]},
+        {"suite_id": "template", "mode": "quick", "rows": [quick["id"]]}]

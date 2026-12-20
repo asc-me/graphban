@@ -16,12 +16,15 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
+    and_,
     event,
     select,
     false,
@@ -1632,7 +1635,10 @@ class Line(Base):
 class Prd(Base):
     __tablename__ = "prds"
 
-    id: Mapped[str] = mapped_column(String, primary_key=True)  # frozen; see Item.id
+    # Identity is ``(project_id, id)`` (GRPH-2537). The stored id is still frozen on an
+    # unlinked box. A linked box may rewrite it when the console renumbers the spec; two
+    # projects on one box may each hold the console's ``PRD-1``.
+    id: Mapped[str] = mapped_column(String)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     number: Mapped[int] = mapped_column(Integer)  # renders as <TAG>-P<number>
     title: Mapped[str] = mapped_column(String)
@@ -1725,12 +1731,17 @@ class Prd(Base):
     body_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=True
     )
-
-    versions: Mapped[list[PrdVersion]] = relationship(
-        back_populates="prd", cascade="all, delete-orphan", order_by="desc(PrdVersion.id)"
+    # Minted locally because the console allocator could not be reached (GRPH-2537).
+    # Cleared when ``POST /api/sync/specs/ids`` names the id, before the spec is pushed.
+    # A clash on the push never renumbers a row this flag is still set on.
+    spec_id_provisional: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
     )
 
-    __table_args__ = (UniqueConstraint("project_id", "number", name="uq_prd_number"),)
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "id", name="pk_prds"),
+        UniqueConstraint("project_id", "number", name="uq_prd_number"),
+    )
 
     project: Mapped[Project] = relationship()
 
@@ -1770,7 +1781,8 @@ class GrillTurn(Base):
     __tablename__ = "grill_turns"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     # Position in the conversation. Unique per PRD so a double-submit can't interleave.
     seq: Mapped[int] = mapped_column(Integer)
     role: Mapped[str] = mapped_column(String)  # "agent" (question) | "user" (answer)
@@ -1783,7 +1795,13 @@ class GrillTurn(Base):
     actor: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
-    __table_args__ = (UniqueConstraint("prd_id", "seq", name="uq_grill_turn_seq"),)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_grill_turns_prd",
+        ),
+        UniqueConstraint("project_id", "prd_id", "seq", name="uq_grill_turn_seq"),
+    )
 
 
 class GrillDimension(Base):
@@ -1806,7 +1824,8 @@ class GrillDimension(Base):
     __tablename__ = "grill_dimensions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     dimension: Mapped[str] = mapped_column(String)  # see prds.DIMENSIONS
     outcome: Mapped[str] = mapped_column(String)  # resolved | deferred | unanswered
     note: Mapped[str] = mapped_column(Text, default="")  # why — the deferral reason, etc.
@@ -1823,7 +1842,13 @@ class GrillDimension(Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
 
-    __table_args__ = (UniqueConstraint("prd_id", "dimension", name="uq_grill_dimension"),)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_grill_dimensions_prd",
+        ),
+        UniqueConstraint("project_id", "prd_id", "dimension", name="uq_grill_dimension"),
+    )
 
 
 class WorkClassification(Base):
@@ -1891,7 +1916,8 @@ class Verdict(Base):
     __tablename__ = "verdicts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     # The baseline this was judged against. A verdict outlives the intent it was made
     # about, and without this it silently reads as a judgement of the current spec.
     baseline_version: Mapped[str] = mapped_column(String, default="")
@@ -1925,12 +1951,20 @@ class Verdict(Base):
     self_signed_items: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_verdicts_prd",
+        ),
+    )
+
 
 class PrdVersion(Base):
     __tablename__ = "prd_versions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"))
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     version: Mapped[str] = mapped_column(String)
     date: Mapped[str] = mapped_column(String, default="")
     note: Mapped[str] = mapped_column(String, default="")
@@ -1969,7 +2003,12 @@ class PrdVersion(Base):
     requested_by: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
-    prd: Mapped[Prd] = relationship(back_populates="versions")
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_prd_versions_prd",
+        ),
+    )
 
 
 class ProjectTagHistory(Base):
@@ -2029,9 +2068,18 @@ class PrdRequestLink(Base):
     """Many-to-many PRD <-> request link (PRD-60 D10 / GRPH-1140)."""
     __tablename__ = "prd_request_links"
 
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), primary_key=True)
-    request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String)
+    prd_id: Mapped[str] = mapped_column(String)
+    request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "prd_id", "request_id", name="pk_prd_request_links"),
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_prd_request_links_prd",
+        ),
+    )
 
 
 class CollisionDecision(Base):
@@ -2659,8 +2707,12 @@ class SpecPublish(Base):
 
     __tablename__ = "spec_publish"
 
-    prd_id: Mapped[str] = mapped_column(String, primary_key=True)
-    project_id: Mapped[str] = mapped_column(String, index=True)
+    prd_id: Mapped[str] = mapped_column(String)
+    project_id: Mapped[str] = mapped_column(String)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "prd_id", name="pk_spec_publish"),
+    )
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     #: Spec sync protocol 2 (GRPH-2531): the console's `base_hash` for the version this box
@@ -2688,8 +2740,12 @@ class RemoteSpec(Base):
 
     __tablename__ = "remote_spec"
 
-    prd_id: Mapped[str] = mapped_column(String, primary_key=True)
-    project_id: Mapped[str] = mapped_column(String, index=True)
+    prd_id: Mapped[str] = mapped_column(String)
+    project_id: Mapped[str] = mapped_column(String)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "prd_id", name="pk_remote_spec"),
+    )
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     title: Mapped[str] = mapped_column(String, default="", server_default="")
     home: Mapped[str] = mapped_column(String, default="", server_default="")
@@ -3413,6 +3469,10 @@ class AttemptTelemetry(Base):
     # ---- the runner (declared by the child, GRPH-732) ----
     vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: GRPH-2662. The model the vendor's usage record says ran, beside `model`, which
+    #: stays the one the child declared. Null when that record could not be read — not
+    #: a copy of the request, which would name a model that never ran.
+    served_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     binary_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # ---- the work ----
@@ -5413,6 +5473,82 @@ class RegistrationIntake(Base):
     license_version: Mapped[str] = mapped_column(String, default="")
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     forwarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PrdRenumber(Base):
+    """One rewrite of a stored PRD id on a linked box (GRPH-2537).
+
+    Append-only. A second renumber inserts another row; it does not update this one.
+    ``old_id`` stays the id that was rewritten, including here, so the map is still
+    readable after every other column has moved. ``console_spec`` is ``pending`` until
+    the pull that follows, then ``held`` (the console still has a spec under ``old_id``)
+    or ``absent`` (it does not, and the notice says so). ``dismissed_at`` null means a
+    person has not dismissed the notice.
+    """
+
+    __tablename__ = "prd_renumbers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
+    old_id: Mapped[str] = mapped_column(String)
+    new_id: Mapped[str] = mapped_column(String, index=True)
+    citations: Mapped[list] = mapped_column(JSON, default=list)
+    console_spec: Mapped[str] = mapped_column(
+        String, default="pending", server_default="pending", nullable=False)
+    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# Versions join on both halves of the PRD key. A join on ``prd_id`` alone would mix two
+# projects that each hold ``PRD-1``.
+Prd.versions = relationship(
+    PrdVersion,
+    back_populates="prd",
+    cascade="all, delete-orphan",
+    order_by=PrdVersion.id.desc(),
+    primaryjoin=and_(Prd.id == PrdVersion.prd_id, Prd.project_id == PrdVersion.project_id),
+    foreign_keys=[PrdVersion.prd_id, PrdVersion.project_id],
+)
+PrdVersion.prd = relationship(
+    Prd,
+    back_populates="versions",
+    primaryjoin=and_(Prd.id == PrdVersion.prd_id, Prd.project_id == PrdVersion.project_id),
+    foreign_keys=[PrdVersion.prd_id, PrdVersion.project_id],
+)
+
+
+def _fill_prd_project_id(mapper, connection, target) -> None:
+    """Stamp ``project_id`` from the parent PRD when the caller named only ``prd_id``.
+
+    Existing constructors (``PrdVersion(prd_id=...)``) predate the composite key. The
+    fill is unambiguous only while one project holds that stored id; a shared console
+    id has to be set by the caller, because guessing would attach the row to the wrong
+    PRD.
+    """
+    if getattr(target, "project_id", None) or not getattr(target, "prd_id", None):
+        return
+    pid = target.prd_id
+    sess = object_session(target)
+    if sess is not None:
+        fresh = [o for o in sess.new if isinstance(o, Prd) and o.id == pid]
+        if len(fresh) == 1:
+            target.project_id = fresh[0].project_id
+            return
+        if len(fresh) > 1:
+            return
+        loaded = [o for o in sess.identity_map.values() if isinstance(o, Prd) and o.id == pid]
+        if len(loaded) == 1:
+            target.project_id = loaded[0].project_id
+            return
+        if len(loaded) > 1:
+            return
+    rows = connection.execute(select(Prd.project_id).where(Prd.id == pid)).all()
+    if len(rows) == 1:
+        target.project_id = rows[0][0]
+
+
+for _child in (GrillTurn, GrillDimension, Verdict, PrdVersion, PrdRequestLink):
+    event.listen(_child, "before_insert", _fill_prd_project_id)
 
 
 # The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and

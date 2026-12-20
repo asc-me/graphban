@@ -78,7 +78,9 @@ def list_prds(db: Session, project_id: str | None = None) -> list[Prd]:
 
 
 def get_prd(db: Session, prd_id: str) -> Prd | None:
-    return db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    # ``find`` returns the grammar's row. Re-getting by the stored id drops it when
+    # another project holds the same id (seeded ``PRD-1`` plus a console id).
+    return keys.find(db, prd_id, "prd")
 
 
 def create_prd(
@@ -98,13 +100,18 @@ def create_prd(
     else:
         content = TEMPLATES.get(template, TEMPLATES["blank"]).format(title=title)
         note = "Initial draft."
-    # See items.create_item: the id is frozen identity, `number` renders the key.
-    prd_id, number = keys.mint(db, project_id, "prd")
+    # A linked box takes the id from the console allocator. Unlinked, the id is minted
+    # and never rewritten (GRPH-2537). `number` still renders the key.
+    from app.services import spec_ids
+
+    prd_id, number, provisional = spec_ids.allocate_for_create(db, project_id)
     prd = Prd(id=prd_id, number=number, project_id=project_id, title=title, status="draft",
-              version="v0.1", body=content, linked=[], created_by=created_by)
+              version="v0.1", body=content, linked=[], created_by=created_by,
+              spec_id_provisional=provisional)
     db.add(prd)
     db.flush()
-    db.add(PrdVersion(prd_id=prd.id, version="v0.1", date="just now", note=note, body=content))
+    db.add(PrdVersion(prd_id=prd.id, project_id=project_id, version="v0.1", date="just now",
+                      note=note, body=content))
     db.commit()
     db.refresh(prd)
     return prd
@@ -202,8 +209,8 @@ def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
     return prd
 
 
-def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) -> Prd | None:
+    prd = row if row is not None else get_prd(db, prd_id)
     if prd is None:
         return None
     if fields.get("status") is not None and fields["status"] not in STATUSES:
@@ -298,21 +305,21 @@ def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
     return prd
 
 
-def create_version(db: Session, prd_id: str, note: str = "") -> Prd | None:
+def create_version(db: Session, prd_id: str, note: str = "", *, row: Prd | None = None) -> Prd | None:
     """Snapshot the current body as a new version and bump the version number."""
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = row if row is not None else get_prd(db, prd_id)
     if prd is None:
         return None
     prd.version = _bump(prd.version)
-    db.add(PrdVersion(prd_id=prd.id, version=prd.version, date="just now",
-                      note=note or "Version snapshot.", body=prd.body))
+    db.add(PrdVersion(prd_id=prd.id, project_id=prd.project_id, version=prd.version,
+                      date="just now", note=note or "Version snapshot.", body=prd.body))
     db.commit()
     db.refresh(prd)
     return prd
 
 
 def link_item(db: Session, prd_id: str, item_id: str, add: bool = True) -> Prd | None:
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = get_prd(db, prd_id)
     if prd is None:
         return None
     linked = list(prd.linked or [])
@@ -345,9 +352,9 @@ def link_request(db: Session, prd: Prd, request_id: str, add: bool = True) -> Pr
     if prd.close_record is not None:
         raise PrdClosed("this PRD is closed; requests can no longer be linked or unlinked")
     req = _request_for(db, prd, request_id)
-    row = db.get(PrdRequestLink, (prd.id, req.id))
+    row = db.get(PrdRequestLink, (prd.project_id, prd.id, req.id))
     if add and row is None:
-        db.add(PrdRequestLink(prd_id=prd.id, request_id=req.id))
+        db.add(PrdRequestLink(project_id=prd.project_id, prd_id=prd.id, request_id=req.id))
     elif not add and row is not None:
         db.delete(row)
     db.commit()
@@ -565,7 +572,7 @@ def ai_command_detail(db: Session, prd_id: str, command: str) -> tuple[str, bool
     string and only the MCP surface reports the retry. A caller seeing `retried` knows its
     slow call was contention rather than a hung server.
     """
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = get_prd(db, prd_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
     if command not in _COMMANDS:
@@ -820,7 +827,7 @@ def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, b
     nothing. Recording an answer is `answer_grill`. The editor's one-shot
     `grill` command stays on `ai_command_detail`, whose context is only the body.
     """
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = get_prd(db, prd_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
     # A finished grill is told so, not asked a fresh round (GRPH-2357).
@@ -1472,7 +1479,8 @@ def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
     return _round_state(db, prd_id)[0]
 
 
-def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
+def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "",
+               project_id: str | None = None) -> dict:
     """Is this PRD's grill finished, and if not, what is outstanding?
 
     Two rules, both deliberate:
@@ -1489,10 +1497,10 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     response: an author answered three times against a chat model whose name did not exist
     on the host, was told `outstanding` each time, and nothing moved for an hour.
     """
-    rows = {
-        d.dimension: d
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
-    }
+    dim_stmt = select(GrillDimension).where(GrillDimension.prd_id == prd_id)
+    if project_id:
+        dim_stmt = dim_stmt.where(GrillDimension.project_id == project_id)
+    rows = {d.dimension: d for d in db.scalars(dim_stmt).all()}
     dimensions = {
         name: {
             "outcome": rows[name].outcome if name in rows else _BLOCKING,
@@ -4296,7 +4304,7 @@ def grill_absorption(db: Session, prd_id: str) -> dict:
     absorb, and reporting it as stale would make the signal meaningless on the majority of
     rows.
     """
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = get_prd(db, prd_id)
     if prd is None:
         return {}
     window = grill_window(db, prd.id)

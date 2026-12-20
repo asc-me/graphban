@@ -7,8 +7,8 @@ nothing; `graphban-fleet` runs waves and brings httpx. One shared version number
 ```bash
 git tag cli-v0.2.0rc1   && git push origin cli-v0.2.0rc1    # publishes graphban-cli 0.2.0rc1
 git tag cli-v0.2.0      && git push origin cli-v0.2.0       # same commit: publishes 0.2.0
-git tag fleet-v0.3.1rc1 && git push origin fleet-v0.3.1rc1  # publishes graphban-fleet 0.3.1rc1
-git tag fleet-v0.3.1    && git push origin fleet-v0.3.1     # same commit: publishes 0.3.1
+git tag fleet-v0.3.1rc1 <bump-head> && git push origin fleet-v0.3.1rc1  # publishes graphban-fleet 0.3.1rc1
+git tag fleet-v0.3.1    <bump-head> && git push origin fleet-v0.3.1     # same commit: publishes 0.3.1
 ```
 
 A Beta cut is the tag `cli-vX.Y.ZrcN` or `fleet-vX.Y.ZrcN`, and pyproject carries that
@@ -19,14 +19,22 @@ python3 scripts/graphban_release.py fleet-bump 0.3.1rc1   # fleet: pyproject, uv
 python3 scripts/graphban_release.py cli-bump 0.2.0rc1     # cli: cli/pyproject.toml and cli/uv.lock
 ```
 
-Merge that change, then push the rc tag. An rc sorts before its final, so `fleet-bump
-0.3.1rc1` is refused once the tree says `0.3.1`, and a later `rc2` or the final is accepted.
+Merge that change, then push the rc tag **on the reviewed bump head — the PR head commit
+(`<bump-head>` above) — not the squash-merge commit** (GRPH-2667). `fleet-bump` prints this
+step. With drains merging continuously, the merge commit almost always carries backend
+changes newer than the published CalVer, and `check-fleet-tag` refuses a fleet tag on it;
+the bump head was cut from main right after the CalVer published, so it passes. When the
+refusal knows the bump PR head (`check-fleet-tag <tag> --pr <number-or-branch>`), it names
+that head and suggests tagging it instead of cutting another CalVer. An rc sorts before its
+final, so `fleet-bump 0.3.1rc1` is refused once the tree says `0.3.1`, and a later `rc2` or
+the final is accepted.
 Do not tag the final first to let `beta-pypi` upload `rc1`: that spends the final tag's name,
 and the release can never be promoted. The workflow publishes the rc tag. `check-major-bump` accepts the rc tag. The rc
 and the final of the same `X.Y.Z` are not a major bump: the notes were required when
 the rc was tagged, and the promotion is not compared with the older line again.
 
-Promotion is the final tag on **that same commit**. pyproject still says `X.Y.ZrcN`.
+Promotion is the final tag on **that same commit** — the reviewed bump head the rc tag sits
+on, not a later merge. pyproject still says `X.Y.ZrcN`.
 `check-tag-version` accepts that, and `beta-pypi` sets the built version from the tag
 (`X.Y.Z`) before `uv build`. The wheel is the final. The commit is the pre-release's
 commit. A second commit that only bumps the version is a different commit and is refused.

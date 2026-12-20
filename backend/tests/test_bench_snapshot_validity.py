@@ -24,6 +24,10 @@ def _o(task, outcome, caps=("A1",)):
     return {"task_id": task, "outcome": outcome, "capabilities": list(caps)}
 
 
+def _counts(cell):
+    return {k: cell[k] for k in ("n", "green", "excluded")}
+
+
 def _snap(proj, ids, invalid=None):
     with SessionLocal() as db:
         return bench_snapshot.build_snapshot(db, proj, ids, invalid=invalid)
@@ -34,13 +38,13 @@ def test_an_invalid_task_is_dropped_from_rollups_and_listed_with_its_reason(clie
     run = _post(client, proj, h, "opus", [_o("build-slugify", "check_red"),
                                           _o("build-clamp", "check_green")])
     before = _snap(proj, [run])
-    assert before["rows"][0]["capabilities"]["A1"] == {"n": 2, "green": 1, "excluded": 0}
+    assert _counts(before["rows"][0]["capabilities"]["A1"]) == {"n": 2, "green": 1, "excluded": 0}
     assert before["invalid"] == []
     why = "brief_unstated: the held-out tests check a rule the brief does not state"
     snap = _snap(proj, [run], invalid=[
         {"suite_id": "template", "task_id": "build-slugify", "reason": why},
         {"suite_id": "repo:asc-me/graphban", "task_id": "build-clamp", "reason": "other suite"}])
-    assert snap["rows"][0]["capabilities"]["A1"] == {"n": 1, "green": 1, "excluded": 0}
+    assert _counts(snap["rows"][0]["capabilities"]["A1"]) == {"n": 1, "green": 1, "excluded": 0}
     assert snap["invalid"] == [
         {"suite_id": "repo:asc-me/graphban", "task_id": "build-clamp", "reason": "other suite",
          "rows": []},
@@ -70,5 +74,5 @@ def test_a_task_red_for_every_model_in_every_run_is_flagged_not_dropped(client, 
         {"suite_id": "template", "task_id": "plumb", "runs": [b]}]
     # Flagged, not dropped: opus still counts `hard` in its rollup.
     opus = next(r for r in snap["rows"] if r["model"] == "opus")
-    assert opus["capabilities"]["A1"] == {"n": 2, "green": 1, "excluded": 1}
+    assert _counts(opus["capabilities"]["A1"]) == {"n": 2, "green": 1, "excluded": 1}
     assert snap["invalid"] == []
