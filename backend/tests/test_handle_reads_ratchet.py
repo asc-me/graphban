@@ -22,6 +22,9 @@ ALLOWED = {
     "services/custom_rules.py": 1,
     "services/project_sync_payload.py": 1,
     "services/rule_proposals.py": 4,
+    # Not a label: every account and seat handle is read so a published bench snapshot can
+    # be scrubbed of each (GRPH-2650), whichever label a person shows.
+    "services/bench_snapshot.py": 2,
 }
 
 
