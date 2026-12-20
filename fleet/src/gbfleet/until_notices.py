@@ -372,6 +372,44 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
     return notice
 
 
+def rate_limit_text(events) -> str:
+    """The sentence a drain posts for its active GitHub holds (GRPH-2633): one clause per
+    identity, naming the limit and the reset. Empty when nothing holds — the reset passed."""
+    parts = []
+    for ev in events:
+        reset = (ev.reset_at.strftime("%Y-%m-%dT%H:%M:%SZ") if ev.reset_at
+                 else "the reset could not be read")
+        parts.append(f"waiting on GitHub's {ev.limit} limit for {ev.identity} until {reset}")
+    return "; ".join(parts)
+
+
+def notify_rate_limit(planner: Graphban, drain: str, *,
+                      posted: str | None = None) -> str | None:
+    """Post this drain's GitHub rate-limit wait once per change (GRPH-2633).
+
+    `posted` is the last text this run landed (None: never posted). The same text is not
+    posted again; when the reset passes, the empty text clears the notice. A failed post
+    returns `posted` unchanged, so the next cycle retries. No item status is written.
+    Returns the new `posted` value.
+    """
+    from . import github_rate
+    if not drain:
+        return posted
+    text = rate_limit_text(github_rate.active())
+    if text == (posted or ""):
+        return posted
+    post = getattr(planner, "post_drain_notice", None)
+    if not callable(post):
+        return posted
+    try:
+        post(outcome="rate_limit", drain=drain, text=text)
+    except Exception as exc:  # noqa: BLE001 — an unread notice is posted next cycle
+        observe.emit("wait", item="", kind="rate_limit_notice",
+                     detail=f"rate-limit notice not posted: {exc}")
+        return posted
+    return text
+
+
 #: How long an unchanged set of local wave branches is trusted before the prune asks again.
 #: The answer only moves when a branch moves or a PR changes state; this bounds the second.
 PRUNE_RECHECK_SECONDS = 600.0
@@ -385,6 +423,11 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     None is "unknown", and the prune then deletes nothing: an unread listing is not
     "no open PR".
     """
+    from . import github_rate
+    # GRPH-2633. A spent budget is not asked again before the reset. The gate's answer
+    # reads as the same limit, so this is an unread listing — the prune deletes nothing.
+    if github_rate.gate(repo) is not None:
+        return None
     try:
         done = subprocess.run(
             ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
@@ -393,6 +436,7 @@ def _wave_prs(repo: Path) -> list[dict] | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    github_rate.note(done, repo=repo)
     if done.returncode != 0:
         return None
     try:

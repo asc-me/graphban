@@ -36,6 +36,7 @@ from . import drain_cycle as drain_cycle_mod
 from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
+from . import github_rate
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -91,6 +92,7 @@ from .until_notices import (
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
     notify_no_progress, stage_timings_path, reservation_waits_path, time_stages,
+    notify_rate_limit,
     _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
@@ -719,6 +721,10 @@ def run(
             # never writes a wait file, and a missing file starts the recorder clean.
             _reservation_waits.bind(reservation_waits_path(
                 repo, state, scope=drain or line or prd or ""))
+            # GRPH-2633. The GitHub budget belongs to the host's identity, not the scope:
+            # one file in the state dir, shared by every drain this host serves, so a hold
+            # learned on one scope gates the next. Loaded before the first gh call.
+            github_rate.bind(Path(state) if state else state_root(), repo)
             #: Stage timings of the cycles a hold ran before the last one (GRPH-2457).
             held_stages: dict = {"items": {}, "completed": []}
             #: One cycle is one pass. The wave's facts are cumulative over the process, so
@@ -1665,6 +1671,8 @@ def _loop(
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
+    #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
+    rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
     _resume_holds(planner, held, delegated, repo, base, prd=prd)
     quiet = _quiet_prd(planner, prd, merger, wave, _leave)
@@ -2276,6 +2284,12 @@ def _loop(
             # from here would run unrecorded. The CapError path waits for the live ones.
             raise CapError("receipts", wave.receipts_blocked)
         _keep_host(live)
+        # GRPH-2633. One drain notice per run while a GitHub rate limit holds this drain;
+        # the empty text clears it when the reset passes. Building goes on regardless:
+        # only the GitHub calls wait.
+        rate_notice = notify_rate_limit(
+            planner, (drain.name or drain.ref) if drain is not None else merger.drain,
+            posted=rate_notice)
         try:
             need = _wanted_workers(planner, supervisor, live_n=len(live),
                                    max_workers=limits.max_workers, prd=prd, line=line,

@@ -66,6 +66,19 @@ def _limit_kind(text: str) -> str:
     return "graphql" if "graphql" in (text or "").lower() else "rest"
 
 
+def _probe_login(repo: Path | str) -> str | None:
+    """Ask `gh` which login this host acts as. None when it cannot be asked. The suite
+    pins this so no test reaches the real GitHub for an identity."""
+    try:
+        done = subprocess.run(
+            ["gh", "api", "user", "--jq", ".login"], cwd=str(repo),
+            capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    login = (done.stdout or "").strip()
+    return login[:200] if done.returncode == 0 and login else None
+
+
 def _parse_iso(value) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -93,18 +106,18 @@ class GithubRate:
         a host that cannot be asked is the person's token, named `person` — not an error."""
         if self.identity:
             return self.identity
+        held = self.active_hold()
+        if held is not None:
+            # Asking GitHub who we are is another call against a spent budget. The hold
+            # already names the identity it belongs to; use it instead of probing.
+            self.identity = held.identity
+            return self.identity
         if repo is not None:
-            try:
-                done = subprocess.run(
-                    ["gh", "api", "user", "--jq", ".login"], cwd=str(repo),
-                    capture_output=True, text=True, timeout=15)
-                login = (done.stdout or "").strip()
-                if done.returncode == 0 and login:
-                    self.identity = login[:200]
-                    self.save()
-                    return self.identity
-            except (OSError, subprocess.SubprocessError):
-                pass
+            login = _probe_login(repo)
+            if login:
+                self.identity = login
+                self.save()
+                return self.identity
         return "person"
 
     # -- recording --------------------------------------------------------------------------
