@@ -1,6 +1,9 @@
-"""`gbfleet bench validate`: does each task's check discriminate?
+"""`gbfleet bench validate`: does each task's check discriminate, and does its brief state it?
 
-Build task: the check must FAIL at `base_sha` and PASS at the reference solution.
+Build task: the check must FAIL at `base_sha` and PASS at the reference solution, and it must
+PASS against the task's hand-written literal implementation of its brief (`[task.literal]`)
+laid over `base_sha` — else the tests reward guessing a rule the brief never states
+(GRPH-2643, GRPH-2649). A build task with no literal cannot show its brief is complete.
 Review task: a planted-defect ref (expect=bounce) must make the check red; a clean ref
 (expect=sign_off) must leave it green.
 Checks run in a throwaway detached worktree, so the repo's own checkout is never touched.
@@ -229,14 +232,16 @@ def _run_one(repo: Path, tree: Path, check: Check) -> tuple[str, str]:
     return (UNRUNNABLE, missing) if missing else (FAIL, "")
 
 
-def run_check(repo: Path, ref: str, check: Check, overlay: str = "") -> tuple[str, str]:
+def run_check(repo: Path, ref: str, check: Check, overlay: str = "",
+              files: tuple[tuple[str, str], ...] = ()) -> tuple[str, str]:
     """PASS or FAIL for the check at `ref`; BAD_REF when `ref` cannot be checked out;
     UNRUNNABLE when the command or its runner cannot start (a missing binary, runner module
     or node_modules is not a red check, so it must never count as discriminating); BAD_OVERLAY when the test files cannot be laid
     over `ref`; TIMED_OUT when the check outlives CHECK_TIMEOUT_S (a hang is not a red check).
 
     `overlay`, a second ref, supplies the check's test files on top of `ref`: a test that
-    only exists in the reference commit must still be run against the base.
+    only exists in the reference commit must still be run against the base. `files`,
+    (path, source) pairs, are then written over the tree: a literal implementation of a brief.
     """
     with tempfile.TemporaryDirectory(prefix="gbfleet-bench-") as tmp:
         tree = Path(tmp) / "tree"
@@ -248,6 +253,10 @@ def run_check(repo: Path, ref: str, check: Check, overlay: str = "") -> tuple[st
                 laid = _git(tree, "checkout", overlay, "--", *check.tests)
                 if laid.returncode != 0:
                     return BAD_OVERLAY, f"cannot lay tests from {overlay}: {laid.stderr.strip()}"
+            for rel, src in files:
+                dest = tree / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(src, encoding="utf-8")
             # One run per component the tests live in; green only when every run is green.
             outcome = PASS
             for part in split_by_component(tree, check):
@@ -261,7 +270,8 @@ def run_check(repo: Path, ref: str, check: Check, overlay: str = "") -> tuple[st
             _git(repo, "worktree", "remove", "--force", str(tree))
 
 
-def _build(repo: Path, task: Task, *, skip_base: bool = False) -> Verdict:
+def _build(repo: Path, task: Task, *, skip_base: bool = False,
+           skip_literal: bool = False) -> Verdict:
     if task.check is None:  # the loader refuses this; guard for a hand-built Task
         return Verdict(task.id, "no_check", "a build task needs a check")
     if not skip_base:
@@ -275,6 +285,24 @@ def _build(repo: Path, task: Task, *, skip_base: bool = False) -> Verdict:
         return Verdict(task.id, at_ref, why)
     if at_ref == FAIL:
         return Verdict(task.id, "red_at_reference", "the check fails on the reference solution")
+    if skip_literal:
+        return Verdict(task.id, "ok")
+    return _literal(repo, task)
+
+
+def _literal(repo: Path, task: Task) -> Verdict:
+    """The held-out tests against the brief's literal implementation, laid over the base."""
+    if not task.literal:
+        return Verdict(task.id, "no_literal",
+                       "no [task.literal] implementation of the brief to run the tests against")
+    got, why = run_check(repo, task.base_sha, task.check, overlay=task.reference,
+                         files=task.literal)
+    if got in INCONCLUSIVE:
+        return Verdict(task.id, got, why)
+    if got == FAIL:
+        return Verdict(task.id, "brief_unstated",
+                       "the held-out tests fail a literal implementation of the brief: "
+                       "they check a rule the brief does not state")
     return Verdict(task.id, "ok")
 
 
@@ -292,10 +320,13 @@ def _review(repo: Path, task: Task) -> Verdict:
     return Verdict(task.id, "ok")
 
 
-def validate(suite: Suite, repo: Path, *, skip_base: bool = False) -> list[Verdict]:
-    """`skip_base` exists only so a test can sabotage the at-base run and watch it fail."""
+def validate(suite: Suite, repo: Path, *, skip_base: bool = False,
+             skip_literal: bool = False) -> list[Verdict]:
+    """`skip_base` and `skip_literal` exist only so a test can sabotage the at-base run or the
+    literal-brief run and watch it fail."""
     out = [
-        _build(repo, t, skip_base=skip_base) if t.kind == "build" else _review(repo, t)
+        _build(repo, t, skip_base=skip_base, skip_literal=skip_literal)
+        if t.kind == "build" else _review(repo, t)
         for t in suite.tasks
     ]
     # The quick list is part of the suite: a version whose quick sample drops a covered leaf

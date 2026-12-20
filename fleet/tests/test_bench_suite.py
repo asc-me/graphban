@@ -90,13 +90,19 @@ def repo(tmp_path: Path):
 PYTEST = f"{shlex.quote(Path(sys.executable).as_posix())} -m pytest -q -p no:cacheprovider"
 
 
-def manifest(tmp_path: Path, repo_info, *, base_is_green=False, command=PYTEST) -> Path:
+#: A literal implementation of the brief, laid over the base by `bench validate` (GRPH-2649).
+LITERAL = '[task.literal]\n"mod.py" = "def f():\\n    return 1\\n"\n'
+
+
+def manifest(tmp_path: Path, repo_info, *, base_is_green=False, command=PYTEST,
+             literal=LITERAL) -> Path:
     _, base, fixed = repo_info
     sha = fixed if base_is_green else base
     p = tmp_path / "suite.toml"
     # sys.executable, not a bare `python`: the host PATH may carry no python at all.
     p.write_text(HEAD + build_task(base_sha=sha, reference=fixed).replace(
-        "python -m pytest -q", command).replace('id = "t1"\n', 'id = "t1"\nquick = true\n'))
+        "python -m pytest -q", command).replace('id = "t1"\n', 'id = "t1"\nquick = true\n')
+        + literal)
     return p
 
 
