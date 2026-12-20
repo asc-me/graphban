@@ -488,7 +488,8 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0289"]
+    assert script.get_heads() == ["0290"]
+    assert script.get_revision("0290").down_revision == "0289"  # GRPH-2633, drain GitHub rate limits
     assert script.get_revision("0289").down_revision == "0288"  # GRPH-2537, per-project spec ids
     assert script.get_revision("0287").down_revision == "0286"  # GRPH-2646, bench baseline provenance
     assert script.get_revision("0286").down_revision == "0285"  # GRPH-2627, drain cycles
