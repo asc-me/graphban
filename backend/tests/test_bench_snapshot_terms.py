@@ -118,3 +118,75 @@ def test_a_brief_naming_a_route_is_kept_and_one_naming_a_machine_path_is_scrubbe
     assert pins["leak"]["brief"] is None
     assert {"row": run["id"], "field": "tasks[1].brief"} in snap["redacted"]
     assert "/Users/" not in str(snap)
+
+
+def _task(tid, brief, sha="c" * 40):
+    return {"id": tid, "kind": "build", "base_sha": sha, "title": tid, "description": brief,
+            "capabilities": ["B3"], "quick": True,
+            "check": {"command": "pytest", "tests": ["tests/test_x.py"]}}
+
+
+def _adopt(client, proj, h, version, *tasks):
+    r = client.post(f"/api/bench/suite/adopt?project_id={proj}", headers=h,
+                    json={"expected_version": version, "tasks": list(tasks)})
+    assert r.status_code == 200, r.text
+    return r.json()["version"]
+
+
+def test_the_suite_ids_gbfleet_posts_read_the_manifest(client, auth):
+    """`gbfleet bench run --suite repo` posts suite `repo` at `repo@<version>`, and
+    `--suite all` posts `all`: both pin a repo task from the manifest. On `all`, a task the
+    manifest does not hold (a template task) pins null."""
+    proj, h = _env(client, auth)
+    _terms(client, auth, proj, "claude")
+    v = _adopt(client, proj, h, 0, _task("fix-parser", "Parse an empty header as no header."))
+    green = [{"task_id": "fix-parser", "outcome": "check_green", "capabilities": ["B3"]}]
+    repo = _post(client, proj, h, suite_id="repo", suite_version=f"repo@{v}", outcomes=green)
+    both = _post(client, proj, h, suite_id="all", suite_version=f"template@1.0.4+repo@{v}",
+                 outcomes=green + [{"task_id": "build-clamp", "outcome": "check_green",
+                                    "capabilities": ["B3"]}])
+    rows = {r["id"]: r for r in _snap(proj, [repo["id"], both["id"]])["rows"]}
+    pin = {"task_id": "fix-parser", "base_sha": "c" * 40, "title": "fix-parser",
+           "brief": "Parse an empty header as no header."}
+    assert rows[repo["id"]]["manifest_version"] == v
+    assert rows[repo["id"]]["tasks"] == [
+        {**pin, "suite_id": "repo", "suite_version": f"repo@{v}"}]
+    assert rows[both["id"]]["tasks"] == [
+        {**pin, "suite_id": "all", "suite_version": f"template@1.0.4+repo@{v}"},
+        {"task_id": "build-clamp", "suite_id": "all",
+         "suite_version": f"template@1.0.4+repo@{v}",
+         "base_sha": None, "title": None, "brief": None}]
+
+
+def test_a_template_row_never_reads_a_repo_task_of_the_same_id(client, auth):
+    proj, h = _env(client, auth)
+    _terms(client, auth, proj, "claude")
+    _adopt(client, proj, h, 0, _task("t1", "A repo task that shares a template task's id."))
+    run = _post(client, proj, h)
+    (row,) = _snap(proj, [run["id"]])["rows"]
+    assert row["manifest_version"] is None
+    assert row["tasks"] == [{"task_id": "t1", "suite_id": "template", "suite_version": "0.4.0",
+                             "base_sha": None, "title": None, "brief": None}]
+
+
+def test_a_task_adopted_again_after_the_run_is_not_pinned_to_its_new_brief(client, auth):
+    """The manifest keeps only the current task: a brief rewritten after a run is not the
+    brief that run was given, so the older row pins null and the newer row pins it."""
+    proj, h = _env(client, auth)
+    _terms(client, auth, proj, "claude")
+    v1 = _adopt(client, proj, h, 0, _task("fix-parser", "The first brief."),
+                _task("kept", "Unchanged."))
+    outcomes = [{"task_id": t, "outcome": "check_green", "capabilities": ["B3"]}
+                for t in ("fix-parser", "kept")]
+    old = _post(client, proj, h, suite_id="repo", suite_version=f"repo@{v1}", outcomes=outcomes)
+    v2 = _adopt(client, proj, h, v1, _task("fix-parser", "A rewritten brief.", sha="d" * 40))
+    new = _post(client, proj, h, suite_id="repo", suite_version=f"repo@{v2}", outcomes=outcomes)
+    snap = _snap(proj, [old["id"], new["id"]])
+    rows = {r["id"]: {t["task_id"]: t for t in r["tasks"]} for r in snap["rows"]}
+    assert rows[old["id"]]["fix-parser"]["brief"] is None
+    assert rows[old["id"]]["fix-parser"]["base_sha"] is None
+    assert rows[old["id"]]["kept"]["brief"] == "Unchanged."
+    assert rows[new["id"]]["fix-parser"]["brief"] == "A rewritten brief."
+    assert rows[new["id"]]["fix-parser"]["base_sha"] == "d" * 40
+    assert "The first brief." not in str(snap)
+    assert {r["manifest_version"] for r in snap["rows"]} == {v2}

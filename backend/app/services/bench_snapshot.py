@@ -29,10 +29,14 @@ row of a vendor with no such record and lists the vendor under `withheld`; the a
 vendors and their terms links are listed under `vendor_terms`.
 
 Task pins (GRPH-2651): each row lists the tasks it ran under `tasks`, each pinned to the row's
-suite id and version and, for a repo suite, the task's `base_sha` and brief (`title`, `brief`)
-from the project's suite manifest. The manifest keeps only its current version, so a row also
-names the `manifest_version` the pins were read from; a task not in the manifest (or a
-template-suite task, whose manifest lives with gbfleet) pins null rather than a guess.
+suite id and version and, for a repo-suite task, the task's `base_sha` and brief (`title`,
+`brief`) from the project's suite manifest. `gbfleet bench run` posts a repo run as suite
+`repo` (version `repo@7`) and a run of both as `all` (`template@1.0.4+repo@7`); those and a
+repo-qualified id (`repo:asc-me/graphban`) read the manifest. The manifest keeps only its
+current tasks, so a pin is given only for a task adopted before the run was posted: a task
+removed since, or adopted again since (its brief or base sha may have changed), pins null
+rather than a guess, as does a template-suite task, whose manifest ships with gbfleet. A
+row names the `manifest_version` the pins were read from.
 
 Publication (GRPH-2650, "Publish snapshot"): a person names the runs to publish
 (`POST /api/bench/snapshot`, session only); a run not named is absent. The snapshot carries
@@ -136,7 +140,19 @@ def snapshot_row(row, dropped: set[str] = frozenset()) -> dict:
     }
 
 
+#: Suite ids whose tasks may be in the project's repo-suite manifest: what `gbfleet bench run`
+#: posts for `--suite repo` and `--suite all`, and a repo-qualified id (`repo:<owner>/<name>`).
+REPO_SUITES = ("repo", "all")
 REPO_SUITE_PREFIX = "repo:"
+
+
+def _reads_manifest(suite_id: str) -> bool:
+    return suite_id in REPO_SUITES or suite_id.startswith(REPO_SUITE_PREFIX)
+
+
+def _utc(dt: datetime) -> datetime:
+    """SQLite hands a stored time back naive; both engines store UTC."""
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def record_vendor_terms(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
@@ -177,13 +193,13 @@ def list_vendor_terms(db: Session, project_id: str) -> list[dict]:
 
 
 def _pin_tasks(db: Session, project_id: str, rows: list, out: list[dict]) -> None:
-    """Pin each row's tasks to its suite id and version, and for a repo suite to the
-    manifest's base sha and brief."""
+    """Pin each row's tasks to its suite id and version, and a repo-suite task to the
+    manifest's base sha and brief when the manifest still holds the task as the run ran it."""
     from app.models import BenchSuite, BenchSuiteTask
 
     manifest: dict[str, object] = {}
     manifest_version = None
-    if any(r.suite_id.startswith(REPO_SUITE_PREFIX) for r in rows):
+    if any(_reads_manifest(r.suite_id) for r in rows):
         suite = db.get(BenchSuite, project_id)
         manifest_version = suite.version if suite else None
         manifest = {t.task_id: t for t in db.scalars(select(BenchSuiteTask).where(
@@ -191,12 +207,16 @@ def _pin_tasks(db: Session, project_id: str, rows: list, out: list[dict]) -> Non
     by_id = {r.id: r for r in rows}
     for o in out:
         src = by_id[o["id"]]
-        repo = src.suite_id.startswith(REPO_SUITE_PREFIX)
+        repo = _reads_manifest(src.suite_id)
         o["manifest_version"] = manifest_version if repo else None
         tasks = []
         for tid in dict.fromkeys(x.get("task_id") for x in (src.outcomes or [])
                                  if x.get("task_id")):
             t = manifest.get(tid) if repo else None
+            # Adopting an id again replaces its row: one adopted after the run was posted is
+            # not the task the run was given.
+            if t is not None and _utc(t.adopted_at) > _utc(src.posted_at):
+                t = None
             tasks.append({"task_id": tid, "suite_id": src.suite_id,
                           "suite_version": src.suite_version,
                           "base_sha": t.base_sha if t else None,
@@ -207,21 +227,22 @@ def _pin_tasks(db: Session, project_id: str, rows: list, out: list[dict]) -> Non
 
 #: Patterns no published string may carry: an API key (ours or a vendor's), an agent id
 #: (`GRPH-A60199`), an absolute path (POSIX roots, `~/`, a Windows drive).
-_FORBIDDEN = [
+_SECRETS = [
     re.compile(r"\b(?:gb|al)_sk_[0-9A-Za-z]+"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"),
     re.compile(r"\b[A-Z][A-Z0-9]{1,9}-A\d+\b"),
-    re.compile(r"(?:^|[\s\"'=(:,])(?:/[^\s/]+/|~/)"),
-    re.compile(r"\b[A-Za-z]:\\"),
 ]
+_DRIVE = re.compile(r"\b[A-Za-z]:\\")
+_FORBIDDEN = _SECRETS + [re.compile(r"(?:^|[\s\"'=(:,])(?:/[^\s/]+/|~/)"), _DRIVE]
 
 #: Prose fields (a task's title and brief, an invalid task's reason) may name a route or a
 #: repo path (`/api/bench/snapshot`): only a machine root, `~/` or a drive marks a path there.
 _PROSE = {"title", "brief", "reason"}
-_MACHINE_PATH = [
+_FORBIDDEN_IN_PROSE = _SECRETS + [
     re.compile(r"(?:^|[\s\"'=(:,`])/(?:Users|home|root|var|tmp|private|opt|Volumes|mnt|srv|"
                r"usr|etc|workspace|builds?)/"),
     re.compile(r"(?:^|[\s\"'=(:,`])~/"),
+    _DRIVE,
 ]
 
 #: Fields that name a public suite (`repo:asc-me/graphban`): checked for keys and paths, not
@@ -247,8 +268,7 @@ def _box_names(db: Session) -> list[str]:
 
 
 def _leaks(value: str, names: list[str], check_names: bool, prose: bool = False) -> bool:
-    patterns = _FORBIDDEN[:3] + _MACHINE_PATH + _FORBIDDEN[4:] if prose else _FORBIDDEN
-    if any(p.search(value) for p in patterns):
+    if any(p.search(value) for p in (_FORBIDDEN_IN_PROSE if prose else _FORBIDDEN)):
         return True
     if check_names:
         low = value.lower()
