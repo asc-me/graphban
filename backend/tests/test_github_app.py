@@ -567,6 +567,7 @@ def test_reach_with_no_app_connected_is_refused(client, auth, db, monkeypatch):
     r = client.post(f"{BASE}/reach", headers=auth)
     assert r.status_code == 409
     assert "no GitHub App is connected" in r.json()["detail"]
+    assert r.json()["rule_id"] == "github_app.reach_needs_app"
 
 
 def test_a_new_app_does_not_inherit_the_old_apps_reach(client, auth, db, monkeypatch, pem):
@@ -624,6 +625,7 @@ def test_hosted_refuses_the_callback_too(client, monkeypatch):
     r = client.get(f"{BASE}/callback", params={"code": "c", "state": "s"},
                    follow_redirects=False)
     assert r.status_code == 403
+    assert r.json()["rule_id"] == "github_app.hosted_operator"
 
 
 def test_a_box_with_no_app_says_not_connected(client, auth):

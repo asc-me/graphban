@@ -25,6 +25,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app import errors
 from app.config import settings
 from app.db import get_db
 from app.models import User
@@ -211,7 +212,7 @@ def github_app_callback(code: str = "", state: str = "", db: Session = Depends(g
     rather than answering JSON at a browser that navigated here.
     """
     if settings.hosted_mode:
-        raise HTTPException(403, APP_HOSTED_REFUSED)
+        raise errors.Refused(403, APP_HOSTED_REFUSED, rule_id="github_app.hosted_operator")
     try:
         row = github_app.complete_manifest(db, code=code, state=state)
     except github_app.GitHubAppError as exc:
@@ -255,7 +256,7 @@ def check_github_app_reach(db: Session = Depends(get_db), user: User = Depends(_
     try:
         out = github_app.check_reach(db)
     except github_app.GitHubAppError as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise errors.Refused(409, str(exc), rule_id="github_app.reach_needs_app") from None
     events_svc.record_user(db, user, action="github_app_reach_checked", target_type="deployment",
                            target_id=github_app.SINGLETON_ID,
                            meta={"projects": len(out.get("projects") or [])})
