@@ -92,11 +92,13 @@ def _parse_iso(value) -> datetime | None:
 
 
 class GithubRate:
-    """Per-identity holds for one host. A host uses one identity, so the gate waits on the
-    newest active hold; the event still names the identity it belongs to."""
+    """Per-identity holds for one host, one per budget: the GraphQL point allowance and
+    the REST core quota are separate (GRPH-1752), so a spent GraphQL side still lets a
+    REST call through. The gate waits on the newest active hold for the budget the call
+    draws on; the event still names the identity it belongs to."""
 
     def __init__(self) -> None:
-        self.holds: dict[str, RateEvent] = {}
+        self.holds: dict[tuple[str, str], RateEvent] = {}
         self.identity: str = ""
         self.state_dir: Path | None = None
 
@@ -136,19 +138,19 @@ class GithubRate:
         epoch = propose_mod.rate_limit_reset_epoch(text)
         reset_at = (datetime.fromtimestamp(epoch, timezone.utc)
                     if epoch is not None else None)
-        existing = self.holds.get(identity)
+        limit = _limit_kind(text)
+        existing = self.holds.get((identity, limit))
         if existing is not None and existing.reset_at == reset_at:
             return None  # this window is already recorded; the gate keeps the calls off
         remaining = None
         match = _REMAINING.search(text)
         if match:
             remaining = int(match.group(1))
-        limit = _limit_kind(text)
         line = next((ln.strip() for ln in text.splitlines()
                      if "rate limit" in ln.lower()), "GitHub rate limit")[:200]
         event = RateEvent(identity=identity, kind="person", limit=limit, reset_at=reset_at,
                           remaining=remaining, seen_at=now, said=line)
-        self.holds[identity] = event
+        self.holds[(identity, limit)] = event
         self.save()
         reset_text = (reset_at.strftime("%Y-%m-%dT%H:%M:%SZ")
                       if reset_at else "the reset could not be read")
@@ -158,21 +160,26 @@ class GithubRate:
         return event
 
     # -- the gate ---------------------------------------------------------------------------
-    def active_hold(self, now: datetime | None = None) -> RateEvent | None:
-        """The newest active hold, or None. A host uses one identity, so any active hold
-        is this host's wait; a seeded hold from the record is the same shared identity."""
+    def active_hold(self, now: datetime | None = None, *,
+                    limit: str | None = None) -> RateEvent | None:
+        """The newest active hold, or None. `limit` names the budget the call draws on
+        ("graphql" or "rest"): a spent GraphQL side does not hold the REST quota, which is
+        what keeps the REST create fallback alive (GRPH-1752). None is any budget."""
         now = now or wall_now()
-        active = [ev for ev in self.holds.values() if ev.active(now)]
+        active = [ev for ev in self.holds.values()
+                  if ev.active(now) and (limit is None or ev.limit == limit)]
         if not active:
             return None
         return max(active, key=lambda ev: ev.seen_at)
 
     def gate(self, repo: Path | str | None = None,
-             now: datetime | None = None) -> subprocess.CompletedProcess | None:
-        """A synthetic rate-limit answer while an identity is held, so no real `gh` call is
-        made before the reset. None when nothing is held. The text reads as the limit kind
-        it stands for and carries the reset, so the caller waits exactly as on a real one."""
-        event = self.active_hold(now)
+             now: datetime | None = None, *,
+             limit: str | None = None) -> subprocess.CompletedProcess | None:
+        """A synthetic rate-limit answer while the call's budget is held, so no real `gh`
+        call is made against it before the reset. None when nothing holds that budget. The
+        text reads as the limit kind it stands for and carries the reset, so the caller
+        waits exactly as on a real one."""
+        event = self.active_hold(now, limit=limit)
         if event is None:
             return None
         reset_clause = (f" (resets at {event.reset_at.strftime('%Y-%m-%dT%H:%M:%SZ')})"
@@ -196,37 +203,45 @@ class GithubRate:
             if not isinstance(row, dict) or row.get("active") is not True:
                 continue
             identity = str(row.get("identity") or "").strip()
-            if not identity or identity in self.holds:
+            limit = str(row.get("limit") or "graphql")
+            limit = limit if limit in ("graphql", "rest") else "graphql"
+            if not identity or (identity, limit) in self.holds:
                 continue
             reset_at = _parse_iso(row.get("reset_at"))
             if reset_at is not None and now >= reset_at:
                 continue
-            limit = str(row.get("limit") or "graphql")
-            self.holds[identity] = RateEvent(
+            self.holds[(identity, limit)] = RateEvent(
                 identity=identity, kind=str(row.get("kind") or "person"),
-                limit=limit if limit in ("graphql", "rest") else "graphql",
-                reset_at=reset_at, remaining=row.get("remaining"),
+                limit=limit, reset_at=reset_at, remaining=row.get("remaining"),
                 seen_at=_parse_iso(row.get("seen_at")) or now)
 
     def release_expired(self, now: datetime | None = None) -> list[RateEvent]:
         """Drop holds whose reset has arrived. An unreadable reset stays held."""
         now = now or wall_now()
         released = []
-        for identity, event in list(self.holds.items()):
+        for key, event in list(self.holds.items()):
             if event.reset_at is not None and now >= event.reset_at:
                 released.append(event)
-                del self.holds[identity]
+                del self.holds[key]
         if released:
             self.save()
         return released
 
     def summary(self, now: datetime | None = None) -> dict:
         """What this host reports to the drain record: the last event per identity. An empty
-        identity list is 'looked, and no limit holds this host' — not 'nobody looked'."""
+        identity list is 'looked, and no limit holds this host' — not 'nobody looked'. Both
+        budgets can hold one identity; the record shows the newest event, as it does across
+        hosts."""
         now = now or wall_now()
         self.release_expired(now)
+        latest: dict[str, RateEvent] = {}
+        for ev in self.holds.values():
+            cur = latest.get(ev.identity)
+            # >=: on an equal clock the later-recorded event is the last one.
+            if cur is None or ev.seen_at >= cur.seen_at:
+                latest[ev.identity] = ev
         return {"measured": True,
-                "identities": {i: ev.as_dict() for i, ev in sorted(self.holds.items())}}
+                "identities": {i: ev.as_dict() for i, ev in sorted(latest.items())}}
 
     # -- persistence ------------------------------------------------------------------------
     def bind(self, state_dir: Path | str | None, repo: Path | str | None = None) -> None:
@@ -261,10 +276,10 @@ class GithubRate:
             if not identity or reset_at is None or now >= reset_at:
                 continue
             limit = str(row.get("limit") or "graphql")
-            self.holds[identity] = RateEvent(
+            limit = limit if limit in ("graphql", "rest") else "graphql"
+            self.holds[(identity, limit)] = RateEvent(
                 identity=identity, kind=str(row.get("kind") or "person"),
-                limit=limit if limit in ("graphql", "rest") else "graphql",
-                reset_at=reset_at, remaining=row.get("remaining"),
+                limit=limit, reset_at=reset_at, remaining=row.get("remaining"),
                 seen_at=_parse_iso(row.get("seen_at")) or now,
                 said=str(row.get("said") or ""))
 
@@ -272,8 +287,9 @@ class GithubRate:
         path = self._path()
         if path is None:
             return
-        rows = [dict(identity=i, **ev.as_dict(), said=ev.said)
-                for i, ev in sorted(self.holds.items()) if ev.reset_at is not None]
+        rows = [dict(identity=ev.identity, **ev.as_dict(), said=ev.said)
+                for ev in sorted(self.holds.values(), key=lambda e: (e.identity, e.limit))
+                if ev.reset_at is not None]
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"identity": self.identity, "holds": rows}),
@@ -297,8 +313,9 @@ def note(done: subprocess.CompletedProcess, *, repo: Path | str | None = None,
 
 
 def gate(repo: Path | str | None = None,
-         now: datetime | None = None) -> subprocess.CompletedProcess | None:
-    return _budget.gate(repo, now=now)
+         now: datetime | None = None, *,
+         limit: str | None = None) -> subprocess.CompletedProcess | None:
+    return _budget.gate(repo, now=now, limit=limit)
 
 
 def summary(now: datetime | None = None) -> dict:

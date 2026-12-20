@@ -424,9 +424,10 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     "no open PR".
     """
     from . import github_rate
-    # GRPH-2633. A spent budget is not asked again before the reset. The gate's answer
-    # reads as the same limit, so this is an unread listing — the prune deletes nothing.
-    if github_rate.gate(repo) is not None:
+    # GRPH-2633. A spent GraphQL budget is not asked again before the reset (the pr
+    # lookups speak GraphQL, GRPH-1752's rule). The gate's answer reads as the same limit,
+    # so this is an unread listing — the prune deletes nothing.
+    if github_rate.gate(repo, limit="graphql") is not None:
         return None
     try:
         done = subprocess.run(

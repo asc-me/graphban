@@ -12,6 +12,12 @@ Sabotage, each run against this file:
 - In `DrainView.refresh`, drop the `seed_from_record` call: the refresh test seeds nothing.
 - In `until_notices._wave_prs`, drop the gate check: the prune test calls gh while held.
 - In `client.post_drain_host`, drop the payload field: the client test sees no budget.
+- In `worktree.gh_can_read_prs` / `gh_logged_in`, drop the gate check: the probe CALL
+  tests ask GitHub while held.
+- In `until._loop`, drop the `notify_rate_limit` call (or in `until.run`, the
+  `github_rate.bind`): the wiring test fails.
+- Make `propose._gh` gate on any hold instead of the call's budget: the GraphQL hold
+  kills the REST create fallback, and test_propose_rest_fallback.py goes red.
 """
 from __future__ import annotations
 
@@ -84,6 +90,65 @@ def test_gate_blocks_until_reset_and_reads_as_the_same_limit():
     assert budget.gate(now=LATER) is None
 
 
+def test_the_two_budgets_hold_separately():
+    """GraphQL points and REST requests are separate allowances (GRPH-1752): a spent
+    GraphQL side must not hold the REST create fallback, nor a spent REST side a
+    GraphQL read. The record still shows one last event per identity."""
+    budget = GithubRate()
+    budget.identity = "octocat"
+    budget.note(_limited(kind="graphql"), now=NOW)
+    assert budget.gate(now=NOW, limit="graphql") is not None
+    assert budget.gate(now=NOW, limit="rest") is None
+    # The REST side dies too: both budgets hold, each gating only its own calls.
+    rest = _limited(kind="rest")
+    assert budget.note(rest, now=NOW) is not None
+    assert budget.gate(now=NOW, limit="graphql") is not None
+    assert budget.gate(now=NOW, limit="rest") is not None
+    assert budget.gate(now=NOW, limit="rest").stderr.startswith("rest")
+    # One identity, one row in the summary — the newest event.
+    got = budget.summary(now=NOW)
+    assert set(got["identities"]) == {"octocat"}
+    assert got["identities"]["octocat"]["limit"] == "rest"
+    # A repeat on either side in the same window is not a second event.
+    assert budget.note(_limited(kind="graphql"), now=NOW) is None
+    assert budget.note(rest, now=NOW) is None
+
+
+def test_gh_gates_only_the_budget_the_call_draws_on(monkeypatch, tmp_path: Path):
+    """CALL. `propose._gh` is every drain gh call. A GraphQL hold gates the pr commands
+    but lets the REST create fallback through; a REST hold gates `gh api` but not a
+    GraphQL read. Making the gate ignore the limit kind fails the REST-fallback suite."""
+    github_rate._budget.identity = "octocat"
+    github_rate.note(_limited(kind="graphql"), now=NOW)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(propose_mod.subprocess, "run", fake_run)
+    # GraphQL call: gated, no real call.
+    got = propose_mod._gh(tmp_path, "pr", "view", "1")
+    assert got.returncode != 0 and propose_mod.is_rate_limit_hold(got.stderr)
+    # REST call: the fallback lives.
+    got = propose_mod._gh(tmp_path, "api", "-X", "POST", "repos/{owner}/{repo}/pulls")
+    assert got.returncode == 0
+    assert calls == [["gh", "api", "-X", "POST", "repos/{owner}/{repo}/pulls"]]
+    # `gh api graphql` is the GraphQL endpoint, not the REST quota.
+    got = propose_mod._gh(tmp_path, "api", "graphql", "-f", "query={viewer{login}}")
+    assert got.returncode != 0 and len(calls) == 1
+
+    # A REST hold gates the api calls but not the GraphQL read.
+    github_rate.reset()
+    github_rate._budget.identity = "octocat"
+    github_rate.note(_limited(kind="rest"), now=NOW)
+    calls.clear()
+    got = propose_mod._gh(tmp_path, "api", "repos/{owner}/{repo}/pulls")
+    assert got.returncode != 0 and "rate limit" in got.stderr.lower()
+    got = propose_mod._gh(tmp_path, "pr", "view", "1")
+    assert got.returncode == 0 and len(calls) == 1
+
+
 def test_an_unreadable_reset_stays_held_but_is_not_persisted(tmp_path: Path):
     budget = GithubRate()
     budget.identity = "octocat"
@@ -114,25 +179,26 @@ def test_seed_from_record_takes_active_holds_only():
         {**row, "identity": "inactive", "active": False},
     ]}
     budget.seed_from_record(block, now=NOW)
-    assert set(budget.holds) == {"octocat"}
+    assert set(budget.holds) == {("octocat", "graphql")}
     assert budget.gate(now=NOW) is not None
     # Unmeasured, absent and malformed blocks seed nothing.
     budget.seed_from_record({"measured": False, "identities": [row]}, now=NOW)
     budget.seed_from_record(None, now=NOW)
     budget.seed_from_record({"measured": True, "identities": "bad"}, now=NOW)
-    assert set(budget.holds) == {"octocat"}
+    assert set(budget.holds) == {("octocat", "graphql")}
     # A local hold is kept, not overwritten by the record's older sighting.
-    mine = RateEvent(identity="octocat", kind="person", limit="rest", reset_at=LATER,
+    mine = RateEvent(identity="octocat", kind="person", limit="graphql", reset_at=LATER,
                      remaining=None, seen_at=NOW)
-    budget.holds["octocat"] = mine
+    budget.holds[("octocat", "graphql")] = mine
     budget.seed_from_record(block, now=NOW)
-    assert budget.holds["octocat"] is mine
+    assert budget.holds[("octocat", "graphql")] is mine
 
 
 def test_resolve_identity_does_not_probe_github_while_held(monkeypatch):
     budget = GithubRate()
-    budget.holds["octocat"] = RateEvent(identity="octocat", kind="person", limit="graphql",
-                                        reset_at=RESET, remaining=0, seen_at=NOW)
+    budget.holds[("octocat", "graphql")] = RateEvent(
+        identity="octocat", kind="person", limit="graphql",
+        reset_at=RESET, remaining=0, seen_at=NOW)
 
     def boom(_repo):
         raise AssertionError("asked GitHub who we are while the budget is spent")
@@ -276,6 +342,91 @@ def test_wave_prs_is_gated_and_records_its_own_limit(monkeypatch, tmp_path: Path
     monkeypatch.setattr(until_notices.subprocess, "run", lambda *a, **k: _limited())
     assert until_notices._wave_prs(tmp_path) is None
     assert github_rate.active(now=NOW), "the listing's own rate-limit death was not recorded"
+
+
+def test_capability_probes_are_gated_while_held(monkeypatch, tmp_path: Path):
+    """CALL. `gh_can_read_prs` and `gh_logged_in` are GitHub calls the drain loop makes
+    every capability interval. Dropping either gate asks GitHub against a spent budget."""
+    from gbfleet import worktree as wt_mod
+
+    github_rate._budget.identity = "octocat"
+    github_rate.note(_limited(), now=NOW)
+
+    def boom(*_a, **_k):
+        raise AssertionError("a capability probe called GitHub while the identity is held")
+
+    monkeypatch.setattr(wt_mod.subprocess, "run", boom)
+    assert wt_mod.gh_can_read_prs(tmp_path) is None
+    assert wt_mod.gh_logged_in(tmp_path) is None
+
+
+def test_a_probe_that_dies_on_the_limit_records_it(monkeypatch, tmp_path: Path):
+    """CALL. A probe can be the first call to hit the limit; its death is the event."""
+    from gbfleet import worktree as wt_mod
+
+    github_rate._budget.identity = "octocat"
+    monkeypatch.setattr(wt_mod, "remote_for", lambda repo: "origin")
+    monkeypatch.setattr(wt_mod.subprocess, "run", lambda *a, **k: _limited())
+    assert wt_mod.gh_can_read_prs(tmp_path) is None
+    [hold] = github_rate.active(now=NOW)
+    assert hold.identity == "octocat" and hold.reset_at == RESET
+
+    github_rate.reset()
+    github_rate._budget.identity = "octocat"
+    assert wt_mod.gh_logged_in(tmp_path) is None
+    assert github_rate.active(now=NOW), "the auth probe's rate-limit death was not recorded"
+
+
+def test_capability_cache_does_not_reprobe_github_while_held(monkeypatch, tmp_path: Path):
+    """CALL. `CapabilityCache.current` is the drain loop's consumer of the gh probe.
+    While held it asks nothing and drops `gh`; after the reset the probe runs again."""
+    from gbfleet import worktree as wt_mod
+
+    github_rate._budget.identity = "octocat"
+    github_rate.note(_limited(), now=NOW)
+    moments = [0.0]
+    cache = heartbeat.CapabilityCache(
+        tmp_path, interval=50.0, clock=lambda: moments[0], push_probe=lambda repo: True)
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    # A real remote and a recording fake: an ungated probe reaches the subprocess and is
+    # counted. (A raising fake would not do — CapabilityCache._probe swallows exceptions.)
+    monkeypatch.setattr(wt_mod, "remote_for", lambda repo: "origin")
+    monkeypatch.setattr(wt_mod.subprocess, "run", fake_run)
+    assert "gh" not in cache.current()
+    assert "push" in cache.current()
+    assert calls == [], "the capability cache re-probed GitHub while held"
+
+    # The reset passed: the next interval asks again, and the capability comes back.
+    monkeypatch.setattr(github_rate, "wall_now", lambda: LATER)
+    moments[0] = 100.0
+    assert "gh" in cache.current()
+    assert calls == [["gh", "pr", "list", "--limit", "1", "--json", "number"]]
+
+
+def test_the_loop_posts_the_notice_and_run_binds_the_budget():
+    """CALL wiring. `notify_rate_limit` is tested above; this pins that the loop actually
+    calls it each cycle with the run's last posted text, and that `run` binds the budget
+    before the first gh call. Dropping either line fails here (the test_branch_prune
+    pattern for loop wiring)."""
+    import inspect
+
+    from gbfleet import until as until_mod
+
+    def code(fn) -> str:
+        # Comments stripped: a commented-out call is a dropped call, and must fail here.
+        return "\n".join(ln for ln in inspect.getsource(fn).splitlines()
+                         if not ln.strip().startswith("#"))
+
+    loop_src = code(until_mod._loop)
+    assert "rate_notice = notify_rate_limit(" in loop_src
+    assert "posted=rate_notice" in loop_src
+    assert "github_rate.bind(" in code(until_mod.run)
 
 
 def test_client_posts_the_budget_only_when_given(monkeypatch):
