@@ -17,7 +17,18 @@ expires: there is no SLA and no row is dropped for age. A row whose suite versio
 version is older than the newest one in the snapshot for that suite and adapter is labelled
 "older suite version" (GRPH-2648) — it stays published, but a reader sees it was superseded.
 
-Read-only: building a snapshot writes nothing.
+Vendor terms (GRPH-2651): before a vendor's rows are first published, a person records that
+its terms allow it, with a link to those terms (`record_vendor_terms`). A snapshot omits every
+row of a vendor with no such record and lists the vendor under `withheld`; the approved
+vendors and their terms links are listed under `vendor_terms`.
+
+Task pins (GRPH-2651): each row lists the tasks it ran under `tasks`, each pinned to the row's
+suite id and version and, for a repo suite, the task's `base_sha` and brief (`title`, `brief`)
+from the project's suite manifest. The manifest keeps only its current version, so a row also
+names the `manifest_version` the pins were read from; a task not in the manifest (or a
+template-suite task, whose manifest lives with gbfleet) pins null rather than a guess.
+
+Building a snapshot writes nothing; recording vendor terms is the one write here.
 """
 from __future__ import annotations
 
@@ -28,7 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.services.bench import baseline_status
-from app.services.harness import FLOOR
+from app.services.harness import FLOOR, AttemptRefused
 
 SCHEMA_VERSION = 1
 
@@ -96,26 +107,108 @@ def snapshot_row(row) -> dict:
     }
 
 
+REPO_SUITE_PREFIX = "repo:"
+
+
+def record_vendor_terms(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
+    """Record (or replace) a person's approval that `vendor`'s terms allow publication."""
+    from app.models import BenchVendorTerms
+    from app.services.fleet import canonical_vendor
+
+    vendor = body.get("vendor")
+    url = body.get("terms_url")
+    if not isinstance(vendor, str) or not vendor.strip():
+        raise AttemptRefused("name the vendor whose terms allow publication", status=422)
+    if not isinstance(url, str) or not re.match(r"^https?://\S+$", url.strip()) \
+            or len(url.strip()) > 512:
+        raise AttemptRefused("terms_url must be an http(s) link to the vendor's terms",
+                             status=422)
+    vendor = canonical_vendor(vendor.strip())
+    row = db.get(BenchVendorTerms, (project_id, vendor))
+    if row is None:
+        row = BenchVendorTerms(project_id=project_id, vendor=vendor)
+        db.add(row)
+    row.terms_url = url.strip()
+    row.recorded_by = user_id
+    row.recorded_at = datetime.now(timezone.utc)
+    db.flush()
+    return _terms_view(row)
+
+
+def _terms_view(row) -> dict:
+    return {"vendor": row.vendor, "terms_url": row.terms_url,
+            "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None}
+
+
+def list_vendor_terms(db: Session, project_id: str) -> list[dict]:
+    from app.models import BenchVendorTerms
+
+    return [_terms_view(r) for r in db.scalars(select(BenchVendorTerms).where(
+        BenchVendorTerms.project_id == project_id).order_by(BenchVendorTerms.vendor))]
+
+
+def _pin_tasks(db: Session, project_id: str, rows: list, out: list[dict]) -> None:
+    """Pin each row's tasks to its suite id and version, and for a repo suite to the
+    manifest's base sha and brief."""
+    from app.models import BenchSuite, BenchSuiteTask
+
+    manifest: dict[str, object] = {}
+    manifest_version = None
+    if any(r.suite_id.startswith(REPO_SUITE_PREFIX) for r in rows):
+        suite = db.get(BenchSuite, project_id)
+        manifest_version = suite.version if suite else None
+        manifest = {t.task_id: t for t in db.scalars(select(BenchSuiteTask).where(
+            BenchSuiteTask.project_id == project_id))}
+    by_id = {r.id: r for r in rows}
+    for o in out:
+        src = by_id[o["id"]]
+        repo = src.suite_id.startswith(REPO_SUITE_PREFIX)
+        o["manifest_version"] = manifest_version if repo else None
+        tasks = []
+        for tid in dict.fromkeys(x.get("task_id") for x in (src.outcomes or [])
+                                 if x.get("task_id")):
+            t = manifest.get(tid) if repo else None
+            tasks.append({"task_id": tid, "suite_id": src.suite_id,
+                          "suite_version": src.suite_version,
+                          "base_sha": t.base_sha if t else None,
+                          "title": t.title if t else None,
+                          "brief": t.description if t else None})
+        o["tasks"] = tasks
+
+
 def build_snapshot(db: Session, project_id: str, run_ids: list[str],
                    now: datetime | None = None) -> dict:
     """The snapshot of the named runs on `project_id`. A run not named is absent."""
     from app.models import BenchBaseline
 
     wanted = list(dict.fromkeys(run_ids))
-    rows = db.scalars(select(BenchBaseline).where(
+    named = db.scalars(select(BenchBaseline).where(
         BenchBaseline.source_project_id == project_id,
         BenchBaseline.id.in_(wanted))).all() if wanted else []
+    terms = {t["vendor"]: t for t in list_vendor_terms(db, project_id)}
+    withheld: dict[str, list[str]] = {}
+    rows = []
+    for r in named:
+        if r.vendor in terms:
+            rows.append(r)
+        else:
+            withheld.setdefault(r.vendor, []).append(r.id)
     out = sorted((snapshot_row(r) for r in rows),
                  key=lambda r: (r["suite_id"], r["vendor"], r["model"], r["run_date"], r["id"]))
     _label_older(out)
+    _pin_tasks(db, project_id, rows, out)
     # One group per suite AND mode: a quick run is never listed beside full ones.
     groups: dict[tuple[str, str], list[str]] = {}
     for r in out:
         groups.setdefault((r["suite_id"], r["mode"]), []).append(r["id"])
-    found = {r["id"] for r in out}
+    found = {r.id for r in named}
     snapshot_date = (now or datetime.now(timezone.utc)).date().isoformat()
     return {"schema_version": SCHEMA_VERSION, "snapshot_date": snapshot_date,
             "floor": FLOOR, "rows": out,
             "suites": [{"suite_id": s, "mode": m, "rows": ids}
                        for (s, m), ids in sorted(groups.items())],
-            "missing": [i for i in wanted if i not in found]}
+            "missing": [i for i in wanted if i not in found],
+            # Vendors whose terms no person has approved: their rows are not published.
+            "withheld": [{"vendor": v, "rows": sorted(ids)} for v, ids in sorted(withheld.items())],
+            "vendor_terms": [{"vendor": v, "terms_url": terms[v]["terms_url"]}
+                             for v in sorted({r["vendor"] for r in out})]}
