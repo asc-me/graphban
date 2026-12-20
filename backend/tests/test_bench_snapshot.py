@@ -38,6 +38,7 @@ def test_a_snapshot_row_carries_every_published_field(client, auth):
     assert snap["schema_version"] == bench_snapshot.SCHEMA_VERSION
     (row,) = snap["rows"]
     today = datetime.now(timezone.utc).date().isoformat()
+    assert snap["snapshot_date"] == today
     assert row == {
         "id": posted["id"], "vendor": "anthropic", "model": "opus", "adapter": "claude",
         "harness_version": "2.1.37", "gbfleet_version": "2026.12.3",
@@ -45,6 +46,7 @@ def test_a_snapshot_row_carries_every_published_field(client, auth):
         "capabilities": {
             "B3": {"n": 2, "green": 1, "excluded": 0, "rate": None, "shown": "not enough data"},
             "H4": {"n": 1, "green": 0, "excluded": 1, "rate": None, "shown": "not enough data"}},
+        "label": None,
     }
 
 
@@ -130,3 +132,41 @@ def test_a_quick_run_is_never_grouped_beside_a_full_run(client, auth):
     assert snap["suites"] == [
         {"suite_id": "template", "mode": "full", "rows": [full["id"]]},
         {"suite_id": "template", "mode": "quick", "rows": [quick["id"]]}]
+
+
+def test_a_row_on_an_older_suite_or_harness_version_is_labelled(client, auth):
+    """GRPH-2648: older suite or harness version than the newest in the snapshot for that
+    suite and adapter reads "older suite version"; the newest does not."""
+    proj, h = _env(client, auth)
+    new = _post(client, proj, h, model="new", suite_version="0.10.0", binary_version="2.1.40")
+    old_suite = _post(client, proj, h, model="old-suite", suite_version="0.9.1",
+                      binary_version="2.1.40")
+    old_harness = _post(client, proj, h, model="old-harness", suite_version="0.10.0",
+                        binary_version="2.1.9")
+    # Another adapter on the same suite is compared only with its own adapter's rows.
+    other_adapter = _post(client, proj, h, model="other", adapter="codex",
+                          suite_version="0.4.0", binary_version="1.0.0")
+    # Another suite is compared only with itself.
+    repo = _post(client, proj, h, model="repo", suite_id="repo:asc-me/graphban",
+                 suite_version="7", binary_version="2.1.9")
+    # Unreported harness version is never older.
+    bare = _post(client, proj, h, model="bare", suite_version="0.10.0", binary_version=None)
+    ids = [x["id"] for x in (new, old_suite, old_harness, other_adapter, repo, bare)]
+    rows = {r["model"]: r for r in _snap(proj, ids)["rows"]}
+    assert rows["old-suite"]["label"] == bench_snapshot.OLDER_SUITE_VERSION == "older suite version"
+    assert rows["old-harness"]["label"] == "older suite version"
+    assert rows["new"]["label"] is None
+    assert rows["other"]["label"] is None
+    assert rows["repo"]["label"] is None
+    assert rows["bare"]["label"] is None
+    # Nothing expires: the older rows are still published, each with its run date.
+    assert all(r["run_date"] for r in rows.values()) and len(rows) == 6
+
+
+def test_the_snapshot_date_is_the_build_date(client, auth):
+    proj, h = _env(client, auth)
+    posted = _post(client, proj, h)
+    with SessionLocal() as db:
+        snap = bench_snapshot.build_snapshot(
+            db, proj, [posted["id"]], now=datetime(2027, 1, 5, 12, tzinfo=timezone.utc))
+    assert snap["snapshot_date"] == "2027-01-05"
