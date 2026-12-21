@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronRight, Copy } from "lucide-react";
+import { Check, ChevronRight, Copy, Plug, ShieldCheck } from "lucide-react";
 import * as React from "react";
 import { Link } from "react-router-dom";
 
@@ -802,6 +802,13 @@ const GROUPS: ReadonlyArray<{ kind: KeyKind; title: string; blurb: string; empty
     empty: "Nothing can attest, so completion depends on a reviewer signing off with a commit." },
 ];
 
+/** The row's disclosure toggles — the same idiom as the mint form's scope/tier toggles. */
+const rowToggle = (on: boolean) =>
+  cn(
+    "flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] transition-colors",
+    on ? "border-accent/50 bg-surface-3 text-fg" : "border-control text-muted hover:text-fg-2",
+  );
+
 function KeyRow({ k, projectName, onAction }: {
   k: ApiKey; projectName: (id: string | null) => string; onAction: (type: DialogKind) => void;
 }) {
@@ -812,58 +819,67 @@ function KeyRow({ k, projectName, onAction }: {
 
   // Which actions a row gets follows from what made it: a wave key is swept by End wave, a
   // link key is a deployment identity, and a gban-minted key is stored somewhere only that
-  // command knows how to update.
+  // command knows how to update. One revoke entry per row (GRPH-2696): on a gban-minted key
+  // it opens the revoke-and-rerun dialog — the rerun step lives there, not in a second button.
   let actions: Array<[string, DialogKind]>;
   if (k.fleet_wave) actions = [["Revoke", "revoke"]];
   else if (kind === "sync") actions = [["Unlink and relink…", "relink"], ["Revoke", "revoke"]];
-  else if (k.origin === "gban_setup" || k.origin === "gban_swamp_setup")
-    actions = [["Revoke and rerun…", "rerun"], ["Revoke", "revoke"]];
+  else if (k.origin === "gban_setup" || k.origin === "gban_swamp_setup") actions = [["Revoke", "rerun"]];
   else actions = [["Rotate", "rotate"], ["Revoke", "revoke"]];
 
   return (
     <div className={cn("rounded-[11px] border border-line-2 bg-surface-2", k.revoked && "opacity-50")}>
-      {/* Line 1 never wraps: the name side shrinks, the actions stay right-aligned on it. The
-          last-used label shrinks too (GRPH-1552) — flex-none there pushed a gban-setup row's
-          two buttons out of the card. */}
+      {/* Line 1 is identity only (GRPH-2696): the prefix and last-used never shrink or
+          truncate — the actions that used to squeeze them (GRPH-1552) sit on the actions
+          line below, so flex-none is safe here. Only the name yields, and it has a title.
+          It does not grow: growing it shoved the prefix to the far edge of the row. */}
       <div data-line="first" className="flex items-center gap-x-3 px-3 pt-2.5">
-        <span className="max-w-[40%] flex-none truncate text-[13px] text-fg-2" title={k.name}>{k.name}</span>
-        <code className="min-w-0 truncate font-mono text-small text-faint">{k.prefix}…</code>
+        <span className="min-w-0 truncate text-[13px] text-fg-2" title={k.name}>{k.name}</span>
+        <code className="flex-none whitespace-nowrap font-mono text-small text-faint">{k.prefix}…</code>
         <span className={cn(chip, "flex-none", k.project_id ? "border-line-2 text-muted" : "border-[rgba(167,139,250,0.3)] text-purple-2")}>
           {k.project_id ? projectName(k.project_id) : "All projects"}
         </span>
-        <span className={cn("ml-auto min-w-0 truncate whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
+        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
           {lastUsedLabel(k.last_used)}
         </span>
+      </div>
+      {/* Line 2: the row's toggles and actions. Revoke is destructive; the replacement flows
+          (Rotate, Unlink and relink) stay neutral outlines. */}
+      <div data-line="actions" className="flex flex-wrap items-center gap-1.5 px-3 pt-1.5">
         <button
           onClick={() => setDetails(!details)} aria-expanded={details} title="Minted with"
-          className={cn("flex flex-none items-center gap-0.5 font-mono text-meta uppercase tracking-wide hover:text-fg", details ? "text-fg-2" : "text-faint")}
+          className={rowToggle(details)}
         >
-          <ChevronRight size={12} className={cn("transition-transform", details && "rotate-90")} />
+          <ChevronRight size={12} aria-hidden className={cn("transition-transform", details && "rotate-90")} />
           Minted with
         </button>
         {!k.revoked && kind === "agent" && (
-          <button className={cn("flex-none font-mono text-meta uppercase tracking-wide hover:text-fg", connect ? "text-accent" : "text-faint")}
-                  onClick={() => setConnect(!connect)} title="Connect an agent (MCP setup)">
+          <button aria-expanded={connect} onClick={() => setConnect(!connect)}
+                  title="Connect an agent (MCP setup)" className={rowToggle(connect)}>
+            <Plug size={12} aria-hidden />
             Connect
           </button>
         )}
         {!k.revoked && kind === "gate" && (
-          <button className={cn("flex-none font-mono text-meta uppercase tracking-wide hover:text-fg", connect ? "text-accent" : "text-faint")}
-                  onClick={() => setConnect(!connect)}>
+          <button aria-expanded={connect} onClick={() => setConnect(!connect)} className={rowToggle(connect)}>
+            <ShieldCheck size={12} aria-hidden />
             CI secrets
           </button>
         )}
-        {k.revoked ? (
-          <span className="flex-none font-mono text-meta uppercase tracking-wide text-faint">revoked</span>
-        ) : (
-          actions.map(([label, type]) => (
-            <Button key={label} size="sm" variant="outline" className="flex-none whitespace-nowrap" onClick={() => onAction(type)}>
-              {label}
-            </Button>
-          ))
-        )}
+        <span className="ml-auto flex flex-wrap items-center gap-1.5">
+          {k.revoked ? (
+            <span className="font-mono text-meta uppercase tracking-wide text-faint">revoked</span>
+          ) : (
+            actions.map(([label, type]) => (
+              <Button key={label} size="sm" variant={type === "revoke" || type === "rerun" ? "danger" : "outline"}
+                      className="whitespace-nowrap" onClick={() => onAction(type)}>
+                {label}
+              </Button>
+            ))
+          )}
+        </span>
       </div>
-      {/* Line 2: the meta items (expiry, wave tag, origin tag) sit under the name. */}
+      {/* Line 3: the meta items (expiry, wave tag, origin tag). */}
       <div data-line="meta" className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 pb-2.5 pt-1">
         <span className={cn("font-mono text-meta uppercase tracking-wide", expired ? "text-st-blocked" : "text-faint-2")}
               title={k.expires_at ? `Expires ${shortDate(new Date(k.expires_at))}` : undefined}>
