@@ -824,7 +824,8 @@ def install(opts: Options, say=lambda text: None, hand_off: bool = True) -> Resu
     return res
 
 
-def summary(res: Result, opts: Options, next_step: bool = True) -> str:
+def summary(res: Result, opts: Options, next_step: bool = True, more: str = "") -> str:
+    """`more` is extra next-step text (the `gban adopt --all` line, GRPH-2691), printed after it."""
     home = Path(res.root)
     out = [doctor_mod.render(res.lines)] if res.lines else []
     harness = [l for l in res.lines if l["name"].startswith("harness") or l["name"] == "report"]
@@ -854,6 +855,8 @@ def summary(res: Result, opts: Options, next_step: bool = True) -> str:
     if next_step:
         out.append(f"     next: `gban adopt` plans {res.adopt}" if res.adopt
                    else f"     next: {NEXT_STEP}")
+        if more:
+            out.append(more)
     return "\n".join(out)
 
 
