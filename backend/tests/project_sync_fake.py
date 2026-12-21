@@ -774,6 +774,11 @@ class SpecConsole:
         self.stale_refusals: list[dict] = []
         #: Every renumbering the console recorded (section 9): token, was, doc_id, base_hash.
         self.renumberings: list[dict] = []
+        #: Every parsed ``POST /api/sync/specs/ids`` body, to check the floor the box sent.
+        self.id_bodies: list[dict] = []
+        #: GBC-630: the ids route honours an optional ``floor``. False is a console from
+        #: before GBC-630, which ignores the field entirely (no validation, no effect).
+        self.honour_floor = True
         #: Every protocol 2 push body as sent (raw bytes), to check what the box put on the wire.
         self.bodies: list[bytes] = []
         #: Every spec refusal answered: (method, path, status, body).
@@ -1125,12 +1130,22 @@ class SpecConsole:
         body, bad = self._json(request)
         if bad is not None:
             return bad
+        self.id_bodies.append(dict(body))
         kind = body.get("kind")
         if kind not in SPEC_KINDS:
             return self._refuse(request, 422, "kind is prd, intent, strategy or board",
                                 field="kind")
+        floor = None
+        if self.honour_floor and "floor" in body:
+            floor = body["floor"]
+            if not isinstance(floor, int) or isinstance(floor, bool) or floor < 0:
+                return self._refuse(request, 422, "floor must be a non-negative integer",
+                                    field="floor")
         if kind in SPEC_SINGLETONS:
             return self._answer(True, 200, {"doc_id": SPEC_SINGLETONS[kind]}, request)
+        if floor is not None:
+            # The counter moves past the floor; a floor below it does not lower it.
+            sp.next_id[kind] = max(sp.next_id[kind], floor)
         return self._answer(True, 200, {"doc_id": self._next_id(sp, kind)}, request)
 
     def _next_id(self, sp: _SpecProject, kind: str) -> str:
