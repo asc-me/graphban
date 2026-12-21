@@ -1299,16 +1299,36 @@ def observations_role_warning(client: Graphban) -> str:
     return ""
 
 
-def _done_item_ids(planner) -> set[str]:
-    """Item ids the ledger says are done. An unread board is empty, which removes nothing.
+def _done_for_prune(planner) -> tuple[set[str], set[str]]:
+    """`(done item ids, branches whose recorded items are all done)`.
 
-    `review` is not done: the branch may still be the only copy of the work under review.
+    The branch half is the item's own `branch` field, not a drain lease
+    (GRPH-2679). The server deletes the lease row when the child finishes, so
+    the checkout's item has to be read from the item record. A branch that
+    nobody records is absent: unknown is not finished. A branch recorded by an
+    item that is not done is absent too. `review` is not done — the branch may
+    still be the only copy of the work under review. An unread board is two
+    empty sets, which removes nothing.
     """
     rows = item_status(planner)
-    return {
+    done = {
         item for item, row in rows.items()
         if isinstance(row, dict) and str(row.get("status") or "") == "done"
     }
+    owners: dict[str, set[str]] = {}
+    for item, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        branch = str(row.get("branch") or "").strip()
+        if branch:
+            owners.setdefault(branch, set()).add(item)
+    finished = {branch for branch, items in owners.items() if items <= done}
+    return done, finished
+
+
+def _done_item_ids(planner) -> set[str]:
+    """Item ids the ledger says are done. An unread board is empty, which removes nothing."""
+    return _done_for_prune(planner)[0]
 
 
 def _loop(
@@ -2020,7 +2040,7 @@ def _loop(
             wave, repo, wave_name, base, prune_state,
             leases=drain.leases if drain is not None else None,
             children=children,
-            done_of=lambda: _done_item_ids(planner),
+            done_of=lambda: _done_for_prune(planner),
         )
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.

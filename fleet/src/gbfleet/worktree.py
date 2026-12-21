@@ -3327,22 +3327,69 @@ class WorktreesReleased:
     held: list[str] = field(default_factory=list)
 
 
+#: The seat instruction's binding sentences, and nothing else in that file. The
+#: standing orders mention other ids (a PRD number, an example). Those are not
+#: this checkout's work. The enrolment code sits in the same file and is not an item.
+_BOUND_ITEM = re.compile(
+    r"This seat is BOUND to ([A-Z][A-Z0-9]{0,9}-\d+)\b"
+)
+_BATCH_ORDER = re.compile(
+    r"to build in this order: ([^.]+)\."
+)
+
+
+def instruction_items(path: Path) -> set[str]:
+    """Item ids the checkout's seat instruction names. Empty when it names none.
+
+    The file is the seat record a finished child leaves behind after the server
+    has deleted the drain lease (GRPH-2679). Only the binding sentences count.
+    A missing or unreadable file is "no item named", which is not "finished".
+    """
+    try:
+        text = (Path(path) / ".gbfleet-instruction").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    found = {match.group(1) for match in _BOUND_ITEM.finditer(text)}
+    order = _BATCH_ORDER.search(text)
+    if order:
+        found.update(
+            f"{match.group(1)}-{match.group(2)}"
+            for match in _ITEM_ID.finditer(order.group(1))
+        )
+    return found
+
+
 def release_finished_worktrees(
     repo: Path | str, wave: str, *,
     leases=None,
     done_items: "Iterable[str] | None" = None,
     live_paths: "Iterable[Path] | None" = None,
+    finished_branches: "Iterable[str] | None" = None,
 ) -> WorktreesReleased:
-    """Remove this wave's clean checkouts whose item is done or whose lease lapsed (GRPH-2679).
+    """Remove this wave's checkouts whose item is done or whose lease lapsed (GRPH-2679).
 
-    A dirty checkout is left, named in `dirty`. A checkout a live child holds is
-    left, named in `held`. Anything else — no lease row, a live lease whose item
-    is not done, a path that is not this wave's slot — stays, and that silence is
-    not "it was finished". The branch ref is not deleted here: unique commits are
-    still the only copy until `prune_wave_branches` looks.
+    The item is not read from the lease alone. The server deletes a host's lease
+    row on the next declare once the child stops listing the item, which is the
+    normal end of a build, so a finished checkout often arrives here with no row.
+    `finished_branches` is the ledger's item record: every item that records that
+    branch is done. The seat instruction in the checkout names its item the same
+    way, with no lease and no ledger. Either one is enough. No lease, no
+    instruction, and a branch no done item records: the checkout stays, and that
+    silence is not "it was finished".
+
+    A porcelain-dirty checkout is left, named in `dirty`. Seat files alone are
+    that same dirt when the item is not done — a credential may still be in use.
+    When the item is done they are leftover credentials and the checkout is
+    removed. A checkout a live child holds is left, named in `held`. A live
+    lease whose item is not done stays. The branch ref is not deleted here:
+    unique commits are still the only copy until `prune_wave_branches` looks.
     """
     result = WorktreesReleased()
     done = {str(item) for item in (done_items or ()) if str(item)}
+    finished_names = {
+        str(name).strip() for name in (finished_branches or ()) if str(name).strip()
+    }
     live: set[Path] = set()
     for raw in live_paths or ():
         try:
@@ -3373,22 +3420,43 @@ def release_finished_worktrees(
             result.held.append(branch)
             continue
         try:
-            dirty = is_dirty(path)
+            changed = porcelain(path)
         except GitError:
             # Unreadable is not clean. Leaving it is the safe reading.
             result.dirty.append(branch)
             continue
-        if dirty:
+        if changed:
             result.dirty.append(branch)
             continue
         rows = by_branch.get(branch) or []
-        items = {str(row.get("item") or "").strip() for row in rows}
-        items.discard("")
+        lease_items = {str(row.get("item") or "").strip() for row in rows}
+        lease_items.discard("")
+        local = instruction_items(path)
+        # The instruction is this checkout's own claim. An item it names that
+        # is not done means the checkout is still that item's, whatever the
+        # branch record says.
+        if local and not local <= done:
+            attributed = False
+        else:
+            attributed = (
+                bool(local & done) or bool(lease_items & done)
+                or branch in finished_names
+            )
         # A live lease means the lease has not lapsed. One lapsed row beside a
-        # live one does not make the checkout finished.
+        # live one does not make the checkout finished. A live lease whose item
+        # is not done keeps the checkout even when a branch record says done.
         lapsed = bool(rows) and all(not row.get("live") for row in rows)
-        finished = bool(items & done)
-        if not (lapsed or finished):
+        live_open = (
+            bool(rows) and any(row.get("live") for row in rows)
+            and not (lease_items & done)
+        )
+        seats = seats_present(path)
+        if seats and not attributed:
+            result.dirty.append(branch)
+            continue
+        if live_open:
+            continue
+        if not (lapsed or attributed):
             continue
         try:
             remove_worktree(repo, path)

@@ -325,7 +325,7 @@ def test_the_drain_prunes_at_the_start_of_each_cycle():
         "            wave, repo, wave_name, base, prune_state,\n"
         "            leases=drain.leases if drain is not None else None,\n"
         "            children=children,\n"
-        "            done_of=lambda: _done_item_ids(planner),",
+        "            done_of=lambda: _done_for_prune(planner),",
         loop)
     assert call < src.index("watch_tick(wave, children", loop)
 

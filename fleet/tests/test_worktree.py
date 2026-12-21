@@ -1115,7 +1115,7 @@ def test_the_spawn_failure_calls_the_worktree_notice():
     assert "notify_worktree_unavailable(" in body
     assert "path=str(exc.path)" in body
     assert "children=children" in src
-    assert "done_of=lambda: _done_item_ids(planner)" in src
+    assert "done_of=lambda: _done_for_prune(planner)" in src
 
 
 def test_done_item_ids_are_only_status_done():
@@ -1144,8 +1144,8 @@ def test_prune_removes_a_finished_checkout_and_keeps_the_rest(
     A checkout a live child holds is left. A live lease whose item is not done
     is left. A done item is removed even while its lease is still live. A
     lapsed checkout already on main is removed and its branch deleted. No lease
-    row is not lapsed and not done, so that checkout stays. A child that has
-    exited holds nothing.
+    row and no item record is not finished, so that checkout stays. A child
+    that has exited holds nothing.
     """
     from types import SimpleNamespace
 
@@ -1229,6 +1229,93 @@ def test_prune_removes_a_finished_checkout_and_keeps_the_rest(
     assert "gb/line-3" not in event["worktrees_removed"]
     assert "gb/line-4" not in event["worktrees_removed"]
     assert "gb/line-6" not in event["worktrees_removed"]
+
+
+def test_a_done_item_with_no_lease_row_is_removed(git_repo: Path, tmp_path: Path):
+    """The lease row is gone once the child finishes, and a run with no drain
+    has no rows at all. The item's recorded branch, or the seat instruction,
+    still names the checkout. A neighbour with neither stays. An instruction
+    that names an item which is not done stays, seat file and all. A PRD id in
+    the standing orders is not the checkout's item.
+    """
+    from gbfleet.supervisor import Wave
+    from gbfleet.worktree import KEPT_DIRTY, KEPT_UNIQUE
+
+    (git_repo / ".gitignore").write_text(".gbfleet-*\n.cursor/\n.grok/\n", encoding="utf-8")
+    _git(git_repo, "add", ".gitignore")
+    _git(git_repo, "commit", "-qm", "ignore seat files")
+    root = tmp_path / "slots"
+    recorded = root / "recorded"
+    instructed = root / "instructed"
+    unknown = root / "unknown"
+    unfinished = root / "unfinished"
+    _add_slot(git_repo, recorded, "gb/line-9", unique="only.txt")
+    _add_slot(git_repo, instructed, "gb/line-10")
+    _add_slot(git_repo, unknown, "gb/line-6")
+    _add_slot(git_repo, unfinished, "gb/line-11")
+    tip = _git(git_repo, "rev-parse", "gb/line-9").strip()
+    (instructed / ".gbfleet-instruction").write_text(
+        "Register with enrolment_code='WORKER-TEST'.\n"
+        "reviewing is the other half of it (PRD-39 D-h).\n"
+        "This seat is BOUND to GRPH-10 and it is bound-only.\n",
+        encoding="utf-8",
+    )
+    (unfinished / ".gbfleet-instruction").write_text(
+        "This seat is BOUND to GRPH-11 and it is bound-only.\n",
+        encoding="utf-8",
+    )
+
+    class Planner:
+        def call(self, name, **kwargs):
+            assert name == "search_items"
+            return {"results": [
+                {"id": "GRPH-9", "status": "done", "branch": "gb/line-9"},
+                {"id": "GRPH-10", "status": "done", "branch": ""},
+                {"id": "GRPH-11", "status": "in_progress", "branch": "gb/line-11"},
+                {"id": "GRPH-6", "status": "done", "branch": "gb/line-elsewhere"},
+            ]}
+
+    from gbfleet import until as until_mod
+
+    pruned = until_mod._prune_wave_slots(
+        Wave(), git_repo, "line", "main", {}, prs=lambda _repo: [],
+        leases=None, children=[],
+        done_of=lambda: until_mod._done_for_prune(Planner()),
+    )
+
+    assert pruned is not None
+    assert not recorded.exists()
+    assert _git(git_repo, "rev-parse", "gb/line-9").strip() == tip
+    assert pruned.kept["gb/line-9"] == KEPT_UNIQUE
+    assert "gb/line-9" in pruned.worktrees_removed
+    assert not instructed.exists()
+    assert "gb/line-10" in pruned.worktrees_removed
+    assert unknown.is_dir()
+    assert "gb/line-6" not in pruned.worktrees_removed
+    assert (unfinished / ".gbfleet-instruction").is_file()
+    assert pruned.kept["gb/line-11"] == KEPT_DIRTY
+
+
+def test_finished_branches_come_from_the_item_record():
+    """A done item's branch is finished. One shared with an item that is not
+    done is not. An empty branch records nothing."""
+    from gbfleet import until as until_mod
+
+    class Planner:
+        def call(self, name, **kwargs):
+            assert name == "search_items"
+            return {"results": [
+                {"id": "GRPH-1", "status": "done", "branch": "gb/line-1"},
+                {"id": "GRPH-2", "status": "in_progress", "branch": "gb/line-2"},
+                {"id": "GRPH-3", "status": "done", "branch": "gb/line-3"},
+                {"id": "GRPH-4", "status": "review", "branch": "gb/line-3"},
+                {"id": "GRPH-5", "status": "done", "branch": ""},
+            ]}
+
+    done, branches = until_mod._done_for_prune(Planner())
+    assert done == {"GRPH-1", "GRPH-3", "GRPH-5"}
+    assert branches == {"gb/line-1"}
+    assert until_mod._done_item_ids(Planner()) == done
 
 
 def test_a_skipped_cycle_does_not_ask_which_items_are_done(git_repo: Path, tmp_path: Path):

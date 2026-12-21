@@ -462,7 +462,8 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
                       clock: Callable[[], float] = time.monotonic,
                       leases=None, children=None,
                       done_items: Collection[str] | None = None,
-                      done_of: Callable[[], Collection[str]] | None = None):
+                      done_of: Callable[[], Collection[str] | tuple] | None = None,
+                      finished_branches: Collection[str] | None = None):
     """Delete this wave's spent local branches at the start of a cycle (GRPH-2234).
 
     The rules are `wt_mod.prune_wave_branches`. Here is only when to ask: not when the
@@ -474,12 +475,16 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
     `leases` is the drain record's lease rows (`fleet_status.drains[].leases`), every
     host and every scope. A live row's branch is kept. None is "this run has no record".
 
-    Before the branch delete, a clean checkout is removed when no running child holds
-    it and its item is done or its lease has lapsed (GRPH-2679). The branch is kept
-    when it still has commits the trunk does not. A dirty checkout is left and named
-    on the `branch_prune` event. `done_items` is that set; `done_of` is asked only
-    when this cycle actually prunes, so a skipped cycle does not read the ledger.
-    An unread answer is not "every item is done".
+    Before the branch delete, a checkout is removed when no running child holds it
+    and its item is done or its lease has lapsed (GRPH-2679). The item is the
+    lease row, or — once that row is gone — the branch's item record and the seat
+    instruction in the checkout. The branch is kept when it still has commits the
+    trunk does not. A dirty checkout is left and named on the `branch_prune`
+    event. `done_items` is the done set; `finished_branches` is branches whose
+    recorded items are all done. `done_of` is asked only when this cycle actually
+    prunes, so a skipped cycle does not read the ledger. It may return the done
+    set, or `(done ids, finished branches)` from one read. An unread answer is
+    not "every item is done".
     """
     try:
         branches = wt_mod.wave_branches(repo, wave_name)
@@ -490,17 +495,28 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
         if (state.get("fingerprint") == fingerprint
                 and now - state.get("at", float("-inf")) < PRUNE_RECHECK_SECONDS):
             return None
+        recorded = finished_branches
         if done_items is None and done_of is not None:
             try:
-                done_items = done_of()
+                got = done_of()
             except Exception:  # noqa: BLE001 — unread is not "every item is done"
-                done_items = ()
+                got = ()
+            # One ledger read returns the done ids and the branches they record.
+            # A bare set is the ids alone, which removes nothing the lease does not.
+            if (isinstance(got, tuple) and len(got) == 2
+                    and not isinstance(got[0], (str, bytes))):
+                done_items, recorded = got
+            else:
+                done_items = got
         # GRPH-2679. Drop finished checkouts first, so a branch whose only keeper
         # was the worktree can then be judged by the branch rules. A dirty checkout
         # and one a live child holds stay, and the event names the dirty ones.
+        # `recorded` is the item's branch, not the lease: the lease row is gone
+        # by the time a finished child is pruned.
         released = wt_mod.release_finished_worktrees(
             repo, wave_name, leases=leases, done_items=done_items,
-            live_paths=_live_worktree_paths(children))
+            live_paths=_live_worktree_paths(children),
+            finished_branches=recorded)
         # GRPH-2597. The record's live leases, not this host's own. Dropping `leased`
         # here deletes a branch another host is building, including one on a scope
         # this host does not seat.
