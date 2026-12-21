@@ -191,6 +191,10 @@ class Project(Base):
     # normalize_repo_url). `gban setup` matches a checkout's git remote against it before it falls
     # back to the name match. NULL = never set — not "no repository".
     repo_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Every repository this project owns, normalized, `repo_url` first (GRPH-2689). A checkout
+    # whose remote is ANY of them resolves to this project. Written only through
+    # services/projects.set_repos / set_repo_url, which keep `repo_url == repos[0]`. [] = never set.
+    repos: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
     # Publish to org (GRPH-1674): what a linked box sends the console for this project.
     # Both on by default, for new projects and (via the migration's server_default) existing
     # ones. An unlinked box publishes nothing whatever these say (box_push.publish_enabled).

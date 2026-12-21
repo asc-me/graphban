@@ -1694,6 +1694,22 @@ def is_repo(path: Path) -> bool:
     return (path / ".git").exists()
 
 
+def project_repos(project: dict) -> list[str]:
+    """Every repository a project row owns (GRPH-2689): its `repos` list, `repo_url` first.
+    A server older than the list sends only `repo_url`, which is then the one entry."""
+    listed = project.get("repos")
+    out = [str(r) for r in (listed if isinstance(listed, list) else []) if r]
+    first = str(project.get("repo_url") or "")
+    if first and first not in out:
+        out.insert(0, first)
+    return out
+
+
+def _remote_hit(project: dict, remotes: list[str]) -> str:
+    """The first of the project's repositories that is one of `remotes`, or ""."""
+    return next((r for r in project_repos(project) if r in remotes), "")
+
+
 def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:
     """`({project_id: repo}, notes)` — what to set up, and everything ambiguous or missing.
 
@@ -1716,15 +1732,15 @@ def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:
     rows = [(str(p.get("id") or ""), p) for p in projects]
     rows = [(pid, p) for pid, p in rows if pid]
     for pid, project in rows:
-        url = str(project.get("repo_url") or "")
-        hits = [r for r in repos if url and url in remotes[r]]
+        hits = [r for r in repos if _remote_hit(project, remotes[r])]
         if not hits:
             continue
+        url = ", ".join(sorted({_remote_hit(project, remotes[h]) for h in hits}))
         by_remote.add(pid)
         remote_claimed.update(h.resolve() for h in hits)
         if len(hits) > 1:
             notes.append(_line("match", UNKNOWN, pid,
-                               f"several checkouts carry its remote {url!r}, so none was chosen: "
+                               f"several checkouts carry its repositories ({url}), so none was chosen: "
                                + ", ".join(str(h) for h in hits)))
             continue
         by_project[pid] = hits[0]
@@ -1864,16 +1880,47 @@ def archived_match(client, here: Path) -> tuple[str, str] | None:
     if not projects:
         return None
     remotes = git_remotes(here)
-    by_remote = [p for p in projects if str(p.get("repo_url") or "") in remotes]
+    by_remote = [p for p in projects if _remote_hit(p, remotes)]
     if len(by_remote) == 1:
         return (str(by_remote[0].get("id") or ""),
-                f"archived; matched the git remote {by_remote[0].get('repo_url')!r}")
+                f"archived; matched the git remote {_remote_hit(by_remote[0], remotes)!r}")
     if by_remote:
         return None
     hits = [p for p in projects if slug(here.name) in names(p)]
     if len(hits) == 1:
         return str(hits[0].get("id") or ""), f"archived; matched the directory name {here.name!r}"
     return None
+
+
+def _project_row(client, project: str) -> dict:
+    rows = client.call("GET", "/api/projects")
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and str(row.get("id") or "") == project:
+            return row
+    raise RuntimeError(f"project {project!r} is not one you can read on this server")
+
+
+def add_repo(client, project: str, repo_url: str) -> bool:
+    """Append `repo_url` to `project`'s repositories (GRPH-2689); True when it was added,
+    False when the project already listed it (idempotent — nothing written then). The
+    project's key is not touched: keys stay one per project, so a second repository stores
+    nothing new in `supervisor.json`."""
+    repos = project_repos(_project_row(client, project))
+    if repo_url in repos:
+        return False
+    adopt.note_repo_added(project, repo_url)
+    client.call("PATCH", f"/api/projects/{project}", {"repos": repos + [repo_url]})
+    return True
+
+
+def remove_repo(client, project: str, repo_url: str) -> bool:
+    """Take `repo_url` out of `project`'s repositories again; False when it was not listed."""
+    repos = project_repos(_project_row(client, project))
+    if repo_url not in repos:
+        return False
+    client.call("PATCH", f"/api/projects/{project}",
+                {"repos": [r for r in repos if r != repo_url]})
+    return True
 
 
 def unarchive_project(client, project: str) -> str:
@@ -1903,9 +1950,10 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
     # The git remote is the stronger signal: a directory can be renamed, a remote names the repo.
     remotes = git_remotes(here)
-    by_remote = [p for p in projects if str(p.get("repo_url") or "") in remotes]
+    # Any of a project's repositories (GRPH-2689): `web` and `api` checkouts both resolve to it.
+    by_remote = [p for p in projects if _remote_hit(p, remotes)]
     if len(by_remote) == 1:
-        return str(by_remote[0].get("id") or ""), f"matched the git remote {by_remote[0].get('repo_url')!r}"
+        return str(by_remote[0].get("id") or ""), f"matched the git remote {_remote_hit(by_remote[0], remotes)!r}"
     if len(by_remote) > 1:
         raise Unresolved(
             f"this checkout's remote matches several projects "

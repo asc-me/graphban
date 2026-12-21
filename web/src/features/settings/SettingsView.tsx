@@ -22,6 +22,7 @@ import { PublishToOrgPanel } from "@/features/settings/PublishToOrgPanel";
 import { WatcherOptInOnApprovalPanel } from "@/features/settings/WatcherOptInOnApprovalPanel";
 import { ProjectArchivePanel } from "@/features/settings/ProjectArchivePanel";
 import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
+import { ProjectReposPanel } from "@/features/settings/ProjectReposPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
@@ -772,6 +773,7 @@ function ProjectPanel() {
       <div className="mb-3"><Label>Name</Label><Input value={form.name ?? ""} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} className="max-w-sm" /></div>
       <RetagRow />
       <div className="mb-3"><CloudTag projectId={active.id} /></div>
+      <ProjectReposPanel />
       <PublishToOrgPanel />
       <ProjectLinksPanel />
       <WatcherOptInOnApprovalPanel />

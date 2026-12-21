@@ -241,14 +241,18 @@ def update_project(
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
         changed["release_ref"] = project.release_ref
-    if "repo_url" in changed:
+    if "repos" in changed or "repo_url" in changed:
+        # Through the service, which keeps `repo_url == repos[0]` (GRPH-2689). The whole list
+        # wins over the one string when a client sends both; null `repos` is "no change".
         try:
-            changed["repo_url"] = projects_svc.normalize_repo_url(changed["repo_url"])
+            if changed.get("repos") is not None:
+                projects_svc.set_repos(project, changed["repos"])
+            elif "repo_url" in changed:
+                projects_svc.set_repo_url(project, changed["repo_url"])
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
-        project.repo_url = changed["repo_url"]  # None clears, so it skips the loop below
     for k, v in changed.items():
-        if v is not None and k not in ("release_ref", "repo_url"):
+        if v is not None and k not in ("release_ref", "repo_url", "repos"):
             setattr(project, k, v)
     db.commit()
     db.refresh(project)
