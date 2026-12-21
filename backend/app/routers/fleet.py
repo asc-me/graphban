@@ -512,7 +512,9 @@ class ClusterLeaseIn(BaseModel):
 
     `items` is the whole cluster: granted whole or refused whole. `takeover` takes items whose
     holder's lease lapsed with a branch, after the caller checked that branch did not move;
-    `hold` (with `reason`) holds them for a person because it did; `release` gives them back."""
+    `hold` (with `reason`) holds them for a person because it did, and `branch` names the moved
+    branch so only the items whose lease names it are held (GRPH-2677); `release` gives them
+    back."""
 
     project_id: str | None = None
     agent_id: str
@@ -523,6 +525,7 @@ class ClusterLeaseIn(BaseModel):
     release: bool = False
     hold: bool = False
     reason: str = ""
+    branch: str = ""
     #: GRPH-2594. Public scope keys this ask may seat. Empty seats whatever the host
     #: declared; together with a declaration, the limit is the intersection.
     scopes: list[str] = []
@@ -549,7 +552,8 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
         if body.hold:
             return drains_svc.hold_lapsed(db, project_id=pid, agent_id=agent,
                                           drain_ref=body.drain, items=body.items,
-                                          reason=body.reason, allowed_project_ids=allowed)
+                                          reason=body.reason, branch=body.branch,
+                                          allowed_project_ids=allowed)
         return drains_svc.cluster_lease(db, project_id=pid, agent_id=agent,
                                         drain_ref=body.drain, items=body.items,
                                         host=body.host, takeover=body.takeover,
