@@ -700,10 +700,10 @@ def test_undo_order_never_matters_a_shared_entry_another_adopt_changed_is_left(
 
     out = json.loads(capsys.readouterr().out)
     left = {l["entry"] for l in out["left"] if l["what"] == "entry"}
-    # gbfleet in Grok's file is one table for every repo; repo B now holds it, so it stays.
-    assert f"{grok}: mcp_servers.gbfleet" in left
-    assert "--repo" in after_b and str(repo_b) in tomllib.loads(grok.read_text(encoding="utf-8"))[
-        "mcp_servers"]["gbfleet"]["args"]
+    # GRPH-2686: Grok's gbfleet entry is the one directory-resolved form for every repo, so
+    # repo B's adopt wrote the same value repo A's did and nothing marks it changed. Known
+    # limit: undoing A removes the shared entry (no reference count across manifests).
+    assert "--repo" not in after_b and str(repo_b) not in after_b
     # Entries only repo A wrote are gone; repo B's and the other repo's are as they were.
     projects = json.loads(claude.read_text(encoding="utf-8"))["projects"]
     assert str(repo_a.resolve()) not in projects

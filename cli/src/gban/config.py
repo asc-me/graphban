@@ -194,15 +194,38 @@ def _agent_key(value: str) -> str:
     return value if value.startswith(AGENT_KEY_PREFIX) else ""
 
 
-def save_supervisor_key(project: str, key: str) -> Path | None:
-    """Store the project-scoped agent key `gban setup` minted. Refuses a refresh token."""
+def save_supervisor_key(project: str, key: str, *, remotes: list[str] | None = None,
+                        names: list[str] | None = None, repo: str = "") -> Path | None:
+    """Store the project-scoped agent key `gban setup` minted. Refuses a refresh token.
+
+    Keys stay one per project: a second repository adds its project's key and leaves the
+    others in place. Beside the key goes what `gban mcp` needs to find the project from a
+    directory without asking the server: the repository's git remotes and names, accumulated
+    across setups (a project may be set up from several checkouts).
+    """
     key = _agent_key(key)
     if not project or not key:
         return None
     blob = _read(home() / SUPERVISOR_KEYS_FILE)
     keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
     keys[project] = key
-    return _write(home() / SUPERVISOR_KEYS_FILE, {"keys": keys})
+    where = blob.get("projects") if isinstance(blob.get("projects"), dict) else {}
+    row = where.get(project) if isinstance(where.get(project), dict) else {}
+    for field, more in (("remotes", remotes), ("names", names)):
+        have = [str(x) for x in (row.get(field) or [])]
+        row[field] = have + [x for x in (more or []) if x and x not in have]
+    if repo:
+        have = [str(x) for x in (row.get("repos") or [])]
+        row["repos"] = have + ([repo] if repo not in have else [])
+    where[project] = row
+    return _write(home() / SUPERVISOR_KEYS_FILE, {**blob, "keys": keys, "projects": where})
+
+
+def supervisor_projects() -> dict[str, dict]:
+    """`{project: {remotes, names, repos}}` for every project setup stored a key for."""
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    where = blob.get("projects") if isinstance(blob.get("projects"), dict) else {}
+    return {p: r for p, r in where.items() if isinstance(r, dict)}
 
 
 def stored_supervisor_key(project: str) -> str:

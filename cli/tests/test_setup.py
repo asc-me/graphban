@@ -579,21 +579,15 @@ def test_setup_writes_grok_toml_mcp_servers_when_the_file_exists(
     assert "mcp_servers" in parsed
     assert "mcpServers" not in parsed
     gb = parsed["mcp_servers"]["graphban"]
-    assert gb["url"].endswith("/api/mcp")
-    assert gb["headers"]["X-API-Key"].startswith("gb_sk_")
     fleet = parsed["mcp_servers"]["gbfleet"]
-    assert fleet["command"] == "gbfleet"
-    assert "--project" in fleet["args"]
-    assert "--workspace" in fleet["args"]
-    ws = Path(fleet["args"][fleet["args"].index("--workspace") + 1])
-    assert ws == no_grok_config.parent / "gbfleet-wt" / repo.name, (
-        "Grok worktrees must sit next to Grok's config, not as a sibling of the repo "
-        "(GRPH-826)"
-    )
-    assert doctor_mod.SUPERVISOR_KEY_ENV in fleet["env"]
+    # GRPH-2686: one global, directory-resolved entry; no repository, project or key in it.
+    assert gb["command"] == "gban" and gb["args"] == ["mcp", "--server", URL]
+    assert fleet["command"] == "gban" and fleet["args"] == ["mcp", "--fleet", "--server", URL]
+    assert "env" not in gb and "env" not in fleet
+    assert "gb_sk_" not in text and str(repo) not in text
     assert parsed["ui"]["max_thoughts_width"] == 120
     claude = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
-    assert claude["graphban"]["headers"]["X-API-Key"] == gb["headers"]["X-API-Key"]
+    assert claude["graphban"]["headers"]["X-API-Key"].startswith("gb_sk_")
     assert "--workspace" not in claude["gbfleet"]["args"], (
         "Claude can write the sibling default; moving it would be fixing the wrong harness"
     )
@@ -621,7 +615,9 @@ def test_a_working_claude_key_is_copied_onto_a_grok_key_that_cannot_delegate(
     assert made.get("reused") is True
     assert server.minted == [], "the working Claude key is the one to write, not a third"
     grok = tomllib.loads(no_grok_config.read_text())
-    assert grok["mcp_servers"]["graphban"]["headers"]["X-API-Key"] == "gb_sk_good"
+    assert grok["mcp_servers"]["graphban"]["command"] == "gban"
+    assert "gb_sk_" not in no_grok_config.read_text()
+    assert config.stored_supervisor_key("core") == "gb_sk_good"
     assert "gbfleet" in grok["mcp_servers"]
 
 
@@ -662,17 +658,15 @@ def test_setup_writes_codex_http_headers_when_codex_and_its_file_exist(
     assert parsed["projects"]["/x"]["trust_level"] == "trusted"
     assert parsed["mcp_servers"]["node_repl"] == {"command": "node", "args": ["repl"]}
     gb = parsed["mcp_servers"]["graphban"]
-    assert set(gb) == {"url", "http_headers"}, gb
-    assert gb["url"] == URL + "/api/mcp"
-    assert gb["http_headers"]["X-API-Key"].startswith("gb_sk_")
+    assert gb == {"command": "gban", "args": ["mcp", "--server", URL]}, gb
     fleet = parsed["mcp_servers"]["gbfleet"]
-    assert fleet["command"] == "gbfleet" and "--workspace" not in fleet["args"]
-    assert fleet["env"][doctor_mod.SUPERVISOR_KEY_ENV] == gb["http_headers"]["X-API-Key"]
+    assert fleet["command"] == "gban" and "--workspace" not in fleet["args"]
+    assert "gb_sk_" not in text
     assert any(l["name"] == "written" and str(codex_config) in l["detail"] for l in lines)
     claude = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
-    assert claude["graphban"]["headers"]["X-API-Key"] == gb["http_headers"]["X-API-Key"]
-    # A second run reads the Codex key back and replaces our tables, never duplicates them.
-    server = Server(issued={gb["http_headers"]["X-API-Key"]})
+    key = claude["graphban"]["headers"]["X-API-Key"]
+    # A second run reuses the stored key and replaces our tables, never duplicates them.
+    server = Server(issued={key})
     _, code, made = _run(server, repo, home, wired=wired)
     assert code == 0 and made.get("reused") is True and server.minted == []
     assert codex_config.read_text().count("[mcp_servers.graphban]") == 1
@@ -773,7 +767,7 @@ def test_reuse_repairs_a_gbfleet_entry_missing_workspace(tmp_path, wired, no_gro
     assert server.minted == []
     assert config.stored_supervisor_key("core") == "gb_sk_ok"
     args = tomllib.loads(no_grok_config.read_text())["mcp_servers"]["gbfleet"]["args"]
-    assert "--workspace" in args
+    assert "--repo" not in args and "--project" not in args
 
 
 def test_an_unwritable_grok_workspace_is_not_a_pass(tmp_path, wired, no_grok_config, monkeypatch):
@@ -804,7 +798,7 @@ def test_args_arrays_are_not_mistaken_for_table_headers(tmp_path, wired, no_grok
     _run(Server(), repo, home, wired=wired)
     parsed = tomllib.loads(no_grok_config.read_text())
     assert parsed["mcp_servers"]["gbfleet"]["args"][0] == "mcp"
-    assert "--project" in parsed["mcp_servers"]["gbfleet"]["args"]
+    assert "--project" not in parsed["mcp_servers"]["gbfleet"]["args"]
 
 
 def test_every_route_setup_calls_is_documented(tmp_path, wired, monkeypatch):
@@ -2130,7 +2124,8 @@ def test_an_unscoped_key_that_can_write_is_minted_over_every_harness(
     new_key = fresh["graphban"]["headers"]["X-API-Key"]
     assert new_key != "gb_sk_global" and new_key.startswith("gb_sk_")
     grok = tomllib.loads(no_grok_config.read_text())
-    assert grok["mcp_servers"]["graphban"]["headers"]["X-API-Key"] == new_key
+    assert grok["mcp_servers"]["graphban"]["command"] == "gban"
+    assert config.stored_supervisor_key("core") == new_key
     assert fresh["gbfleet"]["env"][doctor_mod.SUPERVISOR_KEY_ENV] == new_key
     assert config.stored_supervisor_key("core") == new_key
 
@@ -2215,9 +2210,9 @@ def test_user_scope_backs_up_an_entry_pointing_elsewhere_and_names_both(
     assert saved.read_text() == before, "the backup is not the file that was replaced"
     assert config.is_private(saved), "the backup holds a key; owner-only"
     now = tomllib.loads(no_grok_config.read_text())
-    assert str(repo) in now["mcp_servers"]["gbfleet"]["args"]
+    assert str(repo) not in now["mcp_servers"]["gbfleet"]["args"]
     [named] = [l for l in lines if l["name"] == "replaced"]
-    for part in (str(main), "agentledger", str(repo), "core", str(saved)):
+    for part in (str(main), "agentledger", str(saved)):
         assert part in named["detail"], (part, named["detail"])
 
 
@@ -2241,17 +2236,49 @@ def test_user_scope_backs_up_an_entry_whose_repo_path_has_a_backslash(
     assert str(main) in named["detail"], named["detail"]
 
 
-def test_user_scope_rewriting_the_same_target_makes_no_backup(
+def test_a_legacy_entry_is_rewritten_to_the_directory_form_and_the_old_one_recorded(
         tmp_path, wired, no_grok_config):
+    """GRPH-2686: an install whose Grok entry still carries --repo/--project is rewritten by
+    the next setup, and the old entry is saved, even when it pointed at this repository."""
     repo, home = tmp_path / "repo", tmp_path / ".claude.json"
     repo.mkdir()
-    _grok_pointing_at(no_grok_config, str(repo), "core")
+    before = _grok_pointing_at(no_grok_config, str(repo), "core")
 
     lines, code, _ = _run(Server(), repo, home, scope="user", wired=wired)
 
     assert code == 0, lines
-    assert not list(no_grok_config.parent.glob("config.toml.bak-*"))
+    [saved] = list(no_grok_config.parent.glob("config.toml.bak-*"))
+    assert saved.read_text() == before
+    assert [l for l in lines if l["name"] == "replaced"]
+    args = tomllib.loads(no_grok_config.read_text())["mcp_servers"]["gbfleet"]["args"]
+    assert "--repo" not in args and "--project" not in args
+
+
+def test_setup_in_a_second_repository_leaves_the_global_files_unchanged(
+        tmp_path, wired, no_grok_config, codex_config):
+    """GRPH-2686. Two repositories, two projects, one `graphban` and one `gbfleet` entry in
+    each global file, neither naming a repository or a project, and no 'replaced' line."""
+    a, b, home = tmp_path / "a", tmp_path / "b", tmp_path / ".claude.json"
+    a.mkdir()
+    b.mkdir()
+    no_grok_config.write_text("[ui]\nx = 1\n")
+    codex_config.write_text("[ui]\nx = 1\n")
+    server = wired(Server(writable=("core", "other"), scope_for={"gb_sk_new2": "other"}))
+    setup_mod.run(server, URL, "core", a, scope="user", install=False, home=home)
+    first = (no_grok_config.read_text(), codex_config.read_text())
+
+    lines, code, _ = (lambda r: r)(setup_mod.run(
+        server, URL, "other", b, scope="user", install=False, home=home))
+
+    assert code == 0, lines
+    assert (no_grok_config.read_text(), codex_config.read_text()) == first
     assert not [l for l in lines if l["name"] == "replaced"]
+    for text in first:
+        assert text.count("[mcp_servers.graphban]") == 1
+        assert text.count("[mcp_servers.gbfleet]") == 1
+        assert str(a) not in text and "core" not in text and "gb_sk_" not in text
+    assert config.stored_supervisor_key("core") and config.stored_supervisor_key("other")
+    assert config.stored_supervisor_key("core") != config.stored_supervisor_key("other")
 
 
 def test_inside_an_adopt_setup_makes_no_bak_and_records_the_replaced_entry(
