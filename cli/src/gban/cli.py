@@ -1102,8 +1102,9 @@ def _terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _adopt_ask(args, question: str) -> bool:
-    """One [y/N] question on stderr; --yes answers it. Anything but y/yes is no."""
+def _adopt_ask(args, question: str, default: bool = False) -> bool:
+    """One [y/N] question on stderr; --yes answers it. Anything but y/yes is no — and an empty
+    answer is `default` ([Y/n] questions pass True)."""
     if getattr(args, "yes", False):
         print(f"{PROG}: {question}yes (--yes)", file=sys.stderr)
         return True
@@ -1113,7 +1114,41 @@ def _adopt_ask(args, question: str) -> bool:
     except (EOFError, KeyboardInterrupt):
         print(file=sys.stderr)
         return False
-    return answer.strip().lower() in ("y", "yes")
+    answer = answer.strip().lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
+def _adopt_port_refusal(reason: str) -> str:
+    """A port refusal as `gban adopt` prints it: `gban adopt` has no port flags, so it names
+    the `gban server install` that has them, then the adopt again (GRPH-2693)."""
+    return (f"{PROG}: {reason} Free it, or run `{PROG} server install --web-port <port> "
+            f"--api-port <port> --https-port <port>` and then `{PROG} adopt` again.")
+
+
+def _adopt_choose_ports(args, opts) -> str | None:
+    """Move each default port something else holds to the next free one, asking once per port
+    ([Y/n]; --yes takes the offer). Returns None when the ports are settled, else the refusal
+    to print. A re-run whose env file already names its ports keeps them: the install checks
+    those itself."""
+    if server_mod.will_read_ports_from_env():
+        return None
+    keys = {label: key for label, key, _flag in server_mod.PORT_ROLES}
+    ports = {key: getattr(opts, key) for key in keys.values()}
+    for label, port, _flag, holder in server_mod.taken_ports(
+            opts.web_port, opts.api_port, opts.lan, opts.https_port):
+        held = (f"Port taken: the {label} port {port} is held by "
+                f"{holder or 'another program'}.")
+        offer = server_mod.free_port(port, opts.lan, avoid=set(ports.values()))
+        if offer is None:
+            return _adopt_port_refusal(f"{held} No free port was found near it.")
+        if not _adopt_ask(args, f"Port {port} is held by {holder or 'another program'}. "
+                          f"Use {offer} instead for the {label} port? [Y/n] ", default=True):
+            return _adopt_port_refusal(held)
+        ports[keys[label]] = offer
+        setattr(opts, keys[label], offer)
+    return None
 
 
 def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
@@ -1142,8 +1177,17 @@ def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
     stopped = (f"{PROG}: adopt stopped: the server install did not finish, and the adopt wrote "
                f"nothing. Run `{PROG} adopt` again: the install resumes at its unfinished step")
     try:
+        refused = _adopt_choose_ports(args, opts)
+        if refused:
+            print(f"{refused}\n{stopped}", file=sys.stderr)
+            return None, 2
         # P110's own install, prompts and waits included; it hands nothing back to adopt.
         res = server_mod.install(opts, say=say, hand_off=False)
+    except server_mod.PortTaken as exc:
+        reason = (f"Port taken: the {exc.label} port {exc.port} is held by "
+                  f"{exc.holder or 'another program'}.")
+        print(f"{_adopt_port_refusal(reason)}\n{stopped}", file=sys.stderr)
+        return None, exc.code or 1
     except server_mod.Stop as exc:
         print(f"{PROG}: {exc}\n{stopped}", file=sys.stderr)
         return None, exc.code or 1
