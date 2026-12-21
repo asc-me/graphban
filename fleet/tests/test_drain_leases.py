@@ -11,7 +11,9 @@ host half:
 - every cycle the host declares its capacity, adapters and seats, and keeps only the leases its
   live seats build;
 - a lapsed lease with a branch is taken only when that branch did not move; when it moved the
-  cluster is held for a person; an unread remote takes nothing.
+  cluster is held for a person; an unread remote takes nothing;
+- GRPH-2677: a move whose PR is merged with an identical tree already landed and is taken, an
+  unread landing still holds, and the hold ask names the moved branch so only its owner is held.
 """
 from __future__ import annotations
 
@@ -167,6 +169,86 @@ def test_moved_reads_the_remote_against_the_last_reported_head():
     leases.tip = lambda branch: (True, "a" * 40)
     assert leases.moved("gb/x", "a" * 40) is False
     assert leases.moved("gb/x", None) is True  # present, nothing to compare: a person looks
+
+
+# ---- GRPH-2677: a move whose work already landed is not a hold ----------------------------------
+
+def test_a_moved_branch_whose_pr_merged_with_an_identical_tree_is_taken_over():
+    """Acceptance, host half: the lease lapsed, the branch moved, but its PR is merged and the
+    head's tree is the merge commit's — nothing is held for a person; the cluster is taken.
+
+    Sabotage: drop the `landed` consult in `acquire` and this hold fires on a landed branch."""
+    server = _Server([LAPSED, {"granted": True}])
+    leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+    leases.landed_probe = lambda branch, head: True
+    assert leases.acquire("GRPH-1", ["GRPH-1"]) is True
+    assert server.asks[1]["takeover"] is True
+    assert not any(a.get("hold") for a in server.asks), "held a branch whose work already landed"
+    assert leases.held == {"GRPH-1": ["GRPH-1"]}
+
+
+def test_a_moved_branch_whose_landing_cannot_be_read_still_holds():
+    """An unread landing is not a landed one: no probe, a probe that answers None, and a probe
+    that raises all keep the hold — the fail-closed side of the check."""
+    for probe in (None, lambda branch, head: None, lambda branch, head: 1 / 0):
+        server = _Server([LAPSED, {"held": True, "blocked": ["GRPH-1"]}])
+        leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+        leases.landed_probe = probe
+        assert leases.acquire("GRPH-1", ["GRPH-1"]) is False
+        assert server.asks[1]["hold"] is True
+        assert leases.held == {}
+
+
+def test_a_moved_branch_with_unique_work_holds_only_its_owner():
+    """Acceptance, host half of the ownership rule: two lapsed branches in one cluster, only
+    one moved. The hold ask names THAT branch, so the server can hold its owner alone; the
+    unmoved branch's item is not named by the hold.
+
+    Sabotage: send the hold without `branch` (or with the unmoved branch's name) and the
+    server cannot tell the owner from the rest of the cluster."""
+    lapsed = {"granted": False, "held_by": [], "lapsed": [
+        {"item": "GRPH-1", "host": "box-b", "branch": "gb/wave-9", "head": "a" * 40,
+         "lapsed_at": "2026-12-11T12:02:30+00:00"},
+        {"item": "GRPH-2", "host": "box-b", "branch": "gb/wave-8", "head": "c" * 40,
+         "lapsed_at": "2026-12-11T12:02:30+00:00"}]}
+    server = _Server([lapsed, {"held": True, "blocked": ["GRPH-1"]}])
+    tips = {"gb/wave-9": (True, "b" * 40),   # moved past the reported head
+            "gb/wave-8": (True, "c" * 40)}   # unmoved
+    leases = _leases(server, tip=lambda branch: tips[branch])
+    assert leases.acquire("GRPH-1", ["GRPH-1", "GRPH-2"]) is False
+    hold = server.asks[1]
+    assert hold["hold"] is True and hold["branch"] == "gb/wave-9"
+    assert "gb/wave-9 moved after its cluster lease lapsed" in hold["reason"]
+    assert "gb/wave-8" not in hold["reason"]
+    assert not any(a.get("takeover") for a in server.asks)
+    assert leases.held == {}
+
+
+def test_landed_reads_the_probe_and_nothing_else():
+    leases = _leases(_Server([]))
+    assert leases.landed("gb/x", "a" * 40) is None  # no probe: unread, not landed
+    asked: list[tuple] = []
+    leases.landed_probe = lambda branch, head: asked.append((branch, head)) or False
+    assert leases.landed("gb/x", "a" * 40) is False
+    assert asked == [("gb/x", "a" * 40)]
+    leases.landed_probe = lambda branch, head: "yes"  # not a verdict: unread
+    assert leases.landed("gb/x", None) is None
+
+
+def test_until_wires_the_landed_probe(git_repo, tmp_path, scripts, state, monkeypatch):
+    """The call, not only the callee: a `--drain` run hands `merged_landed(repo)` to
+    DrainLeases. Sabotage: drop the `landed=` argument in `until` and this reads None."""
+    seen: dict = {}
+    real = heartbeat.DrainLeases
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(heartbeat, "DrainLeases", spy)
+    board = Board(Ledger([_scope(P1)]), {"GRPH-1": {"prd_id": P1}})
+    _go(git_repo, tmp_path, scripts, state, board)
+    assert callable(seen.get("landed")), "until seated leases without the landed probe"
 
 
 class _Child:

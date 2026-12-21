@@ -364,8 +364,10 @@ the hosts change.
 A host that stops renewing lapses after the presence timeout (150s), or the drain's
 `lease_seconds`. Another
 host then takes its work, after checking that the dead host's branch did not move past the last
-commit it reported; when it moved, the cluster's open items are blocked "held for a person"
-rather than built twice, and an unreadable remote takes nothing.
+commit it reported; when it moved with work that has not landed, the open items that own that
+branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
+merged with a tree identical to the merge commit's already landed, and is taken. An unreadable
+remote takes nothing.
 
 Every host has an id drawn once from the operating system's random source, at least 64 bits,
 saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two
