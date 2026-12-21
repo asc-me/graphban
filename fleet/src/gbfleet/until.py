@@ -2279,7 +2279,7 @@ def _loop(
         try:
             need = _wanted_workers(planner, supervisor, live_n=len(live),
                                    max_workers=limits.max_workers, prd=prd, line=line,
-                                   **_drain_args(live))
+                                   wave=wave, **_drain_args(live))
         except (ServerUnreachable, ToolFailed) as exc:
             # D-i: no new spawns while unreachable. Live children run to their lease.
             # GRPH-1813: with nobody live this is not the spawn cap. A fleet_status
@@ -2322,7 +2322,7 @@ def _loop(
             try:
                 need = _wanted_workers(planner, supervisor, live_n=len(live),
                                        max_workers=limits.max_workers, prd=prd, line=line,
-                                       **_drain_args(live))
+                                       wave=wave, **_drain_args(live))
             except ServerUnreachable as exc:
                 wd.retry("wanted_workers(recheck)", exc)
                 sleep(poll)

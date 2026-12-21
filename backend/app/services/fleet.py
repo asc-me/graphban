@@ -1304,7 +1304,9 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # GRPH-850: release items held by offline agents BEFORE building the roster, so the
     # supervisor sees the freed rows on the same tick it detects the absence. Idempotent —
     # a second call on the same tick finds nothing to release.
-    requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    # GRPH-2675: the released ids ride back on the roster so a drain's pass summary can
+    # count claims the sweep cleared instead of reading them as ordinary churn.
+    requeued = requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
     # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
     # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
     # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on
@@ -1355,6 +1357,10 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         "heartbeat_interval_seconds": heartbeat_interval_seconds(lease_seconds),
         **fleet_profiles.attach(db, {}, user_id=caller_user_id, project_id=project_id),
         **matrix,
+        # GRPH-2675: item ids whose claim the offline sweep cleared on THIS call. Always
+        # present: empty means nothing was released, not that nobody looked. A drain counts
+        # these per pass so a planner sees a live holder's claim being cleared.
+        "requeued": requeued,
         # GRPH-950: unstarted work that a blocker keeps out of every claim path — above all
         # the dependents `gbfleet until` holds while their dependency's PR is unmerged
         # ("waiting on #397 to merge"). The roster showed who is working; it could not show
@@ -5861,6 +5867,12 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
     on the same tick as an unbound agent that went quiet. A correct predicate that this
     function stopped calling would still leave the row stuck: the supervisor does not call
     `sweep_offline` itself.
+
+    GRPH-2675: presence is not death. A holder inside its live lease (`claimed_at` +
+    `lease_seconds`) is spared even when the roster calls it offline — it may be a live
+    builder gone quiet. Only a revoked credential releases inside the lease. Each release
+    records an event naming the item, the holder and this path, and `fleet_status` returns
+    the released ids so a drain can count them.
     """
     from app.models import ApiKey
 
@@ -5886,15 +5898,47 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
     if not offline_ids:
         return []
 
+    # GRPH-2675. A revoked credential is a deliberate kill; a presence lapse is not. Only the
+    # second gets the lease grace below — a revoked holder is released even inside its lease.
+    revoked_ids = {a.id for a in agents if a.api_key_id and a.api_key_id in dead_keys}
+
     released: list[str] = []
     for it in db.scalars(select(Item).where(Item.claimed_by.in_(offline_ids))).all():
+        holder = it.claimed_by
+        # GRPH-2675. Presence lapses at lease//4, a quarter of the lease. A holder that
+        # registered and is inside its lease — `claimed_at`, stamped at claim/registration
+        # and re-stamped by every heartbeat and lease post — may be alive but quiet: a long
+        # tool call, or a supervisor idle in a cycle hold that stops posting keep-alives.
+        # Releasing on presence alone wiped live builders (GRPH-2671). The live lease is the
+        # grace window; the sweep waits for it to lapse before clearing the claim.
+        if holder not in revoked_ids:
+            claimed = _aware(it.claimed_at)
+            if claimed is not None and now - claimed < timedelta(seconds=lease_seconds):
+                continue
         # GRPH-2637. This loop only sees holders the roster calls offline. A live
         # builder waiting on CI is not here, and `_is_claimable` keeps their item.
         # An offline holder is released even while that wait is open: a dead builder
         # whose CI never reports must not pin the item past the lease.
-        if items_svc.release_item(db, it.id, it.claimed_by):
+        if items_svc.release_item(db, it.id, holder):
             released.append(it.id)
+            _record_requeue_event(db, it, holder)
     return released
+
+
+def _record_requeue_event(db: Session, item: Item, holder: str) -> None:
+    """GRPH-2675: a sweep release that clears a holder's claim is an event, not silence.
+
+    Names the item, the holder and the path, so a planner can see that a claim was cleared
+    by the offline sweep — the holder may have been a live builder gone quiet — instead of
+    reading ordinary `in_progress`/`next` churn. Best-effort, like every audit write.
+    """
+    from app.services import events as events_svc
+
+    events_svc.record(
+        db, actor_type="system", surface="fleet", action="claim_requeued_offline",
+        target_type="item", target_id=item.id, project_id=item.project_id,
+        meta={"holder": holder, "path": "requeue_offline_items"},
+    )
 
 
 def active_reservations(db: Session, project_id: str | None = None, *,

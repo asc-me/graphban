@@ -371,11 +371,11 @@ def test_a_five_minute_tool_call_keeps_the_claim_and_writes_no_released(db):
         assert attempt.outcome is None
 
 
-def test_a_dead_child_requeues_within_one_presence_ttl(db):
+def test_a_dead_child_requeues_when_presence_and_lease_lapse(db):
     """Posts have stopped. Exactly one TTL is still present (`>` , not `>=`). One
-    second inside that bound, `requeue_offline_items` leaves the item; two seconds
-    past it, the item is `next` and the attempt is `released`. `claimed_at` is still
-    well inside the item lease, so this is the presence clock.
+    second inside that bound, `requeue_offline_items` leaves the item. Past the TTL the
+    holder is offline, but GRPH-2675 spares a live lease — so the item is only `next`
+    once the lease has lapsed too. With both clocks aged the attempt is `released`.
 
     Sabotage: stop the proxy posts — do not call `_record_lease` again after the
     stamp ages past the TTL. This test is that stop. Raising the TTL would keep the
@@ -417,6 +417,19 @@ def test_a_dead_child_requeues_within_one_presence_ttl(db):
     lease_age = (datetime.now(timezone.utc) - fleet_svc._aware(item.claimed_at)).total_seconds()
     assert lease_age < 30
     assert lease_age < DEFAULT_LEASE_SECONDS
+    # GRPH-2675: offline presence alone no longer clears a live lease. The holder is offline
+    # but the lease is young, so the claim survives — this is the grace, not the lease timeout.
+    held = fleet_svc.requeue_offline_items(db, project_id="core")
+    assert item.id not in held
+    db.refresh(item)
+    db.refresh(attempt)
+    assert item.status == "in_progress" and item.claimed_by == who
+    assert attempt.outcome is None
+
+    # The posts stopped for good: the lease lapses too, and now the sweep clears the claim.
+    item.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=DEFAULT_LEASE_SECONDS + 2)
+    db.flush()
+    db.refresh(item)
     released = fleet_svc.requeue_offline_items(db, project_id="core")
     assert item.id in released
     db.refresh(item)
