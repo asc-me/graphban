@@ -147,7 +147,15 @@ describe("tabs", () => {
     let release: (rows: ApiKey[]) => void = () => {};
     listKeys.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
     view();
-    const tab = await screen.findByRole("tab", { name: "Keys" });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Keys" }));
+    // The project list resolves on its own. Wait for its heading so this
+    // assertion is about the key list still pending. The tab exists while
+    // project context is loading, and projectsLoading hides the badge then,
+    // so an earlier assertion passed with the keys-pending guard removed.
+    expect(await screen.findByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading keys" })).toBeInTheDocument();
+    const tab = screen.getByRole("tab", { name: /Keys/ });
     expect(tab.textContent ?? "").not.toMatch(/\d/);
     expect(screen.queryByTestId("keys-count")).toBeNull();
     release([key({ id: "a", name: "live" })]);
