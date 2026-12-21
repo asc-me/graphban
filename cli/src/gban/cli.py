@@ -988,6 +988,8 @@ def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = ""):
     try:
         project, how = setup_mod.resolve_project(client, repo, asked, stored)
         target = {"action": "use", "id": project, "how": how}
+        if how == "named":
+            target = _adopt_add_repo_target(client, repo, project) or target
     except setup_mod.NoProject as exc:
         # Nothing here matches: the adopt makes the project, named after the directory, with
         # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
@@ -1003,8 +1005,45 @@ def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = ""):
             target = {"action": "unarchive", "id": project, "how": how}
         else:
             create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+            # The other answer (GRPH-2689): an existing project this repository could join
+            # instead. Readable ones; the server refuses one you cannot write when `--apply`
+            # patches it. Only said when there is one to say.
+            joinable = _readable_ids(client)
+            if joinable:
+                create["could_join"] = joinable
             project, how, target = "", "will be created", create
     return project, how, create, target
+
+
+def _readable_ids(client) -> list[str]:
+    try:
+        rows = client.call("GET", "/api/projects")
+    except (Unreachable, Refused, NoSession):
+        return []
+    return sorted(str(r.get("id")) for r in (rows if isinstance(rows, list) else [])
+                  if isinstance(r, dict) and r.get("id"))
+
+
+def _adopt_add_repo_target(client, repo: Path, project: str) -> dict | None:
+    """`--project P` in a checkout NO project lists by remote: "add to project P" (GRPH-2689).
+
+    None — plain "use" — when the checkout has no remote (nothing to add), when P already
+    lists it, or when another project does (adding it to P too would make the remote resolve
+    to two projects, which every resolver refuses). The plan names the repository; `--apply`
+    appends it; `--undo` removes it again."""
+    remotes = setup_mod.git_remotes(repo)
+    if not remotes:
+        return None
+    try:
+        rows = client.call("GET", "/api/projects")
+    except (Unreachable, Refused, NoSession):
+        return None
+    rows = [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+    if any(setup_mod._remote_hit(r, remotes) for r in rows):
+        return None
+    if not any(str(r.get("id") or "") == project for r in rows):
+        return None
+    return {"action": "add_repo", "id": project, "how": "named", "repo_url": remotes[0]}
 
 
 def _adopt_pack(client):
@@ -1037,6 +1076,13 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
                 # Before the credential step: the key is minted in the project made here.
                 step = adopt_mod.PROJECT_STEP
                 project = setup_mod.create_project(client, create["name"], create["repo_url"])
+                done.append(step)
+                step = "gitignore"
+            elif target.get("action") == "add_repo":
+                # Joined, not made (GRPH-2689): the repository goes on the project's list
+                # before the credential step, which reuses that project's key.
+                step = adopt_mod.PROJECT_STEP
+                setup_mod.add_repo(client, project, target["repo_url"])
                 done.append(step)
                 step = "gitignore"
             elif target.get("action") == "unarchive":
@@ -1155,14 +1201,17 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
     if not args.no_report:
         lines += machine_mod.send(url, project, lines)
     unarchived = target.get("action") == "unarchive"
+    joined = target.get("repo_url") if target.get("action") == "add_repo" else None
     human = [f"{PROG}: server {url}",
              f"     project: {project} — {'created by this adopt' if create else how}"
-             + (" — unarchived by this adopt, same id and tag" if unarchived else ""),
+             + (" — unarchived by this adopt, same id and tag" if unarchived else "")
+             + (f" — repository {joined} added to it by this adopt" if joined else ""),
              doctor_mod.render(lines)]
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     return code, {"lines": lines, "ok": code == 0, "applied": True, "project": project,
                   "project_created": bool(create), "project_unarchived": unarchived,
+                  "repo_added": joined,
                   "server": url, "project_how": "created by this adopt" if create else how,
                   "manifest": str(manifest.path), "done": done,
                   "import_run": (run or {}).get("id"), "rules": trial, **made}, "\n".join(human)
@@ -1405,6 +1454,15 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
                  + " — will be created: no project here matches this directory; a name taken by a project "
                  "you cannot read stops the apply (name one with --project). "
                  f"`{PROG} adopt --undo` asks on a terminal whether to archive it (default no)"]
+        if target.get("could_join"):
+            human.append(f"     or add this repository to an existing project instead: "
+                         f"`{PROG} adopt --project <id>` ({', '.join(target['could_join'])})")
+    elif target.get("action") == "add_repo":
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     server: {url}",
+                 f"     project: add to project {project} — named; no project lists "
+                 f"{target['repo_url']}, so `--apply` appends it to {project}'s repositories "
+                 f"(no new project, no new key); `{PROG} adopt --undo` removes it again"]
     elif target.get("action") == "unarchive":
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
                  f"     server: {url}",
@@ -1653,8 +1711,11 @@ def cmd_adopt_undo(args, repo: Path) -> int:
 
     # The project is archived inside the undo, before the manifest folder goes: the folder is
     # removed last, only when every step — this one too — succeeded (GRPH-2418).
+    def unlink(pid, repo_url):
+        setup_mod.remove_repo(client, pid, repo_url)
+
     result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
-                            archive=archive_project if archive else None)
+                            archive=archive_project if archive else None, unlink=unlink)
     result["project"] = {"id": project or None, "server": url, "created": created,
                          "archived": result.pop("project_archived")}
     ok = not result["failed"]
@@ -1671,6 +1732,9 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     cred = result["credential"] or {}
     if cred.get("revoked"):
         human.append(f"     credential {cred['id']} revoked")
+    if result.get("repo_removed"):
+        human.append(f"     repository {result['repo_removed']['repo_url']} removed from "
+                     f"project {result['repo_removed']['project']}")
     for left in result["left"]:
         what = left.get("path") or left.get("entry")
         human.append(f"     LEFT {what}: written {left.get('sha256_written')}, now "
