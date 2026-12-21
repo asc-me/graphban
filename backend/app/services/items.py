@@ -501,6 +501,45 @@ def default_maintenance_line(db: Session, *, kind: str | None, explicit_kind: bo
     return line.id, True
 
 
+def normalize_item_repo(raw: str | None) -> str | None:
+    """The repository an item names, in `Project.repo_url`'s spelling (GRPH-2690).
+
+    None or blank is "the project's first repository" and stores NULL. Anything else must
+    look like `host/owner/name`; a malformed value raises ValueError naming it.
+    """
+    from app.services.projects import normalize_repo_url
+
+    return normalize_repo_url(raw)
+
+
+def item_repo(db: Session, item: Item) -> str | None:
+    """The repository `item` builds in: its own, else its project's first (GRPH-2690).
+
+    None when neither says: the item names none and the project never set `repo_url`.
+    That is "unknown", not "no repository" — `builds_in` lets every drain take it.
+    """
+    if item.repo:
+        return item.repo
+    from app.models import Project
+
+    project = db.get(Project, item.project_id)
+    return (project.repo_url or None) if project is not None else None
+
+
+def builds_in(db: Session, item: Item, repo: str | None) -> bool:
+    """Is `item` for the repository `repo`? The rule a drain pinned to `repo` claims by.
+
+    No `repo` (an unpinned drain) takes every item, as before GRPH-2690. An item whose
+    repository cannot be told (`item_repo` is None) is taken too: "cannot tell" must not
+    strand work that only one repository ever existed for.
+    """
+    if not repo:
+        return True
+    want = normalize_item_repo(repo)
+    have = item_repo(db, item)
+    return have is None or have == want
+
+
 def create_item(
     db: Session,
     *,
@@ -531,8 +570,11 @@ def create_item(
     waiting_item_id: str | None = None,
     actor_role: str | None = None,
     submitted_by: str | None = None,
+    repo: str | None = None,
 ) -> Item:
     """Create a tracked item.
+
+    `repo` is the repository it builds in (GRPH-2690); None or blank is the project's first.
 
     `kind` unset (None) takes `_default_kind(tags)`; an explicit `""` records "not recorded".
 
@@ -637,6 +679,7 @@ def create_item(
         fidelity=fidelity,
         kind=kind,
         severity=severity,
+        repo=normalize_item_repo(repo),
         filed_from_project_id=home if through_link is not None else None,
         filed_by_agent_id=(through_link or {}).get("agent_id") if through_link else None,
         filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
@@ -3300,6 +3343,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # alone — a metric that rises when you work is one people learn to ignore.
         if fields["prd_id"] != item.prd_id:
             item.prd_linked_at = utcnow()
+    if fields.get("repo") is not None:
+        # GRPH-2690. Blank clears it: the item builds in its project's first repository again.
+        item.repo = normalize_item_repo(fields["repo"])
     for key in ("title", "description", "status", "tags", "effort", "blocker", "pr", "date",
                 "head_commit",
                 "github_url", "assignee", "prd_id", "prd_section", "fidelity", "kind",
@@ -3979,6 +4025,10 @@ def item_dict(item: Item) -> dict:
         # `"reach": "repo"` on every row would spend the manifest's remaining headroom saying
         # "ordinary" a thousand times.
         out["reach"] = item.reach
+    if item.repo:
+        # GRPH-2690. Present only when set, like `reach`: NULL builds in the project's
+        # first repository, and saying so on every row would spend the manifest headroom.
+        out["repo"] = item.repo
     out.update(bounce_fields(item))
     # In-flight invalidation (GRPH-242/312). Present only when this item's PRD rebaselined
     # after work on it started — so it costs nothing on the overwhelming majority of reads

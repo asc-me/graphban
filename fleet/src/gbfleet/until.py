@@ -77,7 +77,7 @@ from .supervisor import (
 from .until_record import (
     _OPEN_STATUSES, _CONFIG_CODES, ConfigError, read_drain, DrainView, SCOPE_CHECK_SECONDS,
     ScopeWatch, _scope_notice, drain_scope_pass, _drain_capacity, ensure_scope_record,
-    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, foreign_record,
+    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, foreign_record, record_repo,
     _SERVICE_NAME_ENV,
     _SERVICE_EVERY_ENV, service_drain, _merge_pending, _prd_open_items, PERSON_WAIT_TAGS,
     _missing_for_build,
@@ -143,7 +143,8 @@ from .until_delegate import (
     _bench_wait_reason, BENCH_READ_SECONDS, _BenchWait, _BENCH_REFUSALS_LOGGED,
     _bench_request_tick, _spawn_one, _contention, _sharing, _free_and_blocked, _holders_key,
     _waiting, _review_hold_clause, _soft_key, _overlapping, _merged_on, _held_files, _joined,
-    plan, _outside_repo_rows, _dependency_holds, _scope, _clusters, _CLUSTER_STATUSES, _line_keys,
+    plan, _outside_repo_rows, _dependency_holds, _scope, _clusters, set_wave_repo,
+    _CLUSTER_STATUSES, _line_keys,
     _seat_scope, _delegate_scope, _seed_ready, _ready_rank, NEXT_BEFORE_BACKLOG, _hold, _lift,
     _release_delegated, _adopt_holds, _resume_holds, _rework_line, _keep_for_rework,
     _recheck_holds, _touchpoints_of, _outside, _UNREAD, _base_tree, _touchpoint_present,
@@ -487,6 +488,8 @@ def run(
         raise ConfigError("until needs a planner client, not the supervisor allowlist")
 
     repo, workspace = _rooted(repo, workspace)
+    # GRPH-2690. Never a previous run's repository: set again below once the record is read.
+    set_wave_repo("")
     pool = list(seats or [])
     minted = 0
     wave = Wave()
@@ -617,6 +620,12 @@ def run(
             # GRPH-2400. A drain already at its shared cap starts nothing: said here, before
             # the lock, the base and the first mint, with which scope used what.
             _spend_cap_reached(view)
+        # GRPH-2690. The repository the run's drain record is pinned to: the divvy asks for
+        # its items only. A `--drain` (or joined) run has the record in hand; a `--prd` /
+        # `--line` run reads the record holding its scope. "" filters nothing.
+        set_wave_repo(view.repo if view is not None
+                      else record_repo(planner, scope=prd or line)
+                      if (prd or line) else "")
         # GRPH-1012. Resolved ONCE for the wave, before anything is cut from it or
         # published against it: the operator's `--base`, else the project's MEASURED
         # gitops base, else the remote's default ref — fetched, and never this checkout's
