@@ -120,9 +120,10 @@ def wired(monkeypatch):
     return _wire
 
 
-def _run(server, repo, home, scope="user", wired=None, install=False):
+def _run(server, repo, home, scope="user", wired=None, install=False, tiers=None):
     wired(server)
-    return setup_mod.run(server, URL, "core", repo, scope=scope, install=install, home=home)
+    return setup_mod.run(server, URL, "core", repo, scope=scope, install=install, home=home,
+                         tiers=tiers)
 
 
 # ---- the happy path ---------------------------------------------------------------------------
@@ -169,6 +170,90 @@ def test_the_credential_is_minted_with_no_expiry_and_the_fleet_tier(tmp_path, wi
     assert "fleet" in body["tool_tiers"]
     assert body["project_id"] == "core"
     assert body["origin"] == "gban_setup"
+
+
+def test_setup_tier_mints_fleet_prd_and_each_named_tier_and_writes_it(tmp_path, wired):
+    """`gban setup --tier misc --tier codegraph` grants those on top of fleet and prd,
+    and the key in the harness file is the one that mint returned."""
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    server = Server()
+    lines, code, _ = _run(server, repo, home, wired=wired, tiers=["misc", "codegraph"])
+
+    assert code == 0, lines
+    assert server.minted[0]["tool_tiers"] == ["fleet", "prd", "misc", "codegraph"]
+    servers = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    assert servers["graphban"]["headers"]["X-API-Key"] == "gb_sk_new1"
+    assert servers["gbfleet"]["env"][doctor_mod.SUPERVISOR_KEY_ENV] == "gb_sk_new1"
+
+
+def test_a_repeated_tier_is_granted_once(tmp_path, wired):
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    server = Server()
+    _run(server, repo, home, wired=wired, tiers=["misc", "fleet", "misc"])
+
+    assert server.minted[0]["tool_tiers"] == ["fleet", "prd", "misc"]
+
+
+def test_an_unknown_tier_is_refused_before_any_mint(tmp_path, wired):
+    """The name is rejected here. Waiting for the server's 422 would be the mint the
+    refusal exists to avoid, and the message has to name the tiers that are valid."""
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    server = Server()
+    lines, code, _ = _run(server, repo, home, wired=wired, tiers=["nope", "misc"])
+
+    assert code == 1
+    assert server.minted == [], "minted after refusing the tier"
+    assert not home.exists(), "wrote a config for a key it refused to mint"
+    detail = next(l["detail"] for l in lines if l["name"] == "tier")
+    assert "nope" in detail
+    for name in setup_mod.KNOWN_TIERS:
+        assert name in detail
+
+
+def test_a_working_key_that_lacks_a_named_tier_is_replaced(tmp_path, wired):
+    """The key can delegate. It still lacks `misc`, and tiers are fixed at mint, so
+    setup says which tier and writes a new key rather than reporting the old one as fine."""
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {
+        "mcpServers": {"graphban": {"headers": {"X-API-Key": "gb_sk_have"}},
+                       "gbfleet": {"command": "gbfleet", "args": [], "env": {
+                           doctor_mod.SUPERVISOR_KEY_ENV: "gb_sk_have"}}}}}}))
+    server = Server(issued={"gb_sk_have"}, missing_for={"gb_sk_have": ["misc", "codegraph"]})
+
+    lines, code, made = _run(server, repo, home, wired=wired, tiers=["misc"])
+
+    assert code == 0, lines
+    assert made.get("reused") is not True
+    assert len(server.minted) == 1
+    assert server.minted[0]["tool_tiers"] == ["fleet", "prd", "misc"]
+    said = next(l["detail"] for l in lines if l["name"] == "credential"
+                and "lacks" in l["detail"])
+    assert "misc" in said
+    assert "fixed at mint" in said
+    written = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    assert written["graphban"]["headers"]["X-API-Key"] == "gb_sk_new1"
+    assert written["graphban"]["headers"]["X-API-Key"] != "gb_sk_have"
+
+
+def test_a_working_key_that_already_holds_the_named_tier_is_reused(tmp_path, wired):
+    """The control for the replacement. `--tier` is not a reason to mint when the
+    configured key already has that tier."""
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {
+        "mcpServers": {"graphban": {"headers": {"X-API-Key": "gb_sk_have"}}}}}}))
+    server = Server(issued={"gb_sk_have"})
+
+    lines, code, made = _run(server, repo, home, wired=wired, tiers=["misc"])
+
+    assert code == 0, lines
+    assert server.minted == []
+    assert made.get("reused") is True
+    assert any("already configured" in l["detail"] for l in lines)
 
 
 def test_the_supervisor_key_travels_in_the_environment_not_the_arguments(tmp_path, wired):
@@ -1326,6 +1411,58 @@ def test_a_directory_matching_two_projects_is_refused(tmp_path):
             Listing([{"id": "atlas", "name": "Atlas"}, {"id": "other", "name": "atlas"}]), here)
 
     assert "several projects" in str(exc.value)
+
+
+def test_setup_command_forwards_each_named_tier_and_writes_the_minted_key(
+        tmp_path, monkeypatch, wired):
+    """Through the verb. `run(tiers=…)` being right and `gban setup --tier` dropping the
+    flag are different claims: the second is the command a person types."""
+    from gban import cli as cli_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / ".claude.json"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(home))
+    server = Server()
+    wired(server)
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": server)
+
+    code = cli_mod.main([
+        "--server", URL, "--project", "core", "setup",
+        "--tier", "misc", "--tier", "codegraph",
+        "--no-install", "--no-report", "--no-permissions"])
+
+    assert code == 0
+    assert server.minted[0]["tool_tiers"] == ["fleet", "prd", "misc", "codegraph"]
+    written = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    assert written["graphban"]["headers"]["X-API-Key"] == "gb_sk_new1"
+
+
+def test_setup_command_refuses_an_unknown_tier_before_mint(tmp_path, monkeypatch, wired, capsys):
+    from gban import cli as cli_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / ".claude.json"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(home))
+    server = Server()
+    wired(server)
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": server)
+
+    code = cli_mod.main([
+        "--server", URL, "--project", "core", "setup", "--tier", "nope",
+        "--no-install", "--no-report", "--no-permissions"])
+
+    assert code == 1
+    assert server.minted == []
+    assert not home.exists()
+    out = capsys.readouterr().out
+    assert "nope" in out
+    assert "valid tiers" in out
+    for name in setup_mod.KNOWN_TIERS:
+        assert name in out
 
 
 def test_setup_resolves_the_directory_through_the_command(tmp_path, monkeypatch, capsys):
