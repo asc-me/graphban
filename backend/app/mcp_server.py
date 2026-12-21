@@ -3008,7 +3008,7 @@ def _item_dict(item) -> dict:
 
 
 def _readable_prd(db, prd_id: str, readable, *, key=None, tool: str = "get_prd"):
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = prd_svc.get_prd(db, prd_id, project_ids=readable)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in readable:
@@ -3093,7 +3093,7 @@ def _key_user_id(db, key: ApiKey) -> str | None:
 def _writable_prd(db, prd_id: str, allowed):
     """Scope-gated like every other write tool. Checked BEFORE the service call, so a key
     without write scope cannot learn whether a PRD exists by reading the error."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = prd_svc.get_prd(db, prd_id, project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in allowed:
@@ -5177,7 +5177,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if name == "generate_digest":
         return {"digest": insights_svc.generate_digest(db, project_id=pid)}
     if name == "prd_coverage":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in readable:
@@ -5186,7 +5186,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         return prd_svc.coverage(db, prd)
     if name == "decompose_prd":
         spec_pull_svc.refuse_if_remote(db, str(args["prd_id"]))
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
@@ -5224,7 +5224,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # agent's sole route to absorbing its own answers was to rewrite the document from
         # memory. That is the defect GRPH-515 fixed for `write_file`, and here no guard existed
         # at all: it would have silently succeeded and dropped every unreproduced section.
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
@@ -5251,7 +5251,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         }
 
     if name == "update_prd":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
@@ -5274,7 +5274,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "Call get_prd, or edit one section with `section` instead.")
         try:
             updated = prd_svc.update_prd(
-                db, args["prd_id"],
+                db, args["prd_id"], row=prd,
                 title=args.get("title"), status=args.get("status"), body=args.get("body"),
                 section=args.get("section"), base_hash=args.get("base_hash"),
             )
@@ -5295,7 +5295,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.Refused(409, str(e), rule_id="gate.approval_earned_by_grill") from e
         return _prd_dict(updated)
     if name == "answer_grill":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
@@ -5306,17 +5306,20 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.Validation("answer is empty; relay what the author actually said")
         # Current interrogation only (GRPH-322): this is fed straight back into
         # `record_grill_turns`, which appends whatever is past what it already holds.
-        history = prd_svc.grill_history(db, prd.id, since=prd_svc.grill_window(db, prd.id))
+        history = prd_svc.grill_history(
+            db, prd.id, since=prd_svc.grill_window(db, prd.id, project_id=prd.project_id),
+            project_id=prd.project_id)
         prd_svc.record_grill_turns(
             db, prd.id, history + [{"role": "user", "text": answer}],
             via="agent", actor=f"agent:{key.name or key.id}",
+            project_id=prd.project_id,
         )
         done = prd_svc.classify_grill(db, prd)
         # Told HERE, at the moment the gap opens, rather than left for somebody to discover
         # downstream (GRPH-430). An answer is recorded against a body that does not yet say
         # it, and the agent that just relayed it is the one positioned to fix that.
-        absorption = prd_svc.grill_absorption(db, prd.id)
-        stalled = prd_svc.stall(db, prd.id)
+        absorption = prd_svc.grill_absorption(db, prd.id, project_id=prd.project_id)
+        stalled = prd_svc.stall(db, prd.id, project_id=prd.project_id)
         return {
             "prd_id": prd.key,
             "complete": done["complete"],
@@ -5354,7 +5357,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "optional_followups": done["optional_followups"],
         }
     if name == "grill_prd":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in readable:
@@ -5362,12 +5365,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
         # and never reads the transcript, so a settled grill was asked a fresh list
         # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
-        questions, retried = prd_svc.grill_questions(db, prd.id)
+        questions, retried = prd_svc.grill_questions(db, prd.id, project_id=prd.project_id)
         # Remembered, not recorded as a turn (GRPH-2184): the round's questions hold the
         # grill open until answers reach them. Only a key that may write this PRD does —
         # a read-only caller asking questions must not hold somebody else's grill.
         if prd.project_id in authz.key_writable_ids(db, key):
-            prd_svc.remember_grill_round(db, prd.id, questions)
+            prd_svc.remember_grill_round(db, prd.id, questions, project_id=prd.project_id)
         # `retried` is reported rather than logged only: a caller whose grill was slow can
         # tell contention from a hung server without reading the server's logs (GRPH-505).
         #
@@ -5384,9 +5387,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # rather than a refusal an agent would notice. Carrying the counts makes "these
         # answers are not counting" visible at the moment it becomes true rather than four
         # rounds later, which is the move GRPH-485 made for the sibling case.
-        done = prd_svc.completion(db, prd.id)
+        done = prd_svc.completion(db, prd.id, project_id=prd.project_id)
         return {"prd_id": prd.key, "questions": questions, "retried": retried,
-                "turns_recorded": len(prd_svc.grill_turns(db, prd.id)),
+                "turns_recorded": len(prd_svc.grill_turns(db, prd.id, project_id=prd.project_id)),
                 "dimensions_outstanding": done["outstanding"],
                 "outstanding_questions": done["outstanding_questions"],
                 "complete": done["complete"],
@@ -5397,7 +5400,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         prd = _readable_prd(db, args["prd_id"], readable, key=key, tool=name)
         view = args["view"]
         if view == "baseline":
-            base = prd_svc.baseline_of(db, prd.id)
+            base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
             result = ({"governed": False} if base is None else
                       {"governed": True, "version": base.version, "body": base.body,
                        "grill_outcomes": base.grill_outcomes or {}})
