@@ -75,6 +75,11 @@ class Drain(Base):
     # GRPH-2612. Null is "not measured", not zero waits. Hosts post their own slice
     # under `by_host` so one declaration does not erase another's.
     reservation_waits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # GRPH-2633 (P134 "Seeing the GitHub budget"). Null is "no host has reported a
+    # GitHub rate limit", not "no limit was hit". Hosts post their own slice under
+    # `by_host` so one declaration does not erase another's; the payload aggregates
+    # the last event per identity across hosts.
+    github_rate_limits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow,
                                                  onupdate=_utcnow)

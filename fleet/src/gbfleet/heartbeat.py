@@ -238,6 +238,20 @@ def _reservation_digest(summary: dict | None) -> tuple:
     return (items, paths)
 
 
+def _rate_digest(summary: dict | None) -> tuple:
+    """What makes a posted GitHub budget NEW (GRPH-2633): the identity, its limit and the
+    reset it waits on. `seen_at` is when the event was recorded, not a change of the wait.
+    An expired hold leaves the summary, so the digest changes when the reset passes."""
+    if not isinstance(summary, dict) or summary.get("measured") is not True:
+        return ()
+    ids = summary.get("identities")
+    if not isinstance(ids, dict):
+        return ()
+    return tuple(sorted(
+        (str(identity), str(row.get("limit") or ""), str(row.get("reset_at") or ""))
+        for identity, row in ids.items() if isinstance(row, dict)))
+
+
 def _worktree_head(child) -> str | None:
     """HEAD of the seat's worktree, the base included: the value a host taking this lease after
     a lapse compares the remote branch against. None when it cannot be read."""
@@ -622,17 +636,23 @@ class DrainLeases:
             measured = _reservation_waits.summary()
             if measured.get("measured") is True:
                 posted = measured
+        # GRPH-2633. The GitHub budget this host's gate holds. The page reads the posted
+        # summary, and another host serving the record seeds its own gate from it. An
+        # empty identity list is "looked, and no limit holds this host", not "nobody looked".
+        from . import github_rate
+        rate_posted = github_rate.summary()
         cap_part = tuple(capabilities) if capabilities is not None else None
         key = (tuple(sorted((r["item"], r.get("branch") or "", r.get("head") or "")
                             for r in rows)), len(running), capacity,
-               _reservation_digest(posted), cap_part)
+               _reservation_digest(posted), _rate_digest(rate_posted), cap_part)
         interval = max(5.0, self.lease_seconds / KEEP_SHARE)
         if (not force and not dropped and key == self._kept_key
                 and moment - self._kept_at < interval):
             return None
         names = sorted({str(a) for a in adapters or () if a})
         got = self._declare(capacity=capacity, names=names, seats=len(running), rows=rows,
-                            reservation_waits=posted, capabilities=capabilities)
+                            reservation_waits=posted, github_rate_limits=rate_posted,
+                            capabilities=capabilities)
         if got is _UNREAD:
             return None
         self._kept_at = moment
@@ -675,11 +695,13 @@ class DrainLeases:
                       f"drain {self.drain!r}: the host proof could not be saved ({exc})")
 
     def _post_host(self, *, capacity, names, seats, rows, reservation_waits=None,
-                   capabilities=None) -> dict:
+                   github_rate_limits=None, capabilities=None) -> dict:
         proof = self._proof()
         extra = {"host_proof": proof} if proof else {}
         if reservation_waits is not None:
             extra["reservation_waits"] = reservation_waits
+        if github_rate_limits is not None:
+            extra["github_rate_limits"] = github_rate_limits
         if capabilities is not None:
             extra["capabilities"] = list(capabilities)
         if self.scopes:
@@ -708,7 +730,7 @@ class DrainLeases:
         return got
 
     def _declare(self, *, capacity, names, seats, rows, reservation_waits=None,
-                 capabilities=None):
+                 github_rate_limits=None, capabilities=None):
         """Post this host. `accepted: false` draws one new id and posts that once.
 
         A second refusal sets `id_blocked` and returns the refusal. An exception is not
@@ -719,6 +741,7 @@ class DrainLeases:
         try:
             got = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows,
                                   reservation_waits=reservation_waits,
+                                  github_rate_limits=github_rate_limits,
                                   capabilities=capabilities)
         except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
             self._say("keep", "drain_host_unread",
@@ -749,6 +772,7 @@ class DrainLeases:
         try:
             again = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows,
                                     reservation_waits=reservation_waits,
+                                    github_rate_limits=github_rate_limits,
                                     capabilities=capabilities)
         except Exception as exc:  # noqa: BLE001 — unread is not a second refusal
             self._say("keep", "drain_host_unread",

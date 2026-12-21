@@ -2857,6 +2857,27 @@ export interface FleetReservationWaits {
   paths: { path: string; waits: number; seconds: number }[];
 }
 
+/**
+ * The last GitHub rate-limit event per identity across the record's hosts (GRPH-2633).
+ * `measured: false` is "no host has reported a budget", not "no limit was hit".
+ */
+export interface FleetGithubRateLimits {
+  measured: boolean;
+  identities: {
+    identity: string;
+    kind: string;
+    limit: string;
+    /** ISO instant, or null when the reset could not be read — the hold stands. */
+    reset_at: string | null;
+    remaining: number | null;
+    seen_at: string | null;
+    /** True while the hold stands; false once the reset passed. */
+    active: boolean;
+    /** Every host that reported this identity. */
+    hosts: string[];
+  }[];
+}
+
 /** A drain record as `GET /fleet` carries it — only the fields the Fleet page reads. */
 export interface FleetDrain {
   id: string;
@@ -2878,6 +2899,8 @@ export interface FleetDrain {
   unjoined?: FleetDrainUnjoined[];
   /** Absent on a server that predates the measurement — not "nothing waited". */
   reservation_waits?: FleetReservationWaits | null;
+  /** Absent on a server that predates the budget — not "no limit was hit" (GRPH-2633). */
+  github_rate_limits?: FleetGithubRateLimits | null;
 }
 
 export interface FleetOverview {

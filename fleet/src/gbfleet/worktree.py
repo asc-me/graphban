@@ -3128,14 +3128,20 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
     """
-    from . import observe
+    from . import github_rate, observe
 
     observe.touch_loop()
+    # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
+    # prune's "no credential vs unread" choice, and both answers read the same there. Unread
+    # is not "not logged in": the credential is fine; the allowance is what waits.
+    if github_rate.gate(repo) is not None:
+        return None
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
                               text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
+    github_rate.note(done, repo=repo)
     if done.returncode == 0:
         return True
     if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
@@ -3175,9 +3181,14 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     repo's PRs are refused (403/404). None when `gh` could not be asked: unread
     is not a capability (GRPH-2598).
     """
-    from . import observe
+    from . import github_rate, observe
 
     observe.touch_loop()
+    # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
+    # budget is spent it is not asked again before the reset, and the answer is unread, not
+    # a lost credential — the same reading a real rate-limited listing gives.
+    if github_rate.gate(repo, limit="graphql") is not None:
+        return None
     try:
         if not remote_for(repo):
             return False
@@ -3190,6 +3201,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    github_rate.note(done, repo=repo)
     if done.returncode == 0:
         return True
     text = f"{done.stderr or ''}\n{done.stdout or ''}"
