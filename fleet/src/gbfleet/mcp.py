@@ -47,7 +47,7 @@ from . import worktree as wt_mod
 from .adapters import AdapterError, Tuning
 from .tiers import TierTable
 from . import matrix as matrix_mod
-from .client import Graphban, ToolFailed
+from .client import Graphban, ProtocolError, ToolFailed
 from .lock import Acquired, Holder, describe_holder
 from .seat import Seat
 from .spawn import Child, LaunchFailed, Reason, stop
@@ -1011,22 +1011,43 @@ def resolve_project(client, root: Path) -> tuple[str, str]:
     checkout's directory name against each readable project's id and name. Several matches
     refuse as firmly as none: serving the wrong project's fleet is the failure this exists
     to prevent, and `--project` costs a person nothing next to it.
+
+    A project whose repository could not be read refuses too. The remote match is only an
+    answer when every project was asked: the one that did not answer may be the one whose
+    repository this is, and falling through to the directory name would then serve some
+    other project that merely shares the checkout's name. The same holds beside one match —
+    the silent project could be the second, which is a refusal when it answers. So the
+    result never depends on which lookups happened to fail.
     """
     listed = client.call("list_projects")
     rows = listed.get("results") if isinstance(listed, dict) else None
     projects = [p for p in (rows or []) if isinstance(p, dict) and p.get("id")]
     remotes = git_remotes(root)
     if remotes:
-        by_remote = []
+        by_remote: list[tuple[str, str]] = []
+        silent: list[tuple[str, str]] = []
         for p in projects:
+            pid = str(p["id"])
             try:
-                ctx = client.call("get_context", project_id=str(p["id"]))
-            except Exception:
-                # One project that will not answer is not a verdict on the others.
-                continue
-            url = normalize_remote(str((ctx or {}).get("repo_url") or ""))
-            if url and url in remotes:
-                by_remote.append((str(p["id"]), url))
+                ctx = client.call("get_context", project_id=pid)
+            except (ToolFailed, ProtocolError) as exc:
+                # The server answered, but not for this project. Remembered, not skipped:
+                # see the docstring. An unreachable server is not caught here — that is a
+                # verdict on the whole resolution and the caller refuses on it.
+                silent.append((pid, str(exc)))
+            else:
+                url = normalize_remote(str((ctx or {}).get("repo_url") or ""))
+                if url and url in remotes:
+                    by_remote.append((pid, url))
+        if silent and len(by_remote) < 2:
+            matched = (f"; {by_remote[0][0]} matched, and a second match would be a refusal"
+                       if by_remote else "")
+            raise Unresolved(
+                f"unable to resolve a project for {root}: the repository of "
+                f"{', '.join(sorted(pid for pid, _ in silent))} could not be read "
+                f"({silent[0][1]}), so this checkout's remote ({', '.join(remotes)}) was not "
+                f"compared against every project you can read{matched}. None was chosen — "
+                f"try again, or name one with --project")
         if len(by_remote) == 1:
             pid, url = by_remote[0]
             return pid, f"matched the git remote {url!r}"

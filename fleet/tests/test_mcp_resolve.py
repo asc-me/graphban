@@ -15,12 +15,17 @@ from unittest.mock import patch
 import pytest
 
 from gbfleet import cli, mcp
+from gbfleet.client import ServerUnreachable, ToolFailed
 
 
 class FakeGB:
-    """Answers `list_projects` and `get_context` from a table; records who was built how."""
+    """Answers `list_projects` and `get_context` from a table; records who was built how.
+
+    `failing` maps a project id to the exception its `get_context` raises instead of
+    answering — the server that answers for some projects and not for others."""
     projects: list[dict] = []
     built: list[dict] = []
+    failing: dict[str, Exception] = {}
 
     def __init__(self, base_url, api_key, allowed=None, project_id="", **_kw):
         FakeGB.built.append({"allowed": allowed, "project_id": project_id})
@@ -32,6 +37,8 @@ class FakeGB:
             return {"results": [{"id": p["id"], "name": p["name"]} for p in FakeGB.projects]}
         if tool == "get_context":
             pid = arguments.get("project_id")
+            if pid in FakeGB.failing:
+                raise FakeGB.failing[pid]
             row = next(p for p in FakeGB.projects if p["id"] == pid)
             return {"project_id": pid, "repo_url": row.get("repo_url")}
         raise AssertionError(tool)
@@ -54,7 +61,7 @@ def _remote(repo: Path, url: str) -> None:
 
 @pytest.fixture()
 def fake(monkeypatch):
-    FakeGB.projects, FakeGB.built = [], []
+    FakeGB.projects, FakeGB.built, FakeGB.failing = [], [], {}
     monkeypatch.setattr(cli, "Graphban", FakeGB)
     monkeypatch.setenv(cli.API_KEY_ENV, "gb_sk_test_key")
     return FakeGB
@@ -114,6 +121,70 @@ def test_several_matches_are_refused_not_guessed(git_repo, fake, monkeypatch, ca
     monkeypatch.chdir(git_repo)
     assert cli._serve_stdio(_args()) == 2
     assert "matches several projects (a, b)" in capsys.readouterr().err
+
+
+def test_a_project_that_does_not_answer_is_refused_not_passed_over(git_repo, fake, monkeypatch, capsys):
+    """The remote says this checkout is `beta`'s repository, and `beta` is the one project
+    whose repository could not be read. The directory is named `repo`, and a project is
+    named `repo` too. Passing over `beta` finds no remote match, falls to the name, and
+    serves `repo`'s fleet from `beta`'s checkout — a guess, and the wrong one.
+
+    Sabotage: turn `silent.append(...)` in `mcp.resolve_project` into `pass`; this serves
+    `repo` and fails."""
+    _remote(git_repo, "git@github.com:acme/api.git")
+    fake.projects = [{"id": "beta", "name": "Beta", "repo_url": "github.com/acme/api"},
+                     {"id": "repo", "name": "Repo", "repo_url": None}]
+    fake.failing = {"beta": ToolFailed("get_context", "error", "internal error")}
+    monkeypatch.chdir(git_repo)  # the fixture's checkout is named "repo"
+    with patch("gbfleet.cli.hold") as held:
+        assert cli._serve_stdio(_args()) == 2
+        held.assert_not_called()
+    err = capsys.readouterr().err
+    assert "unable to resolve a project" in err and "--project" in err
+    assert "the repository of beta could not be read" in err and "internal error" in err
+    assert not [b for b in fake.built if b["allowed"] == cli.SPAWN_READS]
+
+
+def test_one_remote_match_beside_a_silent_project_is_refused(git_repo, fake):
+    """The silent project could be a second match, and two matches are a refusal. The
+    answer must not depend on which lookup happened to fail."""
+    _remote(git_repo, "https://github.com/acme/api")
+    fake.projects = [{"id": "a", "name": "A", "repo_url": "github.com/acme/api"},
+                     {"id": "b", "name": "B", "repo_url": "github.com/acme/api"}]
+    fake.failing = {"b": ToolFailed("get_context", "error", "internal error")}
+    with pytest.raises(mcp.Unresolved) as refused:
+        mcp.resolve_project(FakeGB("", "", allowed=mcp.RESOLVE_READS), git_repo)
+    assert "the repository of b could not be read" in str(refused.value)
+    assert "a matched" in str(refused.value)
+    # With every project answering it is the several-matches refusal, and with two
+    # already matched a silent third does not change that.
+    fake.projects.append({"id": "c", "name": "C", "repo_url": None})
+    fake.failing = {"c": ToolFailed("get_context", "error", "internal error")}
+    with pytest.raises(mcp.Unresolved, match=r"matches several projects \(a, b\)"):
+        mcp.resolve_project(FakeGB("", "", allowed=mcp.RESOLVE_READS), git_repo)
+
+
+def test_a_checkout_with_no_remote_never_asks_for_a_repository(git_repo, fake):
+    """No remote is no signal: nothing is compared, so nothing is read, and a project that
+    would not have answered cannot refuse a name match it has no part in."""
+    fake.projects = [{"id": "repo", "name": "Repo", "repo_url": None},
+                     {"id": "other", "name": "Other", "repo_url": None}]
+    fake.failing = {"other": ToolFailed("get_context", "error", "internal error")}
+    got = mcp.resolve_project(FakeGB("", "", allowed=mcp.RESOLVE_READS), git_repo)
+    assert got == ("repo", "matched the directory name 'repo'")
+
+
+def test_an_unreachable_server_is_refused_and_nothing_is_served(git_repo, fake, monkeypatch, capsys):
+    _remote(git_repo, "git@github.com:acme/api.git")
+    fake.projects = [{"id": "repo", "name": "Repo", "repo_url": None}]
+    fake.failing = {"repo": ServerUnreachable("no answer", tool="get_context")}
+    monkeypatch.chdir(git_repo)
+    with patch("gbfleet.cli.hold") as held:
+        assert cli._serve_stdio(_args()) == 2
+        held.assert_not_called()
+    err = capsys.readouterr().err
+    assert "could not resolve a project" in err and "no answer" in err and "--project" in err
+    assert not [b for b in fake.built if b["allowed"] == cli.SPAWN_READS]
 
 
 def test_a_named_project_is_used_as_given_and_nothing_is_resolved(git_repo, fake, monkeypatch):
