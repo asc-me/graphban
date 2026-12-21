@@ -672,6 +672,34 @@ def normalize_repo_url(raw: str | None) -> str | None:
     return f"{m.group(1) or m.group(2)}/{path}".lower()
 
 
+def set_repos(project: Project, raw: list[str] | None) -> list[str]:
+    """Replace the project's repositories (GRPH-2689). Each normalized; duplicates dropped,
+    first spelling's position kept; `repo_url` becomes the first entry (None when empty), so
+    a client that reads only `repo_url` still sees the project's primary repository.
+    `ValueError` names the first entry that is not a remote — nothing is written then."""
+    out: list[str] = []
+    for value in raw or []:
+        norm = normalize_repo_url(str(value) if value is not None else None)
+        if norm and norm not in out:
+            out.append(norm)
+    project.repos = out
+    project.repo_url = out[0] if out else None
+    return out
+
+
+def set_repo_url(project: Project, raw: str | None) -> str | None:
+    """The older one-string write (GRPH-1365), kept in step with `repos` (GRPH-2689): a value
+    becomes the FIRST repository (moved there if already listed); null clears only that first
+    entry, so the project's other repositories are not lost to a client that never knew them."""
+    norm = normalize_repo_url(raw)
+    rest = list(project.repos or [])
+    if norm is None:
+        set_repos(project, rest[1:])
+    else:
+        set_repos(project, [norm] + [r for r in rest if r != norm])
+    return project.repo_url
+
+
 def normalize_release_ref(raw: str | None) -> str | None:
     """`None` or blank clears; anything else must be ONE literal branch name.
 

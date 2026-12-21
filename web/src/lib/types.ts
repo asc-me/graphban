@@ -102,6 +102,8 @@ export interface Project {
   embed_model: string;
   /** Normalized repository (`github.com/acme/app`); null = never set (GRPH-1365). */
   repo_url?: string | null;
+  /** Every repository the project owns, normalized, `repo_url` first (GRPH-2689); [] = never set. */
+  repos?: string[];
   /** What a linked box publishes to the org for this project (GRPH-1674); both default on. */
   publish_to_org?: { specs: boolean; item_digests: boolean };
   /** GRPH-2406: PRDs approved from now on start opted in to the standing watcher. Default off. */

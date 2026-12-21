@@ -628,6 +628,8 @@ class ProjectOut(ORMModel):
     # The release branch, set on this box (PRD-P57 S2). Null is unmeasured, never `main`.
     release_ref: str | None = None
     repo_url: str | None = None
+    # GRPH-2689: every repository the project owns, `repo_url` first. [] = never set.
+    repos: list[str] = []
     publish_to_org: dict = {"specs": True, "item_digests": True}
     # GRPH-2406: PRDs approved from now on start opted in to the standing watcher.
     watcher_opt_in_on_approval: bool = False
@@ -1578,6 +1580,9 @@ class ProjectUpdate(BaseModel):
     release_ref: str | None = None
     # Null or blank clears; stored normalized (services/projects.normalize_repo_url).
     repo_url: str | None = None
+    # GRPH-2689: the whole list, replacing the old one; each entry normalized, duplicates
+    # dropped, order kept (the first becomes `repo_url`). [] clears. Omit for no change.
+    repos: list[str] | None = None
 
     @field_validator("accent")
     @classmethod

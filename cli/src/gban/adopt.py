@@ -136,6 +136,12 @@ def note_project(project: str, name: str, repo_url: str | None) -> None:
         m.project_created(project, name, repo_url)
 
 
+def note_repo_added(project: str, repo_url: str) -> None:
+    m = active()
+    if m is not None:
+        m.repo_added(project, repo_url)
+
+
 def note_project_unmade() -> None:
     m = active()
     if m is not None:
@@ -235,6 +241,13 @@ class Manifest:
         self.data["project"] = project
         self.data["project_created"] = {"id": project, "name": name, "repo_url": repo_url,
                                         "created_at": _iso()}
+        self.save()
+
+    def repo_added(self, project: str, repo_url: str) -> None:
+        """This adopt appended the checkout's repository to an existing project's list
+        (GRPH-2689). Undo removes that entry again; the project itself is not this adopt's."""
+        self.data["project"] = project
+        self.data["repo_added"] = {"id": project, "repo_url": repo_url, "added_at": _iso()}
         self.save()
 
     def project_unmade(self) -> None:
@@ -441,7 +454,9 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
     server project the adopt lands on: `{"action": "use", "id", "how"}`, or `{"action":
     "create", "name", "repo_url"}` when none matched — then `--apply` creates it first — or
     `{"action": "unarchive", "id", "how"}` when the only match is archived (GRPH-2500): then
-    `--apply` unarchives it first, and no new project is made.
+    `--apply` unarchives it first, and no new project is made. `{"action": "add_repo", "id",
+    "how", "repo_url"}` when `--project` names an existing project and no project lists this
+    checkout's remote (GRPH-2689): `--apply` appends the repository to that project's list.
     """
     from gban import gitignore, playbooks, setup as setup_mod
 
@@ -487,7 +502,7 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
             "outside": outside(recommendation),
             "project": project,
             "steps": (list(STEPS[:1]) + [PROJECT_STEP] + list(STEPS[1:])
-                      if (project or {}).get("action") in ("create", "unarchive")
+                      if (project or {}).get("action") in ("create", "unarchive", "add_repo")
                       else list(STEPS)),
             "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else [],
             "detected": detect(repo),
@@ -976,7 +991,7 @@ def _rmtree(folder: Path) -> None:
 
 
 def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
-         archive=None) -> dict:
+         archive=None, unlink=None) -> dict:
     """Reverse one adopt. Every step is attempted; a step that fails is recorded under
     `failed` and the manifest folder stays, so the undo can be run again — everything already
     back reads as back and is skipped.
@@ -988,13 +1003,15 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
     `revoke(key_id)` revokes the adopt's credential on the server; `export()` writes the
     project's rules into the agent instructions and returns the path; `archive()` archives
     the server project — never a delete, which would free its id and tag for reuse
-    (GRPH-2500) — and runs only once everything else is back. All are passed in so this
-    module never imports a server client.
+    (GRPH-2500) — and runs only once everything else is back. `unlink(project, repo_url)`
+    removes the repository this adopt appended to an existing project's list (GRPH-2689).
+    All are passed in so this module never imports a server client.
     """
     result: dict = {"manifest": str(m.path), "restored": [], "deleted": [], "left": [],
                     "entries_restored": [], "entries_removed": [], "gitignore_removed": [],
                     "services_removed": [], "credential": None, "exported": None, "failed": [],
-                    "project_archived": False, "manifest_removed": False, "manifest_kept": None}
+                    "project_archived": False, "repo_removed": None,
+                    "manifest_removed": False, "manifest_kept": None}
 
     def step(name, fn):
         try:
@@ -1025,6 +1042,18 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
     elif cred:
         result["credential"] = {"id": cred["id"], "revoked": False,
                                 "note": "reused, not minted by this adopt; kept"}
+    added = m.data.get("repo_added") if isinstance(m.data.get("repo_added"), dict) else None
+    if added and not added.get("removed_at"):
+        def do_unlink():
+            unlink(added["id"], added["repo_url"])
+            added["removed_at"] = _iso()
+            m.save()
+            result["repo_removed"] = {"project": added["id"], "repo_url": added["repo_url"]}
+        if unlink is None:
+            result["failed"].append({"step": "project repository",
+                                     "error": "no server to remove the repository on"})
+        else:
+            step("project repository", do_unlink)
     if archive is not None and not result["failed"]:
         def do_archive():
             archive()
