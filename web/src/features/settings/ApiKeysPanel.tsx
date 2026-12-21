@@ -831,14 +831,15 @@ function KeyRow({ k, projectName, onAction }: {
     <div className={cn("rounded-[11px] border border-line-2 bg-surface-2", k.revoked && "opacity-50")}>
       {/* Line 1 is identity only (GRPH-2696): the prefix and last-used never shrink or
           truncate — the actions that used to squeeze them (GRPH-1552) sit on the actions
-          line below, so flex-none is safe here. Only the name yields, and it has a title. */}
+          line below, so flex-none is safe here. Only the name yields, and it has a title.
+          It does not grow: growing it shoved the prefix to the far edge of the row. */}
       <div data-line="first" className="flex items-center gap-x-3 px-3 pt-2.5">
-        <span className="min-w-0 flex-1 truncate text-[13px] text-fg-2" title={k.name}>{k.name}</span>
+        <span className="min-w-0 truncate text-[13px] text-fg-2" title={k.name}>{k.name}</span>
         <code className="flex-none whitespace-nowrap font-mono text-small text-faint">{k.prefix}…</code>
         <span className={cn(chip, "flex-none", k.project_id ? "border-line-2 text-muted" : "border-[rgba(167,139,250,0.3)] text-purple-2")}>
           {k.project_id ? projectName(k.project_id) : "All projects"}
         </span>
-        <span className={cn("flex-none whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
+        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
           {lastUsedLabel(k.last_used)}
         </span>
       </div>

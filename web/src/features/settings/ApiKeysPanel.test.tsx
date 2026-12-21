@@ -688,7 +688,11 @@ describe("row layout (GRPH-2696)", () => {
     expect(used.className).not.toMatch(/truncate/);
     expect(used.className).toContain("flex-none");
     expect(used.className).toContain("whitespace-nowrap");
+    // Spare space sits before the last-used time. A flex-1 name pushes the prefix
+    // to the far edge, which is the same row reading as a truncated prefix.
+    expect(used.className).toContain("ml-auto");
     const first = row.querySelector('[data-line="first"]') as HTMLElement;
+    expect(within(first).getByText("p delegation").className).not.toMatch(/\bflex-1\b/);
     expect(within(first).queryAllByRole("button")).toHaveLength(0);
     expect(within(first).getByText("p delegation")).toBeInTheDocument();
     expect(within(first).getByText("core")).toBeInTheDocument();
