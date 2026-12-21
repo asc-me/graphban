@@ -57,7 +57,7 @@ def test_unknown_adapter_names_what_to_set(seen, monkeypatch, capsys):
 def test_until_prefers_the_cwd_project_over_the_login_default(seen, monkeypatch, capsys):
     monkeypatch.setenv("GBAN_ADAPTER", "claude")
     monkeypatch.delenv(config.PROJECT_ENV, raising=False)
-    monkeypatch.setattr("gban.cli._cwd_project", lambda args, configured: "p75-walk")
+    monkeypatch.setattr("gban.cli._cwd_project", lambda args, configured, client=None: "p75-walk")
     monkeypatch.setattr("gban.cli.config.settings", lambda: {"project": "agentledger"})
     keys = []
     monkeypatch.setattr("gban.cli.doctor_mod.resolve_supervisor_key",
@@ -76,3 +76,21 @@ def test_until_with_a_named_project_skips_the_cwd(seen, monkeypatch):
     assert main(["fleet", "until", "--project", "p75-walk", "--prd", "P75W-P1"]) == 0
     argv = seen["argv"]
     assert argv.count("--project") == 1 and "p75-walk" in argv
+
+
+def test_any_project_taking_command_prefers_the_directory_and_says_so(seen, monkeypatch, capsys):
+    """GRPH-2687: not only `until --prd` — `gban fleet doctor` in repository B with stored
+    default A hands gbfleet B, and names where it came from."""
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    monkeypatch.setattr("gban.cli._cwd_project", lambda args, configured, client=None: "super-arc")
+    monkeypatch.setattr("gban.cli.config.settings", lambda: {"project": "agentledger"})
+    assert main(["fleet", "doctor"]) == 0
+    argv = seen["argv"]
+    assert argv[argv.index("--project") + 1] == "super-arc"
+    assert "'super-arc' (this directory), not 'agentledger'" in capsys.readouterr().err
+
+
+def test_a_machine_wide_command_does_not_resolve_the_directory(seen, monkeypatch):
+    monkeypatch.setattr("gban.cli._cwd_project", lambda *a, **k: pytest.fail("asked the cwd"))
+    assert main(["fleet", "ps"]) == 0
+    assert "--project" not in seen["argv"]

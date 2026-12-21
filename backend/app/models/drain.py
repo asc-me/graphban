@@ -133,7 +133,8 @@ class DrainLease(Base):
     UNIQUE, so no item is ever leased to two hosts at once — the schema is the arbiter, not a
     read-then-write. A row whose `expires_at` has passed is lapsed: another host may take it,
     after checking that `branch` did not move past `head` (the last commit the holder
-    reported), or it is held for a person instead of being built twice.
+    reported). When it moved with work that has not landed, the items whose lease names
+    that branch are held for a person instead of being built twice (GRPH-2677).
     """
 
     __tablename__ = "drain_leases"

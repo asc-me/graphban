@@ -782,8 +782,10 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
 # `drain_leases.item_id` is UNIQUE, so two hosts asking for overlapping clusters at once cannot
 # both be granted. A host that stops renewing lapses after the drain's window (the presence
 # timeout unless the drain overrides it). Another host may then take a lapsed item that had a
-# branch only after checking the branch did not move after the lease lapsed; if it moved, the
-# cluster is held for a person (`hold_lapsed`) instead of being built twice.
+# branch only after checking the branch did not move after the lease lapsed; if it moved with
+# work that has not landed, the items that own that branch are held for a person (`hold_lapsed`)
+# instead of being built twice — a move whose PR is merged with an identical tree already landed
+# (GRPH-2677).
 
 
 def lease_seconds_for(drain: Drain) -> int:
@@ -1232,7 +1234,8 @@ HOLDABLE_STATUSES = ("backlog", "next", "in_progress")
 
 
 def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
-                items: Iterable[str], reason: str, now: datetime | None = None,
+                items: Iterable[str], reason: str, branch: str = "",
+                now: datetime | None = None,
                 allowed_project_ids: Iterable[str] | None = None) -> dict:
     """Hold a lapsed cluster for a person: a dead host's branch moved after its lease lapsed.
 
@@ -1240,6 +1243,11 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     other — builds them until a person has looked at that branch; the lapsed lease rows go, so
     the person clearing the blocker frees the cluster with nothing left behind. Refused, with
     nothing written, while any of the items is leased live: that host is still building.
+
+    `branch` names the moved branch (GRPH-2677): then only the items whose lease row names it
+    own that branch's work and are held; the rest of the cluster is not blocked for work that
+    is not theirs, and their rows stay for the normal takeover check. No row naming it means
+    nothing is held. Empty keeps the whole-cluster hold an older caller sends.
     """
     from app.services import items as items_svc
 
@@ -1251,8 +1259,15 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     text = (reason or "").strip()
     if not text:
         raise DrainRefused("say why the cluster is held for a person")
-    live = [r for r in db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
-            if _live(r.expires_at, now)]
+    rows = list(db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all())
+    if branch:
+        owned = {r.item_id for r in rows if r.branch == branch}
+        wanted = [(item_id, key) for item_id, key in wanted if item_id in owned]
+        ids = [item_id for item_id, _ in wanted]
+        rows = [r for r in rows if r.item_id in owned]
+        if not wanted:
+            return {"drain": drain.name, "held": False, "blocked": [], "held_by": []}
+    live = [r for r in rows if _live(r.expires_at, now)]
     if live:
         return {"drain": drain.name, "held": False, "blocked": [],
                 "held_by": [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id}
