@@ -279,6 +279,21 @@ def destinations(repo: Path, scope: str, home: Path, grok: Path,
 
 # ---- the entries ----------------------------------------------------------------------------
 
+def directory_entries(url: str) -> dict:
+    """The global form for harnesses with ONE `mcp_servers` table (Grok, Codex) (GRPH-2686).
+
+    No repository path, no project id and no key: both entries run `gban mcp`, which resolves
+    the project from the directory the harness started in and takes that project's stored key
+    from `supervisor.json`. One entry then serves every adopted repository, so setup in a
+    second repository leaves the file as it is.
+    """
+    return {
+        LEDGER_SERVER: {"command": "gban", "args": ["mcp", "--server", url.rstrip("/")]},
+        FLEET_SERVER: {"command": "gban",
+                       "args": ["mcp", "--fleet", "--server", url.rstrip("/")]},
+    }
+
+
 def entries(url: str, project: str, key: str, repo: Path,
             workspace: Path | None = None) -> dict:
     """The two servers a delegating planner holds: the ledger over HTTP, which arbitrates, and
@@ -895,6 +910,12 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
         if found and found not in seen:
             seen.append(found)
 
+    # A directory-resolved entry carries no key; the one setup stored for this project is the
+    # candidate, so a second run reuses it instead of minting again.
+    stored = config.stored_supervisor_key(project)
+    if stored and stored not in seen:
+        seen.append(stored)
+
     key, reused, minted_id = "", False, None
     lacked: list[str] = []
     for candidate in seen:
@@ -942,7 +963,9 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     # dest. Stored even on reuse: a machine that ran setup before this file existed still
     # gets one the next time setup runs. Never a refresh token — save_supervisor_key
     # refuses anything that is not `gb_sk_…`.
-    config.save_supervisor_key(project, key)
+    config.save_supervisor_key(
+        project, key, remotes=git_remotes(repo),
+        names=[slug(repo.resolve().name)], repo=str(repo.resolve()))
 
     for dest in dests:
         workspace = None
@@ -982,9 +1005,23 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
                                "there. Re-run with --scope user, which writes outside "
                                "the repository"))
             continue
-        servers = entries(url, project, key, repo, workspace=workspace)
+        directory = dest.dialect == "toml" and dest.scope == "user"
+        servers = (directory_entries(url) if directory
+                   else entries(url, project, key, repo, workspace=workspace))
         replaced = None
-        if dest.scope == "user":
+        if directory:
+            # An entry still carrying --repo/--project is rewritten to the directory form and
+            # the old one recorded. The directory form itself is never a replacement.
+            old = existing_target(dest, repo)
+            if old is not None:
+                try:
+                    replaced = (old, backup(dest.path))
+                except OSError as exc:
+                    lines.append(_line("config", FAIL, dest.harness,
+                                       f"not replacing the entry in {dest.path}: the backup "
+                                       f"failed ({exc})"))
+                    continue
+        elif dest.scope == "user":
             # GRPH-1661. A user file's entry is shared state: Grok's `mcp_servers` serves every
             # repository. Replacing one that points somewhere else is saved first and named.
             old = existing_target(dest, repo)
@@ -1011,8 +1048,11 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
             (was_repo, was_project), saved = replaced
             lines.append(_line("config", UNKNOWN, "replaced",
                                f"{dest.path} pointed {FLEET_SERVER} at repo {was_repo or '?'} "
-                               f"project {was_project or '?'}; it now points at repo {repo} "
-                               f"project {project}. The old "
+                               f"project {was_project or '?'}; it now "
+                               + (f"resolves the repository and project from the directory the "
+                                  f"harness starts in" if dest.dialect == "toml" and dest.scope == "user"
+                                  else f"points at repo {repo} project {project}")
+                               + f". The old "
                                f"{'entry is recorded in' if adopt.active() else 'file is saved as'}"
                                f" {saved}"))
         extra = f" workspace {workspace}" if workspace else ""

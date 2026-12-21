@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -324,6 +324,13 @@ def _parser() -> argparse.ArgumentParser:
         add_help=False)
     fleet.add_argument("rest", nargs=argparse.REMAINDER,
                        help="arguments for gbfleet; try `gban fleet --help`")
+    mcp_cmd = sub.add_parser(
+        "mcp", help="stdio MCP server for the directory the harness started in",
+        description=("Resolves the project from the current directory (git remote, then "
+                     "directory name) and forwards to the server with that project's stored "
+                     "key. --fleet runs gbfleet for the same checkout."))
+    mcp_cmd.add_argument("--fleet", action="store_true", help="run `gbfleet mcp` for this directory")
+    mcp_cmd.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     sub.add_parser("whoami", help="who this session belongs to, and where it points")
 
     seats = sub.add_parser(
@@ -2280,7 +2287,7 @@ def cmd_update(args) -> int:
 
 
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
-            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "seats": cmd_seats,
+            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
             "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
