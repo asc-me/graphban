@@ -10,6 +10,7 @@ its leased work becomes available to the other after lease expiry." What these t
   the other host then takes the work; a lapsed item with a branch is offered as `lapsed` and
   taken only on `takeover`, and the old holder, back, is refused;
 - a moved branch holds the cluster for a person: its open items are blocked, its rows go;
+  naming the moved branch holds only the items whose lease names it (GRPH-2677);
 - `declare_host` writes the host's capacity, adapters and seats, renews what it keeps and gives
   back the rest; the drain record carries both, which the Outposts page reads;
 - the routes are the key's.
@@ -183,6 +184,82 @@ def test_a_moved_branch_holds_the_cluster_for_a_person(db, proj, planner, host_b
         assert item.blocker.startswith("held for a person: box-a's branch gb/wave-1 moved")
     # The lapsed rows are gone: a person clearing the blocker frees the cluster outright.
     assert drains_svc.list_drains(db, proj)[0]["leases"] == []
+
+
+def test_a_moved_branch_holds_only_the_item_that_owns_it(db, proj, planner, host_b, drain):
+    """GRPH-2677: the hold names the moved branch, and only the item whose lapsed lease names
+    it is blocked — the rest of the cluster does not own that branch's work. The other item
+    keeps its status and its row, and is taken over normally afterwards.
+
+    Sabotage: ignore `branch` in `hold_lapsed` and both items are blocked."""
+    i0, i1, _ = drain["items"]
+    assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a",
+          [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
+           {"item": i1, "branch": "gb/wave-2", "head": "c" * 40}], now=T0)
+    # While the owner's lease is live, even a hold naming its branch is refused.
+    live = drains_svc.hold_lapsed(db, project_id=proj, agent_id=host_b, drain_ref="main",
+                                  items=[i0, i1], branch="gb/wave-1",
+                                  now=T0 + timedelta(seconds=5), reason="moved")
+    assert live["held"] is False and {h["item"] for h in live["held_by"]} == {i0}
+    later = T0 + timedelta(seconds=200)
+    held = drains_svc.hold_lapsed(
+        db, project_id=proj, agent_id=host_b, drain_ref="main", items=[i0, i1],
+        branch="gb/wave-1", now=later,
+        reason="box-a's branch gb/wave-1 moved after its cluster lease lapsed")
+    assert held["held"] is True and held["blocked"] == [i0]
+    item0 = db.get(Item, keys_svc.resolve_item(db, i0))
+    db.refresh(item0)
+    assert item0.status == "blocked"
+    assert item0.blocker.startswith("held for a person: box-a's branch gb/wave-1 moved")
+    item1 = db.get(Item, keys_svc.resolve_item(db, i1))
+    db.refresh(item1)
+    assert item1.status == "next" and not item1.blocker
+    # i1's lapsed row stays: its own branch check still gates the takeover.
+    record = drains_svc.list_drains(db, proj)[0]
+    assert [(r["item"], r["branch"], r["live"]) for r in record["leases"]] == [
+        (i1, "gb/wave-2", False)]
+    took = _ask(db, proj, host_b, [i1], now=later, host="box-b", takeover=True)
+    assert took["granted"] is True
+
+
+def test_a_hold_naming_a_branch_no_lease_names_holds_nothing(db, proj, planner, host_b, drain):
+    """No row names the moved branch: nothing owns it, so nothing is held and no row goes."""
+    i0, i1, _ = drain["items"]
+    assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a", [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40}],
+          now=T0)
+    later = T0 + timedelta(seconds=200)
+    held = drains_svc.hold_lapsed(db, project_id=proj, agent_id=host_b, drain_ref="main",
+                                  items=[i0, i1], branch="gb/none", now=later, reason="moved")
+    assert held["held"] is False and held["blocked"] == [] and held["held_by"] == []
+    for k in (i0, i1):
+        item = db.get(Item, keys_svc.resolve_item(db, k))
+        db.refresh(item)
+        assert item.status == "next" and not item.blocker
+    assert [(r["item"], r["branch"]) for r in drains_svc.list_drains(db, proj)[0]["leases"]] == [
+        (i0, "gb/wave-1")]
+
+
+def test_the_route_holds_only_the_owner_of_the_named_branch(
+        client, db, proj, key, planner, host_b, drain):
+    """The wire carries `branch` through to the service: a hold posted over REST blocks only
+    the owner. Sabotage: drop `branch=body.branch` from the route and both items are blocked."""
+    hdr = {"X-API-Key": key}
+    i0, i1, _ = drain["items"]
+    assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a",
+          [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
+           {"item": i1, "branch": "gb/wave-2", "head": "c" * 40}], now=T0)
+    held = client.post("/api/fleet/cluster-lease",
+                       json={"project_id": proj, "agent_id": host_b, "drain": "main",
+                             "items": [i0, i1], "hold": True, "branch": "gb/wave-1",
+                             "reason": "box-a's branch gb/wave-1 moved"}, headers=hdr)
+    assert held.status_code == 200, held.text
+    assert held.json()["held"] is True and held.json()["blocked"] == [i0]
+    item1 = db.get(Item, keys_svc.resolve_item(db, i1))
+    db.refresh(item1)
+    assert item1.status == "next" and not item1.blocker
 
 
 def test_declare_host_renews_what_it_keeps_and_gives_back_the_rest(

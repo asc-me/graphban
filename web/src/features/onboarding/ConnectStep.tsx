@@ -276,6 +276,11 @@ export function ConnectStep({
               <CopyBlock text={`cd ~/code/${dir} && ${cmds[3]}`} label="Copy the adopt plan command" />
               <p className="text-[12px] text-muted">Then make the changes, snapshotted first in one manifest:</p>
               <CopyBlock text={cmds[4]} label="Copy the adopt apply command" />
+              <p className="text-[12px] text-muted">
+                Several repositories in one folder? Name the folder; one table plans every checkout in it, and one
+                confirmation adopts them:
+              </p>
+              <CopyBlock text="cd ~/code && gban adopt --all" label="Copy the adopt all command" />
               <p className="text-[11.5px] text-faint">
                 To back out later, <span className="font-mono">{cmds[5]}</span> restores the repo from that manifest.
               </p>
