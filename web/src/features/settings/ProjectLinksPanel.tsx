@@ -1,6 +1,13 @@
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useProjectCtx } from "@/features/ProjectContext";
 import type { ProjectLinkView } from "@/lib/api";
 import { errorDetail } from "@/lib/errors";
@@ -32,13 +39,13 @@ function creator(link: ProjectLinkView): string {
   return "not recorded";
 }
 
-function directionWord(direction: string): string {
+export function directionWord(direction: string): string {
   if (direction === "out") return "outgoing";
   if (direction === "in") return "incoming";
   return "direction not recorded";
 }
 
-function otherProjectId(link: ProjectLinkView, here: string): string {
+export function otherProjectId(link: ProjectLinkView, here: string): string {
   if (link.direction === "out") return link.to_project_id;
   if (link.direction === "in") return link.from_project_id;
   if (link.from_project_id === here) return link.to_project_id;
@@ -46,7 +53,7 @@ function otherProjectId(link: ProjectLinkView, here: string): string {
   return link.to_project_id || link.from_project_id;
 }
 
-function projectLabel(id: string, projects: Project[] | undefined, name?: string): string {
+export function projectLabel(id: string, projects: Project[] | undefined, name?: string): string {
   const found = projects?.find((p) => p.id === id);
   if (found) return `${found.name} (${found.tag})`;
   return name || id;
@@ -60,27 +67,21 @@ function removalText(link: ProjectLinkView): string {
   return "removal not recorded";
 }
 
-function isLive(link: ProjectLinkView): boolean {
+export function isLive(link: ProjectLinkView): boolean {
   return removalText(link) === "live";
 }
 
-/** Settings → Project → Linked projects (GRPH-2658). Lists every link touching this
- * project, adds an outgoing one, and removes either direction after a confirmation. */
-export function ProjectLinksPanel() {
+/** The one create path. Settings renders it inline; {@link CreateProjectLinkDialog} is the same form. */
+export function CreateProjectLinkForm({ onCreated }: { onCreated?: () => void }) {
   const { active } = useProjectCtx();
   const projectId = active?.id ?? "";
-  const links = useProjectLinks(projectId);
   const projects = useProjects();
   const memberships = useMyMemberships();
   const create = useCreateProjectLink(projectId);
-  const remove = useRemoveProjectLink(projectId);
   const [target, setTarget] = React.useState("");
-  const [pendingRemove, setPendingRemove] = React.useState<string | null>(null);
 
   if (!active) return null;
 
-  const results = links.data?.results;
-  const listed = Array.isArray(results) ? results : null;
   const writable = (memberships.data ?? [])
     .filter((m) => m.access === "write" && m.project_id !== active.id)
     .map((m) => ({
@@ -90,7 +91,90 @@ export function ProjectLinksPanel() {
     .sort((a, b) => a.label.localeCompare(b.label));
 
   return (
-    <div className="mb-4" data-testid="project-links">
+    <>
+      <form
+        className="flex max-w-xl flex-wrap items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!target) return;
+          create.mutate(target, { onSuccess: () => onCreated?.() });
+        }}
+      >
+        {memberships.isPending && <p className="text-[12px] text-faint">Loading projects you can write.</p>}
+        {memberships.isError && (
+          <p className="text-body text-red-500" role="alert">
+            {errorDetail(memberships.error, "Could not load projects you can write")}
+          </p>
+        )}
+        {memberships.isSuccess && writable.length === 0 && (
+          <p className="text-[12px] text-faint">You have write access on no other project.</p>
+        )}
+        {memberships.isSuccess && writable.length > 0 && (
+          <select
+            aria-label="Project to link"
+            className={selectClass}
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+          >
+            <option value="">Choose a project</option>
+            {writable.map((p) => (
+              <option key={p.id} value={p.id}>{p.label}</option>
+            ))}
+          </select>
+        )}
+        {memberships.isSuccess && writable.length > 0 && (
+          <Button type="submit" size="sm" disabled={!target || create.isPending}>
+            Add outgoing link
+          </Button>
+        )}
+      </form>
+      {create.isError && (
+        <p className="mt-1 text-body text-red-500" role="alert">
+          {errorDetail(create.error, "Could not add the link")}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** Home opens this. It is the settings form, not a second POST. */
+export function CreateProjectLinkDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent data-testid="create-project-link-dialog" data-component="CreateProjectLinkDialog">
+        <DialogHeader>
+          <DialogTitle>Link to another project</DialogTitle>
+          <DialogDescription>{GRANT}</DialogDescription>
+        </DialogHeader>
+        {open ? <CreateProjectLinkForm onCreated={() => onOpenChange(false)} /> : null}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Settings → Project → Linked projects (GRPH-2658). Lists every link touching this
+ * project, adds an outgoing one, and removes either direction after a confirmation. */
+export function ProjectLinksPanel() {
+  const { active } = useProjectCtx();
+  const projectId = active?.id ?? "";
+  const links = useProjectLinks(projectId);
+  const projects = useProjects();
+  const remove = useRemoveProjectLink(projectId);
+  const [pendingRemove, setPendingRemove] = React.useState<string | null>(null);
+
+  if (!active) return null;
+
+  const results = links.data?.results;
+  const listed = Array.isArray(results) ? results : null;
+
+  return (
+    <div className="mb-4" id="project-links" data-testid="project-links">
       <div className="text-body font-medium text-fg-2">Linked projects</div>
       <p className="mb-2 text-[12px] text-faint">{GRANT}</p>
 
@@ -169,47 +253,7 @@ export function ProjectLinksPanel() {
         </ul>
       )}
 
-      <form
-        className="flex max-w-xl flex-wrap items-center gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!target) return;
-          create.mutate(target);
-        }}
-      >
-        {memberships.isPending && <p className="text-[12px] text-faint">Loading projects you can write.</p>}
-        {memberships.isError && (
-          <p className="text-body text-red-500" role="alert">
-            {errorDetail(memberships.error, "Could not load projects you can write")}
-          </p>
-        )}
-        {memberships.isSuccess && writable.length === 0 && (
-          <p className="text-[12px] text-faint">You have write access on no other project.</p>
-        )}
-        {memberships.isSuccess && writable.length > 0 && (
-          <select
-            aria-label="Project to link"
-            className={selectClass}
-            value={target}
-            onChange={(e) => setTarget(e.target.value)}
-          >
-            <option value="">Choose a project</option>
-            {writable.map((p) => (
-              <option key={p.id} value={p.id}>{p.label}</option>
-            ))}
-          </select>
-        )}
-        {memberships.isSuccess && writable.length > 0 && (
-          <Button type="submit" size="sm" disabled={!target || create.isPending}>
-            Add outgoing link
-          </Button>
-        )}
-      </form>
-      {create.isError && (
-        <p className="mt-1 text-body text-red-500" role="alert">
-          {errorDetail(create.error, "Could not add the link")}
-        </p>
-      )}
+      <CreateProjectLinkForm />
     </div>
   );
 }

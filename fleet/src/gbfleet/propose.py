@@ -2717,3 +2717,481 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                   checked=tuple(checked) + ("auto-merge-armed",),
                   reason="auto-merge enabled; the forge merges when its requirements are met"
                          + (f" ({err})" if err else ""))
+
+
+# --- backport onto stable (GRPH-2622) -----------------------------------------------------------
+
+#: The tag a person or a planner sets. Spelled here because fleet cannot import
+#: the server's models. The service refuses a worker setting the same string.
+BACKPORT_TAG = "backport: stable"
+#: The one long-lived line fixes are cherry-picked onto. GRPH-2621 creates it.
+STABLE_BRANCH = "stable"
+
+#: Receipt detail for a stable land. Must NOT start with `merged by gbfleet:` —
+#: that prefix is the main-branch receipt, and a second one would make the merger
+#: treat the stable land as another main merge.
+BACKPORT_MERGED_DETAIL = "backport merged to stable by gbfleet as"
+
+
+def marked_for_stable(item: dict) -> bool:
+    """True when a person or a planner asked for this fix on `stable`."""
+    tags = item.get("tags") or []
+    if any(isinstance(t, str) and t.strip() == BACKPORT_TAG for t in tags):
+        return True
+    column = item.get("backport")
+    return isinstance(column, dict) and bool(column)
+
+
+def backport_outstanding(item: dict) -> bool:
+    """True when the fix is marked for stable and is not recorded there yet.
+
+    A missing column is outstanding (`marked`), never on stable.
+    """
+    if not marked_for_stable(item):
+        return False
+    column = item.get("backport")
+    state = str(column.get("state") or "marked") if isinstance(column, dict) else "marked"
+    return state != "on_stable"
+
+
+def main_squash(item: dict) -> str:
+    """The squash commit the main merge receipt names, or ""."""
+    found = ""
+    for entry in item.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "url":
+            continue
+        if not str(entry.get("detail") or "").startswith(MERGE_RECEIPT_PREFIX):
+            continue
+        commit = str(entry.get("commit") or "").strip()
+        if commit:
+            found = commit
+    return found
+
+
+def backport_branch(item_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._/-]", "-", (item_id or "").strip()) or "item"
+    return f"backport/{safe}"
+
+
+@dataclass
+class Backport:
+    """What one attempt to land a fix on `stable` decided.
+
+    `write` false is a hold: say nothing on the item, and ask again later.
+    `reopen` sends the same item back to a builder (`status=next`). It is not
+    a bounce — a done item whose main merge has landed cannot be bounced.
+    """
+
+    state: str = "marked"
+    pr: str = ""
+    branch: str = ""
+    main_commit: str = ""
+    stable_commit: str = ""
+    needs_signoff: bool = False
+    reopen: bool = False
+    reason: str = ""
+    write: bool = True
+
+    def column(self) -> dict:
+        return {
+            "target": STABLE_BRANCH,
+            "state": self.state,
+            "pr": self.pr,
+            "main_commit": self.main_commit,
+            "stable_commit": self.stable_commit,
+            "branch": self.branch,
+            "needs_signoff": self.needs_signoff,
+        }
+
+
+def stable_rev(repo: Path) -> str:
+    """The commit `stable` points at, preferring the remote-tracking ref. "" if absent."""
+    for ref in ("origin/stable", "refs/remotes/origin/stable", "stable", "refs/heads/stable"):
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        sha = (done.stdout or "").strip()
+        if done.returncode == 0 and sha:
+            return sha
+    return ""
+
+
+def _git_text(done: subprocess.CompletedProcess) -> str:
+    return f"{done.stderr or ''}\n{done.stdout or ''}"
+
+
+def cherry_pick_onto(repo: Path, commit: str, onto: str) -> tuple[str, str]:
+    """Cherry-pick `commit` onto `onto` in a detached worktree.
+
+    Returns `(sha, how)`. `how` is "" when a new commit was made, "already"
+    when the change is already on `onto`, "conflict" when it did not apply,
+    or another short reason when the pick could not be attempted. The fleet
+    checkout is not moved.
+    """
+    parent = Path(tempfile.mkdtemp(prefix="gb-backport-"))
+    wt = parent / "wt"
+    try:
+        add = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), onto],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        if add.returncode != 0:
+            detail = (add.stderr or add.stdout or "").strip().splitlines()
+            return "", (f"could not check out stable: {detail[-1][:180]}"
+                        if detail else "could not check out stable")
+        pick = _run_cherry_pick(wt, commit, ())
+        text = _git_text(pick)
+        if pick.returncode != 0 and "is a merge but no -m option" in text:
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(wt),
+                           capture_output=True, text=True)
+            pick = _run_cherry_pick(wt, commit, ("-m", "1"))
+            text = _git_text(pick)
+        if pick.returncode != 0:
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(wt),
+                           capture_output=True, text=True)
+            low = text.lower()
+            if ("now empty" in low or "cherry-pick is empty" in low
+                    or "nothing to commit" in low):
+                return onto, "already"
+            if "conflict" in low or "could not apply" in low:
+                return "", "conflict"
+            detail = text.strip().splitlines()
+            return "", (detail[-1][:180] if detail else "cherry-pick failed")
+        sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(wt), capture_output=True, text=True)
+        got = (sha.stdout or "").strip()
+        if sha.returncode != 0 or not got:
+            return "", "cherry-pick left no commit"
+        return got, ""
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt)],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["git", "worktree", "prune"], cwd=str(repo), capture_output=True, text=True,
+        )
+        shutil.rmtree(parent, ignore_errors=True)
+
+
+def _run_cherry_pick(wt: Path, commit: str,
+                     extra: tuple[str, ...]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "cherry-pick", *extra, commit],
+        cwd=str(wt), capture_output=True, text=True,
+    )
+
+
+def patch_id(repo: Path, commit: str) -> str:
+    """Stable patch-id of `commit`, or "" when it cannot be read."""
+    if not (commit or "").strip():
+        return ""
+    show = subprocess.run(
+        ["git", "show", "--format=", "--find-renames", commit],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    if show.returncode != 0 or not (show.stdout or "").strip():
+        return ""
+    done = subprocess.run(
+        ["git", "patch-id", "--stable"],
+        cwd=str(repo), input=show.stdout, capture_output=True, text=True,
+    )
+    parts = (done.stdout or "").split()
+    if done.returncode != 0 or not parts:
+        return ""
+    return parts[0]
+
+
+def patch_ids_match(repo: Path, left: str, right: str) -> bool | None:
+    """Whether two commits are the same change.
+
+    None when either diff cannot be read. That is not a mismatch: an unreadable
+    diff must not auto-merge and must not be sent back as a conflict.
+    """
+    a, b = patch_id(repo, left), patch_id(repo, right)
+    if not a or not b:
+        return None
+    return a == b
+
+
+def _is_green(green: set[str], head: str) -> bool:
+    return any(same_commit(head, commit) for commit in green)
+
+
+def _point_branch(repo: Path, branch: str, sha: str) -> None:
+    """Point a local branch at `sha` and publish it when this clone has a remote."""
+    subprocess.run(
+        ["git", "branch", "-f", branch, sha],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    from . import worktree as wt_mod
+    wt_mod.push_commit(repo, sha, branch)
+
+
+def _backport_body(item_id: str, main: str) -> str:
+    return (
+        f"Items: {item_id}\n\n"
+        f"Cherry-pick of {main} onto stable.\n"
+        "The sign-off on main covers this change when the diff matches.\n"
+    )
+
+
+def _column(item: dict) -> dict:
+    raw = item.get("backport")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _load_pr(repo: Path, selector: str) -> tuple[dict | None, str]:
+    if not selector:
+        return None, ""
+    return view(repo, selector)
+
+
+def _open_stable_pr(repo: Path, item_id: str, branch: str) -> dict | None:
+    """An open PR into `stable` that names this item, or None."""
+    try:
+        done = _gh(
+            repo, "pr", "list", "--state", "open", "--base", STABLE_BRANCH,
+            "--limit", "100", "--json",
+            "number,url,headRefName,headRefOid,baseRefName,title,body,state,isDraft",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    for pr in rows:
+        if not isinstance(pr, dict):
+            continue
+        if str(pr.get("baseRefName") or "") not in ("", STABLE_BRANCH):
+            continue
+        title = str(pr.get("title") or "")
+        body = str(pr.get("body") or "")
+        head = str(pr.get("headRefName") or "")
+        if item_id and (item_id in title or item_id in body or head == branch):
+            return pr
+    return None
+
+
+def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str) -> Backport:
+    """Mark the stable PR ready and squash-merge it. No new sign-off.
+
+    The caller has already checked that the diff matches and CI is green.
+    A forge that has not landed yet is a hold, not a conflict.
+    """
+    try:
+        _gh(repo, "pr", "ready", selector)
+        done = _gh(
+            repo, "pr", "merge", selector, "--squash", "--auto",
+            "--match-head-commit", head,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Backport(
+            state=state_fields.state, pr=state_fields.pr, branch=state_fields.branch,
+            main_commit=state_fields.main_commit, stable_commit=head,
+            needs_signoff=state_fields.needs_signoff, write=False,
+            reason=f"stable merge waiting: {exc}",
+        )
+    if done.returncode != 0:
+        detail = _git_text(done).strip().splitlines()
+        return Backport(
+            state=state_fields.state, pr=state_fields.pr, branch=state_fields.branch,
+            main_commit=state_fields.main_commit, stable_commit=head,
+            needs_signoff=state_fields.needs_signoff, write=False,
+            reason="stable merge waiting: "
+                   + (detail[-1][:160] if detail else str(done.returncode)),
+        )
+    pr, err = view(repo, selector)
+    if pr is not None and str(pr.get("state") or "").upper() == "MERGED":
+        commit = _merge_commit(pr) or head
+        return Backport(
+            state="on_stable", pr=str(pr.get("url") or state_fields.pr),
+            branch=str(pr.get("headRefName") or state_fields.branch),
+            main_commit=state_fields.main_commit, stable_commit=commit,
+            needs_signoff=False, write=True,
+            reason="cherry-pick merged to stable",
+        )
+    return Backport(
+        state=state_fields.state, pr=state_fields.pr, branch=state_fields.branch,
+        main_commit=state_fields.main_commit, stable_commit=head,
+        needs_signoff=state_fields.needs_signoff, write=False,
+        reason="auto-merge armed on the stable PR" + (f" ({err})" if err else ""),
+    )
+
+
+def _finish_signed(repo: Path, item: dict, green: set[str], main: str,
+                   branch: str, pr_url: str) -> Backport:
+    """A conflict (or a diff that did not match) waits on an independent sign-off.
+
+    When the latest sign-off names the stable PR's head and that head is green,
+    merge it. Until then, hold — do not send the item back on every tick.
+    """
+    item_id = str(item.get("id") or "")
+    pr, err = _load_pr(repo, pr_url)
+    if pr is None:
+        pr = _open_stable_pr(repo, item_id, branch)
+        err = err or "backport conflict waits on a stable PR and a sign-off"
+    if pr is None:
+        return Backport(
+            state="conflict", pr=pr_url, branch=branch, main_commit=main,
+            needs_signoff=True, write=False, reason=err,
+        )
+    head = str(pr.get("headRefOid") or "")
+    url = str(pr.get("url") or pr_url)
+    name = str(pr.get("headRefName") or branch)
+    reviewed = reviewed_commit(item)
+    waiting = Backport(
+        state="conflict", pr=url, branch=name, main_commit=main, stable_commit=head,
+        needs_signoff=True, write=False,
+        reason="backport conflict waits on an independent sign-off and green CI",
+    )
+    if not head or not reviewed or not same_commit(reviewed, head) or not _is_green(green, head):
+        return waiting
+    if str(pr.get("state") or "").upper() == "MERGED":
+        return Backport(
+            state="on_stable", pr=url, branch=name, main_commit=main,
+            stable_commit=_merge_commit(pr) or head, needs_signoff=False, write=True,
+            reason="signed-off backport is on stable",
+        )
+    return _land_clean(
+        repo, state_fields=waiting, selector=url or pr_url or name, head=head,
+    )
+
+
+def _open_cherry_pick(repo: Path, item: dict, main: str, branch: str) -> Backport:
+    onto = stable_rev(repo)
+    if not onto:
+        return Backport(
+            state="marked", main_commit=main, branch=branch, write=False,
+            reason="stable is not in this clone",
+        )
+    if not main:
+        return Backport(
+            state="marked", branch=branch, write=False,
+            reason="no main squash commit to cherry-pick",
+        )
+    sha, how = cherry_pick_onto(repo, main, onto)
+    if how == "conflict":
+        # The builder's seat is this branch, cut from stable. Leaving it
+        # uncreated is how the next spawn checked out main and opened a PR
+        # there, which the merger will not land while the main receipt stands.
+        _point_branch(repo, branch, onto)
+        return Backport(
+            state="conflict", main_commit=main, branch=branch, needs_signoff=True,
+            reopen=True,
+            reason="cherry-pick onto stable conflicted; a builder resolves it",
+        )
+    if how == "already":
+        return Backport(
+            state="on_stable", main_commit=main, stable_commit=sha or onto,
+            branch=branch, reason="the change is already on stable",
+        )
+    if how:
+        return Backport(
+            state="marked", main_commit=main, branch=branch, write=False, reason=how,
+        )
+    matched = patch_ids_match(repo, main, sha)
+    if matched is None:
+        return Backport(
+            state="marked", main_commit=main, stable_commit=sha, branch=branch,
+            write=False,
+            reason="could not compare the cherry-pick diff to the merged change",
+        )
+    item_id = str(item.get("id") or "")
+    _point_branch(repo, branch, sha)
+    opened = propose(
+        repo, branch, STABLE_BRANCH,
+        title=f"{item_id}: backport to stable",
+        body=_backport_body(item_id, main),
+        head=sha,
+    )
+    if matched is False:
+        return Backport(
+            state="conflict", pr=opened.url, branch=branch, main_commit=main,
+            stable_commit=sha, needs_signoff=True, reopen=True,
+            reason="cherry-pick applied but its diff does not match the merged change; "
+                   "it needs an independent sign-off",
+        )
+    if not opened.url:
+        return Backport(
+            state="marked", main_commit=main, stable_commit=sha, branch=branch,
+            write=False, reason=opened.reason or "could not open the stable PR",
+        )
+    return Backport(
+        state="pending", pr=opened.url, branch=branch, main_commit=main,
+        stable_commit=sha, reason="cherry-pick applied cleanly; waiting on CI",
+    )
+
+
+def _advance_pending(repo: Path, item: dict, green: set[str], main: str,
+                     branch: str, pr_url: str) -> Backport:
+    pr, err = _load_pr(repo, pr_url)
+    if pr is None:
+        return Backport(
+            state="pending", pr=pr_url, branch=branch, main_commit=main, write=False,
+            reason=err or "stable PR not readable",
+        )
+    head = str(pr.get("headRefOid") or "")
+    url = str(pr.get("url") or pr_url)
+    name = str(pr.get("headRefName") or branch)
+    state = str(pr.get("state") or "").upper()
+    matched = patch_ids_match(repo, main, head) if head else None
+    if matched is None:
+        return Backport(
+            state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
+            write=False, reason="could not compare the stable diff to the merged change",
+        )
+    if matched is False:
+        return Backport(
+            state="conflict", pr=url, branch=name, main_commit=main, stable_commit=head,
+            needs_signoff=True, reopen=True,
+            reason="stable PR diff does not match the merged change",
+        )
+    if state == "MERGED":
+        return Backport(
+            state="on_stable", pr=url, branch=name, main_commit=main,
+            stable_commit=_merge_commit(pr) or head,
+            reason="stable PR merged",
+        )
+    if not _is_green(green, head):
+        return Backport(
+            state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
+            write=False, reason="waiting on CI",
+        )
+    current = Backport(
+        state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
+    )
+    return _land_clean(repo, state_fields=current, selector=url or name, head=head)
+
+
+def advance_backport(repo: Path, item: dict, *, green: set[str],
+                     main_commit: str = "") -> Backport | None:
+    """Move one marked item toward `stable`. None when it is not a backport.
+
+    A clean cherry-pick whose patch-id matches the squash is opened against
+    `stable` and merged once `green` contains that head — the sign-off on main
+    covers the content. A conflict, or a diff that does not match, sets
+    `reopen` so the same item goes back to a builder and that PR needs its own
+    sign-off. `stable` missing from this clone is a hold, not a success.
+    """
+    if not marked_for_stable(item):
+        return None
+    column = _column(item)
+    state = str(column.get("state") or "marked")
+    if state == "on_stable":
+        return None
+    item_id = str(item.get("id") or "")
+    main = (main_commit or str(column.get("main_commit") or "") or main_squash(item)).strip()
+    branch = str(column.get("branch") or "") or backport_branch(item_id)
+    pr_url = str(column.get("pr") or "")
+    if state == "conflict":
+        return _finish_signed(repo, item, green, main, branch, pr_url)
+    if state == "pending" and pr_url:
+        return _advance_pending(repo, item, green, main, branch, pr_url)
+    return _open_cherry_pick(repo, item, main, branch)

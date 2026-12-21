@@ -88,6 +88,7 @@ from .until_notices import (
     FRUITLESS_BACKOFF_S, FRUITLESS_BACKOFF_MAX_S, SpawnTransient, _TRANSIENT_SIGNS,
     transient_spawn_failure, SlotStall, CapError, Report, _prd_stuck, notify_outcome,
     PRUNE_RECHECK_SECONDS, PRUNE_PR_LIMIT, _wave_prs, _prune_wave_slots, _note_slot_stall,
+    notify_worktree_unavailable,
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
@@ -1304,6 +1305,38 @@ def observations_role_warning(client: Graphban) -> str:
     return ""
 
 
+def _done_for_prune(planner) -> tuple[set[str], set[str]]:
+    """`(done item ids, branches whose recorded items are all done)`.
+
+    The branch half is the item's own `branch` field, not a drain lease
+    (GRPH-2679). The server deletes the lease row when the child finishes, so
+    the checkout's item has to be read from the item record. A branch that
+    nobody records is absent: unknown is not finished. A branch recorded by an
+    item that is not done is absent too. `review` is not done — the branch may
+    still be the only copy of the work under review. An unread board is two
+    empty sets, which removes nothing.
+    """
+    rows = item_status(planner)
+    done = {
+        item for item, row in rows.items()
+        if isinstance(row, dict) and str(row.get("status") or "") == "done"
+    }
+    owners: dict[str, set[str]] = {}
+    for item, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        branch = str(row.get("branch") or "").strip()
+        if branch:
+            owners.setdefault(branch, set()).add(item)
+    finished = {branch for branch, items in owners.items() if items <= done}
+    return done, finished
+
+
+def _done_item_ids(planner) -> set[str]:
+    """Item ids the ledger says are done. An unread board is empty, which removes nothing."""
+    return _done_for_prune(planner)[0]
+
+
 def _loop(
     wave: Wave,
     children: list[Child],
@@ -1910,6 +1943,22 @@ def _loop(
                         cooled.add(seed)
                         delegated.discard(seed)
                     return "failed"
+                except wt_mod.WorktreeUnavailable as exc:
+                    # GRPH-2679. The slot search found no path it could cut. Not a
+                    # ConfigError the log alone carries, and not a spin: the item
+                    # stays next, and the notice names it and the path.
+                    notify_worktree_unavailable(
+                        planner, item=seed or exc.item, path=str(exc.path),
+                        prd=None if line else prd, on_notice=on_notice,
+                    )
+                    _record_spawn_failed(seed, exc)
+                    if seed:
+                        _withdraw_spawn(seed, want or "cheap")
+                        cooled.add(seed)
+                        delegated.discard(seed)
+                        retry.discard(seed)
+                        _note_left(seed, exc)
+                    return "failed"
                 except Exception as exc:
                     # GRPH-1753. One item's spawn failure is not the wave's death.
                     # Withdraw the delegation this pass opened and cool the item so
@@ -1997,7 +2046,10 @@ def _loop(
         # hosts serving a scope this run does not seat. A run with no record passes none.
         _prune_wave_slots(
             wave, repo, wave_name, base, prune_state,
-            leases=drain.leases if drain is not None else None)
+            leases=drain.leases if drain is not None else None,
+            children=children,
+            done_of=lambda: _done_for_prune(planner),
+        )
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.
         # Touching here is what keeps a long drain from being read as that.
@@ -2293,7 +2345,7 @@ def _loop(
         try:
             need = _wanted_workers(planner, supervisor, live_n=len(live),
                                    max_workers=limits.max_workers, prd=prd, line=line,
-                                   **_drain_args(live))
+                                   wave=wave, **_drain_args(live))
         except (ServerUnreachable, ToolFailed) as exc:
             # D-i: no new spawns while unreachable. Live children run to their lease.
             # GRPH-1813: with nobody live this is not the spawn cap. A fleet_status
@@ -2336,7 +2388,7 @@ def _loop(
             try:
                 need = _wanted_workers(planner, supervisor, live_n=len(live),
                                        max_workers=limits.max_workers, prd=prd, line=line,
-                                       **_drain_args(live))
+                                       wave=wave, **_drain_args(live))
             except ServerUnreachable as exc:
                 wd.retry("wanted_workers(recheck)", exc)
                 sleep(poll)

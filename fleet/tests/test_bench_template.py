@@ -29,7 +29,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "1.0.3" and len(tpl.tasks) >= 16
+    assert tpl.version == "1.0.4" and len(tpl.tasks) >= 16
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -190,6 +190,9 @@ def test_literal_reading_of_build_brief_passes_held_out_tests(task, repo, tmp_pa
     assert fixture.BUILD[n][2] == rule, f"{task.id}: suite.toml brief and fixture stub disagree"
     assert rule in LITERAL, (f"{task.id}: no literal implementation of its brief {rule!r}; "
                              "write one from the wording alone, then make the held-out tests agree")
+    # The manifest carries the same literal, so `bench validate` runs what this test reviews.
+    assert dict(task.literal) == {f"pkg/m{n}.py": LITERAL[rule]}, (
+        f"{task.id}: suite.toml [task.literal] is not the literal reading of its brief")
     ok, out = _held_out_passes(repo, task, LITERAL[rule], tmp_path)
     assert ok, f"{task.id}: a literal reading of the brief fails its held-out tests\n{out}"
 

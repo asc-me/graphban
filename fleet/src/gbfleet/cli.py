@@ -1027,6 +1027,14 @@ def report(wave: Wave, out=None) -> None:
         print(f"NOTICE {wave.model_notice}", file=out)
     for line in wave.lease_moved:
         print(f"LEASE MOVED {line}", file=out)
+    # GRPH-2675. Claims the server's offline sweep cleared while this wave ran. The holder
+    # may have been a live builder gone quiet, so the count is printed where a planner sees
+    # it, not left to read as ordinary in_progress/next churn.
+    if wave.requeued_offline:
+        print(f"REQUEUED {len(wave.requeued_offline)} claim(s) cleared by the offline sweep",
+              file=out)
+        for line in wave.requeued_offline:
+            print(f"  {line}", file=out)
     for key, seconds in sorted(wave.silent.items()):
         print(f"QUIET {key}: wrote nothing for {seconds:.0f}s (local)", file=out)
     for key, seconds in sorted(wave.quiet.items()):

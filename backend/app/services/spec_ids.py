@@ -7,6 +7,12 @@ A link-time clash — the console already holds that id and answers ``renumbered
 the stored id everywhere this project points at it. The renumber row and the ledger event
 keep the old id: that is the map. Reservation blocks are not implemented: the contract
 does not state their wire shape, so the allocator stays the single-id call.
+
+The console's counter may predate the link and answer from 1 while the box already holds
+PRDs up to 136 (GRPH-2673). An answer already held here, or at or below the project's
+highest number, is not usable: the box mints provisionally instead of storing a number
+old commits, memory and docs already cite for a different PRD. The wire request stays
+``{kind}`` — the contract (spec-sync-contract.md section 9) states no floor field.
 """
 from __future__ import annotations
 
@@ -66,13 +72,39 @@ def _number_for(db: Session, project_id: str, doc_id: str) -> int:
     return (db.scalar(select(func.max(Prd.number)).where(Prd.project_id == project_id)) or 0) + 1
 
 
+def _floor(db: Session, project_id: str, exclude_id: str | None = None) -> int:
+    """The highest PRD ``number`` this project holds. ``exclude_id`` leaves out the row
+    being renamed: its own provisional number is not one another PRD cites."""
+    from sqlalchemy import func
+
+    stmt = select(func.max(Prd.number)).where(Prd.project_id == project_id)
+    if exclude_id is not None:
+        stmt = stmt.where(Prd.id != exclude_id)
+    return db.scalar(stmt) or 0
+
+
+def _usable(db: Session, project_id: str, doc_id: str, exclude_id: str | None = None) -> bool:
+    """Whether a console-allocated id can be stored here (GRPH-2673).
+
+    Not when the box already holds it, and not when its number is at or below the
+    project's floor: an unseeded console counter answers low numbers that old commits,
+    memory and docs already cite for a different PRD.
+    """
+    if db.get(Prd, (project_id, doc_id)) is not None:
+        return False
+    match = re.search(r"(\d+)$", doc_id)
+    return match is None or int(match.group(1)) > _floor(db, project_id, exclude_id)
+
+
 def allocate_for_create(db: Session, project_id: str) -> tuple[str, int, bool]:
     """``(stored id, number, provisional)`` for a new PRD.
 
     Unlinked, or a link the allocator cannot see (``not_linked``), mints locally and is
     not provisional: callers that only pretend the box is linked keep today's ids.
-    A linked box whose allocator answers takes that id. Any other failure while linked
-    — the console is unreachable — mints a provisional id.
+    A linked box whose allocator answers an id it can store takes that id. Any other
+    outcome while linked — the console unreachable, or an answer already held or at or
+    below the project's floor (an unseeded console counter, GRPH-2673) — mints a
+    provisional id.
     """
     from app.services import keys
     from app.services import project_sync_client as client
@@ -86,16 +118,15 @@ def allocate_for_create(db: Session, project_id: str) -> tuple[str, int, bool]:
     if result.reason == "not_linked":
         stored, number = keys.mint(db, project_id, "prd")
         return stored, number, False
-    if result.status == "ok" and result.doc_id:
-        if db.get(Prd, (project_id, result.doc_id)) is not None:
-            raise SpecIdError(f"{result.doc_id} is already a PRD in this project")
+    if result.status == "ok" and result.doc_id and _usable(db, project_id, result.doc_id):
         return result.doc_id, _number_for(db, project_id, result.doc_id), False
     stored, number = keys.mint(db, project_id, "prd")
     return stored, number, True
 
 
 def claim_provisional(db: Session, prd: Prd) -> Prd | None:
-    """Rename a provisional PRD to the console's id. None when the allocator still cannot.
+    """Rename a provisional PRD to the console's id. None when the allocator still cannot,
+    or its answer is not usable (already held, or at or below the floor — GRPH-2673).
 
     Does not push. A provisional id is never left for a clash to renumber.
     """
@@ -116,7 +147,9 @@ def claim_provisional(db: Session, prd: Prd) -> Prd | None:
         prd.spec_id_provisional = False
         db.commit()
         return prd
-    if db.get(Prd, (project_id, result.doc_id)) is not None:
+    # The floor leaves out this PRD's own provisional number: the console catching up
+    # to it is a rename to the same number, not a reuse of another PRD's (GRPH-2673).
+    if not _usable(db, project_id, result.doc_id, exclude_id=old):
         return None
     citations = rewrite_prd_id(db, project_id, old, result.doc_id)
     db.commit()

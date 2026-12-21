@@ -37,7 +37,7 @@ from .headroom import Headroom
 from . import scheduler as sched
 from .supervisor import (
     _declared_into, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, _start, item_status,
-    saved_host_id,
+    note_requeued_offline, saved_host_id,
 )
 from .until_record import (
     ConfigError, DrainView, _CONFIG_CODES, _Repeats, _dependencies_not_done, _held_on_server,
@@ -2800,6 +2800,7 @@ def _wanted_workers(
     owner: "sched.CycleOwners | None" = None,
     spend: dict | None = None,
     leased: dict | None = None,
+    wave: Wave | None = None,
 ) -> int:
     """How many more workers to start: free clusters, bounded by the slots live children leave.
 
@@ -2878,7 +2879,9 @@ def _wanted_workers(
     # other view builds the whole measured matrix — 371KB of a 382KB reply on the box, which
     # timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
     # an unknown view as `lean`, so this is no worse there.
-    supervisor.call("fleet_status", view="roster")
+    # GRPH-2675: this read fires the offline sweep too, so count what it clears here — the
+    # sweep is idempotent and a later watch_tick read would report nothing for the same row.
+    note_requeued_offline(wave, supervisor.call("fleet_status", view="roster"))
     if scopes is not None:
         seated = sched.plan(free, scopes, live_n=live_n, max_workers=max_workers,
                             capacity=capacity, live_scopes=live_scopes)
