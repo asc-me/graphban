@@ -18,11 +18,21 @@ Sabotage, each run against this file:
   `github_rate.bind`): the wiring test fails.
 - Make `propose._gh` gate on any hold instead of the call's budget: the GraphQL hold
   kills the REST create fallback, and test_propose_rest_fallback.py goes red.
+- In `GithubRate.active_hold`, drop the identity filter: the foreign-identity CALL test
+  gates bob on alice's hold.
+- In `GithubRate.seed_from_record`, drop the identity match or the None-reset skip: the
+  seed tests take a foreign or endless hold.
+- In `GithubRate.note`, drop the `_unreadable_reset_epoch` fallback (reset_at None again):
+  the bounded-reset tests see an endless hold.
+- In `GithubRate.summary`, drop the None-reset skip: the never-post test posts a hold
+  other hosts cannot end.
+- In `until_notices.rate_limit_text`, lowercase the label again: the text tests read
+  "graphql" where the PRD says GraphQL.
 """
 from __future__ import annotations
 
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +46,10 @@ from gbfleet.until_record import DrainView
 NOW = datetime(2026, 12, 20, 11, 0, tzinfo=timezone.utc)
 RESET = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 LATER = datetime(2026, 12, 20, 12, 0, 1, tzinfo=timezone.utc)
+
+#: Captured at import, before the autouse conftest pin replaces it: the probe's own test
+#: runs the real body against a stubbed subprocess.
+_REAL_PROBE_RATE_RESET = github_rate._probe_rate_reset
 
 
 def _limited(reset: datetime | None = RESET, kind: str = "graphql") -> subprocess.CompletedProcess:
@@ -149,18 +163,26 @@ def test_gh_gates_only_the_budget_the_call_draws_on(monkeypatch, tmp_path: Path)
     assert got.returncode == 0 and len(calls) == 1
 
 
-def test_an_unreadable_reset_stays_held_but_is_not_persisted(tmp_path: Path):
+def test_an_unreadable_reset_is_bounded_and_ends(tmp_path: Path):
+    """The bounce: `gh pr create` prints GitHub's sentence without the response headers,
+    so the text names no reset — the common case, not an edge. The hold must still end
+    (bounded to one window when the exempt endpoint cannot be asked), and a later process
+    must inherit an endable clock, not an endless hold."""
     budget = GithubRate()
     budget.identity = "octocat"
     budget.bind(tmp_path)
     ev = budget.note(_limited(reset=None), now=NOW)
-    assert ev is not None and ev.reset_at is None
-    # No readable clock: this process stays held rather than treating the budget as free.
-    assert budget.active_hold(now=LATER) is not None
+    assert ev is not None
+    bounded = NOW + timedelta(hours=1)
+    assert ev.reset_at == bounded, "a resetless failure must be bounded, not held forever"
+    assert budget.active_hold(now=NOW) is not None
+    assert budget.active_hold(now=bounded) is None, "the bounded hold must end"
+    # The bounded reset IS persisted: a later process is held only until it passes.
     fresh = GithubRate()
     fresh.bind(tmp_path)
-    assert fresh.active_hold(now=NOW) is None, "an unreadable reset must not hold a later process"
-    # A readable reset IS persisted, and an expired one is dropped on load.
+    assert fresh.active_hold(now=NOW) is not None
+    assert fresh.active_hold(now=bounded) is None
+    # A readable reset is persisted as read, and an expired one is dropped on load.
     budget.note(_limited(), now=NOW)
     loaded = GithubRate()
     loaded.bind(tmp_path)
@@ -168,8 +190,115 @@ def test_an_unreadable_reset_stays_held_but_is_not_persisted(tmp_path: Path):
     assert loaded.active_hold(now=LATER) is None
 
 
+def test_an_unreadable_reset_is_read_from_the_exempt_endpoint(monkeypatch):
+    """`gh api rate_limit` does not count against the limit, so the true reset is read
+    from it before falling back to the window bound."""
+    budget = GithubRate()
+    budget.identity = "octocat"
+    asked: list[str] = []
+
+    def probe(limit):
+        asked.append(limit)
+        return (NOW + timedelta(minutes=20)).timestamp()
+
+    monkeypatch.setattr(github_rate, "_probe_rate_reset", probe)
+    ev = budget.note(_limited(reset=None), now=NOW)
+    assert ev is not None and ev.reset_at == NOW + timedelta(minutes=20)
+    assert asked == ["graphql"]
+    # A probe naming a past reset is not a future clock: the window bound applies.
+    monkeypatch.setattr(github_rate, "_probe_rate_reset",
+                        lambda limit: (NOW - timedelta(hours=1)).timestamp())
+    rest = budget.note(_limited(reset=None, kind="rest"), now=NOW)
+    assert rest is not None and rest.reset_at == NOW + timedelta(hours=1)
+
+
+def test_a_secondary_limit_without_retry_after_is_bounded_to_a_minute():
+    budget = GithubRate()
+    budget.identity = "octocat"
+    done = subprocess.CompletedProcess(
+        ["gh"], 1, "",
+        "GraphQL: You have exceeded a secondary rate limit. "
+        "Please wait a few minutes before you try again.")
+    ev = budget.note(done, now=NOW)
+    assert ev is not None and ev.limit == "graphql"
+    assert ev.reset_at == NOW + timedelta(seconds=60)
+    assert budget.active_hold(now=NOW + timedelta(seconds=60)) is None
+
+
+def test_probe_rate_reset_reads_the_exempt_endpoint(monkeypatch):
+    monkeypatch.setattr(github_rate, "_probe_rate_reset", _REAL_PROBE_RATE_RESET)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "1797880000\n", "")
+
+    monkeypatch.setattr(github_rate.subprocess, "run", fake_run)
+    assert github_rate._probe_rate_reset("graphql") == 1797880000.0
+    assert github_rate._probe_rate_reset("rest") == 1797880000.0
+    assert calls == [
+        ["gh", "api", "rate_limit", "--jq", ".resources.graphql.reset"],
+        ["gh", "api", "rate_limit", "--jq", ".resources.core.reset"]]
+    # A failed ask or a non-numeric answer is None, not a guess.
+    monkeypatch.setattr(github_rate.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "boom"))
+    assert github_rate._probe_rate_reset("graphql") is None
+    monkeypatch.setattr(github_rate.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "null", ""))
+    assert github_rate._probe_rate_reset("graphql") is None
+
+
+def test_a_resetless_failure_does_not_gate_the_drain_forever(tmp_path: Path):
+    """The bounce's repro, end to end: host A hits the limit with no reset in the text;
+    B seeds from A's post; both are free once the bounded reset passes; A's restart does
+    not re-import an endless hold from B."""
+    a = GithubRate()
+    a.identity = "octocat"
+    a.bind(tmp_path / "a")
+    ev = a.note(_limited(reset=None), now=NOW)
+    assert ev is not None
+    bounded = ev.reset_at
+    posted = a.summary(now=NOW)
+    assert posted["identities"]["octocat"]["reset_at"] == bounded.isoformat()
+
+    b = GithubRate()
+    b.identity = "octocat"
+    row = {"identity": "octocat", "active": True, **posted["identities"]["octocat"]}
+    b.seed_from_record({"measured": True, "identities": [row]}, now=NOW)
+    assert b.gate(now=NOW) is not None
+    assert b.gate(now=bounded) is None, "the seeded hold must end at the same reset"
+    # After the reset both hosts post a clear budget, and A's restart stays free.
+    assert a.summary(now=bounded) == {"measured": True, "identities": {}}
+    assert b.summary(now=bounded) == {"measured": True, "identities": {}}
+    fresh = GithubRate()
+    fresh.bind(tmp_path / "a")
+    fresh.seed_from_record(b.summary(now=bounded), now=bounded)
+    assert fresh.gate(now=bounded) is None
+
+
+def test_a_hold_with_no_reset_is_never_posted_or_seeded():
+    """A None-reset row in the record (an older host posted one) must not gate any host,
+    and this host never posts one: a hold other hosts cannot end is the endless hold."""
+    budget = GithubRate()
+    budget.identity = "octocat"
+    budget.holds[("octocat", "graphql")] = RateEvent(
+        identity="octocat", kind="person", limit="graphql", reset_at=None,
+        remaining=0, seen_at=NOW)
+    assert budget.summary(now=NOW) == {"measured": True, "identities": {}}
+
+    other = GithubRate()
+    other.identity = "octocat"
+    other.seed_from_record({"measured": True, "identities": [
+        {"identity": "octocat", "kind": "person", "limit": "graphql",
+         "reset_at": None, "remaining": 0, "seen_at": NOW.isoformat(), "active": True}]},
+        now=NOW)
+    assert other.holds == {}
+    assert other.gate(now=NOW) is None
+
+
 def test_seed_from_record_takes_active_holds_only():
     budget = GithubRate()
+    budget.identity = "octocat"
     row = {"identity": "octocat", "kind": "person", "limit": "graphql",
            "reset_at": RESET.isoformat(), "remaining": 0,
            "seen_at": NOW.isoformat(), "active": True}
@@ -177,6 +306,10 @@ def test_seed_from_record_takes_active_holds_only():
         row,
         {**row, "identity": "expired", "reset_at": NOW.isoformat()},
         {**row, "identity": "inactive", "active": False},
+        # A different budget key, so a dropped identity match / None-reset skip would
+        # actually add a hold here instead of colliding with the local one.
+        {**row, "identity": "someone-else", "limit": "rest"},
+        {**row, "reset_at": None, "limit": "rest"},
     ]}
     budget.seed_from_record(block, now=NOW)
     assert set(budget.holds) == {("octocat", "graphql")}
@@ -192,6 +325,30 @@ def test_seed_from_record_takes_active_holds_only():
     budget.holds[("octocat", "graphql")] = mine
     budget.seed_from_record(block, now=NOW)
     assert budget.holds[("octocat", "graphql")] is mine
+
+
+def test_another_identitys_hold_does_not_gate_this_host():
+    """The bounce: host B logged in as bob was gated by alice's hold, waited on her
+    allowance, and reposted it as its own. A separate identity is a separate budget."""
+    b = GithubRate()
+    b.identity = "bob"
+    alice_row = {"identity": "alice", "kind": "person", "limit": "graphql",
+                 "reset_at": RESET.isoformat(), "remaining": 0,
+                 "seen_at": NOW.isoformat(), "active": True}
+    b.seed_from_record({"measured": True, "identities": [alice_row]}, now=NOW)
+    assert b.holds == {}, "another identity's hold must not be taken"
+    assert b.gate(now=NOW) is None
+    assert b.summary(now=NOW) == {"measured": True, "identities": {}}
+    # Even a foreign hold already in the map (an older build seeded it) does not gate bob.
+    b.holds[("alice", "graphql")] = RateEvent(
+        identity="alice", kind="person", limit="graphql", reset_at=RESET,
+        remaining=0, seen_at=NOW)
+    assert b.active_hold(now=NOW) is None
+    assert b.gate(now=NOW) is None
+    # bob's own hold still gates bob.
+    ev = b.note(_limited(), now=NOW)
+    assert ev is not None and ev.identity == "bob"
+    assert b.gate(now=NOW) is not None
 
 
 def test_resolve_identity_does_not_probe_github_while_held(monkeypatch):
@@ -273,6 +430,7 @@ def test_keep_posts_the_budget_and_reposts_when_the_reset_passes(monkeypatch):
 def test_refresh_seeds_the_gate_from_the_record():
     """CALL. `DrainView.refresh` is where another host's hold reaches this host. Dropping
     the seed leaves this host calling GitHub against a spent shared budget."""
+    github_rate._budget.identity = "octocat"
     record = {"id": "d1", "name": "main", "scopes": [], "spend": {}, "leases": [],
               "github_rate_limits": {"measured": True, "identities": [
                   {"identity": "octocat", "kind": "person", "limit": "graphql",
@@ -291,6 +449,46 @@ def test_refresh_seeds_the_gate_from_the_record():
     assert github_rate.gate(now=NOW) is not None
 
 
+def test_refresh_does_not_seed_another_identitys_hold():
+    """CALL. The same refresh, for a host acting as someone else: alice's hold must not
+    gate bob, and bob must not repost it as his own."""
+    github_rate._budget.identity = "bob"
+    record = {"id": "d1", "name": "main", "scopes": [], "spend": {}, "leases": [],
+              "github_rate_limits": {"measured": True, "identities": [
+                  {"identity": "alice", "kind": "person", "limit": "graphql",
+                   "reset_at": RESET.isoformat(), "remaining": 0,
+                   "seen_at": NOW.isoformat(), "active": True, "hosts": ["box-b"]}]}}
+
+    class _Planner:
+        def call(self, tool, **_kw):
+            assert tool == "fleet_status"
+            return {"drains": [record]}
+
+    DrainView(ref="main").refresh(_Planner())
+    assert github_rate.active(now=NOW) == []
+    assert github_rate.gate(now=NOW) is None
+    assert github_rate.summary(now=NOW) == {"measured": True, "identities": {}}
+
+
+def test_gh_is_not_gated_by_another_identitys_hold(monkeypatch, tmp_path: Path):
+    """CALL. `propose._gh` consults the gate on every drain gh call: a foreign identity's
+    hold must let the real call through, not idle a host with its own allowance."""
+    github_rate._budget.identity = "bob"
+    github_rate._budget.holds[("alice", "graphql")] = RateEvent(
+        identity="alice", kind="person", limit="graphql", reset_at=RESET,
+        remaining=0, seen_at=NOW)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(propose_mod.subprocess, "run", fake_run)
+    got = propose_mod._gh(tmp_path, "pr", "view", "1")
+    assert got.returncode == 0
+    assert calls == [["gh", "pr", "view", "1"]]
+
+
 def test_notify_rate_limit_posts_once_clears_and_retries(monkeypatch):
     class _Notice:
         def __init__(self):
@@ -307,7 +505,7 @@ def test_notify_rate_limit_posts_once_clears_and_retries(monkeypatch):
     github_rate._budget.identity = "octocat"
     github_rate.note(_limited(), now=NOW)
     posted = until_notices.notify_rate_limit(planner, "main", posted=None)
-    assert posted and "octocat" in posted and "graphql" in posted
+    assert posted and "octocat" in posted and "GraphQL" in posted
     assert planner.posts[-1]["outcome"] == "rate_limit"
     assert planner.posts[-1]["drain"] == "main"
     assert planner.posts[-1]["text"] == posted
@@ -458,7 +656,7 @@ def test_rate_limit_text_names_each_hold():
                   remaining=None, seen_at=NOW),
     ]
     text = until_notices.rate_limit_text(events)
-    assert "waiting on GitHub's graphql limit for octocat until 2026-12-20T12:00:00Z" in text
-    assert ("waiting on GitHub's rest limit for app[123] until the reset could not be read"
+    assert "waiting on GitHub's GraphQL limit for octocat until 2026-12-20T12:00:00Z" in text
+    assert ("waiting on GitHub's REST limit for app[123] until the reset could not be read"
             in text)
     assert until_notices.rate_limit_text([]) == ""

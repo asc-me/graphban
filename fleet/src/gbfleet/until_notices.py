@@ -374,12 +374,14 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
 
 def rate_limit_text(events) -> str:
     """The sentence a drain posts for its active GitHub holds (GRPH-2633): one clause per
-    identity, naming the limit and the reset. Empty when nothing holds — the reset passed."""
+    identity, naming the limit and the reset. Empty when nothing holds — the reset passed.
+    The limit is capitalised as the hosts view capitalises it: GitHub's GraphQL limit."""
     parts = []
     for ev in events:
         reset = (ev.reset_at.strftime("%Y-%m-%dT%H:%M:%SZ") if ev.reset_at
                  else "the reset could not be read")
-        parts.append(f"waiting on GitHub's {ev.limit} limit for {ev.identity} until {reset}")
+        label = {"graphql": "GraphQL", "rest": "REST"}.get(ev.limit, ev.limit)
+        parts.append(f"waiting on GitHub's {label} limit for {ev.identity} until {reset}")
     return "; ".join(parts)
 
 

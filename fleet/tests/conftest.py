@@ -421,16 +421,19 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_probing_the_real_github_login(monkeypatch):
-    """No test asks the real GitHub which login this host acts as (GRPH-2633).
+    """No test asks the real GitHub which login this host acts as, or when a spent
+    budget resets (GRPH-2633).
 
     `until.run` binds the GitHub budget at start, which resolves the identity once through
-    `gh api user`. Unpinned, every run() test on a developer box with an authenticated gh
-    makes a real API call — the same class as `no_asking_the_real_forge_about_ci`. A test
-    of the probe itself patches `github_rate._probe_login` again.
+    `gh api user`; a failure whose text names no reset reads `gh api rate_limit`. Unpinned,
+    every run() test on a developer box with an authenticated gh makes a real API call —
+    the same class as `no_asking_the_real_forge_about_ci`. A test of either probe patches
+    `github_rate._probe_login` / `github_rate._probe_rate_reset` again.
     """
     from gbfleet import github_rate
 
     monkeypatch.setattr(github_rate, "_probe_login", lambda repo: None)
+    monkeypatch.setattr(github_rate, "_probe_rate_reset", lambda limit: None)
 
 
 @pytest.fixture(autouse=True)
