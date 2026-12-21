@@ -19,7 +19,8 @@ BANNER = "grok 2.0.21 (87734434fd21, public 1.0.112) [unified]"
 
 
 def test_grok_2_0_21_is_refused_and_the_line_quotes_both_versions(tmp_path: Path):
-    fake = make_stub_binary(tmp_path / "grok", prints=BANNER)
+    """Without the `[unified]` tag the build number is compared (GRPH-2613 changed only that)."""
+    fake = make_stub_binary(tmp_path / "grok", prints=BANNER.replace(" [unified]", ""))
     with pytest.raises(VersionUnsupported) as exc:
         resolve("grok", binary=fake)
     message = str(exc.value)

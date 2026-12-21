@@ -200,7 +200,7 @@ class VendorBinaryRefused(AssertionError):
 #: (20-64s each) and their outcome a report on which vendor CLIs the machine had installed.
 #: The probe's own tests (`test_adapters`, `test_*_adapter`, `test_model_selection`) point it
 #: at stub binaries under the test's temp directory and are not listed here.
-_PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface"}
+_PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface", "test_qwen_model_check"}
 
 
 #: Directories a test has declared to stand for THIS MACHINE's install of the vendor CLIs
@@ -417,6 +417,34 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
     from gbfleet import until_merge
 
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("unknown", "", ""))
+
+
+@pytest.fixture(autouse=True)
+def no_probing_the_real_github_login(monkeypatch):
+    """No test asks the real GitHub which login this host acts as, or when a spent
+    budget resets (GRPH-2633).
+
+    `until.run` binds the GitHub budget at start, which resolves the identity once through
+    `gh api user`; a failure whose text names no reset reads `gh api rate_limit`. Unpinned,
+    every run() test on a developer box with an authenticated gh makes a real API call —
+    the same class as `no_asking_the_real_forge_about_ci`. A test of either probe patches
+    `github_rate._probe_login` / `github_rate._probe_rate_reset` again.
+    """
+    from gbfleet import github_rate
+
+    monkeypatch.setattr(github_rate, "_probe_login", lambda repo: None)
+    monkeypatch.setattr(github_rate, "_probe_rate_reset", lambda limit: None)
+
+
+@pytest.fixture(autouse=True)
+def _clean_github_budget():
+    """The GitHub budget is process state (GRPH-2633): a hold one test records must not
+    gate the next test's gh calls. The recorder's own tests reset it again with a clock."""
+    from gbfleet import github_rate
+
+    github_rate.reset()
+    yield
+    github_rate.reset()
 
 
 @pytest.fixture(autouse=True)

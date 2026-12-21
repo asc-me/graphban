@@ -11,6 +11,7 @@ import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { CredentialsPanel } from "@/features/settings/CredentialsPanel";
 import { HttpsPanel } from "@/features/settings/HttpsPanel";
 import { GitopsPanel } from "@/features/settings/GitopsPanel";
+import { GitHubAppPanel } from "@/features/settings/GitHubAppPanel";
 import { LogExportPanel } from "@/features/settings/LogExportPanel";
 import { RegistrationStatusPanel } from "@/features/settings/RegistrationStatus";
 import { UpdatesPanel } from "@/features/settings/UpdatesPanel";
@@ -20,6 +21,7 @@ import { SyncLinkPanel } from "@/features/settings/SyncLinkPanel";
 import { PublishToOrgPanel } from "@/features/settings/PublishToOrgPanel";
 import { WatcherOptInOnApprovalPanel } from "@/features/settings/WatcherOptInOnApprovalPanel";
 import { ProjectArchivePanel } from "@/features/settings/ProjectArchivePanel";
+import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
@@ -50,6 +52,9 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
       { to: settingsPath("deployment/sync"), label: "Cloud / Sync" },
       { to: settingsPath("deployment/https"), label: "HTTPS" },
       { to: settingsPath("deployment/gitops"), label: "Gitops" },
+      // One App for the whole box, owned by the org rather than by a project or by Graphban
+      // (GRPH-2631). Every drain host serving any of this box's projects acts as it.
+      { to: settingsPath("deployment/github"), label: "GitHub" },
       { to: settingsPath("deployment/updates"), label: "Updates" },
       // Log export is here and NOT under "This project": one collector endpoint, one exporter
       // and one queue for the whole instance, so a per-project panel would be N editors for a
@@ -130,6 +135,7 @@ function SelfHostPane({ pathname }: { pathname: string }) {
     );
   }
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
+  if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/log-export"))) return <LogExportPanel />;
   if (pathname.startsWith(settingsPath("deployment/registration"))) return <RegistrationStatusPanel />;
@@ -243,6 +249,11 @@ function HostedPane({ pathname }: { pathname: string }) {
     // Redirect, not the panel: the API 403s every log-export route on a hosted instance, so a
     // tenant who typed the URL would get a form that can only fail. Falling through to the
     // catch-all below is worse — that is AI providers wearing a log-export URL.
+    return <Navigate to={settingsPath("deployment/providers")} replace />;
+  }
+  if (pathname.startsWith(settingsPath("deployment/github"))) {
+    // Same reason: the API 403s every GitHub App route on hosted. The box's operator connects
+    // its App, not a tenant of it.
     return <Navigate to={settingsPath("deployment/providers")} replace />;
   }
   if (pathname.startsWith(settingsPath("deployment/registration"))) {
@@ -762,6 +773,7 @@ function ProjectPanel() {
       <RetagRow />
       <div className="mb-3"><CloudTag projectId={active.id} /></div>
       <PublishToOrgPanel />
+      <ProjectLinksPanel />
       <WatcherOptInOnApprovalPanel />
       <ProjectArchivePanel />
       <div className="mb-4"><Label>Description</Label><Textarea rows={2} value={form.description ?? ""} onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))} /></div>

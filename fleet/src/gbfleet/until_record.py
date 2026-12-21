@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Callable
 from . import deps
 from . import drain_outcome as outcome_mod
+from . import github_rate
 from . import observe
 from . import waits as wait_mod
 from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
@@ -113,6 +114,16 @@ class DrainView:
     #: good value, and whether the latest read worked (`spend.DrainSpend`). A failed read
     #: keeps the last value and stops minting until a read succeeds.
     spend: "spend_mod.DrainSpend" = field(default_factory=lambda: spend_mod.DrainSpend())
+    #: GRPH-2594. A `--prd` / `--line` run that found its scope in another host's record.
+    #: `seat_only` limits seating (clusters and review seats) to those scope keys. Reads,
+    #: notices and the merger lease stay on the whole record. `joined_phrase` is
+    #: `joined <record>`, said once at start.
+    seat_only: frozenset[str] = field(default_factory=frozenset)
+    joined: bool = False
+    joined_phrase: str = ""
+    #: GRPH-2690. The repository the record is pinned to (`drains[].repo`), "" when it is
+    #: not pinned. The divvy is asked for that repository's items only.
+    repo: str = ""
 
     def refresh(self, planner: Graphban) -> bool:
         """Read the record once. True when the scopes are not what the last read named.
@@ -146,6 +157,11 @@ class DrainView:
         changed = fresh != self.scopes
         self.scopes = fresh
         self.leases = [r for r in record.get("leases") or [] if isinstance(r, dict)]
+        self.repo = str(record.get("repo") or "")
+        # GRPH-2633. The identity's allowance is shared by every host serving the record:
+        # a hold another host posted is this host's wait too, so the gate seeds from the
+        # last good read without having to hit the limit itself.
+        github_rate.seed_from_record(record.get("github_rate_limits"))
         return changed
 
     def keys(self, kind: str) -> set[str]:
@@ -365,13 +381,12 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
     server, a key that may not plan) or any failure to ask is returned as a sentence for the
     log, and the run goes on draining its one scope exactly as before. Returns that sentence.
 
-    A scope held by a drain that is NOT this run's own record names that record and says
-    that `until --drain <that name>` is how this host joins it (GRPH-2556). It does NOT say
-    to uninstall this unit: the record may be another host's (a second host installs its own
-    line unit under a new name so the two units do not replace each other, GRPH-2553), and
-    then this unit is the one just installed, not an old one. Nothing is taken back: the
-    server keeps a scope in one drain only, so no `add_to_drain` is asked. The run still
-    drains its scope — refusing would stop an install whose record merely has another name.
+    A scope held by a drain that is NOT this run's own record is joined (GRPH-2594): the
+    sentence is `joined <record>`, nothing is taken back (no `add_to_drain` — the server
+    keeps a scope in one drain only), and `run` seats that record limited to this scope.
+    It does not say to uninstall this unit: the record may be another host's (a second
+    host installs its own unit under a new name so the two units do not replace each
+    other, GRPH-2553), and then this unit is the one just installed, not an old one.
     """
     try:
         key = resolve_prd(planner, prd) if prd else resolve_line(planner, line or "")
@@ -385,20 +400,73 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
             # no record to write to, so nothing is asked of it.
             return ("no drain record for this run (this server keeps none yet); it drains "
                     "its one scope as before")
-        for row in ((got or {}).get("drains") or []) if isinstance(got, dict) else []:
-            for scope in (row or {}).get("scopes") or []:
-                if not (isinstance(scope, dict) and scope.get("scope") == key):
-                    continue
-                held = str(row.get("name") or row.get("id") or "")
-                if held == own:
-                    return f"{key} is recorded as drain {held!r}"
-                return (f"{key} is already recorded as drain {held!r}, not under this "
-                        f"unit's name ({own!r}); `until --drain {held}` is how this host "
-                        f"joins that record. This run still drains {key}")
+        held = _record_holding(got, key)
+        if held:
+            if held == own:
+                return f"{key} is recorded as drain {held!r}"
+            # GRPH-2594. The log line, once per start, in place of the GRPH-2556 sentence.
+            return f"joined {held}"
         planner.call("add_to_drain", drain=own, scope=key)
         return f"{key} recorded as drain {own!r}"
     except Exception as exc:  # noqa: BLE001 — a record that cannot be written changes nothing
         return f"no drain record for this run ({exc}); it drains its one scope as before"
+
+
+def _record_holding(got, key: str) -> str | None:
+    """The drain name (or id) whose scopes include `key`, or None when this payload does not."""
+    if not isinstance(got, dict):
+        return None
+    for row in got.get("drains") or []:
+        if not isinstance(row, dict):
+            continue
+        for scope in row.get("scopes") or []:
+            if isinstance(scope, dict) and scope.get("scope") == key:
+                return str(row.get("name") or row.get("id") or "")
+    return None
+
+
+def foreign_record(planner: Graphban, *, scope: str, own: str = "") -> str | None:
+    """The drain that already holds `scope` under a name other than this unit's, or None.
+
+    None means there is no record, the record is this unit's own (the service name, else
+    the scope key), the server keeps no drains, or the read failed. A failed read stays
+    best-effort: the caller keeps the one-scope run (GRPH-2594). A name is the record
+    `run` joins, seating only `scope`.
+    """
+    try:
+        got = planner.call("fleet_status")
+    except Exception:  # noqa: BLE001 — an unread record is not a foreign one
+        return None
+    if not isinstance(got, dict) or "drains" not in got:
+        return None
+    held = _record_holding(got, scope)
+    name = (own or scope).strip()
+    if not held or held == name:
+        return None
+    return held
+
+
+def record_repo(planner: Graphban, *, scope: str) -> str:
+    """The repository pinned on the drain record holding `scope`, else "" (GRPH-2690).
+
+    A project with several repositories runs one drain per repository, and a drain takes
+    only its own repository's items. "" (no record, an unpinned one, a server that keeps no
+    drains, a failed read) asks for no filter: the run divvies as it did before items
+    carried a repository.
+    """
+    try:
+        got = planner.call("fleet_status")
+    except Exception:  # noqa: BLE001 — an unread record filters nothing
+        return ""
+    if not isinstance(got, dict):
+        return ""
+    held = _record_holding(got, scope)
+    if not held:
+        return ""
+    for row in got.get("drains") or []:
+        if isinstance(row, dict) and held in (row.get("name"), row.get("id")):
+            return str(row.get("repo") or "")
+    return ""
 
 
 #: What removing a `--prd` / `--line` unit may call to release its one-scope record

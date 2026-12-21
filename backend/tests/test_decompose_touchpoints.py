@@ -615,3 +615,291 @@ def test_p129s_own_section_does_not_propose_the_other_repositorys_contract(
     assert "docs/contract.md" not in s["touchpoints"], s["touchpoint_evidence"]
     assert "docs/contract.md (not in this repository)" in s["unresolved_nouns"], s
     assert "backend/tests/project_sync_fake.py" in s["touchpoints"], s["touchpoint_evidence"]
+
+
+# ── GRPH-2680: a web-only PRD's sections get web touchpoints, and an unchanged
+# read path does not. Sabotage is in propose_touchpoints, not the helpers: drop
+# the unchanged `continue`, the `_described_web_components` call, or the framing
+# fallback after search, and the matching test here goes red.
+
+
+_MD = "web/src/lib/markdown.tsx"
+_EDITOR = "web/src/features/prds/PrdEditorView.tsx"
+_ASSISTANT = "web/src/features/assistant/AssistantPanel.tsx"
+_GET_PRD_FILE = "backend/app/routers/prds.py"
+_GET_DOC_FILE = "backend/app/services/documents.py"
+_READ_ONLY_PLACEMENTS = (
+    _GET_PRD_FILE,
+    _GET_DOC_FILE,
+    f"{_GET_PRD_FILE}::get_prd",
+    f"{_GET_DOC_FILE}::get_document",
+)
+
+
+def _quiet_search(monkeypatch):
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+
+
+def _describe_prd(prd_id, nodes):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd_id).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=nodes)
+    db.close()
+
+
+def _p2_graph():
+    """The live names GRPH-P2's prose uses, plus the tools Diagram blocks only reads."""
+    return [
+        {"path": _MD, "kind": "file", "name": "markdown renderer",
+         "summary": ("A dependency-free markdown renderer used by the PRD editor "
+                      "preview and the docs overlay.")},
+        {"path": _EDITOR, "kind": "file", "name": "PRD editor",
+         "summary": ("The markdown editor with live preview, AI commands, the "
+                      "draft/review/approved workflow, item linking, version history "
+                      "with diff, and the coverage panel that shows per-section task "
+                      "rollup and triggers decompose.")},
+        {"path": _ASSISTANT, "kind": "file", "name": "AssistantPanel.tsx",
+         "summary": ("AL-175: the in-app assistant, scoped to one item or PRD. "
+                      "Streams a turn over SSE and")},
+        {"path": f"{_GET_PRD_FILE}::get_prd", "kind": "symbol", "name": "get_prd",
+         "summary": "read a PRD"},
+        {"path": f"{_GET_DOC_FILE}::get_document", "kind": "symbol", "name": "get_document",
+         "summary": "read a document"},
+    ]
+
+
+def _by_section(dry):
+    return {p["section"]: p for p in dry["proposals"]}
+
+
+def _web(proposal):
+    return [e for e in proposal["touchpoint_evidence"] if str(e["path"]).startswith("web/")]
+
+
+def _assert_web(proposal):
+    web = _web(proposal)
+    assert web, (proposal["section"], proposal["touchpoints"], proposal.get("blocker"))
+    assert all(e.get("evidence") for e in web), web
+    assert "no touchpoints" not in (proposal.get("blocker") or ""), proposal["section"]
+
+
+def _assert_not_a_read_path(proposal):
+    paths = set(proposal["touchpoints"]) | {e["path"] for e in proposal["touchpoint_evidence"]}
+    bad = [p for p in paths if p in _READ_ONLY_PLACEMENTS
+           or p.endswith("::get_prd") or p.endswith("::get_document")]
+    assert not bad, (proposal["section"], bad, proposal["touchpoint_evidence"])
+
+
+def test_sections_that_describe_web_components_get_web_touchpoints(
+        client, auth, monkeypatch):
+    """Framing names a web file; sections name components the graph already describes.
+
+    Sabotage: delete the `_described_web_components` call in `propose_touchpoints`.
+    The framing fallback still offers markdown.tsx, and this test stays red because
+    the PRD editor and the assistant are the files the sections describe.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings and nothing else.\n\n"
+        "## Editing as text\n\n"
+        "In the PRD editor, a diagram block opens beside a live preview.\n\n"
+        "## Chat editing\n\n"
+        "The in-app assistant (the panel scoped to an item or PRD) proposes the change.\n\n"
+        "## Acceptance\n"
+        "- the PRD editor shows the preview\n"
+        "- the assistant proposes a card\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Web components", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = _by_section(dry)
+    assert set(by) == {"Editing as text", "Chat editing"}, list(by)
+    assert dry["no_touchpoints"] == []
+    editing, chat = by["Editing as text"], by["Chat editing"]
+    _assert_web(editing)
+    _assert_web(chat)
+    assert _EDITOR in editing["touchpoints"], editing["touchpoint_evidence"]
+    assert any("PRD editor" in e["evidence"] for e in editing["touchpoint_evidence"])
+    assert _ASSISTANT in chat["touchpoints"], chat["touchpoint_evidence"]
+    assert any("in-app assistant" in e["evidence"] for e in chat["touchpoint_evidence"])
+
+
+def test_an_unchanged_read_path_is_not_proposed(client, auth, monkeypatch):
+    """`read through get_prd, with no new storage` is not a file to change.
+
+    The same tools, named as a change, still place the file that defines them.
+    Sabotage: delete the unchanged `continue` in `propose_touchpoints`.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws the body.\n\n"
+        "## Diagram blocks\n\n"
+        "Diagrams are read through `get_prd` and `get_document`, with no new storage. "
+        "The shared Markdown component draws both kinds.\n\n"
+        "## Acceptance\n- a diagram renders\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Unchanged read", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    diagram = _by_section(dry)["Diagram blocks"]
+    _assert_web(diagram)
+    assert _MD in diagram["touchpoints"], diagram["touchpoint_evidence"]
+    _assert_not_a_read_path(diagram)
+    assert dry["no_touchpoints"] == []
+
+    changed = (
+        "# Read\n\n"
+        "## The reader\n\n"
+        "Change `get_prd` so a diagram is part of the body it returns.\n\n"
+        "## Acceptance\n- get_prd returns the diagram\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Change the read", "body": changed},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    reader = _by_section(dry)["The reader"]
+    assert f"{_GET_PRD_FILE}::get_prd" in reader["touchpoints"], reader["touchpoint_evidence"]
+
+
+# GRPH-P2 v1.0, verbatim (`get_prd GRPH-P2`, body_hash 658ca5f1b2f27675).
+_P2_BODY = """## Problem
+
+Specs in Graphban are text only. A PRD, the preamble, a contract or a reference document can describe a logic flow, a data flow, an infrastructure layout or a user flow only in prose. The shared renderer (`web/src/lib/markdown.tsx`) draws headings, lists, code fences and emphasis, and nothing else, so a Mermaid block an agent writes today shows as raw code. Readers rebuild the picture in their heads, reviewers cannot see whether the flow a PRD describes matches its acceptance, and a person sketching an idea has nowhere to put the sketch.
+
+A picture kept outside the spec (a whiteboard photo, a separate drawing tool) has the opposite problem: agents cannot read it, it is not covered by the body hash, and it goes stale without anyone noticing.
+
+## Goals
+
+- A spec can carry structured diagrams (flowchart, sequence, state, ER, user journey, architecture) as Mermaid text, rendered wherever specs are read.
+- A spec can carry freeform sketches (shapes, arrows, text placed anywhere) in the same spirit as the Ideas board, stored as text.
+- A diagram node can cite something real in the project (a code path, an item, a PRD section, a Stack component), and a diagram whose citation no longer resolves says so.
+- A person can edit a diagram three ways: as text, in a visual editor, or by asking the in-app assistant in chat. Agents edit the same text through the existing tools.
+- A diagram that cannot be drawn says so and shows its source. It never renders as an empty box.
+
+## Non-goals
+
+- Pixel-precise layout control for Mermaid diagrams. Mermaid lays them out; the visual editor changes structure, not positions.
+- Importing from or exporting to other drawing tools.
+- Building the Ideas board itself. The sketch format is the one the board will use when it is built.
+- Diagrams as acceptance. Decompose and sign-off read only `## Acceptance`; a diagram illustrates a section, it does not replace its acceptance list.
+- Real-time co-editing of one diagram by several people at once.
+
+## Diagram blocks
+
+A Mermaid diagram is a fenced block (` ```mermaid `) inside a document body. A freeform sketch is a fenced block (` ```sketch `) holding a text scene. The sketch block holds a JSON scene with two arrays: `shapes`, each with id, kind (rectangle, ellipse, diamond, text or freehand), x, y, w, h, label and style, and `arrows`, each with from, to and an optional label, where from and to are shape ids. A custom scene is used because Mermaid lays out its own diagrams and a freeform sketch needs positions, and raw SVG is neither editable by meaning nor safe to render as-is. Both kinds live in the body, so they are covered by the body hash, frozen with an approved baseline, versioned with the document and read by agents through `get_prd` and `get_document` with no new storage.
+
+Every surface that renders a body through the shared Markdown component draws both kinds: PRD bodies, the Spec reader (preamble, design-set constraints, reference documents, contracts) and item descriptions.
+
+## Citations
+
+A node label in either kind may carry citation tokens of the form `@code:<path>`, `@item:<id>`, `@prd:<id>#<section heading>` and `@stack:<component>`. A rendered citation links to that thing in the app. A citation that does not resolve on the box (a moved file in the code graph, a missing item, a renamed section, a removed component) is drawn marked as unresolved with the reason, and the document lists its unresolved citations above the diagram. Unresolved is never shown as resolved.
+
+A diagram renders at once with each citation shown as checking, and all of a document's citations are resolved in one batched request. A request that fails marks each citation as could not check, which is distinct from unresolved and never shown as resolved. There is no per-page budget: one request per document, however many diagrams it holds.
+
+## Rendering and failure states
+
+Diagrams render in the browser. The Mermaid renderer is loaded only when a page holds a Mermaid block. Rendering runs in Mermaid's strict security mode: no HTML labels, no click callbacks, no script. A sketch is drawn as SVG from its scene with every label escaped.
+
+A block that does not parse is shown as its source with a line saying it did not render and the parser's reason. A renderer that fails to load says so. A block with no content says it is empty. None of these is drawn as a blank diagram.
+
+## Editing as text
+
+In any editor that edits a document body (the PRD editor, the preamble editor), a diagram block can be opened beside a live preview that redraws as the text changes and shows the parse error in place when it does not parse. Saving writes the body as today.
+
+## Visual editor
+
+Opening a diagram block offers a visual editor. For a Mermaid flowchart, state or ER diagram it adds, renames and deletes nodes and edges and changes a node's shape; layout stays automatic. Diagram types the visual editor does not support open in the text editor with a note saying so. For a sketch it is a freeform canvas: place, move, resize and style shapes, draw arrows that stay attached when shapes move, freehand lines, and text. Both write back to the block's text, and only to that block.
+
+A diagram block is open in one mode at a time, text or visual, and switching modes re-parses the current text. A block the visual editor cannot parse opens in the text editor with a note, as an unsupported type does. The visual editor keeps node ids and leaves every line it did not change byte for byte, and the round-trip test asserts the exact expected text, not an equivalent render.
+
+## Chat editing
+
+The in-app assistant (the panel scoped to an item or PRD) can create or change a diagram on request ("add the retry path", "turn this sketch into a flowchart"). It proposes the change as an approve/reject card showing the diagram before and after and the text diff, under the existing propose-then-approve guarantee: nothing changes until a person approves. Converting a sketch to Mermaid (or back) is a proposal like any other.
+
+## Approved specs
+
+A diagram in an approved PRD is part of its frozen baseline. Every editor, visual and chat included, refuses to change it and says the PRD needs a rebaseline, linking to that action, rather than failing silently or editing a copy.
+
+## Acceptance
+
+### Diagram blocks
+- The shared Markdown component renders a ` ```mermaid ` block as a diagram and a ` ```sketch ` block as an SVG drawing. A component test renders one of each in a PRD body, an item description and a Spec reader document.
+- A sketch scene with rectangle, ellipse, diamond, text and freehand shapes and labelled arrows round-trips: parse, render and serialise back to identical text. A unit test asserts it.
+- A sketch block whose JSON is missing `shapes`, names an unknown kind, or has an arrow whose from or to is not a shape id renders as its source with the reason it did not render. A test asserts each.
+
+### Citations
+- `@code:`, `@item:`, `@prd:…#…` and `@stack:` tokens in a node label render as links to the matching app route. A test asserts each.
+- A citation that does not resolve renders marked unresolved with its reason, and the document lists it above the diagram. A test with one resolving and one missing citation of each kind asserts both.
+- A document with several diagrams resolves all its citations in one request, and the diagrams draw before that request answers, with citations shown as checking. A test counts the requests and asserts the checking state.
+- When the resolve request fails, every citation shows could not check, none shows resolved or unresolved. A test asserts it, and a sabotage that treats a failed request as resolved fails it.
+
+### Rendering and failure states
+- A Mermaid block that does not parse renders its source plus "did not render" and the parser's reason, never an empty element. A test asserts it, and a sabotage that renders nothing on error fails it.
+- The Mermaid renderer is not in the main bundle and loads only on a page with a Mermaid block. A build test asserts the main chunk does not contain it.
+- Mermaid runs with strict security: a block containing an HTML label, a click callback or a script tag renders none of them. A test asserts it.
+
+### Editing as text
+- Opening a diagram block in the PRD editor shows the text beside a preview that redraws on change and shows the parse error in place. A component test asserts redraw and error.
+
+### Visual editor
+- For a Mermaid flowchart, adding a node, renaming it, connecting it and deleting an edge in the visual editor writes the exact expected Mermaid text into that block, keeps existing node ids and unchanged lines byte for byte, and changes no other byte of the body. A test asserts the resulting body byte for byte.
+- A diagram type the visual editor does not support opens in the text editor with a note naming the type. A test asserts it.
+- A Mermaid block the visual editor cannot parse opens in the text editor with a note saying so. A test asserts it.
+- A block is open in one mode at a time, and switching from text to visual re-parses the current text. A test edits in text, switches, and asserts the visual editor shows the edit.
+- For a sketch, moving a shape keeps its arrows attached and writes the new position into the scene text. A test asserts the scene.
+
+### Chat editing
+- An assistant reply that changes a diagram arrives as an approve/reject card with before and after renders and the text diff, and the body is unchanged until approval. A test asserts the body hash before and after approve and reject.
+- A request to convert a sketch to a Mermaid flowchart produces a proposal whose Mermaid text has a node per shape and an edge per arrow. A test with a fixed assistant reply asserts the proposal shape.
+
+### Approved specs
+- On an approved PRD, the text editor, the visual editor and an approved chat proposal each refuse to change a diagram and name the rebaseline action. A test asserts all three and that the body hash is unchanged.
+"""
+
+
+def test_grph_p2_body_is_the_ledger_body():
+    assert prd_svc.body_hash(_P2_BODY) == "658ca5f1b2f27675"
+
+
+def test_grph_p2_body_proposes_a_web_touchpoint_for_every_section(
+        client, auth, monkeypatch):
+    """The dry run that filed GRPH-2680, on the body it was filed from.
+
+    Six sections came back blocked with "no touchpoints", and Diagram blocks
+    proposed the files that define `get_prd` and `get_document` because the
+    sentence says those tools already read the body. Search is silenced: the
+    graph's names and the framing path are the signal.
+
+    Sabotage: delete the framing fallback after search. Citations, Rendering,
+    Visual editor and Approved specs name no component the graph labels, so
+    they come back with no web file.
+    """
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P2 real", "body": _P2_BODY},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = _by_section(dry)
+    expect = {
+        "Diagram blocks", "Citations", "Rendering and failure states",
+        "Editing as text", "Visual editor", "Chat editing", "Approved specs",
+    }
+    assert set(by) == expect, list(by)
+    assert dry["no_touchpoints"] == []
+    for section, proposal in by.items():
+        _assert_web(proposal)
+        for sub in proposal.get("sub_items") or []:
+            assert sub.get("touchpoints"), (section, sub.get("heading"), sub.get("blocker"))
+            assert "no touchpoints" not in (sub.get("blocker") or ""), (section, sub.get("heading"))
+    diagram = by["Diagram blocks"]
+    assert _MD in diagram["touchpoints"], diagram["touchpoint_evidence"]
+    _assert_not_a_read_path(diagram)

@@ -300,8 +300,10 @@ import json, subprocess, sys, os
 
 # Send initialize to gbfleet mcp via stdin, read the reply from stdout.
 proc = subprocess.Popen(
+    # `--project` is named (GRPH-2688): without one `mcp` asks the server which project this
+    # checkout is, and this server answers nothing. Attaching under a held lock is the subject.
     [sys.executable, "-m", "gbfleet.cli", "mcp",
-     "--repo", sys.argv[1], "--server", "http://127.0.0.1:1"],
+     "--repo", sys.argv[1], "--server", "http://127.0.0.1:1", "--project", "test"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     text=True, env={**os.environ, "GBFLEET_API_KEY": "test-key",
                     # GRPH-1011: `mcp` sweeps the state directory at startup now, and a

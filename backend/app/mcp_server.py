@@ -69,6 +69,7 @@ from app.services import keys
 from app.services import links as links_svc
 from app.services import mcp_proxy
 from app.services import mcp_stats
+from app.services import project_links as project_links_svc
 from app.services import memory as mem_svc
 from app.services import setup as setup_svc
 from app.services import tool_tiers
@@ -174,6 +175,70 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "create_project_link",
+        "description": (
+            "Link this project to another, one way. Planner-only. The minter needs "
+            "write on the target. Records who and writes both audit ledgers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"to_project_id": {"type": "string"}},
+            "required": ["to_project_id"],
+        },
+    },
+    {
+        "name": "remove_project_link",
+        "description": (
+            "Remove this project's link to another. Planner-only and idempotent. "
+            "New filing stops; items already there stay. Writes both audit ledgers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"to_project_id": {"type": "string"}},
+            "required": ["to_project_id"],
+        },
+    },
+    {
+        "name": "list_project_links",
+        "description": (
+            "Links this project is an end of, including a removed one. `filing` is "
+            "`open`, or says the link is gone. Not transitive."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "put_contract",
+        "description": (
+            "Write the contract on a link. The owning side stores a new version; "
+            "the linking side files the change as an item there. The same text is "
+            "not a new version. Both ends; not planner-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "counterparty_project_id": {"type": "string"},
+                "body": {"type": "string"},
+                "link_id": {"type": "string"},
+            },
+            "required": ["counterparty_project_id", "body"],
+        },
+    },
+    {
+        "name": "get_contract",
+        "description": (
+            "Read the contract a link carries. Both ends get the same body. "
+            "No contract is attached false with a reason, never an empty body."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "counterparty_project_id": {"type": "string"},
+                "link_id": {"type": "string"},
+            },
+            "required": ["counterparty_project_id"],
+        },
+    },
+    {
         "name": "setup_project",
         "description": (
             "First-run bootstrap: returns an ordered, resumable checklist to take a fresh project "
@@ -185,7 +250,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "create_item",
-        "description": "Create a tracker item; returns it with id and project_id.",
+        "description": "Create a tracker item.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -193,7 +258,7 @@ TOOLS: list[dict[str, Any]] = [
                 "description": {"type": "string", "description": _ITEM_BODY_DESC},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "touchpoints": {"type": "array", "items": {"type": "string"},
-                                "description": "Files/globs it affects, e.g. backend/app/routers/*."},
+                                "description": "Files/globs it affects, e.g. backend/app/routers/*"},
                 "effort": {"type": "integer", "description": _EFFORT_DESC},
                 # Unsent = backlog, the enum's first value; the prose saying so went to pay
                 # for `kind` below (GRPH-1358).
@@ -213,26 +278,28 @@ TOOLS: list[dict[str, Any]] = [
                 "found_during": {"type": "string"},
                 "question": {"type": "string", "description": "Asks a human."},
                 "options": {"type": "array", "items": {"type": "string"}},
+                # Through a link: an item of the linking project that waits on this one.
+                # Paid for by shortening this tool's description (CORE_TOKENS).
+                "waiting_item_id": {"type": "string"},
             },
             "required": ["title"],
         },
     },
     {
         "name": "update_item",
-        "description": "Patch an item's fields or status; returns the updated item.",
+        "description": "Patch an item's fields or status; returns the item.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 # ADVERTISED, and it was not — so the role gate on `status: done` was unreachable through the published schema. A worker wrote `done` on the acceptance walk by simply not sending what it had no way to know it should.
-                "agent_id": {"type": "string", "description": "You. Required to move past `review` when a fleet runs on this key."},
+                "agent_id": {"type": "string", "description": "You. Required to move past review when a fleet runs."},
                 "id": {"type": "string"},
                 "status": {"type": "string", "enum": _STATUS_ENUM},
                 "title": {"type": "string"},
                 "description": {"type": "string", "description": _ITEM_BODY_DESC},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "touchpoints": {"type": "array", "items": {"type": "string"},
-                                "description": "Files/globs it affects. UNIONS — never removes "
-                                               "the rest. Empty is not a write."},
+                                "description": "UNIONS — never removes the rest. Empty is not a write."},
                 "effort": {"type": "integer", "description": _EFFORT_DESC},
                 "blocker": {"type": "string", "description": "Empty string clears it."},
                 "fidelity": {"type": "string", "enum": _FIDELITY_ENUM,
@@ -248,16 +315,16 @@ TOOLS: list[dict[str, Any]] = [
                     # `kind` enum below already carries it, and paying manifest tokens twice
                     # for one fact is what the footprint guard exists to catch. GRPH-1271 cut
                     # these descriptions to pay for the `test` run fields below.
-                    "description": "Proof-on-done receipts. APPENDS — never removes the rest.",
+                    "description": "APPENDS — never removes the rest.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string", "enum": ["test", "url", "screenshot", "health", "note", "sabotage"]},
-                            "detail": {"type": "string", "description": "One-line summary."},
-                            "url": {"type": "string", "description": "Link to the artifact."},
-                            "claim": {"type": "string", "description": "sabotage: what you broke."},
-                            "mutation": {"type": "string", "description": "sabotage: how."},
-                            "tests_failed": {"type": "integer", "description": "sabotage: how many failed. ZERO = the test cannot fail."},
+                            "detail": {"type": "string", "description": "One line."},
+                            "url": {"type": "string", "description": "Artifact link."},
+                            "claim": {"type": "string", "description": "What you broke."},
+                            "mutation": {"type": "string", "description": "How."},
+                            "tests_failed": {"type": "integer", "description": "ZERO = the test cannot fail."},
                             # GRPH-1271: a `test` run as fields, read by build.engine_evidence.
                             "engine": {"type": "string"},
                             "scope": {"enum": ["full", "partial"]},
@@ -267,8 +334,16 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "ack_section_drift": {"type": "boolean",
-                                      "description": "Its PRD section changed and this "
-                                                     "item is still right; stop flagging."},
+                                      "description": "PRD section changed; this item is still right. Stop flagging."},
+                # GRPH-2578. tools/list is the contract: an agent cannot withdraw a
+                # filing it cannot see. `delegate` already declares `withdraw` as a
+                # boolean; this is that shape. Paid for by shortening this tool's
+                # own prose so CORE_TOKENS does not move.
+                "withdraw": {
+                    "type": "boolean",
+                    "description": "Take back an item this project filed in another "
+                                   "project, before that project claims it.",
+                },
             },
             "required": ["id"],
         },
@@ -1708,7 +1783,8 @@ _PROJECT_SCOPED = {
     "open_design", "put_preamble", "put_set_constraints",
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
-    "tier_savings", "add_to_drain", "remove_from_drain",
+    "tier_savings", "add_to_drain", "remove_from_drain", "create_project_link",
+    "remove_project_link", "list_project_links", "put_contract", "get_contract",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1733,7 +1809,10 @@ _TAKES_PROJECT = _PROJECT_SCOPED | {
 # Creates accept an idempotency key so a retried call returns the original resource.
 _IDEMPOTENT_CREATES = {"create_item", "add_memory", "link_items"}
 # Writes that are idempotent by their own natural key (no idempotency token needed).
-_IDEMPOTENT_WRITES = {"describe_code", "link_code", "review_recommendation", "record_scan"}
+_IDEMPOTENT_WRITES = {
+    "describe_code", "link_code", "review_recommendation", "record_scan",
+    "create_project_link", "remove_project_link",
+}
 # Paged reads accept limit + offset and return {results, total, limit, offset, has_more}.
 _PAGED = {"search_items", "get_backlog"}
 # Item-list reads return a lean row by default (id/title/status) and the full item
@@ -1764,6 +1843,10 @@ _READ_ONLY = {
     "list_threads",
     # GRPH-P117: the savings rollup `GET /api/harness/savings` reads; it writes nothing.
     "tier_savings",
+    # GRPH-2576: a drain reads whether a link is open or gone. It writes nothing.
+    "list_project_links",
+    # GRPH-2580: both ends read the contract. It writes nothing.
+    "get_contract",
 }
 
 _PAGE_META = {  # shared output shape for paged reads (#9)
@@ -1874,6 +1957,75 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "accent2": _NULLABLE_STR, "pattern": _STR,
             "usable_by_this_key": {"type": "boolean"}, "confirm": _STR,
         },
+    },
+    "create_project_link": {
+        "type": "object",
+        "properties": {
+            "id": _STR,
+            "from_project_id": _STR,
+            "to_project_id": _STR,
+            "created_by_agent_id": _NULLABLE_STR,
+            "created_by_key_id": _NULLABLE_STR,
+            "created_by_user_id": _NULLABLE_STR,
+            "created_at": _STR,
+            "removed_at": _NULLABLE_STR,
+            "removed_by_agent_id": _NULLABLE_STR,
+            "removed_by_key_id": _NULLABLE_STR,
+            "removed_by_user_id": _NULLABLE_STR,
+            "rule_spec_ids": {"type": "array", "items": _STR},
+            "contract_spec_ids": {"type": "array", "items": _STR},
+            "filing": _STR,
+        },
+    },
+    "remove_project_link": {
+        "type": "object",
+        "properties": {
+            "id": _STR,
+            "from_project_id": _STR,
+            "to_project_id": _STR,
+            "created_by_agent_id": _NULLABLE_STR,
+            "created_by_key_id": _NULLABLE_STR,
+            "created_by_user_id": _NULLABLE_STR,
+            "created_at": _STR,
+            "removed_at": _NULLABLE_STR,
+            "removed_by_agent_id": _NULLABLE_STR,
+            "removed_by_key_id": _NULLABLE_STR,
+            "removed_by_user_id": _NULLABLE_STR,
+            "rule_spec_ids": {"type": "array", "items": _STR},
+            "contract_spec_ids": {"type": "array", "items": _STR},
+            "filing": _STR,
+        },
+    },
+    "list_project_links": {
+        "type": "object",
+        "properties": {
+            "results": {"type": "array", "items": {"type": "object"}},
+        },
+    },
+    "put_contract": {
+        "type": "object",
+        "properties": {
+            "edited": {"type": "boolean"},
+            "reason": _STR,
+            "contract": {"type": ["object", "null"]},
+            "filed": {"type": ["object", "null"]},
+        },
+        "required": ["edited", "reason", "contract", "filed"],
+    },
+    "get_contract": {
+        "type": "object",
+        "properties": {
+            "attached": {"type": "boolean"},
+            "reason": _STR,
+            "id": _NULLABLE_STR,
+            "version": {"type": ["integer", "null"]},
+            "content_hash": _NULLABLE_STR,
+            "body": _NULLABLE_STR,
+            "project_id": _NULLABLE_STR,
+            "link_id": _NULLABLE_STR,
+        },
+        "required": ["attached", "reason", "id", "version", "content_hash", "body",
+                     "project_id", "link_id"],
     },
     "add_memory": _SHARD_SCHEMA,
     "publish_memory": {  # the VERDICT is the payload — the caller didn't decide this
@@ -2387,9 +2539,19 @@ def _with_finding_grain() -> dict:
     return findings
 
 
+#: GRPH-2690. The repository an item builds in (`host/owner/name`, any remote spelling);
+#: blank clears it, so the item builds in its project's first repository. Fleet-only for the
+#: reason every entry below is: the core manifest has no headroom. Bare, with no description,
+#: for the planner manifest's 6% floor (test_mcp_role_manifest) — `collision_clusters.repo`.
+_ITEM_REPO_ARG = {"repo": {"type": "string"}}
+
+
 _FLEET_ONLY_ARGS = {
     "collision_clusters": {
         "prd_id": {"type": "string", "description": "Only this PRD's work."},
+        # GRPH-2639. Same gate as prd_id: a --line wave filters before the partition.
+        # The base manifest has no room for another property on every agent.
+        "line_id": {"type": "string", "description": "Only this line's work."},
         # GRPH-833. A fleet-only ARGUMENT rather than a new tool, and not for tidiness: the
         # footprint ceiling has twelve tokens of headroom, so a new name is not available at
         # any price. Riding on this tool is also the right home — the operator asking why a
@@ -2397,6 +2559,10 @@ _FLEET_ONLY_ARGS = {
         "holds": {"type": "boolean",
                   "description": "Also list live area reservations: what is held, by whom "
                                  "(and whether they are still alive), and when it frees."},
+        # GRPH-2690. A drain's checkout: only items that build in this repository. Bare, no
+        # description: the planner manifest's saving had under 100 chars above its 6% floor
+        # (test_mcp_role_manifest). The gbfleet drain is the one caller that sends it.
+        "repo": {"type": "string"},
     },
     # GRPH-827: advertised to the fleet tier only, for the reason every entry here is — the
     # ceiling is measured on the base manifest, and a property only a supervisor sends should
@@ -2489,6 +2655,7 @@ _FLEET_ONLY_ARGS = {
         # GRPH-1398. The fleet tier is where touchpoints are written and narrowed, and the core
         # manifest has no headroom. The dispatcher accepts it whether or not it was advertised.
         "touchpoints_remove": {"type": "array", "items": {"type": "string"}},
+        **_ITEM_REPO_ARG,
         # GRPH-1671. Planner-only, so fleet-only for the reason every entry here is.
         "resolution": {
             "type": "object",
@@ -2525,7 +2692,7 @@ _FLEET_ONLY_ARGS = {
     # GRPH-1650. Fleet-only for the reason every entry here is: the core manifest has no
     # headroom. A worker that sends no agent_id is still resolved from the connection's single
     # live agent; the dispatcher reads an agent_id whether or not it was advertised.
-    "create_item": {"agent_id": {"type": "string"}},
+    "create_item": {"agent_id": {"type": "string"}, **_ITEM_REPO_ARG},
     # GRPH-1775. The proposer is stamped from it; same reason as create_item's.
     "propose_rule": {"agent_id": {"type": "string"}},
     "fleet_status": {"view": {
@@ -2713,8 +2880,23 @@ _FILTER_READS = frozenset({
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
-    "tier_savings",
+    "tier_savings", "list_project_links",
 })
+
+
+#: GRPH-2614. A `--line` or `--drain` wait pass sends these. They are accepted and
+#: not advertised: the fleet manifest has no room for two more properties, and the
+#: dispatcher already reads fleet filters whether or not the schema lists them.
+#: `line_id` is that line only. `scopes` is the drain record's union,
+#: `[{kind: "prd"|"line", scope: key}]`; an empty list is no items, not the project.
+#: `cross_project_waits: true` puts that field on each row from one prioritization
+#: context. It does not build a brief.
+#: `hold: true` (GRPH-2639) is the stale-review read: status, line, the review claim
+#: and `blocked_by` from that same one context, and no brief. `statuses` is the list
+#: of item statuses that read may name. Both are filters, so an unknown value is
+#: refused rather than dropped.
+_SEARCH_WAIT_ARGS = frozenset({
+    "line_id", "scopes", "cross_project_waits", "hold", "statuses"})
 
 
 def _known_args(name: str, props: dict) -> set[str]:
@@ -2726,6 +2908,8 @@ def _known_args(name: str, props: dict) -> set[str]:
     known = set(props) | set(_FLEET_ONLY_ARGS.get(name, {})) | set(_CALLER_ARGS)
     if name == "update_item":
         known |= set(_GATE_ONLY_ARGS)
+    if name == "search_items":
+        known |= _SEARCH_WAIT_ARGS
     return known
 
 
@@ -2835,12 +3019,13 @@ def _item_dict(item) -> dict:
     return items_svc.item_dict(item)
 
 
-def _readable_prd(db, prd_id: str, readable):
-    prd = prd_svc.get_prd(db, prd_id)
+def _readable_prd(db, prd_id: str, readable, *, key=None, tool: str = "get_prd"):
+    prd = prd_svc.get_prd(db, prd_id, project_ids=readable)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in readable:
-        raise authz.Forbidden(f"prd {prd_id!r} is outside this key's project scope")
+        if key is None or authz.through_link(db, key, tool, prd.project_id) != "read":
+            raise authz.Forbidden(f"prd {prd_id!r} is outside this key's project scope")
     return prd
 
 
@@ -2920,7 +3105,7 @@ def _key_user_id(db, key: ApiKey) -> str | None:
 def _writable_prd(db, prd_id: str, allowed):
     """Scope-gated like every other write tool. Checked BEFORE the service call, so a key
     without write scope cannot learn whether a PRD exists by reading the error."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = prd_svc.get_prd(db, prd_id, project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in allowed:
@@ -2973,8 +3158,71 @@ def _lean_item(item) -> dict:
     return {"id": item.key, "title": item.title, "status": item.status}
 
 
+def _with_filed_from(row: dict, item) -> dict:
+    """Put link provenance on a list row only when the item was filed that way."""
+    filed = getattr(item, "filed_from", None)
+    if filed:
+        row["filed_from"] = filed
+    return row
+
+
+def _fields_with_filing(fields: tuple[str, ...] | None, rows: list) -> tuple[str, ...] | None:
+    if fields is None or not any(isinstance(r, dict) and "filed_from" in r for r in rows):
+        return fields
+    if "filed_from" in fields:
+        return fields
+    return fields + ("filed_from",)
+
+
 def _full(args: dict) -> bool:
     return args.get("fields") == "full"
+
+
+#: What a `hold=true` search row carries (GRPH-2639). Named on the reply so a missing
+#: `blocked_by` cannot be read as "this page does not say". `review_claim_lapse` is in
+#: the list even when a row omits the key: omission then means no lapse, not an older
+#: payload. `blocked_by` is always on the row (empty = looked and found none).
+HOLD_FIELDS = (
+    "id", "status", "line_id", "review_claimed_by", "review_claim_lapse", "blocked_by",
+)
+
+
+def _status_list(raw: Any) -> tuple[str, ...] | None:
+    """`search_items` `statuses`, or None when the caller did not send it.
+
+    Empty is not "no filter": the caller sent a list and a blank one would return
+    every status, which is the misread a filter argument exists to stop.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or not all(
+            isinstance(s, str) and s in items_svc.STATUSES for s in raw):
+        raise errors.Validation(
+            "statuses must be a non-empty list of item statuses",
+            hint="one of " + ", ".join(items_svc.STATUSES),
+        )
+    return tuple(raw)
+
+
+def _hold_item(db: Session, item, ctx, block_scope: list) -> dict:
+    """The light row a stale-review check needs. No brief, no evidence, no description."""
+    from app.services import fleet as fleet_svc
+    from app.services import prioritization
+
+    hold = fleet_svc.review_hold_read(item)
+    row = {
+        "id": item.key,
+        "status": item.status,
+        # The rendered key, the same spelling `item_dict` uses and `--line` compares.
+        # "" is not on a line; the field is present either way.
+        "line_id": item.line_key or "",
+        "review_claimed_by": hold["holder"] or "",
+        "blocked_by": [items_svc.render_ref(db, d, block_scope)
+                       for d in prioritization.blocked_by(ctx, item)],
+    }
+    if hold["lapse"]:
+        row["review_claim_lapse"] = hold["lapse"]
+    return row
 
 
 def _shard_dict(shard) -> dict:
@@ -3066,6 +3314,45 @@ def _idempotent_remember(db: Session, args: dict, tool: str, resource_id: str) -
     idem_svc.remember(db, args.get("idempotency_key") or "", tool, resource_id)
 
 
+def _search_scope(db: Session, project_id: str | None, args: dict) -> tuple[list[str], list[str]] | None:
+    """A drain `scopes` argument as stored ids, or None when the caller did not send it.
+
+    None is "no scope filter". An empty list is a filter that matches nothing: a
+    drain record with no scopes is not the whole project (GRPH-2614).
+    """
+    if "scopes" not in args or args.get("scopes") is None:
+        return None
+    raw = args.get("scopes")
+    if not isinstance(raw, list):
+        raise errors.Validation(
+            "scopes must be a list of {kind, scope}",
+            hint='each entry is {"kind": "prd" or "line", "scope": "<key>"}',
+        )
+    prds: list[str] = []
+    lines: list[str] = []
+    for row in raw:
+        if not isinstance(row, dict):
+            raise errors.Validation("scopes must be a list of {kind, scope}")
+        kind = row.get("kind")
+        key = str(row.get("scope") or row.get("key") or "").strip()
+        if kind == "prd":
+            if not key:
+                raise errors.Validation("a prd scope needs a key")
+            stored = _prd_ref(db, project_id, key)
+            if stored:
+                prds.append(stored)
+        elif kind == "line":
+            if not key:
+                raise errors.Validation("a line scope needs a key")
+            lines.append(_backlog_line(db, project_id, key))
+        else:
+            raise errors.Validation(
+                "a scope kind is prd or line",
+                hint='{"kind": "prd"|"line", "scope": "<key>"}',
+            )
+    return prds, lines
+
+
 def _prd_ref(db: Session, project_id: str | None, asked: str | None) -> str | None:
     """The stored id a caller's PRD reference means, unresolvable values passed through.
 
@@ -3121,15 +3408,32 @@ def _scope_id(db: Session, project_id: str | None, asked: str | None) -> str | N
     return resolved
 
 
-def _scoped_item(db: Session, item_id: str, scope_ids: list[str]) -> Item:
+def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
+                 key=None, tool: str | None = None) -> Item:
     """Load an item and require it inside the key's project scope. The refusal
-    deliberately does not reveal which project an off-scope item belongs to."""
+    deliberately does not reveal which project an off-scope item belongs to.
+
+    `key` and `tool` let a live project link admit a read (`get_item_details`,
+    `related_work`) or an `update_item`. The field check for that update is
+    `linked_item_write`, called by the handler: admitting the row here is not
+    admitting every field. No row keeps today's sentence.
+    """
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
         raise errors.NotFound(f"item not found: {item_id}", hint="use search_items to find a valid id")
-    if item.project_id not in scope_ids:
-        raise authz.Forbidden(f"item {item_id!r} is outside this key's project scope")
-    return item
+    if item.project_id in scope_ids:
+        return item
+    if key is not None and tool:
+        reached = authz.through_link(db, key, tool, item.project_id)
+        if reached == "read" and tool in authz.LINKED_READ_TOOLS:
+            return item
+        if reached == "edit" and tool == "update_item":
+            return item
+    raise authz.Forbidden(
+        f"item {item_id!r} is outside this key's project scope",
+        hint=(authz.missing_link_hint(db, key, tool, item.project_id)
+              if key is not None and tool else None),
+    )
 
 
 def _unregistered_planner_call(tool: str, project_id: str) -> errors.Validation:
@@ -3169,6 +3473,24 @@ def _authorize_proxied(db: Session, name: str, args: dict[str, Any], key: ApiKey
 # Agents cache tool names in memory and in committed configs, so a name that ever worked
 # has to keep working (AL-262).
 TOOL_ALIASES = {"report_agentledger_issue": "report_graphban_issue"}
+
+
+def _builder_head_on_branch(db: Session, _key: ApiKey, args: dict, _session_id: str | None) -> bool:
+    """Whether this call's `head_commit` is the supervisor's newest observed push (GRPH-2637).
+
+    Authority stays here: a write key may pass the field only when that sha is already
+    a push note on the item. The service does not read the agent's worktree.
+    """
+    from app.models import Item
+    from app.services import keys as keys_svc
+
+    ref = args.get("id") or args.get("item_id")
+    if not ref:
+        return False
+    item = db.get(Item, keys_svc.resolve_item(db, ref) or ref)
+    if item is None:
+        return False
+    return items_svc.declared_head_on_branch(item, str(args.get("head_commit") or ""))
 
 
 def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
@@ -3222,58 +3544,79 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if writes and (args.get("head_commit") or any(
             (e or {}).get("kind") == "attestation"
             for e in (args.get("evidence") or []) if isinstance(e, dict))):
+        attesting = any(
+            (e or {}).get("kind") == "attestation"
+            for e in (args.get("evidence") or []) if isinstance(e, dict))
         if "gate" not in (key.scopes or []):
-            raise authz.Forbidden(
-                f"api key {key.name!r} has scopes {key.scopes} and cannot write an "
-                "`attestation` receipt or a `head_commit` — those need the 'gate' scope, "
-                "which is held by completion adapters (CI, a reviewer signing off), not by "
-                "building agents",
-                hint="record your proof as `test` or `sabotage` receipts and let an adapter "
-                     "attest the result",
-            )
-        if not authz.key_gate_ids(db, key):
-            raise authz.Forbidden(
-                f"api key {key.name!r} carries the 'gate' scope but its owner has write "
-                "access to no project, so it may not attest anything"
-            )
-        # Authorship (S2 / D-j). The `gate` scope decides who may WRITE an attestation;
-        # this decides whether the identified caller may attest THIS item.  Keyed on the
-        # same `built_by` column `claim_review` (fleet.py:1311) and `sign_off` (fleet.py:1420)
-        # already use — the self-review ban was never held up by the role, it was held up
-        # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
-        # `_agent_for_call` returns None, the comparison has nothing to compare, and the
-        # write proceeds exactly as today.
-        _author = _agent_for_call(db, key, args, session_id)
-        if _author:
-            _item_ref = args.get("id") or args.get("item_id")
-            if _item_ref:
-                from app.services import keys as _keys
-                _resolved = _keys.resolve_item(db, _item_ref) or _item_ref
-                _item_row = db.get(Item, _resolved)
-                # `all-in-one` is outside this check exactly as it is outside the worker
-                # ceiling: in that posture there is no reviewer agent, the human is the
-                # reviewer, and refusing the attestation parks every item in `review` with
-                # nothing saying why — the failure `test_the_capability_the_hint_used_to_
-                # cost_is_kept` was written against (PRD-17; PRD-39 D-j).
-                _author_row = db.get(Agent, _author)
-                _solo = _author_row is not None and _author_row.active_role == fleet_svc.ALL_IN_ONE
-                if _item_row is not None and _item_row.built_by == _author and not _solo:
-                    raise authz.Forbidden(
-                        f"agent {_author!r} built {_item_row.key!r} "
-                        f"(built_by) and cannot attest its own work; "
-                        "another agent must attest it",
-                        hint="pass the attestation through a different agent, or record "
-                             "your proof as `test` or `sabotage` receipts and let an "
-                             "adapter attest the result",
-                    )
+            # An attestation stays gate-only. A head_commit alone is the builder naming
+            # the push the supervisor already recorded (GRPH-2637). An unverified head
+            # is still refused, and the refusal still names `head_commit`.
+            if attesting or not _builder_head_on_branch(db, key, args, session_id):
+                why = (
+                    "the head is not on the item's branch"
+                    if not attesting
+                    else "those need the 'gate' scope, which is held by completion "
+                         "adapters (CI, a reviewer signing off), not by building agents"
+                )
+                raise authz.Forbidden(
+                    f"api key {key.name!r} has scopes {key.scopes} and cannot write an "
+                    f"`attestation` receipt or a `head_commit` — {why}",
+                    hint="record your proof as `test` or `sabotage` receipts and let an adapter "
+                         "attest the result, or declare the push the supervisor already recorded",
+                )
+            # A verified branch tip is the builder's own push. The self-attest ban below
+            # does not apply: the builder is the author, and naming the tip is not an
+            # attestation.
+        else:
+            if not authz.key_gate_ids(db, key):
+                raise authz.Forbidden(
+                    f"api key {key.name!r} carries the 'gate' scope but its owner has write "
+                    "access to no project, so it may not attest anything"
+                )
+            # Authorship (S2 / D-j). The `gate` scope decides who may WRITE an attestation;
+            # this decides whether the identified caller may attest THIS item.  Keyed on the
+            # same `built_by` column `claim_review` (fleet.py:1311) and `sign_off` (fleet.py:1420)
+            # already use — the self-review ban was never held up by the role, it was held up
+            # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
+            # `_agent_for_call` returns None, the comparison has nothing to compare, and the
+            # write proceeds exactly as today.
+            _author = _agent_for_call(db, key, args, session_id)
+            if _author:
+                _item_ref = args.get("id") or args.get("item_id")
+                if _item_ref:
+                    from app.services import keys as _keys
+                    _resolved = _keys.resolve_item(db, _item_ref) or _item_ref
+                    _item_row = db.get(Item, _resolved)
+                    # `all-in-one` is outside this check exactly as it is outside the worker
+                    # ceiling: in that posture there is no reviewer agent, the human is the
+                    # reviewer, and refusing the attestation parks every item in `review` with
+                    # nothing saying why — the failure `test_the_capability_the_hint_used_to_
+                    # cost_is_kept` was written against (PRD-17; PRD-39 D-j).
+                    _author_row = db.get(Agent, _author)
+                    _solo = _author_row is not None and _author_row.active_role == fleet_svc.ALL_IN_ONE
+                    if _item_row is not None and _item_row.built_by == _author and not _solo:
+                        raise authz.Forbidden(
+                            f"agent {_author!r} built {_item_row.key!r} "
+                            f"(built_by) and cannot attest its own work; "
+                            "another agent must attest it",
+                            hint="pass the attestation through a different agent, or record "
+                                 "your proof as `test` or `sabotage` receipts and let an "
+                                 "adapter attest the result",
+                        )
     readable = authz.key_readable_ids(db, key)
     allowed = authz.key_writable_ids(db, key) if writes else readable
     requested = args.get("project_id")
     if requested and requested not in allowed:
-        raise authz.Forbidden(
-            f"project {requested!r} is outside this key's {'write' if writes else 'read'} scope "
-            f"(in scope: {', '.join(allowed) or 'none'})"
-        )
+        # A live link admits this one call. The target is not added to `allowed`,
+        # so a later write in the same call still sees only the key's own projects.
+        if authz.through_link(db, key, name, requested) is None:
+            raise authz.Forbidden(
+                f"project {requested!r} is outside this key's {'write' if writes else 'read'} scope "
+                f"(in scope: {', '.join(allowed) or 'none'})",
+                # GRPH-2657: only for an owner who can already write the target.
+                hint=authz.missing_link_hint(db, key, name, requested,
+                                             link_type=args.get("type")),
+            )
     pid = (
         requested
         or (key.project_id if key.project_id in allowed else None)
@@ -3444,6 +3787,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 {**e, "prd": prd_id}
                 for prd_id in (db.scalars(select(Prd.id).where(Prd.project_id == pid)).all() if pid else [])
                 for e in link_delivery_svc.pending_for_prd(db, prd_id)],
+            # GRPH-2625. Reply-only, like `repo_url`: declaring it on the output schema
+            # moves CORE_TOKENS (GRPH-146). `gban` reads `/health` and gbfleet reads
+            # `initialize`; this is the same value for an agent that already called here.
+            # Anything other than stable or beta means the box did not say — not Stable.
+            "release_channel": fleet_svc.published_box_channel(),
         }
     if name == "create_project":
         # An AUTHORITY gate, narrowly opened (PRD-14 D4). Both refusals below are the
@@ -3491,6 +3839,81 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "confirm": "ask a human to confirm this is the right workspace before "
                        "bootstrapping into it",
         }
+    if name == "create_project_link":
+        # Ends before membership: a self-link or a missing project is not a
+        # membership the caller was never going to be asked about.
+        to_id = project_links_svc.assert_ends(db, pid, args["to_project_id"])
+        authz.require_write_membership(db, key.user_id, to_id)
+        # Snapshot before the audit. record() commits, and a failed audit rolls
+        # the session back; the dict the caller already holds is unaffected.
+        link, created = project_links_svc.create(
+            db, from_project_id=pid, to_project_id=to_id,
+            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        )
+        payload = project_links_svc.as_dict(link)
+        if created:
+            # Both projects: Activity is read per project, so one event on the
+            # source leaves the target's ledger empty.
+            events_svc.record_project_link(
+                db, link, surface="mcp", key=key,
+                project_ids=(link.from_project_id, link.to_project_id),
+            )
+        return payload
+    if name == "remove_project_link":
+        # The key's project is the source. A planner on the target does not
+        # remove this direction: there is no link from the target back, and
+        # that is `not_found`, not a removal of someone else's outgoing link.
+        to_id = (args.get("to_project_id") or "").strip()
+        if pid == to_id:
+            raise errors.Validation("a project cannot link to itself")
+        found = project_links_svc.find(db, pid, to_id)
+        if found is None:
+            raise errors.NotFound(f"no link from {pid} to {to_id}")
+        authz.require_write_membership(db, key.user_id, found.to_project_id)
+        link, removed = project_links_svc.remove(
+            db, from_project_id=pid, to_project_id=to_id,
+            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        )
+        payload = project_links_svc.as_dict(link)
+        if removed:
+            events_svc.record_project_link(
+                db, link, surface="mcp", key=key, action="remove_project_link",
+                project_ids=(link.from_project_id, link.to_project_id),
+            )
+        return payload
+    if name == "list_project_links":
+        if db.get(Project, pid) is None:
+            raise errors.NotFound(f"project {pid!r} not found")
+        return {"results": project_links_svc.list_touching(db, pid)}
+    if name == "put_contract":
+        result = project_links_svc.put_contract(
+            db, home_project_id=pid,
+            counterparty_project_id=args["counterparty_project_id"],
+            body=args.get("body") or "",
+            link_id=(args.get("link_id") or None),
+            agent_id=_agent_for_call(db, key, args, session_id),
+            key_id=key.id,
+        )
+        if result.get("audit"):
+            link_id = (result["contract"] or {}).get("link_id")
+            meta = {
+                "from_project_id": result.get("audit_from"),
+                "to_project_id": result.get("audit_to"),
+                "link_id": link_id,
+                "edited": result["edited"],
+                "filed_id": (result.get("filed") or {}).get("id"),
+            }
+            for project_id in (result.get("audit_from"), result.get("audit_to")):
+                if not project_id:
+                    continue
+                events_svc.record_key(
+                    db, key, action=result["audit_action"], target_type="project_link",
+                    target_id=link_id or "", project_id=project_id, meta=meta,
+                )
+        return {k: result[k] for k in ("edited", "reason", "contract", "filed")}
+    if name == "get_contract":
+        return project_links_svc.contract_between(
+            db, pid, args["counterparty_project_id"], args.get("link_id") or None)
     if name == "setup_project":
         return setup_svc.agent_view(db, pid)
     if name == "list_projects":
@@ -3521,9 +3944,36 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             if who:
                 held = list(db.scalars(select(Item).where(
                     Item.claimed_by == who, Item.status == "in_progress")).all())
+        # A second check, so the handler is a caller of through_link and not only
+        # the dispatcher. Filing does not re-check write membership of the target.
+        filing = None
+        waiting = args.get("waiting_item_id")
+        if key.project_id and pid and pid != key.project_id:
+            if authz.through_link(db, key, "create_item", pid) != "file":
+                raise errors.Refused(
+                    403,
+                    f"project {pid!r} is outside this key's write scope "
+                    f"(in scope: {', '.join(allowed) or 'none'})",
+                    rule_id=authz.LINK_REACH_RULE,
+                    hint=authz.missing_link_hint(db, key, "create_item", pid),
+                )
+            filing = {
+                "project_id": key.project_id,
+                "agent_id": _agent_for_call(db, key, args, session_id),
+                "key_id": key.id,
+            }
+        elif waiting:
+            raise ValueError(
+                "waiting_item_id is only for an item filed through a project link")
+        # GRPH-2622. The role is passed in: the service is principal-free, and a
+        # worker must not be able to mark `backport: stable` by omitting it.
+        _bp_role, _bp_agent = fleet_svc.role_for_call(
+            db, api_key=key, agent_id=args.get("agent_id"))
         item = items_svc.create_item(
             db,
             commit=not is_wait,
+            actor_role=_bp_role,
+            submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
             distinct_from=args.get("distinct_from"),
             found_during=args.get("found_during"),
             held=held,
@@ -3545,6 +3995,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             blocks=args.get("blocks"),
             agent_create=True,
             reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
+            through_link=filing,
+            waiting_item_id=waiting,
+            repo=args.get("repo"),
         )
         wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
         _idempotent_remember(db, args, "create_item", item.id)
@@ -3560,10 +4013,49 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         tw = touchpoint_check.warnings(db, item.project_id, args.get("touchpoints"))
         if tw:
             out["touchpoint_warnings"] = tw
+        if filing is not None:
+            # One event on each ledger. record_key commits; the item already has.
+            meta = {
+                "from_project_id": filing["project_id"],
+                "to_project_id": item.project_id,
+                "agent_id": filing["agent_id"],
+                "waiting_item_id": item.filed_waiting_item_id,
+            }
+            for project_id in (filing["project_id"], item.project_id):
+                events_svc.record_key(
+                    db, key, action="file_through_link", target_type="item",
+                    target_id=item.id, project_id=project_id, meta=meta,
+                )
         return out
     if name == "update_item":
+        # GRPH-2578. A live link admits the row; the field check is here, before
+        # any write, and a refused call leaves the row as it was. Stripping the
+        # args is the second half: the rest of this handler must not see a
+        # status, a title, or any other field the link does not allow.
+        _link_item = _scoped_item(db, args["id"], allowed, key=key, tool="update_item")
+        _withdrawing = False
+        # The cross-project branch is the only place `withdraw` is a write. A key
+        # in the item's own project, or a key with no project, used to get 200 and
+        # a row that did not move — the same absence `reach` refuses (GRPH-832).
+        _cross_project = bool(key.project_id) and _link_item.project_id != key.project_id
+        if _cross_project:
+            _link_mode = authz.linked_item_write(db, key, _link_item, args)
+            _withdrawing = _link_mode == "withdraw"
+            _keep = {"id", "agent_id", "evidence"}
+            if _link_mode in ("text", "withdraw"):
+                _keep |= {"description", "touchpoints", "touchpoints_remove"}
+            for _k in list(args):
+                if _k not in _keep:
+                    args.pop(_k, None)
+        elif args.get("withdraw") is True:
+            raise errors.Validation(
+                "withdraw only applies to an item this project filed in another "
+                "project through a link",
+                hint="send it on the item this project filed, from that project's key",
+            )
         projects_svc.refuse_if_archived(  # GRPH-1955
-            db, _scoped_item(db, args["id"], allowed).project_id, "update_item")
+            db, _link_item.project_id,
+            "update_item")
         if args.get("resolution") is not None:
             return _resolve_item_call(db, args, key, allowed, defer)
         if "reach" in args:
@@ -3579,19 +4071,27 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         if args.get("blocker") is not None:
             # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
             items_svc.refuse_unnamed_blocker(
-                db, _scoped_item(db, args["id"], allowed), args.get("blocker"),
+                db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
+                args.get("blocker"),
                 tags=args.get("tags"))
         # GRPH-2497. Both before any write, so a refusal leaves the row and its claim as they
         # were. An agent starting an item nobody holds takes the lease or is refused; a
         # touchpoint add on the caller's own claim may not take an area another agent holds.
         caller = fleet_svc.caller_identity(args.get("agent_id"), key)
+        # GRPH-2622. Same role the create path passes. `backport` itself is not
+        # advertised: the output ceiling has no room, and a progress write is the
+        # merger's. Unknown extras stay on `args`; this is the line that applies one.
+        _bp_role, _bp_agent = fleet_svc.role_for_call(
+            db, api_key=key, agent_id=args.get("agent_id"))
         if args.get("status") == "in_progress":
             items_svc.claim_for_in_progress(db, args["id"], caller)
         if args.get("touchpoints"):
             items_svc.refuse_held_touchpoints(db, args["id"], caller, args["touchpoints"])
         # Captured BEFORE the write, because `union_touchpoints` mutates the stored list and
         # the reply has to say what the caller's list left behind (GRPH-985).
-        before_all_tps = list(getattr(_scoped_item(db, args["id"], allowed), "touchpoints", None) or [])
+        before_all_tps = list(getattr(
+            _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
+            "touchpoints", None) or [])
         before_tps = before_all_tps if args.get("touchpoints") is not None else []
         item = items_svc.update_item(
             db,
@@ -3602,7 +4102,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # Who is sending it (GRPH-848). Resolved the same way every fleet tool resolves
             # its caller, so the string `sign_off` compares `built_by` against is the string
             # this stamps: an agent id, or `key:<name>` for a bare credential.
-            submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
+            submitted_by=caller,
+            actor_role=_bp_role,
             status=args.get("status"),
             title=args.get("title"),
             description=args.get("description"),
@@ -3620,13 +4121,35 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             ack_section_drift=args.get("ack_section_drift"),
             evidence=args.get("evidence"),
             branch=args.get("branch"),
+            repo=args.get("repo"),
             clear_branch=args.get("clear_branch") is True,
             severity=args.get("severity"),
             # Only when sent: a None here would read as "clear the line".
             **({"line_id": args["line_id"]} if "line_id" in args else {}),
+            **({"backport": args["backport"]} if "backport" in args else {}),
         )
         if item is None:
             raise errors.NotFound(f"item not found: {args['id']}")
+        if _withdrawing:
+            # After the text write, so a description sent with the withdrawal is
+            # stored. The tag is the take-back; status stays whatever it was. The
+            # audit is this boundary's, on both ledgers, and only when the tag is
+            # new — a second withdraw is the same act and writes nothing.
+            changed = items_svc.withdraw_filed_item(db, item)
+            if changed:
+                stored_id = item.id
+                meta = {
+                    "from_project_id": item.filed_from_project_id,
+                    "to_project_id": item.project_id,
+                    "agent_id": item.filed_by_agent_id,
+                    "waiting_item_id": item.filed_waiting_item_id,
+                }
+                for project_id in (item.filed_from_project_id, item.project_id):
+                    events_svc.record_key(
+                        db, key, action="withdraw_through_link", target_type="item",
+                        target_id=stored_id, project_id=project_id, meta=meta,
+                    )
+                item = db.get(Item, stored_id) or item
         out = _item_dict(item)
         removed_now: list[str] = []
         rm_req = args.get("touchpoints_remove")
@@ -3664,21 +4187,54 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 out["touchpoint_warnings"] = tw
         return out
     if name == "search_items":
+        # GRPH-2614. `scopes` is a drain record. When it is present, `prd_id` and
+        # `line_id` are not a second filter: the union is the whole question.
+        scope = _search_scope(db, pid, args)
         asked_prd = args.get("prd_id")
         stored_prd = (
             _prd_ref(db, pid, str(asked_prd))
-            if isinstance(asked_prd, str) and asked_prd.strip() else None
+            if scope is None and isinstance(asked_prd, str) and asked_prd.strip() else None
         )
+        stored_line = None
+        if scope is None and args.get("line_id"):
+            stored_line = _backlog_line(db, pid, args.get("line_id"))
+        # The wait pass asks once, with no status, and reads every open row in the
+        # scope. A caller that also names `status` keeps that narrower filter.
+        # `statuses` is explicit and wins: dropping it would return the wider page
+        # and the caller would read that as the filter matching (GRPH-1799).
+        open_statuses = _status_list(args.get("statuses"))
+        if open_statuses is None and args.get("cross_project_waits") and not args.get("status"):
+            open_statuses = ("next", "backlog", "blocked", "in_progress")
         rows = items_svc.search_items(
             db, args.get("query", ""), status=args.get("status"), project_id=pid,
             tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
+            line_id=stored_line, scopes_union=scope, statuses=open_statuses,
         )
+        if args.get("hold"):
+            # GRPH-2639. One context for the page, no brief. This is the read a
+            # --line cycle uses for stale review holds and line membership.
+            from app.services import prioritization
+
+            block_scope = readable if pid in readable else [*readable, pid]
+            ctx = prioritization.context(db, pid) if rows else None
+            shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
+            return _paginate(shaped, args, fields=HOLD_FIELDS)
         lean = not _full(args)
         # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
         # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
         shape = _lean_item if lean else (lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
-        return _paginate([shape(i) for i in rows], args,
-                         fields=LEAN_FIELDS if lean else None)
+        shaped = [_with_filed_from(shape(i), i) for i in rows]
+        # One context for the page, not one brief per row. `delegation.brief` is what
+        # made a drain's wait pass take ~7.5s times every open item (GRPH-2614).
+        if args.get("cross_project_waits") and rows:
+            from app.services import prioritization
+
+            ctx = prioritization.context(db, pid)
+            for shaped_row, item in zip(shaped, rows):
+                shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
+                    ctx, item)
+        return _paginate(shaped, args, fields=_fields_with_filing(
+            LEAN_FIELDS if lean else None, shaped))
     if name == "add_memory":
         cached = _idempotent_get(db, args, "add_memory", MemoryShard)
         if cached is not None:
@@ -3792,28 +4348,57 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         lean = not _full(args)
         shape = _lean_item if lean else _item_dict
         ranking = ("ready", "blocked_by", "blocker", "unblocks", "votes", "score")
-        rows = [
-            {**shape(r["item"]), "ready": r["ready"],
-             # A blocker in a project this key cannot read is listed as a placeholder, never
-             # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
-             "blocked_by": [items_svc.render_ref(db, d, readable) for d in r["blocked_by"]],
-             # GRPH-1958. Why an item with no open dependency is still unready.
-             "blocker": r["blocker"],
-             "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
-            for r in ranked
-        ]
+        # Reading B through a link: B's own blockers are part of that read.
+        block_scope = readable if pid in readable else [*readable, pid]
+        rows = []
+        for r in ranked:
+            row = {**shape(r["item"]), "ready": r["ready"],
+                   # A blocker in a project this key cannot read is listed as a placeholder, never
+                   # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
+                   "blocked_by": [items_svc.render_ref(db, d, block_scope) for d in r["blocked_by"]],
+                   # GRPH-1958. Why an item with no open dependency is still unready.
+                   "blocker": r["blocker"],
+                   "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
+            rows.append(_with_filed_from(row, r["item"]))
         # The ranking fields are on every row whichever projection is in play, so they belong
         # in the declaration too — a caller checking `fields` must see what it will actually
-        # get, not what the item shape alone carries.
-        return _paginate(rows, args,
-                         fields=(LEAN_FIELDS + ranking) if lean else None)
+        # get, not what the item shape alone carries. `filed_from` joins that list only when
+        # a row on this page was filed through a link.
+        return _paginate(rows, args, fields=_fields_with_filing(
+            (LEAN_FIELDS + ranking) if lean else None, rows))
     if name == "get_item_details":
-        item = _scoped_item(db, args["id"], readable)
-        details = items_svc.get_item_details(db, args["id"], readable=readable)
+        item = _scoped_item(db, args["id"], readable, key=key, tool="get_item_details")
+        # The item's own project is readable for this call, so its links render.
+        read_as = readable if item.project_id in readable else [*readable, item.project_id]
+        details = items_svc.get_item_details(db, args["id"], readable=read_as)
         if details is None:
             raise errors.NotFound(f"item not found: {args['id']}")
         # PRD-35 D2: the delegation brief rides on the read a planner already makes.
-        details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
+        # GRPH-2639. Time the phases. `include_brief: false` skips the build, including
+        # the tier decider. The default stays true: every spawn reads the brief, and a
+        # local stub does not show the decider dominating. `brief_ms` says whether it
+        # does on the server that was asked. Reply-only; not on the manifest.
+        if args.get("include_brief") is False:
+            details["brief_ms"] = {
+                "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
+        else:
+            phases = {"decider": 0.0, "measured": 0.0}
+            token = delegation_svc.brief_phases.set(phases)
+            started = time.perf_counter()
+            try:
+                details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
+            finally:
+                delegation_svc.brief_phases.reset(token)
+            total_ms = (time.perf_counter() - started) * 1000.0
+            decider_ms = phases["decider"] * 1000.0
+            measured_ms = phases["measured"] * 1000.0
+            details["brief_ms"] = {
+                "total": round(total_ms, 3),
+                "decider": round(decider_ms, 3),
+                "measured": round(measured_ms, 3),
+                "other": round(max(0.0, total_ms - decider_ms - measured_ms), 3),
+                "skipped": False,
+            }
         # GRPH-2499. Whether a review seat on THIS credential would be refused the item as
         # not independent of its builder. Only sent when it would: a drain reads it before
         # it starts a reviewer that could only exit.
@@ -3827,7 +4412,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # claim_next's {claimed, item}) — never a bare null (AL-47).
         return {"item": _item_dict(item) if item else None}
     if name == "related_work":
-        item = _scoped_item(db, args["id"], readable)
+        item = _scoped_item(db, args["id"], readable, key=key, tool="related_work")
         rel = cluster_svc.related_items(db, item, item.project_id)
         return {"results": [
             {**_item_dict(r["item"]), "score": r["score"], "shared": r["shared"], "link_types": r["link_types"]}
@@ -3856,11 +4441,44 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                     "b": items_svc.render_ref(db, cached.b, readable), "type": cached.type}
         # Both endpoints must exist, be readable and sit in one org; `a` must be writable
         # (GRPH-1063). Also stops dangling links from poisoning get_backlog's blocked_by.
-        ia, ib = links_svc.link_endpoints(db, args["a"], args["b"],
-                                          readable=readable, writable=allowed)
+        # A live outbound link makes the far project's items readable for this call
+        # only. `writable` stays the key's own projects, so the source must be ours.
+        reach = project_links_svc.reaches(db, key.project_id) if key.project_id else []
+        try:
+            ia, ib = links_svc.link_endpoints(
+                db, args["a"], args["b"],
+                readable=list(dict.fromkeys([*readable, *reach])), writable=allowed)
+        except authz.Forbidden as refusal:
+            # GRPH-2657: a dependency from our item onto one in a project with no link.
+            # The hint is added only when the owner can already write that project.
+            far = db.get(Item, keys.resolve_item(db, args["b"]) or args["b"])
+            near = db.get(Item, keys.resolve_item(db, args["a"]) or args["a"])
+            hint = (authz.missing_link_hint(db, key, "link_items", far.project_id,
+                                            link_type=args.get("type"))
+                    if far is not None and near is not None
+                    and near.project_id == key.project_id else None)
+            if hint:
+                refusal.hint = hint
+            raise
         # Stored by RESOLVED id in the source's project — a cross-project edge belongs to the
         # item it constrains, not to whichever project the key happened to default to.
         type_ = args.get("type", "dependency")
+        if ib.project_id not in readable:
+            if type_ != "dependency" or ia.project_id != key.project_id:
+                raise errors.Refused(
+                    403,
+                    "a link allows a dependency from your own item onto an item "
+                    "in the linked project",
+                    rule_id=authz.LINK_REACH_RULE,
+                    hint="pass type=dependency with a as an item in the linking project",
+                )
+            if ib.filed_from_project_id == key.project_id and not ib.filed_waiting_item_id:
+                ib.filed_waiting_item_id = ia.id
+        if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
+                and ia.project_id == key.project_id):
+            _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
+            if _dep_link is not None and _dep_link.removed_at is None:
+                authz.refuse_if_narrowed(db, _dep_link, "dependency")
         # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
         # like a cycle. What could not be checked is said, not left to read as clean.
         unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
@@ -4035,8 +4653,21 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if name == "collision_clusters":
         from app.services import collision as collision_svc
 
-        clusters = collision_svc.clusters_for_project(db, pid, args.get("status"),
-                                                      prd_id=_prd_ref(db, pid, args.get("prd_id")))
+        # GRPH-2639. `line_id` is resolved the way `search_items` resolves it: a blank
+        # or unknown line is a validation error, not the whole project.
+        stored_line = None
+        if args.get("line_id") is not None:
+            stored_line = _backlog_line(db, pid, args.get("line_id"))
+        try:
+            # GRPH-2690. Blank is "no filter"; a malformed remote is a validation error,
+            # not the whole project.
+            want_repo = items_svc.normalize_item_repo(args.get("repo"))
+        except ValueError as exc:
+            raise errors.Validation(str(exc)) from exc
+        clusters = collision_svc.clusters_for_project(
+            db, pid, args.get("status"),
+            prd_id=_prd_ref(db, pid, args.get("prd_id")),
+            line_id=stored_line, repo=want_repo)
         # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
         # resolves them (PRD-13). The service layer works in stored ids because that is what
         # is frozen; the boundary is where they become the tag-rendered form.
@@ -4107,7 +4738,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "worker_agent": item.claimed_by, "reason": "", "withheld": [],
                 "merge_commit": gone[1] if gone else ""}
     if name == "sign_off":
-        _scoped_item(db, args["id"], allowed)
+        _scoped_item(db, args["id"], allowed, key=key, tool="sign_off")
         agent = fleet_svc.caller_identity(args.get("agent_id"), key)
         _who = {"agent_id": args.get("agent_id")}
         try:
@@ -4566,18 +5197,22 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if name == "generate_digest":
         return {"digest": insights_svc.generate_digest(db, project_id=pid)}
     if name == "prd_coverage":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in readable:
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            if authz.through_link(db, key, name, prd.project_id) != "read":
+                raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         return prd_svc.coverage(db, prd)
     if name == "decompose_prd":
         spec_pull_svc.refuse_if_remote(db, str(args["prd_id"]))
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
+            # A live link does not admit this write. through_link names the tool;
+            # no row keeps today's sentence.
+            authz.through_link(db, key, name, prd.project_id)
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
         # same call sent again resumes it.
@@ -4609,11 +5244,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # agent's sole route to absorbing its own answers was to rewrite the document from
         # memory. That is the defect GRPH-515 fixed for `write_file`, and here no guard existed
         # at all: it would have silently succeeded and dropped every unreproduced section.
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            if authz.through_link(db, key, name, prd.project_id) != "read":
+                raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         return {
             "id": prd.key,
             "project_id": prd.project_id,
@@ -4626,14 +5262,20 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "body": prd.body or "",
             "watcher_opt_in": bool(prd.watcher_opt_in),
             "watcher_merge": bool(prd.watcher_merge),
+            # Who set the opt-in last (GRPH-2406). Null means nobody has. The fleet
+            # watcher reads this key to tell "never opted in" from "a person turned
+            # it off" (GRPH-2585). Omitting it makes a missing answer look like the
+            # first, and `--include-unopted` then starts a drain a person refused.
+            "watcher_opt_in_source": prd.watcher_opt_in_source,
             "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
         }
 
     if name == "update_prd":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
+            authz.through_link(db, key, name, prd.project_id)
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         # THE GUARD (GRPH-357). A full-body replace with no proof of a read is refused here
         # rather than in the service, because the two callers are not alike: the REST caller
@@ -4652,7 +5294,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "Call get_prd, or edit one section with `section` instead.")
         try:
             updated = prd_svc.update_prd(
-                db, args["prd_id"],
+                db, args["prd_id"], row=prd,
                 title=args.get("title"), status=args.get("status"), body=args.get("body"),
                 section=args.get("section"), base_hash=args.get("base_hash"),
             )
@@ -4673,27 +5315,31 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.Refused(409, str(e), rule_id="gate.approval_earned_by_grill") from e
         return _prd_dict(updated)
     if name == "answer_grill":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
+            authz.through_link(db, key, name, prd.project_id)
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's write scope")
         answer = (args.get("answer") or "").strip()
         if not answer:
             raise errors.Validation("answer is empty; relay what the author actually said")
         # Current interrogation only (GRPH-322): this is fed straight back into
         # `record_grill_turns`, which appends whatever is past what it already holds.
-        history = prd_svc.grill_history(db, prd.id, since=prd_svc.grill_window(db, prd.id))
+        history = prd_svc.grill_history(
+            db, prd.id, since=prd_svc.grill_window(db, prd.id, project_id=prd.project_id),
+            project_id=prd.project_id)
         prd_svc.record_grill_turns(
             db, prd.id, history + [{"role": "user", "text": answer}],
             via="agent", actor=f"agent:{key.name or key.id}",
+            project_id=prd.project_id,
         )
         done = prd_svc.classify_grill(db, prd)
         # Told HERE, at the moment the gap opens, rather than left for somebody to discover
         # downstream (GRPH-430). An answer is recorded against a body that does not yet say
         # it, and the agent that just relayed it is the one positioned to fix that.
-        absorption = prd_svc.grill_absorption(db, prd.id)
-        stalled = prd_svc.stall(db, prd.id)
+        absorption = prd_svc.grill_absorption(db, prd.id, project_id=prd.project_id)
+        stalled = prd_svc.stall(db, prd.id, project_id=prd.project_id)
         return {
             "prd_id": prd.key,
             "complete": done["complete"],
@@ -4731,7 +5377,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "optional_followups": done["optional_followups"],
         }
     if name == "grill_prd":
-        prd = prd_svc.get_prd(db, args["prd_id"])
+        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
         if prd is None:
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in readable:
@@ -4739,12 +5385,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
         # and never reads the transcript, so a settled grill was asked a fresh list
         # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
-        questions, retried = prd_svc.grill_questions(db, prd.id)
+        questions, retried = prd_svc.grill_questions(db, prd.id, project_id=prd.project_id)
         # Remembered, not recorded as a turn (GRPH-2184): the round's questions hold the
         # grill open until answers reach them. Only a key that may write this PRD does —
         # a read-only caller asking questions must not hold somebody else's grill.
         if prd.project_id in authz.key_writable_ids(db, key):
-            prd_svc.remember_grill_round(db, prd.id, questions)
+            prd_svc.remember_grill_round(db, prd.id, questions, project_id=prd.project_id)
         # `retried` is reported rather than logged only: a caller whose grill was slow can
         # tell contention from a hung server without reading the server's logs (GRPH-505).
         #
@@ -4761,9 +5407,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # rather than a refusal an agent would notice. Carrying the counts makes "these
         # answers are not counting" visible at the moment it becomes true rather than four
         # rounds later, which is the move GRPH-485 made for the sibling case.
-        done = prd_svc.completion(db, prd.id)
+        done = prd_svc.completion(db, prd.id, project_id=prd.project_id)
         return {"prd_id": prd.key, "questions": questions, "retried": retried,
-                "turns_recorded": len(prd_svc.grill_turns(db, prd.id)),
+                "turns_recorded": len(prd_svc.grill_turns(db, prd.id, project_id=prd.project_id)),
                 "dimensions_outstanding": done["outstanding"],
                 "outstanding_questions": done["outstanding_questions"],
                 "complete": done["complete"],
@@ -4771,10 +5417,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "optional_followups": done["optional_followups"],
                 "records_answers": False}
     if name == "prd_acceptance":
-        prd = _readable_prd(db, args["prd_id"], readable)
+        prd = _readable_prd(db, args["prd_id"], readable, key=key, tool=name)
         view = args["view"]
         if view == "baseline":
-            base = prd_svc.baseline_of(db, prd.id)
+            base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
             result = ({"governed": False} if base is None else
                       {"governed": True, "version": base.version, "body": base.body,
                        "grill_outcomes": base.grill_outcomes or {}})
@@ -5377,11 +6023,19 @@ def _success(id_: Any, result: Any, modern: bool = False) -> dict:
 
 def _tool_error(id_: Any, code: str, message: str, hint: str | None = None,
                 modern: bool = False, *, rule_id: str | None = None,
-                refusal: bool = False) -> dict:
+                refusal: bool = False, key: ApiKey | None = None) -> dict:
     """A tool-level failure. Reported via isError so the agent sees it, with a stable
     machine-readable `code` in structuredContent to branch on and an optional `hint`
     naming the corrective action (AL-47). An isError payload is still a Result, so it
     carries the modern stamps exactly like a successful one would."""
+    # GRPH-2683. The hint is the repair. When it names a tool this key was not
+    # minted to list, say which tier and that the call still dispatches. A key
+    # that holds the tier is handed the hint unchanged. Done here, once, so a
+    # handler that builds a hint cannot forget it and a handler that does not
+    # name a tiered tool pays nothing.
+    if hint and key is not None:
+        granted = list(key.tool_tiers or ()) + settings.default_tool_tier_list
+        hint = tool_tiers.annotate_refusal_hint(hint, granted)
     err: dict[str, Any] = {"code": code, "message": message}
     if hint:
         err["hint"] = hint
@@ -5453,7 +6107,12 @@ async def mcp_endpoint(
             {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "graphban", "version": __version__},
+                "serverInfo": {
+                    "name": "graphban",
+                    "version": __version__,
+                    # GRPH-2625. gbfleet reads the channel here, beside the CalVer.
+                    "release_channel": fleet_svc.published_box_channel(),
+                },
             },
         ))
         # E9a. A client that echoes this back lets a later `tools/list` be attributed to ONE
@@ -5510,7 +6169,7 @@ async def mcp_endpoint(
         def _fail(code: str, message: str, hint: str | None = None) -> dict:
             _record_call(db, key, name, args, None, scope, _session_id,
                          ok=False, error_code=code, started=_started)
-            return _tool_error(id_, code, message, hint, modern=modern)
+            return _tool_error(id_, code, message, hint, modern=modern, key=key)
 
         def _refused(e: errors.Refused) -> dict:
             # A typed policy refusal (GRPH-1158). Recorded once, here, with the TOOL name —
@@ -5532,7 +6191,7 @@ async def mcp_endpoint(
             _record_call(db, key, name, args, None, scope, _session_id,
                          ok=False, error_code=e.mcp_code, started=_started)
             return _tool_error(id_, e.mcp_code, str(e.detail), e.hint, modern=modern,
-                               rule_id=e.rule_id, refusal=True)
+                               rule_id=e.rule_id, refusal=True, key=key)
 
         try:
             # Validate arguments against the declared schema before dispatch, so a
@@ -5556,7 +6215,8 @@ async def mcp_endpoint(
                     return _rpc_result(id_, out)
                 err = cloud.get("error") or {}
                 return _tool_error(id_, "internal", err.get("message", "cloud proxy error"),
-                                   hint="safe to retry once; if it persists, report it", modern=modern)
+                                   hint="safe to retry once; if it persists, report it",
+                                   modern=modern, key=key)
             # Run tool dispatch (sync DB + any outbound IO like report_graphban_issue) off
             # the event loop, so a slow/hanging tool never blocks the async server — and a
             # same-host upstream loop-back can still be served concurrently.
@@ -5597,11 +6257,19 @@ async def mcp_endpoint(
                                "send blocker=\"\" in the same call to clear it, or leave "
                                "the item blocked until what the blocker names is done")
         except items_svc.EvidenceRequired as e:
+            # GRPH-2637. agent_targeted names the head and tells the builder to keep the
+            # claim. The full-suite hint is what made that builder exit and the drain
+            # start another child. Other modes still need the local receipt.
+            hint = ("run the FULL suite on the named engine and attach a test receipt whose "
+                    "detail says so, e.g. 'Postgres full suite: N passed', then send review again")
+            if "waiting for CI" in str(e):
+                hint = ("keep the claim and wait for suite_green at the named head; do not "
+                        "exit. The drain must not start another child while that head has "
+                        "no suite_green")
             return _refused(errors.Refused(
                 409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,
                 meta=fleet_svc.refused_work(e),  # GRPH-2370: the work the rule read
-                hint="run the FULL suite on the named engine and attach a test receipt whose "
-                     "detail says so, e.g. 'Postgres full suite: N passed', then send review again"))
+                hint=hint))
         except items_svc.PRCINotGreen as e:
             # Caught BEFORE its parent (GRPH-1345). CI is red at the PR's head, or the cooldown
             # ran out with no `suite_green` there: neither clears by itself, so the PRCooldown

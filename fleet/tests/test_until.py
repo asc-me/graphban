@@ -256,6 +256,39 @@ def _clients(
         if tool == "search_items":
             if search_fails:
                 return _error(search_fails, f"search failed ({search_fails})", rid)
+            # GRPH-2639. A --line cycle asks once, with hold and no status. Answer that
+            # before the status branches: falling through to item_rows would adopt a hold
+            # the fixture never wrote, and falling through to empty would drop the line.
+            if args.get("hold"):
+                pool = [*(backlog or []), *(review or []), *(item_rows or []), *(waits or [])]
+                wanted = set(args.get("statuses") or [])
+                line = args.get("line_id")
+                rows = []
+                seen: set[str] = set()
+                for r in pool:
+                    if not isinstance(r, dict) or not r.get("id"):
+                        continue
+                    iid = str(r["id"])
+                    if iid in seen:
+                        continue
+                    if wanted and r.get("status") not in wanted:
+                        continue
+                    if line and r.get("line_id") != line:
+                        continue
+                    seen.add(iid)
+                    row = {
+                        "id": iid,
+                        "status": r.get("status") or "",
+                        "line_id": r.get("line_id") or "",
+                        "review_claimed_by": r.get("review_claimed_by") or "",
+                        "blocked_by": list(r.get("blocked_by") or []),
+                    }
+                    if r.get("review_claim_lapse"):
+                        row["review_claim_lapse"] = r["review_claim_lapse"]
+                    rows.append(row)
+                return _mcp({"results": rows, "fields": [
+                    "id", "status", "line_id", "review_claimed_by",
+                    "review_claim_lapse", "blocked_by"]}, rid)
             if args.get("status") == "review":
                 return _mcp({"results": list(review or [])}, rid)
             if args.get("status") == "blocked":
@@ -1928,38 +1961,88 @@ def test_until_waits_for_room_instead_of_spawning_into_a_full_machine(
     Not a `CapError`: memory comes back when a child exits, and ending an unattended drain
     on a passing spike throws away the rest of the backlog.
     """
+    import gbfleet.supervisor as supervisor_mod
     from gbfleet import headroom, hostos
+    from gbfleet.spawn import Reason
 
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(workspace, clusters=4, workers=3, sticky_clusters=True)
     monkeypatch.setattr(hostos, "available_memory", lambda: headroom.RESERVE)
 
-    # GRPH-1608: the live child is held until the gate has refused, not for a 1.0 s wall
-    # clock a loaded runner can spend before the loop comes round to the next spawn — at
-    # which point nothing is live, the first child is never gated, and nothing is refused.
-    # The wall clock only bounds a sabotaged run; the script's own hold (`HELD_LOOKS` in
-    # conftest) is longer than it.
+    # GRPH-1608 holds the script until the gate writes `release`. The 15s cap stayed, and
+    # it is counted from process start. `await_registration` blocks the loop, so on the red
+    # run registration took ~10s and the work before the next `watch_tick` spent the rest:
+    # both children died `wall_clock` and `gated` stayed empty (GRPH-2642). The cap is not
+    # raised. It still bounds a gate that never refuses, and it starts when that gate first
+    # sees a live child — the ordering the assertion is. `already_spent` is that red run
+    # charged up front, so an idle machine fails the same way if the cap is still counted
+    # from process start.
+    cap = 15.0
+    already_spent = cap + 1.0
     release = scripts["works_until_released"].parent / "release"
     refuse = until._room_refusal
+    gate = {"at": None, "refused_while_live": None}
+    real_spawn = supervisor_mod.spawn
+    real_watch = until.watch_tick
+
+    def spawn_already_spent(*args, **kwargs):
+        child = real_spawn(*args, **kwargs)
+        child.started_at -= already_spent
+        return child
+
+    def watch_from_the_gate(wave, children, limits, client, **kwargs):
+        saved = []
+        origin = gate["at"] if gate["at"] is not None else time.monotonic()
+        for child in children:
+            if not child.running:
+                continue
+            saved.append((child, child.started_at))
+            child.started_at = origin
+        try:
+            return real_watch(wave, children, limits, client, **kwargs)
+        finally:
+            for child, started in saved:
+                child.started_at = started
 
     def refuse_then_release(wave, room, live_n):
+        if gate["at"] is None and live_n > 0:
+            gate["at"] = time.monotonic()
         reason = refuse(wave, room, live_n)
         if reason is not None:
+            gate["refused_while_live"] = live_n
             release.write_text("", encoding="utf-8")
         return reason
 
+    monkeypatch.setattr(supervisor_mod, "spawn", spawn_already_spent)
+    monkeypatch.setattr(until, "watch_tick", watch_from_the_gate)
     monkeypatch.setattr(until, "_room_refusal", refuse_then_release)
     result = run(
         git_repo, _factory(scripts, "works_until_released"),
         planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
         state=state, workspace=workspace, poll=0.05, empty_ticks=3,
-        limits=Limits(max_workers=4, max_children=2, child_wall_clock=15.0),
+        limits=Limits(max_workers=4, max_children=2, child_wall_clock=cap),
     )
     payload = result.as_json()
-    assert payload["gated"], "a live child on a full machine must hold the next spawn"
+    assert payload["gated"], "nothing was gated: a live child on a full machine must hold the next spawn"
+    assert gate["refused_while_live"] is not None and gate["refused_while_live"] >= 1, (
+        "the refusal is an ordering: the gate must see a live child"
+    )
     assert "no room" in payload["gated"][0]
     assert payload["headroom_bytes"] == headroom.RESERVE
     assert result.reason != "config", payload
+    kids = list(result.wave.spawned)
+    assert kids and any((c.registration_latency or 0) >= 10 for c in kids), [
+        c.registration_latency for c in kids
+    ]
+    assert all(c.stopped_because != Reason.WALL_CLOCK for c in kids), [
+        (getattr(c.stopped_because, "value", c.stopped_because), c.registration_latency)
+        for c in kids
+    ]
+    assert release.exists()
+    assert (release.parent / "builder-exited").exists(), (
+        "the child must end because the gate wrote release"
+    )
+    assert not (release.parent / "hold-expired").exists()
 
 
 # ---- GRPH-847: --base for stacked slices -----------------------------------------------------
@@ -5392,3 +5475,173 @@ def test_service_readers_ignore_the_stamp(tmp_path, monkeypatch):
     (tmp_path / "logs" / "d.log").write_text(json.dumps(doc) + "\n")
     assert service._newest_summary("d")["at"] == doc["at"]
     assert service.last_run("d") == ("stalled", 0, service._stall_phrase(doc.get("refused")))
+
+
+# --- GRPH-2483: a red job that names no failing test carries what its log does say ---------
+
+_SETUP_FAIL_LOG = (
+    "2026-12-10T10:00:00.0000000Z ##[group]Run actions/checkout@v4\n"
+    "2026-12-10T10:00:00.1000000Z with:\n"
+    "2026-12-10T10:00:00.2000000Z ##[endgroup]\n"
+    "2026-12-10T10:00:01.0000000Z Syncing repository\n"
+    "2026-12-10T10:00:02.0000000Z ##[group]Run pip install -e fleet[test]\n"
+    "2026-12-10T10:00:02.1000000Z \x1b[36;1mpip install -e fleet[test]\x1b[0m\n"
+    "2026-12-10T10:00:02.2000000Z shell: C:\\Program Files\\PowerShell\\7\\pwsh.EXE\n"
+    "2026-12-10T10:00:02.3000000Z ##[endgroup]\n"
+    + "".join(f"2026-12-10T10:00:03.{i:07d}Z Collecting dep{i}\n" for i in range(40))
+    + "2026-12-10T10:00:04.0000000Z ERROR: Could not install packages due to an OSError\n"
+    "2026-12-10T10:00:04.1000000Z ##[error]Process completed with exit code 1.\n"
+    "2026-12-10T10:00:05.0000000Z Post job cleanup.\n"
+    "2026-12-10T10:00:05.1000000Z ##[group]Run actions/checkout@v4 post\n"
+    "2026-12-10T10:00:05.2000000Z unrelated cleanup line\n"
+)
+
+
+def _forge_red_job(monkeypatch, log: str, verdict: str = "FAILURE") -> None:
+    from gbfleet import propose
+    import subprocess as sp
+
+    rollup = {"statusCheckRollup": [
+        {"name": "Fleet tests (Windows) (3/3)", "conclusion": verdict,
+         "detailsUrl": "https://g/runs/9/job/77"}]}
+
+    def fake(_repo, *args, **_kw):
+        out = json.dumps(rollup) if args[0] == "pr" else log
+        return sp.CompletedProcess([], 0, out, "")
+
+    monkeypatch.setattr(propose, "_gh", fake)
+
+
+def test_red_job_with_no_test_line_carries_the_failed_steps_errors_and_tail(monkeypatch):
+    """Sabotage: drop the `_failed_step_from_log` call in `failed_test_summary` and the note is
+    the bare "no pytest FAILED or ERROR lines found" sentence GRPH-2478 was bounced with."""
+    _forge_red_job(monkeypatch, _SETUP_FAIL_LOG)
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert "Fleet tests (Windows) (3/3): log read, no pytest FAILED or ERROR lines found" in out
+    assert "failed step: Run pip install -e fleet[test]" in out
+    assert "##[error]Process completed with exit code 1." in out
+    assert "ERROR: Could not install packages due to an OSError" in out
+    assert "last 30 line(s) of the step's output:" in out
+    # bounded: the oldest output lines and the step's header are not carried
+    assert "Collecting dep0\n" not in out and "Collecting dep39" in out
+    assert "shell: C:" not in out
+    # nothing from another step or the runner's post-job phase
+    assert "Syncing repository" not in out and "unrelated cleanup line" not in out
+    assert "Post job cleanup." not in out
+    assert "\x1b" not in out and "2026-12-10T" not in out
+
+
+def test_failed_step_errors_without_a_run_group_still_travel():
+    out = until._failed_step_from_log("INTERNALERROR> boom\n##[error]Process completed with exit code 3.\n")
+    assert "failed step: not named in the log" in out
+    assert "##[error]Process completed with exit code 3." in out
+    assert "INTERNALERROR> boom" in out
+
+
+def test_the_runners_post_job_phase_is_not_the_failed_step():
+    """With no `##[error]` the failed step is the last one that ran BEFORE the runner's own
+    post-job phase. Sabotage: make `_JOB_EPILOGUE` match nothing and the note names the
+    `post` step and carries its cleanup output instead of the step that died."""
+    log = ("##[group]Run python -m pytest fleet/tests\n##[endgroup]\n"
+           "collected 12 items\n"
+           "Windows fatal exception: code 0xc000013a\n"
+           "Post job cleanup.\n"
+           "##[group]Run actions/checkout@v4 post\n##[endgroup]\n"
+           "git config --unset-all extensions.worktreeConfig\n"
+           "Cleaning up orphan processes\n")
+    out = until._failed_step_from_log(log)
+    assert out.splitlines()[0] == "failed step: Run python -m pytest fleet/tests"
+    assert "last 2 line(s) of the step's output:" in out
+    assert out.splitlines()[-1].strip() == "Windows fatal exception: code 0xc000013a"
+    assert "Post job cleanup." not in out and "checkout" not in out
+    assert "git config" not in out and "orphan" not in out
+
+
+def test_failed_step_note_is_bounded_and_keeps_the_end():
+    log = ("##[group]Run pytest\n##[endgroup]\n"
+           + "".join(f"line {i} {'x' * 500}\n" for i in range(30))
+           + "the cause\n##[error]Process completed with exit code 1.\n")
+    out = until._failed_step_from_log(log)
+    assert len(out.encode()) <= 3072
+    assert "the cause" in out and "##[error]Process completed" in out
+    assert "line 0 " not in out
+    assert until._failed_step_from_log("") == ""
+
+
+#: The Windows fleet leg as GRPH-2484 shapes it: pytest is ended from outside mid-run, then an
+#: `if: failure()` step names the exit and the tests still running, then an upload runs clean.
+_ENDED_FROM_OUTSIDE_LOG = (
+    "2026-12-13T10:00:00.0000000Z ##[group]Run uv venv --python 3.12 .venv\n"
+    "2026-12-13T10:00:00.1000000Z \x1b[36;1muv venv --python 3.12 .venv\x1b[0m\n"
+    "2026-12-13T10:00:00.2000000Z shell: C:\\Program Files\\Git\\bin\\bash.EXE\n"
+    "2026-12-13T10:00:00.3000000Z ##[endgroup]\n"
+    "2026-12-13T10:01:00.0000000Z ........................................ [ 47%]\n"
+    "2026-12-13T10:01:01.0000000Z ##[error]Process completed with exit code -1073741510.\n"
+    "2026-12-13T10:01:02.0000000Z ##[group]Run if [ ! -f shard-suite.log ]; then\n"
+    "2026-12-13T10:01:02.1000000Z \x1b[36;1mif [ ! -f shard-suite.log ]; then\x1b[0m\n"
+    "2026-12-13T10:01:02.2000000Z shell: C:\\Program Files\\Git\\bin\\bash.EXE\n"
+    "2026-12-13T10:01:02.3000000Z ##[endgroup]\n"
+    "2026-12-13T10:01:03.0000000Z ##[error]The test run printed no summary line; no test "
+    "reported a failure. It exited -1073741510.\n"
+    "2026-12-13T10:01:03.1000000Z Tests started and not finished when it ended:\n"
+    "2026-12-13T10:01:03.2000000Z   tests/test_supervisor.py::test_a_stopped_child_is_reaped\n"
+    "2026-12-13T10:01:04.0000000Z ##[group]Run actions/upload-artifact@v4\n"
+    "2026-12-13T10:01:04.1000000Z with:\n"
+    "2026-12-13T10:01:04.2000000Z ##[endgroup]\n"
+    "2026-12-13T10:01:05.0000000Z Artifact windows-fleet-ids-2 has been successfully uploaded\n"
+    "2026-12-13T10:01:06.0000000Z Post job cleanup.\n"
+)
+
+
+def test_a_later_step_that_reported_its_own_error_travels_with_the_failed_step(monkeypatch):
+    """A workflow's `if: failure()` step is where it says what the failed step could not.
+    Sabotage: drop `+ later` from the note `_failed_step_from_log` renders and the exit-naming
+    line and the test that was still running never reach the builder."""
+    _forge_red_job(monkeypatch, _ENDED_FROM_OUTSIDE_LOG)
+    out = until.failed_test_summary(Path("."), "gb/x")
+    lines = out.splitlines()
+    assert "failed step: Run uv venv --python 3.12 .venv" in lines
+    assert "##[error]Process completed with exit code -1073741510." in lines
+    at = lines.index("a later step also reported an error: Run if [ ! -f shard-suite.log ]; then")
+    assert at > lines.index("last 1 line(s) of the step's output:")
+    assert lines[at + 1].startswith("##[error]The test run printed no summary line; no test")
+    assert lines[at + 2:] == ["  Tests started and not finished when it ended:",
+                              "    tests/test_supervisor.py::test_a_stopped_child_is_reaped"]
+    # a later step that reported no error is an upload or a cleanup, and is not carried
+    assert "upload-artifact" not in out and "successfully uploaded" not in out
+    assert "shell: C:" not in out and "Post job cleanup." not in out
+
+
+def test_a_long_failed_step_does_not_push_the_later_steps_error_out_of_the_note():
+    log = ("##[group]Run pytest\n##[endgroup]\n"
+           + "".join(f"line {i} {'x' * 500}\n" for i in range(30))
+           + "##[error]Process completed with exit code 1.\n"
+           "##[group]Run ./say-why.sh\n##[endgroup]\n"
+           "##[error]the leg was ended from outside\nstill running: tests/a.py::t\n")
+    out = until._failed_step_from_log(log)
+    assert len(out.encode()) <= 3072
+    assert out.splitlines()[-3:] == ["a later step also reported an error: Run ./say-why.sh",
+                                     "##[error]the leg was ended from outside",
+                                     "  still running: tests/a.py::t"]
+    assert "line 29 " in out and "line 0 " not in out
+
+
+def test_only_the_first_few_later_steps_are_carried():
+    log = ("##[group]Run pytest\n##[endgroup]\n##[error]Process completed with exit code 1.\n"
+           + "".join(f"##[group]Run step-{i}\n##[endgroup]\n##[error]said {i}\n" for i in range(6)))
+    out = until._failed_step_from_log(log)
+    assert [ln for ln in out.splitlines() if ln.startswith("a later step")] == [
+        f"a later step also reported an error: Run step-{i}" for i in range(3)]
+    assert "##[error]said 2" in out and "said 3" not in out
+
+
+def test_failed_lines_and_a_cancel_keep_their_notes(monkeypatch):
+    _forge_red_job(monkeypatch, "FAILED tests/a.py::t - boom\n##[error]Process completed with exit code 1.\n")
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert "FAILED tests/a.py::t - boom" in out and "failed step:" not in out
+    _forge_red_job(monkeypatch, "##[group]Run pytest\n##[endgroup]\n##[error]The operation was canceled.\n")
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert "cancelled before pytest finished" in out and "failed step:" not in out
+    _forge_red_job(monkeypatch, "##[group]Run pytest\n##[endgroup]\n...\n", verdict="TIMED_OUT")
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert out.startswith("Fleet tests (Windows) (3/3): timed out") and "failed step:" not in out

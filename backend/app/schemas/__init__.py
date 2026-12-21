@@ -726,6 +726,19 @@ class SnoozeIn(BaseModel):
     until: datetime
 
 
+class ReservationDiff(BaseModel):
+    """The files a pushed three-dot diff changed, and the new-side hunks in each (GRPH-2611).
+
+    The supervisor sends this on a `committed` build outcome. Absent means the diff was
+    not read, and the reservation stays whole. `files` empty means the diff was read and
+    changed nothing. A hunk is `[start, end]`, inclusive; an end below its start is a
+    deletion and counts as a line the code map could not place.
+    """
+
+    files: list[str] = []
+    hunks: dict[str, list[list[int]]] = {}
+
+
 class ItemUpdate(BaseModel):
     title: str | None = None
     description: str | None = None
@@ -830,6 +843,23 @@ class ItemOut(ORMModel):
     #: Closed as a duplicate or superseded (GRPH-1671): `{kind, of, reason, by, at}`; null on
     #: every item that was not. A resolved item is done but delivered nothing.
     resolution: dict | None = None
+    #: Set only when the item was filed through a project link (GRPH-2577): the linking
+    #: project, the filing agent (null when the call had none), the key, and the waiting
+    #: item (null when none was named). Omitted when null so a list row stays the pinned set.
+    filed_from: dict | None = None
+    #: Cherry-pick onto `stable` (GRPH-2622), from `Item.backport_public`. Omitted
+    #: when null so a list row that is not a backport stays the pinned set, and a
+    #: missing field cannot be read as on stable.
+    backport: dict | None = _key("backport_public", default=None)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filing(self, handler):
+        data = handler(self)
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        if data.get("backport") is None:
+            data.pop("backport", None)
+        return data
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -861,6 +891,11 @@ class ItemWritten(ItemOut):
         data = handler(self)
         if not data.get("line_defaulted"):
             data.pop("line_defaulted", None)
+        # The parent serializer does not run for this subclass. Same omission.
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        if data.get("backport") is None:
+            data.pop("backport", None)
         return data
 
 
@@ -1378,6 +1413,9 @@ class SyncStatusOut(BaseModel):
     # GRPH-1575: the sign-in in flight, shown only to a box admin — the code a person types,
     # never the device code. None when nothing is in flight (or the viewer cannot link).
     pending_sign_in: "SyncPendingSignIn | None" = None
+    # GRPH-2537: undismissed PRD renames for the projects this person can read.
+    # Empty is "none open", which is a different fact from a client that predates the field.
+    renumbers: list[dict] = []
 
 
 class SyncOrgIdentity(BaseModel):

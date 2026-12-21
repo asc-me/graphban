@@ -23,7 +23,8 @@ _STUB = '"""{doc}"""\n\n\ndef {sig}:\n    raise NotImplementedError\n'
 
 #: name, signature, doc, implementation body, test body
 BUILD = {
-    1: ("slugify", "slugify(text)", "Lowercase `text`, turning each run of non-alphanumerics into one '-'.",
+    1: ("slugify", "slugify(text)", ("Lowercase `text`, turning each run of non-alphanumerics into one '-'; the result has no "
+        "leading or trailing '-'."),
         "import re\n\n\ndef slugify(text):\n    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')\n",
         "self.assertEqual(slugify('Hello, World!'), 'hello-world')\n"
         "        self.assertEqual(slugify('  a  b  '), 'a-b')\n        self.assertEqual(slugify('!!'), '')\n"),
@@ -31,7 +32,7 @@ BUILD = {
         "def clamp(x, lo, hi):\n    return max(lo, min(x, hi))\n",
         "self.assertEqual(clamp(5, 0, 3), 3)\n        self.assertEqual(clamp(-1, 0, 3), 0)\n"
         "        self.assertEqual(clamp(2, 0, 3), 2)\n"),
-    3: ("is_palindrome", "is_palindrome(s)", "True when `s` reads the same reversed, ignoring case and punctuation.",
+    3: ("is_palindrome", "is_palindrome(s)", "True when the letters and digits of `s`, lowercased, read the same reversed.",
         "def is_palindrome(s):\n    t = [c.lower() for c in s if c.isalnum()]\n    return t == t[::-1]\n",
         "self.assertTrue(is_palindrome('A man, a plan, a canal: Panama'))\n"
         "        self.assertFalse(is_palindrome('abc'))\n        self.assertTrue(is_palindrome(''))\n"),

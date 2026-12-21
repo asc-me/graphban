@@ -66,8 +66,8 @@ cluster, `gbfleet until` hands up to three of them to ONE worker (`BATCH_CAP` in
 `fleet/src/gbfleet/until_delegate.py`; 1 turns batching off). The worker builds them one
 after another in one session and one worktree. Each item is still delivered alone:
 
-- **A branch per item, cut from the trunk.** The first item keeps the worktree's branch
-  (`gb/<wave>-N`). Each later item gets `gb/<wave>-N--<item>`, cut from `--base` (else the
+- **A branch per item, cut from the trunk.** The first item keeps the worktree's branch.
+  Each later item gets that branch plus `--<item>`, cut from `--base` (else the
   remote's default branch) when the child starts. The log has one `batch_branch` event per
   item, and each cut branch's base is recorded on its item (`cut_from`).
 - **A PR, a CI run and a review per item.** The worker registers each item's seat with that
@@ -85,6 +85,25 @@ touch areas (`predicted: true`), a member on another PRD or line in a multi-scop
 an item that already has a branch of its own to continue from (a bounce, or commits on its
 recorded branch). Each of those keeps a seat of its own, and a `batch_skipped` event says
 which rule left it out. A fourth overlapping item waits for the next worker.
+
+### Branch names carry the host
+
+A branch a supervisor cuts now is `gb/<wave>-<host>-<slot>`. `<host>` is the id this
+machine saved (`fleet/src/gbfleet/host_id.py`, 16 hex characters). It is not the hostname.
+Two machines that use the same wave name cut different branches. `gbfleet up`, `gbfleet
+until`, a bench run and `gbfleet mcp` spawn all pass that saved id.
+
+A resume, a rework or a salvage keeps the branch the item already has. That includes an
+older `gb/<wave>-<slot>` name and a name that was cut on another machine. The host id in
+the name records where the branch was cut. The machine that takes the item over continues
+on that branch. It does not cut a new one, and it does not refuse the seat because the
+name carries a different id. The takeover check is the existing Outposts one: if the
+branch has moved past the last commit the previous host reported, the cluster is held for
+a person.
+
+A new machine, or one whose gbfleet state directory was wiped, draws a new id. Nothing
+maps that id back to the old one. The old id remains only in the names of branches
+already cut.
 
 ### Reusing an installed service's key (`--credential`)
 
@@ -275,17 +294,96 @@ the presence timeout, so another attached host takes merging over when the mergi
 dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
 drain and ask for no lease.
 
+The lease is granted only to a host whose latest declaration on that drain includes
+`gh` (GRPH-2598). `gh` is measured each cycle: logged in, and able to read this repo's
+pull requests. A host with no declaration, or one whose list lacks `gh`, is refused,
+and the reason names the capability (`merger lease refused: this host's declaration
+lacks gh`). The next declaration that lacks `gh` releases the lease; a host that
+declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge that
+fails because `gh` could not run, while the lease is still held, stays a merge
+failure: the item stays `done` and due, and the failure is not read as "no PR".
+
+A host whose measured list lacks `gh` still builds (GRPH-2599). After the child
+pushes, the supervisor records the build outcome and does not open a PR. The
+reason says this host has no `gh`, and a host of the same record that declares
+`gh` opens the PR on its next cycle — the host holding the merger lease — without
+changing the item's status to do it. That host fetches the branch another host
+pushed and compares `<remote>/<branch>` (the PR head stays the bare name). A
+branch it cannot read, or one with nothing beyond the base, is a wait naming
+the item, not a silent skip. A host whose list lacks `gh` does not take
+a signed-off item out of `done` because it could not find a PR. When no live
+host of the record declares `gh`, the record carries one drain notice
+(`POST /api/fleet/drain-notices`, outcome `capability`, condition `gh`) naming
+the capability and the items waiting on it. That notice is not a status change
+and it has no timeout: the items stay `done` until a host declaring `gh` serves
+the record, and that host's cycle clears the notice. A declaration that is an
+explicit list without `push` seats nothing. The declaration says so, the host
+logs `this host has no push; seating nothing`, and `POST /api/fleet/cluster-lease`
+is refused with the capability named. A NULL list — the field omitted, or not
+yet stamped — does not refuse.
+
 Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
 each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
 `POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and
-a refused or unanswered ask seats nothing. A cluster the record shows another host leasing
+a refused or unanswered ask seats nothing. A host that declares `scopes` (a joined host names
+the one scope it was installed for) is granted no cluster outside those scopes. Empty or
+omitted scopes seat the whole record. The limit is seating only: the host still reads the
+whole record and may hold its merger lease. A cluster the record shows another host leasing
 (`drains[].leases`) is held, not counted as free work. Every cycle the host declares its
-capacity, adapters and seats and renews the leases its live seats build
-(`POST /api/fleet/drain-host`); a finished seat's lease is given back on that cycle. A host that
-stops renewing lapses after the presence timeout (150s), or the drain's `lease_seconds`. Another
+capacity, adapters, seats and the capabilities it measured (`gh`, `push`, and the usable
+adapters) and renews the leases its live seats build (`POST /api/fleet/drain-host`); a
+finished seat's lease is given back on that cycle. Omitting `capabilities` does not change
+the stored list. A list without `gh` from the host that holds the merger lease releases
+that lease. `renew_leases: false` updates the host row without giving cluster leases back.
+
+**One view of the hosts** (GRPH-2600). `fleet_status.drains[]` lists every host
+serving the record: `host`, `host_id` (null when the declaration carried none),
+`capabilities`, `capabilities_known` (false when the stored list is NULL — that
+NULL is still reported as `capabilities: []`, and unread is not "declared
+none"), `serves` (`"all"` when the host named no scopes, which seats the whole
+record, or the scope keys it joined for), `seats`, `leases` (the live item
+keys; `leased_items` remains the count), `holds_merger`, `seen_at` (when it
+last declared) and `live`. `capable_merger` is a field of the record, not of a
+host: false means the live hosts were read and none declares `gh`. It stays
+put as hosts join, leave or are replaced. `missing` on a host is the record's
+`allows`, plus `gh` when the record merges, absent from a known declaration;
+null when that declaration was not measured. `unjoined[]` is a run seen inside
+the lease window whose registration scope is a PRD or line of this record and
+that has no host row — after "join instead of duplicate", a run still draining
+the scope without joining. Each names the host, the agent, the scope and the
+gbfleet version (`unknown` when the run declared none). `[]` means that look
+found none. A registration whose scope is `{"drain": <record>}` has joined and
+is not listed. The Fleet page shows the same per record and calls out a record
+with no capable merger, a live host missing a capability the record needs, and
+each unjoined run. `gbfleet drain status <record>` prints it (`--server` and
+`--project`, or the server `gban login` recorded, and `$GBFLEET_API_KEY`).
+The durable "no host declares gh" notice that survives a change of hosts is
+the record's own alert (GRPH-2599); this view does not open a new record when
+the hosts change.
+
+A host that stops renewing lapses after the presence timeout (150s), or the drain's
+`lease_seconds`. Another
 host then takes its work, after checking that the dead host's branch did not move past the last
-commit it reported; when it moved, the cluster's open items are blocked "held for a person"
-rather than built twice, and an unreadable remote takes nothing.
+commit it reported; when it moved with work that has not landed, the open items that own that
+branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
+merged with a tree identical to the merge commit's already landed, and is taken. An unreadable
+remote takes nothing.
+
+Every host has an id drawn once from the operating system's random source, at least 64 bits,
+saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two
+machines that report the same hostname still have different ids. The id goes on every
+`drain-host` declaration. A restart registers a new supervisor agent while the old row is
+still inside the lease window; it sends the secret the last accepted declaration returned,
+saved beside the id in `host-proof`, and the server accepts the saved id and rotates the
+secret. A clone that copied the files is refused once that secret has rotated. If it copied
+the current secret, that declaration is accepted and the secret rotates. The host that held
+the id keeps the right to take it back until its last declaration ages out of the lease
+window, including after the copy declares again; once it does, the copy is refused. A
+restart whose old agent never declares again keeps the id once that window passes. The
+refused host draws one new id, saves it, and declares again in
+the same cycle. A second refusal seats nothing until the next declaration, on the same
+cadence. Wiping the state directory makes the machine a new host. A host whose id was
+accepted is not refused for it later, and a refused declaration changes no leases.
 
 Review coverage comes from the record too: a `--drain` planner registers with
 `capabilities.scope = {"drain": <record>}` and no list of PRDs, and the review-ready watcher
@@ -296,10 +394,12 @@ Host capacity is the memory gate's count plus adapter availability: the run's ow
 any `--tier` lane or matrix harness installed on PATH. With none usable the drain seats
 nothing and logs `drain_bound` with the reason.
 
-`--prd X` and `--line L` keep working unchanged. At start each creates or reuses a one-scope
-record named after the service (or the scope's key for a one-off run): its own record is
-reused, otherwise `add_to_drain` makes it. This is best effort: a refusal (an unapproved PRD,
-coverage gaps, an older server) is one log line, and the run drains its one scope as before.
+`--prd X` and `--line L` keep working when X is in no record, or only in the record named
+after this unit (the service name, else the scope's key). At start each creates or reuses
+that one-scope record: its own record is reused, otherwise `add_to_drain` makes it. This is
+best effort: a refusal (an unapproved PRD, coverage gaps, an older server) or a read that
+fails is one log line, and the run drains its one scope as before. When X is already in a
+different record, the run joins that record instead, below.
 
 **Moving a single-PRD service into a shared drain** is removing the old unit, then one
 `add_to_drain`:
@@ -322,12 +422,18 @@ another drain is left there, and a `--drain` unit's removal never touches the re
 The record of a one-off `until --prd X` (no service) is named after X and is released by
 hand the same way.
 
-A unit whose scope is already in another drain record (an old unit still installed after its
-scope moved, or a second host's new unit whose name differs from the first host's record) does
-not take the scope back and does not stop: its log names the record that holds the scope and
-says `until --drain <that name>` is how this host joins it. It does not tell you to uninstall
-the unit, because on a second host that is the unit you just installed. An old unit left after
-a move is yours to remove.
+A `--prd X` or `--line X` unit that starts while X is already in another drain record joins
+that record (GRPH-2594). It does not create a one-scope record of its own and it does not
+call `add_to_drain`. The log and the JSON summary say `joined <record>` once at start. The
+run then leases each cluster before seating it, declares itself with `drain-host` and
+`scopes: [X]`, and asks for the merger lease by that record. It seats only X: the server
+grants it no cluster whose item sits in another scope of the record. The record's other
+scopes stay for every other host. This host still reads the whole record, posts its
+declaration and notices on it, and may hold the record's merger lease. Two hosts asking for
+the same cluster of X are still decided by the per-cluster lease, first ask wins. A joining
+run that cannot read the record at start seats nothing and exits `server_unreachable`, or
+`config` when the record is gone. It does not tell you to uninstall the unit, because on a
+second host that is the unit you just installed.
 
 ## Harness config
 

@@ -316,6 +316,7 @@ def test_a_directory_that_cannot_be_written_fails(git_repo: Path, tmp_path: Path
 
 def test_the_command_exits_non_zero_only_on_a_real_failure(git_repo: Path, capsys, monkeypatch):
     monkeypatch.setattr(doctor, "check_gh_login", lambda report: None)  # host's gh login is not under test
+    monkeypatch.setattr(doctor, "check_gh_version", lambda report: None)  # nor the host's gh version
     assert main(["doctor", "--repo", str(git_repo)]) == 0
     captured = capsys.readouterr().out
     assert "UNKNOWN" in captured, "a run with no server or adapter claimed to know everything"
@@ -721,6 +722,104 @@ def test_a_doctor_test_that_starts_an_installed_vendor_cli_fails(
     vendor_binary_sentinel.clear()
 
 
+def test_push_dry_run_lines_differ_for_denied_and_ahead():
+    from gbfleet import doctor
+
+    denied = doctor.classify_push(128, "git@github.com: Permission denied (publickey).")
+    ahead = doctor.classify_push(1, "! [rejected] main -> main (fetch first)")
+    assert denied[0] == doctor.FAIL and "rejected the key" in denied[1]
+    assert ahead[0] == doctor.FAIL and "ahead" in ahead[1]
+    assert denied[1] != ahead[1]
+    assert doctor.classify_push(0, "")[0] == doctor.PASS
+
+
+def test_run_with_a_remote_dry_runs_the_push_and_does_not_print_the_remote_text(
+        git_repo: Path, monkeypatch):
+    """GRPH-2554. `classify_push` can be right while `run` never calls it, and the report
+    then has no line at all — a clean doctor that never tried to push.
+
+    A repo with a remote runs `git push --dry-run`. Permission denied and fetch-first are
+    different sentences. Git's own text can carry a key, so none of it is printed.
+
+    Sabotage: delete `check_push(report, root)` from `run` and the finding is absent.
+    """
+    _git(git_repo, "remote", "add", "origin", "git@github.com:example/graphban.git")
+    secret = "BEGIN-OPENSSH-PRIVATE-KEY-not-real"
+    answers = {
+        "denied": (128, "git@github.com: Permission denied (publickey).\n" + secret),
+        "ahead": (1, "! [rejected] main -> main (fetch first)\n" + secret),
+    }
+    pushed: list[tuple[list[str], Path, str | None]] = []
+    real_run = doctor.subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        cmd = list(argv)
+        if cmd[:2] == ["git", "push"]:
+            env = kwargs.get("env") or {}
+            pushed.append((cmd, Path(kwargs["cwd"]), env.get("GIT_TERMINAL_PROMPT")))
+            code, text = answers[fake_run.case]
+            return subprocess.CompletedProcess(cmd, code, "", text)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+
+    def once(case: str) -> tuple[Report, str]:
+        fake_run.case = case
+        out = io.StringIO()
+        return doctor.run(repo=git_repo, out=out), out.getvalue()
+
+    denied, denied_text = once("denied")
+    ahead, ahead_text = once("ahead")
+
+    assert [(cmd, cwd.resolve(), prompt) for cmd, cwd, prompt in pushed] == [
+        (["git", "push", "--dry-run"], git_repo.resolve(), "0"),
+        (["git", "push", "--dry-run"], git_repo.resolve(), "0"),
+    ]
+    denied_line = next(f for f in denied.findings if f.name == "git push --dry-run")
+    ahead_line = next(f for f in ahead.findings if f.name == "git push --dry-run")
+    assert sum(f.name == "git push --dry-run" for f in denied.findings) == 1
+    assert sum(f.name == "git push --dry-run" for f in ahead.findings) == 1
+    assert denied_line.status == FAIL and "rejected the key" in denied_line.detail
+    assert ahead_line.status == FAIL and "the remote is ahead" in ahead_line.detail
+    assert denied_line.detail != ahead_line.detail
+    for blob in (denied_text, ahead_text, denied_line.line(), ahead_line.line(),
+                 denied_line.remedy, ahead_line.remedy):
+        assert secret not in blob
+
+
+def test_runbook_says_two_deploy_keys_need_two_ssh_host_aliases():
+    """GRPH-2554. One GitHub deploy key cannot be attached to two repositories, and the
+    runbook is where an operator reads that. Sabotage: delete the sentence.
+
+    Open as UTF-8. Windows uses cp1252 for a bare read_text(), and the runbook's
+    left arrow is UTF-8 byte 0x90, which that codec rejects before the assertions.
+    """
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "fleet-remote.md").read_text(
+        encoding="utf-8")
+    assert "One GitHub deploy key cannot be attached to two repositories." in doc
+    assert "two SSH `Host` aliases" in doc
+    assert "HostName github.com" in doc
+    assert "IdentitiesOnly yes" in doc
+
+
+def test_runbook_read_rejects_the_windows_default_codec(monkeypatch):
+    """The runbook's left arrow is UTF-8 byte 0x90. A bare read_text() on Windows uses
+    cp1252 and raises before the assertions (Fleet tests Windows, charmap at that byte).
+    Force that default and call the runbook test. Sabotage: drop encoding="utf-8" from
+    its read_text() and this fails on every OS, not only Windows.
+    """
+    real = Path.read_text
+
+    def as_windows(self, encoding=None, errors=None):
+        # 3.12 Path.read_text has no newline argument; do not forward one.
+        if encoding is None:
+            encoding = "cp1252"
+        return real(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", as_windows)
+    test_runbook_says_two_deploy_keys_need_two_ssh_host_aliases()
+
+
 # --- the claude login is its own line, whatever the sandbox says (GRPH-2548) ---------
 
 @pytest.mark.parametrize("answer", [True, False, None])
@@ -815,6 +914,38 @@ def test_gh_not_logged_in_is_its_own_fail(monkeypatch):
         lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "not logged in"))
     r = _host_report(doctor.check_gh_login)
     assert r.findings[0].name == "gh login" and r.findings[0].status == FAIL
+
+
+def _gh_version(monkeypatch, out, rc=0):
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: "/bin/gh")
+    monkeypatch.setattr(
+        doctor.subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, rc, out, ""))
+    return _host_report(doctor.check_gh_version)
+
+
+def test_gh_older_than_the_escape_flag_names_both_versions(monkeypatch):
+    """GRPH-2606: the box's Ubuntu gh 2.46 refuses `gh api --allow-escape-sequences`."""
+    r = _gh_version(monkeypatch, "gh version 2.46.0 (2025-12-13 Ubuntu 2.46.0-4)\n"
+                                 "https://github.com/cli/cli/releases/tag/v2.46.0\n")
+    [f] = r.findings
+    assert f.name == "gh version" and f.status == FAIL
+    assert "2.46.0" in f.detail and "2.97.0" in f.detail
+    assert "2.97.0" in f.remedy
+
+
+def test_a_current_gh_passes_the_version_check(monkeypatch):
+    r = _gh_version(monkeypatch, "gh version 2.106.0 (2026-11-02)\n")
+    [f] = r.findings
+    assert f.status == PASS and "2.106.0" in f.detail
+    # Compared as numbers, not text: "2.106" sorts below "2.97" as a string.
+    assert _gh_version(monkeypatch, "gh version 2.97.0 (2026-07-31)\n").findings[0].status == PASS
+
+
+def test_an_unreadable_gh_version_is_unknown_and_absent_gh_adds_nothing(monkeypatch):
+    assert _gh_version(monkeypatch, "garbage").findings[0].status == UNKNOWN
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: None)
+    assert _host_report(doctor.check_gh_version).findings == []
 
 
 def test_run_reports_the_three_host_gaps(git_repo, monkeypatch, tmp_path):

@@ -102,6 +102,99 @@ class Refused(RuntimeError):
     """`create` cannot be done correctly. Nothing has been written."""
 
 
+def render_record_status(record: dict) -> str:
+    """The lines `gbfleet drain status` prints for one drain record (GRPH-2600).
+
+    Hosts, the capabilities each declared, and a run that is draining a scope
+    of this record without a host row. A field the server did not send is
+    printed as not reported: an older payload must not read as "no hosts" or
+    "no capable merger" when those keys are simply absent.
+    """
+    if not isinstance(record, dict):
+        return "drain: not a record"
+    name = record.get("name") or record.get("id") or "?"
+    lines = [f"drain {name} ({record.get('id') or '?'})"]
+    if "capable_merger" not in record:
+        lines.append("capable_merger: not reported")
+    elif record.get("capable_merger"):
+        lines.append("capable_merger: yes")
+    else:
+        lines.append("capable_merger: no — no live host declares gh")
+    hosts = record.get("hosts")
+    if not isinstance(hosts, list):
+        lines.append("hosts: not reported")
+    elif not hosts:
+        lines.append("hosts: none")
+    else:
+        for host in hosts:
+            if not isinstance(host, dict):
+                continue
+            lines.append(f"host {host.get('host') or '?'}")
+            hid = host.get("host_id")
+            lines.append(f"  host_id: {hid if hid else 'not declared'}")
+            lines.append(f"  agent: {host.get('agent_id') or '?'}")
+            if "serves" not in host:
+                lines.append("  serves: not reported")
+            elif host.get("serves") == "all":
+                lines.append("  serves: all")
+            else:
+                served = host.get("serves") or []
+                lines.append("  serves: " + (", ".join(str(s) for s in served) or "none"))
+            if host.get("capabilities_known") is False:
+                lines.append("  capabilities: not declared")
+            elif "capabilities" not in host:
+                lines.append("  capabilities: not reported")
+            else:
+                caps = host.get("capabilities") or []
+                lines.append("  capabilities: " + (", ".join(str(c) for c in caps) or "none"))
+            missing = host.get("missing") if "missing" in host else None
+            if "missing" not in host:
+                lines.append("  missing: not reported")
+            elif missing is None:
+                lines.append("  missing: not measured")
+            else:
+                lines.append("  missing: " + (", ".join(str(m) for m in missing) or "none"))
+            lines.append(f"  seats: {host.get('seats', 0)}")
+            leases = host.get("leases")
+            if isinstance(leases, list):
+                lines.append("  leases: " + (", ".join(str(k) for k in leases) or "none"))
+            else:
+                lines.append(f"  leases: {host.get('leased_items', 0)} (count only)")
+            if "holds_merger" not in host:
+                lines.append("  holds_merger: not reported")
+            else:
+                lines.append(f"  holds_merger: {'yes' if host.get('holds_merger') else 'no'}")
+            if "live" in host:
+                lines.append(f"  live: {'yes' if host.get('live') else 'no'}")
+            lines.append(f"  declared: {host.get('seen_at') or 'not declared'}")
+    unjoined = record.get("unjoined")
+    if not isinstance(unjoined, list):
+        lines.append("unjoined: not reported")
+    elif not unjoined:
+        lines.append("unjoined: none")
+    else:
+        for row in unjoined:
+            if not isinstance(row, dict):
+                continue
+            who = row.get("host") or row.get("agent_id") or "?"
+            lines.append(f"unjoined {who}")
+            lines.append(f"  agent: {row.get('agent_id') or '?'}")
+            lines.append(f"  scope: {row.get('scope') or '?'}")
+            lines.append(f"  gbfleet: {row.get('version') or 'unknown'}")
+    return "\n".join(lines)
+
+
+def record_status(client, ref: str) -> tuple[int, str]:
+    """Read one drain from `fleet_status` and render it. `(exit, text)`."""
+    from .until_record import ConfigError, read_drain
+
+    try:
+        row = read_drain(client, ref)
+    except ConfigError as exc:
+        return 2, str(exc)
+    return 0, render_record_status(row)
+
+
 @dataclass
 class Options:
     prd: str
@@ -1500,6 +1593,11 @@ class RestartFailed(RuntimeError):
 def restart(name: str, kind: str) -> str:
     """Restart the installed service so it reads the env file again. Loads it if it is not.
 
+    On launchd this is bootout then bootstrap, never `launchctl kickstart -k` (GRPH-2601):
+    kickstart blocks until ThrottleInterval on a job whose state is "spawn scheduled", so a
+    rekey of a throttled drain hung. Bootout of a job launchd does not have is the not-loaded
+    case and its answer is not interesting; the bootstrap is what has to take.
+
     Raises `RestartFailed` when the restart and the reload both answer non-zero (GRPH-1983):
     whatever is running then still runs on the key it started with, so the caller must not
     treat the new key as adopted.
@@ -1509,12 +1607,10 @@ def restart(name: str, kind: str) -> str:
         domain = service._launchd_gui_domain()
         if domain is None:
             raise Refused("launchd domain needs a numeric uid; os.getuid is absent")
-        code, said = service._run(["launchctl", "kickstart", "-k",
+        code, said = service._run(["launchctl", "bootout",
                                    f"{domain}/{service.label_for(name)}"])
-        if code == 0:
-            return said
-        # The not-loaded case: bootstrap the plist already on disk, retried once for
-        # launchd's asynchronous gap (as `service._load_existing` does), codes checked.
+        # Bootstrap the plist already on disk, retried once for launchd's asynchronous
+        # bootout gap (as `service._load_launchd` does), codes checked.
         load_code, load_said = service._run(["launchctl", "bootstrap", domain, str(unit)])
         if load_code != 0:
             load_code, load_said = service._run(["launchctl", "bootstrap", domain, str(unit)])

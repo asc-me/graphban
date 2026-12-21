@@ -56,6 +56,13 @@ from gban.doctor import FAIL, PASS, UNKNOWN, _line
 #: the verbs for it fails by absence, which reads as the tools not existing.
 TIERS = ["fleet", "prd"]
 
+#: Every tier `POST /api/api-keys` will accept, in the order `tool_tiers.TIERS` states them
+#: (`backend/app/services/tool_tiers.py`). This package cannot import that module. An unknown
+#: name is refused here, before the mint, because the server's 422 is the request the person
+#: was told would not be sent — and a name this list omits that the server would accept is
+#: the same drift, so the list is the whole set.
+KNOWN_TIERS = ("prd", "codegraph", "fleet", "misc")
+
 #: The MCP server names written into the harness config. `graphban` matches what the Settings
 #: install snippets emit, so a machine set up by hand and one set up here agree.
 LEDGER_SERVER = "graphban"
@@ -271,6 +278,21 @@ def destinations(repo: Path, scope: str, home: Path, grok: Path,
 
 
 # ---- the entries ----------------------------------------------------------------------------
+
+def directory_entries(url: str) -> dict:
+    """The global form for harnesses with ONE `mcp_servers` table (Grok, Codex) (GRPH-2686).
+
+    No repository path, no project id and no key: both entries run `gban mcp`, which resolves
+    the project from the directory the harness started in and takes that project's stored key
+    from `supervisor.json`. One entry then serves every adopted repository, so setup in a
+    second repository leaves the file as it is.
+    """
+    return {
+        LEDGER_SERVER: {"command": "gban", "args": ["mcp", "--server", url.rstrip("/")]},
+        FLEET_SERVER: {"command": "gban",
+                       "args": ["mcp", "--fleet", "--server", url.rstrip("/")]},
+    }
+
 
 def entries(url: str, project: str, key: str, repo: Path,
             workspace: Path | None = None) -> dict:
@@ -576,14 +598,43 @@ def dest_key(dest: Dest, repo: Path) -> str:
 
 # ---- the ledger side -------------------------------------------------------------------------
 
-def mint(client: Client, project: str, label: str = "") -> dict:
-    """A project-scoped agent credential that can delegate, and does not expire."""
+def grant_tiers(extra: list[str] | None) -> list[str]:
+    """`fleet` and `prd`, then each named tier once, in the order it was asked for."""
+    out = list(TIERS)
+    for name in extra or []:
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def unknown_tiers(extra: list[str] | None) -> list[str]:
+    """Names `--tier` was given that `POST /api/api-keys` will not accept."""
+    known = set(KNOWN_TIERS)
+    bad: list[str] = []
+    for name in extra or []:
+        if name not in known and name not in bad:
+            bad.append(name)
+    return bad
+
+
+def _tier_phrase(names: list[str]) -> str:
+    if len(names) == 1:
+        return f"the {names[0]} tier"
+    return f"the {', '.join(names[:-1])} and {names[-1]} tiers"
+
+
+def mint(client: Client, project: str, label: str = "",
+         tiers: list[str] | None = None) -> dict:
+    """A project-scoped agent credential that can delegate, and does not expire.
+
+    `tiers` is the full grant from `grant_tiers`. None keeps the fleet+prd mint.
+    """
     return client.call("POST", "/api/api-keys",
                        {"name": label or f"{project} delegation",
                         "project_id": project,
                         # NULL, deliberately. See the module docstring: only seats expire.
                         "expires_in_days": None,
-                        "tool_tiers": TIERS,
+                        "tool_tiers": list(TIERS if tiers is None else tiers),
                         "origin": "gban_setup"})
 
 
@@ -792,15 +843,48 @@ def effective_lines(url: str, project: str, repo: Path, home: Path | None = None
 
 # ---- the act ---------------------------------------------------------------------------------
 
+def _tiers_lacking(url: str, key: str, project: str, named: list[str]) -> list[str]:
+    """Named tiers this key's `missing_tiers` still lists, in the order they were asked for.
+
+    Called only after `verify` passed, so a missing `fleet` tier has already refused the
+    key for a different reason. `verify` does not return the set. A second `get_context`
+    that fails is treated as lacking every named tier: reading "not missing" from a call
+    that did not answer would reuse a key that may not have the tier just asked for.
+    """
+    if not named:
+        return []
+    ctx, _why = _ask_context(url, key, project)
+    if ctx is None:
+        return list(dict.fromkeys(named))
+    missing = {_tier_id(t) for t in (ctx.get("missing_tiers") or [])}
+    out: list[str] = []
+    for name in named:
+        if name in missing and name not in out:
+            out.append(name)
+    return out
+
+
 def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "user",
         install: bool = True, home: Path | None = None,
         grok: Path | None = None, permissions: bool = True,
-        supervise: bool = True) -> tuple[list[dict], int, dict]:
+        supervise: bool = True, tiers: list[str] | None = None) -> tuple[list[dict], int, dict]:
     """Enable delegation, and report what is now true rather than what was attempted.
 
     `supervise=False` leaves the supervisor to the caller: `gban adopt --apply` installs it in
-    its own services step, after the skills and the playbook pack (GRPH-2416)."""
+    its own services step, after the skills and the playbook pack (GRPH-2416).
+
+    `tiers` are extra tool tiers on top of `fleet` and `prd` (`gban setup --tier`, repeatable).
+    An unknown name is refused before any mint. A configured key that works but lacks one of
+    them is replaced: tiers are fixed at mint and no route changes them.
+    """
     lines: list[dict] = []
+    bad = unknown_tiers(tiers)
+    if bad:
+        lines.append(_line(
+            "config", FAIL, "tier",
+            f"unknown tier {', '.join(bad)}; valid tiers: {', '.join(KNOWN_TIERS)}"))
+        return lines, 1, {}
+    wanted = grant_tiers(tiers)
     if not is_repo(repo):
         # UNKNOWN rather than a refusal, because only HALF of this needs a repository. The
         # ledger entry works anywhere; the supervisor cuts worktrees, and `--repo` pointed at
@@ -826,27 +910,46 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
         if found and found not in seen:
             seen.append(found)
 
+    # A directory-resolved entry carries no key; the one setup stored for this project is the
+    # candidate, so a second run reuses it instead of minting again.
+    stored = config.stored_supervisor_key(project)
+    if stored and stored not in seen:
+        seen.append(stored)
+
     key, reused, minted_id = "", False, None
+    lacked: list[str] = []
     for candidate in seen:
         checks = verify(url, candidate, project)
         if all(c["status"] == PASS for c in checks):
+            # Works, and still may lack a tier named on the command line. `verify` only
+            # requires `fleet`. Tiers are fixed at mint, so the gap is a new key, not a patch.
+            gap = _tiers_lacking(url, candidate, project, list(tiers or []))
+            if gap:
+                lacked = gap
+                continue
             key, reused = candidate, True
             break
     if seen and not reused:
-        # A key that cannot do the job is replaced, never patched: `tool_tiers` are fixed at
-        # mint and there is no route that changes them. The observations refusal, when that
-        # is why, is printed in the route's own words (GRPH-1300) rather than only "no
-        # longer works" — that shorter line is what read as a pass.
-        refused = [c for c in checks if c["name"] == "supervisor" and c["status"] != PASS]
-        because = f" {refused[-1]['detail']}" if refused else ""
-        lines.append(_line("config", UNKNOWN, "credential",
-                           "the configured credential no longer works (revoked, cannot "
-                           "delegate, or not scoped to this project), so a project-scoped "
-                           "one is being minted; if the old one still works, remove it in "
-                           f"Settings → API keys.{because}"))
+        if lacked:
+            lines.append(_line(
+                "config", UNKNOWN, "credential",
+                f"the configured credential works but lacks {_tier_phrase(lacked)}, "
+                "which is fixed at mint, so it is being replaced"))
+        else:
+            # A key that cannot do the job is replaced, never patched: `tool_tiers` are fixed at
+            # mint and there is no route that changes them. The observations refusal, when that
+            # is why, is printed in the route's own words (GRPH-1300) rather than only "no
+            # longer works" — that shorter line is what read as a pass.
+            refused = [c for c in checks if c["name"] == "supervisor" and c["status"] != PASS]
+            because = f" {refused[-1]['detail']}" if refused else ""
+            lines.append(_line("config", UNKNOWN, "credential",
+                               "the configured credential no longer works (revoked, cannot "
+                               "delegate, or not scoped to this project), so a project-scoped "
+                               "one is being minted; if the old one still works, remove it in "
+                               f"Settings → API keys.{because}"))
     if not key:
         try:
-            minted = mint(client, project)
+            minted = mint(client, project, tiers=wanted)
         except Refused as exc:
             lines.append(_line("ledger", FAIL, "mint", str(exc)))
             return lines, 1, {}
@@ -860,7 +963,9 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     # dest. Stored even on reuse: a machine that ran setup before this file existed still
     # gets one the next time setup runs. Never a refresh token — save_supervisor_key
     # refuses anything that is not `gb_sk_…`.
-    config.save_supervisor_key(project, key)
+    config.save_supervisor_key(
+        project, key, remotes=git_remotes(repo),
+        names=[slug(repo.resolve().name)], repo=str(repo.resolve()))
 
     for dest in dests:
         workspace = None
@@ -900,9 +1005,23 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
                                "there. Re-run with --scope user, which writes outside "
                                "the repository"))
             continue
-        servers = entries(url, project, key, repo, workspace=workspace)
+        directory = dest.dialect == "toml" and dest.scope == "user"
+        servers = (directory_entries(url) if directory
+                   else entries(url, project, key, repo, workspace=workspace))
         replaced = None
-        if dest.scope == "user":
+        if directory:
+            # An entry still carrying --repo/--project is rewritten to the directory form and
+            # the old one recorded. The directory form itself is never a replacement.
+            old = existing_target(dest, repo)
+            if old is not None:
+                try:
+                    replaced = (old, backup(dest.path))
+                except OSError as exc:
+                    lines.append(_line("config", FAIL, dest.harness,
+                                       f"not replacing the entry in {dest.path}: the backup "
+                                       f"failed ({exc})"))
+                    continue
+        elif dest.scope == "user":
             # GRPH-1661. A user file's entry is shared state: Grok's `mcp_servers` serves every
             # repository. Replacing one that points somewhere else is saved first and named.
             old = existing_target(dest, repo)
@@ -929,8 +1048,11 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
             (was_repo, was_project), saved = replaced
             lines.append(_line("config", UNKNOWN, "replaced",
                                f"{dest.path} pointed {FLEET_SERVER} at repo {was_repo or '?'} "
-                               f"project {was_project or '?'}; it now points at repo {repo} "
-                               f"project {project}. The old "
+                               f"project {was_project or '?'}; it now "
+                               + (f"resolves the repository and project from the directory the "
+                                  f"harness starts in" if dest.dialect == "toml" and dest.scope == "user"
+                                  else f"points at repo {repo} project {project}")
+                               + f". The old "
                                f"{'entry is recorded in' if adopt.active() else 'file is saved as'}"
                                f" {saved}"))
         extra = f" workspace {workspace}" if workspace else ""

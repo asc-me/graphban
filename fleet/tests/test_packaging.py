@@ -156,6 +156,65 @@ def test_the_install_surface_stays_thin():
     )
 
 
+def test_the_reset_zone_is_placeable_on_windows():
+    """GRPH-2665: a model limit's reset is parsed in the vendor's named zone.
+
+    Windows ships no tz database, so `zoneinfo` needs the first-party `tzdata`
+    fallback there or `ZoneInfo("America/New_York")` raises, every reset reads as
+    unreadable, and the held model has no clock that ends its hold. On POSIX the
+    system database answers and the dependency is invisible — deleting it leaves
+    every Linux test green and the Windows fleet job red again, which is the quiet
+    drift this file exists to catch. The marker keeps the install thin off Windows.
+
+    Sabotage: drop the tzdata dependency, or drop its win32 marker.
+    """
+    deps = _toml(FLEET_PYPROJECT)["project"]["dependencies"]
+    tz = [d for d in deps if _dep_names([d]) == {"tzdata"}]
+    assert tz, (
+        "graphban-fleet declares no tzdata: on Windows a model limit's reset zone "
+        "cannot be placed and the model stays held with no reset (GRPH-2665)."
+    )
+    assert "win32" in tz[0], (
+        f"tzdata must carry the win32 marker to keep the POSIX install thin: {tz[0]!r}"
+    )
+
+
+def test_httpx_is_capped_below_1_and_the_lock_agrees():
+    """GRPH-2672: httpx 1.0 pre-releases remove `ReadTimeout`, which client.py subclasses
+    at import time. The old Beta advice (`--prerelease allow`) resolved httpx 1.0.dev6
+    and every gbfleet command died at import on a Beta box; nothing caught it because CI
+    installs from the lock, never with a pre-release resolution. The cap keeps even a
+    pre-release resolution inside the 0.x API, and the lock has to carry the same bound
+    or a locked install and a fresh resolution disagree about what this package supports.
+
+    Sabotage: drop `<1` from the httpx requirement; leave the lock's specifier uncapped.
+    """
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    deps = _toml(FLEET_PYPROJECT)["project"]["dependencies"]
+    httpx = [d for d in deps if _dep_names([d]) == {"httpx"}]
+    assert httpx, "graphban-fleet declares no httpx — this guard would assert nothing"
+    spec = Requirement(httpx[0]).specifier
+    for bad in ("1.0.dev6", "1.0.0"):
+        assert not spec.contains(bad, prereleases=True), (
+            f"httpx requirement {httpx[0]!r} admits {bad}: httpx 1.0 removes ReadTimeout "
+            "and gbfleet dies at import (GRPH-2672)"
+        )
+
+    lock = _toml(REPO / "fleet" / "uv.lock")
+    fleet_entry = next(p for p in lock["package"] if p["name"] == "graphban-fleet")
+    locked_spec = next(d["specifier"] for d in fleet_entry["metadata"]["requires-dist"]
+                       if d["name"] == "httpx")
+    assert Requirement(f"httpx{locked_spec}").specifier == spec, (
+        f"fleet/uv.lock's httpx specifier {locked_spec!r} drifted from pyproject's "
+        f"{httpx[0]!r} — run `uv lock` from fleet/"
+    )
+    locked_httpx = next(p for p in lock["package"] if p["name"] == "httpx")
+    assert Version(locked_httpx["version"]) < Version("1")
+    assert spec.contains(locked_httpx["version"])
+
+
 def test_importing_gbfleet_does_not_drag_in_the_backend_stack():
     """The declared list is not the whole story — a transitive pull or a stray import
     of `app.*` would leave the list thin and the runtime fat."""

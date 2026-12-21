@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 19445
+CEILING = 20643
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -277,7 +277,23 @@ CEILING = 19445
 # `cites_symbol` so a correction can cite code and go stale when it changes. On the opt-in `prd`
 # tier (TIER_TOKENS["prd"] 3864 -> 3876); CORE_TOKENS does not move. Paid in part by trimming
 # file_finding's own description; CEILING does not move. Headroom 1.
-MEASURED_TOKENS = 19444  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 19444 -> 19683, and CEILING 19445 -> 19698 with it (GRPH-2575): one tool,
+# `create_project_link`, on the opt-in `misc` tier (TIER_TOKENS["misc"] 1606 -> 1846).
+# CORE_TOKENS does not move. One-line description, one property, the output names both
+# projects, the three creator ids and the two spec lists. Subtracting the tool leaves
+# 19444, under the old ceiling: the raise is the new tool, which this guard permits.
+# Headroom 15.
+# 19683 -> 20169, and CEILING 19698 -> 20184 with it (GRPH-2576): `remove_project_link`
+# and `list_project_links`, plus `create_project_link` naming `removed_at`, who removed
+# it, and `filing`. Both new tools are on the opt-in `misc` tier (TIER_TOKENS["misc"]
+# 1846 -> 2331). CORE_TOKENS does not move. One-line descriptions. Without the two new
+# tools the manifest is 19740: the 42 over the old ceiling are those removal fields on
+# the existing tool, not an unrelated growth. Headroom 15.
+# 20169 -> 20628, and CEILING 20184 -> 20643 with it (GRPH-2580): `put_contract` and
+# `get_contract`, both on the opt-in `misc` tier (TIER_TOKENS["misc"] 2331 -> 2789).
+# CORE_TOKENS does not move. One-line descriptions. The owning side writes a version;
+# the linking side files the change. Headroom 15.
+MEASURED_TOKENS = 20628  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

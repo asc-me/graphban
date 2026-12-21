@@ -6,8 +6,12 @@ and, for a stall, why each open item is not moving.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 DRAINED = "drained"
 STALLED = "stalled"
@@ -272,6 +276,11 @@ class AdapterHealth:
     streak: dict[str, int] = field(default_factory=dict)
     last_said: dict[str, str] = field(default_factory=dict)
     dead: dict[str, str] = field(default_factory=dict)
+    #: GRPH-2665. Consecutive model-limit exits per (adapter, casefolded model), and the
+    #: models this run is holding until the vendor's reset. A hold never writes `dead`:
+    #: the other models on that adapter keep spawning.
+    model_streak: dict[tuple[str, str], int] = field(default_factory=dict)
+    limited: dict[tuple[str, str], "ModelHold"] = field(default_factory=dict)
 
     def registered(self, adapter: str) -> None:
         if adapter:
@@ -294,6 +303,68 @@ class AdapterHealth:
     def is_dead(self, adapter: str) -> bool:
         return bool(adapter) and adapter in self.dead
 
+    def note_model_limit(self, adapter: str, model: str, *, display: str = "",
+                         reset_text: str = "", reset_at: datetime | None = None,
+                         said: str = "") -> "ModelHold | None":
+        """Count one model-usage-limit exit (GRPH-2665).
+
+        The streak is per (adapter, model), never per adapter. At `after`, store the hold
+        and return it the first time. A later exit for a model already held returns None
+        and does not touch `dead`. An empty adapter or model is not a hold: that would
+        read as every tier on the adapter being limited.
+        """
+        key_model = (model or "").casefold()
+        if not adapter or not key_model:
+            return None
+        key = (adapter, key_model)
+        if key in self.limited:
+            return None
+        self.model_streak[key] = self.model_streak.get(key, 0) + 1
+        if self.model_streak[key] < self.after:
+            return None
+        hold = ModelHold(
+            adapter=adapter,
+            model=key_model,
+            display=(display or model).strip() or key_model,
+            reset_text=(reset_text or "").strip(),
+            reset_at=reset_at,
+            said=said,
+        )
+        self.limited[key] = hold
+        return hold
+
+    def model_unavailable(self, adapter: str, model: str,
+                          now: datetime | None = None) -> bool:
+        """True when `model` on `adapter` is held and the reset has not arrived.
+
+        An empty lane model is not the limited model. A hold whose reset could not be
+        read stays unavailable: treating it as free now is the quiet reading.
+        """
+        return self.matching_hold(adapter, model, now) is not None
+
+    def matching_hold(self, adapter: str, model: str,
+                      now: datetime | None = None) -> "ModelHold | None":
+        if not adapter or not model:
+            return None
+        now = now or wall_now()
+        for (held_adapter, held_model), hold in self.limited.items():
+            if held_adapter != adapter or not model_matches(model, held_model):
+                continue
+            if hold.reset_at is None or now < hold.reset_at:
+                return hold
+        return None
+
+    def release_expired(self, now: datetime | None = None) -> list["ModelHold"]:
+        """Drop holds whose reset has arrived. An unreadable reset stays held."""
+        now = now or wall_now()
+        released: list[ModelHold] = []
+        for key, hold in list(self.limited.items()):
+            if hold.reset_at is not None and now >= hold.reset_at:
+                released.append(hold)
+                del self.limited[key]
+                self.model_streak.pop(key, None)
+        return released
+
 
 def dead_adapter_reason(adapter: str, said: str, count: int = ADAPTER_DEAD_AFTER) -> str:
     """`qwen-code: [API Error: 403 Access to model denied...]` — the adapter and its own words."""
@@ -301,6 +372,281 @@ def dead_adapter_reason(adapter: str, said: str, count: int = ADAPTER_DEAD_AFTER
     if said:
         return f"{adapter}: {said}"
     return f"{adapter}: {count} children in a row exited without registering and printed nothing"
+
+
+# ---- GRPH-2665: one model's usage limit is not a dead adapter ----
+#
+# A claude child that prints `You've hit your Fable limit · resets Dec 20 at 8am
+# (America/New_York)` has used up Fable. Sonnet and Opus on the same account still
+# start. "session" is the account limit (GRPH-829), not a model name, and a line with
+# no model name is not this either. The reset is parsed so the item can be offered
+# again after it; a reset that cannot be read stays held, because "available now" is
+# the reading an unreadable clock must not give.
+
+_NOT_A_MODEL = frozenset({"session"})
+_MODEL_LIMIT = re.compile(
+    r"you['’]ve\s+hit\s+your\s+(?P<model>[A-Za-z][\w.+-]*)\s+limit\b"
+    r"(?:\s*[·•|]\s*|\s+)resets\s+(?P<reset>.+?)\s*$",
+    re.IGNORECASE,
+)
+_MONTHS = {name: index for index, name in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"),
+    start=1)}
+_DATED_RESET = re.compile(
+    r"(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+"
+    r"(?P<day>\d{1,2})\s+at\s+"
+    r"(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<ampm>am|pm)"
+    r"(?:\s*\((?P<tz>[A-Za-z0-9_./+-]+)\))?",
+    re.IGNORECASE,
+)
+_CLOCK_RESET = re.compile(
+    r"(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<ampm>am|pm)"
+    r"(?:\s*\((?P<tz>[A-Za-z0-9_./+-]+)\))?",
+    re.IGNORECASE,
+)
+
+
+def wall_now() -> datetime:
+    """The clock a hold is compared to. Tests replace this; the drain does not."""
+    return datetime.now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class ModelLimit:
+    """A vendor line that names one model and when that model comes back."""
+
+    model: str
+    reset_text: str
+    #: None when the reset words could not be placed on a clock. The hold still stands.
+    reset_at: datetime | None
+
+
+@dataclass(frozen=True)
+class ModelHold:
+    """One adapter's model, unavailable until `reset_at` (or for this process)."""
+
+    adapter: str
+    #: Casefolded, the key the streak is stored under.
+    model: str
+    #: The vendor's own spelling (`Fable`).
+    display: str
+    reset_text: str
+    reset_at: datetime | None
+    said: str = ""
+
+
+def model_matches(lane_model: str, limited_model: str) -> bool:
+    """True when a tier's model is the limited one.
+
+    Tokens, not a substring: `opus` does not match `fable`, and `claude-fable` does.
+    An empty lane model matches nothing.
+    """
+    limited = (limited_model or "").casefold()
+    if not limited or not (lane_model or "").strip():
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", lane_model.casefold()) if tok]
+    return limited in tokens
+
+
+def parse_model_limit(text: str, *, now: datetime | None = None) -> ModelLimit | None:
+    """The model and reset in a usage-limit line, or None when it is not one.
+
+    `You've hit your session limit` is the account (GRPH-829), so the model name
+    `session` is not a model. A line with no model name is not one either.
+    """
+    match = _MODEL_LIMIT.search(str(text or "").strip())
+    if match is None:
+        return None
+    model = match.group("model")
+    if model.casefold() in _NOT_A_MODEL:
+        return None
+    reset_text = match.group("reset").strip()
+    return ModelLimit(model=model, reset_text=reset_text,
+                      reset_at=_parse_reset(reset_text, now or wall_now()))
+
+
+def hold_sentence(hold: ModelHold) -> str:
+    """The notice: the model, and the vendor's reset or that it could not be read."""
+    if hold.reset_at is None:
+        when = "the reset could not be read"
+        if hold.reset_text:
+            when = f"{when} ({hold.reset_text})"
+    else:
+        when = hold.reset_text or hold.reset_at.isoformat()
+    return f"{hold.display} on {hold.adapter} is at its usage limit until {when}"
+
+
+def models_limited_view(health: AdapterHealth) -> dict[str, dict[str, dict]]:
+    """`{adapter: {model: {model, reset, until, unreadable}}}` for the summary.
+
+    Always built from the holds that were recorded. An empty dict means the run looked
+    and is holding no model; a missing key would read the same way.
+    """
+    view: dict[str, dict[str, dict]] = {}
+    for (adapter, model), hold in sorted(health.limited.items()):
+        view.setdefault(adapter, {})[model] = {
+            "model": hold.display,
+            "reset": hold.reset_text if hold.reset_at is not None else "",
+            "until": hold.reset_at.isoformat() if hold.reset_at is not None else "",
+            "unreadable": hold.reset_at is None,
+        }
+    return view
+
+
+def model_limits_path(state: Path | str | None) -> Path | None:
+    """Where holds persist between `until` processes. None when the run has no state dir."""
+    if not state:
+        return None
+    return Path(state) / "model-limits.json"
+
+
+def load_model_limits(health: AdapterHealth, state: Path | str | None,
+                      now: datetime | None = None) -> None:
+    """Read holds written by an earlier process. A missing file is no holds.
+
+    An expired hold is dropped on the way in, so the next process offers the item.
+    A row whose reset cannot be placed is not a hold: this process would never be
+    able to offer the item again, and the child that hits the limit will say so.
+    """
+    path = model_limits_path(state)
+    if path is None or not path.is_file():
+        return
+    now = now or wall_now()
+    try:
+        got = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return
+    rows = got.get("holds") if isinstance(got, dict) else None
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        adapter = str(row.get("adapter") or "")
+        model = str(row.get("model") or "").casefold()
+        reset_at = _parse_iso(row.get("until"))
+        if not adapter or not model or reset_at is None or now >= reset_at:
+            continue
+        key = (adapter, model)
+        health.limited[key] = ModelHold(
+            adapter=adapter, model=model,
+            display=str(row.get("display") or model),
+            reset_text=str(row.get("reset") or ""),
+            reset_at=reset_at,
+            said=str(row.get("said") or ""),
+        )
+        health.model_streak[key] = max(health.model_streak.get(key, 0), health.after)
+
+
+def save_model_limits(health: AdapterHealth, state: Path | str | None) -> None:
+    """Write the holds a later process must still honour. Best effort.
+
+    A hold whose reset could not be read stays in this process only: persisting it
+    would keep the item out of every later process with no clock that ends it.
+    """
+    path = model_limits_path(state)
+    if path is None:
+        return
+    rows = []
+    for (adapter, model), hold in sorted(health.limited.items()):
+        if hold.reset_at is None:
+            continue
+        rows.append({
+            "adapter": adapter,
+            "model": model,
+            "display": hold.display,
+            "reset": hold.reset_text,
+            "until": hold.reset_at.isoformat(),
+            "said": hold.said,
+        })
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"holds": rows}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _parse_iso(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
+
+
+def _parse_reset(text: str, now: datetime) -> datetime | None:
+    """A dated or clock-only vendor reset, in the zone the vendor named.
+
+    The year is this year when that instant is still ahead, otherwise next year.
+    A clock with no date is today in that zone, or tomorrow once it has passed.
+    No zone, or a zone this interpreter does not know, is not a time.
+    """
+    dated = _DATED_RESET.search(text)
+    if dated is not None:
+        return _placed_reset(dated, now, with_date=True)
+    clock = _CLOCK_RESET.search(text)
+    if clock is not None:
+        return _placed_reset(clock, now, with_date=False)
+    return None
+
+
+def _placed_reset(match: re.Match, now: datetime, *, with_date: bool) -> datetime | None:
+    zone = _zone(match.group("tz"))
+    clock = _clock_hm(match.group("hour"), match.group("min"), match.group("ampm"))
+    if zone is None or clock is None:
+        return None
+    hour, minute = clock
+    local_now = now.astimezone(zone)
+    if not with_date:
+        candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate <= now:
+            candidate += timedelta(days=1)
+        return candidate
+    month = _MONTHS.get(match.group("mon").casefold()[:3])
+    if month is None:
+        return None
+    try:
+        day = int(match.group("day"))
+        candidate = datetime(local_now.year, month, day, hour, minute, tzinfo=zone)
+    except ValueError:
+        return None
+    if candidate <= now:
+        try:
+            candidate = candidate.replace(year=candidate.year + 1)
+        except ValueError:
+            return None
+    return candidate
+
+
+def _zone(name: str | None) -> ZoneInfo | None:
+    if not name or not str(name).strip():
+        return None
+    try:
+        return ZoneInfo(str(name).strip())
+    except (KeyError, ValueError, OSError):
+        return None
+
+
+def _clock_hm(hour: str, minute: str | None, ampm: str) -> tuple[int, int] | None:
+    try:
+        h = int(hour)
+        m = int(minute or 0)
+    except (TypeError, ValueError):
+        return None
+    if h < 1 or h > 12 or m > 59:
+        return None
+    mark = ampm.casefold()
+    if mark == "pm" and h != 12:
+        h += 12
+    elif mark == "am" and h == 12:
+        h = 0
+    elif mark not in ("am", "pm"):
+        return None
+    return h, m
 
 
 # ---- GRPH-2428: a drain that makes no progress stops and tells a person ----

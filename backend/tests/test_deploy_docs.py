@@ -279,3 +279,45 @@ def test_no_doc_presents_the_railway_deployment_as_the_product(tmp_path):
     # The self-host check comes first and is the box's own /health; the cloud curl is labelled.
     assert verify.index("localhost:8001/health") < verify.index("https://cloud.graphban.dev/health")
     assert "Not a step of a customer install" in verify
+
+
+def test_the_remote_runbook_says_a_prd_watcher_starts_only_opted_in_prds():
+    """GRPH-2558. `until --on prd-approved` exiting 0 is not a drain of every approved
+    PRD. The runbook's standing-watcher section has to say the three things an operator
+    misread: `--cap` is required, a cycle starts a drain only for an approved opted-in
+    PRD with tasks filed, and a cycle that starts nothing exits 0 into the `--every` gap
+    while the unit is not a live process.
+
+    The section is sliced out of the file. Phrases that also appear later (`idle between
+    runs`) must not satisfy this on their own.
+
+    Sabotage: delete the heading, or the "exits 0" sentence, and this fails."""
+    doc = _read("docs/fleet-remote.md")
+    heading = "### A standing PRD watcher starts only opted-in PRDs"
+    assert heading in doc, "the runbook has no standing-watcher section"
+    start = doc.index(heading)
+    end = doc.index("### Linger, or it dies when you log out", start)
+    section = doc[start:end]
+
+    assert "--on prd-approved" in section
+    assert "--cap TOKENS` is required with `--on`, and it has no default" in section
+    assert "has `watcher_opt_in` set, and" in section
+    assert "has tasks filed" in section
+    assert "A cycle that starts nothing exits 0." in section
+    assert "not opted in to a standing watcher" in section
+    assert "not approved" in section
+    assert "no tasks filed" in section
+    assert "The exit is the poll gap." in section
+    assert "`--every` seconds" in section
+    assert "`RestartSec`" in section
+    assert "the unit is not a live process" in section
+    assert "idle between runs, last exit 0" in section
+
+    # The quoted skip lines are the ones watcher.cycle prints, not a paraphrase.
+    watcher = (REPO / "fleet/src/gbfleet/watcher.py").read_text()
+    for line in (
+        "skipped: not opted in to a standing watcher",
+        "skipped: no tasks filed",
+        "skipped: status is {prd.get('status')!r}, not approved",
+    ):
+        assert line in watcher, f"watcher.cycle no longer logs {line!r}"

@@ -258,12 +258,14 @@ class _Forge:
                  status="CLEAN", fork=False, has_pr=True, merge_ok=True, ready_ok=True,
                  lands=True, url="https://github.com/o/r/pull/9", listed=None, base="main",
                  files=(), merge_err="GraphQL: Base branch was modified",
-                 lands_on_error=False):
+                 lands_on_error=False, checks=None):
         self.merge_err, self.lands_on_error = merge_err, lands_on_error
         self.pr = {"number": 9, "url": url, "state": state, "isDraft": draft,
                    "mergeable": mergeable, "mergeStateStatus": status, "headRefOid": head,
                    "headRefName": "gb/w-1", "baseRefName": base, "isCrossRepository": fork,
                    "mergeCommit": {"oid": MERGE_OID} if state == "MERGED" else None}
+        if checks is not None:
+            self.pr["statusCheckRollup"] = list(checks)
         self.has_pr, self.merge_ok, self.ready_ok, self.lands = has_pr, merge_ok, ready_ok, lands
         self.listed = list(listed or [])
         self.files = list(files)
@@ -593,6 +595,41 @@ def test_no_sign_off_commit_means_nothing_to_compare(gh):
 def test_branch_protection_is_skipped_not_ok(gh):
     """The backstop working. Reported as such, and never gone around."""
     forge = _Forge(draft=False, status="BLOCKED")
+
+    got = _merge(forge, gh)
+
+    assert got.skipped and not got.ok
+    assert "branch protection" in got.reason
+    assert "pr merge" not in forge.verbs()
+
+
+def test_blocked_while_a_required_check_is_still_running_waits(gh):
+    """The CI job posts suite_green and only then exits, so GitHub still says
+    BLOCKED. That is the next tick, not a review this process cannot give.
+
+    Sabotage: make `_checks_still_running` return False. This becomes skipped
+    and the item is reopened while the required job is still the one attesting.
+    """
+    forge = _Forge(draft=False, status="BLOCKED", checks=[{
+        "name": "CI", "status": "IN_PROGRESS", "conclusion": None,
+        "workflowName": "CI",
+    }])
+
+    got = _merge(forge, gh)
+
+    assert not got.ok and not got.skipped and not got.pending
+    assert got.reason.startswith("not mergeable yet:")
+    assert "BLOCKED" in got.reason
+    assert "pr merge" not in forge.verbs()
+
+
+def test_blocked_after_every_check_finished_is_still_protection(gh):
+    """A finished required check plus BLOCKED is a review or a rule this process
+    is not. Waiting would leave the item done forever."""
+    forge = _Forge(draft=False, status="BLOCKED", checks=[{
+        "name": "CI", "status": "COMPLETED", "conclusion": "SUCCESS",
+        "workflowName": "CI",
+    }])
 
     got = _merge(forge, gh)
 

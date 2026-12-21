@@ -48,10 +48,31 @@ def list_items(
         return [item_list_row(r) for r in rows]
 
 
+def _warning_areas(touchpoints) -> list:
+    """Symbol touchpoints warn as their file (GRPH-2609).
+
+    `touchpoint_check` compares the stored string to a file path, so `pkg/a.py::foo`
+    matches nothing and warns even when `pkg/a.py` is in the map. The warning is about
+    the file the symbol lives in. A glob, or a name that is not `file::name`, is left
+    as written.
+    """
+    out = []
+    for raw in touchpoints or []:
+        area = raw
+        if isinstance(raw, str) and "::" in raw and not any(c in raw for c in "*?["):
+            file, _, name = raw.partition("::")
+            file, name = file.strip().rstrip("/"), name.strip()
+            if file and name and "/" not in name and "::" not in name:
+                area = file
+        out.append(area)
+    return out
+
+
 def _with_warnings(db: Session, item, touchpoints) -> ItemWritten:
     """The item as `ItemOut`, plus `touchpoint_warnings` for the paths just written (GRPH-1393)."""
     out = ItemWritten.model_validate(item)
-    out.touchpoint_warnings = touchpoint_check.warnings(db, item.project_id, touchpoints)
+    out.touchpoint_warnings = touchpoint_check.warnings(
+        db, item.project_id, _warning_areas(touchpoints))
     return out
 
 
@@ -245,7 +266,8 @@ def update_item(
             items_svc.set_reach(db, existing, declared_reach)
         # Completion fires the judge and the lesson extractor, which are model calls
         # (GRPH-399). Scheduled here so the response does not wait on them.
-        item = items_svc.update_item(db, item_id, defer=background.add_task, **changes)
+        item = items_svc.update_item(
+            db, item_id, defer=background.add_task, actor_role="person", **changes)
     except items_svc.EvidenceRequired as e:
         # GRPH-2370: `meta` carries the work mark the rule read, as the MCP boundary does.
         raise errors.Refused(409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,

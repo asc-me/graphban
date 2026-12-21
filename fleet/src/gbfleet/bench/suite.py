@@ -58,6 +58,9 @@ class Task:
     ref: str = ""
     #: In the fixed quick sample (GRPH-P113). Never computed at request time.
     quick: bool = False
+    #: build: a hand-written literal implementation of the brief, (path, source) per file,
+    #: laid over `base_sha`. `bench validate` runs the held-out tests against it (GRPH-2649).
+    literal: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +120,9 @@ def _task(row: dict, index: int) -> Task:
 
     base_sha = _str(row, tid, "base_sha", required=False)
     reference = expect = ref = ""
+    literal = _literal(row, tid)
+    if literal and kind != "build":
+        raise _fail(tid, "literal", "is only for a build task")
     if kind == "build":
         if not base_sha:
             raise _fail(tid, "base_sha", "is required for a build task")
@@ -137,8 +143,25 @@ def _task(row: dict, index: int) -> Task:
         quick=quick, id=tid, kind=kind, base_sha=base_sha, title=title, description=description,
         acceptance=acceptance, touchpoints=_strs(row, tid, "touchpoints"),
         capabilities=caps, size_band=_str(row, tid, "size_band"), check=check,
-        reference=reference, expect=expect, ref=ref,
+        reference=reference, expect=expect, ref=ref, literal=literal,
     )
+
+
+def _literal(row: dict, tid: str) -> tuple[tuple[str, str], ...]:
+    """`[task.literal]`: repo-relative path = source of that file in a literal reading."""
+    raw = row.get("literal")
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict) or not raw:
+        raise _fail(tid, "literal", "must be a table of path = source")
+    out = []
+    for path, src in raw.items():
+        rel = path.replace("\\", "/").strip()
+        if (not rel or rel.startswith("/") or ".." in rel.split("/")
+                or not isinstance(src, str) or not src.strip()):
+            raise _fail(tid, "literal", f"entry {path!r} needs a relative path and its source")
+        out.append((rel, src))
+    return tuple(out)
 
 
 def parse(text: str) -> Suite:

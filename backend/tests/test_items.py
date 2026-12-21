@@ -231,13 +231,16 @@ def test_setting_in_progress_on_an_unheld_in_progress_item_is_refused(client, le
 
 
 def test_a_touchpoint_add_that_collides_with_a_held_area_is_refused_and_the_claim_stands(
-        client, lease_key, db):
+        client, lease_key, db, monkeypatch):
     """Sabotage: drop the `refuse_held_touchpoints` call. The add lands on the reserved
     migration path and the refusal assertions fail."""
     from datetime import timedelta
 
     from app.models import utcnow
     from app.services import fleet as fleet_svc
+
+    # GRPH-2607: migrations are not exclusive unless listed. This refusal is the hard-area check.
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
 
     worker = _agent(client, lease_key, "worker")
     holder = _agent(client, lease_key, "holder")

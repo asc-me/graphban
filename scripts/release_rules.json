@@ -2,5 +2,7 @@
   "release.requires_scans_clean": true,
   "release.requires_items_done": true,
   "release.requires_tag_free": true,
-  "release.requires_lock": true
+  "release.requires_lock": true,
+  "release.beta_soak_hours": 24,
+  "release.patch_soak_hours": 2
 }

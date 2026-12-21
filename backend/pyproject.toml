@@ -1,6 +1,6 @@
 [project]
 name = "graphban-api"
-version = "2026.12.47"
+version = "2026.12.55"
 description = "Graphban backend — linear tracker + agent memory + MCP tools"
 license = "LicenseRef-FSL-1.1-Apache-2.0"
 requires-python = ">=3.12"
@@ -49,6 +49,10 @@ dev = [
     # default, and cancelling the job reports no test name (GRPH-1928). This names the
     # stuck test and dumps its stack instead. Configured under [tool.pytest.ini_options].
     "pytest-timeout>=2.4",
+    # `tests/test_bench_snapshot_schema.py` validates docs/bench-snapshot.example.json and a
+    # built snapshot against docs/bench-snapshot.schema.json — the schema graphban-site's
+    # build validates the published snapshot against (GRPH-2653).
+    "jsonschema>=4.23",
 ]
 
 [build-system]

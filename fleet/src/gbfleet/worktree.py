@@ -109,6 +109,32 @@ class BranchExists(RuntimeError):
     """
 
 
+class PathOccupied(GitError):
+    """The slot path is taken by something this cut will not move (GRPH-2679).
+
+    A dirty worktree, a seat file, or a directory that is not a worktree of this
+    clone stays where it is. The slot loop asks for another path. A clean
+    worktree of another branch is moved aside instead, and does not raise this.
+    """
+
+    def __init__(self, path: Path, detail: str) -> None:
+        self.path = Path(path)
+        super().__init__(detail)
+
+
+class WorktreeUnavailable(RuntimeError):
+    """No slot path could be cut (GRPH-2679). The drain posts a notice; the item is not left next in silence.
+
+    Not a `GitError`: the slot loop's broad handler would record that as a
+    config failure and the only trace would be a log line.
+    """
+
+    def __init__(self, item: str, path: Path, detail: str = "") -> None:
+        self.item = item
+        self.path = Path(path)
+        super().__init__(detail or f"{item}: no worktree at {path}")
+
+
 class RemoteBranchTaken(BranchExists):
     """This name is already on the remote. The slot loop takes the next one.
 
@@ -334,21 +360,66 @@ def agent_slug(agent_id: str) -> str:
 
 
 def wave_prefix(wave: str) -> str:
-    """`gb/<wave>-`: the prefix every `branch_name(wave, ...)` carries."""
+    """`gb/<wave>-`: the prefix every branch of this wave carries, on every host.
+
+    Deliberately not `gb/<wave>-<host>-`. A listing or a prune under this prefix has to
+    see legacy `gb/<wave>-<slot>` names and every host's `gb/<wave>-<host>-<slot>` names.
+    The host id is added by `branch_name`, not by the prefix.
+    """
     wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
     if not wave_part:
         raise ValueError(f"wave {wave!r} has nothing usable in it")
     return f"{BRANCH_PREFIX}{wave_part}-"
 
 
-def branch_name(wave: str, agent_id: str) -> str:
-    """`gb/<wave>-<agent-short-id>`.
+#: A host-qualified slot under `wave_prefix`: `<16+ even hex>-<digits>`. The same shape
+#: `host_id._valid` accepts. Shorter than 16 and `gb/line-foo-1` (wave `line-foo`, slot 1)
+#: would be read as wave `line`'s host `foo`.
+_HOST_SLOT = re.compile(r"(?:[0-9a-f]{2}){8,}-\d+\Z")
 
-    Named after the AGENT, not the item: one worker owns a cluster rather than a
-    single item, so an item-derived name would stop being true the moment the cluster
-    changed underneath it. Deterministic and collision-free by construction.
+
+def _host_slug(host: str) -> str:
+    """The saved host id, unchanged, once it is one.
+
+    Not truncated. Two machines that shared a prefix of the id would cut the same branch
+    name, which is the collision the id is there to stop. A token that is not an id is
+    refused rather than sanitised into a different name.
     """
-    return f"{wave_prefix(wave)}{agent_slug(agent_id)}"
+    text = (host or "").strip().lower()
+    if not _HOST_SLOT.fullmatch(f"{text}-1"):
+        raise ValueError(f"host id {host!r} is not a saved host id")
+    return text
+
+
+def branch_name(wave: str, agent_id: str, host: str = "") -> str:
+    """`gb/<wave>-<host>-<slot>` for a new cut, or `gb/<wave>-<slot>` when `host` is empty.
+
+    `host` is the id `host_id` saved for the machine the branch is cut on (GRPH-2595).
+    Empty keeps the older form so a caller that is resuming, or a test of that form,
+    still names `gb/<wave>-<slot>`. A new cut passes the saved id: two machines on one
+    wave name then cannot produce the same branch.
+
+    The slot is the whole agent id or slot number, not a prefix of it. Named after the
+    worker's slot, not the item: one worker owns a cluster rather than a single item.
+    """
+    slot = agent_slug(agent_id)
+    if not host:
+        return f"{wave_prefix(wave)}{slot}"
+    return f"{wave_prefix(wave)}{_host_slug(host)}-{slot}"
+
+
+def is_wave_slot(name: str, wave: str) -> bool:
+    """True for this wave's legacy `gb/<wave>-<n>` slot or a host-qualified one.
+
+    `gb/<wave>-<other>-<n>` is included only when `<other>` is a host id (16 or more
+    hex characters, even length). A wave named `line-foo` stays `gb/line-foo-1`, which
+    is not a slot of wave `line`.
+    """
+    prefix = wave_prefix(wave)
+    if not name.startswith(prefix):
+        return False
+    rest = name[len(prefix):]
+    return rest.isdigit() or _HOST_SLOT.fullmatch(rest) is not None
 
 
 @dataclass(frozen=True)
@@ -511,17 +582,84 @@ def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
     return {ref[len(strip):] for ref in out.splitlines() if ref.startswith(strip)}
 
 
+def _path_is_worktree(repo: Path, path: Path) -> bool:
+    """True when git lists `path` as a worktree of `repo`."""
+    try:
+        want = path.resolve()
+    except OSError:
+        want = path
+    registered = registered_worktrees(repo)
+    if want in registered:
+        return True
+    key = worktree_key(path)
+    return any(worktree_key(got) == key for got in registered)
+
+
+def _aside_path(path: Path, branch: str) -> Path:
+    """A sibling directory that is not a slot path, so the branch stays checked out."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", branch).strip("-") or "branch"
+    slug = slug[-40:]
+    parent = path.parent
+    candidate = parent / f"{path.name}-held-{slug}"
+    n = 2
+    while candidate.exists():
+        candidate = parent / f"{path.name}-held-{slug}-{n}"
+        n += 1
+        if n > 100:
+            raise PathOccupied(path, f"{path}: no free aside path under {parent}")
+    return candidate
+
+
+def prepare_slot_path(repo: Path, path: Path) -> str:
+    """Free `path` for `git worktree add`, or refuse without changing it (GRPH-2679).
+
+    "" when `path` is absent or an empty directory. The path a clean worktree was
+    moved to, when one was sitting here on another branch — the branch is kept.
+    `PathOccupied` when the path is dirty, holds a seat file, or is not a worktree
+    of this clone: nothing was moved or deleted.
+    """
+    path = Path(path)
+    if not path.exists():
+        return ""
+    if path.is_dir():
+        try:
+            empty = not any(path.iterdir())
+        except OSError as exc:
+            raise PathOccupied(
+                path, f"{path} already exists and cannot be read ({exc})") from exc
+        if empty:
+            return ""
+    if not _path_is_worktree(repo, path):
+        raise PathOccupied(
+            path, f"{path} already exists and is not a worktree of this clone")
+    if is_dirty(path):
+        raise PathOccupied(path, f"{path} is a dirty worktree; not moving it")
+    branch = _git(path, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
+    if not branch:
+        head = _git(path, "rev-parse", "--short", "HEAD", check=False).strip()
+        branch = f"detached-{head or 'unknown'}"
+    dest = _aside_path(path, branch)
+    try:
+        _git(repo, "worktree", "move", str(path), str(dest))
+    except GitError as exc:
+        raise PathOccupied(
+            path, f"{path}: could not move the clean worktree aside ({exc})") from exc
+    return str(dest)
+
+
 def create(
     repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
-    listed: TakenNames | None = None,
+    listed: TakenNames | None = None, host: str = "",
 ) -> Worktree:
-    """Cut `gb/<wave>-<agent_id>` from `base` into `path`, claiming the name first.
+    """Cut `gb/<wave>-<host>-<slot>` from `base` into `path`, claiming the name first.
 
-    `listed` (GRPH-2498) is the caller's `taken_wave_names` for this wave. When it read the
-    remote successfully, under `LISTING_FRESH_SECONDS` ago, and does not list this name,
-    it stands in for the per-name read after the claim: a cut is then one claim push.
+    `host` empty cuts the older `gb/<wave>-<slot>` form. A supervisor's new cut passes
+    the saved host id. `listed` (GRPH-2498) is the caller's `taken_wave_names` for this
+    wave. When it read the remote successfully, under `LISTING_FRESH_SECONDS` ago, and
+    does not list this name, it stands in for the per-name read after the claim: a cut
+    is then one claim push.
     """
-    branch = branch_name(wave, agent_id)
+    branch = branch_name(wave, agent_id, host)
     if branch_exists(repo, branch):
         raise BranchExists(
             f"{branch} already exists in {repo}. Refusing to spawn: forcing would "
@@ -546,6 +684,13 @@ def create(
             f"`grok mcp add --scope user`), or run the fleet against a checkout that "
             f"does not."
         )
+
+    # GRPH-2679. An older checkout can sit on this slot's path under another
+    # branch (`gb/<wave>-N` at `<wave>-N`, while this cut is `gb/<wave>-<host>-N`).
+    # `git worktree add` then fails "already exists" on every cycle. A clean
+    # checkout is moved aside and its branch kept; a dirty one is refused so
+    # the caller can pick another path, and is not modified.
+    prepare_slot_path(repo, Path(path))
 
     # GRPH-2479. The `ls-remote` below is a read, and a branch only reaches the remote at
     # its first push — so two clones cutting at once both read "free" and both took
@@ -1234,6 +1379,50 @@ def commits_beyond_base(repo: Path | str, branch: str, base: str) -> int:
         return int(out)
     except ValueError:
         return 0
+
+
+def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
+    """The ref a capable host compares a handed-off branch against (GRPH-2599).
+
+    Another host pushed `branch`. This clone has that work as `<remote>/<branch>`,
+    not as a local head: `rev-list main..gb/x` fails with "unknown revision" and
+    `commits_beyond_base` reads the failure as zero. Fetch the branch and compare
+    `<remote>/<branch>`. The PR is still opened for the bare name.
+
+    Returns `(ref, "")` or `("", why)`. An unreadable ref is not zero commits.
+    A local branch is used only when this clone has no remote, or the fetch did
+    not produce the remote ref and the local head is already here — this host's
+    own checkout, not a substitute for a fetch that failed to find the other
+    host's branch.
+    """
+    try:
+        remote = remote_for(repo)
+    except (OSError, GitError) as exc:
+        return "", f"could not read {branch}: {exc}"
+    if remote:
+        ref = f"{remote}/{branch}"
+        proc = _bounded_git(
+            ["git", "fetch", "--quiet", remote,
+             f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
+            repo,
+        )
+        try:
+            if proc.returncode == 0 and _commit_sha(repo, ref):
+                return ref, ""
+            if _commit_sha(repo, branch):
+                return branch, ""
+        except OSError as exc:
+            return "", f"could not read {ref}: {exc}"
+        detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+        if len(detail) > 200:
+            detail = detail[:200]
+        return "", detail or f"could not read {ref}"
+    try:
+        if _commit_sha(repo, branch):
+            return branch, ""
+    except OSError as exc:
+        return "", f"could not read {branch}: {exc}"
+    return "", f"{branch} is not in this clone and it has no remote"
 
 
 def remote_name(repo: Path | str, branch: str) -> RemoteName:
@@ -2176,7 +2365,93 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
     )
 
 
-def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Worktree:
+def path_matches(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """True when `path` matches a shared or generated pattern.
+
+    The same rule as `app.services.rules.matches_shared`: exact, a `/` or `/**` prefix,
+    or a glob. `**/name` matches `name` at the repo root. The fleet cannot import the
+    backend, so the two functions are kept in step by the tests on each side.
+    """
+    import fnmatch
+    path = (path or "").strip().replace("\\", "/")
+    if not path:
+        return False
+    for raw in patterns or ():
+        pat = (raw or "").strip().replace("\\", "/")
+        if not pat:
+            continue
+        if path == pat or (pat.endswith("/") and path.startswith(pat)):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if prefix and (path == prefix or path.startswith(prefix + "/")):
+                return True
+            continue
+        if pat.startswith("**/"):
+            rest = pat[3:]
+            if rest and (path == rest or path.endswith("/" + rest)
+                         or fnmatch.fnmatchcase(path, rest)):
+                return True
+        if any(c in pat for c in "*?[") and fnmatch.fnmatchcase(path, pat):
+            return True
+    return False
+
+
+def _run_generator(cwd: Path, generator: str) -> str:
+    """Run the project's generator in `cwd`. "" on success, otherwise the reason."""
+    import shlex
+    try:
+        argv = shlex.split(generator or "")
+    except ValueError as exc:
+        return f"generator command could not be read ({exc})"
+    if not argv:
+        return "no generator command"
+    proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True)
+    if proc.returncode != 0:
+        lines = [ln.strip() for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
+                 if ln.strip()]
+        return lines[-1][:200] if lines else f"exit {proc.returncode}"
+    return ""
+
+
+def _markers_left(cwd: Path, paths: list[str]) -> str:
+    """A generated path that still contains conflict markers, or ""."""
+    for rel in paths:
+        file = cwd / rel
+        if not file.is_file():
+            return rel
+        text = file.read_text(errors="replace")
+        if text.startswith("<<<<<<<") or "\n<<<<<<<" in text:
+            return rel
+    return ""
+
+
+def _complete_generated(cwd: Path, paths: list[str], generator: str) -> str:
+    """Rewrite `paths` with the generator and stage them onto an in-progress merge or rebase.
+
+    "" when they are staged and carry no conflict markers. The caller commits or continues.
+    """
+    reason = _run_generator(cwd, generator)
+    if reason:
+        return reason
+    added = subprocess.run(["git", "add", "--", *paths], cwd=str(cwd),
+                           capture_output=True, text=True)
+    if added.returncode != 0:
+        return ((added.stderr or added.stdout or "git add failed").strip())[:200]
+    unmerged = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=U"],
+        cwd=str(cwd), capture_output=True, text=True)
+    left = [ln.strip() for ln in (unmerged.stdout or "").splitlines() if ln.strip()]
+    if left:
+        return "generator did not rewrite " + ", ".join(left[:5])
+    marked = _markers_left(cwd, paths)
+    if marked:
+        return f"generator left conflict markers in {marked}"
+    return ""
+
+
+def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
+                   generator: str = "", generated: tuple[str, ...] | list[str] = ()) -> Worktree:
     """Checkout the item's bounced branch and merge `base` into it (GRPH-1031).
 
     A bounce of a pushed PR is not a salvage: the head is on the remote, the item is
@@ -2210,7 +2485,12 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
     head = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
                 check=False).strip()
     conflicts = conflicted_paths(repo, base_sha, branch)
-    if conflicts:
+    # GRPH-2610: a conflict that is only generated files is regenerated, not left for a
+    # hand merge. Any other file keeps today's path — the child is told which files clash.
+    # No generator means no regeneration: an empty command must not look like a clean merge.
+    generated_only = bool(generator) and bool(conflicts) and all(
+        path_matches(p, generated) for p in conflicts)
+    if conflicts and not generated_only:
         return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
                         behind_ref=merge_from, behind_conflicts=conflicts,
                         resumed_head=head)
@@ -2221,6 +2501,20 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
         cwd=str(path), capture_output=True, text=True,
     )
     if proc.returncode != 0:
+        if generated_only:
+            reason = _complete_generated(path, list(conflicts or []), generator)
+            if not reason:
+                committed = subprocess.run(
+                    ["git", "commit", "--no-edit"], cwd=str(path),
+                    capture_output=True, text=True, env=_identity_env(path))
+                if committed.returncode == 0:
+                    return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
+                                    merged_ref=merge_from, merged_ref_sha=base_sha,
+                                    resumed_head=head)
+                reason = ((committed.stderr or committed.stdout or "commit failed").strip())[:200]
+            subprocess.run(["git", "merge", "--abort"], cwd=str(path),
+                           capture_output=True, text=True)
+            raise ResumeFailed(f"regeneration failed: {reason}")
         subprocess.run(["git", "merge", "--abort"], cwd=str(path),
                        capture_output=True, text=True)
         raise ResumeFailed(
@@ -2547,7 +2841,9 @@ def _identity_env(cwd: Path | str) -> dict[str, str]:
     return env
 
 
-def merge_ref_into(repo: Path | str, branch: str, ref: str) -> Merged:
+def merge_ref_into(repo: Path | str, branch: str, ref: str, *,
+                   generator: str = "",
+                   generated: tuple[str, ...] | list[str] = ()) -> Merged:
     """Merge `ref` into `branch` with a real merge commit (GRPH-1236). Never a rebase.
 
     The branch's own commits keep their shas, so nothing already pushed is rewritten and
@@ -2574,6 +2870,23 @@ def merge_ref_into(repo: Path | str, branch: str, ref: str) -> Merged:
             cwd=str(tree), capture_output=True, text=True, env=env,
         )
         if proc.returncode != 0:
+            conflicts = conflicted_paths(repo, ref_sha, branch) or []
+            generated_only = bool(generator) and bool(conflicts) and all(
+                path_matches(p, generated) for p in conflicts)
+            if generated_only:
+                reason = _complete_generated(tree, list(conflicts), generator)
+                if not reason:
+                    committed = subprocess.run(
+                        ["git", "commit", "--no-edit"], cwd=str(tree),
+                        capture_output=True, text=True, env=env)
+                    if committed.returncode == 0:
+                        sha = _git(tree, "rev-parse", "HEAD").strip()
+                        return Merged(branch=branch, ref=ref, sha=sha, ref_sha=ref_sha)
+                    reason = ((committed.stderr or committed.stdout or "commit failed").strip())[:200]
+                subprocess.run(["git", "merge", "--abort"], cwd=str(tree),
+                               capture_output=True, text=True)
+                return Merged(branch=branch, ref=ref, ref_sha=ref_sha,
+                              reason=f"regeneration failed: {reason}")
             subprocess.run(["git", "merge", "--abort"], cwd=str(tree),
                            capture_output=True, text=True)
             why = (proc.stderr.strip() or proc.stdout.strip())[:200]
@@ -2600,6 +2913,133 @@ def merge_ref_into(repo: Path | str, branch: str, ref: str) -> Merged:
     except GitError as exc:
         return Merged(branch=branch, ref=ref, ref_sha=ref_sha, reason=str(exc)[:200])
     return Merged(branch=branch, ref=ref, sha=sha, ref_sha=ref_sha)
+
+
+def _rebasing(cwd: Path) -> bool:
+    """True while `git rebase` is in progress in `cwd`."""
+    for name in ("rebase-merge", "rebase-apply"):
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-path", name],
+            cwd=str(cwd), capture_output=True, text=True,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            continue
+        path = Path(raw)
+        if not path.is_absolute():
+            path = Path(cwd) / path
+        if path.is_dir():
+            return True
+    return False
+
+
+def rebase_regenerating(repo: Path | str, branch: str, onto: str, *,
+                        generator: str = "",
+                        generated: tuple[str, ...] | list[str] = ()) -> tuple[str, str]:
+    """Replay `branch` onto `onto`, regenerating conflicts that are only generated files.
+
+    Returns `(new_sha, "")` when the rebase finished, and `("", reason)` when it did not.
+    A failure aborts, so the branch stays at its old tip. An empty generator does not start
+    a rebase. A conflict in any file that is not generated aborts the same way and is not
+    rewritten: a real conflict is still resolved by hand (GRPH-1389).
+    """
+    import shutil
+    import tempfile
+
+    repo = Path(repo)
+    generator = (generator or "").strip()
+    if not generator:
+        return "", "no generator command"
+    old = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+               check=False).strip()
+    onto_sha = _git(repo, "rev-parse", "--verify", "-q", f"{onto}^{{commit}}",
+                    check=False).strip()
+    if not old or not onto_sha:
+        return "", f"could not resolve {branch} or {onto}"
+    held = _checkout_of(repo, branch)
+    owned = False
+    tree = held if held is not None and held.exists() else None
+    if tree is None:
+        tmp = Path(tempfile.mkdtemp(prefix="gbfleet-rebase-"))
+        try:
+            _git(repo, "worktree", "add", "-q", str(tmp), branch)
+        except GitError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return "", f"could not check out {branch} ({exc})"
+        tree = tmp
+        owned = True
+    else:
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(tree),
+                               capture_output=True, text=True)
+        if (dirty.stdout or "").strip():
+            return "", f"{branch} is checked out with uncommitted work; not rebasing"
+
+    def tip() -> str:
+        return _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+                    check=False).strip()
+
+    def abort() -> None:
+        subprocess.run(["git", "rebase", "--abort"], cwd=str(tree),
+                       capture_output=True, text=True)
+
+    env = _identity_env(tree)
+    env["GIT_EDITOR"] = "true"
+    env["GIT_SEQUENCE_EDITOR"] = "true"
+
+    def run(args: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(tree), capture_output=True,
+                              text=True, env=env)
+
+    try:
+        proc = run(["rebase", onto_sha])
+        guard = 0
+        while proc.returncode != 0 and guard < 40:
+            guard += 1
+            if not _rebasing(tree):
+                why = (proc.stderr or proc.stdout or "rebase failed").strip()[:200]
+                if tip() != old:
+                    abort()
+                return "", why or "rebase failed"
+            unmerged = run(["diff", "--name-only", "--diff-filter=U"])
+            conflicts = [ln.strip() for ln in (unmerged.stdout or "").splitlines() if ln.strip()]
+            if not conflicts or not all(path_matches(p, generated) for p in conflicts):
+                abort()
+                shown = ", ".join(conflicts[:5]) or "files git did not name"
+                return "", f"rebase conflicts in {shown}"
+            reason = _complete_generated(tree, conflicts, generator)
+            if reason:
+                abort()
+                return "", f"regeneration failed: {reason}"
+            proc = run(["-c", "core.editor=true", "rebase", "--continue"])
+            # A conflict in the next commit is not an empty one. Git names
+            # `rebase --skip` in that hint too, and skipping it would drop the
+            # commit and report a clean rebase (GRPH-2610).
+            if proc.returncode != 0 and _rebasing(tree):
+                still = run(["diff", "--name-only", "--diff-filter=U"])
+                if any(ln.strip() for ln in (still.stdout or "").splitlines()):
+                    continue
+                text = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+                if ("no changes" in text or "nothing to commit" in text
+                        or "would make it empty" in text or "now empty" in text):
+                    proc = run(["rebase", "--skip"])
+        if proc.returncode != 0:
+            abort()
+            why = (proc.stderr or proc.stdout or "rebase did not finish").strip()[:200]
+            return "", f"regeneration failed: {why}"
+        if _rebasing(tree):
+            abort()
+            return "", "regeneration failed: rebase did not finish"
+        sha = tip()
+        if not sha:
+            return "", "rebase finished but the branch tip could not be read"
+        return sha, ""
+    finally:
+        if _rebasing(tree):
+            abort()
+        if owned:
+            subprocess.run(["git", "worktree", "remove", "--force", str(tree)],
+                           cwd=str(repo), capture_output=True, text=True)
+            shutil.rmtree(tree, ignore_errors=True)
 
 
 def reaches(repo: Path | str, base: str, commit: str) -> bool | None:
@@ -2659,11 +3099,168 @@ class SlotsExhausted(BranchExists):
         self.remote = remote
 
 
+#: What `gh` says when it holds no credential at all (GRPH-2559). Lower case; matched
+#: as substrings of its stderr/stdout. A deploy key pushes over ssh and is none of these.
+_GH_NO_AUTH_MARKS = (
+    "gh auth login",
+    "populate the gh_token environment variable",
+    "not logged into any github host",
+)
+
+#: The one sentence said instead of `gh`'s own setup text (GRPH-2559). Never carries a token.
+GH_NOT_LOGGED_IN = (
+    "gh on this host is not logged in, so it cannot open or list a PR. A deploy key only "
+    "pushes; it is not the API credential gh needs. Run `gh auth login` on this host, or "
+    "set GH_TOKEN in the service environment (docs/fleet-remote.md)"
+)
+
+
+def gh_not_authenticated(text: str) -> bool:
+    """True when `text` is `gh` refusing for want of a credential (GRPH-2559)."""
+    low = (text or "").lower()
+    return any(mark in low for mark in _GH_NO_AUTH_MARKS)
+
+
+def gh_logged_in(repo: Path | str) -> bool | None:
+    """`gh auth status` on this host: True, False (no credential), or None (unknown).
+
+    Only the exit code and the no-credential text are read; the output, which can name a
+    token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
+    unknown is not "not logged in".
+    """
+    from . import github_rate, observe
+
+    observe.touch_loop()
+    # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
+    # prune's "no credential vs unread" choice, and both answers read the same there. Unread
+    # is not "not logged in": the credential is fine; the allowance is what waits.
+    if github_rate.gate(repo) is not None:
+        return None
+    try:
+        done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
+                              text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    github_rate.note(done, repo=repo)
+    if done.returncode == 0:
+        return True
+    if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
+        return False
+    return None
+
+
+#: How long a capability probe may block the until loop. A real push or a `gh`
+#: listing can wait on the network; this one must not (GRPH-2598).
+PROBE_TIMEOUT = 5.0
+
+#: A dry-run push that says one of these was refused the credential, not the ref.
+_PUSH_AUTH_FAIL = (
+    "permission denied",
+    "authentication failed",
+    "could not read from remote",
+    "terminal prompts disabled",
+    "support for password authentication was removed",
+    "invalid username or token",
+    "authentication required",
+    "the requested url returned error: 403",
+    "the requested url returned error: 401",
+)
+
+#: A dry-run that reached the remote and was refused by policy. The credential worked.
+_PUSH_POLICY = (
+    "protected branch",
+    "hook declined",
+    "pre-receive hook declined",
+)
+
+
+def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool | None:
+    """True only when `gh` is logged in and can list this repo's PRs.
+
+    False when it has no credential, the checkout has no remote to ask, or the
+    repo's PRs are refused (403/404). None when `gh` could not be asked: unread
+    is not a capability (GRPH-2598).
+    """
+    from . import github_rate, observe
+
+    observe.touch_loop()
+    # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
+    # budget is spent it is not asked again before the reset, and the answer is unread, not
+    # a lost credential — the same reading a real rate-limited listing gives.
+    if github_rate.gate(repo, limit="graphql") is not None:
+        return None
+    try:
+        if not remote_for(repo):
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        done = subprocess.run(
+            ["gh", "pr", "list", "--limit", "1", "--json", "number"],
+            cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    github_rate.note(done, repo=repo)
+    if done.returncode == 0:
+        return True
+    text = f"{done.stderr or ''}\n{done.stdout or ''}"
+    if gh_not_authenticated(text):
+        return False
+    low = text.lower()
+    if any(mark in low for mark in ("403", "404", "forbidden", "not found")):
+        return False
+    return None
+
+
+def can_push(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool | None:
+    """True when this host can authenticate a push to the repo's remote.
+
+    A dry-run of HEAD. Exit 0, or a policy rejection (non-fast-forward, a
+    protected branch, a hook), means the credential was accepted. An auth
+    failure is False. No remote, or git that could not be asked, is None:
+    unread is not "can push" and is not "cannot push". Never `--force`, and
+    never a push that updates a ref (GRPH-2598).
+    """
+    from . import observe
+
+    observe.touch_loop()
+    try:
+        remote = remote_for(repo)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not remote:
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "push", "--dry-run", remote, "HEAD"],
+            cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+            env=git_env(repo),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return True
+    text = f"{done.stderr or ''}\n{done.stdout or ''}"
+    low = text.lower()
+    if any(mark in low for mark in _PUSH_AUTH_FAIL):
+        return False
+    if push_rejected(text) or any(mark in low for mark in _PUSH_POLICY):
+        return True
+    return None
+
+
 #: Why a local wave branch was kept by `prune_wave_branches`. Each is a reason the
 #: branch may still be the only copy of something, or still in use.
 KEPT_WORKTREE = "worktree"
 KEPT_OPEN_PR = "open_pr"
 KEPT_UNIQUE = "unique_commits"
+#: GRPH-2597. Another host's live cluster lease names this branch. A lapsed lease does not.
+KEPT_LEASE = "live_lease"
+#: GRPH-2679. The checkout is dirty, so the prune left it and said so.
+KEPT_DIRTY = "dirty_worktree"
+#: GRPH-2679. A live child has this checkout. The prune left it.
+KEPT_LIVE = "live_child"
 
 
 @dataclass
@@ -2677,17 +3274,21 @@ class Pruned:
     removed: list[str] = field(default_factory=list)
     kept: dict[str, str] = field(default_factory=dict)
     skipped: str = ""
+    #: GRPH-2679. Slot branches whose checkout was removed, and dirty ones left in place.
+    worktrees_removed: list[str] = field(default_factory=list)
+    left_dirty: list[str] = field(default_factory=list)
 
     def kept_unique(self) -> int:
         return sum(1 for why in self.kept.values() if why == KEPT_UNIQUE)
 
 
 def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
-    """Every LOCAL `gb/<wave>-<n>` slot branch, by name, with its tip sha.
+    """Every LOCAL slot branch of `wave`, by name, with its tip sha.
 
-    Numeric slots only: `gb/line-*` would also match another wave named `line-foo`.
+    Legacy `gb/<wave>-<n>` and host-qualified `gb/<wave>-<host>-<n>`. Not every ref
+    under the prefix: `gb/line-*` would also match another wave named `line-foo`.
     """
-    prefix = branch_name(wave, "x")[: -len("x")]
+    prefix = wave_prefix(wave)
     out = _git(
         repo, "for-each-ref", "--format=%(refname:short) %(objectname)",
         f"refs/heads/{prefix}*", check=False,
@@ -2695,13 +3296,194 @@ def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for line in out.splitlines():
         name, _, sha = line.strip().partition(" ")
-        if name.startswith(prefix) and name[len(prefix):].isdigit() and sha:
+        if is_wave_slot(name, wave) and sha:
             found[name] = sha
     return found
 
 
+def live_lease_branches(leases) -> set[str]:
+    """Branch names on live drain leases (GRPH-2597).
+
+    A row that is not live, or that names no branch, protects nothing. The row's scope
+    and host are not consulted: the record's whole lease list is the set, so a host
+    serving one scope still keeps a branch leased for another scope of the same record.
+    """
+    names: set[str] = set()
+    for row in leases or []:
+        if not isinstance(row, dict) or not row.get("live"):
+            continue
+        name = str(row.get("branch") or "").strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def checkout_paths(repo: Path | str) -> dict[str, Path]:
+    """Local branch name to the checkout that has it, from `git worktree list`."""
+    found: dict[str, Path] = {}
+    current: Path | None = None
+    for line in _git(repo, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            current = Path(line.split(" ", 1)[1])
+        elif current is not None and line.startswith("branch refs/heads/"):
+            found[line.split("refs/heads/", 1)[1].strip()] = current
+    return found
+
+
+@dataclass
+class WorktreesReleased:
+    """Checkouts `release_finished_worktrees` removed, and the ones it left on purpose."""
+
+    removed: list[str] = field(default_factory=list)
+    dirty: list[str] = field(default_factory=list)
+    held: list[str] = field(default_factory=list)
+
+
+#: The seat instruction's binding sentences, and nothing else in that file. The
+#: standing orders mention other ids (a PRD number, an example). Those are not
+#: this checkout's work. The enrolment code sits in the same file and is not an item.
+_BOUND_ITEM = re.compile(
+    r"This seat is BOUND to ([A-Z][A-Z0-9]{0,9}-\d+)\b"
+)
+_BATCH_ORDER = re.compile(
+    r"to build in this order: ([^.]+)\."
+)
+
+
+def instruction_items(path: Path) -> set[str]:
+    """Item ids the checkout's seat instruction names. Empty when it names none.
+
+    The file is the seat record a finished child leaves behind after the server
+    has deleted the drain lease (GRPH-2679). Only the binding sentences count.
+    A missing or unreadable file is "no item named", which is not "finished".
+    """
+    try:
+        text = (Path(path) / ".gbfleet-instruction").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    found = {match.group(1) for match in _BOUND_ITEM.finditer(text)}
+    order = _BATCH_ORDER.search(text)
+    if order:
+        found.update(
+            f"{match.group(1)}-{match.group(2)}"
+            for match in _ITEM_ID.finditer(order.group(1))
+        )
+    return found
+
+
+def release_finished_worktrees(
+    repo: Path | str, wave: str, *,
+    leases=None,
+    done_items: "Iterable[str] | None" = None,
+    live_paths: "Iterable[Path] | None" = None,
+    finished_branches: "Iterable[str] | None" = None,
+) -> WorktreesReleased:
+    """Remove this wave's checkouts whose item is done or whose lease lapsed (GRPH-2679).
+
+    The item is not read from the lease alone. The server deletes a host's lease
+    row on the next declare once the child stops listing the item, which is the
+    normal end of a build, so a finished checkout often arrives here with no row.
+    `finished_branches` is the ledger's item record: every item that records that
+    branch is done. The seat instruction in the checkout names its item the same
+    way, with no lease and no ledger. Either one is enough. No lease, no
+    instruction, and a branch no done item records: the checkout stays, and that
+    silence is not "it was finished".
+
+    A porcelain-dirty checkout is left, named in `dirty`. Seat files alone are
+    that same dirt when the item is not done — a credential may still be in use.
+    When the item is done they are leftover credentials and the checkout is
+    removed. A checkout a live child holds is left, named in `held`. A live
+    lease whose item is not done stays. The branch ref is not deleted here:
+    unique commits are still the only copy until `prune_wave_branches` looks.
+    """
+    result = WorktreesReleased()
+    done = {str(item) for item in (done_items or ()) if str(item)}
+    finished_names = {
+        str(name).strip() for name in (finished_branches or ()) if str(name).strip()
+    }
+    live: set[Path] = set()
+    for raw in live_paths or ():
+        try:
+            live.add(Path(raw).resolve())
+        except OSError:
+            live.add(Path(raw))
+    by_branch: dict[str, list[dict]] = {}
+    for row in leases or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("branch") or "").strip()
+        if name:
+            by_branch.setdefault(name, []).append(row)
+    try:
+        main = Path(repo).resolve()
+    except OSError:
+        main = Path(repo)
+    for branch, path in sorted(checkout_paths(repo).items()):
+        if not is_wave_slot(branch, wave):
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved == main:
+            continue
+        if resolved in live:
+            result.held.append(branch)
+            continue
+        try:
+            changed = porcelain(path)
+        except GitError:
+            # Unreadable is not clean. Leaving it is the safe reading.
+            result.dirty.append(branch)
+            continue
+        if changed:
+            result.dirty.append(branch)
+            continue
+        rows = by_branch.get(branch) or []
+        lease_items = {str(row.get("item") or "").strip() for row in rows}
+        lease_items.discard("")
+        local = instruction_items(path)
+        # The instruction is this checkout's own claim. An item it names that
+        # is not done means the checkout is still that item's, whatever the
+        # branch record says.
+        if local and not local <= done:
+            attributed = False
+        else:
+            attributed = (
+                bool(local & done) or bool(lease_items & done)
+                or branch in finished_names
+            )
+        # A live lease means the lease has not lapsed. One lapsed row beside a
+        # live one does not make the checkout finished. A live lease whose item
+        # is not done keeps the checkout even when a branch record says done.
+        lapsed = bool(rows) and all(not row.get("live") for row in rows)
+        live_open = (
+            bool(rows) and any(row.get("live") for row in rows)
+            and not (lease_items & done)
+        )
+        seats = seats_present(path)
+        if seats and not attributed:
+            result.dirty.append(branch)
+            continue
+        if live_open:
+            continue
+        if not (lapsed or attributed):
+            continue
+        try:
+            remove_worktree(repo, path)
+        except GitError:
+            result.dirty.append(branch)
+            continue
+        result.removed.append(branch)
+    return result
+
+
 def prune_wave_branches(
     repo: Path | str, wave: str, trunk: str, prs: list[dict] | None,
+    leased: "Iterable[str] | None" = None,
+    *,
+    gh_auth=gh_logged_in,
 ) -> Pruned:
     """Delete local `gb/<wave>-*` branches that hold nothing found nowhere else.
 
@@ -2710,6 +3492,7 @@ def prune_wave_branches(
     only when ALL of these hold:
 
     - no worktree has it checked out;
+    - no live cluster lease on the drain record names it (GRPH-2597);
     - no OPEN PR has it as its head branch;
     - its tip is an ancestor of `trunk`, or a MERGED or CLOSED PR has exactly that
       commit as its head.
@@ -2721,14 +3504,31 @@ def prune_wave_branches(
     between is left alone.
 
     `prs` is the PR listing (`state`, `headRefName`, `headRefOid`), or None when it
-    could not be read. Unread is not "no open PR", so then nothing is deleted.
+    could not be read. Unread is not "no open PR", so then nothing is deleted. When the
+    listing is unread because `gh` holds no credential (`gh_auth` says False), the skip says
+    THAT (GRPH-2559): a deploy key pushes and does not log `gh` in. Any other unread
+    listing stays "could not be read".
+
+    `leased` is branch names a live cluster lease on the drain record names
+    (GRPH-2597). Those local branches are kept even when the tip is already in trunk
+    and no open PR has them: another host is building on that name. A lapsed lease
+    is not in the set. Only the name is compared, so a lease for a branch this wave
+    does not have locally changes nothing.
     """
     result = Pruned()
+    protected = {str(name).strip() for name in (leased or ()) if str(name).strip()}
     if not trunk:
         result.skipped = "no trunk ref to measure against"
         return result
     if prs is None:
-        result.skipped = "the PR listing could not be read"
+        try:
+            logged_in = gh_auth(repo) if gh_auth is not None else None
+        except Exception:  # noqa: BLE001 — unknown is "could not be read"
+            logged_in = None
+        if logged_in is False:
+            result.skipped = f"the PR listing was not read: {GH_NOT_LOGGED_IN}"
+        else:
+            result.skipped = "the PR listing could not be read"
         return result
     branches = wave_branches(repo, wave)
     if not branches:
@@ -2752,6 +3552,8 @@ def prune_wave_branches(
     for name, tip in sorted(branches.items()):
         if name in held:
             result.kept[name] = KEPT_WORKTREE
+        elif name in protected:
+            result.kept[name] = KEPT_LEASE
         elif name in open_names:
             result.kept[name] = KEPT_OPEN_PR
         elif tip.lower() in closed_heads or name in in_trunk:

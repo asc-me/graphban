@@ -325,4 +325,61 @@ describe("the item sheet", () => {
     expect(scope).toHaveTextContent("No PRD, no line");
     expect(within(scope).getByText("No PRD, no line").className).toContain("text-[#e0b34a]");
   });
+
+  it("shows who filed an item through a project link, on the row and the sheet", async () => {
+    served = [item({
+      id: "AL-9", title: "Filed across", kind: "fix", line_id: "AL-L",
+      filed_from: { project_id: "alpha", agent_id: "GRPH-A1", waiting_item_id: "AL-2" },
+    })];
+    renderTracker();
+    const row = await screen.findByTestId("filed-from-row");
+    expect(row).toHaveTextContent("Filed from alpha by agent GRPH-A1; AL-2 waits on it");
+    const sheet = await openSheet("Filed across");
+    expect(within(sheet).getByTestId("filed-from")).toHaveTextContent(
+      "Filed from alpha by agent GRPH-A1; AL-2 waits on it",
+    );
+  });
+
+  it("says when no agent filed it and nothing in the linking project waits", async () => {
+    served = [item({
+      id: "AL-8", title: "Anonymous filing",
+      filed_from: { project_id: "alpha", agent_id: null, waiting_item_id: null },
+    })];
+    renderTracker();
+    const row = await screen.findByTestId("filed-from-row");
+    expect(row).toHaveTextContent(
+      "Filed from alpha by a key with no agent; no item in the linking project waits on it",
+    );
+    const sheet = await openSheet("Anonymous filing");
+    expect(within(sheet).getByTestId("filed-from")).toHaveTextContent(
+      "no item in the linking project waits on it",
+    );
+  });
+
+  it("says when the linking project withdrew the filing before claim", async () => {
+    served = [item({
+      id: "AL-10", title: "Taken back",
+      filed_from: {
+        project_id: "alpha", agent_id: "GRPH-A1", waiting_item_id: "AL-2", withdrawn: true,
+      },
+    })];
+    renderTracker();
+    const row = await screen.findByTestId("filed-from-row");
+    expect(row).toHaveTextContent(
+      "Filed from alpha by agent GRPH-A1; AL-2 waits on it; withdrawn before the linked project claimed it",
+    );
+    const sheet = await openSheet("Taken back");
+    expect(within(sheet).getByTestId("filed-from")).toHaveTextContent(
+      "withdrawn before the linked project claimed it",
+    );
+  });
+
+  it("an ordinary item does not show a filing", async () => {
+    served = [item({ id: "AL-7", title: "Local work", kind: "feature" })];
+    renderTracker();
+    await screen.findByText("Local work");
+    expect(screen.queryByTestId("filed-from-row")).not.toBeInTheDocument();
+    const sheet = await openSheet("Local work");
+    expect(within(sheet).queryByTestId("filed-from")).not.toBeInTheDocument();
+  });
 });

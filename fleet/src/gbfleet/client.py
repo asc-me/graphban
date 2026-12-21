@@ -91,6 +91,8 @@ MERGER_LEASE_PATH = "/api/fleet/merger-lease"
 # GRPH-2411 (P122 "Outposts"): a host leases a cluster of its drain, and declares itself on it.
 CLUSTER_LEASE_PATH = "/api/fleet/cluster-lease"
 DRAIN_HOST_PATH = "/api/fleet/drain-host"
+#: One finished cycle: the versions it ran and whether it stalled (GRPH-2627).
+DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
@@ -104,7 +106,7 @@ BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
      UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
-     DRAIN_HOST_PATH, SUITE_ADOPT_PATH,
+     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -200,6 +202,10 @@ class Graphban:
     #: its child never appears on, and the child reads a backlog that is not its own.
     #: Empty means today's behaviour: the server picks.
     project_id: str = ""
+    #: Seconds inside `call`, the RPC only. A refused tool (`NotPermitted`) is not a server
+    #: call and does not count. A `--line` cycle reports this before its first delegation
+    #: (GRPH-2639).
+    server_s: float = 0.0
     _ids: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False)
     _http: httpx.Client | None = field(default=None, repr=False)
 
@@ -247,23 +253,27 @@ class Graphban:
                 "`gbagent.coord.WORKER_TOOLS` for the agent. Say why in the same commit."
             )
 
-        if self.project_id and "project_id" not in arguments:
-            arguments = {**arguments, "project_id": self.project_id}
-        result = self._rpc("tools/call", {"name": tool, "arguments": arguments}, label=tool)
+        started = time.perf_counter()
+        try:
+            if self.project_id and "project_id" not in arguments:
+                arguments = {**arguments, "project_id": self.project_id}
+            result = self._rpc("tools/call", {"name": tool, "arguments": arguments}, label=tool)
 
-        if result.get("isError"):
-            err = (result.get("structuredContent") or {}).get("error") or {}
-            raise ToolFailed(
-                tool,
-                code=str(err.get("code") or "error"),
-                message=str(err.get("message") or _text_of(result)),
-                hint=str(err.get("hint") or ""),
-            )
+            if result.get("isError"):
+                err = (result.get("structuredContent") or {}).get("error") or {}
+                raise ToolFailed(
+                    tool,
+                    code=str(err.get("code") or "error"),
+                    message=str(err.get("message") or _text_of(result)),
+                    hint=str(err.get("hint") or ""),
+                )
 
-        structured = result.get("structuredContent")
-        if isinstance(structured, dict):
-            return structured
-        raise ProtocolError(f"{tool}: reply carried no structuredContent")
+            structured = result.get("structuredContent")
+            if isinstance(structured, dict):
+                return structured
+            raise ProtocolError(f"{tool}: reply carried no structuredContent")
+        finally:
+            self.server_s += time.perf_counter() - started
 
     def post_attempt(self, **payload: Any) -> dict | None:
         """Telemetry, on the ONE REST path this client may reach (PRD-38 D3).
@@ -604,31 +614,95 @@ class Graphban:
 
     def post_cluster_lease(self, *, agent_id: str, drain: str, items: list[str],
                            host: str = "", takeover: bool = False, release: bool = False,
-                           hold: bool = False, reason: str = "",
+                           hold: bool = False, reason: str = "", branch: str = "",
+                           scopes: list[str] | None = None,
                            timeout: float = 10.0) -> dict:
         """Lease a cluster of this host's drain whole, take a lapsed one, hold one for a
         person, or give one back (GRPH-2411). `granted` in the reply is whether this host may
-        seat it. Raises ObservationRefused when it did not land — an unread lease is not held."""
+        seat it. Raises ObservationRefused when it did not land — an unread lease is not held.
+
+        `branch` names the moved branch on a hold, so the server holds only the items whose
+        lease names it (GRPH-2677). Omitted holds the whole cluster, as an older caller does.
+        `scopes` (GRPH-2594) limits this ask to those scope keys. Omitted seats any scope
+        the host's declaration allows."""
         payload = {"agent_id": agent_id, "drain": drain, "items": list(items), "host": host,
                    "takeover": takeover, "release": release, "hold": hold, "reason": reason,
                    "project_id": self.project_id or None}
+        if branch:
+            payload["branch"] = branch
+        if scopes:
+            payload["scopes"] = list(scopes)
         got = self._post(CLUSTER_LEASE_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{CLUSTER_LEASE_PATH}: empty reply")
         return got
 
-    def post_drain_host(self, *, agent_id: str, drain: str, host: str,
+    def post_drain_host(self, *, agent_id: str, drain: str = "", host: str,
                         capacity: int | None, adapters: list[str], seats: int,
-                        keep: list[dict], timeout: float = 10.0) -> dict:
+                        keep: list[dict], capabilities: list[str] | None = None,
+                        scope: str = "", renew_leases: bool | None = None,
+                        update_offer: bool | None = None,
+                        host_id: str | None = None, host_proof: str | None = None,
+                        scopes: list[str] | None = None,
+                        reservation_waits: dict | None = None,
+                        github_rate_limits: dict | None = None,
+                        timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
-        Raises ObservationRefused when it did not land."""
-        payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
-                   "adapters": list(adapters), "seats": seats, "keep": list(keep),
-                   "project_id": self.project_id or None}
+
+        `capabilities` is what this cycle measured (adapter names plus `gh` / `push`).
+        None omits the field, so the server leaves the stored list alone. `renew_leases`
+        false and `update_offer` false are sent as false: they are values, not absences.
+        `scope` names the PRD or line when this host cannot name the drain.
+        `host_id` (GRPH-2596) is the id this machine saved. None is an older caller and is
+        not sent. `host_proof` is the secret the last accepted declaration returned; a
+        restart sends it so the saved id is kept. None is not sent.
+        `scopes` (GRPH-2594) is the scope keys this host may seat, replaced every cycle.
+        Omitted seats the whole record.
+        `reservation_waits` is this host's measurement (GRPH-2612). Omitted when this process
+        has not looked, so an older post does not wipe a summary already stored.
+        `github_rate_limits` is this host's GitHub budget (GRPH-2633): the last rate-limit
+        event per identity its gate holds. Omitted on the same rule — an older post must
+        not wipe a budget already stored.
+        Raises ObservationRefused when it did not land.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "host": host,
+                   "capacity": capacity, "adapters": list(adapters), "seats": seats,
+                   "keep": list(keep), "project_id": self.project_id or None,
+                   "scope": scope or None, "host_id": host_id,
+                   "capabilities": (
+                       list(capabilities) if capabilities is not None else None),
+                   "renew_leases": renew_leases, "update_offer": update_offer}
+        if host_proof:
+            payload["host_proof"] = host_proof
+        if scopes:
+            payload["scopes"] = list(scopes)
+        if reservation_waits is not None:
+            payload["reservation_waits"] = reservation_waits
+        if github_rate_limits is not None:
+            payload["github_rate_limits"] = github_rate_limits
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")
+        return got
+
+    def post_drain_cycle(self, *, agent_id: str, drain: str, host: str, stalled: bool,
+                         channel: str, fleet_version: str = "", box_version: str = "",
+                         cli_version: str = "", host_id: str | None = None,
+                         timeout: float = 10.0) -> dict:
+        """One finished cycle on this host (GRPH-2627): versions, channel, and whether it stalled.
+
+        `stalled` is sent even when false. An omitted stall would read as a clean cycle.
+        `channel` is `beta`, `stable`, or empty when the box has not been set. Raises
+        ObservationRefused when it did not land — an unread cycle is not a recorded one.
+        """
+        payload = {"agent_id": agent_id, "drain": drain, "host": host, "stalled": stalled,
+                   "channel": channel, "fleet_version": fleet_version,
+                   "box_version": box_version, "cli_version": cli_version,
+                   "host_id": host_id, "project_id": self.project_id or None}
+        got = self._post(DRAIN_CYCLE_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{DRAIN_CYCLE_PATH}: empty reply")
         return got
 
     def post_watcher_report(self, *, watcher: str, event: str, every: int,

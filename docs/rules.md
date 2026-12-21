@@ -118,22 +118,26 @@ template added.
 
 A per-project library rule with one param, `paths`, a list of globs. A lease over a path in the
 list is exclusive: a second drain cannot take it. Every other overlap is a soft lease, because
-git reports a real conflict at merge time (GRPH-1389). The default is
-`["backend/alembic/versions"]`, so nothing changes on upgrade. A project whose single-writer
-files live elsewhere (`db/migrations/**`, `prisma/migrations/**`) sets its own list on the Rules
-page (Plan stage), with a reason; the change is recorded in the rule's history like any toggle.
-A trailing glob is ignored: `db/migrations/**` covers `db/migrations/0001.sql`.
+git reports a real conflict at merge time (GRPH-1389). The default is `[]` (GRPH-2607).
+Migrations used to be the one default path, because two new files merge cleanly and leave two
+Alembic heads. The merger now renumbers a migration onto the base head before merge, so two
+items that each add a migration are seated at the same time in one drain. A project whose
+single-writer files live somewhere (`db/migrations/**`, `prisma/migrations/**`) sets its own
+list on the Rules page (Plan stage), with a reason; the change is recorded in the rule's
+history like any toggle. A trailing glob is ignored: `db/migrations/**` covers
+`db/migrations/0001.sql`.
 
 The API refuses a `paths` value that is not a list of strings (422).
 
 The merge check reads the same migrations directory. When the merged tree has no
 `backend/alembic/versions`, it records `alembic-heads=none` rather than `alembic-heads=1`, so a
-check that looked at nothing does not read as a pass.
+check that looked at nothing does not read as a pass. The merge-time single-head check stays.
 
 The rule reaches a box through the signed rule-pack feed (primitive `exclusive_areas`,
-template `plan.exclusive_areas`, stage Plan, default `on`,
-`paths = ["backend/alembic/versions"]`); the feed lives outside this repo and needs that
-template added. The primitive API is 1.7.0 (a `list` param type).
+template `plan.exclusive_areas`, stage Plan, default `on`, `paths = []`); the feed lives
+outside this repo and needs that template's `paths` to be empty. A pack that still ships
+exactly `["backend/alembic/versions"]` is the retired default and reads as none. A project
+that sets that path itself still holds it. The primitive API is 1.7.0 (a `list` param type).
 
 ## `build.generated_files` — files the undeclared-file hold ignores (GRPH-1424)
 
@@ -150,6 +154,34 @@ with the reason. The rule reaches a box through the signed rule-pack feed (primi
 `generated_files`, level `checked`, enforcer the supervisor; template `build.generated_files`,
 stage Build, default `on`, `paths` = the list above). The primitive exists from primitive API
 1.8.0 (GRPH-1494).
+
+## `plan.shared_files` — docs, generated files and lockfiles never chain (GRPH-2610)
+
+A per-project library rule (stage Plan, level `checked`) with two params. `paths` is the list of
+files that never put two items in one cluster: exact paths, a `/`-ending prefix, or a glob.
+`docs/**` matches `docs` and everything under it; `**/uv.lock` matches `uv.lock` at the repo root
+and in any directory. The defaults are `docs/**`, `AGENTS.md`, `README.md`, `**/uv.lock` and
+`**/pnpm-lock.yaml`. The project's `build.generated_files` list is always unioned in, so a
+generated path does not chain even when `paths` does not name it.
+
+Those paths stay on the item. They are still declared touchpoints and they still gate the pull
+request. Clustering only stops comparing them, so two items whose only shared touchpoint is one
+of these files are in different clusters. An item that also touches the same code file still
+clusters with the other on that file. Switching the rule off, or leaving it observing, makes the
+docs and lockfiles chain again; generated files from their own rule still do not.
+
+`generator` is the command that rewrites generated files when a branch is merged or rebased onto
+its base. Empty means today's hand-resolve: a conflict is left for the child and is not rewritten.
+When it is set and every conflicted path is a generated file, the supervisor runs the command
+(no shell), stages those paths and commits. A non-zero exit, a path left unmerged, or a conflict
+marker left in the file aborts the merge or rebase and sends the item back with the reason. A
+conflict in any other file is still resolved by hand (GRPH-1389); the generator is not run.
+
+A box whose pack does not carry the rule reads the defaults, so the split holds before the
+template arrives. The rule reaches a box through the signed rule-pack feed (primitive
+`shared_files`, level `checked`, enforcer `app/services/collision.py`; template `plan.shared_files`,
+stage Plan, default `on`, `paths` = the list above, `generator` = `""`); the feed lives outside
+this repo and needs that template added. The primitive exists from primitive API 1.14.0.
 
 ## `merge.done_predicates` — predicates `done` requires (GRPH-1426)
 
@@ -247,14 +279,16 @@ A project can only *change* a rule once the box's pack carries it.
 | `build.test_scope` `engines` | 0.4.0 | 1.8.0 | the first release carrying GRPH-1494 |
 | `plan.path_classes` | 0.5.0 | 1.9.0 | the first release carrying GRPH-1496 |
 | `memory.write_mode` (`mode`) | 0.6.0 | 1.10.0 | 2026.11.35 |
+| `plan.shared_files` | not in a pack yet | 1.14.0 | the first release carrying GRPH-2610 |
 
 `gitops.merge_method` is a gitops field, not a library rule, and needs no template.
 
 ## Primitive stage and direction (P91 S1)
 
-Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.12.0)
+Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.14.0)
 declares a `stage` (one of the seven) and an `on_direction`: whether switching the rule on
-`tighten`s or `loosen`s what agents may do (`generated_files` loosens; the rest tighten). A param
+`tighten`s or `loosen`s what agents may do (`generated_files` and `shared_files` loosen; the rest
+tighten). A param
 may declare a `comparator` (`greater_tightens`, `greater_loosens`, `superset_tightens`,
 `superset_loosens`); a param with none is not proposable as a change. `rule_pack.direction()`
 computes `tighten` | `loosen` | `not_proposable` from the contract alone. `rule_pack.validate_draft()`

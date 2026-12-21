@@ -21,6 +21,7 @@ import pytest
 from gbfleet import scheduler as sched
 from gbfleet import service, until
 from gbfleet.client import ALLOWED_TOOLS, Graphban, ServerUnreachable, ToolFailed
+from gbfleet.server_compat import RELEASED_WITH
 from gbfleet.supervisor import Limits, Merger, Wave
 from gbfleet.until import ConfigError, DrainView, PLANNER_TOOLS, Report, run
 
@@ -131,10 +132,12 @@ class Board:
         #: Fail the planner's `fleet_status` from this read on (1-based). None: never.
         self.fail_from: int | None = None
         #: GRPH-2411. The server's cluster leases: item -> the agent holding it, and every
-        #: `/api/fleet/cluster-lease` and `/api/fleet/drain-host` body this run posted.
+        #: `/api/fleet/cluster-lease`, `/api/fleet/drain-host` and `/api/fleet/drain-cycle`
+        #: bodies this run posted.
         self.leases: dict[str, str] = {}
         self.lease_posts: list[dict] = []
         self.host_posts: list[dict] = []
+        self.cycle_posts: list[dict] = []
 
     def lease(self, body: dict) -> dict:
         """`cluster_lease` as the server answers it, for one drain: whole or nothing."""
@@ -153,8 +156,15 @@ class Board:
         return {"granted": True, "held_by": [], "lapsed": [], "items": items}
 
     def declare(self, body: dict) -> dict:
-        """`declare_host`: renew what is kept, give back this agent's other leases."""
+        """`declare_host`: renew what is kept, give back this agent's other leases.
+
+        `renew_leases: false` is the capability stamp (GRPH-2598). It records the
+        post and does not give cluster leases back — an empty `keep` on that post
+        is not "this agent holds nothing".
+        """
         self.host_posts.append(body)
+        if body.get("renew_leases") is False:
+            return {"lease_seconds": 150, "renewed": [], "released": [], "lost": []}
         agent = body.get("agent_id")
         kept = {r["item"] for r in body.get("keep") or []}
         released = [i for i, a in self.leases.items() if a == agent and i not in kept]
@@ -186,10 +196,24 @@ def _drain_clients(workspace: Path, board: Board, **kw):
                 return httpx.Response(200, json=board.lease(json.loads(request.content)))
             if request.url.path == "/api/fleet/drain-host":
                 return httpx.Response(200, json=board.declare(json.loads(request.content)))
+            if request.url.path == "/api/fleet/drain-cycle":
+                posted = json.loads(request.content)
+                board.cycle_posts.append(posted)
+                return httpx.Response(200, json={
+                    "id": "cyc_1", "stalled": posted.get("stalled"),
+                    "channel": posted.get("channel", "")})
             try:
                 body = json.loads(request.content)
             except ValueError:
                 return inner(request)
+            if body.get("method") == "initialize":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0", "id": body.get("id"),
+                    "result": {"serverInfo": {
+                        "name": "graphban", "version": RELEASED_WITH,
+                        "release_channel": "beta",
+                    }},
+                })
             if body.get("method") != "tools/call":
                 return inner(request)
             tool = body["params"]["name"]
@@ -461,6 +485,23 @@ def test_a_drain_with_no_scopes_seats_nothing_and_idles(git_repo, tmp_path, scri
     assert (out["reason"], out["exit"], out["drain"], out["scopes"]) == ("idle", 0, "main", [])
 
 
+def test_an_idle_drain_records_each_finished_cycle(git_repo, tmp_path, scripts, state,
+                                                   monkeypatch):
+    """The pass that just ended is posted. Dropping `note_finished_cycle` in `_count`
+    leaves `cycle_posts` empty, and hardcoding `stalled=False` would still pass this
+    idle run — the route test is what catches a hardcoded stall."""
+    monkeypatch.delenv("GRAPHBAN_RELEASE_CHANNEL", raising=False)
+    board = Board(Ledger([]), {"GRPH-1": {"prd_id": P1}})
+    result = _go(git_repo, tmp_path, scripts, state, board)
+    assert result.as_json()["reason"] == "idle"
+    assert board.cycle_posts, "a finished cycle was not recorded"
+    assert all(post["stalled"] is False for post in board.cycle_posts)
+    assert all(post["channel"] == "beta" for post in board.cycle_posts)
+    assert all(post["drain"] == "main" for post in board.cycle_posts)
+    assert all(post["box_version"] == RELEASED_WITH for post in board.cycle_posts)
+    assert all("fleet_version" in post for post in board.cycle_posts)
+
+
 # ---- host capacity ----------------------------------------------------------------------------
 
 def _capacity(adapter, *, dead=(), lanes=(), on_path=(), monkeypatch):
@@ -710,9 +751,9 @@ def test_migrating_a_prd_service_into_a_shared_drain_against_the_one_drain_rule(
 
 
 def test_a_unit_whose_scope_is_in_another_record_names_it_and_takes_nothing_back():
-    """An old `--prd` unit after its PRD moved, or a second host's new unit (GRPH-2556): it
+    """An old `--prd` unit after its PRD moved, or a second host's new unit (GRPH-2594): it
     must not pull the scope back into its own record (the other drain would lose it), must
-    not spam a refused `add_to_drain`, and must name the record and how to join it.
+    not spam a refused `add_to_drain`, and the sentence is `joined <record>`.
 
     Sabotage: drop the foreign-drain branch in `ensure_scope_record`; the unit calls
     `add_to_drain` every start and reports only the server's refusal.
@@ -721,22 +762,22 @@ def test_a_unit_whose_scope_is_in_another_record_names_it_and_takes_nothing_back
     before = len(ledger.calls)
     note = until.ensure_scope_record(ledger, prd=P2, name="drain-p2")
     assert ledger.tools("add_to_drain") == [] and ledger.holder(P2) == "main"
-    assert "'main'" in note and "--drain main" in note and "joins" in note
-    assert "still drains" in note
+    assert note == "joined main"
+    assert "uninstall" not in note.lower()
     assert len(ledger.calls) > before  # it did look
 
 
 def test_a_second_hosts_new_line_unit_is_not_told_to_uninstall_itself():
-    """GRPH-2556: on the second host, `grph-l1` starts while the line is already recorded as
-    drain `drain` by the first host. The sentence names `drain` and `--drain drain`, and never
-    tells the operator to uninstall the unit they just installed.
+    """GRPH-2594: on the second host, `grph-l1` starts while the line is already recorded as
+    drain `drain` by the first host. The sentence is `joined drain`, and it never tells the
+    operator to uninstall the unit they just installed.
 
     Sabotage: restore "uninstall this unit" in the foreign-drain sentence; this fails.
     """
     ledger = Ledger([_scope(P1)], name="drain")
     note = until.ensure_scope_record(ledger, prd=P1, name="grph-l1")
+    assert note == "joined drain"
     assert "uninstall" not in note.lower()
-    assert "'drain'" in note and "`until --drain drain`" in note
     assert ledger.tools("add_to_drain") == [] and ledger.holder(P1) == "drain"
 
 
@@ -917,6 +958,190 @@ def test_drain_remove_releases_the_record_before_the_unit_and_its_key_go(
     assert not service.env_path_for("d1").exists()
 
 
+# ---- joining a record another host already holds (GRPH-2594) -----------------------------------
+
+def test_foreign_record_names_another_hosts_drain_and_nothing_else():
+    """Own record, no record, a server with no drains key, and a failed read are all None.
+
+    None is what keeps a `--prd` / `--line` run on the path it had. A name is the record
+    `run` joins. Sabotage: treat a failed read as a foreign record; a down server would
+    stop a one-scope run that should have drained as before.
+    """
+    own = Ledger([_scope(P1)], name=P1)
+    assert until.foreign_record(own, scope=P1, own="") is None
+    assert until.foreign_record(own, scope=P1, own=P1) is None
+    other = Ledger([_scope(P1), _scope(P2)], name="main")
+    assert until.foreign_record(other, scope=P1, own="") == "main"
+    assert until.foreign_record(other, scope=P1, own="main") is None
+    assert until.foreign_record(other, scope="GRPH-P9", own="") is None
+    assert until.foreign_record(Ledger(name=""), scope=P1, own="") is None
+
+    class NoDrains:
+        def call(self, tool, /, **kw):
+            return {"agents": []}
+
+    class Broken:
+        def call(self, tool, /, **kw):
+            raise ServerUnreachable("down")
+
+    assert until.foreign_record(NoDrains(), scope=P1, own="") is None
+    assert until.foreign_record(Broken(), scope=P1, own="") is None
+
+
+def _joined(git_repo, tmp_path, scripts, state, board, *, prd=None, line=None,
+            monkeypatch=None, max_workers=2, empty_ticks=3):
+    """`run` with a scope and no `--drain`. A foreign record is what makes it join."""
+    workspace = tmp_path / "ws"
+    kw = {}
+    if line is not None:
+        kw["maintenance_line"] = {"id": line, "key": line}
+    planner, supervisor = _drain_clients(workspace, board, **kw)
+    constructed: list[str] = []
+    if monkeypatch is not None:
+        real = Merger.__init__
+
+        def init(self, *a, **k):
+            constructed.append(k.get("drain") or "")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(Merger, "__init__", init)
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=empty_ticks,
+        limits=Limits(max_workers=max_workers), prd=prd, line=line)
+    return result, constructed
+
+
+def test_a_prd_run_whose_scope_is_in_another_record_joins_it(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """Acceptance: the run is a host of that record, seats only its scope, leases before
+    it seats, declares `scopes: [X]`, asks the merger lease by the record, and writes no
+    one-scope record of its own.
+
+    Sabotage: drop the `seat_only` filter in `_drain_args`. With two seats, GRPH-2 (the
+    record's other scope) is delegated and leased too.
+    """
+    ledger = Ledger([_scope(P1), _scope(P2)], name="main")
+    board = Board(ledger, {"GRPH-1": {"prd_id": P1}, "GRPH-2": {"prd_id": P2}})
+    result, mergers = _joined(git_repo, tmp_path, scripts, state, board,
+                              prd=P1, monkeypatch=monkeypatch)
+    out = result.as_json()
+    assert out["joined"] == "joined main"
+    assert out["drain"] == "main"
+    assert [s["scope"] for s in out["scopes"]] == [P1, P2]  # the whole record, not only X
+    assert set(board.taken) == {"GRPH-1"}
+    leased = {i for post in board.lease_posts for i in post.get("items") or []}
+    assert leased == {"GRPH-1"}
+    assert board.lease_posts, "a joined host leases a cluster before it seats it"
+    assert all(post.get("scopes") == [P1] for post in board.host_posts)
+    assert board.host_posts, "a joined host declares itself with drain-host"
+    assert mergers == ["main"]
+    assert ledger.tools("add_to_drain") == []
+
+
+def test_a_line_run_whose_scope_is_in_another_record_joins_it(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    ledger = Ledger([_scope(P1), _scope(LINE, "line")], name="main")
+    board = Board(ledger, {"GRPH-1": {"prd_id": P1}, "GRPH-9": {"line_id": LINE}})
+    result, mergers = _joined(git_repo, tmp_path, scripts, state, board,
+                              line=LINE, monkeypatch=monkeypatch)
+    out = result.as_json()
+    assert out["joined"] == "joined main"
+    assert set(board.taken) == {"GRPH-9"}
+    leased = {i for post in board.lease_posts for i in post.get("items") or []}
+    assert leased == {"GRPH-9"}
+    assert all(post.get("scopes") == [LINE] for post in board.host_posts)
+    assert mergers == ["main"]
+    assert ledger.tools("add_to_drain") == []
+
+
+def test_a_prd_run_on_its_own_record_does_not_join(git_repo, tmp_path, scripts, state):
+    """The record is named after the scope, so this unit already holds it. No lease, no
+    `joined`, and the one-scope run still seats its item."""
+    workspace = tmp_path / "ws"
+    delegated: list[dict] = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-1"]], delegations=delegated,
+        bound_seats=True, prds={P1: P1})
+    real = planner.call
+
+    def call(tool, /, **kw):
+        # The one-scope mock answers every `collision_clusters` with its clusters, prd_id
+        # or not. The scope probe asks for a PRD that cannot exist and must get nothing,
+        # or the run refuses before it seats (GRPH-800).
+        if tool == "collision_clusters" and kw.get("prd_id") == until.PROBE_PRD:
+            return {"clusters": [], "total": 0}
+        if tool == "fleet_status":
+            got = dict(real(tool, **kw) or {})
+            got.setdefault("drains", [{
+                "id": "drn_own", "name": P1, "scopes": [_scope(P1)],
+                "spend": dict(_NO_CAP)}])
+            return got
+        return real(tool, **kw)
+
+    planner.call = call
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+        limits=Limits(max_workers=1), prd=P1)
+    out = result.as_json()
+    assert "joined" not in out and "drain" not in out
+    assert out["reason"] == "idle"
+    assert delegated and delegated[0]["id"] == "GRPH-1"
+
+
+def test_a_joining_run_that_cannot_read_the_record_seats_nothing(
+        git_repo, tmp_path, scripts, state):
+    """Discovery sees the foreign record; the refresh that follows fails. Nothing is seated.
+
+    An explicit `--drain` that cannot be read at start stays `server_error` (pinned above).
+    A join exits `server_unreachable`.
+    """
+    ledger = Ledger([_scope(P1), _scope(P2)], name="main")
+    board = Board(ledger, {"GRPH-1": {"prd_id": P1}, "GRPH-2": {"prd_id": P2}})
+    board.fail_from = 2
+    result, _ = _joined(git_repo, tmp_path, scripts, state, board, prd=P1, max_workers=2)
+    out = result.as_json()
+    assert (out["ok"], out["reason"], out["exit"]) == (False, "server_unreachable", 1)
+    assert out["spawned"] == 0 and board.taken == [] and board.lease_posts == []
+
+
+def test_a_joining_run_whose_record_is_gone_exits_config(
+        git_repo, tmp_path, scripts, state):
+    ledger = Ledger([_scope(P1)], name="main")
+    board = Board(ledger, {"GRPH-1": {"prd_id": P1}})
+    real = ledger.payload
+    seen = {"n": 0}
+
+    def payload():
+        seen["n"] += 1
+        if seen["n"] >= 2:
+            return []
+        return real()
+
+    ledger.payload = payload
+    result, _ = _joined(git_repo, tmp_path, scripts, state, board, prd=P1)
+    out = result.as_json()
+    assert (out["reason"], out["exit"], out["spawned"]) == ("config", 2, 0)
+    assert board.taken == [] and board.lease_posts == []
+
+
+def test_a_joined_host_asks_the_merger_lease_by_the_record(git_repo):
+    """The same ask a `--drain` host makes: by the record, with no scope beside it."""
+    asked: list[dict] = []
+
+    class Client:
+        def post_merger_lease(self, **kw):
+            asked.append(kw)
+            return {"held": True, "drain": "main", "in_drain": True}
+
+    merger = Merger(git_repo, Client(), enabled=True, drain="main", prd_id=P1, agent_id="A1")
+    assert merger._hold_merge_lease() is True
+    assert asked[0]["drain"] == "main" and asked[0]["scope"] == ""
+
+
 # ---- the CLI and the service unit --------------------------------------------------------------
 
 class _FakeGB:
@@ -999,6 +1224,20 @@ def test_an_existing_prd_run_is_unchanged_and_records_its_scope(cli_env, monkeyp
     assert "drain" not in seen[0]
     planner = _FakeGB.made[0]
     assert planner.ledger.tools("add_to_drain") == [{"drain": "P5", "scope": "P5"}]
+
+
+def test_a_prd_already_in_another_record_prints_joined_and_records_nothing(
+        cli_env, monkeypatch, git_repo, capsys):
+    """The ledger's FakeGB already holds P1 in drain `main`. `--prd P1` joins it."""
+    seen = []
+    monkeypatch.setattr(cli_env, "run_until",
+                        lambda *a, **kw: seen.append(kw) or Report(ok=True, reason="idle", exit=0))
+    code = cli_env.main(_until_argv(git_repo, "--prd", "P1"))
+    err = capsys.readouterr().err
+    assert code == 0, err
+    assert "joined main" in err and "uninstall" not in err.lower()
+    assert seen[0]["prd"] == "P1" and "drain" not in seen[0]
+    assert _FakeGB.made[0].ledger.tools("add_to_drain") == []
 
 
 def test_an_existing_prd_run_whose_record_is_refused_still_runs(cli_env, monkeypatch, git_repo):

@@ -16,9 +16,11 @@ adapters. These come from the drain record's `hosts`, which each host writes eve
 that stopped declaring stays listed as "not declaring" with the seats it last held; its cluster
 leases lapse after the presence timeout (150s, or the drain's `lease_seconds`), and another
 attached host takes the work. Before it does, it checks whether the stopped host's branch moved
-after the lease lapsed; if it did, the cluster is held for a person (its items are blocked with
-the reason) instead of being built twice. A host serving a drain appears here even when none of
-its agents is on the roster at the moment.
+after the lease lapsed; if it moved with work that has not landed, the items that own that
+branch are held for a person (blocked with the reason) instead of being built twice — a move
+whose PR is merged with a tree identical to the merge commit's already landed, and is taken
+(GRPH-2677). A host serving a drain appears here even when none of its agents is on the roster
+at the moment.
 
 ## Main actions
 

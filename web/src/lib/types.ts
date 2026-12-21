@@ -319,10 +319,28 @@ export interface ReleaseNotes {
   body: string;
 }
 
+export interface UpdateCut {
+  tag: string;
+  url: string;
+}
+
+/** `unknown` is not Stable: a release that does not say which channel it is stays unnamed. */
+export type ReleaseChannelName = "stable" | "beta" | "unknown";
+
 export interface UpdateCheck {
   state: UpdateCheckState;
-  running: { version: string; git_sha: string };
+  /** The box's choice. Absent means the check did not say — not Stable. */
+  channel?: "stable" | "beta";
+  running: { version: string; git_sha: string; channel?: ReleaseChannelName };
   latest: { tag: string; url: string; asset?: string } | null;
+  /** Newest cut on each channel. `none` was looked up and empty; `unknown` was not read. */
+  cuts?: { stable: UpdateCut | null; beta: UpdateCut | null };
+  cuts_state?: {
+    stable: "present" | "none" | "unknown";
+    beta: "present" | "none" | "unknown";
+  };
+  /** `next_stable`: Stable's newest cut is older. Stay put; do not install it. */
+  hold?: "" | "next_stable";
   /** GitHub Release bodies. `empty` is not `unknown`. `latest` is null when current. */
   notes: { running: ReleaseNotes; latest: ReleaseNotes | null };
   apply: boolean;
@@ -879,6 +897,18 @@ export interface EvidenceReceipt {
 /** Why a blocked ticket (or its decision wait) is waiting on an answer (GRPH-P75 D1). Server-decided. */
 export type QuestionState = "checking" | "response_needed";
 
+/** Set only when the item was filed through a project link (GRPH-2577). */
+export interface FiledFrom {
+  project_id: string;
+  /** Null when the call had no agent. */
+  agent_id: string | null;
+  key_id?: string | null;
+  /** The waiting item's key, or null when none was named. */
+  waiting_item_id: string | null;
+  /** Present only when the linking project withdrew the filing before claim (GRPH-2578). */
+  withdrawn?: boolean;
+}
+
 export interface Item {
   id: string;
   project_id: string;
@@ -913,6 +943,20 @@ export interface Item {
   found_during?: string | null;
   /** Where this item's work lands (GRPH-832). `deploy` is refused to every spawned agent. */
   reach: Reach;
+  /** Absent unless the item was filed through a project link (GRPH-2577). */
+  filed_from?: FiledFrom | null;
+  /** Cherry-pick onto `stable` (GRPH-2622). Absent when this item is not a backport.
+   *  `on_stable` is false until the state is exactly that — a missing field is not landed. */
+  backport?: {
+    target: string;
+    state: string;
+    on_stable: boolean;
+    pr: string;
+    main_commit: string;
+    stable_commit: string;
+    branch: string;
+    needs_signoff: boolean;
+  } | null;
   created_at: string;
   updated_at: string;
   /** When it last reached `done` (GRPH-1134); null while it is not done. */
@@ -1329,11 +1373,23 @@ export interface TriageAnsweredRow extends TriageFeedBase {
   blocks?: { id: string; title: string };
 }
 
+/** A pending PRD-link request addressed to this project (GRPH-2668). The receiving project's
+ *  Triage is its inbox; the decision is taken in Link oversight. `from` is the requesting PRD
+ *  (key only — a pending link shares no title); `to` is this project's own PRD. */
+export interface TriagePrdLinkRow extends TriageFeedBase {
+  kind: "prd_link";
+  by: string;
+  reason: string;
+  from: { id: string };
+  to: { id: string; title: string | null };
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
-  | TriageAnsweredRow;
+  | TriageAnsweredRow
+  | TriagePrdLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
@@ -1534,6 +1590,21 @@ export interface SyncStatus {
     expires_at?: string | null;
     interval?: number | null;
   } | null;
+  /** GRPH-2537: undismissed PRD renames. Absent on an older API, empty when none are open. */
+  renumbers?: PrdRenumberNotice[];
+}
+
+export interface PrdRenumberNotice {
+  id: number;
+  project_id: string;
+  prd_id: string;
+  old_id: string;
+  new_id: string;
+  /** pending until the pull after the rename, then held or absent. */
+  console_spec: "pending" | "held" | "absent" | string;
+  /** ``id`` is the row that was rewritten: a PRD or item id, or a version's integer id. */
+  citations: { where: string; id: string | number; owner: string }[];
+  message: string;
 }
 
 export interface LinkStartResult {
@@ -1609,8 +1680,20 @@ export interface SyncBudget {
 }
 
 export interface ProjectSyncResult {
-  project: LocalSyncProject;
-  backfill: (SyncBackfill & { seeded?: number; skipped?: number; reason?: string | null; owner_label?: string | null }) | null;
+  /** GRPH-2660: a move to sync answers `{state: running, seeding: true}` at once — the seed runs
+   *  after the response, so there are no counts yet (not 0 of 0). The status read has them. */
+  project: Omit<LocalSyncProject, "backfill"> & { backfill: SyncBackfill | { state: "running"; seeding: true } };
+  backfill: ({
+    state: "running" | "done" | "parked" | "refused";
+    total?: number;
+    confirmed?: number;
+    parked?: number;
+    seeding?: boolean;
+    seeded?: number;
+    skipped?: number;
+    reason?: string | null;
+    owner_label?: string | null;
+  }) | null;
 }
 
 export interface CloudProjectsResult {
@@ -2717,23 +2800,107 @@ export interface FleetPresence {
 export interface FleetDrainHost {
   host: string;
   agent_id: string;
+  /** The id the host saved. Null is "this declaration carried none", not a failed lookup. */
+  host_id?: string | null;
   /** More seats the host offered on its last cycle; `null` is "not measurable", never 0. */
   capacity: number | null;
   adapters: string[];
+  /**
+   * What the host declared (`gh`, `push`, adapter names). `[]` with
+   * `capabilities_known: false` is a NULL column, not a declaration of none.
+   */
+  capabilities?: string[];
+  /** False when the declaration omitted capabilities. Absent on an older server. */
+  capabilities_known?: boolean;
+  /**
+   * Names the record needs that this declaration lacks. Null is "not measured".
+   * Absent on an older server — not "missing nothing".
+   */
+  missing?: string[] | null;
   /** Seats (live children) the host runs for this drain now. */
   seats: number;
   leased_items: number;
+  /** Live item keys this host holds. `leased_items` stays the count. */
+  leases?: string[];
+  /** True only while this host holds the record's live merger lease. */
+  holds_merger?: boolean;
+  /** Scope keys this host named. Empty seats the whole record — read `serves`, not this. */
+  scopes?: string[];
+  /**
+   * `"all"` when the host named no scopes (it seats the whole record). A list is
+   * the scopes it joined for. Absent on an older server — not "serves nothing".
+   */
+  serves?: "all" | string[];
   seen_at: string | null;
   /** False once the host has stopped declaring for longer than the drain's lease window. */
   live: boolean;
 }
 
-/** A drain record as `GET /fleet` carries it — only the fields the Outposts page reads. */
+/**
+ * A run seen inside the lease window that is draining a scope of the record
+ * and has no host row on it (GRPH-2600). `version` is `unknown` when the run
+ * declared none — the row is still here.
+ */
+export interface FleetDrainUnjoined {
+  host: string;
+  agent_id: string;
+  version: string;
+  scope: string;
+  seen_at?: string | null;
+}
+
+/** Time items waited on a reservation (GRPH-2612). `measured: false` is "not looked". */
+export interface FleetReservationWaits {
+  measured: boolean;
+  total_seconds: number | null;
+  items: { item: string; seconds: number; holder: string; reserved: string; seated: boolean }[];
+  paths: { path: string; waits: number; seconds: number }[];
+}
+
+/**
+ * The last GitHub rate-limit event per identity across the record's hosts (GRPH-2633).
+ * `measured: false` is "no host has reported a budget", not "no limit was hit".
+ */
+export interface FleetGithubRateLimits {
+  measured: boolean;
+  identities: {
+    identity: string;
+    kind: string;
+    limit: string;
+    /** ISO instant, or null when the reset could not be read — the hold stands. */
+    reset_at: string | null;
+    remaining: number | null;
+    seen_at: string | null;
+    /** True while the hold stands; false once the reset passed. */
+    active: boolean;
+    /** Every host that reported this identity. */
+    hosts: string[];
+  }[];
+}
+
+/** A drain record as `GET /fleet` carries it — only the fields the Fleet page reads. */
 export interface FleetDrain {
   id: string;
   name: string;
   lease_seconds?: number;
+  /** Capability names every seat of the record may use, e.g. `psql`. */
+  allows?: string[];
+  merge?: boolean;
   hosts?: FleetDrainHost[];
+  /**
+   * False: the live hosts were read and none declares `gh`. Absent on a server
+   * that predates the field — that is not "no capable merger".
+   */
+  capable_merger?: boolean;
+  /**
+   * Runs draining a scope of this record without a host row. `[]` is looked and
+   * none. Absent on an older server — not "no unjoined run".
+   */
+  unjoined?: FleetDrainUnjoined[];
+  /** Absent on a server that predates the measurement — not "nothing waited". */
+  reservation_waits?: FleetReservationWaits | null;
+  /** Absent on a server that predates the budget — not "no limit was hit" (GRPH-2633). */
+  github_rate_limits?: FleetGithubRateLimits | null;
 }
 
 export interface FleetOverview {

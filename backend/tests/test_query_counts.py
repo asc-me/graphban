@@ -40,8 +40,10 @@ FLEET_STATUS_MAX = 23
 FLEET_STATUS_REAL_MAX = 28
 #: 67 since GRPH-2152: `review_queue` reads the agents its rows name and the present ones in
 #: two bounded statements, where it used to build the whole Agent table in one. 68 since
-#: GRPH-2427 (`deadlocks`, one statement).
-FLEET_ROUTE_MAX = 68
+#: GRPH-2427 (`deadlocks`, one statement). 69 since GRPH-2579: `cluster_board` builds
+#: `prioritization.context`, which reads live `project_links` once so a linked-project
+#: dependency stays off the board until that work has landed.
+FLEET_ROUTE_MAX = 69
 ITEM_SELECTS_MAX = 8
 LINK_SELECTS_MAX = 2
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1243.json"
@@ -356,6 +358,12 @@ def test_get_api_fleet_statement_count_is_flat_in_agents(client, auth, db, seede
     # roster, seat, credential and review-queue reads are what this pins.
     sn, bn = _without_embedding(small), _without_embedding(big)
     assert sn == bn <= FLEET_ROUTE_MAX, (sn, bn, big.sql)
+    # The one statement GRPH-2579 added, on both sizes, so a per-agent read
+    # cannot hide inside the ceiling. The board asks which projects this one
+    # links to, once.
+    link_reads = [s for s in big.sql if "project_links" in s]
+    assert len(link_reads) == sum(1 for s in small.sql if "project_links" in s) == 1, (
+        link_reads, small.sql)
 
 
 def test_cluster_board_item_and_link_reads_are_flat_in_items(client, auth, db, seeded):
@@ -419,6 +427,10 @@ def _snapshot(client, auth, db, seeded):
     assert status.pop("drains") == []
     # GRPH-2427: dependency deadlocks, added after the snapshot; the fixture has none.
     assert status.pop("deadlocks") == []
+    # GRPH-2675: ids the offline sweep released on this call. The settle call above already
+    # released the silent holders, so this read is empty. A non-empty list is covered in
+    # test_fleet_presence.py.
+    assert status.pop("requeued") == []
     return _normalise({
         "measured": dsvc.measured(db, proj, window_days=10_000),
         "finished_by_model": {f"{v}/{m}": c for (v, m), c in sorted(
@@ -500,6 +512,9 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         assert got[part].pop("drains") == []
         # GRPH-2427: dependency deadlocks, added after this snapshot; the fixture has none.
         assert got[part].pop("deadlocks") == []
+        # GRPH-2675: ids the offline sweep released on this call. The settle call above
+        # already released the silent holders, so this read is empty.
+        assert got[part].pop("requeued") == []
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:

@@ -17,8 +17,9 @@ import { projectPath, settingsPath } from "@/lib/routes";
 import { FleetPageTabs } from "./FleetPageTabs";
 import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
 import { WAVE_ROLES } from "./wave";
+import { ReservationWaits } from "./reservationWaits";
 import { WatchersPanel } from "./WatchersPanel";
-import type { FleetAgent } from "@/lib/types";
+import type { FleetAgent, FleetDrain, FleetDrainHost } from "@/lib/types";
 import { formatCount } from "@/lib/format";
 
 /**
@@ -1008,6 +1009,7 @@ export function FleetView() {
 
         {tab === "wave" && (
           <>
+        <DrainRecords drains={data?.drains} loading={fleetLoading} failed={fleetFailed} />
         <Section
           title="Running drains"
           desc="Supervisor runs that are running now. Finished runs are on the Runs page."
@@ -1405,11 +1407,136 @@ export function FleetView() {
             </div>
           )}
         </Section>
+
+        <ReservationWaits drains={data?.drains} />
           </>
         )}
        </div>
       </div>
     </div>
+  );
+}
+
+function servesLabel(serves: FleetDrainHost["serves"]): string {
+  if (serves === "all") return "serves all";
+  if (Array.isArray(serves) && serves.length > 0) return `serves ${serves.join(", ")}`;
+  return "scopes not reported";
+}
+
+/** The active GitHub rate-limit holds this host reported (GRPH-2633). An expired hold is
+ *  history, not a wait; a reset that could not be read still holds. */
+function hostRateWaits(drain: FleetDrain, host: FleetDrainHost) {
+  const budget = drain.github_rate_limits;
+  if (!budget || budget.measured !== true) return [];
+  const name = host.host || host.agent_id;
+  return (budget.identities ?? []).filter((row) => row.active && row.hosts.includes(name));
+}
+
+function rateLimitLabel(limit: string): string {
+  return limit === "rest" ? "REST" : "GraphQL";
+}
+
+/** One drain record and the hosts serving it (GRPH-2600). Notices stay on the record. */
+function DrainRecords({ drains, loading, failed }: {
+  drains: FleetDrain[] | undefined;
+  loading: boolean;
+  failed: boolean;
+}) {
+  return (
+    <Section
+      title="Drain records"
+      desc="One record per repo. Hosts join and leave; the record stays. A host that stopped declaring stays listed as not live."
+    >
+      {loading ? (
+        <div className="text-small text-muted">Loading drain records…</div>
+      ) : failed ? (
+        <div className="text-small text-muted">Drain records could not be read.</div>
+      ) : drains === undefined ? (
+        <div className="text-small text-muted" data-testid="drain-records-unreported">
+          Drain records were not reported by this server.
+        </div>
+      ) : drains.length === 0 ? (
+        <div className="text-small text-muted" data-testid="drain-records-empty">No drain records.</div>
+      ) : (
+        <ul className="space-y-3" data-testid="drain-records">
+          {drains.map((drain) => (
+            <li key={drain.id} data-testid={`drain-record-${drain.name}`}
+                className="rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5">
+              <div className="font-medium text-fg">{drain.name}</div>
+              {drain.capable_merger === false && (
+                <div className="mt-1 text-small text-[color:var(--color-st-blocked)]"
+                     data-testid="drain-no-merger">
+                  No live host of {drain.name} declares gh.
+                </div>
+              )}
+              {/* GRPH-2633. An absent budget is "no host has reported", not "no limit was
+                  hit"; a measured one with nothing active says the wait is over. */}
+              {(!drain.github_rate_limits || drain.github_rate_limits.measured !== true) ? (
+                <div className="mt-1 text-small text-muted" data-testid="drain-rate-unreported">
+                  GitHub rate limits have not been reported for this record.
+                </div>
+              ) : (drain.github_rate_limits.identities ?? []).every((row) => !row.active) ? (
+                <div className="mt-1 text-small text-muted" data-testid="drain-rate-clear">
+                  Measured. No GitHub rate limit holds this record.
+                </div>
+              ) : null}
+              {(drain.hosts ?? []).length === 0 ? (
+                <div className="mt-1 text-small text-muted">No host has declared on this record.</div>
+              ) : (
+                <ul className="mt-2 space-y-2">
+                  {(drain.hosts ?? []).map((host) => {
+                    const missing = host.live && Array.isArray(host.missing) && host.missing.length > 0
+                      ? host.missing : null;
+                    return (
+                      <li key={`${host.agent_id}-${host.host_id ?? host.host}`}
+                          data-testid={`drain-host-${host.host || host.agent_id}`}
+                          className="text-small">
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                          <span className="font-mono text-fg">{host.host || host.agent_id}</span>
+                          <span className="text-faint">{servesLabel(host.serves)}</span>
+                          {!host.live && <span className="text-muted">not declaring</span>}
+                          {host.holds_merger && <span className="text-muted">holds the merger lease</span>}
+                        </div>
+                        <div className="font-mono text-[10.5px] text-faint">
+                          {host.capabilities_known === false
+                            ? "capabilities not declared"
+                            : `capabilities ${(host.capabilities ?? []).join(", ") || "none"}`}
+                          {" · "}
+                          {host.seats} seat{host.seats === 1 ? "" : "s"}
+                          {(host.leases ?? []).length > 0 && ` · leases ${(host.leases ?? []).join(", ")}`}
+                          {host.seen_at && ` · declared ${host.seen_at}`}
+                        </div>
+                        {missing && (
+                          <div className="text-small text-[color:var(--color-st-blocked)]"
+                               data-testid="drain-host-missing">
+                            {host.host || host.agent_id} is missing {missing.join(", ")}
+                          </div>
+                        )}
+                        {hostRateWaits(drain, host).map((row) => (
+                          <div key={row.identity}
+                               className="text-small text-[color:var(--color-st-blocked)]"
+                               data-testid="drain-host-rate-limit">
+                            waiting on GitHub's {rateLimitLabel(row.limit)} limit for {row.identity}
+                            {" "}until {row.reset_at ?? "the reset could not be read"}
+                          </div>
+                        ))}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {(drain.unjoined ?? []).map((row) => (
+                <div key={`${row.agent_id}-${row.scope}`}
+                     data-testid="drain-unjoined"
+                     className="mt-2 text-small text-[color:var(--color-st-blocked)]">
+                  {row.host || row.agent_id} (gbfleet {row.version || "unknown"}) is draining {row.scope} and has not joined this record.
+                </div>
+              ))}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Section>
   );
 }
 

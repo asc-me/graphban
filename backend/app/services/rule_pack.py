@@ -51,7 +51,7 @@ from app.version import __version__
 
 #: The primitive API this server provides. Bump the minor for additive changes, the major for
 #: a removed primitive or a new required param; the pinned fixtures then fail the PR (below).
-PRIMITIVE_API = "1.12.0"
+PRIMITIVE_API = "1.14.0"
 
 #: Raw Ed25519 public keys (hex) whose signatures are trusted. The graphban-rules signing job
 #: holds the matching private key; it never enters this repo. An empty tuple would refuse every pack.
@@ -181,6 +181,15 @@ register_primitive(Primitive(
     "generated_files", "checked",
     Enforcer("supervisor", "gbfleet until"),
     {"paths": Param("list", comparator="superset_loosens")}, stage="Build", on_direction="loosen"))
+# GRPH-2610. `checked`: clustering drops these paths when it groups items, and the supervisor
+# runs `generator` while merging or rebasing a branch onto its base. The server refuses nothing.
+# A longer `paths` list lets more files build in parallel, so it loosens.
+register_primitive(Primitive(
+    "shared_files", "checked",
+    Enforcer("graphban_source", "app/services/collision.py"),
+    {"paths": Param("list", comparator="superset_loosens"),
+     "generator": Param("str")},
+    stage="Plan", on_direction="loosen"))
 # GRPH-1496. `checked`: the delegation brief reads one glob list per path class for its lane
 # and task class and names the glob that matched; the server refuses nothing on it.
 register_primitive(Primitive(
@@ -213,6 +222,15 @@ register_primitive(Primitive(
     "evidence_attached", "checked",
     Enforcer("graphban_source", "app/services/items.py"),
     {"kinds": Param("str")}, stage="Review"))
+# GRPH-2580. `enforced`: an adopted link rule narrows what a live link allows.
+# A smaller `allow` tightens. `to_project_id` has no comparator, so retargeting
+# is not a proposal. `on_direction` stays tighten: proposing the rule on is a tighten.
+register_primitive(Primitive(
+    "link_reach", "enforced",
+    Enforcer("graphban_source", "app/security/authz.py"),
+    {"allow": Param("list", required=True, comparator="superset_loosens"),
+     "to_project_id": Param("str", required=True)},
+    stage="Plan"))
 
 
 def contract() -> dict:

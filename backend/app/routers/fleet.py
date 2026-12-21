@@ -8,6 +8,7 @@ Session-authenticated, unlike the MCP surface beside it. The caller here is a hu
 how to spend a fleet, not an agent working inside one.
 """
 from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -19,6 +20,7 @@ from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
 from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
+from app.schemas import ReservationDiff
 from app.services import events as events_svc
 from app.services import fleet as fleet_svc
 from app.services import fleet_matrix
@@ -510,7 +512,9 @@ class ClusterLeaseIn(BaseModel):
 
     `items` is the whole cluster: granted whole or refused whole. `takeover` takes items whose
     holder's lease lapsed with a branch, after the caller checked that branch did not move;
-    `hold` (with `reason`) holds them for a person because it did; `release` gives them back."""
+    `hold` (with `reason`) holds them for a person because it did, and `branch` names the moved
+    branch so only the items whose lease names it are held (GRPH-2677); `release` gives them
+    back."""
 
     project_id: str | None = None
     agent_id: str
@@ -521,6 +525,10 @@ class ClusterLeaseIn(BaseModel):
     release: bool = False
     hold: bool = False
     reason: str = ""
+    branch: str = ""
+    #: GRPH-2594. Public scope keys this ask may seat. Empty seats whatever the host
+    #: declared; together with a declaration, the limit is the intersection.
+    scopes: list[str] = []
 
 
 @router.post("/cluster-lease")
@@ -544,11 +552,13 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
         if body.hold:
             return drains_svc.hold_lapsed(db, project_id=pid, agent_id=agent,
                                           drain_ref=body.drain, items=body.items,
-                                          reason=body.reason, allowed_project_ids=allowed)
+                                          reason=body.reason, branch=body.branch,
+                                          allowed_project_ids=allowed)
         return drains_svc.cluster_lease(db, project_id=pid, agent_id=agent,
                                         drain_ref=body.drain, items=body.items,
                                         host=body.host, takeover=body.takeover,
-                                        release=body.release, allowed_project_ids=allowed)
+                                        release=body.release, allowed_project_ids=allowed,
+                                        scopes=body.scopes)
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:
@@ -558,16 +568,45 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
 class DrainHostIn(BaseModel):
     """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
     leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
-    agent on the drain is given back."""
+    agent on the drain is given back. `host_id` (GRPH-2596) is the id the host saved;
+    absent means an older client, which is still one row per hostname.
+
+    `capabilities` is what this cycle measured (adapter names plus `gh` and/or `push`).
+    Omit it and the stored list is left as it was. `renew_leases` false writes the host
+    row without touching cluster leases. `update_offer` false leaves capacity, adapters
+    and seats as stored. `scopes` (GRPH-2594) is replaced every cycle; empty or omitted
+    seats the whole record. `reservation_waits` (GRPH-2612) is omitted when this post
+    did not measure, so a stamp does not wipe a summary already stored. Name `drain`,
+    or `scope` when this key cannot name the drain.
+    """
 
     project_id: str | None = None
     agent_id: str
-    drain: str
+    drain: str = ""
+    scope: str = ""
     host: str
+    host_id: str | None = None
+    # The secret the last accepted declaration of host_id returned. A restart sends it
+    # so the saved id is kept while the old row is still live. Absent: no proof.
+    host_proof: str | None = None
     capacity: int | None = None
     adapters: list[str] = []
     seats: int = 0
     keep: list[dict] = []
+    #: GRPH-2594. Public scope keys this host may seat. Empty or omitted seats the
+    #: whole record, and replaces whatever the previous cycle stored.
+    scopes: list[str] = []
+    # GRPH-2612. Not typed as `dict`: a bad shape must not 422 the host post. The
+    # service skips it, renews the leases, and says the waits were left as they were.
+    reservation_waits: Any = None
+    # GRPH-2633. The last GitHub rate-limit event per identity this host saw. Omitted
+    # when this post did not measure, so a stamp does not wipe a budget already stored.
+    # Not typed as `dict`: a bad shape must not 422 the host post.
+    github_rate_limits: Any = None
+    #: None: the field was omitted. [] is a declaration that measured none.
+    capabilities: list[str] | None = None
+    renew_leases: bool = True
+    update_offer: bool = True
 
 
 @router.post("/drain-host")
@@ -582,13 +621,86 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     except fleet_svc.NotYourAgent as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
-        return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
-                                       host=body.host, capacity=body.capacity,
-                                       adapters=body.adapters, seats=body.seats, keep=body.keep)
+        return drains_svc.declare_host(
+            db, project_id=pid, agent_id=agent, drain_ref=body.drain or "",
+            scope_ref=body.scope or "", host=body.host, host_id=body.host_id,
+            host_proof=body.host_proof, capacity=body.capacity,
+            adapters=body.adapters, seats=body.seats, keep=body.keep,
+            scopes=body.scopes, reservation_waits=body.reservation_waits,
+            github_rate_limits=body.github_rate_limits,
+            capabilities=body.capabilities, renew_leases=body.renew_leases,
+            update_offer=body.update_offer,
+            allowed_project_ids=authz.key_writable_ids(db, key))
     except drains_svc.DrainRefused as exc:
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+class DrainCycleIn(BaseModel):
+    """One finished cycle on a host of a drain (GRPH-2627).
+
+    `stalled` is required: omitting it is not a clean cycle. `channel` is `beta`,
+    `stable`, or empty when the box has not been set. Versions are the exact strings
+    that cycle ran."""
+
+    project_id: str | None = None
+    agent_id: str
+    drain: str
+    host: str
+    host_id: str | None = None
+    fleet_version: str = ""
+    box_version: str = ""
+    cli_version: str = ""
+    stalled: bool
+    channel: str = ""
+
+
+@router.post("/drain-cycle")
+def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
+                     key: ApiKey = Depends(get_agent_key)):
+    """Record a finished cycle: the versions it ran, and whether it stalled."""
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.record_cycle(
+            db, project_id=pid, drain_ref=body.drain, host=body.host, host_id=body.host_id,
+            fleet_version=body.fleet_version, box_version=body.box_version,
+            cli_version=body.cli_version, stalled=body.stalled, channel=body.channel)
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/drain-cycles")
+def get_drain_cycles(project_id: str | None = None, db: Session = Depends(get_db),
+                     who=Depends(get_user_or_agent_key)):
+    """Finished cycles on this project's drains. `governed` is true because this looked.
+
+    An empty list means nothing has been recorded. That is not a clean cycle.
+
+    Same credential split as the other fleet watcher reads (`GET /watchers/paused`):
+    a person names `project_id` and needs read on it; a key reads a project it can
+    write, defaulting to its own. Either refusal is 404, the same answer as a
+    project that does not exist. API-key-only answered 401 to a session, which the
+    cross-org read sweep treats as a leak.
+    """
+    from app.services import drains as drains_svc
+
+    if isinstance(who, ApiKey):
+        pid = _watcher_project(db, who, project_id)
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, who.id, project_id)
+        pid = project_id
+    return drains_svc.list_cycles(db, pid)
 
 
 # ---- GRPH-1003: the tier map -----------------------------------------------------------------
@@ -722,6 +834,9 @@ class AttemptIn(BaseModel):
     #: GRPH-2447: on the EXIT shape, the adapter's own "context is full" signal. The rework
     #: after a true one starts fresh.
     context_full: bool | None = None
+    #: GRPH-2662. What the vendor's usage record says ran. Beside the declared model,
+    #: which this post does not set. Absent is not the request.
+    served_model: str | None = Field(default=None, max_length=64)
 
 
 @router.post("/attempts")
@@ -764,6 +879,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
             "context_full": body.context_full,
+            "served_model": (body.served_model or "").strip() or None,
         })
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
@@ -818,6 +934,8 @@ class ObservationIn(BaseModel):
     #: `kind="rule_would_have"` (GRPH-1778): the observing rule and the outcome it would have had.
     rule_id: str | None = None
     outcome: str | None = None
+    #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
+    diff: ReservationDiff | None = None
 
 
 @router.post("/observations")
@@ -837,6 +955,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             base=body.base, url=body.url, commit=body.commit, reason=body.reason,
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
+            diff=body.diff.model_dump() if body.diff is not None else None,
         )
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -883,13 +1002,18 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 
     if body.outcome == CAP_OUTCOME:
         return _post_cap_notice(body, db, key)
+    if body.outcome == CAPABILITY_OUTCOME:
+        return _post_capability_notice(body, db, key)
+    if body.outcome == RATE_LIMIT_OUTCOME:
+        return _post_rate_limit_notice(body, db, key)
     if body.outcome == REFUSED_OUTCOME:
         return _post_refused_notice(body, db, key)
     if body.outcome in WATCHER_OUTCOMES:
         return _post_watcher_notice(body, db, key)
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
         raise HTTPException(422, "outcome is one of " + ", ".join(
-            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
+            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, CAPABILITY_OUTCOME,
+             RATE_LIMIT_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -917,6 +1041,14 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 #: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no
 #: Response Needed — hitting the cap is the limit working, not a fault.
 CAP_OUTCOME = "cap"
+
+#: A record waiting on a capability no live host declares (GRPH-2599). One notice
+#: on the drain, not a status change on the items. `condition` is the capability.
+CAPABILITY_OUTCOME = "capability"
+
+#: A drain held by a GitHub rate limit (GRPH-2633). One notice on the drain, raised the
+#: first time a run is held and cleared when the reset passes. `text` is the wait sentence.
+RATE_LIMIT_OUTCOME = "rate_limit"
 
 
 #: A watcher's start/idle/stuck notices (GRPH-2292, P115 D3), posted as `outcome`.
@@ -1036,6 +1168,49 @@ def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:
     if pid not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such project")
     return pid
+
+
+def _post_capability_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    """One notice on the drain naming the missing capability and who is waiting.
+
+    Empty `open_items` clears it. The items' statuses are not written.
+    """
+    from app.services import alerts as alerts_svc
+
+    drain = (body.drain or "").strip()
+    capability = (body.condition or "").strip()
+    if not drain or not capability:
+        raise HTTPException(422, "a capability notice names the drain and the capability")
+    pid = _watcher_project(db, key, body.project_id)
+    items = []
+    for row in body.open_items:
+        if row.item.strip() and row.item.strip() not in items:
+            items.append(row.item.strip())
+    out = alerts_svc.post_capability_notice(
+        db, pid, drain=drain, capability=capability, open_items=items)
+    text = out["text"] or (
+        f"drain {drain} no longer waits on {capability}" if not items else "")
+    return {"outcome": CAPABILITY_OUTCOME, "drain": drain, "capability": capability,
+            "items": items, "alerts": len(out["alerts"]), "cleared": out["cleared"],
+            "posted": out["posted"], "text": text}
+
+
+def _post_rate_limit_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    """One notice on the drain naming the GitHub rate-limit wait (GRPH-2633).
+
+    `text` is the sentence the drain composes from its active holds. Empty `text`
+    clears it — the reset passed. The items' statuses are not written.
+    """
+    from app.services import alerts as alerts_svc
+
+    drain = (body.drain or "").strip()
+    if not drain:
+        raise HTTPException(422, "a rate-limit notice names the drain")
+    pid = _watcher_project(db, key, body.project_id)
+    out = alerts_svc.post_rate_limit_notice(db, pid, drain=drain, text=body.text)
+    return {"outcome": RATE_LIMIT_OUTCOME, "drain": drain,
+            "alerts": len(out["alerts"]), "cleared": out["cleared"],
+            "posted": out["posted"], "text": out["text"]}
 
 
 def _post_cap_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:

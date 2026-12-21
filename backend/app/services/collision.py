@@ -66,12 +66,42 @@ def predict_touch_areas(db: Session, item: Item, project_id: str | None,
     return sorted(areas)
 
 
+def _symbol_index(db: Session, project_id: str | None, items: list[Item]) -> dict | None:
+    """The symbol index, only when an item already names a `file::name`.
+
+    Loading it on every cluster read added two selects to GET /api/fleet for a
+    board whose touchpoints are files, and that route's statement ceiling is
+    the count with no symbol work in it (GRPH-2609). `touch_areas` still loads
+    the index when a predicted area is a symbol; the session cache keeps that
+    to one read.
+    """
+    if not project_id:
+        return None
+    if not any("::" in (a or "") for it in items for a in (it.touchpoints or [])):
+        return None
+    return code_graph.symbol_index(db, project_id)
+
+
 def touch_areas(db: Session, item: Item, project_id: str | None,
-                pool: list[Item] | None = None) -> tuple[list[str], str]:
-    """(areas, source): the item's own touchpoints when set (`actual`), else `predicted`."""
+                pool: list[Item] | None = None,
+                index: dict | None = None) -> tuple[list[str], str]:
+    """(areas, source): the item's own touchpoints when set (`actual`), else `predicted`.
+
+    A `path::name` the code map cannot place is rewritten to `path` here, once, so every
+    caller of the partition shares one reading (GRPH-2609). An unknown symbol must reserve
+    the whole file; leaving the string as a symbol would let it miss the file and every
+    other symbol in it. `index` is `code_graph.symbol_index` for the project — pass one
+    when clustering many items so the graph is read once.
+    """
     if item.touchpoints:
-        return list(item.touchpoints), "actual"
-    return predict_touch_areas(db, item, project_id, pool=pool), "predicted"
+        areas, source = list(item.touchpoints), "actual"
+    else:
+        areas, source = predict_touch_areas(db, item, project_id, pool=pool), "predicted"
+    if any("::" in (a or "") for a in areas):
+        if index is None and project_id:
+            index = code_graph.symbol_index(db, project_id)
+        areas = code_graph.resolve_symbol_areas(areas, index)
+    return areas, source
 
 
 def _reasons(a: list[str], b: list[str]) -> list[dict]:
@@ -105,7 +135,8 @@ def collision_clusters(db: Session, items: list[Item], project_id: str | None) -
     from app.services import fleet as fleet_svc
     areas, predicted = _areas_for(db, items, project_id)
     return _partition([it.id for it in items], areas, predicted,
-                      fleet_svc.project_hard_areas(db, project_id))
+                      fleet_svc.project_hard_areas(db, project_id),
+                      _shared_patterns(db, project_id))
 
 
 def serialisation_preview(db: Session, project_id: str | None, prefixes: list[str]) -> dict:
@@ -119,7 +150,8 @@ def serialisation_preview(db: Session, project_id: str | None, prefixes: list[st
     hards = fleet_svc._hard_paths(prefixes)
     pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
     by_id = {it.id: it for it in pool}
-    areas = {it.id: touch_areas(db, it, project_id, pool)[0] for it in pool}
+    index = _symbol_index(db, project_id, pool)
+    areas = {it.id: touch_areas(db, it, project_id, pool, index=index)[0] for it in pool}
     hit: dict[str, set[str]] = {}
     # GRPH-1742: pairwise over the pool, not only inside colliding clusters — two different
     # files under one candidate prefix never share a cluster by `areas_collide` alone.
@@ -146,8 +178,9 @@ def _areas_for(db: Session, items: list[Item],
     predicted: dict[str, bool] = {}
     pool = (clustering.load_pool(db, project_id)
             if any(not it.touchpoints for it in items) else None)
+    index = _symbol_index(db, project_id, items)
     for it in items:
-        a, src = touch_areas(db, it, project_id, pool)
+        a, src = touch_areas(db, it, project_id, pool, index=index)
         areas[it.id] = a
         predicted[it.id] = src == "predicted"
     return areas, predicted
@@ -165,7 +198,10 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
 
     - two glob-free touchpoints relate only when equal (after `strip`), or when they share a
       parent directory and are not both named files — no other branch of `why_match` can fire
-      without a `*` or `?`;
+      without a `*` or `?`. A symbol `file::name` is also indexed under `file` (GRPH-2609):
+      the whole file covers its symbols, and two symbols of one file have to be *compared*
+      so `why_match` can say they do not relate. Indexing the file under `plain` would make
+      them directory-neighbours; the exact map is the only place the file key is added;
     - an area set holding any glob is compared with every other set, as before;
     - with `hards`, two sets that each have an area under one exclusive prefix
       (`fleet.shared_exclusive_prefixes`) are candidates.
@@ -203,6 +239,15 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
         sig[k] = (plain, dirs, prefixes)
         for x in plain:
             exact.setdefault(x, set()).add(k)
+            folded = x.casefold()
+            if folded != x:
+                exact.setdefault(folded, set()).add(k)
+            # The file key, not a second plain entry: a whole-file holder and a symbol
+            # holder must be candidates of each other, and two symbols of one file must
+            # be candidates so the pair test can refuse them (GRPH-2609).
+            ref = clustering._symbol_parts(x)
+            if ref:
+                exact.setdefault(ref[0].casefold(), set()).add(k)
         for d, is_file in dirs:
             (files_in if is_file else others_in).setdefault(d, set()).add(k)
         for h in prefixes:
@@ -221,6 +266,10 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
         near: set = set(wild)
         for x in plain:
             near |= exact.get(x, set())
+            near |= exact.get(x.casefold(), set())
+            ref = clustering._symbol_parts(x)
+            if ref:
+                near |= exact.get(ref[0].casefold(), set())
         for d, is_file in dirs:
             near |= others_in.get(d, set())
             if not is_file:
@@ -239,9 +288,24 @@ def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
     return candidates
 
 
+def _comparable(areas: list[str], shared: tuple[str, ...] | list[str]) -> list[str]:
+    """Areas the partition may chain on. Shared files stay on the item; they do not relate
+    two items (GRPH-2610). An empty shared list leaves the areas unchanged."""
+    if not shared:
+        return list(areas or [])
+    from app.services.rules import matches_shared
+    return [a for a in (areas or []) if not matches_shared(a, shared)]
+
+
+def _shared_patterns(db: Session, project_id: str | None) -> tuple[str, ...]:
+    from app.services import rule_toggles
+    return rule_toggles.shared_file_patterns(db, project_id)
+
+
 def _partition(ids: list[str], areas: dict[str, list[str]],
                predicted: dict[str, bool],
-               hards: tuple[str, ...] | list[str] | None = None) -> list[dict]:
+               hards: tuple[str, ...] | list[str] | None = None,
+               shared: tuple[str, ...] | list[str] = ()) -> list[dict]:
     """The union-find behind `collision_clusters`, over areas already computed.
 
     Separate so a cluster split by a review hold (GRPH-951) is re-partitioned by the same rule
@@ -271,18 +335,22 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
     # a few hundred touchpoint sets between them; at 1,200 open items the per-pair form was
     # ~640k `why_match` calls and most of the Fleet and Triage reads' time.
     from app.services import fleet as fleet_svc
-    keys = {i: tuple(areas[i] or ()) for i in ids}
+    # GRPH-2610: compare without shared files. The cluster's `areas` below stays the full
+    # declared list, so a doc still gates the PR and still shows on the cluster.
+    compare = {i: _comparable(areas[i], shared) for i in ids}
+    keys = {i: tuple(compare[i] or ()) for i in ids}
     memo: dict[tuple[tuple[str, ...], tuple[str, ...]], list[dict]] = {}
 
     def pair_reasons(a: str, b: str) -> list[dict]:
         k = (keys[a], keys[b])
         hit = memo.get(k)
         if hit is None:
-            hit = _reasons(areas[a], areas[b])
+            hit = _reasons(compare[a], compare[b])
             if not hit and hards is not None:
                 # GRPH-1742: distinct files under one exclusive prefix still collide.
                 hit = [{"a": p, "b": p, "rule": "exclusive-area"}
-                       for p in fleet_svc.shared_exclusive_prefixes(areas[a], areas[b], hards)]
+                       for p in fleet_svc.shared_exclusive_prefixes(
+                           compare[a], compare[b], hards)]
             memo[k] = hit
         return [dict(r) for r in hit]
 
@@ -328,7 +396,8 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
 def clusters_for_project(db: Session, project_id: str | None, status: str | None = None,
                          lease_seconds: int = items_svc.DEFAULT_LEASE_SECONDS,
                          prd_id: str | None = None,
-                         line_id: str | None = None) -> list[dict]:
+                         line_id: str | None = None,
+                         repo: str | None = None) -> list[dict]:
     """Collision clusters over a project's work pool. Defaults to everything an agent could
     actually take right now — which is NOT the same as the unstarted pool.
 
@@ -369,6 +438,11 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     if line_id:
         # GRPH-1685. The same filter on the same side of the partition, for the same reason.
         pool = [it for it in pool if (it.line_id or "") == line_id]
+    if repo:
+        # GRPH-2690 (P127 "Several repositories per project"). A drain runs in ONE checkout,
+        # so it takes only the items that build in that repository (`items.builds_in`). On the
+        # pool, before the partition, for the reason the PRD filter above gives.
+        pool = [it for it in pool if items_svc.builds_in(db, it, repo)]
     # GRPH-885: filter out items with unmet dependencies. A cluster that includes a blocked
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from
@@ -378,10 +452,11 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc
     hards = fleet_svc.project_hard_areas(db, project_id)
-    clusters = _partition([it.id for it in pool], areas, predicted, hards)
+    shared = _shared_patterns(db, project_id)
+    clusters = _partition([it.id for it in pool], areas, predicted, hards, shared)
     # Review holds BEFORE reservations: splitting a cluster changes its areas, and a
     # reservation check run on the unsplit cluster would hold the freed siblings anyway.
-    clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards)
+    clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards, shared)
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
     by_id = {it.id: it for it in pool}
     clusters = _with_drain_order(clusters, by_id, ctx)
@@ -460,7 +535,8 @@ def _scoped_order(clusters: list[dict], by_id: dict[str, Item], ctx,
 def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                          areas: dict[str, list[str]] | None = None,
                          predicted: dict[str, bool] | None = None,
-                         hards: tuple[str, ...] | list[str] | None = None) -> list[dict]:
+                         hards: tuple[str, ...] | list[str] | None = None,
+                         shared: tuple[str, ...] | list[str] = ()) -> list[dict]:
     """A member in `review` occupies ITS OWN areas after its reservation is gone (GRPH-886,
     GRPH-951).
 
@@ -496,9 +572,12 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
         # A review member with no areas names nothing to hold by, so it holds all of them.
         stuck = [i for i in siblings
                  if not held_areas or not areas.get(i)
-                 or fleet_svc.areas_collide(areas.get(i, []), held_areas)
+                 or fleet_svc.areas_collide(
+                     _comparable(areas.get(i, []), shared),
+                     _comparable(held_areas, shared))
                  or (hards is not None and fleet_svc.shared_exclusive_prefixes(
-                     areas.get(i, []), held_areas, hards))]
+                     _comparable(areas.get(i, []), shared),
+                     _comparable(held_areas, shared), hards))]
         free = [i for i in siblings if i not in stuck]
 
         occupied = dict(cluster)
@@ -527,9 +606,12 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                 "holds": mine,
                 "held": sorted(by_id[i].key for i in stuck
                                if not mine or not areas.get(i)
-                               or fleet_svc.areas_collide(areas.get(i, []), mine)
+                               or fleet_svc.areas_collide(
+                                   _comparable(areas.get(i, []), shared),
+                                   _comparable(mine, shared))
                                or (hards is not None and fleet_svc.shared_exclusive_prefixes(
-                                   areas.get(i, []), mine, hards))),
+                                   _comparable(areas.get(i, []), shared),
+                                   _comparable(mine, shared), hards))),
                 "rule": (f"{key} is in review and holds {', '.join(mine)}" if mine else
                          f"{key} is in review and declares no areas, so it holds its cluster"),
                 "live_holder": hold["holder"],
@@ -539,7 +621,7 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
         occupied["held_because"] = held_because
         out.append(occupied)
         if free:
-            out.extend(_partition(free, areas, predicted, hards))
+            out.extend(_partition(free, areas, predicted, hards, shared))
     out.sort(key=lambda c: (-len(c["items"]), c["items"][0]))
     return out
 
@@ -569,6 +651,7 @@ def _with_reservations(db: Session, clusters: list[dict], project_id: str | None
     if not taken:
         return clusters
     hards = fleet_svc.project_hard_areas(db, project_id)
+    shared = _shared_patterns(db, project_id)
     for cluster in clusters:
         areas = list(cluster.get("areas") or [])
         holders, soonest = set(), None
@@ -579,7 +662,8 @@ def _with_reservations(db: Session, clusters: list[dict], project_id: str | None
             if not overlap:
                 # A SOFT overlap (GRPH-1389): claimable, but said, so a drain can report that
                 # it spawned alongside another lease instead of looking like it never saw it.
-                soft = fleet_svc.areas_collide(areas, [row.area])
+                soft = fleet_svc.areas_collide(
+                    _comparable(areas, shared), _comparable([row.area], shared))
                 if soft and len(sharing) < 3:
                     sharing.append({"area": soft[0], "reserved": row.area, "by": row.agent_id})
                 continue
@@ -767,7 +851,8 @@ def open_clusters(db: Session, project_id: str | None) -> list[dict]:
     from app.services import fleet as fleet_svc
     areas, predicted = _areas_for(db, pool, project_id)
     return _partition([it.id for it in pool], areas, predicted,
-                      fleet_svc.project_hard_areas(db, project_id))
+                      fleet_svc.project_hard_areas(db, project_id),
+                      _shared_patterns(db, project_id))
 
 
 def _live(db: Session, project_id: str | None, *, clusters: list[dict] | None = None):

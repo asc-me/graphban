@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -99,6 +100,23 @@ def tools(tmp_path, monkeypatch):
     return bindir
 
 
+@pytest.fixture(autouse=True)
+def isolated_graphban_home(tmp_path, monkeypatch):
+    """Keep `server_config` off this machine's `~/.graphban`.
+
+    A box that has run `gban setup` has a real URL in `gban.json` and a `gb_sk_`
+    key in `supervisor.json`. `publish` classifies features with that key, and the
+    suite's resolver refuses the live host (`ResolverRefused`). CI has no such
+    home, so the same tests stay green there. Tests that mean to read a stored
+    key set `GRAPHBAN_HOME` themselves.
+    """
+    home = tmp_path / "graphban-home"
+    home.mkdir()
+    monkeypatch.setenv("GRAPHBAN_HOME", str(home))
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
                           text=True).stdout.strip()
@@ -141,7 +159,9 @@ class FakeGH:
             return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
         if args[:2] == ["release", "create"]:
             self.releases[args[2]] = {
-                "tagName": args[2], "isDraft": False, "isPrerelease": False,
+                "tagName": args[2],
+                "isDraft": "--draft" in args or "--draft=true" in args,
+                "isPrerelease": "--prerelease" in args and "--prerelease=false" not in args,
                 "assets": [{"name": pathlib.Path(args[3]).name}]}
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["release", "upload"] and args[2] in self.releases:
@@ -198,8 +218,9 @@ def test_this_repo_ships_the_rule_on():
     """GRPH-1119 turned the checked-in file on. Absent file is still the code default, off."""
     data = json.loads((REPO / rel.RULES_FILE).read_text(encoding="utf-8"))
     assert data == {RULE: True, rel.RULE_ITEMS_DONE: True, rel.RULE_TAG_FREE: True,
-                    rel.RULE_LOCK: True}
+                    rel.RULE_LOCK: True, rel.RULE_BETA_SOAK: 24, rel.RULE_PATCH_SOAK: 2}
     assert rel.RULE_DEFAULTS[RULE] is False
+    assert rel.RULE_HOUR_DEFAULTS == {rel.RULE_BETA_SOAK: 24, rel.RULE_PATCH_SOAK: 2}
 
 
 @pytest.mark.parametrize("text, why", [
@@ -424,30 +445,390 @@ def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monke
     assert "could not classify features — no Graphban URL" in out.err
 
 
-def test_server_kinds_reads_item_kind_and_treats_404_as_no_kind(monkeypatch):
+def _mcp_ok(item: str, **fields) -> dict:
+    payload = {"id": item, "status": "done", "tags": [], "kind": "", **fields}
+    return {"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+        "isError": False,
+    }}
+
+
+def _mcp_missing(item: str) -> dict:
+    text = f"not_found: item not found: {item}"
+    return {"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {"error": {"code": "not_found", "message": text}},
+        "isError": True,
+    }}
+
+
+class _Seen(list):
+    """Call log that still compares equal to a list of (url, tool)."""
+
+    def __init__(self):
+        super().__init__()
+        self.arguments: list[dict] = []
+        self.timeouts: list[float] = []
+
+
+def _install_ledger(monkeypatch, answers: dict, *, page_cap: int | None = None,
+                    full_times_out: bool = False):
+    """A server that 401s `GET /api/items/{id}` and answers MCP `search_items`.
+
+    `answers` maps an item id to a `get_item_details`-shaped envelope, or to the int 401
+    when the key is refused on the MCP route too. A `not_found` envelope is an item the
+    ledger does not have: it is left off the page. Lean calls (no `fields=full`) return
+    id/title/status and name that projection, and `tags` filters the catalog first — the
+    live handler does both before it slices. `fields=full` returns the stored row. With
+    `full_times_out`, that call raises TimeoutError, which is what the live server does
+    inside the 10s items-done budget. `page_cap` shortens a page the caller asked to be
+    larger, so a reader that stops after one page misses a later id. A `get_item_details`
+    call is still answered per id. Returns the list of (url, tool-or-method) the rule called.
+    """
     import io
     import urllib.error
 
-    seen: list[tuple[str, str]] = []
+    seen = _Seen()
+    catalog: list[dict] = []
+    refused = False
+    for answer in answers.values():
+        if answer == 401:
+            refused = True
+            continue
+        result = answer.get("result") or {}
+        if result.get("isError"):
+            continue
+        catalog.append(json.loads(result["content"][0]["text"]))
 
     def fake_open(req, timeout=0):
-        seen.append((req.full_url, req.get_header("X-api-key")))
-        if req.full_url.endswith("GRPH-9"):
-            raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, io.BytesIO(b""))
-        return io.BytesIO(json.dumps({"id": "GRPH-1", "kind": "feature"}).encode())
+        if "/api/items/" in req.full_url:
+            seen.append((req.full_url, "GET"))
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "no", {},
+                io.BytesIO(b'{"detail":"missing bearer token"}'))
+        body = json.loads(req.data)
+        tool = body["params"]["name"]
+        arguments = body["params"].get("arguments") or {}
+        seen.append((req.full_url, tool))
+        seen.arguments.append(arguments)
+        seen.timeouts.append(timeout)
+        assert req.get_header("X-api-key")
+        if refused:
+            raise urllib.error.HTTPError(req.full_url, 401, "no", {},
+                                          io.BytesIO(b'{"detail":"invalid api key"}'))
+        if tool == "get_item_details":
+            item = arguments["id"]
+            return io.BytesIO(json.dumps(answers[item]).encode())
+        if arguments.get("fields") == "full" and full_times_out:
+            raise TimeoutError("timed out")
+        pool = catalog
+        want = {str(tag).lower() for tag in (arguments.get("tags") or [])}
+        if want:
+            pool = [row for row in pool
+                    if want & {str(tag).lower() for tag in (row.get("tags") or [])}]
+        limit = int(arguments.get("limit") or 25)
+        if page_cap:
+            limit = min(limit, page_cap)
+        offset = int(arguments.get("offset") or 0)
+        chunk = pool[offset:offset + limit]
+        if arguments.get("fields") == "full":
+            rows = chunk
+            projection = None
+        else:
+            rows = [{"id": row.get("id"), "title": row.get("title") or row.get("id"),
+                     "status": row.get("status")} for row in chunk]
+            projection = ["id", "title", "status"]
+        page = {"results": rows, "total": len(pool), "limit": limit,
+                "offset": offset, "has_more": offset + limit < len(pool)}
+        if projection is not None:
+            page["fields"] = projection
+        envelope = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(envelope).encode())
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    return seen
+
+
+def test_server_kinds_reads_item_kind_over_mcp_and_treats_not_found_as_no_kind(monkeypatch):
+    seen = _install_ledger(monkeypatch, {
+        "GRPH-1": _mcp_ok("GRPH-1", kind="feature"),
+        "GRPH-9": _mcp_missing("GRPH-9"),
+    })
     got = rel.server_kinds(["GRPH-1", "GRPH-9"], config=lambda: ("http://box:8080/api", "k"))
     assert got == {"GRPH-1": "feature", "GRPH-9": ""}
-    assert seen == [("http://box:8080/api/items/GRPH-1", "k"),
-                    ("http://box:8080/api/items/GRPH-9", "k")]
+    assert seen == [("http://box:8080/api/mcp", "search_items")]
+    assert seen.arguments[0]["fields"] == "full"
+    assert seen.arguments[0]["limit"] == rel._LEDGER_LIMIT
+    assert seen.timeouts[0] >= rel._FULL_READ_TIMEOUT
+
+    import io
+    import urllib.error
 
     def refused(req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 401, "no", {}, io.BytesIO(b""))
 
     monkeypatch.setattr(rel.urllib.request, "urlopen", refused)
-    with pytest.raises(rel.KindsUnreadable, match="401"):
+    with pytest.raises(rel.KeyRefused, match="the key was refused"):
         rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+def test_a_lean_page_is_not_read_as_no_kind(monkeypatch):
+    """A page that names its fields and leaves kind out is not 'no kind'.
+
+    Drop the projection check and this returns '' — a feature the notes then omit,
+    and a fix the hotfix check treats as unread only when the key is missing, which
+    a present id with no kind key is not.
+    """
+    import io
+
+    def fake_open(req, timeout=0):
+        page = {"results": [{"id": "GRPH-1", "title": "a change", "status": "done"}],
+                "fields": ["id", "title", "status"],
+                "total": 1, "limit": 10000, "offset": 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    with pytest.raises(rel.KindsUnreadable, match="kind"):
+        rel.server_kinds(["GRPH-1"], config=lambda: ("http://box:8080", "k"))
+
+
+def _publish_against_ledger(tmp_path, monkeypatch, answers):
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    seen = _install_ledger(monkeypatch, answers)
+    # The helper's default stubs `items`. The rule under test is the real reader.
+    rc, packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                             items=rel.server_item_states)
+    return rc, packed, gh, seen
+
+
+def test_items_done_reads_status_over_mcp_when_the_jwt_route_rejects_the_agent_key(
+        tmp_path, capsys, monkeypatch):
+    """GET /api/items/{id} answers 401 to an agent key. The rule still reads the items.
+
+    Point `server_item_states` back at that route and this fails with 401.
+    """
+    rc, _packed, gh, seen = _publish_against_ledger(tmp_path, monkeypatch, {
+        "GRPH-9": _mcp_ok("GRPH-9", status="done", tags=[], kind="fix"),
+    })
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert gh.created()
+    assert seen
+    assert all(url.endswith("/api/mcp") and tool == "search_items" for url, tool in seen)
+    # Items-done runs before the notes ask for kind. Those reads are lean.
+    # A later fields=full call is server_kinds, not this rule. Point the
+    # status read back at fields=full and done_reads is empty.
+    done_reads = []
+    for call in seen.arguments:
+        if call.get("fields") == "full":
+            break
+        done_reads.append(call)
+    assert len(done_reads) >= 2
+    assert all(call.get("fields") != "full" for call in done_reads)
+    assert any(call.get("tags") == ["partial"] for call in done_reads)
+    assert "could not be read" not in err
+    assert "401" not in err
+
+
+def test_items_done_reads_the_partial_mark(tmp_path, capsys, monkeypatch):
+    rc, _packed, gh, _seen = _publish_against_ledger(tmp_path, monkeypatch, {
+        "GRPH-9": _mcp_ok("GRPH-9", status="done", tags=["partial"]),
+    })
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "GRPH-9 is marked partial" in err
+    assert "could not be read" not in err
+
+
+def test_a_refused_agent_key_says_the_key_was_refused(tmp_path, capsys, monkeypatch):
+    rc, _packed, gh, seen = _publish_against_ledger(tmp_path, monkeypatch, {"GRPH-9": 401})
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "the key was refused" in err
+    assert "could not be read" not in err
+    assert rel.RULE_ITEMS_DONE in err
+    # A refusal is not a timeout: retrying it would call the server twice.
+    assert len(seen) == 1
+
+
+def test_an_item_mcp_does_not_have_is_not_in_the_ledger(tmp_path, capsys, monkeypatch):
+    rc, _packed, gh, _seen = _publish_against_ledger(tmp_path, monkeypatch, {
+        "GRPH-9": _mcp_missing("GRPH-9"),
+    })
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "GRPH-9 is not in the ledger" in err
+    assert "could not be read" not in err
+
+
+def test_items_done_reads_sixty_items_in_two_lean_calls(monkeypatch):
+    """A cut of 60 items is two lean `search_items` calls, not one `get_item_details` each.
+
+    The fake answers in well under a second. Status, then `tags=["partial"]`. Neither asks
+    for `fields=full`: on the live server that page takes ~22s and the 10s timeout refuses
+    it. Point the check back at `get_item_details` per id and `seen` is sixty calls.
+    """
+    ids = [f"GRPH-{n}" for n in range(1, 61)]
+    seen = _install_ledger(monkeypatch, {i: _mcp_ok(i, status="done", tags=[]) for i in ids})
+    got = rel.server_item_states(ids, config=lambda: ("http://box:8080", "k"))
+    assert got == {i: ("done", False) for i in ids}
+    assert seen == [("http://box:8080/api/mcp", "search_items"),
+                    ("http://box:8080/api/mcp", "search_items")]
+    assert seen.arguments == [
+        {"query": "", "limit": rel._LEDGER_LIMIT, "offset": 0},
+        {"query": "", "limit": rel._LEDGER_LIMIT, "offset": 0, "tags": ["partial"]}]
+    assert all(call.get("fields") != "full" for call in seen.arguments)
+
+
+def test_items_done_follows_a_later_page(monkeypatch):
+    """An id past the first page is still read. Stopping after one page reports it missing."""
+    ids = [f"GRPH-{n}" for n in range(1, 102)]
+    target = ids[-1]
+    seen = _install_ledger(monkeypatch, {
+        i: _mcp_ok(i, status="done", tags=["partial"] if i == target else []) for i in ids},
+        page_cap=100)
+    got = rel.server_item_states([target], config=lambda: ("http://box:8080", "k"))
+    assert got == {target: ("done", True)}
+    status_calls = [call for call in seen.arguments if call.get("tags") != ["partial"]]
+    partial_calls = [call for call in seen.arguments if call.get("tags") == ["partial"]]
+    assert [call["offset"] for call in status_calls] == [0, 100]
+    assert [call["offset"] for call in partial_calls] == [0]
+
+
+def test_a_fields_full_timeout_does_not_refuse_the_items_done_check(monkeypatch):
+    """The live server spends ~22s on every `fields=full` page, over the 10s timeout.
+
+    The wanted ids sit at the end of a ledger of 2500, which is where a release's items
+    are. `fields=full` times out. The lean reads answer, including the partial mark.
+    Point the check back at `fields=full` and this raises timed out.
+    """
+    ids = [f"GRPH-{n}" for n in range(1, 2501)]
+    wanted = ids[-60:]
+    answers = {i: _mcp_ok(i, status="done", tags=["partial"] if i == wanted[0] else [])
+               for i in ids}
+    seen = _install_ledger(monkeypatch, answers, full_times_out=True)
+    got = rel.server_item_states(wanted, config=lambda: ("http://box:8080", "k"), timeout=10)
+    assert got[wanted[0]] == ("done", True)
+    assert all(got[i] == ("done", False) for i in wanted[1:])
+    assert len(seen) == 2
+    assert all(call.get("fields") != "full" for call in seen.arguments)
+
+
+def test_a_timed_out_items_read_is_retried_and_the_check_passes(
+        tmp_path, capsys, monkeypatch):
+    """One timeout, then an answer: publish proceeds. Drop the retry and this refuses."""
+    import io
+
+    calls = {"n": 0}
+
+    def fake_open(req, timeout=0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("timed out")
+        arguments = json.loads(req.data)["params"]["arguments"]
+        # The call that recovers is the items-done status search. Kind is a
+        # later fields=full read and is not what this retry is proving.
+        if calls["n"] == 2:
+            assert arguments.get("fields") != "full"
+        tags = [str(tag).lower() for tag in (arguments.get("tags") or [])]
+        if arguments.get("fields") == "full":
+            rows = [{"id": "GRPH-9", "title": "a change", "status": "done",
+                     "kind": "fix", "tags": []}]
+            page = {"results": rows, "total": 1,
+                    "limit": arguments.get("limit") or 0,
+                    "offset": arguments.get("offset") or 0, "has_more": False}
+        else:
+            rows = [] if "partial" in tags else [
+                {"id": "GRPH-9", "title": "a change", "status": "done"}]
+            page = {"results": rows, "fields": ["id", "title", "status"],
+                    "total": len(rows), "limit": arguments.get("limit") or 0,
+                    "offset": arguments.get("offset") or 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert gh.created()
+    assert calls["n"] >= 2
+    assert "timed out" not in err
+    assert "could not be read" not in err
+
+
+def test_a_read_that_keeps_timing_out_refuses_with_the_reason(
+        tmp_path, capsys, monkeypatch):
+    calls = {"n": 0}
+
+    def fake_open(req, timeout=0):
+        calls["n"] += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert calls["n"] == rel._READ_ATTEMPTS
+    assert "timed out" in err
+    assert "could not be read" in err
+    assert rel.RULE_ITEMS_DONE in err and "not publishing" in err
+
+
+def test_a_lean_status_page_still_reads_the_partial_mark(tmp_path, capsys, monkeypatch):
+    """A lean status row has no tags. The partial mark is the `tags=["partial"]` read.
+
+    Drop that read and decide partial from the status row, and this publishes: the row
+    says done and carries no tag.
+    """
+    import io
+
+    def fake_open(req, timeout=0):
+        arguments = json.loads(req.data)["params"]["arguments"]
+        # The same lean row either way. Only which query it was answers partial.
+        rows = [{"id": "GRPH-9", "title": "a change", "status": "done"}]
+        page = {"results": rows, "fields": ["id", "title", "status"],
+                "total": 1, "limit": arguments.get("limit") or 0,
+                "offset": 0, "has_more": False}
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert rc == 1 and not gh.created()
+    assert "GRPH-9 is marked partial" in err
+    assert "could not be read" not in err
 
 
 # ---- GRPH-2519: guardrails are release rules ------------------------------------------
@@ -483,6 +864,148 @@ def test_items_rule_off_lets_a_partial_item_through(tmp_path):
     assert rc == 0
 
 
+# ---- GRPH-2602: publish reads the ledger with the key gban setup stored -------------------
+
+def test_the_suite_does_not_read_the_machine_graphban_home():
+    """The autouse home is empty, so a kinds read has no URL and no key to call with.
+
+    Removing the fixture makes this fail where CI has no `~/.graphban` (the env var
+    is unset) and on a machine that has run `gban setup` (`server_config` returns
+    that host and key).
+    """
+    real = pathlib.Path.home() / ".graphban"
+    home = pathlib.Path(os.environ["GRAPHBAN_HOME"])
+    assert home != real and home.is_dir()
+    assert not (home / "gban.json").exists()
+    assert not (home / "supervisor.json").exists()
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        assert os.environ.get(var) in (None, "")
+    assert rel.server_config() == ("", "")
+
+
+def _gban_home(tmp_path, monkeypatch, *, settings=None, keys=None, session=None):
+    home = tmp_path / "gbhome"
+    home.mkdir()
+    if settings is not None:
+        (home / "gban.json").write_text(json.dumps(settings), encoding="utf-8")
+    if keys is not None:
+        (home / "supervisor.json").write_text(json.dumps({"keys": keys}), encoding="utf-8")
+    if session is not None:
+        (home / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GRAPHBAN_HOME", str(home))
+    return home
+
+
+def _ledger(monkeypatch, status="done"):
+    """MCP `search_items` answers. The rule posts to `/api/mcp`, not `GET /api/items`.
+
+    `tags=["partial"]` returns no rows: this item is not partial, and handing it
+    back on that question would mark it partial. A lean call names its projection.
+    `fields=full` returns kind so the notes can classify.
+    """
+    import io
+
+    seen: list[str] = []
+
+    def fake_open(req, timeout=0):
+        seen.append(req.get_header("X-api-key"))
+        arguments = {}
+        if req.data:
+            arguments = (json.loads(req.data).get("params") or {}).get("arguments") or {}
+        tags = [str(tag).lower() for tag in (arguments.get("tags") or [])]
+        full = arguments.get("fields") == "full"
+        if "partial" in tags:
+            rows: list[dict] = []
+        elif full:
+            rows = [{"id": "GRPH-9", "title": "a change", "status": status,
+                     "tags": [], "kind": "fix"}]
+        else:
+            rows = [{"id": "GRPH-9", "title": "a change", "status": status}]
+        page: dict = {"results": rows, "total": len(rows),
+                      "limit": arguments.get("limit") or 10000,
+                      "offset": arguments.get("offset") or 0, "has_more": False}
+        if not full:
+            page["fields"] = ["id", "title", "status"]
+        body = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(page)}],
+            "isError": False,
+        }}
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_open)
+    return seen
+
+
+def test_publish_reads_the_ledger_with_the_key_gban_setup_stored(tmp_path, monkeypatch, capsys):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "gb_sk_stored", "other": "gb_sk_wrong"})
+    seen = _ledger(monkeypatch)
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                       items=rel.server_item_states)
+    assert rc == 0, capsys.readouterr().err
+    assert seen and set(seen) == {"gb_sk_stored"}
+
+
+def test_graphban_project_env_picks_the_stored_key(tmp_path, monkeypatch):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "gb_sk_stored", "other": "gb_sk_other"})
+    monkeypatch.setenv("GRAPHBAN_PROJECT", "other")
+    assert rel.server_config() == ("http://box:8080", "gb_sk_other")
+
+
+def test_graphban_api_key_wins_over_the_stored_key(tmp_path, monkeypatch, capsys):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "gb_sk_stored"})
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_env")
+    seen = _ledger(monkeypatch)
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, _ = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                       items=rel.server_item_states)
+    assert rc == 0, capsys.readouterr().err
+    assert seen and set(seen) == {"gb_sk_env"}
+
+
+def test_with_no_key_anywhere_the_refusal_names_the_env_var_and_the_project(
+        tmp_path, monkeypatch, capsys):
+    home = _gban_home(tmp_path, monkeypatch,
+                      settings={"url": "http://box:8080", "project": "proj"}, keys={})
+    seen = _ledger(monkeypatch)
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                        items=rel.server_item_states)
+    assert rc == 1 and not gh.created() and seen == []
+    err = capsys.readouterr().err
+    assert rel.RULE_ITEMS_DONE in err and "not publishing" in err
+    assert "GRAPHBAN_API_KEY" in err
+    assert "'proj'" in err and str(home / "supervisor.json") in err
+
+
+def test_session_json_is_never_read_as_a_key(tmp_path, monkeypatch, capsys):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               session={"refresh_token": "gb_sk_looks_like_a_key", "proj": "gb_sk_x",
+                        "keys": {"proj": "gb_sk_x"}})
+    seen = _ledger(monkeypatch)
+    assert rel.server_config() == ("http://box:8080", "")
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    rc, _, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                        items=rel.server_item_states)
+    assert rc == 1 and not gh.created() and seen == []
+    assert "GRAPHBAN_API_KEY is not set" in capsys.readouterr().err
+
+
+def test_a_stored_value_that_is_not_an_agent_key_is_not_used(tmp_path, monkeypatch):
+    _gban_home(tmp_path, monkeypatch, settings={"url": "http://box:8080", "project": "proj"},
+               keys={"proj": "a-refresh-token"})
+    assert rel.server_config() == ("http://box:8080", "")
+
+
 def test_a_tag_that_exists_on_the_remote_is_refused(tmp_path, capsys):
     src = make_repo(tmp_path, {RULE: False})
     _git(src, "tag", VER)
@@ -500,7 +1023,7 @@ def test_an_asset_less_release_at_the_same_commit_resumes_with_upload(tmp_path, 
     _git(src, "tag", VER)
     _git(src, "push", "-q", "origin", VER)
     gh = FakeGH()
-    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": False, "assets": []}
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True, "assets": []}
     rc, packed, gh = publish(src, tmp_path, gh=gh)
     assert rc == 0, capsys.readouterr().err
     assert any(c[:2] == ["release", "upload"] for c in gh.calls)
@@ -642,6 +1165,15 @@ def test_the_runbook_says_which_rules_are_on_with_no_file_and_how_partial_is_mar
     assert all(r in para for r in on), para
     assert "the tag `partial`" in text
     assert "GRAPHBAN_API_KEY" in text and "GRAPHBAN_URL" in text
+    assert "supervisor.json" in text and "gban setup" in text  # GRPH-2602
+    rule = text[text.index("### Rule: `release.requires_items_done`"):]
+    rule = rule[:rule.index("### Rule: `release.requires_tag_free`")]
+    assert "search_items" in rule and "gb_sk_" in rule
+    assert 'tags=["partial"]' in rule
+    assert "fields=full" in rule  # named as the page this rule does not ask for
+    assert "get_item_details" in rule  # the per-item brief this rule does not call
+    assert "GET /api/items/{id}" in rule and "user JWT" in rule
+    assert "the key was refused" in rule
     assert f"git push origin :{rel.LOCK_REF}" in text
     assert "GRAPHBAN_RELEASE_HOLDER" in text and "30 minutes" in text
 
@@ -812,7 +1344,9 @@ def test_the_notes_flag_tries_a_file_before_it_is_merged(tmp_path, monkeypatch):
 @pytest.mark.parametrize("workflow", ["release-fleet.yml", "release-cli.yml"])
 def test_both_release_workflows_run_the_check_before_anything_is_published(workflow):
     """A package release IS a tag push, so the workflow is the only release path there is.
-    Sabotage: drop the step, and `git push origin fleet-v2.0.0` publishes unchecked."""
+    Sabotage: drop check-major-bump, and `git push origin fleet-v2.0.0` publishes unchecked.
+    Drop beta-pypi, or move it to after `uv build`, and the same tag publishes the final
+    version — pip installs that by default, so the cut reaches Stable."""
     import yaml
     steps = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text())[
         "jobs"]["publish"]["steps"]
@@ -825,9 +1359,153 @@ def test_both_release_workflows_run_the_check_before_anything_is_published(workf
     publish = next(i for i, s in enumerate(steps)
                    if str(s.get("uses") or "").startswith("pypa/gh-action-pypi-publish"))
     build = next(i for i, r in enumerate(runs) if r.startswith("uv build"))
-    assert check < build < publish
+    # check-tag-version runs before beta-pypi. For a final tag with no pre-release,
+    # beta-pypi rewrites pyproject to X.Y.Zrc1; running it first makes the agreement
+    # check refuse that tag. A promotion is accepted while pyproject still says
+    # X.Y.ZrcN, and beta-pypi then sets the version from the tag. Running beta-pypi
+    # after `uv build` publishes whatever pyproject already says.
+    agree = next(i for i, r in enumerate(runs)
+                 if "check-tag-version" in r and "pyproject.toml" in r)
+    beta = next((i for i, r in enumerate(runs) if "beta-pypi" in r), None)
+    assert beta is not None, f"{workflow} never runs beta-pypi — the tag publishes a final"
+    assert runs[beta].strip() == ('python3 scripts/graphban_release.py beta-pypi '
+                                   '"$GITHUB_REF_NAME"')
+    assert check < agree < beta < build < publish
     checkout = next(s for s in steps if str(s.get("uses") or "").startswith("actions/checkout"))
     assert checkout["with"]["fetch-depth"] == 0     # the earlier tags are what it compares to
+
+
+# ---- GRPH-2626: a fleet or CLI tag publishes a PyPI pre-release, not the final ----
+
+def test_pypi_beta_version_is_rc1_of_a_final_and_keeps_a_prerelease():
+    assert rel.pypi_beta_version("0.18.76") == "0.18.76rc1"
+    assert rel.pypi_beta_version("0.8.44") == "0.8.44rc1"
+    assert rel.pypi_beta_version("0.18.76rc1") == "0.18.76rc1"
+    assert rel.pypi_beta_version("0.18.76rc2") == "0.18.76rc2"
+    assert rel.pypi_beta_version("1.0.0a1") == "1.0.0a1"
+    assert rel.pypi_beta_version("1.0.0b2") == "1.0.0b2"
+    assert rel.pypi_beta_version("0.18.76.post1") == "0.18.76.post1.dev1"
+    assert rel.pypi_beta_version("0.18.76.post2") == "0.18.76.post2.dev1"
+    assert rel.pypi_beta_version("0.18.76.post1.dev1") == "0.18.76.post1.dev1"
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("0.18.76.dev1")
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("0.18.76.post0")
+    with pytest.raises(ValueError, match="not a final"):
+        rel.pypi_beta_version("")
+
+
+def _package_tree(root: pathlib.Path) -> None:
+    """Both packages, each with a dependency line the rewrite must leave alone."""
+    (root / "fleet").mkdir(parents=True)
+    (root / "cli").mkdir()
+    (root / "fleet/pyproject.toml").write_text(
+        '[project]\nname = "graphban-fleet"\nversion = "0.18.76"\n', encoding="utf-8")
+    (root / "cli/pyproject.toml").write_text(
+        '[project]\nname = "graphban-cli"\nversion = "0.8.44"\n', encoding="utf-8")
+    (root / "fleet/uv.lock").write_text(
+        '[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+        '[[package]]\nname = "graphban-fleet"\nversion = "0.18.76"\n', encoding="utf-8")
+    (root / "cli/uv.lock").write_text(
+        '[[package]]\nname = "httpx"\nversion = "0.27.0"\n\n'
+        '[[package]]\nname = "graphban-cli"\nversion = "0.8.44"\n', encoding="utf-8")
+
+
+def _git_top(root: pathlib.Path) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+
+
+@pytest.mark.parametrize("tag,leaf,project,dep,dep_ver,other_leaf,other_ver", [
+    ("fleet-v0.18.76", "fleet", "graphban-fleet", "anyio", "4.0.0", "cli", "0.8.44"),
+    ("cli-v0.8.44", "cli", "graphban-cli", "httpx", "0.27.0", "fleet", "0.18.76"),
+])
+def test_THE_CALL_beta_pypi_rewrites_the_tree_the_workflow_builds(
+        tmp_path, monkeypatch, capsys, tag, leaf, project, dep, dep_ver, other_leaf,
+        other_ver):
+    """`main()` as release-*.yml runs it, before `uv build`. Make the command return 0
+    without rewriting, and the workflow test still sees the step while the wheel is the
+    final version. This is the rewrite the step exists to perform."""
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    monkeypatch.chdir(repo)
+    assert rel.main(["beta-pypi", tag]) == 0
+    out = capsys.readouterr().out
+    beta = tag.split("-v", 1)[1] + "rc1"
+    py = (repo / leaf / "pyproject.toml").read_text(encoding="utf-8")
+    lock = (repo / leaf / "uv.lock").read_text(encoding="utf-8")
+    assert f'version = "{beta}"' in py
+    assert f'name = "{project}"\nversion = "{beta}"' in lock
+    # The dependency's own version line is intact, and the other package is untouched.
+    assert f'name = "{dep}"\nversion = "{dep_ver}"' in lock
+    other = (repo / other_leaf / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{other_ver}"' in other
+    assert beta in out and "not the final version" in out
+
+
+def test_beta_pypi_refuses_a_disagreement_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    monkeypatch.chdir(repo)
+    before = (repo / "fleet/pyproject.toml").read_text(encoding="utf-8")
+    assert rel.main(["beta-pypi", "fleet-v0.18.77"]) == 1
+    assert (repo / "fleet/pyproject.toml").read_text(encoding="utf-8") == before
+    assert "0.18.77" in capsys.readouterr().err
+    assert rel.main(["beta-pypi", "nope"]) == 1
+    assert "not a package tag" in capsys.readouterr().err
+
+
+def test_THE_CALL_beta_pypi_rewrites_a_patch_to_its_dev_canary(tmp_path, monkeypatch, capsys):
+    """check-tag-version runs before this step, so pyproject already says the post.
+
+    Drop the rewrite and `uv build` uploads `0.18.76.post1`, which pip installs
+    on Stable during the soak.
+    """
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    for leaf, project, ver in (
+        ("fleet", "graphban-fleet", "0.18.76"),
+        ("cli", "graphban-cli", "0.8.44"),
+    ):
+        py_path = repo / leaf / "pyproject.toml"
+        py_path.write_text(py_path.read_text().replace(
+            f'version = "{ver}"', f'version = "{ver}.post1"'), encoding="utf-8")
+        lock_path = repo / leaf / "uv.lock"
+        lock_path.write_text(lock_path.read_text().replace(
+            f'name = "{project}"\nversion = "{ver}"',
+            f'name = "{project}"\nversion = "{ver}.post1"'), encoding="utf-8")
+    ok, msg = rel.check_tag_version(
+        "fleet-v0.18.76.post1", "0.18.76.post1", rc_version=None)
+    assert ok, msg
+    monkeypatch.chdir(repo)
+    assert rel.main(["beta-pypi", "fleet-v0.18.76.post1"]) == 0
+    out = capsys.readouterr().out
+    beta = "0.18.76.post1.dev1"
+    py = (repo / "fleet/pyproject.toml").read_text(encoding="utf-8")
+    lock = (repo / "fleet/uv.lock").read_text(encoding="utf-8")
+    assert f'version = "{beta}"' in py
+    assert 'version = "0.18.76.post1"' not in py
+    assert f'name = "graphban-fleet"\nversion = "{beta}"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    other = (repo / "cli/pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.8.44.post1"' in other
+    assert beta in out and "not the final version" in out
+
+
+def test_beta_pypi_refuses_a_patch_whose_pyproject_is_still_the_final(
+        tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "pkg"
+    _package_tree(repo)
+    _git_top(repo)
+    monkeypatch.chdir(repo)
+    before = (repo / "fleet/pyproject.toml").read_text(encoding="utf-8")
+    assert rel.main(["beta-pypi", "fleet-v0.18.76.post1"]) == 1
+    assert (repo / "fleet/pyproject.toml").read_text(encoding="utf-8") == before
+    assert "0.18.76.post1" in capsys.readouterr().err
 
 
 # ---- GRPH-2526: a fleet release stamps RELEASED_WITH with the box CalVer it ships with ----
@@ -1026,6 +1704,29 @@ def test_the_fleet_bump_subcommand_is_wired_and_takes_a_tag_or_a_version(tmp_pat
     assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
 
 
+def test_fleet_bump_output_ends_with_the_canary_roll_out_step(tmp_path, capsys, monkeypatch):
+    """GRPH-2618. 0.18.75 went to every drain at once; the bump's last line is the canary."""
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "0.18.2"]) == 0
+    last = capsys.readouterr().out.rstrip().splitlines()[-1]
+    assert last == rel.roll_out_step("0.18.2")
+    assert last.startswith("Roll out") and "0.18.2" in last
+    assert "ONE drain host" in last and "`--line`" in last
+    assert "idle" in last and "stall" in last and "other hosts wait" in last
+
+
+def test_the_package_runbook_has_the_canary_roll_out_section():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    head = "## Roll out a new gbfleet"
+    assert head in text
+    section = text.split(head, 1)[1].split("\n## ", 1)[0]
+    assert "canary" in section and "`--line`" in section
+    for word in rel.ROLL_OUT_FAIL + ("idle", "idle-with-waits"):
+        assert f"`{word}`" in section, word
+    assert "other hosts" in section and "wait until the canary passes" in section
+
+
 def test_this_repos_adapter_matrix_has_the_row_fleet_bump_writes():
     row = rel._GBAGENT_ROW_RE.search((REPO / rel.FLEET_MATRIX).read_text(encoding="utf-8"))
     assert row and rel.fleet_version(REPO) in row.group(0)
@@ -1049,3 +1750,244 @@ def test_the_carrying_calver_is_picked_by_number_not_by_string(tmp_path):
     assert last and carrying == "2026.12.9"
     rel.fleet_bump(repo, "0.18.2")
     assert 'RELEASED_WITH = "2026.12.9"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+# ---- GRPH-2663: a Beta cut bumps to the rc version with the script, fleet and CLI ----
+
+def test_fleet_bump_writes_an_rc_version_in_all_three_places_and_the_rc_tag_agrees(tmp_path):
+    """0.18.78rc1 was refused as "not a fleet version" and finished by hand (PR #3428)."""
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    written, said = rel.fleet_bump(repo, "0.18.2rc1")
+    assert 'version = "0.18.2rc1"' in (repo / "fleet/pyproject.toml").read_text()
+    assert 'name = "graphban-fleet"\nversion = "0.18.2rc1"' in (repo / "fleet/uv.lock").read_text()
+    matrix = (repo / rel.FLEET_MATRIX).read_text()
+    assert "| `gbagent` | `gbagent 0.18.2rc1` | **exactly `0.18.2rc1`** — a pin" in matrix
+    assert 'RELEASED_WITH = "2026.12.4"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert set(written) == {rel.FLEET_PYPROJECT, rel.FLEET_LOCK, rel.SERVER_COMPAT,
+                            rel.FLEET_MATRIX}
+    _fg(repo, "commit", "-q", "-am", "Bump fleet 0.18.2rc1")
+    assert rel.cmd_check_tag_version(repo, "fleet-v0.18.2rc1",
+                                     pyproject="fleet/pyproject.toml") == 0
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 15))
+    assert ok, msg
+
+
+def test_fleet_bump_from_an_rc_to_its_final_rewrites_the_rc_and_not_back(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    rel.fleet_bump(repo, "0.18.2rc1")
+    rel.fleet_bump(repo, "0.18.2rc2")
+    rel.fleet_bump(repo, "0.18.2")
+    assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
+    assert "**exactly `0.18.2`**" in (repo / rel.FLEET_MATRIX).read_text()
+    assert rel.cmd_fleet_bump(repo, "0.18.2rc3", ref="HEAD") == 1
+    assert "0.18.2rc3 is before the fleet version in this tree, 0.18.2" in capsys.readouterr().err
+
+
+def test_the_fleet_bump_subcommand_takes_an_rc_tag(tmp_path, capsys, monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "fleet-v0.18.2rc1"]) == 0
+    assert "git tag fleet-v0.18.2rc1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["0.18.2.post1", "0.18", "v0.18.2rcx", "0.18.2b1"])
+def test_fleet_bump_still_refuses_what_is_not_a_final_or_an_rc(tmp_path, bad):
+    repo = _fleet_repo(tmp_path)
+    with pytest.raises(ValueError, match="is not a fleet version"):
+        rel.fleet_bump(repo, bad)
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+_CLI_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+             '[[package]]\nname = "graphban-cli"\nversion = "{v}"\nsource = {{ editable = "." }}\n')
+
+
+def _cli_repo(tmp_path):
+    repo = tmp_path / "cli-repo"
+    repo.mkdir()
+    _fg(repo, "init", "-q")
+    _fcommit(repo, {
+        "cli/pyproject.toml": '[project]\nname = "graphban-cli"\nversion = "0.8.44"\n',
+        "cli/uv.lock": _CLI_LOCK.format(v="0.8.44"),
+    }, "base")
+    return repo
+
+
+def test_THE_CALL_cli_bump_writes_an_rc_to_pyproject_and_the_lock_and_the_tag_agrees(
+        tmp_path, capsys, monkeypatch):
+    """0.8.45rc1 was cut by editing both files by hand (PR #3426): there was no command."""
+    repo = _cli_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["cli-bump", "cli-v0.8.45rc1"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("graphban-cli 0.8.45rc1")
+    assert "git tag cli-v0.8.45rc1" in out
+    assert 'version = "0.8.45rc1"' in (repo / "cli/pyproject.toml").read_text()
+    lock = (repo / "cli/uv.lock").read_text()
+    assert 'name = "graphban-cli"\nversion = "0.8.45rc1"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    _fg(repo, "commit", "-q", "-am", "Bump cli")
+    assert rel.cmd_check_tag_version(repo, "cli-v0.8.45rc1", pyproject="cli/pyproject.toml") == 0
+
+
+def test_cli_bump_takes_a_final_and_refuses_going_back(tmp_path, capsys):
+    repo = _cli_repo(tmp_path)
+    assert rel.cli_bump(repo, "0.8.45") == [rel.CLI_PYPROJECT, rel.CLI_LOCK]
+    assert 'version = "0.8.45"' in (repo / "cli/pyproject.toml").read_text()
+    assert rel.cmd_cli_bump(repo, "0.8.45rc1") == 1
+    assert "0.8.45rc1 is before the CLI version in this tree, 0.8.45" in capsys.readouterr().err
+
+
+def test_a_refused_cli_bump_writes_nothing(tmp_path):
+    repo = _cli_repo(tmp_path)
+    _fcommit(repo, {"cli/uv.lock": 'version = 1\n'}, "lock without the package")
+    with pytest.raises(ValueError, match="cli/uv.lock has no graphban-cli version"):
+        rel.cli_bump(repo, "0.8.45rc1")
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+def test_this_repos_cli_files_carry_what_cli_bump_writes():
+    assert rel._PYPROJECT_VER_RE.search((REPO / rel.CLI_PYPROJECT).read_text())
+    assert rel._CLI_LOCK_VER_RE.search((REPO / rel.CLI_LOCK).read_text())
+
+
+def test_the_package_runbook_shows_the_beta_cut_with_the_bump_commands():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert re.search(r"graphban_release\.py fleet-bump \d+\.\d+\.\d+rc1", text)
+    assert re.search(r"graphban_release\.py cli-bump \d+\.\d+\.\d+rc1", text)
+
+
+# ---- GRPH-2667: the fleet tag goes on the reviewed bump head, not the merge commit ----
+
+def _bump_squash_merged(repo, version="0.18.2rc1"):
+    """The shape that refused fleet-v0.18.76 and fleet-v0.18.78rc1: a bump PR cut right
+    after the CalVer published, squash-merged after a later backend change landed on main.
+    Returns the bump PR head sha."""
+    _ship_backend_in(repo, "2026.12.4")
+    base = _fg(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    _fg(repo, "checkout", "-q", "-b", "bump")
+    rel.fleet_bump(repo, version)
+    _fg(repo, "commit", "-q", "-am", f"Bump fleet {version}")
+    head = _fg(repo, "rev-parse", "HEAD").strip()
+    _fg(repo, "checkout", "-q", base)
+    _fcommit(repo, {"backend/app/later.py": "later = 1\n"}, "later backend change")
+    _fg(repo, "merge", "--squash", "bump")
+    _fg(repo, "commit", "-q", "-m", f"Bump fleet {version} (#9999)")
+    return head
+
+
+def test_THE_CALL_refusal_on_the_merge_commit_names_the_bump_head_as_the_alternative(tmp_path):
+    """Sabotage: drop the pr_head suggestion in check_fleet_tag — this test goes red."""
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    later = _fg(repo, "rev-parse", "HEAD~1").strip()
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18), pr_head=head)
+    assert not ok
+    assert later[:12] in msg  # the newest backend commit, the one no CalVer contains
+    assert head[:12] in msg
+    assert f"git tag fleet-v0.18.2rc1 {head}" in msg
+    assert "instead of cutting another CalVer" in msg
+    assert "Publish CalVer" not in msg  # the head replaces the cut-another-CalVer advice
+
+
+def test_the_bump_head_itself_is_accepted(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref=head,
+                                  today=dt.date(2026, 12, 18))
+    assert ok, msg
+
+
+def test_without_the_bump_head_the_refusal_still_names_a_calver_to_publish(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18))
+    assert not ok
+    assert "Publish CalVer 2026.12.5 first" in msg
+
+
+def test_a_bump_head_that_also_fails_earns_no_suggestion(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    merge = _fg(repo, "rev-parse", "HEAD").strip()
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18), pr_head=merge)
+    assert not ok
+    assert "Publish CalVer 2026.12.5 first" in msg
+    assert "reviewed bump head" not in msg
+
+
+def test_THE_CALL_check_fleet_tag_pr_takes_the_bump_branch(tmp_path, capsys, monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-fleet-tag", "fleet-v0.18.2rc1", "--pr", "bump"]) == 1
+    err = capsys.readouterr().err
+    assert head[:12] in err
+    assert f"git tag fleet-v0.18.2rc1 {head}" in err
+
+
+def test_THE_CALL_check_fleet_tag_pr_takes_a_pr_number_through_gh(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    calls = []
+
+    def gh_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps({"headRefOid": head}), "")
+
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="3430", gh_run=gh_run)
+    assert rc == 1
+    assert calls == [["pr", "view", "3430", "--json", "headRefOid"]]
+    assert f"git tag fleet-v0.18.2rc1 {head}" in capsys.readouterr().err
+
+
+def test_an_unreadable_pr_head_refuses_rather_than_reading_as_considered(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="no-such-branch")
+    assert rc == 1
+    assert "not readable in this clone" in capsys.readouterr().err
+
+    def gh_fail(args):
+        return subprocess.CompletedProcess(args, 1, "", "not found")
+
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="9999", gh_run=gh_fail)
+    assert rc == 1
+    assert "not readable in this clone" in capsys.readouterr().err
+
+
+def test_THE_CALL_fleet_bump_prints_tagging_the_reviewed_bump_head(tmp_path, capsys,
+                                                                   monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "0.18.2rc1"]) == 0
+    out = capsys.readouterr().out
+    assert "reviewed bump HEAD" in out
+    assert "not the merge commit" in out
+    assert "git tag fleet-v0.18.2rc1 <bump-head-sha>" in out
+    assert "Promotion is the final tag fleet-v0.18.2 on that same commit." in out
+
+
+def test_tag_step_of_a_final_cut_names_no_promotion():
+    step = rel.tag_step("0.18.2")
+    assert "reviewed bump HEAD" in step and "not the merge commit" in step
+    assert "git tag fleet-v0.18.2 <bump-head-sha>" in step
+    assert "Promotion" not in step
+
+
+def test_the_package_runbook_says_tag_the_reviewed_bump_head_and_why():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "reviewed bump head" in text
+    assert "not the squash-merge commit" in text
+    assert "newer than the published CalVer" in text
+    assert "--pr" in text and "instead of cutting another CalVer" in text
+    promo = text.split("Promotion is the final tag", 1)[1].split("\n\n", 1)[0]
+    assert "reviewed bump head" in promo

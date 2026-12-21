@@ -279,21 +279,65 @@ def _holder(port: int) -> str:
     return _docker_holder(port) or named
 
 
-def check_ports(web_port: int, api_port: int, lan: bool,
-                https_port: int = DEFAULT_HTTPS_PORT) -> None:
-    """Every port the override publishes, on every run (GRPH-2133: the web HTTPS port too)."""
+class PortTaken(Stop):
+    """A port the install would publish is held by something else. `label` is the role (web,
+    API, HTTPS), `flag` the `gban server install` flag that moves it."""
+
+    def __init__(self, reason: str, label: str, port: int, flag: str, holder: str):
+        super().__init__(reason)
+        self.label, self.port, self.flag, self.holder = label, port, flag, holder
+
+
+PORT_ROLES = (("web", "web_port", "--web-port"), ("API", "api_port", "--api-port"),
+              ("HTTPS", "https_port", "--https-port"))
+#: How far `free_port` looks past a taken port, in steps of 10 (8080, 8090, ... 8580).
+PORT_SEARCH = 50
+
+
+def taken_ports(web_port: int, api_port: int, lan: bool,
+                https_port: int = DEFAULT_HTTPS_PORT) -> list[tuple[str, int, str, str]]:
+    """Each port the install would publish that something else holds: (label, port, flag,
+    holder). This install's own containers' ports count as free."""
     host = bind_host(lan)
     own = None
-    for label, port, flag in (("web", web_port, "--web-port"), ("API", api_port, "--api-port"),
-                              ("HTTPS", https_port, "--https-port")):
+    taken = []
+    ports = {"web_port": web_port, "api_port": api_port, "https_port": https_port}
+    for label, key, flag in PORT_ROLES:
+        port = ports[key]
         if _port_free(port, host):
             continue
         own = _own_ports() if own is None else own
         if port in own:
             continue
-        holder = _holder(port)
-        raise Stop(f"Port taken: the {label} port {port} is held by {holder or 'another program'}. "
-                   f"Free it, or pass {flag} <another port>.")
+        taken.append((label, port, flag, _holder(port)))
+    return taken
+
+
+def free_port(port: int, lan: bool, avoid: set[int] = frozenset()) -> int | None:
+    """The next free port after `port`, in steps of 10, skipping `avoid`; None if none is."""
+    host = bind_host(lan)
+    for step in range(1, PORT_SEARCH + 1):
+        cand = port + 10 * step
+        if cand > 65535:
+            return None
+        if cand not in avoid and _port_free(cand, host):
+            return cand
+    return None
+
+
+def check_ports(web_port: int, api_port: int, lan: bool,
+                https_port: int = DEFAULT_HTTPS_PORT) -> None:
+    """Every port the override publishes, on every run (GRPH-2133: the web HTTPS port too)."""
+    for label, port, flag, holder in taken_ports(web_port, api_port, lan, https_port):
+        raise PortTaken(f"Port taken: the {label} port {port} is held by "
+                        f"{holder or 'another program'}. Free it, or pass {flag} "
+                        "<another port>.", label, port, flag, holder)
+
+
+def will_read_ports_from_env() -> bool:
+    """Whether an install now takes its ports from an env file already written (a re-run),
+    rather than from its Options."""
+    return env_path(root()).is_file()
 
 
 # ---- 2/3. the release and the verified clone --------------------------------------------------
@@ -780,7 +824,8 @@ def install(opts: Options, say=lambda text: None, hand_off: bool = True) -> Resu
     return res
 
 
-def summary(res: Result, opts: Options, next_step: bool = True) -> str:
+def summary(res: Result, opts: Options, next_step: bool = True, more: str = "") -> str:
+    """`more` is extra next-step text (the `gban adopt --all` line, GRPH-2691), printed after it."""
     home = Path(res.root)
     out = [doctor_mod.render(res.lines)] if res.lines else []
     harness = [l for l in res.lines if l["name"].startswith("harness") or l["name"] == "report"]
@@ -810,6 +855,8 @@ def summary(res: Result, opts: Options, next_step: bool = True) -> str:
     if next_step:
         out.append(f"     next: `gban adopt` plans {res.adopt}" if res.adopt
                    else f"     next: {NEXT_STEP}")
+        if more:
+            out.append(more)
     return "\n".join(out)
 
 

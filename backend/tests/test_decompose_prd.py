@@ -1199,9 +1199,10 @@ def test_p92_real_body_files_a_touchpoint_for_every_section(client, auth, monkey
         assert not ({e["path"] for e in proposal["touchpoint_evidence"]}
                     & set(_P92_READ_ONLY)), section
 
-    # A backticked symbol resolves to the file that defines it, and the evidence names it.
+    # A backticked symbol the section does not also name as a file is proposed as
+    # `path::name` (GRPH-2609). The evidence is still the symbol-definition sentence.
     d4 = {e["path"]: e for e in by[_D4]["touchpoint_evidence"]}
-    defined = d4["backend/app/services/rule_proposals.py"]
+    defined = d4["backend/app/services/rule_proposals.py::propose_rule"]
     assert "propose_rule" in defined["evidence"]
     assert "a symbol this file defines" in defined["evidence"]
     assert defined["create"] is False
@@ -3924,9 +3925,11 @@ def test_p127_dry_run_proposes_the_paths_its_sections_name(client, auth, monkeyp
     assert "fleet/src/gbfleet/mcp.py" in config, config
     assert "cli/src/gban/config.py" in config, config
     repos = by["Several repositories per project"]
-    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
-                 "cli/src/gban/setup.py"):
+    for path in ("backend/app/models/__init__.py", "backend/alembic/versions/"):
         assert path in repos, repos
+    # The section names `resolve_project`, which the graph places in setup.py, so
+    # the proposal is that symbol rather than the whole file (GRPH-2609).
+    assert "cli/src/gban/setup.py::resolve_project" in repos, repos
 
 
 # ── GRPH-2514: the same sections on a file-only graph, shaped like the live box's ──
@@ -4094,8 +4097,13 @@ def test_p127_repos_section_on_a_file_only_graph_proposes_model_migration_and_se
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
-                 "cli/src/gban/setup.py", "cli/src/gban/config.py"):
+                 "cli/src/gban/config.py"):
         assert path in repos["touchpoints"], repos["touchpoints"]
+    # The owns edge places `resolve_project` on setup.py: the touchpoint is the FILE,
+    # never a `file::name` end the PR gate cannot compare (GRPH-2671), and the name is
+    # not left unresolved.
+    assert "cli/src/gban/setup.py" in repos["touchpoints"], repos["touchpoints"]
+    assert not any("::" in t for t in repos["touchpoints"]), repos["touchpoints"]
     assert "resolve_project" not in repos["unresolved_nouns"], repos["unresolved_nouns"]
 
 
@@ -4173,3 +4181,185 @@ def test_p127_repos_section_places_repo_url_when_the_package_is_also_a_module_no
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/"):
         assert path in repos["touchpoints"], repos["touchpoints"]
     assert "repo_url" not in repos["unresolved_nouns"], repos["unresolved_nouns"]
+
+
+# ── GRPH-2671: owns-edge ends are files, plain words stay English, section paths survive ──
+
+def test_an_owns_edge_name_places_the_file_not_a_symbol_touchpoint(client, auth, monkeypatch):
+    """The producer's `owns` end is `file::name`; the touchpoint is the file, deduplicated
+    against the plain path. Sabotage: let the proposal rewrite the placement to
+    `file::name` (the GRPH-2609 symbol-node rule) and both assertions fail."""
+    _quiet_semantic(monkeypatch)
+    body = ("# Config\n\n## Setup\n`cli/src/gban/setup.py` gains a flag; `resolve_project` "
+            "matches a checkout.\n\n"
+            "## Acceptance\n- `resolve_project` matches the second repository\n")
+    prd = client.post("/api/prds", json={"title": "Owns end", "body": body},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_NODES],
+              [dict(src=e.src, dst=e.dst, type=e.type) for e in _BOX_EDGES])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    setup = {p["section"]: p for p in dry["proposals"]}["Setup"]
+    assert "cli/src/gban/setup.py" in setup["touchpoints"], setup["touchpoints"]
+    assert not any("::" in t for t in setup["touchpoints"]), setup["touchpoints"]
+    # The named file and the owns-edge name are one touchpoint, not two.
+    assert setup["touchpoints"].count("cli/src/gban/setup.py") == 1, setup["touchpoints"]
+
+
+#: P127's two sections on the box's graph shape, the config section written as the pieces
+#: the live PRD carries: the harness entry names `graphban` and the reading verbs, which
+#: are English, not the producer's same-named functions.
+_P127_BOX_FULL = f"""\
+# Several repositories, one directory-resolved config
+
+## Problem
+Agent config names one repository.
+
+## Directory-resolved agent config
+The harness config stops naming a repository; the project comes from the directory.
+
+**The harness entry.** The `gbfleet` entry drops `--repo` and `--project`. The `graphban`
+entry names the harness config, and reading verbs (`whoami`, `doctor`, `fleet`) print state.
+
+**The owner fold.** The owner fold names the `gbfleet mcp` entry. `gban setup` writes the
+key, and the key stays in `supervisor.json`.
+
+**The directory match.** `gban setup` resolves the project from the directory before it
+writes, and `resolve_project` matches a checkout against the configured remote.
+
+## Several repositories per project
+{_P127_REPOS}
+
+## Acceptance
+- the `gbfleet` entry has no `--repo`
+- the owner fold names the `gbfleet mcp` entry
+- `resolve_project` matches a checkout against the configured remote
+- a project lists several repositories
+"""
+
+#: The box's graph plus the fleet files whose `owns` edges hold the English words, and the
+#: settings feature the repos section's view places.
+_FULL_BOX_NODES = [
+    *_BOX_NODES,
+    _ns("fleet/src/gbfleet/mcp.py", summary="The MCP server the harness launches."),
+    _ns("fleet/src/gbfleet/client.py", summary="The harness client."),
+    _ns("web/src/features/settings/page.tsx", summary="Project settings screen."),
+    _ns("web/src/features/settings/repositories.tsx", summary="The repository list."),
+]
+_FULL_BOX_EDGES = [
+    *_BOX_EDGES,
+    _es("fleet/src/gbfleet/client.py", "fleet/src/gbfleet/client.py::graphban", "owns"),
+    _es("fleet/src/gbfleet/mcp.py", "fleet/src/gbfleet/mcp.py::fleet", "owns"),
+]
+
+
+def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkeypatch):
+    """No touchpoint in any proposal, piece or filed item contains `::` (GRPH-2671).
+
+    The config section splits, so its pieces are proposed and filed too; the repos
+    section's view home survives the symbol placements beside it.
+    """
+    from app.db import SessionLocal
+    from app.services import items as items_svc
+    from tests.prd_approve import approve_id
+
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P127 full box", "body": _P127_BOX_FULL},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _FULL_BOX_NODES],
+              [dict(src=e.src, dst=e.dst, type=e.type) for e in _FULL_BOX_EDGES])
+    approve_id(prd["id"])
+    r = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth)
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["created"], out
+    for proposal in out["proposals"]:
+        assert not any("::" in t for t in proposal["touchpoints"]), proposal
+        for sub in proposal["sub_items"]:
+            assert not any("::" in t for t in sub["touchpoints"]), sub
+    db = SessionLocal()
+    try:
+        for iid in out["created"]:
+            row = db.get(items_svc.Item, iid)
+            assert not any("::" in t for t in (row.touchpoints or [])), (row.key, row.touchpoints)
+    finally:
+        db.close()
+    by = {p["section"]: p for p in out["proposals"]}
+    config = by["Directory-resolved agent config"]
+    assert config["sub_items"], config["oversized_reason"]
+    # The plain words placed neither fleet file; the command the section names still does.
+    assert "fleet/src/gbfleet/client.py" not in config["touchpoints"], config["touchpoints"]
+    assert "fleet/src/gbfleet/mcp.py" in config["touchpoints"], config["touchpoints"]
+    repos = by["Several repositories per project"]
+    assert "web/src/features/settings/" in repos["touchpoints"], repos["touchpoints"]
+
+
+def test_a_plain_word_naming_an_entry_or_a_verb_places_no_owns_edge_file():
+    """`graphban` names a harness config entry and `fleet` a reading verb; the home
+    (`gbfleet`) named elsewhere in the section does not tie them to a definer (GRPH-2671).
+
+    Sabotage: the home-anywhere check places both files. The control keeps the rule from
+    reading as "a plain word never places": tied to its home beside it, it still does.
+    """
+    nodes = [_ns("fleet/src/gbfleet/client.py", summary="The harness client."),
+             _ns("fleet/src/gbfleet/mcp.py", summary="The MCP server.")]
+    edges = [_es("fleet/src/gbfleet/client.py", "fleet/src/gbfleet/client.py::graphban", "owns"),
+             _es("fleet/src/gbfleet/mcp.py", "fleet/src/gbfleet/mcp.py::fleet", "owns")]
+    text = ("Directory-resolved agent config\n"
+            "The `gbfleet` entry drops `--repo`. The `graphban` entry names the harness "
+            "config. Reading verbs (`whoami`, `doctor`, `fleet`) print state.")
+    out = prd_svc._resolve_named_things(nodes, text, edges=edges)
+    assert [p for _o, p, _e, _c in out] == [], out
+
+    tied = prd_svc._resolve_named_things(
+        nodes, "Heading\nThe gbfleet `fleet` tool reads state.", edges=edges)
+    assert [p for _o, p, _e, _c in tied] == ["fleet/src/gbfleet/mcp.py"], tied
+
+
+def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
+        client, auth, monkeypatch):
+    """A section whose command and view placements gave `cli/src/gban/mcp.py` (create)
+    and `web/src/features/settings/` keeps both when symbol placements arrive (GRPH-2671).
+
+    Five owns-edge files fill `_TP_MAX` before the create and the view home are reached;
+    the old head-cut dropped both. Sabotage: restore the head-cut and this fails.
+    """
+    _quiet_semantic(monkeypatch)
+    nodes = [
+        _ns("cli/src/gban/cli.py", summary="gban verbs."),
+        _ns("cli/src/gban/setup.py", summary="Setup."),
+        _ns("cli/src/gban/config.py", summary="gban's on-disk facts: supervisor.json."),
+        _ns("cli/src/gban/adopt.py", summary="gban adopt plans and applies."),
+        _ns("cli/src/gban/doctor.py", summary="gban doctor."),
+        _ns("cli/src/gban/stack.py", summary="gban stack."),
+        _ns("web/src/features/settings/page.tsx", summary="Settings screen."),
+        _ns("web/src/features/settings/form.tsx", summary="Settings form."),
+    ]
+    edges = [
+        _es("cli/src/gban/setup.py", "cli/src/gban/setup.py::resolve_project", "owns"),
+        _es("cli/src/gban/setup.py", "cli/src/gban/setup.py::match_remote", "owns"),
+        _es("cli/src/gban/config.py", "cli/src/gban/config.py::load_key", "owns"),
+        _es("cli/src/gban/config.py", "cli/src/gban/config.py::save_key", "owns"),
+        _es("cli/src/gban/adopt.py", "cli/src/gban/adopt.py::plan_adopt", "owns"),
+        _es("cli/src/gban/doctor.py", "cli/src/gban/doctor.py::check_key", "owns"),
+        _es("cli/src/gban/stack.py", "cli/src/gban/stack.py::cmd_stack", "owns"),
+    ]
+    body = ("# MCP\n\n## Serve\n`gban mcp` serves the code graph. The settings page lists "
+            "each repository. `resolve_project` picks one, `match_remote` compares it, "
+            "`load_key` reads the key and `save_key` writes it; `plan_adopt` offers the "
+            "match, `check_key` probes it and `cmd_stack` draws it. The key stays in "
+            "`supervisor.json`.\n\n"
+            "## Acceptance\n- `gban mcp` serves the graph\n"
+            "- the settings page lists repositories\n")
+    prd = client.post("/api/prds", json={"title": "Slots and symbols", "body": body},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in nodes],
+              [dict(src=e.src, dst=e.dst, type=e.type) for e in edges])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    serve = {p["section"]: p for p in dry["proposals"]}["Serve"]
+    assert "cli/src/gban/mcp.py" in serve["touchpoints"], serve["touchpoints"]
+    assert "web/src/features/settings/" in serve["touchpoints"], serve["touchpoints"]
+    ev = {e["path"]: e for e in serve["touchpoint_evidence"]}
+    assert ev["cli/src/gban/mcp.py"]["create"] is True, ev["cli/src/gban/mcp.py"]
+    # The symbol placements are files too, and the cap still bounds the weak tier.
+    assert not any("::" in t for t in serve["touchpoints"]), serve["touchpoints"]
+    assert len(serve["touchpoints"]) <= prd_svc._TP_MAX, serve["touchpoints"]
