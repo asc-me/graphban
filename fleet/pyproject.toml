@@ -1,6 +1,6 @@
 [project]
 name = "graphban-fleet"
-version = "0.18.78rc1"
+version = "0.18.78rc2"
 description = "Fleet supervisor for Graphban — spawns and retires fleet members on the machine the agents actually run on"
 # Without this the PyPI project page is blank. The README's links are absolute for the
 # same reason: repo-relative paths render on GitHub and 404 on PyPI.
@@ -16,6 +16,12 @@ requires-python = ">=3.12"
 # only thing keeping a dependency list thin is something that objects when it isn't.
 dependencies = [
     "httpx>=0.28",
+    # GRPH-2665: a model limit's reset is parsed in the vendor's named zone
+    # ("America/New_York"). Windows ships no tz database, so without the first-party
+    # tzdata fallback ZoneInfo raises and every reset reads as unreadable — the model
+    # stays held with no clock that ends it. POSIX reads the system database, so the
+    # marker keeps the install thin where the fallback is not needed.
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.urls]

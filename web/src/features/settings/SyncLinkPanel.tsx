@@ -21,6 +21,7 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
 import { useProjects, useSyncBudget, useSyncLocal, useSyncOrg, useSyncStatus } from "@/lib/queries";
+import { RenumberNotice } from "@/features/prds/RenumberNotice";
 import type {
   CloudProject,
   LocalSyncProject,
@@ -613,6 +614,10 @@ function CloudLinkCard({
             onChooseProjects={() => flow.openAt(3)}
             onSignIn={() => flow.openAt(2)}
             onUnlink={() => void flow.unlink()}
+          />
+          <RenumberNotice
+            notices={status.renumbers ?? []}
+            className="mt-4 space-y-2"
           />
           <ProjectsTable projects={status.projects} scopedId={scopedId} onScope={onScope} />
           <ProjectSyncCard statusProjects={status.projects} readOnly={flow.readOnly} />

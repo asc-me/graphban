@@ -156,6 +156,29 @@ def test_the_install_surface_stays_thin():
     )
 
 
+def test_the_reset_zone_is_placeable_on_windows():
+    """GRPH-2665: a model limit's reset is parsed in the vendor's named zone.
+
+    Windows ships no tz database, so `zoneinfo` needs the first-party `tzdata`
+    fallback there or `ZoneInfo("America/New_York")` raises, every reset reads as
+    unreadable, and the held model has no clock that ends its hold. On POSIX the
+    system database answers and the dependency is invisible — deleting it leaves
+    every Linux test green and the Windows fleet job red again, which is the quiet
+    drift this file exists to catch. The marker keeps the install thin off Windows.
+
+    Sabotage: drop the tzdata dependency, or drop its win32 marker.
+    """
+    deps = _toml(FLEET_PYPROJECT)["project"]["dependencies"]
+    tz = [d for d in deps if _dep_names([d]) == {"tzdata"}]
+    assert tz, (
+        "graphban-fleet declares no tzdata: on Windows a model limit's reset zone "
+        "cannot be placed and the model stays held with no reset (GRPH-2665)."
+    )
+    assert "win32" in tz[0], (
+        f"tzdata must carry the win32 marker to keep the POSIX install thin: {tz[0]!r}"
+    )
+
+
 def test_importing_gbfleet_does_not_drag_in_the_backend_stack():
     """The declared list is not the whole story — a transitive pull or a stray import
     of `app.*` would leave the list thin and the runtime fat."""

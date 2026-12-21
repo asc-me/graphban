@@ -711,6 +711,76 @@ def test_each_rule_is_quoted_at_most_once():
     assert {s["rule"] for s in found} == {"platform-command", "secret-rotation"}
 
 
+# ---- 3a. the quote carries the words that fired (GRPH-2670) ------------------------------
+#
+# GRPH-2653 was refused on every drain pass with a quote clipped from the sentence
+# start, 160 characters before the platform word that matched. A planner reading the
+# refusal could not tell which phrase to edit, so the next pass refused again.
+
+_LONG_LEAD = (
+    "The site build failed again last night, the log shows the bundler running out of "
+    "memory long before the upload step ever starts, and the on-call notes say plainly "
+    "that "
+)
+_LONG_MATCH = "vercel redeploy"
+_LONG_TAIL = (
+    " fixed it the last time this happened, so the runbook now says to try that first "
+    "before paging anyone else on the team about it."
+)
+_LONG_SENTENCE = _LONG_LEAD + _LONG_MATCH + _LONG_TAIL
+
+
+def test_a_long_sentence_quotes_the_words_that_matched():
+    """GRPH-2670. The match sits past QUOTE_MAX into one sentence; the old quote
+    clipped the sentence start and showed nothing that fired. Sabotage: build the
+    quote from the line start again and the matched words vanish from it."""
+    assert len(_LONG_LEAD) > reach_svc.QUOTE_MAX, "fixture no longer clips the match"
+    found = reach_svc.signals(_LONG_SENTENCE)
+
+    assert [s["rule"] for s in found] == ["platform-command"]
+    quote = found[0]["quote"]
+    assert _LONG_MATCH in quote, "the quote does not show the words that fired"
+    assert len(quote) <= reach_svc.QUOTE_MAX
+    assert quote.startswith("…") and quote.endswith("…")
+
+
+def test_a_short_sentence_is_quoted_whole_as_before():
+    text = "Run `railway up` to ship it."
+    assert reach_svc.signals(text)[0]["quote"] == text
+
+
+def test_a_match_near_the_start_of_a_long_line_clips_only_the_tail():
+    """The window gives its unused front context to the tail, and an unclipped
+    side carries no ellipsis — an ellipsis where nothing was cut reads as if
+    words are missing."""
+    text = _LONG_MATCH + " " + ("filler words " * 20) + "end."
+    quote = reach_svc.signals(text)[0]["quote"]
+
+    assert quote.startswith(_LONG_MATCH)
+    assert quote.endswith("…")
+    assert len(quote) <= reach_svc.QUOTE_MAX
+
+
+def test_scrubbed_spans_before_the_match_do_not_shift_the_quote():
+    """The legend scrub blanks spans with spaces of the SAME length so match
+    offsets still index the original line. Sabotage: replace each span with a
+    single space and the window lands ~90 characters early, cutting the match
+    out of its own quote."""
+    legends = " · ".join([
+        "compose/Railway stack",
+        "compose/Railway dashboard",
+        "compose/Railway topology",
+        "compose/Railway legend",
+    ])
+    text = (legends + " · " + ("the build log is long and mostly noise " * 3)
+            + _LONG_MATCH + " my-app" + _LONG_TAIL)
+    found = reach_svc.signals(text)
+
+    assert [s["rule"] for s in found] == ["platform-command"]
+    assert _LONG_MATCH in found[0]["quote"]
+    assert len(found[0]["quote"]) <= reach_svc.QUOTE_MAX
+
+
 # ---- 3b. base parity: a later narrowing has to go red (GRPH-1037) ------------------------
 #
 # The oracle is the grammar-blind matcher on origin/main at 386b62de, the base this
@@ -1202,3 +1272,19 @@ def test_command_shaped_prose_is_refused_without_an_acknowledgement(
             "agent_id": planner, "seat": True}))
         assert "acknowledge_reach=true" in e["message"], name
         assert "platform-command" in e["message"], name
+
+
+def test_the_refusal_quotes_the_matched_words_of_a_long_sentence(
+        client, auth, key, db, proj, planner):
+    """THE CALL (GRPH-2670). The planner reads the refusal, not the signal dict:
+    a quote clipped from the sentence start shows nothing that fired, so they
+    cannot tell which phrase to edit and the next pass refuses again. Sabotage:
+    quote from the line start in `signals` and the matched words leave the
+    refusal message."""
+    item = _item(client, key, "site build", description=_LONG_SENTENCE)
+
+    e = _err(_mcp(client, key, "delegate", {"id": item, "lane": "backend", "tier": "cheap",
+                                            "agent_id": planner, "seat": True}))
+
+    assert _LONG_MATCH in e["message"], "refusal quotes the sentence start, not the match"
+    assert "platform-command" in e["message"]

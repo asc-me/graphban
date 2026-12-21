@@ -541,6 +541,26 @@ export function usePrd(id: string) {
   return useQuery({ queryKey: keys.prd(id), queryFn: () => api.prd(id), enabled: !!id });
 }
 
+/** GRPH-2537: undismissed renames of the PRD that is open. Empty when nobody renamed it. */
+export function usePrdRenumbers(id: string) {
+  return useQuery({
+    queryKey: ["prd-renumbers", id] as const,
+    queryFn: () => api.prdRenumbers(id),
+    enabled: !!id,
+  });
+}
+
+export function useDismissPrdRenumber(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (noticeId: number) => api.dismissPrdRenumber(id, noticeId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["prd-renumbers", id] });
+      qc.invalidateQueries({ queryKey: ["sync", "status"] });
+    },
+  });
+}
+
 /** GRPH-2307: the PRD's watcher opt-in and merge choice, and whether this person may switch them. */
 export function usePrdWatcherOptIn(id: string) {
   return useQuery({ queryKey: keys.prdWatcherOptIn(id), queryFn: () => api.prdWatcherOptIn(id), enabled: !!id });

@@ -197,3 +197,24 @@ Compare two of your runs side by side:
 ```bash
 gbfleet bench compare RUN_A RUN_B --server https://graphban.example.com --project my-project
 ```
+
+## The published snapshot
+
+The benchmarks page on graphban.dev is built from one file: the snapshot the box returns when
+a person names the runs to publish (`POST /api/bench/snapshot`). Nobody edits a number on the
+site. The file's format is
+[`docs/bench-snapshot.schema.json`](bench-snapshot.schema.json), a JSON Schema (draft
+2020-12), and [`docs/bench-snapshot.example.json`](bench-snapshot.example.json) is an example
+of it. `backend/tests/test_bench_snapshot_schema.py` validates the example and a snapshot the
+box builds against the schema, so a field the box writes and the schema does not name fails
+this repository's CI, not the site's.
+
+The site build validates the snapshot against the same schema. A missing or corrupt snapshot,
+or one whose `schema_version` the schema does not name, fails the build. The host publishes
+only a green build, so the live site keeps serving the last good version and nothing partial
+goes live. A change to the format raises `schema_version` and changes the schema in the same
+pull request.
+
+Any string inside a row may be null. Before the snapshot is returned, a scrub pass nulls any
+string that carried an API key, an agent id, a person's or org's name, or an absolute path from
+the machine that ran the bench, and lists where under `redacted`, never what it held.

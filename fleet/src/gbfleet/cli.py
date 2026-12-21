@@ -228,6 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--repo", default=".", help="repository to check (default: cwd)")
     doc.add_argument("--workspace", default=None, help="where worktrees would go")
     doc.add_argument("--adapter", default="", help="vendor you intend to run")
+    doc.add_argument(
+        "--model", default="",
+        help=(
+            "with --adapter qwen-code, run one minimal prompt and PASS only when "
+            "Qwen Code's usage record names this model (GRPH-2662). Other adapters "
+            "ignore it. An unreadable record is UNKNOWN, not PASS"
+        ),
+    )
     doc.add_argument("--server", default="", help="Graphban base URL")
     doc.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
     doc.add_argument("--matrix", default="", help="path to a preference matrix (PRD-37); default is the one shipped with gbfleet")
@@ -1013,6 +1021,10 @@ def report(wave: Wave, out=None) -> None:
     for branch, (asked, ran) in sorted(wave.substituted.items()):
         print(f"SUBSTITUTED {branch}: asked for {asked}, {ran} answered — the measured cell "
               f"belongs to {ran}", file=out)
+    # GRPH-2662. Once per run, not once per child: the first usage record that disagreed
+    # with its request wrote this, and later children do not replace it.
+    if wave.model_notice:
+        print(f"NOTICE {wave.model_notice}", file=out)
     for line in wave.lease_moved:
         print(f"LEASE MOVED {line}", file=out)
     for key, seconds in sorted(wave.silent.items()):
@@ -2743,6 +2755,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             project=args.project,
             matrix_path=args.matrix or None,
             surface=True,
+            model=args.model,
         )
         # FAIL only. An UNKNOWN is loud in the report and does not stop a run — refusing
         # on a check that could not be made would ground the fleet on a slow network.

@@ -28,11 +28,15 @@ def db(client):
 
 
 @pytest.fixture()
-def fake():
+def fake(monkeypatch):
     console = FakeConsole()
     console.add_deployment(ADA, engineer="eng-ada", label="Ada")
     console.add_deployment(BEA, engineer="eng-bea", label="Bea")
     console.specs.reach(PROJECT, ADA, BEA)
+    # create_prd on a linked box asks the console for the id (GRPH-2537) with no
+    # transport of its own, so the client itself has to be stubbed, not just the
+    # calls that pass one.
+    console.install(monkeypatch)
     return console
 
 
@@ -54,10 +58,13 @@ def _push(db, fake, prd, body, parent, grill_state):
 
 @pytest.fixture()
 def synced(db, fake):
+    # Minted before the link and pushed at link time: the seeded core already holds
+    # PRD-1..3, and the fake allocator starts at PRD-1, so a create against the linked
+    # fake would clash with the seed. These tests are about the hold, not allocation.
+    prd = prd_svc.create_prd(db, title="Lost", project_id="core", body=BODY)
     _link(db, ADA)
     db.add(SyncProject(local_project_id="core", cloud_project_id=PROJECT))
     db.commit()
-    prd = prd_svc.create_prd(db, title="Lost", project_id="core", body=BODY)
     base, res = _push(db, fake, prd, BODY, None, "in_progress")
     assert res.status == "ok"
     prd._console_base = base

@@ -71,7 +71,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc1` | **exactly `0.18.78rc1`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc2` | **exactly `0.18.78rc2`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -145,7 +145,7 @@ Omit it and the argv is byte-identical to before this existed.
 | `cursor-agent` | `--model <model>` | **sometimes.** `--list-models` works, but an account with no entitlements answers *"No models available for this account"* — a fact about the account, not the model, so that case passes through too |
 | `grok` | `-m <MODEL>` (also `--model`) | **yes.** `grok models` enumerated `grok-4.6` (default) and `grok-4.5` on the machine this was written on |
 | `gbagent` | `--model <model>` | **when an endpoint is configured.** `gbagent models` asks it what it serves; with no `GBAGENT_BASE_URL` there is nothing to ask and the model passes through |
-| `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A named model for this vendor is a claim the binary will not enforce |
+| `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A free sign-in ignores `-m` entirely and records a fixed model (measured 2026-12-17: `-m qwen4-max` recorded `qwen3.7-plus` in `~/.qwen/usage/token-usage-*.jsonl`). Check with `gbfleet doctor --adapter qwen-code --model <m>`; that file's `model` field is what ran. An API-key provider honors `-m`. A named model for this vendor is a claim the binary will not enforce |
 | `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on; agy 1.5.25 lists only `gemini-4-hydrogen-{low,medium,high,xhigh}`, so the packaged rows name `gemini-4-hydrogen-high` (cheap) and `gemini-4-hydrogen-xhigh` (frontier) (GRPH-2295). A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
 | `codex` | `-m <model>` | **yes.** `codex debug models` prints the catalog as JSON and every `slug` in it counts, hidden ones included. An unknown `-m` gets through startup and then fails the turn (`model is not supported`, exit 1), so it is refused at `resolve` |
 | `dsh` | no `--model` flag; the adapter writes `agent-default-model` into the `--patch` overlay (`provider: deepseek-account`, named model or `deepseek-flash`) | **no.** `--model` is `unknown option`; `dsh models` boots a profile named `models`. A named model is passed through UNCHECKED |
@@ -344,6 +344,23 @@ obvious shapes were wrong in ways the binary does not report.
   the child dies at once (`No auth type is selected`, exit 1).
 - **A wrong `-m` is not refused.** `-m bogus-model-name` ran `qwen3.7-plus`. So the matrix row
   ships with **no model** and stays `unverified` until a spawn walk signs an item off.
+- **A free sign-in ignores `-m`.** Measured 2026-12-17: on a Qwen free sign-in (no API key),
+  `-m qwen4-max`, the settings default `qwen3.8-max`, and a bogus name all recorded
+  `qwen3.7-plus` in `~/.qwen/usage/token-usage-*.jsonl`, exit 0, no warning. The `-o json`
+  init event can echo the name that was asked for while that file names what ran. An
+  API-key provider honors `-m` (the same flag recorded `qwen4-max` on an OpenAI-compatible
+  host). After a child exits, gbfleet stores the usage record's model on the attempt as
+  `served_model`, beside the requested one, and a drain that sees them differ logs one
+  `model_substituted` event per child and one notice for the run.
+  Check a host before pointing a tier at it:
+
+  ```
+  gbfleet doctor --adapter qwen-code --model qwen4-max
+  ```
+
+  PASS only when the usage record written by that prompt names `qwen4-max`. Anything else
+  FAILs and names the model that was served: a free sign-in serves a fixed model; configure
+  an API-key provider. A prompt that leaves no readable record is UNKNOWN, not a pass.
 - **Exit codes:** 0 normal; **55** `FatalBudgetExceededError` when `--max-wall-time` or
   `--max-tool-calls` is exceeded (the JSON tail names which); 1 when the run could not start.
 - **Debug:** `-d` exists but writes to stderr with no file flag, so `--debug` gets nothing from

@@ -317,11 +317,45 @@ def _collision_rows(db: Session, project_id: str, now) -> list[dict]:
     return rows
 
 
+def _prd_link_rows(db: Session, project_id: str, now) -> list[dict]:
+    """Pending PRD-link requests addressed to this project (GRPH-2668): the receiving
+    project's Triage is the inbox for a request, not only the org's Link oversight page.
+    Read straight off the pending `PrdLink`, so accepting or declining it removes the row
+    with no second write to keep in step."""
+    from app.models import Prd, PrdLink
+
+    rows = []
+    for link in db.scalars(select(PrdLink).where(
+            PrdLink.project_b_id == project_id, PrdLink.status == "pending")
+            .order_by(PrdLink.created_at, PrdLink.id)):
+        pa, pb = db.get(Prd, link.prd_a_id), db.get(Prd, link.prd_b_id)
+        rows.append({
+            "id": link.id, "kind": "prd_link",
+            "title": f"PRD link request: {link.reason}",
+            "age_seconds": _age(link.created_at, now),
+            "by": link.requested_by, "reason": link.reason, "paths": [],
+            # The requesting PRD is named by key only: a pending link shares no title
+            # (services.links.render_prd_link). The receiving side is the viewer's own.
+            "from": {"id": pa.key if pa is not None else link.prd_a_id},
+            "to": {"id": pb.key if pb is not None else link.prd_b_id,
+                   "title": pb.title if pb is not None else None},
+        })
+    return rows
+
+
+def _pending_link_count(db: Session, project_id: str) -> int:
+    """The Triage row count for pending link requests, as one COUNT (GRPH-2668)."""
+    from app.models import PrdLink
+
+    return db.scalar(select(func.count()).select_from(PrdLink).where(
+        PrdLink.project_b_id == project_id, PrdLink.status == "pending")) or 0
+
+
 def _tab_of(row: dict) -> set[str]:
     kind = row["kind"]
     if kind == "bug":
         return {"all", "bugs"}
-    if kind in ("feature", "enhancement"):
+    if kind in ("feature", "enhancement", "prd_link"):
         return {"all", "requests"}
     if kind == "blocker":
         return {"all", "blockers"}
@@ -337,7 +371,8 @@ def feed(db: Session, project_id: str) -> dict:
     rows: list[dict] = []
     failed: list[str] = []
     for name, fn in (("requests", _request_rows), ("blockers", _blocker_rows),
-                     ("collisions", _collision_rows), ("answered", _answered_rows)):
+                     ("collisions", _collision_rows), ("prd_links", _prd_link_rows),
+                     ("answered", _answered_rows)):
         try:
             rows.extend(fn(db, project_id, now))
         except Exception:  # noqa: BLE001 — one source failing must not hide the others
@@ -364,17 +399,18 @@ def feed(db: Session, project_id: str) -> dict:
 def waiting_count(db: Session, project_id: str) -> int | None:
     """The Triage page's "waiting" number without building its rows (GRPH-2143).
 
-    The same three sources `feed` counts under `all` — untriaged requests, blockers and
-    collisions; answered receipts are listed but not waiting. Requests are one COUNT rather
-    than `_request_rows`, which runs a duplicate search per request: every untriaged request
-    is one row there, so the count is the same. None when a source fails: a number that left
-    one source out would read as a smaller queue, not as an unread one.
+    The same sources `feed` counts under `all` — untriaged requests, blockers, collisions and
+    pending PRD-link requests; answered receipts are listed but not waiting. Requests and link
+    requests are one COUNT each rather than their row builders: every untriaged request and
+    every pending link is one row there, so the count is the same. None when a source fails: a
+    number that left one source out would read as a smaller queue, not as an unread one.
     """
     now = utcnow()
     try:
         return (req_svc.untriaged_count(db, project_id)
                 + len(_blocker_rows(db, project_id, now))
-                + len(_collision_rows(db, project_id, now)))
+                + len(_collision_rows(db, project_id, now))
+                + _pending_link_count(db, project_id))
     except Exception:  # noqa: BLE001 — unknown, never a short count
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()
@@ -404,8 +440,8 @@ def _monotonic() -> float:
 
 
 def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
-    """What the blocker and collision rows are computed from, in one statement."""
-    from app.models import CollisionDecision, Link
+    """What the blocker, collision and pending-link rows are computed from, in one statement."""
+    from app.models import CollisionDecision, Link, PrdLink
 
     def sub(*cols, model, where=()):
         return select(*cols).select_from(model).where(model.project_id == project_id, *where)
@@ -419,13 +455,17 @@ def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
             where=(CollisionDecision.undone_at.is_(None),
                    CollisionDecision.expired_at.is_(None))).scalar_subquery(),
         sub(func.max(CollisionDecision.created_at), model=CollisionDecision).scalar_subquery(),
+        # Pending links only, so a request, a decision or a reopen each move the fingerprint
+        # (GRPH-2668). PrdLink has no `project_id`; the receiving side is project_b_id.
+        select(func.count()).select_from(PrdLink).where(
+            PrdLink.project_b_id == project_id, PrdLink.status == "pending").scalar_subquery(),
     )).one()
     return tuple(str(v) for v in row)
 
 
 def held_waiting_count(db: Session, project_id: str) -> int | None:
-    """`waiting_count` for a read made on every route: the same number, with the blocker and
-    collision part held while its fingerprint is unchanged and for at most
+    """`waiting_count` for a read made on every route: the same number, with the blocker,
+    collision and pending-link part held while its fingerprint is unchanged and for at most
     `WAITING_HOLD_SECONDS`. A hit costs two statements whatever the project holds. None when
     a source fails, as `waiting_count`; a failure is never held."""
     try:
@@ -442,7 +482,8 @@ def held_waiting_count(db: Session, project_id: str) -> int | None:
         return requests + held[2]
     now = utcnow()
     try:
-        rest = len(_blocker_rows(db, project_id, now)) + len(_collision_rows(db, project_id, now))
+        rest = (len(_blocker_rows(db, project_id, now)) + len(_collision_rows(db, project_id, now))
+                + _pending_link_count(db, project_id))
     except Exception:  # noqa: BLE001
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()

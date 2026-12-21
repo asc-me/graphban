@@ -327,7 +327,7 @@ def holders_on(mapping: SyncProject | None) -> bool:
             and mapping.reported_sync == EFFECTIVE_FULL)
 
 
-def held_parent_hash(db: Session, prd_id: str) -> str | None:
+def held_parent_hash(db: Session, prd_id: str, project_id: str | None = None) -> str | None:
     """The console's protocol-2 version of ``prd_id``: the ``parent_hash`` a push sends.
 
     ``SpecPublish.held_hash`` is the ``base_hash`` the console assigned on the last push or
@@ -337,7 +337,10 @@ def held_parent_hash(db: Session, prd_id: str) -> str | None:
     hash, behind-retries included. ``None`` is a spec the box holds no console version of;
     only that push goes out with no parent and can be renumbered.
     """
-    row = db.get(SpecPublish, prd_id)
+    if project_id is None:
+        row = db.get(SpecPublish, prd_id)
+    else:
+        row = db.get(SpecPublish, (project_id, prd_id))
     if row is None:
         return None
     return row.held_hash or None
@@ -359,7 +362,7 @@ def keep_last_copy(db: Session) -> list[str]:
         if not spec_pull.is_prd_copy(row):
             continue  # intent, strategy and boards are not PRDs: left as pulled
         project = db.get(Project, row.project_id)
-        if project is not None and db.get(Prd, row.prd_id) is None:
+        if project is not None and db.get(Prd, (project.id, row.prd_id)) is None:
             number = _free_number(db, project.id, row.prd_id)
             if number is not None:
                 prd_id = row.prd_id
@@ -370,7 +373,8 @@ def keep_last_copy(db: Session) -> list[str]:
                        title=row.title or prd_id, status="draft", version="v0.1",
                        body=body, linked=[], created_by=None))
             db.flush()
-            db.add(PrdVersion(prd_id=prd_id, version="v0.1", date="just now", body=body,
+            db.add(PrdVersion(prd_id=prd_id, project_id=project.id, version="v0.1",
+                              date="just now", body=body,
                               note="Kept from the console's last copy on unlink."))
             kept.append(prd_id)
         db.delete(row)

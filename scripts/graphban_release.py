@@ -27,6 +27,7 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py promote fleet-v0.18.76.post1
     python3 scripts/graphban_release.py promote 2026.12.52 fleet-v0.18.78  # box first
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
+    python3 scripts/graphban_release.py check-fleet-tag fleet-v0.18.78rc1 --pr 3430  # or the branch
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # no pre-release: X.Y.Z -> rc1
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # promotion: rcN -> X.Y.Z
     python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
@@ -1489,8 +1490,28 @@ def released_with_at(repo: pathlib.Path, ref: str, *, git_run=None) -> str | Non
     return m.group(2) if m and parse_calver(m.group(2)) else None
 
 
+def bump_pr_head(repo: pathlib.Path, pr: str, *, git_run=None, gh_run=None) -> str:
+    """The bump PR's head commit sha: a PR number read through `gh`, or a branch/ref by git.
+
+    "" when it cannot be read — the sha must resolve in THIS clone, so an unfetched head is
+    unreadable, not a guess. GRPH-2667: this is the commit `check-fleet-tag` suggests tagging
+    when the merge commit carries backend changes newer than the published CalVer.
+    """
+    pr = (pr or "").strip()
+    if not pr:
+        return ""
+    if pr.isdigit():
+        data = _gh_json((gh_run or gh)(["pr", "view", pr, "--json", "headRefOid"]))
+        sha = data.get("headRefOid", "") if isinstance(data, dict) else ""
+        if not sha:
+            return ""
+        pr = sha
+    proc = (git_run or git)(repo, "rev-parse", "--verify", f"{pr}^{{commit}}", check=False)
+    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+
 def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: dt.date,
-                    git_run=None) -> tuple[bool, str]:
+                    git_run=None, pr_head: str = "") -> tuple[bool, str]:
     """(ok, message). Refuses a `fleet-v*` tag whose range has backend changes in no CalVer.
 
     The range is the previous fleet tag to `ref`. The newest backend-touching commit in it must
@@ -1501,6 +1522,11 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
       the 2026-12-13 fleet tag raced): that version, and the fix is `publish`.
     - otherwise the next one, and the fix is stamp, merge, then publish — `publish` refuses a
       ref that does not carry the version.
+
+    `pr_head` is the reviewed bump PR's head commit (`bump_pr_head`). When it is known and
+    passes this same check, the refusal suggests tagging it instead of cutting another CalVer
+    (GRPH-2667): the merge commit carries whatever backend change merged after the stamp, the
+    bump head does not. A head that does not pass earns no suggestion.
     """
     run = git_run or git
     want = parse_fleet_tag(tag)
@@ -1529,6 +1555,14 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
                       + (f"; RELEASED_WITH {stamped_with}" if stamped_with else ""))
     why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
            f"CalVer contains.")
+    if pr_head:
+        head_ok, _ = check_fleet_tag(repo, tag, ref=pr_head, today=today, git_run=run)
+        if head_ok:
+            return False, (
+                f"{why} The reviewed bump head {pr_head[:12]} passes this check: tag it "
+                f"instead of cutting another CalVer — git tag {tag} {pr_head} && "
+                f"git push origin {tag}. {ref} carries backend changes that merged after "
+                f"the bump was cut; the bump head does not.")
     tags = existing_tags(repo, git_run=run)
     # `--contains` above only sees tags this clone has. A CalVer that exists on origin and not
     # here may already carry the change, so naming a new cut would be a guess.
@@ -1551,8 +1585,16 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
 
 
 def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.date,
-                        git_run=None) -> int:
-    ok, msg = check_fleet_tag(repo, tag, ref=ref, today=today, git_run=git_run)
+                        git_run=None, pr: str = "", gh_run=None) -> int:
+    pr_head = ""
+    if pr:
+        pr_head = bump_pr_head(repo, pr, git_run=git_run, gh_run=gh_run)
+        if not pr_head:
+            return _fail(f"--pr {pr!r}: the bump PR head is not readable in this clone "
+                         f"(gh pr view / git rev-parse). Fetch the branch or pass its head "
+                         f"sha, then rerun — an unreadable head is not a head that passed")
+    ok, msg = check_fleet_tag(repo, tag, ref=ref, today=today, git_run=git_run,
+                              pr_head=pr_head)
     if not ok:
         return _fail(msg)
     print(msg)
@@ -1997,6 +2039,26 @@ def roll_out_step(version: str) -> str:
             f"The other hosts wait until the canary passes.")
 
 
+def tag_step(version: str) -> str:
+    """The tag instruction `fleet-bump` prints: the reviewed bump head, not the merge commit.
+
+    GRPH-2667: with drains merging continuously, the squash-merge commit almost always carries
+    backend changes newer than the published CalVer, and `check-fleet-tag` refuses a tag on it
+    (fleet-v0.18.76 and fleet-v0.18.78rc1 both died there). The bump head was cut right after
+    the CalVer published and passes. Promotion is the final tag on that same commit.
+    """
+    m = _FLEET_VER_RE.fullmatch(version)
+    promo = ""
+    if m and m.group(4):
+        promo = (f" Promotion is the final tag fleet-v{m.group(1)}.{m.group(2)}.{m.group(3)} "
+                 f"on that same commit.")
+    return (f"Commit, open a PR, merge it to main, then tag the reviewed bump HEAD (the PR "
+            f"head commit), not the merge commit: git tag fleet-v{version} <bump-head-sha> "
+            f"&& git push origin fleet-v{version}. The merge commit also carries whatever "
+            f"backend change merged after the CalVer stamp, which check-fleet-tag refuses; "
+            f"the bump head is what passed review.{promo}")
+
+
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
     version = normalize_tag(version.strip().removeprefix("fleet-v"))
     try:
@@ -2007,8 +2069,7 @@ def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) 
     for rel in written:
         print(f"  {rel.as_posix()}")
     print()
-    print(f"Commit, open a PR, merge to main, then: git tag fleet-v{version} && "
-          f"git push origin fleet-v{version}")
+    print(tag_step(version))
     print()
     print(roll_out_step(version))
     return 0
@@ -3694,6 +3755,10 @@ def main(argv: list[str] | None = None) -> int:
                              help="refuse a fleet-v* tag whose backend changes are in no CalVer")
     p_fleet.add_argument("tag")
     p_fleet.add_argument("--ref", default="HEAD")
+    p_fleet.add_argument("--pr", default="",
+                         help="the bump PR number, or its branch/head sha: when that head "
+                              "passes, the refusal suggests tagging it instead of cutting "
+                              "another CalVer")
 
     p_major = sub.add_parser(
         "check-major-bump",
@@ -3792,7 +3857,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "stamp":
         return cmd_stamp(repo, args.version or None, today=today)
     if args.cmd == "check-fleet-tag":
-        return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
+        return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today, pr=args.pr)
     if args.cmd == "check-major-bump":
         return cmd_check_major_bump(repo, args.tag, ref=args.ref,
                                     notes_path=args.notes or None)
