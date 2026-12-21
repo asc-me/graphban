@@ -204,7 +204,9 @@ def _note_lapsed_live(wave, child, item_id: str) -> None:
 # adapters and seats and renews the leases its live seats still build (`keep`); a lease whose
 # seat is gone is given back on that cycle. A host that stops lapses on the drain's window, and
 # another host may then take its work — after checking that the dead host's branch did not move
-# after the lease lapsed. If it moved, the cluster is held for a person instead of built twice.
+# after the lease lapsed. If it moved with work that has not landed, the items that OWN that
+# branch are held for a person instead of built twice (GRPH-2677); a move whose PR is merged
+# with an identical tree already landed, and is taken.
 
 #: How often `keep` posts when nothing it holds changed, as a share of the lease window: three
 #: posts fit in one window, so one missed post never lapses a live seat's lease.
@@ -272,6 +274,53 @@ def remote_tip(repo):
             return False, None
         return True, (got.sha if got.exists else None)
     return tip
+
+
+def merged_landed(repo):
+    """`(branch, head) -> bool | None` for `DrainLeases(landed=…)` (GRPH-2677).
+
+    True when the branch's PR is MERGED and the remote head's tree is exactly the merge
+    commit's tree: the move carries nothing a person needs to look at, so a lapsed lease on
+    it is taken, not held. False when the forge could be read and the PR is not merged, or
+    the trees could be read and differ. None when any of it could not be read — an unread
+    landing is not a landed one, and the hold stands.
+
+    `head` is the last commit the lease holder reported: it tells this branch's PR apart from
+    an older PR of a reused branch name (the `propose` lookup's own rule).
+    """
+    from . import propose as propose_mod
+
+    def landed(branch: str, head: str | None) -> bool | None:
+        pr, _line = propose_mod._existing_any(repo, branch, head=head or "")
+        if not pr:
+            return None
+        if str(pr.get("state") or "").upper() != "MERGED":
+            return False
+        full, _err = propose_mod.view(repo, pr["url"])
+        merge = propose_mod._merge_commit(full or {})
+        if not merge:
+            return None
+        named = wt_mod.remote_name(repo, branch)
+        if not named.known or not named.exists or not named.sha:
+            return None
+        remote = wt_mod.remote_for(repo)
+        if not remote:
+            return None
+        # Both trees must be readable HERE: the tip was pushed by a host that may be gone,
+        # and the merge commit landed on a trunk this clone may last have fetched before it.
+        wt_mod._git(repo, "fetch", "--quiet", remote, branch, check=False)
+        trunk = wt_mod.default_ref(repo, remote)
+        if trunk:
+            wt_mod.refresh_ref(repo, remote, trunk)
+        tip_tree = wt_mod._git(repo, "rev-parse", "--verify", "--quiet",
+                               f"{named.sha}^{{tree}}", check=False).strip()
+        merge_tree = wt_mod._git(repo, "rev-parse", "--verify", "--quiet",
+                                 f"{merge}^{{tree}}", check=False).strip()
+        if not tip_tree or not merge_tree:
+            return None
+        return tip_tree == merge_tree
+
+    return landed
 
 
 def _probe(fn, repo):
@@ -349,17 +398,22 @@ class DrainLeases:
     `held` maps the seed a cluster was seated under to the items leased with it. `client` is the
     supervisor's Graphban client (`post_cluster_lease`, `post_drain_host`); `tip(branch)` is how
     a moved branch is read (`remote_tip(repo)`), injectable so the decision is tested without git.
+    `landed(branch, head)` is how a moved branch whose work already landed is read
+    (`merged_landed(repo)`, GRPH-2677): its PR merged and the head's tree the merge commit's.
     Every failure to reach the server fails CLOSED: a cluster whose lease was not granted is
-    never seated, and an unread remote tip never takes a lapsed lease.
+    never seated, an unread remote tip never takes a lapsed lease, and an unread landing is
+    not a landed one — the hold stands.
     """
 
     def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
-                 clock=time.monotonic, state_dir=None, scopes: list[str] | None = None):
+                 clock=time.monotonic, state_dir=None, scopes: list[str] | None = None,
+                 landed=None):
         self.client = client
         self.drain = drain
         self.agent_id = agent_id
         self.host = host
         self.tip = tip
+        self.landed_probe = landed
         self.clock = clock
         # Where this machine's host id is saved (GRPH-2596). None keeps the id in memory
         # only, so a unit test that never passes a directory does not write ~/.config.
@@ -418,6 +472,19 @@ class DrainLeases:
             return True
         return not _same_commit(sha, head)
 
+    def landed(self, branch: str, head: str | None) -> bool | None:
+        """Whether a moved branch's work already landed (GRPH-2677): its PR merged and the
+        branch head's tree identical to the merge commit's, so the move carries nothing a
+        person needs to look at. None when it cannot be read — no probe, a probe that raised,
+        or an answer that is not a verdict. An unread landing is not a landed one."""
+        if self.landed_probe is None:
+            return None
+        try:
+            got = self.landed_probe(branch, head)
+        except Exception:  # noqa: BLE001 — an unread landing is not a landed one
+            return None
+        return got if isinstance(got, bool) else None
+
     def note_capabilities(self, capabilities: list[str] | None) -> None:
         """Remember an explicit list. None does not clear one already posted."""
         if capabilities is None:
@@ -463,6 +530,7 @@ class DrainLeases:
         branches = sorted({(str(x.get("branch") or ""), x.get("head") or None,
                             str(x.get("host") or "another host"),
                             str(x.get("lapsed_at") or "")) for x in lapsed})
+        landed_branches: list[str] = []
         for branch, head, host, lapsed_at in branches:
             moved = self.moved(branch, head)
             if moved is None:
@@ -471,10 +539,22 @@ class DrainLeases:
                           "not be read on the remote; not taken until it can be", item=seed)
                 return False
             if moved:
+                # GRPH-2677. A move whose work already landed — the branch's PR merged and
+                # the head's tree the merge commit's — carries nothing a person must look at.
+                if self.landed(branch, head) is True:
+                    if branch not in landed_branches:
+                        landed_branches.append(branch)
+                    self._say(f"landed:{seed}:{branch}", "cluster_lapse_landed",
+                              f"{seed}: host {host}'s branch {branch} moved after its cluster "
+                              "lease lapsed, but its PR is merged and the head's tree is the "
+                              "merge commit's; the work already landed", item=seed)
+                    continue
                 reason = (f"host {host}'s branch {branch} moved after its cluster lease lapsed "
                           f"at {lapsed_at} (last reported {head or 'no commit'}); look at that "
                           "branch before this work is built again")
-                held = self._ask(items, hold=True, reason=reason)
+                # The branch goes with the ask: the server holds only the items whose lease
+                # names it, not the whole cluster (GRPH-2677).
+                held = self._ask(items, hold=True, reason=reason, branch=branch)
                 if held is not None and held.get("held"):
                     observe.emit("cluster_held_for_person", item=seed,
                                  detail=f"{seed}: held for a person: {reason}")
@@ -482,9 +562,12 @@ class DrainLeases:
         took = self._ask(items, takeover=True)
         if took is not None and took.get("granted"):
             self.held[seed] = items
+            branch_note = (
+                f"the moved branch {', '.join(landed_branches)} already landed (PR merged, "
+                "identical tree)" if landed_branches else "its branch did not move")
             observe.emit("cluster_taken_over", item=seed,
                          detail=f"{seed}: host {branches[0][2]}'s cluster lease lapsed and "
-                                "its branch did not move; this host builds it")
+                                f"{branch_note}; this host builds it")
             return True
         return False
 

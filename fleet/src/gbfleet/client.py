@@ -614,18 +614,22 @@ class Graphban:
 
     def post_cluster_lease(self, *, agent_id: str, drain: str, items: list[str],
                            host: str = "", takeover: bool = False, release: bool = False,
-                           hold: bool = False, reason: str = "",
+                           hold: bool = False, reason: str = "", branch: str = "",
                            scopes: list[str] | None = None,
                            timeout: float = 10.0) -> dict:
         """Lease a cluster of this host's drain whole, take a lapsed one, hold one for a
         person, or give one back (GRPH-2411). `granted` in the reply is whether this host may
         seat it. Raises ObservationRefused when it did not land — an unread lease is not held.
 
+        `branch` names the moved branch on a hold, so the server holds only the items whose
+        lease names it (GRPH-2677). Omitted holds the whole cluster, as an older caller does.
         `scopes` (GRPH-2594) limits this ask to those scope keys. Omitted seats any scope
         the host's declaration allows."""
         payload = {"agent_id": agent_id, "drain": drain, "items": list(items), "host": host,
                    "takeover": takeover, "release": release, "hold": hold, "reason": reason,
                    "project_id": self.project_id or None}
+        if branch:
+            payload["branch"] = branch
         if scopes:
             payload["scopes"] = list(scopes)
         got = self._post(CLUSTER_LEASE_PATH, payload, timeout=timeout, strict=True)
