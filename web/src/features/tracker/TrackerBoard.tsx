@@ -245,6 +245,25 @@ function BoardCard({
             {t}
           </span>
         ))}
+        {item.backport && (
+          <span
+            data-testid="backport-state"
+            className="rounded-[5px] border border-line-2 px-1.5 py-px font-mono text-[10px] text-muted"
+            title={
+              item.backport.on_stable
+                ? "This fix is on stable"
+                : item.backport.state === "conflict"
+                  ? "The cherry-pick onto stable conflicted"
+                  : "This fix is not on stable yet"
+            }
+          >
+            {item.backport.on_stable
+              ? "on stable"
+              : item.backport.state === "conflict"
+                ? "backport conflict"
+                : "not on stable"}
+          </span>
+        )}
         {item.effort > 0 && (
           <span className="rounded-md bg-surface-4 px-1.5 py-px font-mono text-[10px] text-muted-2" title="Effort">
             {item.effort} pts
