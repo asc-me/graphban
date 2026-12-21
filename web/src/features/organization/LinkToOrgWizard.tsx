@@ -965,7 +965,7 @@ export function LinkToOrgWizard({
           />
           {envUrl ? (
             <p id="console-url-help" className="flex flex-wrap items-baseline gap-2 text-small text-faint">
-              <span className="font-mono text-[10px] uppercase tracking-wide text-muted">SOURCE · env</span>
+              <span className="font-mono text-[10px] uppercase tracking-wide text-muted">SOURCE · env</span>{" "}
               <span>
                 Set by this deployment's environment. Change{" "}
                 <code className="font-mono text-[10.5px]">SYNC_CLOUD_URL</code> to move it.

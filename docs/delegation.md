@@ -172,7 +172,10 @@ gbfleet mcp --repo . --server <url> --project <project> \
 ```
 
 - **`--project` matters when the credential spans several projects.** It is named on every
-  call so the spawn lands where the seats were minted.
+  call so the spawn lands where the seats were minted. Left out, `gbfleet mcp` resolves the
+  project from the checkout (git remote, then directory name) and exits 2 when that names
+  none or several; `--repo` left out is the checkout around cwd
+  ([`fleet/README.md`](../fleet/README.md)).
 - **`--tier` is optional.** A flag, when present, *is* the resolution, and the spawn reply
   says `source: flag`. Without one, the tier resolves through the shipped preference matrix
   — harness × model × lane × tier, filtered by what is installed on this machine, your

@@ -618,6 +618,14 @@ Or hand the local surface to a planner over stdio:
 GBFLEET_API_KEY=... gbfleet mcp --server https://cloud.agentldgr.dev
 ```
 
+With no `--repo` and no `--project`, both come from the directory it was started in
+(GRPH-2688). The repository is the checkout around cwd. The project is the one readable
+project whose `repo_url` is one of that checkout's git remotes, or, when no remote matches,
+the one whose id or name is the checkout's directory name. Anything else exits 2 with the
+reason on stderr and serves nothing: no match, several matches, a project whose repository
+could not be read (it may be the one that matches), or a server that did not answer. Name
+the project with `--project` to skip the lookup; a named project is used as given.
+
 `spawn` starts **one** child and takes no count. The planner decides how many to run —
 it holds both servers, so it can read `collision_clusters` and `get_backlog` itself, mint
 that many seats, and call `spawn` once each. The supervisor executes.
