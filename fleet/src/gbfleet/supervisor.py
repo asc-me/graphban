@@ -687,6 +687,9 @@ def item_status(client: Graphban) -> dict[str, dict]:
             # resumes. Absent from the lean projection; `fields=full` carries both.
             "branch": row.get("branch") or "",
             "bounce_reason": row.get("bounce_reason") or "",
+            # GRPH-2622: a conflicted backport is cut from stable. `_start` can
+            # only see that when this snapshot keeps the column.
+            "backport": row.get("backport") if isinstance(row.get("backport"), dict) else {},
         }
     return out
 
@@ -1594,6 +1597,42 @@ def _worktree_in_resume_error(detail: str) -> str:
     return raw.strip()
 
 
+def conflict_backport_resume(repo: Path, row: dict | None) -> tuple[str, str]:
+    """The branch and stable sha a conflicted backport is rebuilt from.
+
+    ``("", "")`` when this row is not a backport conflict. ``(branch, "")``
+    when it is and ``stable`` is not in this clone: the caller must not cut
+    from main. An existing branch is left where the builder put it. A missing
+    one is created at stable, which is the conflicted pick's base.
+    """
+    if not isinstance(row, dict):
+        return "", ""
+    column = row.get("backport")
+    if not isinstance(column, dict) or str(column.get("state") or "") != "conflict":
+        return "", ""
+    item_id = str(row.get("id") or "").strip()
+    named = str(column.get("branch") or "").strip()
+    branch = named if named.startswith("backport/") else propose_mod.backport_branch(item_id)
+    if not branch.startswith("backport/"):
+        return "", ""
+    onto = propose_mod.stable_rev(repo)
+    if not onto:
+        return branch, ""
+    if not wt_mod.branch_exists(repo, branch):
+        try:
+            wt_mod._git(repo, "branch", branch, onto)
+        except wt_mod.GitError:
+            return branch, ""
+    return branch, onto
+
+
+def proposal_base(branch: str, wave_base: str) -> str:
+    """The PR base. A ``backport/`` branch is proposed into ``stable``."""
+    if (branch or "").startswith("backport/"):
+        return propose_mod.STABLE_BRANCH
+    return wave_base
+
+
 def _start(
     wave: Wave,
     seats: Sequence[Seat],
@@ -1664,13 +1703,27 @@ def _start(
             # work. Bound seats know the item; resume THAT branch, merged with the
             # wave base. Unbound seats still take salvage, then a fresh cut.
             row = (items or {}).get(seat.item) if seat.item else None
-            bounced = wt_mod.bounce_branch_of(row)
-            if not bounced:
-                # GRPH-1390: a committed or salvaged prior attempt is continued, never
-                # rebuilt from the base.
-                bounced = wt_mod.prior_branch_of(repo, row, base)
-                if bounced:
-                    observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
+            # GRPH-2622. A conflicted backport is rebuilt on `backport/<id>` from
+            # stable. Resuming the item's main branch, or cutting from the wave
+            # base, opens a PR into main that the merger will not land.
+            resume_base = base
+            conflict_branch, conflict_base = conflict_backport_resume(repo, row)
+            if conflict_branch and not conflict_base:
+                wave.resume_misses.append(
+                    f"{conflict_branch}: stable is not in this clone; not cutting from main"
+                )
+                raise ResumeBlocked(seat.item or "", conflict_branch, "")
+            if conflict_branch:
+                bounced = conflict_branch
+                resume_base = conflict_base
+            else:
+                bounced = wt_mod.bounce_branch_of(row)
+                if not bounced:
+                    # GRPH-1390: a committed or salvaged prior attempt is continued, never
+                    # rebuilt from the base.
+                    bounced = wt_mod.prior_branch_of(repo, row, base)
+                    if bounced:
+                        observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
             if bounced and bounced in taken:
                 # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
                 # branch has no PR, and the item would go to review naming it, refused to
@@ -1706,7 +1759,7 @@ def _start(
                         generator, generated = _regen_config(client)
                         tree = wt_mod.resume_bounced(
                             repo, workspace / f"{wave_name}-{slot}-bounce", bounced,
-                            base=base, generator=generator, generated=generated,
+                            base=resume_base, generator=generator, generated=generated,
                         )
                         wave.resumed.append(bounced)
                         taken.add(bounced)
@@ -4228,6 +4281,11 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     # directory by the time this runs — resolving the repo from a path that no longer
     # exists is how the first version of this failed every wave.
     target = tree.branch
+    # Computed from the child's branch, before a rejected push renames it.
+    # A backport seat is proposed into stable. Every other branch keeps the
+    # wave base, and the call below still passes that name: the integration
+    # --base pin reads `base_override=base_branch`.
+    base_branch = proposal_base(tree.branch, base_branch)
     divert_reason = ""
     item = ""
     if child is not None:
@@ -5517,7 +5575,10 @@ class Merger:
                     continue
             # GRPH-1719: a merge this supervisor already recorded is read from the item, so
             # a restarted process does not look the PR up again.
-            if _merge_recorded(row):
+            # GRPH-2622. A main-merge receipt is not the end of a backport: the
+            # stable cherry-pick still has to be opened. Skipping here is how a
+            # restarted merger would never ask.
+            if _merge_recorded(row) and not propose_mod.backport_outstanding(row):
                 self._seen.add(item_id)
                 self.watching.pop(item_id, None)
                 receipt = propose_mod.merge_receipt(row)
@@ -5681,7 +5742,7 @@ class Merger:
             self.watching.pop(item_id, None)
             return None
         selector = propose_mod.pr_selector(item) or self.watching.get(item_id, "")
-        if propose_mod.merge_receipt(item):
+        if propose_mod.merge_receipt(item) and not propose_mod.backport_outstanding(item):
             # GRPH-1709: this merge landed and was written down, so there is nothing left to
             # ask GitHub — and every call this would make shares one rate limit with every
             # other drain on the account. When `view` misses under that limit the pass reads
@@ -5690,6 +5751,11 @@ class Merger:
             # Skipped, which is final: the item leaves `watching` and no later tick re-asks.
             self.watching.pop(item_id, None)
             return self._recorded_skip(item_id, item, selector)
+        if propose_mod.merge_receipt(item) and propose_mod.backport_outstanding(item):
+            # GRPH-2622. Main has landed. Stable has not. Returning the recorded
+            # skip here would drop the cherry-pick on every later tick.
+            self._advance_backport(wave, item)
+            return None
         if propose_mod.uncovered_merge(item):
             # GRPH-2511: already found merged at an unreviewed head and written down.
             self.watching.pop(item_id, None)
@@ -5741,6 +5807,9 @@ class Merger:
             got = self._require_on_default(got)
         if got.ok and got.commit:
             got = self._record(wave, got)
+            if propose_mod.marked_for_stable(item):
+                # The receipt just written is not on this in-memory item yet.
+                self._advance_backport(wave, item, main_commit=got.commit)
         if got.uncovered and got.skipped and not got.ok:
             self._record_uncovered(wave, got)
         if got.conflicts or got.rereview:
@@ -6013,6 +6082,62 @@ class Merger:
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             wave.failures.append(
                 f"{item_id}: reopened to next but the note was not recorded ({exc})")
+
+    def _advance_backport(self, wave: Wave, item: dict, main_commit: str = "") -> None:
+        """Open or land the stable cherry-pick for one item (GRPH-2622).
+
+        A conflict reopens the same item to `next`. That is not `bounce`: the
+        server refuses a bounce once the main merge receipt is on the row.
+        """
+        item_id = str(item.get("id") or "")
+        try:
+            from .until_merge import advance_stable_backport
+            result = advance_stable_backport(
+                self.repo, item,
+                green=propose_mod.green_commits(item),
+                main_commit=main_commit,
+            )
+        except Exception as exc:  # noqa: BLE001 — a backport miss is not a failed main merge
+            observe.emit("merge_unread", item=item_id,
+                         detail=f"backport not advanced: {exc}")
+            return
+        if result is None or not result.write:
+            return
+        self._write_backport(item_id, result)
+        if result.state == "on_stable":
+            self._seen.add(item_id)
+            self.watching.pop(item_id, None)
+        elif result.reopen:
+            self._seen.discard(item_id)
+            self.watching.pop(item_id, None)
+
+    def _write_backport(self, item_id: str, result) -> None:
+        note = f"gbfleet: backport {result.state} — {result.reason}".strip()
+        evidence: list[dict] = [{"kind": "note", "detail": note[:500]}]
+        if result.state == "on_stable" and result.stable_commit:
+            # Not a main-merge receipt: the detail must not start with
+            # "merged by gbfleet:".
+            evidence.append({
+                "kind": "url",
+                "detail": f"{propose_mod.BACKPORT_MERGED_DETAIL} {result.stable_commit[:12]}",
+                "url": result.pr,
+                "commit": result.stable_commit,
+            })
+        fields: dict = {"id": item_id, "backport": result.column(), "evidence": evidence}
+        if result.reopen:
+            fields["status"] = "next"
+            # The column is what the next cut reads. `branch` is what a reviewer
+            # fetches, and only a planner may write it. An unidentified fleet key
+            # refuses the whole update, which would also drop the conflict state.
+            if self.agent_id and result.branch:
+                fields["branch"] = result.branch
+        try:
+            self.client.call("update_item", **fields)
+        except NotPermitted as exc:
+            self._disable(f"cannot record the backport of {item_id}: {exc}")
+        except (ToolFailed, ServerUnreachable) as exc:
+            observe.emit("merge_unread", item=item_id,
+                         detail=f"backport not recorded: {exc}")
 
     def _record(self, wave: Wave, got: "propose_mod.Merged") -> "propose_mod.Merged":
         """The receipt. `commit` is on the row so `deps._commits` reads the merge commit as

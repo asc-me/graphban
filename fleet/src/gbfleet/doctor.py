@@ -507,9 +507,10 @@ def check_project(report: Report, server: str, api_key: str | None, project: str
 def _reinstall_remedy(box_channel: str = "") -> str:
     """The byte-drift remedy. Stable (and an unread channel) keep the `@latest` command.
 
-    Beta names `--prerelease allow`. The stable spelling is what
-    `tests/test_installed_matches_checkout.py` and `docs/upgrading.md` pin; the beta
-    spelling still contains `graphban-fleet@latest`.
+    Beta names `--prerelease if-necessary-or-explicit` (GRPH-2672 — `allow` let
+    dependencies resolve to pre-releases and killed the install). The stable spelling
+    is what `tests/test_installed_matches_checkout.py` and `docs/upgrading.md` pin;
+    the beta spelling still contains `graphban-fleet@latest`.
     """
     if box_channel == server_compat.CHANNEL_BETA:
         cmd = server_compat.install_command(server_compat.CHANNEL_BETA)

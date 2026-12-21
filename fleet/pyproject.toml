@@ -15,7 +15,10 @@ requires-python = ">=3.12"
 # them. `tests/test_packaging.py` fails if any of those appear here, because the
 # only thing keeping a dependency list thin is something that objects when it isn't.
 dependencies = [
-    "httpx>=0.28",
+    # GRPH-2672: httpx 1.0 pre-releases remove `ReadTimeout`, which client.py subclasses at
+    # import time. Without the cap, any pre-release resolution (`--prerelease allow`) picks
+    # httpx 1.0.devN and every gbfleet command dies at import.
+    "httpx>=0.28,<1",
     # GRPH-2665: a model limit's reset is parsed in the vendor's named zone
     # ("America/New_York"). Windows ships no tz database, so without the first-party
     # tzdata fallback ZoneInfo raises and every reset reads as unreadable — the model

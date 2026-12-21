@@ -79,6 +79,40 @@ describe("tracker card (GRPH-2141)", () => {
   });
 });
 
+const backport = (over: Partial<NonNullable<Item["backport"]>> = {}): NonNullable<Item["backport"]> => ({
+  target: "stable",
+  state: "marked",
+  on_stable: false,
+  pr: "",
+  main_commit: "",
+  stable_commit: "",
+  branch: "",
+  needs_signoff: false,
+  ...over,
+});
+
+describe("backport chip (GRPH-2622)", () => {
+  it("says the fix is not on stable when it is only marked", () => {
+    renderBoard([item({ backport: backport() })]);
+    expect(screen.getByTestId("backport-state")).toHaveTextContent("not on stable");
+  });
+
+  it("says the fix is on stable only when that state is set", () => {
+    renderBoard([item({ backport: backport({ state: "on_stable", on_stable: true }) })]);
+    expect(screen.getByTestId("backport-state")).toHaveTextContent("on stable");
+  });
+
+  it("names a cherry-pick conflict", () => {
+    renderBoard([item({ backport: backport({ state: "conflict", needs_signoff: true }) })]);
+    expect(screen.getByTestId("backport-state")).toHaveTextContent("backport conflict");
+  });
+
+  it("draws no chip when the item is not a backport", () => {
+    renderBoard([item()]);
+    expect(screen.queryByTestId("backport-state")).not.toBeInTheDocument();
+  });
+});
+
 describe("tracker list (GRPH-2141)", () => {
   function renderList() {
     return render(

@@ -847,12 +847,18 @@ class ItemOut(ORMModel):
     #: project, the filing agent (null when the call had none), the key, and the waiting
     #: item (null when none was named). Omitted when null so a list row stays the pinned set.
     filed_from: dict | None = None
+    #: Cherry-pick onto `stable` (GRPH-2622), from `Item.backport_public`. Omitted
+    #: when null so a list row that is not a backport stays the pinned set, and a
+    #: missing field cannot be read as on stable.
+    backport: dict | None = _key("backport_public", default=None)
 
     @model_serializer(mode="wrap")
     def _omit_absent_filing(self, handler):
         data = handler(self)
         if data.get("filed_from") is None:
             data.pop("filed_from", None)
+        if data.get("backport") is None:
+            data.pop("backport", None)
         return data
 
     @field_validator("decision", mode="before")
@@ -888,6 +894,8 @@ class ItemWritten(ItemOut):
         # The parent serializer does not run for this subclass. Same omission.
         if data.get("filed_from") is None:
             data.pop("filed_from", None)
+        if data.get("backport") is None:
+            data.pop("backport", None)
         return data
 
 
