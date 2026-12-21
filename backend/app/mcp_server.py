@@ -3953,9 +3953,15 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         elif waiting:
             raise ValueError(
                 "waiting_item_id is only for an item filed through a project link")
+        # GRPH-2622. The role is passed in: the service is principal-free, and a
+        # worker must not be able to mark `backport: stable` by omitting it.
+        _bp_role, _bp_agent = fleet_svc.role_for_call(
+            db, api_key=key, agent_id=args.get("agent_id"))
         item = items_svc.create_item(
             db,
             commit=not is_wait,
+            actor_role=_bp_role,
+            submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
             distinct_from=args.get("distinct_from"),
             found_during=args.get("found_during"),
             held=held,
@@ -4059,6 +4065,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # were. An agent starting an item nobody holds takes the lease or is refused; a
         # touchpoint add on the caller's own claim may not take an area another agent holds.
         caller = fleet_svc.caller_identity(args.get("agent_id"), key)
+        # GRPH-2622. Same role the create path passes. `backport` itself is not
+        # advertised: the output ceiling has no room, and a progress write is the
+        # merger's. Unknown extras stay on `args`; this is the line that applies one.
+        _bp_role, _bp_agent = fleet_svc.role_for_call(
+            db, api_key=key, agent_id=args.get("agent_id"))
         if args.get("status") == "in_progress":
             items_svc.claim_for_in_progress(db, args["id"], caller)
         if args.get("touchpoints"):
@@ -4078,7 +4089,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # Who is sending it (GRPH-848). Resolved the same way every fleet tool resolves
             # its caller, so the string `sign_off` compares `built_by` against is the string
             # this stamps: an agent id, or `key:<name>` for a bare credential.
-            submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
+            submitted_by=caller,
+            actor_role=_bp_role,
             status=args.get("status"),
             title=args.get("title"),
             description=args.get("description"),
@@ -4100,6 +4112,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             severity=args.get("severity"),
             # Only when sent: a None here would read as "clear the line".
             **({"line_id": args["line_id"]} if "line_id" in args else {}),
+            **({"backport": args["backport"]} if "backport" in args else {}),
         )
         if item is None:
             raise errors.NotFound(f"item not found: {args['id']}")

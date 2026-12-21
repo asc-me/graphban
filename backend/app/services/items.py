@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.errors import Refused
 from app.models import (
-    LINK_WITHDRAWN_TAG, Agent, Enrolment, Item, Link, Prd, Project, utcnow,
+    BACKPORT_STATES, BACKPORT_TAG, LINK_WITHDRAWN_TAG, Agent, Enrolment, Item,
+    Link, Prd, Project, utcnow,
 )
 from app.services import keys
 from app.services import routing as routing_svc
@@ -26,11 +27,96 @@ FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype 
 #: answer and not a synonym for any of these: an old row must not read as "not a feature".
 KINDS = ["feature", "fix", "chore"]
 
+#: Who may not add or remove `backport: stable` (GRPH-2622). A person, a planner,
+#: and an all-in-one caller may. The progress column is a different write: the
+#: merger records it, and the merger may be a worker.
+_BACKPORT_BUILDERS = frozenset({"worker", "unidentified", "expired"})
+BACKPORT_MARK_REFUSAL = (
+    "backport: stable is set by a person or a planner, never a builder"
+)
+
 
 def _check_kind(kind: str) -> None:
     if kind not in KINDS and kind != "":
         raise ValueError(
             f"invalid kind: {kind!r} — one of {', '.join(KINDS)}, or empty for not recorded")
+
+
+def _tags_carry_backport(tags) -> bool:
+    return any(isinstance(t, str) and t.strip() == BACKPORT_TAG for t in (tags or []))
+
+
+def _backport_role(db: Session, submitted_by: str | None,
+                   actor_role: str | None) -> str | None:
+    """The role that may not mark a backport, or None when this caller may.
+
+    An explicit role wins. Otherwise a registered agent is read from
+    `submitted_by`, so a handler that forgets `actor_role` still refuses a
+    worker. No agent — a person, a bare key, an internal call — may mark.
+    """
+    if actor_role is not None and str(actor_role).strip():
+        role = str(actor_role).strip()
+        if role in ("*", "all-in-one", "person"):
+            return None
+        return role
+    who = (submitted_by or "").strip()
+    if not who or who.startswith("key:"):
+        return None
+    agent = db.get(Agent, who)
+    if agent is None:
+        return None
+    role = agent.active_role or "worker"
+    if role in ("*", "all-in-one"):
+        return None
+    return role
+
+
+def _refuse_backport_mark(db: Session, submitted_by: str | None,
+                          actor_role: str | None) -> None:
+    if _backport_role(db, submitted_by, actor_role) in _BACKPORT_BUILDERS:
+        raise ValueError(BACKPORT_MARK_REFUSAL)
+
+
+def marked_backport_column() -> dict:
+    return {
+        "target": "stable",
+        "state": "marked",
+        "pr": "",
+        "main_commit": "",
+        "stable_commit": "",
+        "branch": "",
+        "needs_signoff": False,
+    }
+
+
+def normalize_backport(value) -> dict:
+    """The progress object the merger writes. A worker may write this; it is
+    not the tag."""
+    if not isinstance(value, dict):
+        raise ValueError("backport must be an object")
+    state = str(value.get("state") or "marked")
+    if state not in BACKPORT_STATES:
+        raise ValueError(f"invalid backport state: {state}")
+
+    def _text(key: str) -> str:
+        raw = value.get(key)
+        return "" if raw is None else str(raw)
+
+    stable_commit = _text("stable_commit").strip()
+    # A worker may record on_stable (the merger is a worker). The commit is
+    # what makes that claim checkable; an empty one reads as landed.
+    if state == "on_stable" and not stable_commit:
+        raise ValueError("on_stable requires the stable commit")
+
+    return {
+        "target": "stable",
+        "state": state,
+        "pr": _text("pr"),
+        "main_commit": _text("main_commit"),
+        "stable_commit": stable_commit,
+        "branch": _text("branch"),
+        "needs_signoff": bool(value.get("needs_signoff")),
+    }
 
 
 def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
@@ -443,6 +529,8 @@ def create_item(
     held: list[Item] | None = None,
     through_link: dict | None = None,
     waiting_item_id: str | None = None,
+    actor_role: str | None = None,
+    submitted_by: str | None = None,
 ) -> Item:
     """Create a tracked item.
 
@@ -521,6 +609,8 @@ def create_item(
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
         line_id = lines_svc_resolve(db, line_id, project_id)
+    if _tags_carry_backport(tags):
+        _refuse_backport_mark(db, submitted_by, actor_role)
     effort_val = int(effort or 0)
     if effort_val < 0:
         raise ValueError(f"negative effort: {effort_val}")
@@ -552,6 +642,8 @@ def create_item(
         filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
         filed_waiting_item_id=waiter.id if waiter is not None else None,
     )
+    if _tags_carry_backport(item.tags):
+        item.backport = marked_backport_column()
     if question or options:
         from app.services.waits import set_decision
         set_decision(item, question, options)
@@ -2947,7 +3039,8 @@ def withdraw_filed_item(db: Session, item: Item) -> bool:
 
 
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
-                *, closed_by_owner: bool = False, **fields) -> Item | None:
+                *, closed_by_owner: bool = False, actor_role: str | None = None,
+                **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
@@ -2970,6 +3063,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             raise ValueError(f"negative effort: {effort_update}")
     prev_status = item.status
     prev_prd_id = item.prd_id
+    # GRPH-2622. Adding or removing the mark is a person's or a planner's act.
+    # Raised before any write, so a refused call leaves the row as it was. The
+    # progress object is not this check: the merger writes that as a worker.
+    if "tags" in fields and fields["tags"] is not None:
+        if _tags_carry_backport(item.tags) != _tags_carry_backport(fields["tags"]):
+            _refuse_backport_mark(db, submitted_by, actor_role)
     # GRPH-1961. Before anything is written: a refusal here leaves the row as it was.
     fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
     if fields.get("status") == "blocked" and prev_status != "blocked":
@@ -3207,6 +3306,16 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
+    if "tags" in fields and fields["tags"] is not None:
+        # Removing the mark clears the progress. Adding it starts at `marked`
+        # and does not knock a later state back to marked when the tag is re-saved.
+        if not _tags_carry_backport(item.tags):
+            item.backport = None
+        elif item.backport is None:
+            item.backport = marked_backport_column()
+    if "backport" in fields and fields["backport"] is not None:
+        # After the tag init, so the merger's object wins over a fresh `marked`.
+        item.backport = normalize_backport(fields["backport"])
     if cleared_blocker:
         item.evidence = append_evidence(item.evidence, [{
             "kind": "note",
@@ -3777,6 +3886,9 @@ def item_dict(item: Item) -> dict:
         "title": item.title,
         "status": item.status,
         "tags": item.tags,
+        # Present only when this item is a backport (GRPH-2622). Null is "not a
+        # backport", and that must not ride along as on_stable.
+        **({"backport": item.backport_public} if item.backport_public else {}),
         "touchpoints": item.touchpoints or [],
         "effort": item.effort,
         "assignee": item.assignee,

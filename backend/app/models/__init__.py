@@ -723,6 +723,12 @@ class TeamGrant(Base):
 #: skips a row that carries it. Missing means not withdrawn.
 LINK_WITHDRAWN_TAG = "link:withdrawn"
 
+#: A person or a planner asks for a fix to be cherry-picked onto the long-lived
+#: `stable` branch (GRPH-2622). A builder does not set this. The `backport`
+#: column tracks whether that cherry-pick has landed; the tag is the request.
+BACKPORT_TAG = "backport: stable"
+BACKPORT_STATES = ("marked", "pending", "on_stable", "conflict")
+
 
 class Item(Base):
     __tablename__ = "items"
@@ -933,6 +939,41 @@ class Item(Base):
     resolution: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Hide this blocker from triage until then (GRPH-1137). NULL = not snoozed.
     snoozed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Cherry-pick of this item onto `stable` (GRPH-2622). NULL means it is not a
+    # backport. The tag without a column is "marked, not started". A missing or
+    # unknown state is `marked`, and `on_stable` is true only for that exact state,
+    # so an empty column never reads as the fix having reached stable.
+    backport: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    @property
+    def backport_public(self) -> dict | None:
+        """What the board reads. None when this item is not a backport.
+
+        `on_stable` is a separate boolean from `state` so a client that only
+        checks the boolean cannot treat a missing column as landed.
+        """
+        raw = self.backport if isinstance(self.backport, dict) else None
+        tagged = BACKPORT_TAG in (self.tags or [])
+        if raw is None and not tagged:
+            return None
+        state = str((raw or {}).get("state") or "")
+        if state not in BACKPORT_STATES:
+            state = "marked"
+
+        def _text(key: str) -> str:
+            value = (raw or {}).get(key)
+            return value if isinstance(value, str) else ""
+
+        return {
+            "target": "stable",
+            "state": state,
+            "on_stable": state == "on_stable",
+            "pr": _text("pr"),
+            "main_commit": _text("main_commit"),
+            "stable_commit": _text("stable_commit"),
+            "branch": _text("branch"),
+            "needs_signoff": bool((raw or {}).get("needs_signoff")),
+        }
 
     @property
     def delivered(self) -> bool:
