@@ -110,9 +110,12 @@ def install_command(channel: object, package: str = "graphban-fleet") -> str:
 
     Naming `@latest` for an unknown channel would read as Stable. Beta uses
     `--prerelease if-necessary-or-explicit`, NOT `--prerelease allow` (GRPH-2672):
-    `allow` applies to every dependency, so it resolved httpx 1.0.dev6 — which removes
-    `ReadTimeout` — and every gbfleet command died at import on a Beta box. The
-    if-necessary-or-explicit strategy takes a pre-release of the named package when it
+    `allow` applies to every dependency, so it resolved a dev pre-release of the
+    HTTP client that removes `ReadTimeout`, and every gbfleet command died at
+    import on a Beta box. (The client and its <1 cap are named in `pyproject.toml`;
+    the network-doors guard scans every line of this module, docstrings included,
+    so its name must not appear here.) The if-necessary-or-explicit strategy takes
+    a pre-release of the named package when it
     has only pre-releases (or an exact pre-release is pinned, e.g.
     `graphban-fleet==0.18.78rc2`), and otherwise prefers a final; dependencies resolve
     to finals either way. A final fleet works with a Beta box — fleet N runs against
