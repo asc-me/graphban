@@ -77,10 +77,30 @@ def list_prds(db: Session, project_id: str | None = None) -> list[Prd]:
     return list(db.scalars(stmt.order_by(Prd.updated_at.desc())).all())
 
 
-def get_prd(db: Session, prd_id: str) -> Prd | None:
+def get_prd(db: Session, prd_id: str, *, project_ids=None) -> Prd | None:
     # ``find`` returns the grammar's row. Re-getting by the stored id drops it when
     # another project holds the same id (seeded ``PRD-1`` plus a console id).
-    return keys.find(db, prd_id, "prd")
+    row = keys.find(db, prd_id, "prd")
+    if row is None and project_ids:
+        # A console-allocated stored id (``PRD-2``) is unique per PROJECT, not per box
+        # (GRPH-2537), so the bare id can name two rows and ``find`` refuses the guess.
+        # The caller's own project scope is not a guess: within it, exactly one row is
+        # that row, and two still mean nobody can say which (GRPH-2674).
+        ids = list(project_ids)
+        if ids:
+            found = list(db.scalars(
+                select(Prd).where(Prd.id == prd_id, Prd.project_id.in_(ids)).limit(2)))
+            if len(found) == 1:
+                row = found[0]
+    return row
+
+
+def _prd_row(db: Session, prd_id: str, project_id: str | None = None) -> Prd | None:
+    """The PRD a grill-state call means. With the project, the composite key is exact;
+    without it, the old box-wide resolution stands for callers that hold no project."""
+    if project_id:
+        return db.get(Prd, (project_id, prd_id))
+    return get_prd(db, prd_id)
 
 
 def create_prd(
@@ -862,29 +882,37 @@ def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, b
 # the conversation rather than receive it. These functions are the whole of that
 # ownership; the completion standard (AL-297) reads them and adds nothing to the store.
 
-def grill_turns(db: Session, prd_id: str, *, since: int = 0) -> list[GrillTurn]:
+def grill_turns(db: Session, prd_id: str, *, since: int = 0,
+                project_id: str | None = None) -> list[GrillTurn]:
     """The persisted conversation, oldest first.
 
     `since` is the evidence window (GRPH-322), not a pagination offset. The full
     transcript is history and is never truncated; what narrows is which turns a
     *judgement* may rest on. Default 0 is the whole thing.
+
+    `project_id` scopes the transcript to one project's PRD: a console stored id can be
+    held by two projects, and their turns must not read as one conversation (GRPH-2674).
     """
     stmt = select(GrillTurn).where(GrillTurn.prd_id == prd_id)
+    if project_id:
+        stmt = stmt.where(GrillTurn.project_id == project_id)
     if since:
         stmt = stmt.where(GrillTurn.seq >= since)
     return list(db.scalars(stmt.order_by(GrillTurn.seq)).all())
 
 
-def grill_window(db: Session, prd_id: str) -> int:
+def grill_window(db: Session, prd_id: str, *, project_id: str | None = None) -> int:
     """The seq the current interrogation starts at — 0 until a rebaseline moves it."""
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     return int(getattr(prd, "grill_from_seq", 0) or 0) if prd is not None else 0
 
 
-def grill_history(db: Session, prd_id: str, *, since: int = 0) -> list[dict]:
+def grill_history(db: Session, prd_id: str, *, since: int = 0,
+                  project_id: str | None = None) -> list[dict]:
     """The conversation in the `{role, text}` shape the prompts and `_transcript` use,
     so a caller can drop the client-supplied transcript entirely."""
-    return [{"role": t.role, "text": t.text} for t in grill_turns(db, prd_id, since=since)]
+    return [{"role": t.role, "text": t.text}
+            for t in grill_turns(db, prd_id, since=since, project_id=project_id)]
 
 
 def _already_stored(existing: list[GrillTurn], history: list[dict], window: int) -> int:
@@ -925,7 +953,7 @@ def _already_stored(existing: list[GrillTurn], history: list[dict], window: int)
 
 def record_grill_turns(
     db: Session, prd_id: str, history: list[dict],
-    *, via: str = "", actor: str = "",
+    *, via: str = "", actor: str = "", project_id: str | None = None,
 ) -> int:
     """Append whatever part of `history` isn't recorded yet. Returns how many landed.
 
@@ -937,10 +965,13 @@ def record_grill_turns(
     is appended. Rewriting history to match the most recent caller would let a client
     silently erase answers that approval is derived from, which is a worse failure than
     a transcript that lags a confused client.
+
+    `project_id` is the PRD's project: the turn rows are keyed by (project, prd), and a
+    shared console id leaves the before-insert fill unable to guess which (GRPH-2674).
     """
-    existing = grill_turns(db, prd_id)
+    existing = grill_turns(db, prd_id, project_id=project_id)
     total = len(existing)
-    stored = _already_stored(existing, history, grill_window(db, prd_id))
+    stored = _already_stored(existing, history, grill_window(db, prd_id, project_id=project_id))
     added = 0
     for offset, message in enumerate(history[stored:]):
         text = (message.get("text") or "").strip()
@@ -949,6 +980,7 @@ def record_grill_turns(
         role = "user" if message.get("role") == "user" else "agent"
         db.add(GrillTurn(
             prd_id=prd_id,
+            project_id=project_id,
             seq=total + offset,
             role=role,
             text=text,
@@ -964,6 +996,7 @@ def record_grill_turns(
 
 def append_grill_turn(
     db: Session, prd_id: str, *, role: str, text: str, via: str = "", actor: str = "",
+    project_id: str | None = None,
 ) -> GrillTurn:
     """Append exactly ONE turn, server-authored. Returns the stored row.
 
@@ -980,7 +1013,8 @@ def append_grill_turn(
     """
     turn = GrillTurn(
         prd_id=prd_id,
-        seq=len(grill_turns(db, prd_id)),
+        project_id=project_id,
+        seq=len(grill_turns(db, prd_id, project_id=project_id)),
         role="user" if role == "user" else "agent",
         text=(text or "").strip(),
         via=via,
@@ -1016,27 +1050,33 @@ _BLOCKING = "unanswered"
 def set_dimension(
     db: Session, prd_id: str, dimension: str, outcome: str,
     *, note: str = "", turn_seq: int | None = None, graded_by: str = "",
+    project_id: str | None = None,
 ) -> GrillDimension:
     """Record one dimension's outcome. Idempotent per (prd, dimension) — a later round
-    revises the verdict rather than stacking a second one."""
+    revises the verdict rather than stacking a second one.
+
+    `project_id` scopes the verdict to one project's PRD when the stored id is shared
+    (GRPH-2674); the row is keyed by (project, prd) like the turns it cites."""
     if dimension not in DIMENSIONS:
         raise ValueError(f"unknown grill dimension: {dimension!r} (expected {sorted(DIMENSIONS)})")
     if outcome not in OUTCOMES:
         raise ValueError(f"unknown grill outcome: {outcome!r} (expected {list(OUTCOMES)})")
-    row = db.scalar(
-        select(GrillDimension).where(
-            GrillDimension.prd_id == prd_id, GrillDimension.dimension == dimension
-        )
+    stmt = select(GrillDimension).where(
+        GrillDimension.prd_id == prd_id, GrillDimension.dimension == dimension
     )
+    if project_id:
+        stmt = stmt.where(GrillDimension.project_id == project_id)
+    row = db.scalar(stmt)
     # Absence IS `unanswered`, so writing an unanswered verdict onto a dimension that had
     # no row is not progress — it is the same standing still, now with a row. Only a real
     # change of outcome moves the mark.
     before = row.outcome if row is not None else _BLOCKING
     if row is None:
-        row = GrillDimension(prd_id=prd_id, dimension=dimension, outcome=outcome)
+        row = GrillDimension(prd_id=prd_id, project_id=project_id,
+                             dimension=dimension, outcome=outcome)
         db.add(row)
     if before != outcome:
-        _mark_progress(db, prd_id)
+        _mark_progress(db, prd_id, project_id=project_id)
     row.outcome = outcome
     row.note = note
     row.turn_seq = turn_seq
@@ -1053,21 +1093,24 @@ def set_dimension(
 STALL_AFTER_ANSWERS = 3
 
 
-def _mark_progress(db: Session, prd_id: str) -> None:
+def _mark_progress(db: Session, prd_id: str, *, project_id: str | None = None) -> None:
     """Record that the grill just moved: nothing up to here counts as a stalled answer.
 
     Stored as the seq of the NEXT turn, so the default 0 means "counting from the start"
     rather than "moved at turn 0" — seq 0 is a real turn, and a mark that cannot tell
     those apart is one more absence reading as a result.
     """
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return
-    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    stmt = select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id)
+    if project_id:
+        stmt = stmt.where(GrillTurn.project_id == project_id)
+    last = db.scalar(stmt)
     prd.grill_progress_seq = 0 if last is None else last + 1
 
 
-def stall(db: Session, prd_id: str) -> dict:
+def stall(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:
     """Answers given since anything last moved, and whether that has become a pattern.
 
     The loop this names: the grill keeps asking, the author keeps answering, no dimension
@@ -1079,24 +1122,25 @@ def stall(db: Session, prd_id: str) -> dict:
     operator's (fix the grader), and a signal that quietly made either of them would be
     the escalation-to-approved this deliberately is not.
     """
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return {"answers_since_progress": 0, "stalled": False, "since_seq": 0}
     # A rebaseline moves the evidence window past old progress; answers are counted
     # inside the current interrogation only, exactly as `completion` grades it.
-    window = grill_window(db, prd_id)
+    window = grill_window(db, prd_id, project_id=project_id)
     since = max(prd.grill_progress_seq, window)
     # An answer that retires a question the latest round asked moved the grill, even when
     # no dimension changed (GRPH-2233): with every dimension resolved, nothing else can.
-    _open, last_retiring = _round_state(db, prd_id)
+    _open, last_retiring = _round_state(db, prd_id, project_id=project_id)
     if last_retiring is not None:
         since = max(since, last_retiring + 1)
-    answers = db.scalar(
-        select(func.count()).select_from(GrillTurn).where(
-            GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
-            GrillTurn.seq >= since,
-        )
-    ) or 0
+    turn_stmt = select(func.count()).select_from(GrillTurn).where(
+        GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
+        GrillTurn.seq >= since,
+    )
+    if project_id:
+        turn_stmt = turn_stmt.where(GrillTurn.project_id == project_id)
+    answers = db.scalar(turn_stmt) or 0
     stalled = answers >= STALL_AFTER_ANSWERS
     # Which dimension is going nowhere, and what it last asked (GRPH-2131). "stalled: true"
     # alone left the planner nothing to show the owner but a count; the questions are the
@@ -1104,10 +1148,11 @@ def stall(db: Session, prd_id: str) -> dict:
     dimension = None
     questions: list[str] = []
     if stalled:
-        done = completion(db, prd_id)
+        done = completion(db, prd_id, project_id=project_id)
         if done["outstanding"]:
             dimension = done["outstanding"][0]
-            questions = _last_questions(db, prd_id, window, done["dimensions"][dimension])
+            questions = _last_questions(db, prd_id, window, done["dimensions"][dimension],
+                                        project_id=project_id)
     return {
         "answers_since_progress": answers,
         "stalled": stalled,
@@ -1131,15 +1176,16 @@ def _questions_in(text: str | None) -> list[str]:
     return out
 
 
-def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3) -> list[str]:
+def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3,
+                    *, project_id: str | None = None) -> list[str]:
     """The last `n` questions this interrogation asked about a stalled dimension.
 
     The conversation's own questions (agent turns in the window) come first; a grill run
     through `grill_prd` records none, so the grader's note on the dimension — where it
     says what is still open — is next, and the dimension's standing question last.
     """
-    asked = [q for t in grill_turns(db, prd_id, since=window) if t.role == "agent"
-             for q in _questions_in(t.text)]
+    asked = [q for t in grill_turns(db, prd_id, since=window, project_id=project_id)
+             if t.role == "agent" for q in _questions_in(t.text)]
     if not asked:
         asked = _questions_in(dim.get("note"))
     if not asked:
@@ -1356,16 +1402,17 @@ def _is_acceptance_question(q: str) -> bool:
 _ROUND_SHAPE = "question"
 
 
-def _dimensions_resolved(db: Session, prd_id: str) -> bool:
+def _dimensions_resolved(db: Session, prd_id: str, *, project_id: str | None = None) -> bool:
     """Every grill dimension graded something other than unanswered."""
-    outcomes = {
-        d.dimension: d.outcome
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
-    }
+    stmt = select(GrillDimension).where(GrillDimension.prd_id == prd_id)
+    if project_id:
+        stmt = stmt.where(GrillDimension.project_id == project_id)
+    outcomes = {d.dimension: d.outcome for d in db.scalars(stmt).all()}
     return all(outcomes.get(name, _BLOCKING) != _BLOCKING for name in DIMENSIONS)
 
 
-def _repaired_round(db: Session, prd_id: str, round_: dict | None) -> dict:
+def _repaired_round(db: Session, prd_id: str, round_: dict | None,
+                    *, project_id: str | None = None) -> dict:
     """The stored round in the current shape, repairing a pre-GRPH-2233 one (GRPH-2235).
 
     A round in the current shape is returned as stored. A legacy round's sentences cannot
