@@ -11,8 +11,10 @@ does not state their wire shape, so the allocator stays the single-id call.
 The console's counter may predate the link and answer from 1 while the box already holds
 PRDs up to 136 (GRPH-2673). An answer already held here, or at or below the project's
 highest number, is not usable: the box mints provisionally instead of storing a number
-old commits, memory and docs already cite for a different PRD. The wire request stays
-``{kind}`` — the contract (spec-sync-contract.md section 9) states no floor field.
+old commits, memory and docs already cite for a different PRD. The wire request carries
+that highest number as ``floor`` (GBC-630, graphban-control docs/contract.md "Shared
+specs"), so a current console answers above it in one request (GRPH-2682). An older
+console ignores the field and the refusal above still holds.
 """
 from __future__ import annotations
 
@@ -114,7 +116,8 @@ def allocate_for_create(db: Session, project_id: str) -> tuple[str, int, bool]:
         stored, number = keys.mint(db, project_id, "prd")
         return stored, number, False
     cloud = cloud_project_of(db, project_id) or ""
-    result = client.allocate_spec_id(db, project=cloud, kind="prd")
+    result = client.allocate_spec_id(db, project=cloud, kind="prd",
+                                     floor=_floor(db, project_id))
     if result.reason == "not_linked":
         stored, number = keys.mint(db, project_id, "prd")
         return stored, number, False
@@ -140,15 +143,16 @@ def claim_provisional(db: Session, prd: Prd) -> Prd | None:
     project_id = prd.project_id
     old = prd.id
     cloud = cloud_project_of(db, project_id) or ""
-    result = client.allocate_spec_id(db, project=cloud, kind="prd")
+    # The floor leaves out this PRD's own provisional number: the console catching up
+    # to it is a rename to the same number, not a reuse of another PRD's (GRPH-2673).
+    result = client.allocate_spec_id(db, project=cloud, kind="prd",
+                                     floor=_floor(db, project_id, exclude_id=old))
     if result.status != "ok" or not result.doc_id:
         return None
     if result.doc_id == old:
         prd.spec_id_provisional = False
         db.commit()
         return prd
-    # The floor leaves out this PRD's own provisional number: the console catching up
-    # to it is a rename to the same number, not a reuse of another PRD's (GRPH-2673).
     if not _usable(db, project_id, result.doc_id, exclude_id=old):
         return None
     citations = rewrite_prd_id(db, project_id, old, result.doc_id)

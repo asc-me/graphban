@@ -2,6 +2,8 @@
 the console renumbers it. An unlinked box still mints and never rewrites (PRD-13).
 GRPH-2673: an unseeded console counter answers low ids; the box refuses an answer it
 already holds or one at or below its floor, and mints provisionally instead.
+GRPH-2682: the box sends that floor with the ids request (GBC-630), so a current console
+answers above it in one request and a provisional PRD is renamed on the next allocation.
 
 Reservation blocks are not here. The contract does not state their wire shape, so the
 allocator stays ``POST /api/sync/specs/ids``.
@@ -558,8 +560,11 @@ def test_an_unseeded_console_counter_never_reuses_a_low_number(client, auth, db,
     The first answer (PRD-1) is held here; the second (PRD-2) is free but far below the
     floor — the incident's retry. Neither may be stored: each create mints provisionally
     above 136, and the console was asked both times (the answers were refused, not skipped).
+    The console here predates GBC-630 and ignores the floor field; the box still sends it
+    (GRPH-2682), and the second create's floor includes the first provisional number.
     """
     fake = _fake(monkeypatch)
+    fake.specs.honour_floor = False
     _link(db)
     project = _project(client, auth, "Seeded Box")
     _map(db, fake, project["id"], "cp_seeded")
@@ -574,13 +579,17 @@ def test_an_unseeded_console_counter_never_reuses_a_low_number(client, auth, db,
     assert db.get(Prd, (project["id"], "PRD-1")).title == "seeded 1"
     ids_posts = [r for r in fake.requests if r["path"] == "/api/sync/specs/ids"]
     assert len(ids_posts) == 2
+    assert fake.specs.id_bodies == [{"kind": "prd", "floor": 136},
+                                    {"kind": "prd", "floor": 137}]
 
 
 def test_a_console_answer_already_held_on_the_box_does_not_fail_create(
         client, auth, db, monkeypatch):
     """GRPH-2673: an allocated id that already exists is not a create_prd failure.
-    The box mints provisionally and no existing PRD is touched."""
+    The box mints provisionally and no existing PRD is touched. The console predates
+    GBC-630 (ignores floor), so it can still answer an id the box holds."""
     fake = _fake(monkeypatch)
+    fake.specs.honour_floor = False
     _link(db)
     project = _project(client, auth, "Held Answer")
     _map(db, fake, project["id"], "cp_held")
@@ -664,3 +673,98 @@ def test_claim_provisional_refuses_a_low_console_answer(client, auth, db, monkey
     assert db.get(Prd, (project["id"], provisional)) is None
     notice = db.scalar(select(PrdRenumber).where(PrdRenumber.project_id == project["id"]))
     assert (notice.old_id, notice.new_id) == (provisional, "PRD-200")
+
+
+def test_a_linked_box_sends_its_floor_and_stores_the_consoles_answer(
+        client, auth, db, monkeypatch):
+    """GRPH-2682: the box's highest PRD is a box-minted <TAG>-P136. The ids request carries
+    floor 136, a console that honours it answers PRD-137, and that id is stored — not
+    provisional."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Floor Box")
+    _map(db, fake, project["id"], "cp_floor")
+    _silence(client, auth, db, fake, {project["id"]})
+    tag = db.get(Project, project["id"]).tag
+    db.add(Prd(id=f"{tag}-P136", number=136, project_id=project["id"], title="seeded 136",
+               status="draft", version="v0.1", body="body 136", linked=[]))
+    db.commit()
+
+    made = _create(client, auth, db, project["id"], "Above the seeded floor")
+    assert made.id == "PRD-137" and made.number == 137
+    assert made.spec_id_provisional is False
+    assert fake.specs.id_bodies == [{"kind": "prd", "floor": 136}]
+
+
+def test_a_provisional_prd_is_renamed_on_the_next_allocation(client, auth, db, monkeypatch):
+    """GRPH-2682: the create happened offline; once the console honours floor, the next
+    allocation answers above it and the provisional PRD is renamed to the console's id."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Claim Catchup")
+    _map(db, fake, project["id"], "cp_catchup")
+    _silence(client, auth, db, fake, {project["id"]})
+    _seed_prds(db, project["id"], [1, 5, 136])
+    real = psc.allocate_spec_id
+    monkeypatch.setattr(
+        psc, "allocate_spec_id",
+        lambda *a, **k: psc.SpecResult(status="unknown", reason="offline"))
+    made = _create(client, auth, db, project["id"], "Offline draft")
+    assert made.spec_id_provisional is True and made.number == 137
+    provisional = made.id
+
+    monkeypatch.setattr(psc, "allocate_spec_id", real)
+    renamed = spec_ids.claim_provisional(db, made)
+    db.expire_all()
+    assert renamed is not None and renamed.id == "PRD-137"
+    assert renamed.number == 137 and renamed.spec_id_provisional is False
+    assert db.get(Prd, (project["id"], provisional)) is None
+    notice = db.scalar(select(PrdRenumber).where(PrdRenumber.project_id == project["id"]))
+    assert (notice.old_id, notice.new_id) == (provisional, "PRD-137")
+    # The floor sent leaves out the provisional's own number: the console catching up
+    # to it is a rename to the same number, not a reuse of another PRD's.
+    assert fake.specs.id_bodies == [{"kind": "prd", "floor": 136}]
+
+
+def test_a_console_that_refuses_the_floor_still_mints_provisionally(
+        client, auth, db, monkeypatch):
+    """GRPH-2682: a console that rejects floor leaves GRPH-2673 in place — create succeeds
+    provisionally above the floor and no seeded PRD is touched."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Floor Refused")
+    _map(db, fake, project["id"], "cp_refuse")
+    _silence(client, auth, db, fake, {project["id"]})
+    _seed_prds(db, project["id"], [1, 5, 136])
+    seen = {}
+
+    def refuses(*a, **k):
+        seen.update(k)
+        return psc.SpecResult(status="refused", served=True,
+                              reason="floor must be a non-negative integer", field="floor")
+
+    monkeypatch.setattr(psc, "allocate_spec_id", refuses)
+    made = _create(client, auth, db, project["id"], "Refused floor")
+    assert made.spec_id_provisional is True and made.number == 137
+    assert seen.get("floor") == 136
+    db.expire_all()
+    assert db.get(Prd, (project["id"], "PRD-1")).title == "seeded 1"
+    assert db.get(Prd, (project["id"], "PRD-136")).title == "seeded 136"
+
+
+def test_allocate_sends_floor_on_the_wire_and_omits_it_when_none(client, db, monkeypatch):
+    """GBC-630 wire shape: floor rides the ids body when given, is absent when not, and a
+    negative floor is refused naming floor. A floor below the counter does not lower it."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    fake.specs.reach("cp_wire", TOKEN)
+    ok = psc.allocate_spec_id(db, project="cp_wire", kind="prd", floor=136)
+    assert (ok.status, ok.doc_id) == ("ok", "PRD-137")
+    assert fake.specs.id_bodies[-1] == {"kind": "prd", "floor": 136}
+    bad = psc.allocate_spec_id(db, project="cp_wire", kind="prd", floor=-1)
+    assert (bad.status, bad.field) == ("refused", "floor")
+    plain = psc.allocate_spec_id(db, project="cp_wire", kind="prd")
+    assert plain.doc_id == "PRD-138"
+    assert fake.specs.id_bodies[-1] == {"kind": "prd"}
+    low = psc.allocate_spec_id(db, project="cp_wire", kind="prd", floor=5)
+    assert low.doc_id == "PRD-139"
