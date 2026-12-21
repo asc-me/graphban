@@ -66,6 +66,8 @@ export const keys = {
   rulePackAvailable: ["rule-pack-available"] as const,
   /** No project id: log export is one config for the whole box (PRD-47 S15). */
   logExport: ["log-export"] as const,
+  /** No project id: one GitHub App for the whole box (GRPH-2631). */
+  githubApp: ["github-app"] as const,
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
@@ -1484,6 +1486,51 @@ export function useLogExportTestBatch() {
     // The probe writes a `kind="test"` batch row, so `last batch` moves even though the 24h
     // counters must not. Re-read rather than patch one field of the status locally.
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.logExport }),
+  });
+}
+
+/** The org's GitHub App (GRPH-2631). Deployment-wide, so there is no project id in the key. */
+export function useGitHubApp() {
+  return useQuery({
+    queryKey: keys.githubApp,
+    queryFn: () => api.githubApp(),
+    // A cached "connected" after the App was disconnected, or a cached reach answer after the
+    // installation was removed, is the lie this panel exists to prevent.
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+export function useGitHubAppManifest() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { org: string; name: string }) => api.githubAppManifest(body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.githubApp }),
+  });
+}
+
+export function useGitHubAppRotateKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (privateKey: string) => api.githubAppRotateKey(privateKey),
+    onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
+  });
+}
+
+export function useGitHubAppCheckReach() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.githubAppCheckReach(),
+    // The check writes the snapshot the view reads, so the answer is the whole panel.
+    onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
+  });
+}
+
+export function useGitHubAppDisconnect() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.githubAppDisconnect(),
+    onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
   });
 }
 

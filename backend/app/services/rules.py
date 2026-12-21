@@ -206,6 +206,18 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "projects, sets it.",
          "enforced", _src("app/routers/platform.py", "_refuse_channel_change"), "code",
          scope="org", risk="standard"),
+    Rule("github_app.hosted_operator", "build", "A hosted box's GitHub App is the operator's",
+         "The App belongs to the box's org and its private key is a box secret. On a hosted "
+         "box the operator connects it; the callback that receives the App's id and key is "
+         "refused for a signed-in tenant, platform admin included.",
+         "enforced", _src("app/routers/settings.py", "github_app_callback"), "code",
+         scope="org", risk="standard"),
+    Rule("github_app.reach_needs_app", "build", "Reach is asked only for a connected App",
+         "Checking whether the App's installation reaches each project's repository needs an "
+         "App to ask with. With none connected the check is refused and says to create one "
+         "first; a repository GitHub could not be asked about is `unknown`, not this refusal.",
+         "enforced", _src("app/routers/settings.py", "check_github_app_reach"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
