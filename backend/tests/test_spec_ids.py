@@ -1,5 +1,7 @@
 """GRPH-2537: a linked box takes PRD ids from the console and rewrites a stored id when
 the console renumbers it. An unlinked box still mints and never rewrites (PRD-13).
+GRPH-2673: an unseeded console counter answers low ids; the box refuses an answer it
+already holds or one at or below its floor, and mints provisionally instead.
 
 Reservation blocks are not here. The contract does not state their wire shape, so the
 allocator stays ``POST /api/sync/specs/ids``.
@@ -437,3 +439,127 @@ def test_a_pull_without_the_old_id_says_the_console_holds_nothing(
     notice = db.scalar(select(PrdRenumber).where(PrdRenumber.project_id == project["id"]))
     assert notice.console_spec == "absent"
     assert db.get(RemoteSpec, (project["id"], old_id)) is None
+
+
+def _seed_prds(db, project_id, numbers):
+    """PRDs the box held before the console counter existed, with gaps like a real box."""
+    for n in numbers:
+        db.add(Prd(
+            id=f"PRD-{n}", number=n, project_id=project_id, title=f"seeded {n}",
+            status="draft", version="v0.1", body=f"body {n}", linked=[],
+        ))
+    db.commit()
+
+
+def test_an_unseeded_console_counter_never_reuses_a_low_number(client, auth, db, monkeypatch):
+    """GRPH-2673: the box holds PRDs up to 136, the console's counter starts at 1.
+
+    The first answer (PRD-1) is held here; the second (PRD-2) is free but far below the
+    floor — the incident's retry. Neither may be stored: each create mints provisionally
+    above 136, and the console was asked both times (the answers were refused, not skipped).
+    """
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Seeded Box")
+    _map(db, fake, project["id"], "cp_seeded")
+    _silence(client, auth, db, fake, {project["id"]})
+    _seed_prds(db, project["id"], [1, 5, 136])
+
+    first = _create(client, auth, db, project["id"], "After the link")
+    second = _create(client, auth, db, project["id"], "The retry")
+    assert first.number == 137 and second.number == 138
+    assert first.spec_id_provisional is True and second.spec_id_provisional is True
+    assert db.get(Prd, (project["id"], "PRD-2")) is None
+    assert db.get(Prd, (project["id"], "PRD-1")).title == "seeded 1"
+    ids_posts = [r for r in fake.requests if r["path"] == "/api/sync/specs/ids"]
+    assert len(ids_posts) == 2
+
+
+def test_a_console_answer_already_held_on_the_box_does_not_fail_create(
+        client, auth, db, monkeypatch):
+    """GRPH-2673: an allocated id that already exists is not a create_prd failure.
+    The box mints provisionally and no existing PRD is touched."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Held Answer")
+    _map(db, fake, project["id"], "cp_held")
+    _silence(client, auth, db, fake, {project["id"]})
+    # PRD-9 at number 2 is the shape a claim rename leaves: the console id is ahead of
+    # the number the box renders, so only the existence check can refuse that answer.
+    db.add(Prd(id="PRD-9", number=2, project_id=project["id"], title="renamed 9",
+               status="draft", version="v0.1", body="body 9", linked=[]))
+    db.commit()
+    _seed_prds(db, project["id"], [1])
+
+    first = _create(client, auth, db, project["id"], "Clash on the first answer")
+    assert first.id != "PRD-1" and first.number == 3
+    assert first.spec_id_provisional is True
+
+    monkeypatch.setattr(
+        psc, "allocate_spec_id",
+        lambda *a, **k: psc.SpecResult(status="ok", served=True, doc_id="PRD-9"))
+    second = _create(client, auth, db, project["id"], "Clash above the floor")
+    assert second.id != "PRD-9" and second.number == 4
+    assert second.spec_id_provisional is True
+
+    db.expire_all()
+    held_one = db.get(Prd, (project["id"], "PRD-1"))
+    assert held_one.title == "seeded 1" and held_one.body == "body 1"
+    held_nine = db.get(Prd, (project["id"], "PRD-9"))
+    assert held_nine.title == "renamed 9" and held_nine.number == 2
+    assert held_one.spec_id_provisional is False and held_nine.spec_id_provisional is False
+
+
+def test_a_console_answer_above_the_floor_is_still_taken(client, auth, db, monkeypatch):
+    """The guard refuses low answers, not every answer: a caught-up console's id is
+    stored as is and is not provisional."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Caught Up")
+    _map(db, fake, project["id"], "cp_above")
+    _silence(client, auth, db, fake, {project["id"]})
+    _seed_prds(db, project["id"], [1, 5, 136])
+    monkeypatch.setattr(
+        psc, "allocate_spec_id",
+        lambda *a, **k: psc.SpecResult(status="ok", served=True, doc_id="PRD-137"))
+    made = _create(client, auth, db, project["id"], "Above the floor")
+    assert made.id == "PRD-137" and made.number == 137
+    assert made.spec_id_provisional is False
+
+
+def test_claim_provisional_refuses_a_low_console_answer(client, auth, db, monkeypatch):
+    """GRPH-2673 on the rename path: a provisional PRD is not renamed to a console id
+    at or below the floor. It stays provisional until the answer is above it."""
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Claim Floor")
+    _map(db, fake, project["id"], "cp_claim")
+    _silence(client, auth, db, fake, {project["id"]})
+    _seed_prds(db, project["id"], [1, 5, 136])
+    monkeypatch.setattr(
+        psc, "allocate_spec_id",
+        lambda *a, **k: psc.SpecResult(status="unknown", reason="offline"))
+    made = _create(client, auth, db, project["id"], "Offline draft")
+    assert made.spec_id_provisional is True and made.number == 137
+    provisional = made.id
+
+    monkeypatch.setattr(
+        psc, "allocate_spec_id",
+        lambda *a, **k: psc.SpecResult(status="ok", served=True, doc_id="PRD-3"))
+    assert spec_ids.claim_provisional(db, made) is None
+    db.expire_all()
+    row = db.get(Prd, (project["id"], provisional))
+    assert row is not None and row.spec_id_provisional is True
+    assert db.get(Prd, (project["id"], "PRD-3")) is None
+    assert list(db.scalars(select(PrdRenumber))) == []
+
+    monkeypatch.setattr(
+        psc, "allocate_spec_id",
+        lambda *a, **k: psc.SpecResult(status="ok", served=True, doc_id="PRD-200"))
+    renamed = spec_ids.claim_provisional(db, row)
+    db.expire_all()
+    assert renamed is not None and renamed.id == "PRD-200"
+    assert renamed.spec_id_provisional is False
+    assert db.get(Prd, (project["id"], provisional)) is None
+    notice = db.scalar(select(PrdRenumber).where(PrdRenumber.project_id == project["id"]))
+    assert (notice.old_id, notice.new_id) == (provisional, "PRD-200")
