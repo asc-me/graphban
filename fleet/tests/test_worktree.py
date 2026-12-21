@@ -953,3 +953,310 @@ def test_recover_dry_run_changes_nothing(published: Path, forge):
 
     assert got.dry_run and got.reason == "" and len(got.commits) == 2 and len(got.salvages) == 1
     assert forge == [] and not wt_mod.branch_exists(published, "gb/recover--GRPH-5")
+
+
+# --- a taken slot path, and a prune that removes finished checkouts (GRPH-2679) ---
+
+#: A saved host id, so the new cut is `gb/line-<host>-N` while the old checkout
+#: of `gb/line-N` still occupies `line-N`. An empty host skips that name as
+#: BranchExists and never reaches the collision.
+HOST = "81b7ab9d21fb6412"
+
+
+def _add_slot(repo: Path, path: Path, branch: str, *, unique: str = "",
+              dirty: str = "", seat: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", "-q", "-b", branch, str(path), "main")
+    if unique:
+        (path / unique).write_text("unique\n", encoding="utf-8")
+        _git(path, "add", unique)
+        _git(path, "commit", "-qm", f"unique {branch}")
+    if dirty:
+        (path / dirty).write_text("dirty\n", encoding="utf-8")
+    if seat:
+        seat_path = path / SEAT
+        seat_path.parent.mkdir(parents=True, exist_ok=True)
+        seat_path.write_text('{"apiKey": "secret"}\n', encoding="utf-8")
+
+
+def _cut(repo: Path, workspace: Path, monkeypatch, *, host: str = HOST,
+         item: str = "GRPH-2679"):
+    """One fresh cut, with the launch recorded and not run."""
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Limits, Wave, _start
+
+    launched: list = []
+    monkeypatch.setattr(
+        "gbfleet.supervisor.start_one",
+        lambda tree, *args, **kwargs: launched.append(tree),
+    )
+    wave = Wave()
+    seat = Seat(code="WORKER-1", server_url="http://gb.invalid", api_key="k", item=item)
+    list(_start(
+        wave, [seat], lambda *a, **k: None, repo, workspace, "line", None,
+        Limits(max_workers=1), base="main", host=host,
+    ))
+    return launched, wave
+
+
+def test_a_clean_worktree_on_another_branch_is_moved_aside_and_the_build_starts(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """The slot path is taken by `gb/line-1`. The new cut's name is free, so the
+    old branch is not a name collision. A clean checkout is moved aside, its
+    branch kept, and the build starts on the slot path."""
+    workspace = tmp_path / "ws"
+    old = workspace / "line-1"
+    _add_slot(git_repo, old, "gb/line-1", unique="old.txt")
+    tip = _git(git_repo, "rev-parse", "gb/line-1").strip()
+
+    launched, wave = _cut(git_repo, workspace, monkeypatch)
+
+    assert wave.failures == []
+    assert len(launched) == 1
+    assert launched[0].path == old
+    assert launched[0].branch == f"gb/line-{HOST}-1"
+    assert _git(git_repo, "rev-parse", "gb/line-1").strip() == tip
+    aside = workspace / "line-1-held-gb-line-1"
+    assert (aside / "old.txt").read_text(encoding="utf-8") == "unique\n"
+    assert _git(aside, "rev-parse", "--abbrev-ref", "HEAD").strip() == "gb/line-1"
+
+
+def test_a_dirty_worktree_at_the_slot_path_is_left_and_the_next_path_is_used(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """A dirty checkout is not moved and not deleted. The next slot is another path."""
+    workspace = tmp_path / "ws"
+    old = workspace / "line-1"
+    _add_slot(git_repo, old, "gb/line-1", dirty="dirty.txt")
+
+    launched, wave = _cut(git_repo, workspace, monkeypatch)
+
+    assert wave.failures == []
+    assert [tree.path for tree in launched] == [workspace / "line-2"]
+    assert launched[0].branch == f"gb/line-{HOST}-2"
+    assert (old / "dirty.txt").read_text(encoding="utf-8") == "dirty\n"
+    assert _git(old, "rev-parse", "--abbrev-ref", "HEAD").strip() == "gb/line-1"
+
+
+def test_no_free_slot_path_names_the_item_and_leaves_the_dirty_tree(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """Past the slot cap the spawn raises, naming the item and the path. The
+    dirty tree is unchanged. WorktreeUnavailable is not a GitError, so `_start`
+    does not record it as a wave failure and return."""
+    from gbfleet.worktree import GitError, WorktreeUnavailable
+
+    assert not issubclass(WorktreeUnavailable, GitError)
+    monkeypatch.setattr("gbfleet.supervisor.SLOT_SEARCH_LIMIT", 1)
+    workspace = tmp_path / "ws"
+    old = workspace / "line-1"
+    _add_slot(git_repo, old, "gb/line-1", dirty="dirty.txt")
+
+    with pytest.raises(WorktreeUnavailable) as caught:
+        _cut(git_repo, workspace, monkeypatch)
+
+    assert caught.value.item == "GRPH-2679"
+    assert caught.value.path.name == "line-1"
+    assert "no worktree" in str(caught.value)
+    assert (old / "dirty.txt").read_text(encoding="utf-8") == "dirty\n"
+    assert old.is_dir()
+
+
+def test_a_missing_worktree_notice_names_the_item_and_the_path(monkeypatch):
+    """A line drain has no PRD. The notice still names the item and the path."""
+    from gbfleet.until_notices import notify_worktree_unavailable
+
+    notices: list = []
+    events: list = []
+    monkeypatch.setattr(
+        "gbfleet.until_notices.observe.emit",
+        lambda name, **kw: events.append((name, kw)),
+    )
+    got = notify_worktree_unavailable(
+        object(), item="GRPH-2679", path="/wt/line-17", on_notice=notices.append,
+    )
+    assert got is not None
+    assert got["outcome"] == "stalled"
+    assert got["open"] == [{"item": "GRPH-2679", "reason": "no worktree: /wt/line-17"}]
+    assert notices == [got]
+    assert ("worktree_unavailable",) == (events[-1][0],)
+    assert events[-1][1]["item"] == "GRPH-2679"
+    assert events[-1][1]["path"] == "/wt/line-17"
+
+
+def test_an_unchanged_notice_is_not_posted_again():
+    """The server said the text did not change. That is not a second notice."""
+    from gbfleet.until_notices import notify_worktree_unavailable
+
+    class Planner:
+        def post_drain_notice(self, **kwargs):
+            return {"changed": False}
+
+    notices: list = []
+    assert notify_worktree_unavailable(
+        Planner(), item="GRPH-2679", path="/wt/line-17", prd="PRD-1",
+        on_notice=notices.append,
+    ) is None
+    assert notices == []
+
+
+def test_the_spawn_failure_calls_the_worktree_notice():
+    """The drain's except is what posts the notice. A helper nobody calls is not
+    the fix: dropping this call leaves the item next with no notice."""
+    import inspect
+
+    from gbfleet import until as until_mod
+
+    src = inspect.getsource(until_mod._loop)
+    mark = src.index("except wt_mod.WorktreeUnavailable as exc:")
+    generic = src.index("except Exception as exc:", mark)
+    body = src[mark:generic]
+    assert "notify_worktree_unavailable(" in body
+    assert "path=str(exc.path)" in body
+    assert "children=children" in src
+    assert "done_of=lambda: _done_item_ids(planner)" in src
+
+
+def test_done_item_ids_are_only_status_done():
+    from gbfleet import until as until_mod
+
+    class Planner:
+        def call(self, name, **kwargs):
+            assert name == "search_items"
+            return {"results": [
+                {"id": "GRPH-1", "status": "done"},
+                {"id": "GRPH-2", "status": "review"},
+                {"id": "GRPH-3", "status": "in_progress"},
+                {"id": "GRPH-4", "status": ""},
+            ]}
+
+    assert until_mod._done_item_ids(Planner()) == {"GRPH-1"}
+
+
+def test_prune_removes_a_finished_checkout_and_keeps_the_rest(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """Each case the cycle has to tell apart.
+
+    A clean stale checkout with a unique commit is removed and its branch kept.
+    A dirty one, and one that only holds a seat file, are left and named dirty.
+    A checkout a live child holds is left. A live lease whose item is not done
+    is left. A done item is removed even while its lease is still live. A
+    lapsed checkout already on main is removed and its branch deleted. No lease
+    row is not lapsed and not done, so that checkout stays. A child that has
+    exited holds nothing.
+    """
+    from types import SimpleNamespace
+
+    from gbfleet import until as until_mod
+    from gbfleet.supervisor import Wave
+    from gbfleet.worktree import KEPT_DIRTY, KEPT_LEASE, KEPT_LIVE, KEPT_UNIQUE
+
+    # Seat files are gitignored in the product. Commit that here so a seat file
+    # is invisible to porcelain and only is_dirty's seat check can keep the tree.
+    (git_repo / ".gitignore").write_text(".cursor/\n.grok/\n", encoding="utf-8")
+    _git(git_repo, "add", ".gitignore")
+    _git(git_repo, "commit", "-qm", "ignore seat files")
+    root = tmp_path / "slots"
+    paths = {}
+    _add_slot(git_repo, root / "a", "gb/line-1", unique="only.txt")
+    _add_slot(git_repo, root / "b", "gb/line-2", dirty="dirty.txt")
+    _add_slot(git_repo, root / "c", "gb/line-3")
+    _add_slot(git_repo, root / "d", "gb/line-4")
+    _add_slot(git_repo, root / "e", "gb/line-5")
+    _add_slot(git_repo, root / "f", "gb/line-6")
+    _add_slot(git_repo, root / "g", "gb/line-7", seat=True)
+    _add_slot(git_repo, root / "h", "gb/line-8")
+    for name, letter in (
+        ("gb/line-1", "a"), ("gb/line-2", "b"), ("gb/line-3", "c"),
+        ("gb/line-4", "d"), ("gb/line-5", "e"), ("gb/line-6", "f"),
+        ("gb/line-7", "g"), ("gb/line-8", "h"),
+    ):
+        paths[name] = root / letter
+    tip = _git(git_repo, "rev-parse", "gb/line-1").strip()
+    leases = [
+        {"live": False, "branch": "gb/line-1", "item": "GRPH-1"},
+        {"live": False, "branch": "gb/line-2", "item": "GRPH-2"},
+        {"live": False, "branch": "gb/line-3", "item": "GRPH-3"},
+        {"live": True, "branch": "gb/line-4", "item": "GRPH-4"},
+        {"live": True, "branch": "gb/line-5", "item": "GRPH-5"},
+        {"live": False, "branch": "gb/line-7", "item": "GRPH-7"},
+        {"live": False, "branch": "gb/line-8", "item": "GRPH-8"},
+    ]
+    children = [
+        SimpleNamespace(running=True, worktree=paths["gb/line-3"]),
+        SimpleNamespace(running=False, worktree=paths["gb/line-8"]),
+    ]
+    events: list = []
+    monkeypatch.setattr(
+        "gbfleet.until_notices.observe.emit",
+        lambda name, **kw: events.append((name, kw)),
+    )
+    wave = Wave()
+    pruned = until_mod._prune_wave_slots(
+        wave, git_repo, "line", "main", {}, prs=lambda _repo: [], leases=leases,
+        children=children, done_items={"GRPH-5"},
+    )
+
+    assert pruned is not None
+    assert not paths["gb/line-1"].exists()
+    assert _git(git_repo, "rev-parse", "gb/line-1").strip() == tip
+    assert pruned.kept["gb/line-1"] == KEPT_UNIQUE
+    assert (paths["gb/line-2"] / "dirty.txt").read_text(encoding="utf-8") == "dirty\n"
+    assert pruned.kept["gb/line-2"] == KEPT_DIRTY
+    assert paths["gb/line-3"].is_dir()
+    assert pruned.kept["gb/line-3"] == KEPT_LIVE
+    assert paths["gb/line-4"].is_dir()
+    assert _git(paths["gb/line-4"], "rev-parse", "--abbrev-ref", "HEAD").strip() == "gb/line-4"
+    assert paths["gb/line-5"].exists() is False
+    assert pruned.kept["gb/line-5"] == KEPT_LEASE
+    assert paths["gb/line-6"].is_dir()
+    assert (paths["gb/line-7"] / SEAT).is_file()
+    assert pruned.kept["gb/line-7"] == KEPT_DIRTY
+    assert not paths["gb/line-8"].exists()
+    missing = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "refs/heads/gb/line-8"],
+        cwd=str(git_repo), capture_output=True, text=True,
+    )
+    assert missing.returncode != 0
+    event = [kw for name, kw in events if name == "branch_prune"][0]
+    assert "gb/line-2" in event["dirty"]
+    assert "gb/line-7" in event["dirty"]
+    assert "gb/line-1" in event["worktrees_removed"]
+    assert "gb/line-5" in event["worktrees_removed"]
+    assert "gb/line-8" in event["worktrees_removed"]
+    assert "gb/line-3" not in event["worktrees_removed"]
+    assert "gb/line-4" not in event["worktrees_removed"]
+    assert "gb/line-6" not in event["worktrees_removed"]
+
+
+def test_a_skipped_cycle_does_not_ask_which_items_are_done(git_repo: Path, tmp_path: Path):
+    """done_of runs only when this cycle will actually prune. A skipped cycle
+    must not treat an unread board as every item being done."""
+    from gbfleet import until as until_mod
+    from gbfleet.supervisor import Wave
+
+    _git(git_repo, "checkout", "-q", "-b", "gb/line-1")
+    (git_repo / "u.txt").write_text("u\n", encoding="utf-8")
+    _git(git_repo, "add", "u.txt")
+    _git(git_repo, "commit", "-qm", "unique")
+    _git(git_repo, "checkout", "-q", "main")
+    asked: list = []
+    state: dict = {}
+    wave = Wave()
+
+    def done_of():
+        asked.append(1)
+        return set()
+
+    until_mod._prune_wave_slots(
+        wave, git_repo, "line", "main", state, prs=lambda _repo: [],
+        clock=lambda: 0.0, done_of=done_of,
+    )
+    until_mod._prune_wave_slots(
+        wave, git_repo, "line", "main", state, prs=lambda _repo: [],
+        clock=lambda: 0.0, done_of=done_of,
+    )
+    assert asked == [1]
+    assert _git(git_repo, "rev-parse", "--verify", "--quiet", "refs/heads/gb/line-1").strip()

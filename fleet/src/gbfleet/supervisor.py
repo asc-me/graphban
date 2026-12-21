@@ -1637,6 +1637,12 @@ def proposal_base(branch: str, wave_base: str) -> str:
     return wave_base
 
 
+#: How far the slot search walks before it says the wave has no free name (GRPH-2234).
+#: A path taken by a dirty checkout uses the next slot; past this many, the spawn
+#: cannot get a worktree (GRPH-2679). A test of that refusal sets this to 1.
+SLOT_SEARCH_LIMIT = 1000
+
+
 def _start(
     wave: Wave,
     seats: Sequence[Seat],
@@ -1854,12 +1860,23 @@ def _start(
                         wave.remote_taken.append(said)
                     taken.add(branch)
                     (remote_taken if branch in listed.names else local_taken).add(branch)
-                    if slot_n > 1000:
+                    if slot_n > SLOT_SEARCH_LIMIT:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 try:
                     tree = _tree_for(repo, workspace, wave_name, slot, base=base,
                                      listed=listed, host=host)
+                except wt_mod.PathOccupied as exc:
+                    # The branch name is free; the directory is not. A dirty
+                    # checkout, or a path that is not ours, stays put. The next
+                    # slot is another path.
+                    if slot_n > SLOT_SEARCH_LIMIT:
+                        raise wt_mod.WorktreeUnavailable(
+                            seat.item or "", exc.path,
+                            f"{seat.item or agent_slot}: no worktree; {exc.path} is "
+                            f"taken and no free slot path remains",
+                        ) from exc
+                    continue
                 except wt_mod.BranchExists as exc:
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):
@@ -1870,7 +1887,7 @@ def _start(
                     # The pre-check above caps a local collision at 1000. A remote
                     # that already has the name raises here instead, and an uncapped
                     # continue would spin for as long as every name is taken.
-                    if slot_n > 1000:
+                    if slot_n > SLOT_SEARCH_LIMIT:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
