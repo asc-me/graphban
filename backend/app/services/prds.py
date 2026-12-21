@@ -253,7 +253,7 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     # unchanged status is not trying to approve anything, and 422-ing that would break
     # every "save the whole object" caller for no safety gain.
     if fields.get("status") == "approved" and prd.status != "approved":
-        done = completion(db, prd.id)
+        done = completion(db, prd.id, project_id=prd.project_id)
         raise ApprovalNotEarned(
             "approved is reached by finishing the grill, not set directly. "
             + (f"Still unanswered: {', '.join(done['outstanding'])}. "
@@ -706,7 +706,7 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     dimensions, and a stop line when nothing is left. A fresh PRD still gets one
     bullet per dimension, which is what the questions eval counts.
     """
-    done = completion(db, prd.id)
+    done = completion(db, prd.id, project_id=prd.project_id)
     outstanding = set(done["outstanding"])
     if not outstanding and not done["outstanding_questions"]:
         return _GRILL_STOP
@@ -839,24 +839,31 @@ def push_grill(db: Session, prd: Prd, *, base_hash: str, parent_hash: str | None
     return result
 
 
-def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, bool]:
+def grill_questions(db: Session, prd_id: str, *, transport=None,
+                    project_id: str | None = None) -> tuple[str, bool]:
     """The next grill questions. This is the call `grill_prd` makes.
 
     It reads the current interrogation the stream already uses — `grill_history`
     since `grill_window`, `grill_context`, `GRILL_CHAT_SYSTEM` — and writes
     nothing. Recording an answer is `answer_grill`. The editor's one-shot
     `grill` command stays on `ai_command_detail`, whose context is only the body.
+
+    `project_id` is the row the caller already resolved. A console stored id such as
+    ``PRD-2`` is shared with the seeded core PRD, and fetching again by the bare id
+    is the guess ``LedgerSession.get`` refuses (GRPH-2674).
     """
-    prd = get_prd(db, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
     # A finished grill is told so, not asked a fresh round (GRPH-2357).
-    if completion(db, prd.id)["complete"]:
+    if completion(db, prd.id, project_id=prd.project_id)["complete"]:
         release_grill_hold(db, prd, transport=transport)
         return _GRILL_STOP, False
     # A synced PRD is grilled by one box at a time; GrillHeld says who has it (GRPH-P129).
     take_grill_hold(db, prd, transport=transport)
-    history = grill_history(db, prd.id, since=grill_window(db, prd.id))
+    history = grill_history(
+        db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+        project_id=prd.project_id)
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
         return _stub_grill(db, prd), False
@@ -1434,12 +1441,13 @@ def _repaired_round(db: Session, prd_id: str, round_: dict | None,
         return round_
     sentences = [q for q in (round_.get("questions") or [])
                  if q and not _is_acceptance_question(q)]
-    if not sentences or _dimensions_resolved(db, prd_id):
+    if not sentences or _dimensions_resolved(db, prd_id, project_id=project_id):
         return {}
     return {**round_, "shape": _ROUND_SHAPE, "questions": [" ".join(sentences)]}
 
 
-def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
+def _round_state(db: Session, prd_id: str, *,
+                 project_id: str | None = None) -> tuple[list[str], int | None]:
     """The latest round's unanswered questions, and the seq of the last answer that
     retired one (None when no answer has).
 
@@ -1448,18 +1456,20 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     none (GRPH-2237). Answers arriving in a different order from the questions retire the
     questions they answer, not the longest-open ones.
     """
-    prd = db.get(Prd, prd_id)
-    round_ = _repaired_round(db, prd_id, getattr(prd, "grill_round", None) if prd else None)
+    prd = _prd_row(db, prd_id, project_id)
+    round_ = _repaired_round(
+        db, prd_id, getattr(prd, "grill_round", None) if prd else None,
+        project_id=project_id)
     questions = [q for q in (round_.get("questions") or [])
                  if q and not _is_acceptance_question(q)]
     if not questions:
         return [], None
     since = int(round_.get("from_seq") or 0)
-    if since < grill_window(db, prd_id):
+    if since < grill_window(db, prd_id, project_id=project_id):
         return [], None
     open_ = list(questions)
     last_retiring = None
-    for t in grill_turns(db, prd_id, since=since):
+    for t in grill_turns(db, prd_id, since=since, project_id=project_id):
         if t.role != "user" or not (t.text or "").strip():
             continue
         if open_:
@@ -1480,7 +1490,8 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     return open_, last_retiring
 
 
-def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
+def remember_grill_round(db: Session, prd_id: str, text: str, *,
+                         project_id: str | None = None) -> list[str]:
     """Record the questions a `grill_prd` round just asked. Returns them.
 
     Not a turn: `turns_recorded` stays the transcript (GRPH-513). Questions the previous
@@ -1488,16 +1499,17 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
     later round that forgets to ask again — or says stop — does not answer them. A new
     question the carried list already holds is not added twice.
     """
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return []
+    pid = prd.project_id
     # A finished grill opens no new round (GRPH-2357): every dimension resolved, no round
     # question open, answers recorded. Storing the grader's further questions would hold
     # `complete` false again, and each `grill_prd` would add three more.
     # The finished round is left as it is: its retiring answers still count for `stall`.
-    if completion(db, prd_id)["complete"]:
+    if completion(db, prd_id, project_id=pid)["complete"]:
         return []
-    carried, last_retiring = _round_state(db, prd_id)
+    carried, last_retiring = _round_state(db, prd_id, project_id=pid)
     # The round being replaced took its retiring answers with it; the progress they made
     # is kept on the PRD so `stall` does not re-count them (GRPH-2233).
     if last_retiring is not None:
@@ -1507,7 +1519,8 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
         if _is_acceptance_question(q) or any(_same_question(q, c) for c in questions):
             continue
         questions.append(q)
-    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    last = db.scalar(select(func.max(GrillTurn.seq)).where(
+        GrillTurn.prd_id == prd_id, GrillTurn.project_id == pid))
     prd.grill_round = (
         {"from_seq": 0 if last is None else last + 1, "questions": questions,
          "shape": _ROUND_SHAPE}
@@ -1517,13 +1530,14 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
     return questions
 
 
-def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
+def unanswered_round_questions(db: Session, prd_id: str, *,
+                               project_id: str | None = None) -> list[str]:
     """The latest `grill_prd` round's questions no answer has reached yet, in order.
 
     A round asked before the current evidence window (a rebaseline moved it) holds
     nothing: that interrogation is over.
     """
-    return _round_state(db, prd_id)[0]
+    return _round_state(db, prd_id, project_id=project_id)[0]
 
 
 def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "",
@@ -1562,14 +1576,15 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     # Windowed (GRPH-322). The floor asks "has this interrogation been answered at all",
     # so a rebaseline with nothing new must read as zero — counting the previous grill's
     # answers is what let a rebaseline complete on history.
-    answered = db.scalar(
-        select(func.count()).select_from(GrillTurn).where(
-            GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
-            GrillTurn.seq >= grill_window(db, prd_id),
-        )
-    ) or 0
-    open_questions = unanswered_round_questions(db, prd_id)
-    prd = db.get(Prd, prd_id)
+    turn_stmt = select(func.count()).select_from(GrillTurn).where(
+        GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
+        GrillTurn.seq >= grill_window(db, prd_id, project_id=project_id),
+    )
+    if project_id:
+        turn_stmt = turn_stmt.where(GrillTurn.project_id == project_id)
+    answered = db.scalar(turn_stmt) or 0
+    open_questions = unanswered_round_questions(db, prd_id, project_id=project_id)
+    prd = _prd_row(db, prd_id, project_id)
     acceptance = acceptance_outstanding(db, prd)
     if acceptance:
         # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
@@ -2082,7 +2097,9 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # Only this interrogation's turns are admissible evidence (GRPH-322). The transcript
     # before the window is still history and still readable; it just cannot grade a spec
     # it was never shown.
-    history = grill_history(db, prd.id, since=grill_window(db, prd.id))
+    history = grill_history(
+        db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+        project_id=prd.project_id)
     answers = sum(1 for t in history if t["role"] == "user")
     decided = _decider_grill_verdicts(db, prd, _numbered_answers(history)) \
         if _numbered_answers(history) else None
@@ -2116,21 +2133,24 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             # dimensions and, without this, nothing to say a grader ever failed against
             # them. That silence is the loop: answer, no movement, answer again.
             _set_ungraded(db, prd, reason)
-            return completion(db, prd.id, graded=False, ungraded_reason=reason)
+            return completion(db, prd.id, graded=False, ungraded_reason=reason,
+                              project_id=prd.project_id)
         graded, grader = _stub_classification(answers), "stub"
     else:
         graded, grader = verdicts, (decided[1] if decided else _grader_id(db, prd))
     # A round that graded clears the flag: the outcomes below are this answer's.
     _set_ungraded(db, prd, "")
 
-    stored_rows = db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
+    stored_rows = db.scalars(select(GrillDimension).where(
+        GrillDimension.prd_id == prd.id, GrillDimension.project_id == prd.project_id)).all()
     existing = {d.dimension: d.outcome for d in stored_rows}
     # The answers a citation indexes into, as TURNS — so `answered_by` can be resolved to
     # a real `GrillTurn.seq` rather than left as prose in a note (GRPH-323). Filtered the
     # same way `_numbered_answers` filters the prompt's list; if the two ever disagree the
     # mapping below refuses rather than pointing at the wrong turn.
     answer_turns = [
-        t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
+        t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+                               project_id=prd.project_id)
         if t.role == "user" and (t.text or "").strip()
     ]
     # A grader that called a dimension settled but left out the answer number made a
@@ -2156,11 +2176,11 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             note = f"{note} — from answer {cited}"
         set_dimension(db, prd.id, name, verdict["outcome"],
                       note=note, turn_seq=_cited_turn_seq(answer_turns, cited),
-                      graded_by=grader)
+                      graded_by=grader, project_id=prd.project_id)
     # Approval is a consequence of the grill, so it lands here rather than waiting for
     # someone to notice the standard is met (AL-300).
     sync_status(db, prd)
-    return completion(db, prd.id)
+    return completion(db, prd.id, project_id=prd.project_id)
 
 
 # ---- a deferral is something the author said (GRPH-2181) ------------------------------
@@ -3420,7 +3440,7 @@ def close_prd(
         recorded.append({"section": section, "disposition": "promoted",
                          "target": target, "reason": str(d.get("reason") or "").strip()})
 
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     prd.close_record = {
         "closed_at": utcnow().isoformat(),
         "closed_by": closed_by,
@@ -3642,7 +3662,7 @@ def close_readiness(db: Session, prd: Prd, *, judge_reachable: bool = True) -> d
     other way.
     """
     status = judge_status(db, prd.project_id, reachable=judge_reachable)
-    governed = baseline_of(db, prd.id) is not None
+    governed = baseline_of(db, prd.id, project_id=prd.project_id) is not None
     if not governed:
         return {"can_close": False, "mode": None, "judge": status,
                 "blocked_on": "no baseline — there is no agreed intent to close against"}
@@ -3980,14 +4000,17 @@ def scope_drift(db: Session, prd: Prd) -> dict:
     }
 
 
-def baseline_of(db: Session, prd_id: str) -> PrdVersion | None:
+def baseline_of(db: Session, prd_id: str, *, project_id: str | None = None) -> PrdVersion | None:
     """The agreed spec for this PRD, or None if it has never been approved. The latest
-    baseline wins — a re-approval supersedes, and the earlier ones stay as history."""
-    return db.scalars(
-        select(PrdVersion)
-        .where(PrdVersion.prd_id == prd_id, PrdVersion.is_baseline.is_(True))
-        .order_by(PrdVersion.created_at.desc(), PrdVersion.id.desc())
-    ).first()
+    baseline wins — a re-approval supersedes, and the earlier ones stay as history.
+
+    `project_id` keeps a shared console id on the PRD the caller resolved (GRPH-2674).
+    """
+    stmt = (select(PrdVersion)
+            .where(PrdVersion.prd_id == prd_id, PrdVersion.is_baseline.is_(True)))
+    if project_id:
+        stmt = stmt.where(PrdVersion.project_id == project_id)
+    return db.scalars(stmt.order_by(PrdVersion.created_at.desc(), PrdVersion.id.desc())).first()
 
 
 def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
@@ -4001,7 +4024,7 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
     rather than stacking duplicates, so a status recomputation can never quietly mint a
     second "original intent".
     """
-    existing = baseline_of(db, prd.id)
+    existing = baseline_of(db, prd.id, project_id=prd.project_id)
     pending = prd.pending_rebaseline or {}
     # An unchanged body re-approving is a no-op — EXCEPT when a rebaseline was requested,
     # where the point may be that the intent was reaffirmed after being questioned. Even
@@ -4012,10 +4035,11 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
             db.commit()
         return existing
 
-    done = completion(db, prd.id)
+    done = completion(db, prd.id, project_id=prd.project_id)
     prd.version = _promote(prd.version)
     row = PrdVersion(
         prd_id=prd.id,
+        project_id=prd.project_id,
         version=prd.version,
         date="just now",
         note=("Rebaseline — new intent, superseding the previous baseline."
@@ -4159,7 +4183,7 @@ def request_rebaseline(
         raise ValueError("a rebaseline needs a stated reason in the requester's own words")
     if prd.status == "closed" or prd.close_record is not None:
         raise PrdClosed("a closed PRD can never be rebaselined; open a successor PRD instead")
-    if baseline_of(db, prd.id) is None:
+    if baseline_of(db, prd.id, project_id=prd.project_id) is None:
         raise ValueError("this PRD has no baseline to supersede; it has never been approved")
     # A rebaseline re-opens a frozen PRD's grill, so a synced PRD takes the console's
     # grill hold first; `GrillHeld` names the box that has it and nothing is changed
@@ -4171,7 +4195,8 @@ def request_rebaseline(
         "reason": reason.strip(),
         "requested_by": requested_by,
     }
-    for row in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all():
+    for row in db.scalars(select(GrillDimension).where(
+            GrillDimension.prd_id == prd.id, GrillDimension.project_id == prd.project_id)).all():
         db.delete(row)
     # Open a fresh evidence window (GRPH-322). Clearing the verdicts alone was not enough:
     # classification re-read the whole transcript and re-resolved every dimension from the
@@ -4179,7 +4204,8 @@ def request_rebaseline(
     # The transcript is untouched — it stays as history — but nothing before this point may
     # grade the spec that replaces it.
     prd.grill_from_seq = db.scalar(
-        select(func.count()).select_from(GrillTurn).where(GrillTurn.prd_id == prd.id)
+        select(func.count()).select_from(GrillTurn).where(
+            GrillTurn.prd_id == prd.id, GrillTurn.project_id == prd.project_id)
     ) or 0
     prd.status = "review"
     db.commit()
@@ -4221,7 +4247,7 @@ def sync_status(db: Session, prd: Prd) -> Prd:
     # would silently reopen it the moment a linked item changed (GRPH-244).
     if prd.status in ("approved", "closed"):
         return prd
-    done = completion(db, prd.id)
+    done = completion(db, prd.id, project_id=prd.project_id)
     target = "approved" if done["complete"] else ("review" if done["answers"] else "draft")
     # A PRD that has ever been approved can never read as `draft` again. Once the evidence
     # window moved (GRPH-322) a freshly requested rebaseline has zero answers *in this
@@ -4229,7 +4255,7 @@ def sync_status(db: Session, prd: Prd) -> Prd:
     # governing baseline sitting right there, and calling it a draft would tell a reader
     # this spec was never agreed. `review` is the honest floor: agreed once, being
     # re-interrogated now.
-    if target == "draft" and baseline_of(db, prd.id) is not None:
+    if target == "draft" and baseline_of(db, prd.id, project_id=prd.project_id) is not None:
         target = "review"
     # A rebaseline that expands scope cannot earn approval, however well it was grilled
     # (GRPH-318). Checked BEFORE the status moves, so the PRD is never left approved with
@@ -4329,7 +4355,7 @@ def answer_in_body(answer: str | None, body_words: str) -> bool:
     return all(f" {p} " in body_words for p in (parts or [whole]))
 
 
-def grill_absorption(db: Session, prd_id: str) -> dict:
+def grill_absorption(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:
     """Has the BODY been edited since the grill last said something?
 
     GRPH-424 closed *repo copy vs ledger*. This is the same absence one level in — *ledger
@@ -4351,11 +4377,12 @@ def grill_absorption(db: Session, prd_id: str) -> dict:
     absorb, and reporting it as stale would make the signal meaningless on the majority of
     rows.
     """
-    prd = get_prd(db, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return {}
-    window = grill_window(db, prd.id)
-    answers = [t for t in grill_turns(db, prd.id) if t.role == "user" and t.seq >= window]
+    window = grill_window(db, prd.id, project_id=prd.project_id)
+    answers = [t for t in grill_turns(db, prd.id, project_id=prd.project_id)
+               if t.role == "user" and t.seq >= window]
     # `body_updated_at` is nullable for rows that predate 0082. Falling back to `updated_at`
     # keeps those optimistic rather than flagging the whole backlog on the day this ships.
     edited = prd.body_updated_at or prd.updated_at
