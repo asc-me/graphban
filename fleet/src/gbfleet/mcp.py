@@ -36,6 +36,8 @@ import threading
 import time
 
 import json
+import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -941,3 +943,108 @@ def serve(fleet: Fleet, stdin: TextIO | None = None, stdout: TextIO | None = Non
 def _write(sink: TextIO, message: dict) -> None:
     sink.write(json.dumps(message) + "\n")
     sink.flush()
+
+
+# ---- GRPH-2688: the harness entry resolves its project from the directory -------------------
+#
+# Grok and Codex keep ONE global `mcp_servers` table, so an entry naming `--repo X --project P`
+# makes every session, in every repository, talk to P. The entry instead names neither, and
+# `gbfleet mcp` works out both from the directory the harness started it in: the repository is
+# the checkout around cwd, the project is the one whose repository that checkout is. The rule
+# is `gban setup`'s (`cli/src/gban/setup.py: resolve_project`) — remote first, then the
+# directory name, refuse rather than guess — copied because a separate distribution cannot
+# import it, the same way `normalize_remote` is already copied there from the backend.
+
+#: The reads resolution makes, on a client of its own. Deliberately NOT added to the serving
+#: client's set: the supervisor's authority (PRD-22 §4) stays what it was, and these two reads
+#: happen once, before anything is served.
+RESOLVE_READS: frozenset[str] = frozenset({"list_projects", "get_context"})
+
+
+class Unresolved(RuntimeError):
+    """This directory is no readable project's repository, or is several. Never guessed."""
+
+
+def slug(text: str) -> str:
+    """`Super Arc`, `super-arc` and `SUPER_ARC` are one name. Same rule as `gban`'s."""
+    out = [c.lower() if c.isalnum() else "-" for c in (text or "")]
+    return "-".join(part for part in "".join(out).split("-") if part)
+
+
+def normalize_remote(raw: str) -> str:
+    """`host/owner/name`, lowercased, no scheme, credentials, port or `.git`; "" when it does
+    not look like a remote. The same rule as backend `normalize_repo_url` and `gban`'s copy."""
+    value = (raw or "").strip()
+    m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
+                 value, re.IGNORECASE)
+    if not m or any(ch.isspace() for ch in value):
+        return ""
+    path = m.group(3).strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
+
+
+def git_remotes(here: Path) -> list[str]:
+    """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when
+    there is none — "no signal", which falls through to the name match."""
+    try:
+        listed = subprocess.run(["git", "-C", str(here), "remote"], capture_output=True,
+                                text=True, timeout=10)
+        if listed.returncode != 0:
+            return []
+        out: list[str] = []
+        for name in sorted(listed.stdout.split(), key=lambda n: n != "origin"):
+            got = subprocess.run(["git", "-C", str(here), "remote", "get-url", name],
+                                 capture_output=True, text=True, timeout=10)
+            norm = normalize_remote(got.stdout) if got.returncode == 0 else ""
+            if norm and norm not in out:
+                out.append(norm)
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def resolve_project(client, root: Path) -> tuple[str, str]:
+    """`(project_id, how)` for the checkout at `root`, or `Unresolved`.
+
+    Remote first — a directory can be renamed, a remote names the repository — then the
+    checkout's directory name against each readable project's id and name. Several matches
+    refuse as firmly as none: serving the wrong project's fleet is the failure this exists
+    to prevent, and `--project` costs a person nothing next to it.
+    """
+    listed = client.call("list_projects")
+    rows = listed.get("results") if isinstance(listed, dict) else None
+    projects = [p for p in (rows or []) if isinstance(p, dict) and p.get("id")]
+    remotes = git_remotes(root)
+    if remotes:
+        by_remote = []
+        for p in projects:
+            try:
+                ctx = client.call("get_context", project_id=str(p["id"]))
+            except Exception:
+                # One project that will not answer is not a verdict on the others.
+                continue
+            url = normalize_remote(str((ctx or {}).get("repo_url") or ""))
+            if url and url in remotes:
+                by_remote.append((str(p["id"]), url))
+        if len(by_remote) == 1:
+            pid, url = by_remote[0]
+            return pid, f"matched the git remote {url!r}"
+        if len(by_remote) > 1:
+            raise Unresolved(
+                f"this checkout's remote matches several projects "
+                f"({', '.join(sorted(pid for pid, _ in by_remote))}), so none was chosen — "
+                f"name one with --project")
+    name = slug(root.name)
+    hits = sorted(str(p["id"]) for p in projects
+                  if name in {slug(str(p.get(k) or "")) for k in ("id", "name")} - {""})
+    if len(hits) == 1:
+        return hits[0], f"matched the directory name {root.name!r}"
+    if len(hits) > 1:
+        raise Unresolved(f"{root.name!r} matches several projects ({', '.join(hits)}), so "
+                         f"none was chosen — name one with --project")
+    known = ", ".join(sorted(str(p["id"]) for p in projects)) or "none"
+    raise Unresolved(
+        f"unable to resolve a project for {root}: no readable project has this checkout's "
+        f"remote ({', '.join(remotes) or 'none'}) or is named {name!r} (you can read: "
+        f"{known}). Name one with --project")
