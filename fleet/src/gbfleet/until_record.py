@@ -121,6 +121,9 @@ class DrainView:
     seat_only: frozenset[str] = field(default_factory=frozenset)
     joined: bool = False
     joined_phrase: str = ""
+    #: GRPH-2690. The repository the record is pinned to (`drains[].repo`), "" when it is
+    #: not pinned. The divvy is asked for that repository's items only.
+    repo: str = ""
 
     def refresh(self, planner: Graphban) -> bool:
         """Read the record once. True when the scopes are not what the last read named.
@@ -154,6 +157,7 @@ class DrainView:
         changed = fresh != self.scopes
         self.scopes = fresh
         self.leases = [r for r in record.get("leases") or [] if isinstance(r, dict)]
+        self.repo = str(record.get("repo") or "")
         # GRPH-2633. The identity's allowance is shared by every host serving the record:
         # a hold another host posted is this host's wait too, so the gate seeds from the
         # last good read without having to hit the limit itself.
@@ -440,6 +444,29 @@ def foreign_record(planner: Graphban, *, scope: str, own: str = "") -> str | Non
     if not held or held == name:
         return None
     return held
+
+
+def record_repo(planner: Graphban, *, scope: str) -> str:
+    """The repository pinned on the drain record holding `scope`, else "" (GRPH-2690).
+
+    A project with several repositories runs one drain per repository, and a drain takes
+    only its own repository's items. "" (no record, an unpinned one, a server that keeps no
+    drains, a failed read) asks for no filter: the run divvies as it did before items
+    carried a repository.
+    """
+    try:
+        got = planner.call("fleet_status")
+    except Exception:  # noqa: BLE001 — an unread record filters nothing
+        return ""
+    if not isinstance(got, dict):
+        return ""
+    held = _record_holding(got, scope)
+    if not held:
+        return ""
+    for row in got.get("drains") or []:
+        if isinstance(row, dict) and held in (row.get("name"), row.get("id")):
+            return str(row.get("repo") or "")
+    return ""
 
 
 #: What removing a `--prd` / `--line` unit may call to release its one-scope record

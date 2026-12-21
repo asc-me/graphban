@@ -354,6 +354,18 @@ def _pin_repo(db: Session, drain: Drain) -> None:
             drain.repo = project.repo_url
 
 
+def claims_item(db: Session, drain: Drain, item) -> bool:
+    """Does `drain` take `item`? Only when the item builds in the drain's repo (GRPH-2690).
+
+    A project with several repositories runs one drain per repository. An item names its
+    repository, or builds in the project's first (`items.item_repo`); an unpinned drain
+    takes every item, as it did before the item carried a repository.
+    """
+    from app.services import items as items_svc
+
+    return items_svc.builds_in(db, item, drain.repo)
+
+
 def ensure(db: Session, project_id: str, name: str, *, created_by: str | None = None) -> Drain:
     """The drain named `name` in this project, created on first use.
 

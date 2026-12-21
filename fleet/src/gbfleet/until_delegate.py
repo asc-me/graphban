@@ -1379,6 +1379,16 @@ def _scope(prd: str | None, line: str | None = None) -> dict:
     return {"prd_id": prd} if prd else {}
 
 
+#: GRPH-2690. The repository this run's drain record is pinned to; "" asks for no filter.
+#: Set once per run by `until.run` (`set_wave_repo`), read by every `_clusters` call so the
+#: divvy that sizes the fleet and the one that delegates ask for the same repository.
+_wave_repo: dict[str, str] = {"repo": ""}
+
+
+def set_wave_repo(repo: str) -> None:
+    _wave_repo["repo"] = (repo or "").strip()
+
+
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
               owner: "sched.CycleOwners | None" = None,
@@ -1401,6 +1411,9 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
     That path is not the `--line` cycle this batches; a single line is `--line`.
     `owner` is the cycle's owner map (GRPH-2410): every call in one cycle shares its one read.
     """
+    if _wave_repo["repo"] and "repo" not in kw:
+        # GRPH-2690. A drain takes only items that build in its repository.
+        kw = {**kw, "repo": _wave_repo["repo"]}
     if scopes is not None:
         got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
         return sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)

@@ -755,6 +755,11 @@ class Item(Base):
     #: which is enforced by which ROUTE carries the field rather than by a check: the REST
     #: patch takes a bearer JWT and no agent credential reaches it.
     reach: Mapped[str] = mapped_column(String, default="repo", server_default="repo")
+    #: WHICH repository this item builds in (GRPH-2690, P127 "Several repositories per
+    #: project"), normalized like `Project.repo_url` (`github.com/acme/api`). NULL builds in
+    #: the project's first repository (`items.item_repo`), so every row that predates the
+    #: column keeps building where it always did. A drain claims only its own repository's.
+    repo: Mapped[str | None] = mapped_column(String, nullable=True)
     #: What KIND of change this is: `feature`, `fix`, `chore`, or empty = NOT RECORDED
     #: (GRPH-1358), so a release can say which of its changes are new features. Empty is not
     #: "not a feature": rows that predate the column stay empty, because guessing would put a
