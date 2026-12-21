@@ -31,11 +31,15 @@ def test_install_commands():
     assert doctor.install_command("stable", "graphban-cli") == "uv tool install graphban-cli@latest"
     assert doctor.install_command("stable", "graphban-fleet") == "uv tool install graphban-fleet@latest"
     assert (doctor.install_command("beta", "graphban-cli")
-            == "uv tool install --prerelease allow graphban-cli@latest")
+            == "uv tool install --prerelease if-necessary-or-explicit graphban-cli@latest")
     assert (doctor.install_command("beta", "graphban-fleet")
-            == "uv tool install --prerelease allow graphban-fleet@latest")
+            == "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest")
     assert doctor.install_command("unknown", "graphban-cli") == ""
     assert "uv tool install" not in doctor.install_command("nope", "graphban-fleet")
+    # GRPH-2672: `allow` applies to every dependency, not just the named package — it
+    # resolved httpx 1.0.dev6 (no ReadTimeout) and killed every gbfleet command at import.
+    assert "--prerelease allow" not in doctor.install_command("beta", "graphban-cli")
+    assert "--prerelease allow" not in doctor.install_command("beta", "graphban-fleet")
 
 
 class _Health:
@@ -94,8 +98,8 @@ def test_doctor_names_both_when_gban_and_the_box_differ(home, monkeypatch):
     row = _channel(lines)
     assert row["status"] == "PASS"
     assert "this gban is on stable and this box is on beta" in row["detail"]
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in row["detail"]
-    assert "uv tool install --prerelease allow graphban-cli@latest" in row["detail"]
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in row["detail"]
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-cli@latest" in row["detail"]
     assert "still runs" in row["detail"]
     assert code == 0
 

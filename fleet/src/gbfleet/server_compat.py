@@ -59,7 +59,7 @@ _PEP440 = re.compile(
 )
 
 _STABLE_INSTALL = "uv tool install {package}@latest"
-_BETA_INSTALL = "uv tool install --prerelease allow {package}@latest"
+_BETA_INSTALL = "uv tool install --prerelease if-necessary-or-explicit {package}@latest"
 
 
 def parse_calver(text: object) -> tuple[int, int, int] | None:
@@ -109,8 +109,14 @@ def install_command(channel: object, package: str = "graphban-fleet") -> str:
     """The install command for `channel`, or "" when the channel was not read.
 
     Naming `@latest` for an unknown channel would read as Stable. Beta uses
-    `uv tool install --prerelease allow`: uv's default prerelease strategy prefers
-    a final when one exists, and the box on Beta wants the newest pre-release.
+    `--prerelease if-necessary-or-explicit`, NOT `--prerelease allow` (GRPH-2672):
+    `allow` applies to every dependency, so it resolved httpx 1.0.dev6 — which removes
+    `ReadTimeout` — and every gbfleet command died at import on a Beta box. The
+    if-necessary-or-explicit strategy takes a pre-release of the named package when it
+    has only pre-releases (or an exact pre-release is pinned, e.g.
+    `graphban-fleet==0.18.78rc2`), and otherwise prefers a final; dependencies resolve
+    to finals either way. A final fleet works with a Beta box — fleet N runs against
+    the box it shipped with and any later one.
     """
     if channel == CHANNEL_STABLE:
         return _STABLE_INSTALL.format(package=package)
