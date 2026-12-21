@@ -53,9 +53,33 @@ def find() -> str:
     return shutil.which("gh") or ""
 
 
+def _call_limit(args: tuple[str, ...]) -> str:
+    """Which GitHub budget a `gh` argv draws on (GRPH-2633). `gh api` on a REST path, `run`
+    and `auth` are the REST core quota; `gh api graphql` and the pr commands speak GraphQL
+    (GRPH-1752's rule for the pr commands). The two allowances are separate: a spent
+    GraphQL side must not hold the REST create fallback, and a spent REST side must not
+    hold a GraphQL read.
+    """
+    if args and args[0] == "api":
+        return "graphql" if any(a in ("graphql", "/graphql") for a in args[1:]) else "rest"
+    if args and args[0] in ("run", "auth"):
+        return "rest"
+    return "graphql"
+
+
 def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
-    return subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
+    # GRPH-2633. The identity's budget gates every gh call: while a rate limit holds the
+    # budget this call draws on, no real call is made before the reset — the answer reads
+    # as the same limit, so the caller waits exactly as it would on a real one. A call that
+    # dies on the limit records one event naming the limit, the identity and the reset.
+    from . import github_rate
+    blocked = github_rate.gate(repo, limit=_call_limit(args))
+    if blocked is not None:
+        return blocked
+    done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
                           timeout=timeout)
+    github_rate.note(done, repo=repo)
+    return done
 
 
 def _gh_text(done: subprocess.CompletedProcess) -> str:

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Callable
 from . import deps
 from . import drain_outcome as outcome_mod
+from . import github_rate
 from . import observe
 from . import waits as wait_mod
 from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
@@ -153,6 +154,10 @@ class DrainView:
         changed = fresh != self.scopes
         self.scopes = fresh
         self.leases = [r for r in record.get("leases") or [] if isinstance(r, dict)]
+        # GRPH-2633. The identity's allowance is shared by every host serving the record:
+        # a hold another host posted is this host's wait too, so the gate seeds from the
+        # last good read without having to hit the limit itself.
+        github_rate.seed_from_record(record.get("github_rate_limits"))
         return changed
 
     def keys(self, kind: str) -> set[str]:
