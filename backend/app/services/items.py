@@ -501,6 +501,45 @@ def default_maintenance_line(db: Session, *, kind: str | None, explicit_kind: bo
     return line.id, True
 
 
+def normalize_item_repo(raw: str | None) -> str | None:
+    """The repository an item names, in `Project.repo_url`'s spelling (GRPH-2690).
+
+    None or blank is "the project's first repository" and stores NULL. Anything else must
+    look like `host/owner/name`; a malformed value raises ValueError naming it.
+    """
+    from app.services.projects import normalize_repo_url
+
+    return normalize_repo_url(raw)
+
+
+def item_repo(db: Session, item: Item) -> str | None:
+    """The repository `item` builds in: its own, else its project's first (GRPH-2690).
+
+    None when neither says: the item names none and the project never set `repo_url`.
+    That is "unknown", not "no repository" — `builds_in` lets every drain take it.
+    """
+    if item.repo:
+        return item.repo
+    from app.models import Project
+
+    project = db.get(Project, item.project_id)
+    return (project.repo_url or None) if project is not None else None
+
+
+def builds_in(db: Session, item: Item, repo: str | None) -> bool:
+    """Is `item` for the repository `repo`? The rule a drain pinned to `repo` claims by.
+
+    No `repo` (an unpinned drain) takes every item, as before GRPH-2690. An item whose
+    repository cannot be told (`item_repo` is None) is taken too: "cannot tell" must not
+    strand work that only one repository ever existed for.
+    """
+    if not repo:
+        return True
+    want = normalize_item_repo(repo)
+    have = item_repo(db, item)
+    return have is None or have == want
+
+
 def create_item(
     db: Session,
     *,
@@ -531,8 +570,11 @@ def create_item(
     waiting_item_id: str | None = None,
     actor_role: str | None = None,
     submitted_by: str | None = None,
+    repo: str | None = None,
 ) -> Item:
     """Create a tracked item.
+
+    `repo` is the repository it builds in (GRPH-2690); None or blank is the project's first.
 
     `kind` unset (None) takes `_default_kind(tags)`; an explicit `""` records "not recorded".
 
@@ -637,6 +679,7 @@ def create_item(
         fidelity=fidelity,
         kind=kind,
         severity=severity,
+        repo=normalize_item_repo(repo),
         filed_from_project_id=home if through_link is not None else None,
         filed_by_agent_id=(through_link or {}).get("agent_id") if through_link else None,
         filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
@@ -2584,6 +2627,29 @@ def set_reach(db: Session, item: Item, value: str) -> Item:
 RESOLUTION_KINDS = ("duplicate", "superseded", "moved", "framing")
 #: The rule a refused resolution cites (services/rules.py).
 RESOLUTION_RULE = "close.resolution_points_at_the_work"
+# A bare "2596" is this project's item 2596, and a bare "P75" is this project's PRD 75
+# (GRPH-2694). Neither falls through to key resolution: the identity rung would read the
+# digits as a stored id and could name another project's row.
+_BARE_ITEM_NUMBER = re.compile(r"^\d+$")
+_BARE_PRD_NUMBER = re.compile(r"^P(\d+)$", re.IGNORECASE)
+# Item.number and Prd.number are 32-bit. A longer digit string matches no row; querying
+# it raises on Postgres instead of coming back as target_missing.
+_NUMBER_MAX = 2_147_483_647
+
+
+def _close_number(text: str) -> int | None:
+    number = int(text)
+    if number > _NUMBER_MAX:
+        return None
+    return number
+
+
+def _item_numbered(db: Session, project_id: str, number: int) -> Item | None:
+    return db.scalar(select(Item).where(Item.project_id == project_id, Item.number == number))
+
+
+def _prd_numbered(db: Session, project_id: str, number: int) -> Prd | None:
+    return db.scalar(select(Prd).where(Prd.project_id == project_id, Prd.number == number))
 
 
 class ResolutionRefused(ValueError):
@@ -2678,13 +2744,23 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     ref = (of or "").strip()
     target_item = None
     target_prd = None
-    tid = keys.resolve_item(db, ref) if ref else None
-    if tid:
-        target_item = db.get(Item, tid)
-    elif ref and kind == "superseded":
-        from app.models import Prd
-        pid = keys.resolve_prd(db, ref)
-        target_prd = db.get(Prd, pid) if pid else None
+    item_digits = _BARE_ITEM_NUMBER.fullmatch(ref)
+    prd_digits = _BARE_PRD_NUMBER.fullmatch(ref)
+    if item_digits:
+        number = _close_number(item_digits.group(0))
+        if number is not None:
+            target_item = _item_numbered(db, item.project_id, number)
+    elif prd_digits and kind == "superseded":
+        number = _close_number(prd_digits.group(1))
+        if number is not None:
+            target_prd = _prd_numbered(db, item.project_id, number)
+    elif ref:
+        tid = keys.resolve_item(db, ref)
+        if tid:
+            target_item = db.get(Item, tid)
+        elif kind == "superseded":
+            pid = keys.resolve_prd(db, ref)
+            target_prd = db.get(Prd, pid) if pid else None
     if target_item is None and target_prd is None:
         raise ResolutionRefused(
             "target_missing",
@@ -3300,6 +3376,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # alone — a metric that rises when you work is one people learn to ignore.
         if fields["prd_id"] != item.prd_id:
             item.prd_linked_at = utcnow()
+    if fields.get("repo") is not None:
+        # GRPH-2690. Blank clears it: the item builds in its project's first repository again.
+        item.repo = normalize_item_repo(fields["repo"])
     for key in ("title", "description", "status", "tags", "effort", "blocker", "pr", "date",
                 "head_commit",
                 "github_url", "assignee", "prd_id", "prd_section", "fidelity", "kind",
@@ -3979,6 +4058,10 @@ def item_dict(item: Item) -> dict:
         # `"reach": "repo"` on every row would spend the manifest's remaining headroom saying
         # "ordinary" a thousand times.
         out["reach"] = item.reach
+    if item.repo:
+        # GRPH-2690. Present only when set, like `reach`: NULL builds in the project's
+        # first repository, and saying so on every row would spend the manifest headroom.
+        out["repo"] = item.repo
     out.update(bounce_fields(item))
     # In-flight invalidation (GRPH-242/312). Present only when this item's PRD rebaselined
     # after work on it started — so it costs nothing on the overwhelming majority of reads

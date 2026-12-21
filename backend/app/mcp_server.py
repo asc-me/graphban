@@ -2539,6 +2539,13 @@ def _with_finding_grain() -> dict:
     return findings
 
 
+#: GRPH-2690. The repository an item builds in (`host/owner/name`, any remote spelling);
+#: blank clears it, so the item builds in its project's first repository. Fleet-only for the
+#: reason every entry below is: the core manifest has no headroom. Bare, with no description,
+#: for the planner manifest's 6% floor (test_mcp_role_manifest) — `collision_clusters.repo`.
+_ITEM_REPO_ARG = {"repo": {"type": "string"}}
+
+
 _FLEET_ONLY_ARGS = {
     "collision_clusters": {
         "prd_id": {"type": "string", "description": "Only this PRD's work."},
@@ -2552,6 +2559,10 @@ _FLEET_ONLY_ARGS = {
         "holds": {"type": "boolean",
                   "description": "Also list live area reservations: what is held, by whom "
                                  "(and whether they are still alive), and when it frees."},
+        # GRPH-2690. A drain's checkout: only items that build in this repository. Bare, no
+        # description: the planner manifest's saving had under 100 chars above its 6% floor
+        # (test_mcp_role_manifest). The gbfleet drain is the one caller that sends it.
+        "repo": {"type": "string"},
     },
     # GRPH-827: advertised to the fleet tier only, for the reason every entry here is — the
     # ceiling is measured on the base manifest, and a property only a supervisor sends should
@@ -2644,6 +2655,7 @@ _FLEET_ONLY_ARGS = {
         # GRPH-1398. The fleet tier is where touchpoints are written and narrowed, and the core
         # manifest has no headroom. The dispatcher accepts it whether or not it was advertised.
         "touchpoints_remove": {"type": "array", "items": {"type": "string"}},
+        **_ITEM_REPO_ARG,
         # GRPH-1671. Planner-only, so fleet-only for the reason every entry here is.
         "resolution": {
             "type": "object",
@@ -2680,7 +2692,7 @@ _FLEET_ONLY_ARGS = {
     # GRPH-1650. Fleet-only for the reason every entry here is: the core manifest has no
     # headroom. A worker that sends no agent_id is still resolved from the connection's single
     # live agent; the dispatcher reads an agent_id whether or not it was advertised.
-    "create_item": {"agent_id": {"type": "string"}},
+    "create_item": {"agent_id": {"type": "string"}, **_ITEM_REPO_ARG},
     # GRPH-1775. The proposer is stamped from it; same reason as create_item's.
     "propose_rule": {"agent_id": {"type": "string"}},
     "fleet_status": {"view": {
@@ -3985,6 +3997,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
             through_link=filing,
             waiting_item_id=waiting,
+            repo=args.get("repo"),
         )
         wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
         _idempotent_remember(db, args, "create_item", item.id)
@@ -4108,6 +4121,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             ack_section_drift=args.get("ack_section_drift"),
             evidence=args.get("evidence"),
             branch=args.get("branch"),
+            repo=args.get("repo"),
             clear_branch=args.get("clear_branch") is True,
             severity=args.get("severity"),
             # Only when sent: a None here would read as "clear the line".
@@ -4644,10 +4658,16 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         stored_line = None
         if args.get("line_id") is not None:
             stored_line = _backlog_line(db, pid, args.get("line_id"))
+        try:
+            # GRPH-2690. Blank is "no filter"; a malformed remote is a validation error,
+            # not the whole project.
+            want_repo = items_svc.normalize_item_repo(args.get("repo"))
+        except ValueError as exc:
+            raise errors.Validation(str(exc)) from exc
         clusters = collision_svc.clusters_for_project(
             db, pid, args.get("status"),
             prd_id=_prd_ref(db, pid, args.get("prd_id")),
-            line_id=stored_line)
+            line_id=stored_line, repo=want_repo)
         # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
         # resolves them (PRD-13). The service layer works in stored ids because that is what
         # is frozen; the boundary is where they become the tag-rendered form.
