@@ -778,6 +778,27 @@ def _adopt_siblings_hint(repo: Path) -> str:
             f"{'are' if n != 1 else 'is'} not adopted; `{PROG} adopt --all` plans them all")
 
 
+def _folder_checkouts(folder: Path) -> list[Path]:
+    """Unadopted git checkouts in `folder` itself or its direct children: one level, no walk."""
+    try:
+        kids = [folder, *sorted(folder.iterdir())]
+    except OSError:
+        return []
+    return [p for p in kids if p.is_dir() and setup_mod.is_repo(p) and adopt_mod.current(p) is None]
+
+
+def _adopt_all_next(folder: Path) -> str:
+    """The multi-repository next step for an install run outside a checkout (GRPH-2691): name
+    the folder that holds your repositories; `gban adopt --all` plans them in one table."""
+    n = len(_folder_checkouts(folder))
+    if n:
+        return (f"     or all {n} git checkout{'s' if n != 1 else ''} in {folder}: "
+                f"`cd {folder} && {PROG} adopt --all` plans them in one table, "
+                f"`{PROG} adopt --all --apply` adopts them with one confirmation")
+    return (f"     or every repository in a folder: `cd <folder that holds your repositories> "
+            f"&& {PROG} adopt --all`")
+
+
 def _adopt_all_plan(client, here: Path) -> list[dict]:
     """One row per git checkout `setup.candidates` reads from `here`: resolved exactly as a
     single `gban adopt` resolves it, or skipped (already adopted) or refused (ambiguous).
@@ -2215,10 +2236,13 @@ def cmd_server(args) -> int:
                "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper,
                "lines": res.lines, "adopt": None}
     if not res.adopt:
-        _out(payload, server_mod.summary(res, opts), args.as_json)
+        folder = Path.cwd()
+        payload["adopt_all"] = {"folder": str(folder), "unadopted": len(_folder_checkouts(folder))}
+        _out(payload, server_mod.summary(res, opts, more=_adopt_all_next(folder)), args.as_json)
         return res.code
     if not args.as_json:
-        print(server_mod.summary(res, opts), flush=True)
+        print(server_mod.summary(res, opts, more=_adopt_siblings_hint(Path(res.adopt))),
+              flush=True)
     code, adopted = _install_hands_off_to_adopt(args, res)
     if args.as_json:
         payload["adopt"] = adopted

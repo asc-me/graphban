@@ -631,3 +631,32 @@ def test_several_projects_outside_a_checkout_point_at_gban_adopt_not_setup(tmp_p
     lines, code, project = server_mod.setup_here(Two(), "http://gb.invalid")
     [line] = [l for l in lines if l["name"] == "project"]
     assert "cd <your repo> && gban adopt" in line["detail"] and "gban setup" not in line["detail"]
+
+
+@POSIX
+def test_outside_a_checkout_install_names_adopt_all_for_the_folder(world, monkeypatch, capsys):
+    folder = world.tmp / "workspace"
+    for name in ("one", "two"):
+        (folder / name).mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(folder / name)], check=True)
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(cli_mod, "cmd_adopt", lambda args: pytest.fail("adopt was entered"))
+    code = _install()
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert f"all 2 git checkouts in {folder}" in out
+    assert f"cd {folder} && gban adopt --all" in out
+
+
+@POSIX
+def test_inside_a_checkout_with_an_unadopted_sibling_the_summary_names_adopt_all(
+        world, monkeypatch, capsys):
+    _checkout(world, monkeypatch)
+    sibling = world.tmp / "sibling"
+    sibling.mkdir()
+    subprocess.run(["git", "init", "-q", str(sibling)], check=True)
+    monkeypatch.setattr(cli_mod, "cmd_adopt", lambda args: 0)
+    code = _install()
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert "gban adopt --all" in out and "1 more git checkout beside this one" in out
