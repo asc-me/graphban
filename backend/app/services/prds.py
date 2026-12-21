@@ -8470,6 +8470,227 @@ def absent_named_paths(db: Session, prd: Prd, section: str, body: str) -> list[s
     return _outright_paths(f"{section}\n{body}", all_nodes, nodes, gone, edges)[2]
 
 
+# GRPH-2680. "read through `get_prd`, with no new storage" names a tool that already
+# returns the body. The sentence says the path does not change, so the file that defines
+# the tool is not a touchpoint. A change verb before the name ("Change `get_prd`") still is.
+_NO_NEW_STORAGE = re.compile(
+    r"\b(?:no new(?:\s+[a-z]+)?|does not change|do not change|without changing|"
+    r"unchanged|not changed|no change)\b",
+    re.IGNORECASE,
+)
+_CHANGES_THE_NAME = re.compile(
+    r"\b(?:creates?|creating|writes?|writing|edits?|editing|changes?|changing|"
+    r"updates?|updating|modif(?:y|ies|ying)|adds?|adding|implements?|implementing|"
+    r"replaces?|replacing|deletes?|deleting|extends?|extending|renames?|renaming|"
+    r"removes?|removing|fix(?:es)?|rewrites?|moves?|wires?|introduces?)\b",
+    re.IGNORECASE,
+)
+
+
+def _unchanged_read_path(raw: str, token: str) -> bool:
+    """Whether every backticked mention of `token` is an existing read that does not change.
+
+    GRPH-P2's Diagram blocks says diagrams are "read by agents through `get_prd` and
+    `get_document` with no new storage". Both tools are how the body is already read.
+    The acceptance shape is "read through `get_prd`, with no new storage". One mention
+    the section changes keeps the file: the name is not ONLY an unchanged path.
+    """
+    spans = _mention_spans(raw, token)
+    if not spans:
+        return False
+    for before, after in spans:
+        lead = before[-180:]
+        tail = after[:120]
+        if not _NO_NEW_STORAGE.search(f"{lead} {tail}"):
+            return False
+        if not re.search(r"\b(?:reads?|reading|through)\b", lead, re.IGNORECASE):
+            return False
+        if _CHANGES_THE_NAME.search(lead):
+            return False
+    return True
+
+
+#: A component phrase: "the PRD editor", "shared Markdown component", "in-app assistant".
+_UI_PHRASE = re.compile(
+    r"\b((?:[A-Za-z][\w'-]*\s+){0,4}?)(components?|editors?|renderers?|assistants?|"
+    r"canvases|canvas|panels?|views?|pages?|screens?|dialogs?|boards?|dashboards?|"
+    r"readers?)\b"
+)
+_UI_CUE = re.compile(
+    r"\b(?:diagrams?|sketches?|render(?:s|ed|ing)?|editors?|components?|canvases|"
+    r"canvas|panels?|assistants?|views?|screens?|pages?|readers?)\b",
+    re.IGNORECASE,
+)
+_PHRASE_DETERMINER = frozenset({
+    "the", "a", "an", "its", "their", "this", "that", "any", "every", "each", "one",
+    "our", "your",
+})
+_UI_NOUN_WORDS = frozenset({
+    "component", "components", "editor", "editors", "renderer", "renderers",
+    "assistant", "assistants", "canvas", "canvases", "panel", "panels", "view",
+    "views", "page", "pages", "screen", "screens", "dialog", "dialogs", "board",
+    "boards", "dashboard", "dashboards", "reader", "readers",
+})
+_WEB_BACKTICK = re.compile(r"`(web/[A-Za-z0-9_./-]+)`")
+
+
+def _phrase_words(text: str) -> list[str]:
+    """Lowercased words of a phrase, determiners dropped. `in-app` stays one word."""
+    return [w for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", (text or "").lower())
+            if w not in _PHRASE_DETERMINER]
+
+
+def _ui_phrases(text: str) -> list[str]:
+    """Component phrases in `text`. A bare "the editor" names no component."""
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _UI_PHRASE.finditer(clean):
+        phrase = " ".join(f"{match.group(1)}{match.group(2)}".split())
+        key = phrase.lower()
+        if key in seen:
+            continue
+        if not [w for w in _phrase_words(phrase) if w not in _UI_NOUN_WORDS]:
+            continue
+        seen.add(key)
+        out.append(phrase)
+    return out
+
+
+def _text_has_phrase(text: str, phrase: str) -> bool:
+    """Whether `phrase` occurs in `text` as those words, fences ignored."""
+    want = " ".join(phrase.split()).lower()
+    if len(_phrase_words(want)) < 2:
+        return False
+    norm = " ".join(_FENCED_BLOCK.sub(" ", text or "").split()).lower()
+    return want in norm
+
+
+# "the Rules page" is a surface. The view-home tier already places its directory, and a
+# file whose summary restates the phrase would shadow that directory (GRPH-1930).
+_SURFACE_LABEL = re.compile(
+    r"\b[A-Za-z][\w-]*\s+(?:pages?|views?|screens?|panels?|boards?|dialogs?)\b",
+    re.IGNORECASE,
+)
+
+
+def _component_labels(name: str, summary: str) -> list[str]:
+    """How a web file describes itself: its human name, and component phrases in the summary.
+
+    A filename (`AssistantPanel.tsx`) is not a name a PRD uses. The summary's "in-app
+    assistant" is. A surface phrase ("the Rules page") is not: that home is a directory.
+    """
+    labels: list[str] = []
+    human = (name or "").strip()
+    if (human and "." not in human and "/" not in human and len(_phrase_words(human)) >= 2
+            and not _SURFACE_LABEL.search(human)):
+        labels.append(human)
+    labels.extend(phrase for phrase in _ui_phrases(summary) if not _SURFACE_LABEL.search(phrase))
+    return labels
+
+
+def _described_web_components(nodes, text: str) -> list[tuple[str, str]]:
+    """Web files whose name or summary is a component the section describes (GRPH-2680).
+
+    GRPH-P2's sections say "the PRD editor" and "the in-app assistant" and name no path.
+    The graph already calls `PrdEditorView.tsx` "PRD editor" and describes
+    `AssistantPanel.tsx` as "the in-app assistant, scoped to one item or PRD".
+    """
+    norm = " ".join(_FENCED_BLOCK.sub(" ", text or "").split()).lower()
+    if not norm:
+        return []
+    by_file: dict[str, str] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or not _is_web_touchpoint(path) or _TESTISH_PATH.search(path)
+                or "::" in (getattr(n, "path", "") or "")):
+            continue
+        name = (getattr(n, "name", "") or "").strip()
+        summary = (getattr(n, "summary", "") or "").strip()
+        for label in _component_labels(name, summary):
+            if not _text_has_phrase(norm, label):
+                continue
+            where = "name" if label == name else "summary"
+            by_file.setdefault(
+                path,
+                f"the section describes `{label}`, which this file's {where} is")
+            break
+    return list(by_file.items())
+
+
+def _alias_before(text: str, end: int) -> str:
+    """The noun phrase immediately before a backticked path ("the shared renderer")."""
+    window = re.sub(r"[\s(]+$", "", (text or "")[max(0, end - 80):end])
+    match = re.search(
+        r"(?:^|[.!?]\s+|\n)((?:[A-Za-z][\w-]*\s+){0,5}[A-Za-z][\w-]*)\s*$", window)
+    if not match:
+        return ""
+    words = [w for w in match.group(1).split() if w.lower() not in _PHRASE_DETERMINER]
+    return " ".join(words)
+
+
+def _framing_web_anchors(body: str) -> list[tuple[str, str]]:
+    """`(path, alias)` for `web/` files a framing section names (GRPH-2680).
+
+    Problem says "The shared renderer (`web/src/lib/markdown.tsx`)". Implementable
+    sections are the work; they refer to that renderer without writing the path again.
+    """
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for title, text in section_bodies(body or "").items():
+        if is_implementable_section(title, text):
+            continue
+        for match in _WEB_BACKTICK.finditer(text):
+            path = match.group(1).rstrip(".,)")
+            if path in seen or not _is_web_touchpoint(path):
+                continue
+            seen.add(path)
+            out.append((path, _alias_before(text, match.start())))
+    return out
+
+
+def _anchored_web_files(nodes, text: str,
+                        anchors: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Framing `web/` files a section refers to by the alias or the file's graph name.
+
+    "the shared Markdown component" shares `shared` with the alias "shared renderer"
+    and `markdown` with the file the graph names "markdown renderer".
+    """
+    phrases = _ui_phrases(text)
+    if not phrases or not anchors:
+        return []
+    names: dict[str, str] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if "::" in (getattr(n, "path", "") or ""):
+            continue
+        label = (getattr(n, "name", "") or "").strip()
+        if label and "." not in label and "/" not in label:
+            names.setdefault(path, label)
+    out: list[tuple[str, str]] = []
+    for path, alias in anchors:
+        keys = set(_phrase_words(alias)) | set(_phrase_words(names.get(path, "")))
+        keys = {w for w in keys if w not in _UI_NOUN_WORDS and len(w) >= 4}
+        if not keys:
+            continue
+        for phrase in phrases:
+            shared = keys & set(_phrase_words(phrase))
+            if not shared:
+                continue
+            said = alias or names.get(path, "")
+            why = f"the section describes `{phrase}`, which the framing names `{path}`"
+            if said:
+                why += f" as the {said}"
+            out.append((path, why))
+            break
+    return out
+
+
+def _section_describes_ui(text: str) -> bool:
+    """Whether the section is about a screen, a diagram or a component."""
+    return _UI_CUE.search(_FENCED_BLOCK.sub(" ", text or "")) is not None
+
+
 # Tier-0 evidence from `_resolve_named_things`: the section named a symbol the file defines.
 # The resolver still returns the FILE (its tests pin that). The proposal is where the
 # touchpoint becomes `file::name`, and only when the section did not also name the file
@@ -8477,6 +8698,9 @@ def absent_named_paths(db: Session, prd: Prd, section: str, body: str) -> list[s
 # Only a symbol NODE's placement reads this way: a name the producer's `owns` edges list
 # places the file, evidence and all — a touchpoint is a file or glob (GRPH-2671).
 _SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file defines")
+# Any "the section names `token`" placement, so an unchanged read drops the file whatever
+# tier resolved it (symbol node, owns-edge, or "the entry says it defines it").
+_NAMES_BACKTICK = re.compile(r"the section names `([^`]+)`")
 
 
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
@@ -8498,6 +8722,13 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     (GRPH-1937). A `module.name` places its module, a bare name the PRD qualifies
     elsewhere places the same module, a plain English word never places a file through a
     test that uses it, and a section describing a view gets its web home (GRPH-1980).
+    A component the section describes in prose ("the PRD editor", "the in-app assistant")
+    places the web file the graph names that way. A `web/` path a framing section names
+    places onto a section that refers to it ("the shared renderer" beside "the shared
+    Markdown component"), and onto a UI section the graph left with no `web/` file, so a
+    web-only PRD is not blocked for no touchpoints (GRPH-2680). A tool named only as an
+    existing read path that does not change ("read through `get_prd`, with no new
+    storage") is not a touchpoint.
 
     What the section named is collected before search runs and keeps its order, so
     `_TP_MAX` truncation cuts search hits first and the named files last.
@@ -8565,8 +8796,16 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
     command_creates: set[str] = set()
     surface_paths: set[str] = set()
+    unchanged_files: set[str] = set()
+    described_web: set[str] = set()
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers):
+        named_here = _NAMES_BACKTICK.search(evidence or "")
+        if not create and named_here and _unchanged_read_path(raw, named_here.group(1)):
+            # GRPH-2680. The section named the tool as a path that already exists and
+            # does not change. The file that defines it is not work.
+            unchanged_files.add(path.split("::", 1)[0])
+            continue
         target = path
         if not create:
             named_symbol = _SYMBOL_DEFINED.search(evidence or "")
@@ -8598,6 +8837,16 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
             continue
         view_paths.add(path)
         add(path, evidence, create)
+    # GRPH-2680. Prose that names a component the graph already describes ("the PRD
+    # editor", "the in-app assistant"), and a framing `web/` path the section refers to
+    # ("the shared Markdown component" after Problem named the shared renderer).
+    anchors = _framing_web_anchors(getattr(prd, "body", "") or "")
+    for path, evidence in _described_web_components(nodes, raw):
+        described_web.add(path)
+        add(path, evidence)
+    for path, evidence in _anchored_web_files(nodes, raw, anchors):
+        described_web.add(path)
+        add(path, evidence)
     for path, evidence, create in _mcp_home(nodes, raw):
         add(path, evidence, create)
     owned_records = new_record_owners(getattr(prd, "body", "") or "").get(section, [])
@@ -8617,6 +8866,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         # on a score, which would put the crowding GRPH-1910 was filed for back.
         if path in named:
             continue
+        if path in unchanged_files and path not in found:
+            # The only reason this file is near the section is a tool the section
+            # said it does not change (GRPH-2680). Search must not put it back.
+            continue
         if score >= _TP_SCORE_FLOOR:
             add(path, f"code search matched the section (score {score:.2f})")
         elif path.lower() in text or (
@@ -8624,6 +8877,20 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                 and not _passing_mention(raw, path.rsplit("/", 1)[-1])):
             add(path, (f"code search matched the section (score {score:.2f}); "
                        "kept because the section also names the path"))
+    # GRPH-2680. A UI section the graph could not place under `web/` still changes the
+    # file the framing named — GRPH-P2's Citations and Visual editor name no component
+    # the graph has a label for, and blocking them left a web-only PRD unbuildable.
+    if (_section_describes_ui(raw)
+            and not any(_is_web_touchpoint(p.split("::", 1)[0]) for p in found)):
+        for path, alias in anchors:
+            if path in gone:
+                continue
+            why = (f"the section describes UI and the code graph proposed no web file; "
+                   f"the framing names `{path}`")
+            if alias:
+                why += f" as the {alias}"
+            add(path, why)
+            described_web.add(path)
     paths = list(found)
     kept = [entry for path, entry in found.items() if not _shadowed_directory(path, text, paths)]
     # A path the section names outright is never truncated, and neither is the command it
@@ -8635,7 +8902,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # their order and their slot wherever they sit; the budget fills the rest.
     def strong(entry: dict) -> bool:
         return (entry["path"] in outright or entry["path"] in command_creates
-                or entry["path"] in surface_paths or entry["path"] in view_paths)
+                or entry["path"] in surface_paths or entry["path"] in view_paths
+                or entry["path"] in described_web)
 
     budget = max(_TP_MAX - sum(1 for entry in kept if strong(entry)), 0)
     out: list[dict] = []

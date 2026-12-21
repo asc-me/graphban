@@ -228,6 +228,32 @@ export interface HttpsStatus {
   https_port?: number; https_url?: string | null;
 }
 
+/** The org's GitHub App (GRPH-2631). `unknown` is "GitHub could not be asked", which is a
+ *  different answer from `not_installed` — GitHub saying the App is not on that repository. */
+export type GitHubAppReach =
+  | "reachable" | "not_installed" | "unknown" | "no_repository" | "not_github";
+export interface GitHubAppProject {
+  project_id: string; name: string; tag: string; repository: string;
+  state: GitHubAppReach; installation_id: string; detail: string;
+}
+export interface GitHubAppSummary {
+  app_id: string; slug: string; name: string; owner: string; html_url: string;
+  key_set: boolean; key_fingerprint: string; key_updated_at: string | null; install_url: string;
+}
+export interface GitHubAppView {
+  state: "not_connected" | "pending" | "connected";
+  permissions: Record<string, string>;
+  app: GitHubAppSummary | null;
+  manifest: { org: string; expires_at: string } | null;
+  projects: GitHubAppProject[];
+  reach_checked_at: string | null;
+  reach_problem: string;
+}
+export interface GitHubAppManifest {
+  url: string; manifest: Record<string, unknown>; state: string;
+  redirect_url: string; expires_at: string;
+}
+
 class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -823,6 +849,23 @@ export const api = {
     const qs = q.toString();
     return request<LogExportSampleResponse>(`/settings/log-export/sample${qs ? `?${qs}` : ""}`);
   },
+  // The org's own GitHub App (GRPH-2631). One App for the whole box, so none of these takes a
+  // project id. The private key is write-only: no method here reads one back.
+  githubApp: () => request<GitHubAppView>("/settings/github-app"),
+  githubAppManifest: (body: { org: string; name: string }) =>
+    request<GitHubAppManifest>("/settings/github-app/manifest", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  githubAppRotateKey: (privateKey: string) =>
+    request<GitHubAppView>("/settings/github-app/key", {
+      method: "POST",
+      body: JSON.stringify({ private_key: privateKey }),
+    }),
+  githubAppCheckReach: () =>
+    request<GitHubAppView>("/settings/github-app/reach", { method: "POST" }),
+  githubAppDisconnect: () =>
+    request<GitHubAppView>("/settings/github-app", { method: "DELETE" }),
   usage: (rangeDays = 30) =>
     request<UsageAggregate>(`/usage?range_days=${rangeDays}`),
   usageCsv: (rangeDays = 30) =>

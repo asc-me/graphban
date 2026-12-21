@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 470 of the 470. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 475 of the 475. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -615,6 +615,24 @@ to move its telemetry.
 | POST | `/api/settings/log-export/test-batch` | JWT | `Send test batch`. Always `200` with a result: a collector that cannot be reached is the ANSWER, not an error in this API. `ok` is true only when records were accepted, and then reports `records` and `latency_ms`. A portless endpoint is `error: "no_port"` with its own sentence rather than a generic connection failure; `grpc` is `unsupported` with the reason. Overrides let an unsaved endpoint be probed. Written as a `kind="test"` batch row, so it shows as `last_batch` but never counts toward `sent_24h` |
 | GET | `/api/settings/log-export/sample` | JWT | The sample record under redaction choices the caller has NOT saved (`redact_summaries`, `redact_client_ips`, `mask_api_keys`). A separate call rather than a client-side replay of the rules, so the redaction logic has one owner and the panel cannot disagree with the exporter |
 | GET | `/api/settings/registration` | JWT | Settings → This box → Registration (P109 "Failure modes"): the same summary as `/api/admin/registration` — `pending`, `sent`, `failed_count`, `last_error`, `last_error_attempts`, `next_attempt_at`, and `failed` rows the intake refused (a 4xx other than 429) with the reason. Read-only and network-free, so an offline intake cannot block the panel. Same operator gate as the rest of this table; 403 on hosted, where `/api/admin/registration` is the platform operator's view |
+
+### The org's GitHub App (GRPH-2631, PRD-134)
+
+One App for the whole box, created in the operator's own org through GitHub's manifest flow,
+so a self-hosted box never holds a key someone else owns. Same operator gate as the table
+above (JWT, never an API key; 403 on hosted), with one exception: the callback is a top-level
+browser redirect from github.com and carries no bearer token — the single-use, expiring
+`state` this box issued is its only authentication. The private key is write-only: stored
+through `security.secrets.encrypt`, and no route returns it — only its fingerprint.
+
+| Method | Path | Auth | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/settings/github-app` | JWT | The whole panel: `state` (`not_connected` / `pending` / `connected`), the `permissions` the manifest asks for (exactly Contents read/write, Pull requests read/write, Checks read, Actions read, Metadata read), the App's id/slug/owner and its key's `key_fingerprint` (never the key), and each project's repository with its reach `state`. Reach is the last measured snapshot, not a live read — opening the page spends none of the App's allowance. `unknown` ("not checked yet" / GitHub could not be asked) is a different answer from `not_installed` (GitHub said no); a project with no repository is `no_repository`, another forge `not_github` |
+| POST | `/api/settings/github-app/manifest` | JWT | `{org, name}` → the one-click URL on `github.com/organizations/{org}/settings/apps/new` and the manifest the browser form-POSTs there. No permissions field: the manifest asks for exactly `github_app.PERMISSIONS`, and a caller that could widen it would defeat the least-privilege point. No webhook. `422` without an org, a name, or `APP_BASE_URL` (GitHub would have nowhere to send the key back to). Records who started the flow, because the callback carries no token |
+| GET | `/api/settings/github-app/callback` | public (single-use `state`) | Where GitHub redirects the operator's browser with `code` and `state`. Exchanges the code once for the App's id and private key, stores the key encrypted, and redirects to the panel (`?app=connected`, or `?app=refused&reason=…`). A wrong, empty, expired or replayed `state` connects nothing; a GitHub refusal or an answer with no id/key is a refusal with its reason, not a half-connection |
+| POST | `/api/settings/github-app/key` | JWT | Rotation: `{private_key}` — a new key a person generated on GitHub, pasted whole. The App id does not move. `422` on a blob that is not an unencrypted PEM private key, or with no App connected. Returns the panel view with the new fingerprint |
+| POST | `/api/settings/github-app/reach` | JWT | Ask GitHub, once per distinct repository, whether the App's installation reaches it (`GET /repos/{owner}/{repo}/installation` as the App's own JWT). Always `200` with the panel view: a failed ask is `unknown` with its reason, never `not_installed`. `409` only when no App is connected — there is nothing to ask as. A key the box can no longer decrypt sets `reach_problem` rather than reporting every repository unreachable |
+| DELETE | `/api/settings/github-app` | JWT | Forget the App and its key on this box. The App keeps existing in the org — deleting it there is a person's act on GitHub. Returns the panel view, `not_connected` |
 
 ## Galaxy (hosted only, PRD-21 D3)
 

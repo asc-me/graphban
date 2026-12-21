@@ -72,7 +72,8 @@ def _parser() -> argparse.ArgumentParser:
                      "harness will actually read — and installs the supervisor. Only seats "
                      "expire; a credential that died overnight would make 'delegation is set "
                      "up' quietly stop being true. Re-running is safe: a working key is "
-                     "reused, a missing gbfleet entry is still repaired."))
+                     "reused, unless --tier names a tier it lacks — tiers are fixed at mint, "
+                     "so that key is replaced. A missing gbfleet entry is still repaired."))
     setup_cmd.add_argument(
         "--scope", choices=["user", "project"], default="user",
         help="user (default) writes ~/.claude.json and, when it exists, ~/.grok/config.toml; "
@@ -90,6 +91,12 @@ def _parser() -> argparse.ArgumentParser:
                                 ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
+    setup_cmd.add_argument(
+        "--tier", action="append", default=None, metavar="NAME",
+        help=("also grant this tool tier on the minted key (repeatable). fleet and prd are "
+              "always included. A working key that lacks a name given here is replaced, "
+              "because tiers are fixed at mint. "
+              f"Valid: {', '.join(setup_mod.KNOWN_TIERS)}"))
 
     adopt_cmd = sub.add_parser(
         "adopt", help="move this repo onto Graphban, with a manifest of everything it changes",
@@ -623,7 +630,8 @@ def cmd_setup(args) -> int:
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
                                       install=not args.no_install,
-                                      permissions=not args.no_permissions)
+                                      permissions=not args.no_permissions,
+                                      tiers=list(args.tier or []))
     # The bridge before the report, so the report carries its token (GRPH-2125).
     bridge = setup_mod.harness_step(url, install=not args.no_install)
     lines += bridge
@@ -668,7 +676,8 @@ def _setup_auto(args, url: str, client) -> int:
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
                                         install=not args.no_install,
-                                        permissions=not args.no_permissions)
+                                        permissions=not args.no_permissions,
+                                        tiers=list(args.tier or []))
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
             lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
