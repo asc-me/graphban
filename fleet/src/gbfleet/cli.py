@@ -34,6 +34,7 @@ from .spawn import Launch
 from .state import NotARepository
 from .lock import hold
 from .mcp import Fleet, serve, read_preferences
+from .mcp import RESOLVE_READS, Unresolved, resolve_project as resolve_project_here
 from .state import repo_root
 from .supervisor import (
     DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_base, saved_host_id, up,
@@ -269,9 +270,9 @@ def build_parser() -> argparse.ArgumentParser:
             "yours."
         ),
     )
-    stdio.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
+    stdio.add_argument("--repo", default="", help="repository to supervise (default: the checkout around cwd)")
     stdio.add_argument("--server", required=True, help="Graphban base URL")
-    stdio.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
+    stdio.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718). Default: the project whose repository the checkout around cwd is (remote, then directory name); refused when none or several match (GRPH-2688)")
     stdio.add_argument("--matrix", default="", help="path to a preference matrix (PRD-37); default is the one shipped with gbfleet")
     stdio.add_argument("--workspace", default=None, help="where worktrees go")
     stdio.add_argument(
@@ -1559,8 +1560,8 @@ def _serve_stdio(args) -> int:
         print(f"gbfleet mcp: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
 
-    repo = Path(args.repo)
-    client = Graphban(base_url=args.server, api_key=api_key, allowed=SPAWN_READS, project_id=args.project)
+    # No `--repo`: the checkout around the directory the harness started us in (GRPH-2688).
+    repo = Path(args.repo or ".")
     try:
         root = repo_root(repo)
     except NotARepository as exc:
@@ -1586,6 +1587,28 @@ def _serve_stdio(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    project = (args.project or "").strip()
+    if not project:
+        # GRPH-2688. The global harness entry (Grok, Codex) names no project, so the one
+        # entry serves every adopted repository: the project is the one whose repository
+        # this checkout is. Unresolved refuses, exactly as `gban setup` does — serving some
+        # other project's fleet because it happened to be the key's default is the
+        # shadowing GRPH-928 refuses above, arrived at by a different road.
+        resolver = Graphban(base_url=args.server, api_key=api_key, allowed=RESOLVE_READS)
+        try:
+            project, how = resolve_project_here(resolver, root)
+        except Unresolved as exc:
+            print(f"gbfleet mcp: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # unreachable server, refused key: still no project
+            print(f"gbfleet mcp: could not resolve a project for {root} ({exc}). "
+                  f"Name one with --project", file=sys.stderr)
+            return 2
+        finally:
+            resolver.close()
+        print(f"gbfleet mcp: project {project} — {how} (from this directory)", file=sys.stderr)
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=SPAWN_READS, project_id=project)
 
     workspace = Path(args.workspace) if args.workspace else root.parent / f"{root.name}-gbfleet"
     try:

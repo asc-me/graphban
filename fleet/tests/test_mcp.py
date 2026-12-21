@@ -879,7 +879,7 @@ def _run_mcp(git_repo: Path, workspace: Path, monkeypatch) -> Fleet:
     monkeypatch.setenv("GBFLEET_API_KEY", KEY)
     monkeypatch.chdir(git_repo)
     code = cli.main(["mcp", "--repo", str(git_repo),
-                     "--server", "http://gb.invalid",
+                     "--server", "http://gb.invalid", "--project", "test",
                      "--workspace", str(workspace)])
     assert code == 0, "gbfleet mcp exited nonzero"
     assert len(served) == 1, f"gbfleet mcp reached serve() {len(served)} time(s)"
