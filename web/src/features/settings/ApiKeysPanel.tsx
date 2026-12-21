@@ -15,6 +15,7 @@ import { errorDetail } from "@/lib/errors";
 import { keys, useApiKeys } from "@/lib/queries";
 import { settingsPath } from "@/lib/routes";
 import type { ApiKey } from "@/lib/types";
+import { countWorkingKeys, isWorkingKey, keysForProject } from "@/lib/workingKeys";
 
 /**
  * Settings → API keys (2026-11-04 design).
@@ -481,7 +482,8 @@ function SetUpTab({ openKind, setOpenKind, onMinted }: {
             that can attest its own work turns the gate into theatre, and nothing errors when it does.{" "}
             <a className="text-accent underline-offset-2 hover:underline" href={INTEGRATION_DOCS}>Integration docs →</a>
           </p>
-          <p className="text-[12px] text-muted">Which key is that agent on? <code className="font-mono">gban keys</code></p>
+          {/* The question is which key an agent is on. `gban agents` prints that key on the row. */}
+          <p className="text-[12px] text-muted">Which key is that agent on? <code className="font-mono">gban agents</code></p>
         </div>
       </div>
 
@@ -924,7 +926,7 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction }: {
         const inGroup = rows
           .filter((k) => kindOf(k) === g.kind)
           .sort((a, b) => Number(a.revoked) - Number(b.revoked) || Date.parse(b.created_at) - Date.parse(a.created_at));
-        const live = inGroup.filter((k) => !k.revoked).length;
+        const live = inGroup.filter(isWorkingKey).length;
         return (
           <section key={g.kind} className="mb-5" aria-label={g.title}>
             <div className="mb-1 flex items-center gap-2">
@@ -950,15 +952,30 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction }: {
   );
 }
 
+const WORKING_KEYS_LABEL = "Working keys for this project and All projects";
+
 export function ApiKeysPanel() {
   const { data: apiKeys = [], isPending, isError, error, refetch } = useApiKeys();
-  const { projects } = useProjectCtx();
+  const { projects, active, activeId, loading: projectsLoading } = useProjectCtx();
   const [tab, setTab] = React.useState<Tab>("setup");
+  const [everyProject, setEveryProject] = React.useState(false);
   const [openKind, setOpenKind] = React.useState<KeyKind | null>(null);
   const [created, setCreated] = React.useState<Created | null>(null);
   const [dlg, setDlg] = React.useState<DialogState>(null);
   const projectName = (id: string | null) => (id ? (projects.find((p) => p.id === id)?.name ?? id) : "All projects");
-  const liveCount = apiKeys.filter((k) => !k.revoked).length;
+  // No digit until the list has loaded. `data` defaults to [] while pending, and a 0
+  // there is a loading state shown as a count (GRPH-2698).
+  const workingCount = !isPending && !isError && !projectsLoading && activeId
+    ? countWorkingKeys(apiKeys, activeId)
+    : null;
+  const shown = projectsLoading
+    ? []
+    : everyProject
+      ? apiKeys
+      : keysForProject(apiKeys, activeId);
+  const scopeLabel = everyProject
+    ? "Every project"
+    : `${active?.name ?? "This project"} and All projects`;
   const tabs: Array<[Tab, string]> = [["setup", "Set up"], ["keys", "Keys"]];
 
   return (
@@ -986,7 +1003,16 @@ export function ApiKeysPanel() {
             )}
           >
             {label}
-            {id === "keys" && <span className="font-mono text-[10px] text-faint" data-testid="keys-count">{liveCount}</span>}
+            {id === "keys" && workingCount !== null && (
+              <span
+                className="font-mono text-[10px] text-faint"
+                data-testid="keys-count"
+                title={WORKING_KEYS_LABEL}
+              >
+                {workingCount}
+                <span className="sr-only"> {WORKING_KEYS_LABEL}</span>
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -995,11 +1021,24 @@ export function ApiKeysPanel() {
         <SetUpTab openKind={openKind} setOpenKind={setOpenKind}
                   onMinted={(c) => { setCreated(c); setOpenKind(null); }} />
       ) : (
-        <KeysTab
-          rows={apiKeys} loading={isPending} error={isError ? errorDetail(error, "The server did not say why.") : null}
-          onRetry={() => void refetch()} projectName={projectName}
-          onAction={(key, type) => setDlg({ type, key })}
-        />
+        <>
+          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+            <h3 data-testid="keys-scope" className="text-[13px] font-semibold text-fg">{scopeLabel}</h3>
+            <button
+              type="button"
+              aria-pressed={everyProject}
+              onClick={() => setEveryProject((v) => !v)}
+              className="text-[12px] font-normal text-muted transition-colors hover:text-fg-2"
+            >
+              {everyProject ? "Show this project only" : "Show every project's keys"}
+            </button>
+          </div>
+          <KeysTab
+            rows={shown} loading={isPending || projectsLoading} error={isError ? errorDetail(error, "The server did not say why.") : null}
+            onRetry={() => void refetch()} projectName={projectName}
+            onAction={(key, type) => setDlg({ type, key })}
+          />
+        </>
       )}
       {dlg && (
         <KeyDialog
