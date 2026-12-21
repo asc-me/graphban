@@ -5600,12 +5600,13 @@ def review_claim_lapse(item: Item, *, now: datetime | None = None,
     board and a queue come to contradict each other in front of an operator.
 
     The hold lapses on the CLOCK (GRPH-395/771) and on PRESENCE. Presence is the half PRD-48
-    S5 asks for — "a review claim must expire when its holder stops heartbeating, the way a
-    build lease does" — and a build lease is released by `requeue_offline_items` on presence,
-    not on age. Age alone left the gap it was written for: presence says "gone" after
-    `presence_ttl_seconds` (150s by default) while the item stayed unclaimable for the rest of
-    a 600s lease, which on a fleet polling every 50s is four and a half minutes of a review
-    queue that looks stocked and is not.
+    S5 asks for — a review claim expires when its holder stops heartbeating. Age alone left
+    the gap it was written for: presence says "gone" after `presence_ttl_seconds` (150s by
+    default) while the hold stayed unclaimable for the rest of a 600s lease, which on a fleet
+    polling every 50s is four and a half minutes of a review queue that looks stocked and is
+    not. A BUILD claim is the other way round (GRPH-2675): `requeue_offline_items` keeps it
+    until `claimed_at` + the lease, because releasing on presence alone was wiping a live
+    builder who had gone quiet between heartbeats. Review stays on presence.
 
     A holder with NO Agent row — a human, or a bare credential — is left to the clock. There is
     no presence to consult, and "I could not find the holder" is not "the holder is gone"; that
@@ -5806,10 +5807,12 @@ def extend_reservations(db: Session, *, agent_id: str, item_id: str,
 def sweep_offline(db: Session, agent: Agent, *, dead_keys: set[str] | None = None,
                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
                  now: datetime | None = None) -> bool:
-    """Whether `requeue_offline_items` will release what this agent holds.
+    """Whether the roster calls this agent offline, the set `requeue_offline_items` looks at.
 
     The same two facts the roster uses to say `offline`: a revoked credential, or presence
-    lapsed. Bound seats are not a third fact (GRPH-1057). A child that registered on an
+    lapsed. A presence lapse does not by itself clear a live item lease; the sweep keeps
+    that claim until `claimed_at` plus the lease (GRPH-2675). A revoked key does release
+    inside the lease. Bound seats are not a third fact (GRPH-1057). A child that registered on an
     enrolment is an Agent row, and `enrolment_id` is not read here. Filtering it out would
     leave the item `in_progress` under a process that has exited — the stuck lease this
     sweep exists to clear.
@@ -5913,7 +5916,9 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
         # grace window; the sweep waits for it to lapse before clearing the claim.
         if holder not in revoked_ids:
             claimed = _aware(it.claimed_at)
-            if claimed is not None and now - claimed < timedelta(seconds=lease_seconds):
+            # `<=`, matching `_is_claimable`: stale is age strictly past the lease. Releasing
+            # at the exact second would clear a hold the claim path still calls live.
+            if claimed is not None and now - claimed <= timedelta(seconds=lease_seconds):
                 continue
         # GRPH-2637. This loop only sees holders the roster calls offline. A live
         # builder waiting on CI is not here, and `_is_claimable` keeps their item.
@@ -5937,7 +5942,7 @@ def _record_requeue_event(db: Session, item: Item, holder: str) -> None:
     events_svc.record(
         db, actor_type="system", surface="fleet", action="claim_requeued_offline",
         target_type="item", target_id=item.id, project_id=item.project_id,
-        meta={"holder": holder, "path": "requeue_offline_items"},
+        meta={"item": item.key, "holder": holder, "path": "requeue_offline_items"},
     )
 
 
@@ -8395,9 +8400,11 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     """Keep `agent_id`'s lease alive while its process is, without becoming the author.
 
     The supervisor posts this because the child cannot: a long test run makes no
-    server call, `fleet_status` then reads the agent offline, and `requeue_offline_items`
-    releases the item. Two clocks have to move. `last_seen_at` is what presence reads;
-    `claimed_at` is what `_is_claimable` reads. Moving either one through `items.heartbeat`
+    server call, and `fleet_status` then reads the agent offline. `requeue_offline_items`
+    keeps a build claim until `claimed_at` plus the lease, and releases it once that
+    lease has lapsed (GRPH-2675). Two clocks have to move. `last_seen_at` is what presence
+    reads; `claimed_at` is what `_is_claimable` and that grace read. Moving either one
+    through `items.heartbeat`
     would be the worker tool this credential does not have, and it would also let
     `onupdate` stamp `updated_at` a moment later, so a keep-alive would look like a write
     and a child that never touched the item would keep `built_by` (GRPH-434).

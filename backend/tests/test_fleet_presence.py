@@ -346,8 +346,9 @@ def test_a_five_minute_tool_call_keeps_the_claim_and_writes_no_released(db):
     five minutes. The supervisor posts the lease before `fleet_status` requeues, so
     the item stays `in_progress` and the attempt stays open.
 
-    Sabotage: delete `agent.last_seen_at = now` in `_record_lease`. The first requeue
-    after the aged stamp releases the item, and `item.id not in released` fails.
+    Sabotage: delete `agent.last_seen_at = now` in `_record_lease` AND the lease-grace
+    check in `requeue_offline_items`. Either one alone still keeps this young lease;
+    the dead-child test below is the one that goes red when only the grace is dropped.
     """
     item, agent, attempt = _open_attempt(db, "five-minute-call")
     ttl = fleet_svc.presence_ttl_seconds()
@@ -371,39 +372,74 @@ def test_a_five_minute_tool_call_keeps_the_claim_and_writes_no_released(db):
         assert attempt.outcome is None
 
 
-def test_a_dead_child_requeues_when_presence_and_lease_lapse(db):
-    """Posts have stopped. Exactly one TTL is still present (`>` , not `>=`). One
-    second inside that bound, `requeue_offline_items` leaves the item. Past the TTL the
-    holder is offline, but GRPH-2675 spares a live lease — so the item is only `next`
-    once the lease has lapsed too. With both clocks aged the attempt is `released`.
+def _requeue_events(db, item_id: str) -> list:
+    from sqlalchemy import select
 
-    Sabotage: stop the proxy posts — do not call `_record_lease` again after the
-    stamp ages past the TTL. This test is that stop. Raising the TTL would keep the
-    aged stamp inside the window and the release assertion would fail.
+    from app.models import Event
+
+    return list(db.scalars(select(Event).where(
+        Event.action == "claim_requeued_offline", Event.target_id == item_id)).all())
+
+
+def test_a_registered_holder_is_kept_before_its_first_heartbeat(db):
+    """Registration stamps the lease and presence together. No heartbeat has landed.
+    Past the presence TTL the roster calls the holder offline, and the lease — the
+    registration grace — is still young, so the sweep leaves the claim and writes no
+    event. `fleet_status` is the caller: `requeued` is present and empty, which is
+    "the sweep looked", not a field nobody asked for.
+
+    Sabotage: drop the lease-grace check in `requeue_offline_items`. This item's id
+    lands in `requeued` and the status assertion fails.
     """
     from app.services.items import DEFAULT_LEASE_SECONDS
 
-    item, agent, attempt = _open_attempt(db, "dead-child")
+    item, agent, attempt = _open_attempt(db, "before-heartbeat")
     who = agent.id
     ttl = fleet_svc.presence_ttl_seconds()
-    reply = fleet_svc._record_lease(
-        db, item, branch="gb/obs", agent_id=who, commit=None)
-    assert reply["extended"] is True
+    agent.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=ttl + 2)
     db.flush()
+    lease_age = (datetime.now(timezone.utc) - fleet_svc._aware(item.claimed_at)).total_seconds()
+    assert lease_age < 30
+    assert lease_age < DEFAULT_LEASE_SECONDS
+    assert fleet_svc.presence_state(agent) == "offline"
+
+    status = fleet_svc.fleet_status(db, "core")
+    assert item.id not in status["requeued"]
+    assert status["requeued"] == []
+    db.refresh(item)
+    db.refresh(attempt)
+    assert item.status == "in_progress" and item.claimed_by == who
+    assert attempt.outcome is None
+    assert _requeue_events(db, item.id) == []
+
+
+def test_a_holder_between_heartbeats_is_kept_until_the_lease_lapses(db):
+    """A heartbeat restamps `claimed_at`. Presence then lapses — the supervisor is
+    not posting, and the child is quiet — while that lease is still young. The sweep
+    keeps the claim. Once the lease lapses too, `fleet_status` clears it and the
+    event names the item, the holder and the path.
+
+    One second inside the presence TTL is still present (`>` , not `>=`).
+
+    Sabotage: drop the lease-grace check in `requeue_offline_items`. The young-lease
+    assertion (`item.id not in held`) fails while the holder is already offline.
+    """
+    from app.services.items import DEFAULT_LEASE_SECONDS
+
+    item, agent, attempt = _open_attempt(db, "between-heartbeats")
+    who = agent.id
+    ttl = fleet_svc.presence_ttl_seconds()
+    assert _heartbeat(db, item, who) is not None
     db.refresh(item)
 
     seen = datetime.now(timezone.utc) - timedelta(seconds=ttl)
     agent.last_seen_at = seen
-    # Equal to the TTL is not offline. A microsecond past it is.
     assert fleet_svc.presence_state(agent, now=seen + timedelta(seconds=ttl)) != "offline"
     assert fleet_svc.presence_state(
         agent, now=seen + timedelta(seconds=ttl, microseconds=1)) == "offline"
 
     agent.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=ttl - 1)
     db.flush()
-    db.refresh(item)
-    lease_age = (datetime.now(timezone.utc) - fleet_svc._aware(item.claimed_at)).total_seconds()
-    assert lease_age < DEFAULT_LEASE_SECONDS
     held = fleet_svc.requeue_offline_items(db, project_id="core")
     assert item.id not in held
     db.refresh(item)
@@ -417,23 +453,36 @@ def test_a_dead_child_requeues_when_presence_and_lease_lapse(db):
     lease_age = (datetime.now(timezone.utc) - fleet_svc._aware(item.claimed_at)).total_seconds()
     assert lease_age < 30
     assert lease_age < DEFAULT_LEASE_SECONDS
-    # GRPH-2675: offline presence alone no longer clears a live lease. The holder is offline
-    # but the lease is young, so the claim survives — this is the grace, not the lease timeout.
     held = fleet_svc.requeue_offline_items(db, project_id="core")
     assert item.id not in held
     db.refresh(item)
     db.refresh(attempt)
     assert item.status == "in_progress" and item.claimed_by == who
     assert attempt.outcome is None
+    assert _requeue_events(db, item.id) == []
 
-    # The posts stopped for good: the lease lapses too, and now the sweep clears the claim.
     item.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=DEFAULT_LEASE_SECONDS + 2)
     db.flush()
     db.refresh(item)
-    released = fleet_svc.requeue_offline_items(db, project_id="core")
-    assert item.id in released
+    status = fleet_svc.fleet_status(db, "core")
+    assert item.id in status["requeued"]
     db.refresh(item)
     db.refresh(attempt)
     assert item.status == "next"
     assert item.claimed_by is None
     assert attempt.outcome == "released"
+    events = _requeue_events(db, item.id)
+    assert len(events) == 1
+    assert events[0].target_type == "item"
+    assert events[0].meta["item"] == item.key
+    assert events[0].meta["holder"] == who
+    assert events[0].meta["path"] == "requeue_offline_items"
+
+
+def _heartbeat(db, item, who):
+    """The child's heartbeat, not the supervisor's lease post."""
+    from app.services import items as items_svc
+
+    return items_svc.heartbeat(db, item.id, who)
+
+
