@@ -10122,6 +10122,133 @@ def propose_creation_links(
     return edges
 
 
+#: A copular definition that introduces a named thing (GRPH-2681): "A Mermaid diagram is a
+#: fenced block", "A freeform sketch is a fenced block holding a text scene". The subject is
+#: two to four words; a single ordinary word ("An item is a record") is not a name
+#: (GRPH-1895). The predicate opens with a letter, so a bold or backticked predicate
+#: ("is a **PRD link**", "is a `widget`") is not this shape.
+_INTRODUCED_DEF = re.compile(
+    r"\b(?:A|An|The)\s+((?:[A-Za-z][\w-]*\s+){1,3}[A-Za-z][\w-]*)\s+is\s+(?:a|an)\s+[A-Za-z]",
+    re.IGNORECASE)
+
+#: The first word of "The <word> <noun> is a ..." when that word does not name a thing.
+#: "The default value is a string" matches a later "default value" as a full phrase, and
+#: "The main goal is a faster loop" matches a later "goal" as a head noun; neither is a
+#: dependency (GRPH-2681 bounce). A denoting modifier ("Mermaid", "sketch", "retry") is
+#: not in this set, so it still introduces a name. Closed on purpose — the heading gate
+#: is what keeps "Diagram blocks" linking a later "diagram".
+_GENERIC_MODIFIERS = frozenset({
+    "actual", "certain", "current", "default", "entire", "existing", "given", "main",
+    "mere", "normal", "old", "only", "original", "other", "plain", "real", "same",
+    "typical", "usual", "various", "whole",
+})
+
+
+def _heading_carries_noun(heading: str, noun: str) -> bool:
+    """True when `heading` uses `noun`, singular or plural.
+
+    "Diagram blocks" carries "diagram" and "block". "Sync" carries neither "limit" nor
+    "value". A one-character plural ("blocks" / "block") is the same word; "ss" is not a
+    plural ("class").
+    """
+    stem = noun.lower()
+    if len(stem) > 3 and stem.endswith("s") and not stem.endswith("ss"):
+        stem = stem[:-1]
+    if len(stem) < 3:
+        return False
+    for word in re.split(r"[^A-Za-z0-9]+", heading or ""):
+        word = word.lower()
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        if word == stem:
+            return True
+    return False
+
+
+def propose_introduced_links(
+    order: list[str], bodies: dict[str, str], proposed: set[str],
+    existing: list[dict], no_acceptance=frozenset(),
+) -> list[dict]:
+    """Edges to the section that INTRODUCES a named thing a later section acts on (GRPH-2681).
+
+    A copular definition ("A Mermaid diagram is a fenced block") introduces the thing its
+    subject names. A later section whose body uses that name — the full phrase, or its head
+    noun when the definer's heading carries that noun — builds on the definer. GRPH-P2's
+    Diagram blocks introduces the diagram block and the sketch scene; Citations, Rendering
+    and failure states, Editing as text, Visual editor, Chat editing and Approved specs each
+    act on "a diagram", and "Diagram blocks" carries "diagram", so each depends on Diagram
+    blocks instead of racing the block renderer they all build on.
+
+    The head noun is not matched on its own unless the heading carries it. "The retry limit
+    is a constant" under Sync does not make a later "limit" depend on Sync, and "The main
+    goal is a faster loop" does not make a later "goal" depend on a section whose heading
+    does not carry "goal". A generic modifier ("default", "main") is not a name at all:
+    the full phrase "default value" is the same false edge as the bare noun.
+
+    Only a multi-word subject is a name: a single ordinary word ("An item is a record") is
+    not (GRPH-1895), and a definition `_defined_names` already owns (a record, component or
+    route) is left to `propose_section_links`. A clause-less section is never a target, and
+    a pair already in `existing` is not repeated. Edges point from the later section to the
+    earlier definer, so a first section every later one builds on yields no cycle.
+    """
+    rank = {s: i for i, s in enumerate(order)}
+    seen = {(e["section"], e["depends_on"]) for e in existing}
+    introduced: dict[str, list[str]] = {}
+    for section in order:
+        body = bodies.get(section, "")
+        if not body:
+            continue
+        owned = {name.lower() for name, _kind in _defined_names(body)}
+        names: list[str] = []
+        for match in _INTRODUCED_DEF.finditer(body):
+            subject = " ".join(match.group(1).split())
+            if subject.lower() in owned:
+                continue
+            words = subject.split()
+            head = words[-1]
+            if len(head) < 3 or head.lower() in _PRONOUNS:
+                continue
+            # "The default value is a string" is prose, not a name, including as a full
+            # phrase. A denoting modifier ("retry", "Mermaid") still introduces one.
+            if words[0].lower() in _GENERIC_MODIFIERS:
+                continue
+            if subject.lower() not in {n.lower() for n in names}:
+                names.append(subject)
+        if names:
+            introduced[section] = names
+    edges: list[dict] = []
+    for dep in order:
+        if dep not in proposed:
+            continue
+        text = bodies.get(dep, "")
+        if not text:
+            continue
+        for target in order:
+            if target == dep or rank[target] >= rank[dep] or target in no_acceptance:
+                continue
+            if (dep, target) in seen:
+                continue
+            for subject in introduced.get(target, []):
+                head = subject.split()[-1]
+                # The full phrase is the name. The bare head ("diagram" from "Mermaid
+                # diagram") counts only when the heading already uses it, so "limit"
+                # from "retry limit" under Sync is not a dependency.
+                found = _name_pattern(subject).search(text)
+                if not found and _heading_carries_noun(target, head):
+                    found = _name_pattern(head).search(text)
+                if found:
+                    seen.add((dep, target))
+                    edge = {"section": dep, "depends_on": target,
+                            "why": f'body uses "{found.group(0)}", which "{target}" '
+                                   f'introduces as "{subject}"',
+                            "matched": found.group(0), "inferred": True}
+                    if target not in proposed:
+                        edge["existing"] = True
+                    edges.append(edge)
+                    break
+    return edges
+
+
 def _find_cycle(edges: list[dict]) -> list[str] | None:
     """One cycle as a closed path of section names (`[a, b, a]`), or None."""
     adj: dict[str, list[str]] = {}
@@ -10746,6 +10873,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         {s: ev for s, ev in section_evidence.items()
          if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]},
         creation_texts, edges, clauseless, unowned_creates)]
+    # GRPH-2681. A first section that introduces a named thing every later section acts on
+    # ("A Mermaid diagram is a fenced block") is what those sections depend on, even when
+    # none names its heading or a record it defines.
+    edges = [*edges, *propose_introduced_links(
+        universe, bodies, set(wanted), edges, clauseless)]
     # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
     # past the check.
     edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)
