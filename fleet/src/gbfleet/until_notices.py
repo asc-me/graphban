@@ -404,10 +404,66 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     return [r for r in rows if isinstance(r, dict)]
 
 
+def notify_worktree_unavailable(planner: Graphban, *, item: str, path: str,
+                                prd: str | None = None,
+                                on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """One drain notice when a spawn cannot get a worktree (GRPH-2679).
+
+    The notice names the item and the path. A line drain has no PRD to post
+    against; the service record and `on_notice` still carry it. The same text
+    posted again changes nothing.
+    """
+    reason = f"no worktree: {path}"
+    open_items = [{"item": item or "?", "reason": reason}]
+    if prd:
+        try:
+            got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                            open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            observe.emit("drain_notice_failed", detail=str(exc))
+            return None
+        if not got.get("changed"):
+            return None
+    notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
+              "reason": reason, "item": item, "path": str(path),
+              "sent_at": datetime.now(timezone.utc).isoformat()}
+    drain = service_drain(prd)
+    if drain is not None:
+        from . import service as service_mod
+
+        last = service_mod.last_notice(drain["service"]) or {}
+        if (not prd and last.get("outcome") == outcome_mod.STALLED
+                and last.get("open") == open_items):
+            return None
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    observe.emit("worktree_unavailable", item=item or "", path=str(path), detail=reason)
+    return notice
+
+
+def _live_worktree_paths(children) -> list[Path]:
+    """Checkouts a running child holds. An exited child holds nothing."""
+    paths: list[Path] = []
+    for child in children or []:
+        if not getattr(child, "running", False):
+            continue
+        path = getattr(child, "worktree", None)
+        if path:
+            paths.append(Path(path))
+    return paths
+
+
 def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
                       *, prs: Callable[[Path], list[dict] | None] = _wave_prs,
                       clock: Callable[[], float] = time.monotonic,
-                      leases=None):
+                      leases=None, children=None,
+                      done_items: Collection[str] | None = None,
+                      done_of: Callable[[], Collection[str] | tuple] | None = None,
+                      finished_branches: Collection[str] | None = None):
     """Delete this wave's spent local branches at the start of a cycle (GRPH-2234).
 
     The rules are `wt_mod.prune_wave_branches`. Here is only when to ask: not when the
@@ -418,6 +474,17 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
 
     `leases` is the drain record's lease rows (`fleet_status.drains[].leases`), every
     host and every scope. A live row's branch is kept. None is "this run has no record".
+
+    Before the branch delete, a checkout is removed when no running child holds it
+    and its item is done or its lease has lapsed (GRPH-2679). The item is the
+    lease row, or — once that row is gone — the branch's item record and the seat
+    instruction in the checkout. The branch is kept when it still has commits the
+    trunk does not. A dirty checkout is left and named on the `branch_prune`
+    event. `done_items` is the done set; `finished_branches` is branches whose
+    recorded items are all done. `done_of` is asked only when this cycle actually
+    prunes, so a skipped cycle does not read the ledger. It may return the done
+    set, or `(done ids, finished branches)` from one read. An unread answer is
+    not "every item is done".
     """
     try:
         branches = wt_mod.wave_branches(repo, wave_name)
@@ -428,12 +495,40 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
         if (state.get("fingerprint") == fingerprint
                 and now - state.get("at", float("-inf")) < PRUNE_RECHECK_SECONDS):
             return None
+        recorded = finished_branches
+        if done_items is None and done_of is not None:
+            try:
+                got = done_of()
+            except Exception:  # noqa: BLE001 — unread is not "every item is done"
+                got = ()
+            # One ledger read returns the done ids and the branches they record.
+            # A bare set is the ids alone, which removes nothing the lease does not.
+            if (isinstance(got, tuple) and len(got) == 2
+                    and not isinstance(got[0], (str, bytes))):
+                done_items, recorded = got
+            else:
+                done_items = got
+        # GRPH-2679. Drop finished checkouts first, so a branch whose only keeper
+        # was the worktree can then be judged by the branch rules. A dirty checkout
+        # and one a live child holds stay, and the event names the dirty ones.
+        # `recorded` is the item's branch, not the lease: the lease row is gone
+        # by the time a finished child is pruned.
+        released = wt_mod.release_finished_worktrees(
+            repo, wave_name, leases=leases, done_items=done_items,
+            live_paths=_live_worktree_paths(children),
+            finished_branches=recorded)
         # GRPH-2597. The record's live leases, not this host's own. Dropping `leased`
         # here deletes a branch another host is building, including one on a scope
         # this host does not seat.
         pruned = wt_mod.prune_wave_branches(
             repo, wave_name, base, prs(repo),
             leased=wt_mod.live_lease_branches(leases))
+        for name in released.dirty:
+            pruned.kept[name] = wt_mod.KEPT_DIRTY
+        for name in released.held:
+            pruned.kept[name] = wt_mod.KEPT_LIVE
+        pruned.worktrees_removed = list(released.removed)
+        pruned.left_dirty = list(released.dirty)
     except Exception as exc:  # noqa: BLE001 — best effort, said once per cycle it fails
         observe.emit("branch_prune_failed", wave=wave_name,
                      detail=f"{type(exc).__name__}: {exc}")
@@ -444,6 +539,8 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
     observe.emit(
         "branch_prune", wave=wave_name, removed=len(pruned.removed),
         kept=dict(pruned.kept), skipped=pruned.skipped,
+        dirty=list(pruned.left_dirty),
+        worktrees_removed=list(pruned.worktrees_removed),
     )
     return pruned
 
