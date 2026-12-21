@@ -560,16 +560,59 @@ def cmd_whoami(args) -> int:
     url = _server(args)
     client = authenticated(url)
     me = client.call("GET", "/api/auth/me")
-    project = config.resolve(args.project, config.PROJECT_ENV, "project")
-    payload: dict = {"server": url, "project": project, **me}
-    human = (f"{PROG}: {me.get('email') or me.get('id')} at {url}"
-             + (f"\n     project {project}" if project else "\n     no default project set"))
-    mismatch = _cwd_project_mismatch(client, project)
+    project, source = _reading_project(args, client)
+    stored = _stored_project()
+    payload: dict = {"server": url, **me, "project": project, "project_source": source}
+    human = f"{PROG}: {me.get('email') or me.get('id')} at {url}"
+    if project:
+        human += f"\n     project {project} ({PROJECT_SOURCES[source]})"
+        if source == "directory" and stored and stored != project:
+            human += f"\n     the stored default {stored!r} is not used in this directory"
+    else:
+        human += "\n     no project: this directory matches none and no default is set"
+    mismatch = _cwd_project_mismatch(client, project) if source == "named" else ""
     if mismatch:
         payload["cwd_project"] = mismatch
         human += f"\n     WARNING: cwd resolves to project {mismatch!r}, not {project!r}"
     _out(payload, human, args.as_json)
     return 0
+
+
+#: How a reading verb came by its project, in words (GRPH-2687). The reader of `whoami` /
+#: `doctor` / `fleet` output must be able to tell a directory match from a stale default.
+PROJECT_SOURCES = {
+    "named": "named by --project or $GRAPHBAN_PROJECT",
+    "directory": "from this directory",
+    "stored": "the stored default; this directory matches no project",
+}
+
+
+def _stored_project() -> str:
+    return str(config.settings().get("project") or "").strip()
+
+
+def _reading_project(args, client=None) -> tuple[str, str]:
+    """`(project, source)` for a READING verb — `whoami`, `doctor`, `fleet` (GRPH-2687).
+
+    Precedence: a project named by flag or environment; then the directory (the checkout's
+    remote, then its name, exactly as `setup.resolve_project` matches); then the default
+    `gban login` stored — only outside any matching checkout. With several projects the stored
+    default is usually some other repository's, so it is the last resort, never the first.
+
+    `source` is a key of `PROJECT_SOURCES` ("" when there is no project at all) so every verb
+    can say which it used. Never fatal: a directory that cannot be resolved (no session, no
+    server, ambiguous match) falls through to the stored default.
+    """
+    named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    if named:
+        return named, "named"
+    stored = _stored_project()
+    here = _cwd_project(args, stored, client)
+    if here:
+        return here, "directory"
+    if stored:
+        return stored, "stored"
+    return "", ""
 
 
 def _cwd_project_mismatch(client, configured: str) -> str:
@@ -595,7 +638,7 @@ def _cwd_project_mismatch(client, configured: str) -> str:
 
 def cmd_doctor(args) -> int:
     url = config.resolve(args.server, config.URL_ENV, "url")
-    project = config.resolve(args.project, config.PROJECT_ENV, "project")
+    project, source = _reading_project(args)
     api_key = doctor_mod.resolve_supervisor_key(project, url=url)
     lines, code = doctor_mod.run(url, project, api_key)
     poll_line = doctor_mod.playbooks_line(getattr(args, "poll_result", None))
@@ -603,6 +646,12 @@ def cmd_doctor(args) -> int:
         lines.append(poll_line)
     if not getattr(args, "no_report", False):
         lines += machine_mod.send(url, project, lines)  # UNKNOWN when undelivered: exit unchanged
+    if project:
+        # Which project was checked, and why that one (GRPH-2687): a PASS for the stored
+        # default while standing in another repository would certify the wrong thing. Shown
+        # to the reader only; the machine report already carries the project it is about.
+        lines.insert(0, doctor_mod._line("ledger", doctor_mod.PASS, "project",
+                                         f"{project} ({PROJECT_SOURCES[source]})"))
     _out({"lines": lines, "ok": code == 0}, doctor_mod.render(lines), args.as_json)
     return code
 
@@ -1910,15 +1959,18 @@ def cmd_fleet(args) -> int:
         argv += ["--server", url]
     named = _named_project(args, rest)
     project = named or config.resolve(args.project, config.PROJECT_ENV, "project")
-    if rest[:1] == ["until"] and not named and "--prd" in rest:
-        # No project was named, so the login default would be used. The PRD belongs to the
-        # project the directory resolves to, which `setup` and `whoami` already agree on
-        # (GRPH-1660): prefer it, and say so.
-        here = _cwd_project(args, project)
-        if here and here != project:
-            print(f"{PROG}: using project {here!r} (this directory), not {project!r} "
+    if takes and not named:
+        # No project was named. A command that takes one gets the directory's project first
+        # and the login default only outside any matching checkout (GRPH-1660, GRPH-2687),
+        # and says which. Machine-wide commands (`ps`, `service status`) take no project
+        # and are left exactly as they were: no lookup, no line.
+        project, source = _reading_project(args)
+        stored = _stored_project()
+        if source == "directory" and stored and stored != project:
+            print(f"{PROG}: using project {project!r} (this directory), not {stored!r} "
                   f"(the login default). Pass --project to choose.", file=sys.stderr)
-            project = here
+        elif project:
+            print(f"{PROG}: project {project} ({PROJECT_SOURCES[source]})", file=sys.stderr)
     if takes and project and "--project" not in argv:
         argv += ["--project", project]
     # Its exit code, unchanged. `gban` adds nothing and explains nothing: the supervisor's
@@ -1969,10 +2021,18 @@ def _named_project(args, rest: list[str]) -> str:
     return (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
 
 
-def _cwd_project(args, configured: str) -> str:
-    """The project the cwd resolves to, or "" when it cannot be told (never fatal)."""
+def _cwd_project(args, configured: str, client=None) -> str:
+    """The project the cwd resolves to, or "" when it cannot be told (never fatal).
+
+    Silent when there is no server or no session to ask: a reading verb then falls back to
+    the stored default, and says so, rather than printing a login instruction it did not need.
+    """
     try:
-        client = authenticated(_server(args))
+        if client is None:
+            url = config.resolve(args.server, config.URL_ENV, "url")
+            if not url or not config.session().get("refresh_token"):
+                return ""
+            client = authenticated(url)
         found, _ = setup_mod.resolve_project(client, Path.cwd(), "", configured)
         return found
     except (SystemExit, Exception):

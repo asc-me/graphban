@@ -211,7 +211,7 @@ def test_a_refusal_is_printed_in_the_servers_own_words_with_its_hint(home, monke
     assert "mint a role-narrowed credential" in err
 
 
-# ---- GRPH-928: whoami names the project mismatch ---------------------------------------------
+# ---- GRPH-928 / GRPH-2687: whoami resolves by directory first, and says so ------------------
 
 class _WhoamiClient:
     """A fake authenticated client that answers /api/auth/me and /api/projects."""
@@ -226,73 +226,70 @@ class _WhoamiClient:
         return {}
 
 
-def test_whoami_warns_when_cwd_resolves_to_a_different_project(
-        home, tmp_path, monkeypatch, capsys):
-    """Sabotage: skip the comparison and this fails — the mismatch would go silent."""
+_TWO = [{"id": "agentledger", "name": "Agent Ledger"}, {"id": "super-arc", "name": "Super Arc"}]
+
+
+def _whoami_in(tmp_path, monkeypatch, dirname, projects):
     config.save_settings(url="http://gb.invalid", project="agentledger")
-    cwd = tmp_path / "super-arc"
+    cwd = tmp_path / dirname
     cwd.mkdir()
     monkeypatch.chdir(cwd)
-    monkeypatch.setattr("gban.cli.authenticated",
-                        lambda url: _WhoamiClient([
-                            {"id": "agentledger", "name": "Agent Ledger"},
-                            {"id": "super-arc", "name": "Super Arc"},
-                        ]))
+    monkeypatch.setattr("gban.cli.authenticated", lambda url, **kw: _WhoamiClient(projects))
+
+
+def test_whoami_in_repository_b_prints_b_from_the_directory_not_the_stored_default(
+        home, tmp_path, monkeypatch, capsys):
+    """GRPH-2687 acceptance. Stored default A (`agentledger`), standing in repository B
+    (`super-arc`): whoami prints B and says it came from the directory.
+
+    Sabotage: put the stored default ahead of the directory in `_reading_project` and this
+    fails — whoami goes back to naming the wrong repository's project."""
+    _whoami_in(tmp_path, monkeypatch, "super-arc", _TWO)
     assert main(["whoami"]) == 0
     out = capsys.readouterr().out
-    assert "WARNING" in out
-    assert "super-arc" in out
-    assert "agentledger" in out
+    assert "project super-arc (from this directory)" in out
+    assert "stored default 'agentledger' is not used" in out
+
+
+def test_whoami_json_carries_the_directory_project_and_its_source(
+        home, tmp_path, monkeypatch, capsys):
+    _whoami_in(tmp_path, monkeypatch, "super-arc", _TWO)
+    assert main(["--json", "whoami"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["project"] == "super-arc"
+    assert payload["project_source"] == "directory"
+
+
+def test_whoami_outside_any_checkout_uses_the_stored_default_and_says_so(
+        home, tmp_path, monkeypatch, capsys):
+    """The directory names nothing known — the stored default is used, labelled as such."""
+    _whoami_in(tmp_path, monkeypatch, "somewhere-else", _TWO)
+    assert main(["--json", "whoami"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["project"] == "agentledger"
+    assert payload["project_source"] == "stored"
 
 
 def test_whoami_is_silent_when_cwd_matches_configured_project(
         home, tmp_path, monkeypatch, capsys):
-    """The control: cwd and configured project agree — no warning."""
-    config.save_settings(url="http://gb.invalid", project="agentledger")
-    cwd = tmp_path / "agentledger"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-    monkeypatch.setattr("gban.cli.authenticated",
-                        lambda url: _WhoamiClient([
-                            {"id": "agentledger", "name": "Agent Ledger"},
-                        ]))
+    _whoami_in(tmp_path, monkeypatch, "agentledger", _TWO)
     assert main(["whoami"]) == 0
     out = capsys.readouterr().out
     assert "WARNING" not in out
+    assert "project agentledger (from this directory)" in out
+    assert "not used" not in out
 
 
-def test_whoami_is_silent_when_cwd_does_not_match_any_project(
+def test_whoami_warns_when_a_named_project_differs_from_the_directory(
         home, tmp_path, monkeypatch, capsys):
-    """The directory names nothing known — the check is skipped, not an error."""
-    config.save_settings(url="http://gb.invalid", project="agentledger")
-    cwd = tmp_path / "somewhere-else"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-    monkeypatch.setattr("gban.cli.authenticated",
-                        lambda url: _WhoamiClient([
-                            {"id": "agentledger", "name": "Agent Ledger"},
-                        ]))
-    assert main(["whoami"]) == 0
-    out = capsys.readouterr().out
-    assert "WARNING" not in out
-
-
-def test_whoami_json_includes_cwd_project_on_mismatch(
-        home, tmp_path, monkeypatch, capsys):
-    """The machine path carries the same signal."""
-    config.save_settings(url="http://gb.invalid", project="agentledger")
-    cwd = tmp_path / "super-arc"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-    monkeypatch.setattr("gban.cli.authenticated",
-                        lambda url: _WhoamiClient([
-                            {"id": "agentledger", "name": "Agent Ledger"},
-                            {"id": "super-arc", "name": "Super Arc"},
-                        ]))
-    assert main(["--json", "whoami"]) == 0
+    """A named project wins (it is an instruction), but standing in another project's
+    repository is still worth a line (GRPH-928)."""
+    _whoami_in(tmp_path, monkeypatch, "super-arc", _TWO)
+    assert main(["--json", "--project", "agentledger", "whoami"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["cwd_project"] == "super-arc"
     assert payload["project"] == "agentledger"
+    assert payload["project_source"] == "named"
+    assert payload["cwd_project"] == "super-arc"
 
 
 # ---- 10: --json is the machine-readable path -------------------------------------------------
