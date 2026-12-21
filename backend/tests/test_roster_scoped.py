@@ -206,6 +206,9 @@ def _payloads(client, auth, db, proj):
     # GRPH-2427 added dependency deadlocks after this snapshot, always present; the fixture
     # links nothing (test_link_dependency_deadlock.py covers its shape).
     assert fleet.pop("deadlocks") == []
+    # GRPH-2675 added the ids the offline sweep released on this call. Always present;
+    # these holders are online, so nothing is released (test_fleet_presence.py covers a release).
+    assert fleet.pop("requeued") == []
     fleet = {k: v for k, v in fleet.items() if k not in drop}
     return _norm({
         "fleet": fleet,

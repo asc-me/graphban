@@ -5602,7 +5602,8 @@ def release_refusal(db: Session, item_id: str) -> tuple[str, str]:
     if fleet_svc.sweep_offline(db, agent):
         hint = (
             f"{holder} is offline. fleet_status runs the offline sweep "
-            f"(requeue_offline_items), which releases items that agent holds"
+            f"(requeue_offline_items), which releases what that agent holds once the "
+            f"item lease has lapsed; a lease still inside its window is kept"
         )
         if bound:
             hint += ". A planner force-releases that bound seat with retire_wave"

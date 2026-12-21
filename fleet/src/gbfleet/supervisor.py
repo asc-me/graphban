@@ -486,6 +486,10 @@ class Wave:
     #: alive (GRPH-1349). One line per item, naming the pid — a lapse under a live child is
     #: an event, not silence.
     lease_lapsed_live: list[str] = field(default_factory=list)
+    #: Claims the server's offline sweep cleared while this wave ran (GRPH-2675). One line
+    #: per item, deduped. The holder may have been a live builder gone quiet, so the pass
+    #: summary counts these instead of letting them read as ordinary in_progress/next churn.
+    requeued_offline: list[str] = field(default_factory=list)
     #: `review` rows held up because a live child is running: one line per row, naming the
     #: child's item (GRPH-1349).
     review_waits: list[str] = field(default_factory=list)
@@ -2702,6 +2706,7 @@ def watch_tick(
     """
     keep_leases(wave, children, client)
     roster = _roster(client, wave.partition)
+    note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
 
     for child in children:
@@ -2984,6 +2989,25 @@ def _note_lease_moved(wave: Wave, item_id: str, agent_id: str, holder: str) -> N
         return
     where = f"held by {holder}" if holder else "no longer held by it"
     wave.lease_moved.append(f"{item_id}: not released for {agent_id}; lease {where}")
+
+
+def note_requeued_offline(wave: Wave, roster: dict | None) -> None:
+    """GRPH-2675: count the claims the server's offline sweep cleared on this roster read.
+
+    The holder may have been a live builder gone quiet, so each release is a line the pass
+    summary prints, not silence. Deduped per item: the sweep is idempotent, but several reads
+    in one pass can report the same freed row before it is claimed again. The holder and the
+    full detail are on the server's `claim_requeued_offline` event.
+    """
+    if wave is None or not isinstance(roster, dict):
+        return
+    for item_id in roster.get("requeued") or []:
+        if not item_id:
+            continue
+        if any(line.startswith(f"{item_id}:") for line in wave.requeued_offline):
+            continue
+        wave.requeued_offline.append(f"{item_id}: claim cleared by requeue_offline_items")
+        observe.emit("claim_requeued_offline", item=item_id)
 
 
 def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = None,

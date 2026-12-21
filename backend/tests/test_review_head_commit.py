@@ -167,8 +167,10 @@ def test_a_cut_from_base_does_not_become_the_head(db):
 
 
 def test_requeue_releases_an_offline_holder_even_while_it_waits(db):
-    """A holder the roster still calls present keeps the item. An offline holder
-    is released, wait or not: that is the deadline on a head CI never reports."""
+    """A holder the roster still calls present keeps the item. Presence lapsed with
+    the lease still live keeps it too (GRPH-2675). Once the lease has lapsed, an
+    offline holder is released, wait or not: that is the deadline on a head CI
+    never reports."""
     item = _hold(db, [_ci(OLD, passed=False), _pushed(NEW)], who="GRPH-A2637")
     holder = Agent(
         id="GRPH-A2637", project_id="core", number=992637, label="present",
@@ -183,6 +185,12 @@ def test_requeue_releases_an_offline_holder_even_while_it_waits(db):
     assert item.claimed_by == "GRPH-A2637"
 
     holder.last_seen_at = utcnow() - timedelta(days=1)
+    db.commit()
+    assert fleet_svc.requeue_offline_items(db, project_id="core") == []
+    db.refresh(item)
+    assert item.status == "in_progress" and item.claimed_by == "GRPH-A2637"
+
+    item.claimed_at = utcnow() - timedelta(seconds=items_svc.DEFAULT_LEASE_SECONDS + 2)
     db.commit()
     released = fleet_svc.requeue_offline_items(db, project_id="core")
     assert item.id in released
