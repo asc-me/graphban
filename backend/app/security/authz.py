@@ -264,6 +264,11 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     the key was never aimed at as one sentence so a refusal does not reveal which
     projects exist. Naming the link to someone who can already write the target
     reveals nothing new; everyone else keeps the bare sentence.
+
+    This sentence is the whole hint when the caller's key was minted with the tier
+    that lists `create_project_link`. When it was not, the MCP edge appends which
+    tier that is and that an authorised call still dispatches
+    (`tool_tiers.annotate_refusal_hint`). The sentence here stays the repair.
     """
     home = key.project_id
     target = target_project_id.strip() if isinstance(target_project_id, str) else ""
