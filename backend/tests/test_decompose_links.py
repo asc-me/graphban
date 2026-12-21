@@ -620,3 +620,57 @@ def test_introduced_links_need_a_multiword_name_and_skip_records_and_clauseless(
         order, bodies, proposed, [{"section": "Editor", "depends_on": "Blocks"}], {"Framing"})
     assert ("Editor", "Blocks") not in {(e["section"], e["depends_on"]) for e in again}
 
+
+def test_everyday_prose_does_not_introduce_a_head_noun_dependency():
+    """GRPH-2681 bounce. "The <adj> <noun> is a ..." must not make a later bare noun,
+    or the full phrase of a generic modifier, depend on the definer.
+
+    The repro: Sync says "The retry limit is a constant of five. The default value is
+    a string." Export says "limit" and Search says "default value". Neither depends on
+    Sync. "The main goal is a faster loop" does not make a later "goal" depend on it,
+    including when the heading is "Goals".
+
+    A denoting name still links on its full phrase ("retry limit"), and the head noun
+    still links when the heading carries it ("Diagram blocks" carries "diagram").
+    Sabotage: always match the head noun, or stop skipping a generic modifier — the
+    repro edges come back.
+    """
+    order = ["Sync", "Export", "Search", "Intent", "Pace", "Goals", "Finish"]
+    bodies = {
+        "Sync": "The retry limit is a constant of five. The default value is a string.",
+        "Export": "a file over the size limit is refused.",
+        "Search": "returns the default value of each field.",
+        "Intent": "The main goal is a faster loop.",
+        "Pace": "the drain meets the goal.",
+        "Goals": "The main goal is a faster loop.",
+        "Finish": "the drain meets the goal.",
+    }
+    edges = prd_svc.propose_introduced_links(order, bodies, set(order), [], set())
+    pairs = {(e["section"], e["depends_on"]) for e in edges}
+    assert ("Export", "Sync") not in pairs, edges
+    assert ("Search", "Sync") not in pairs, edges
+    assert ("Pace", "Intent") not in pairs, edges
+    assert ("Finish", "Goals") not in pairs, edges
+    assert pairs == set()
+
+    named = prd_svc.propose_introduced_links(
+        ["Sync", "Export"],
+        {
+            "Sync": "The retry limit is a constant of five.",
+            "Export": "honours the retry limit when a file is over the size limit.",
+        },
+        {"Sync", "Export"}, [], set())
+    assert {(e["section"], e["depends_on"]) for e in named} == {("Export", "Sync")}
+    assert named[0]["matched"].lower() == "retry limit"
+
+    carried = prd_svc.propose_introduced_links(
+        ["Diagram blocks", "Citations"],
+        {
+            "Diagram blocks": "A Mermaid diagram is a fenced block.",
+            "Citations": "a citation sits above the diagram.",
+        },
+        {"Diagram blocks", "Citations"}, [], set())
+    assert {(e["section"], e["depends_on"]) for e in carried} == {
+        ("Citations", "Diagram blocks")}
+    assert carried[0]["matched"].lower() == "diagram"
+

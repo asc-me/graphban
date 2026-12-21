@@ -10131,6 +10131,39 @@ _INTRODUCED_DEF = re.compile(
     r"\b(?:A|An|The)\s+((?:[A-Za-z][\w-]*\s+){1,3}[A-Za-z][\w-]*)\s+is\s+(?:a|an)\s+[A-Za-z]",
     re.IGNORECASE)
 
+#: The first word of "The <word> <noun> is a ..." when that word does not name a thing.
+#: "The default value is a string" matches a later "default value" as a full phrase, and
+#: "The main goal is a faster loop" matches a later "goal" as a head noun; neither is a
+#: dependency (GRPH-2681 bounce). A denoting modifier ("Mermaid", "sketch", "retry") is
+#: not in this set, so it still introduces a name. Closed on purpose — the heading gate
+#: is what keeps "Diagram blocks" linking a later "diagram".
+_GENERIC_MODIFIERS = frozenset({
+    "actual", "certain", "current", "default", "entire", "existing", "given", "main",
+    "mere", "normal", "old", "only", "original", "other", "plain", "real", "same",
+    "typical", "usual", "various", "whole",
+})
+
+
+def _heading_carries_noun(heading: str, noun: str) -> bool:
+    """True when `heading` uses `noun`, singular or plural.
+
+    "Diagram blocks" carries "diagram" and "block". "Sync" carries neither "limit" nor
+    "value". A one-character plural ("blocks" / "block") is the same word; "ss" is not a
+    plural ("class").
+    """
+    stem = noun.lower()
+    if len(stem) > 3 and stem.endswith("s") and not stem.endswith("ss"):
+        stem = stem[:-1]
+    if len(stem) < 3:
+        return False
+    for word in re.split(r"[^A-Za-z0-9]+", heading or ""):
+        word = word.lower()
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        if word == stem:
+            return True
+    return False
+
 
 def propose_introduced_links(
     order: list[str], bodies: dict[str, str], proposed: set[str],
@@ -10139,11 +10172,18 @@ def propose_introduced_links(
     """Edges to the section that INTRODUCES a named thing a later section acts on (GRPH-2681).
 
     A copular definition ("A Mermaid diagram is a fenced block") introduces the thing its
-    subject names. A later section whose body uses that name — the full phrase or its head
-    noun, singular or plural — builds on the definer. GRPH-P2's Diagram blocks introduces
-    the diagram block and the sketch scene; Citations, Rendering and failure states, Editing
-    as text, Visual editor, Chat editing and Approved specs each act on "a diagram", so each
-    depends on Diagram blocks instead of racing the block renderer they all build on.
+    subject names. A later section whose body uses that name — the full phrase, or its head
+    noun when the definer's heading carries that noun — builds on the definer. GRPH-P2's
+    Diagram blocks introduces the diagram block and the sketch scene; Citations, Rendering
+    and failure states, Editing as text, Visual editor, Chat editing and Approved specs each
+    act on "a diagram", and "Diagram blocks" carries "diagram", so each depends on Diagram
+    blocks instead of racing the block renderer they all build on.
+
+    The head noun is not matched on its own unless the heading carries it. "The retry limit
+    is a constant" under Sync does not make a later "limit" depend on Sync, and "The main
+    goal is a faster loop" does not make a later "goal" depend on a section whose heading
+    does not carry "goal". A generic modifier ("default", "main") is not a name at all:
+    the full phrase "default value" is the same false edge as the bare noun.
 
     Only a multi-word subject is a name: a single ordinary word ("An item is a record") is
     not (GRPH-1895), and a definition `_defined_names` already owns (a record, component or
@@ -10164,8 +10204,13 @@ def propose_introduced_links(
             subject = " ".join(match.group(1).split())
             if subject.lower() in owned:
                 continue
-            head = subject.split()[-1]
+            words = subject.split()
+            head = words[-1]
             if len(head) < 3 or head.lower() in _PRONOUNS:
+                continue
+            # "The default value is a string" is prose, not a name, including as a full
+            # phrase. A denoting modifier ("retry", "Mermaid") still introduces one.
+            if words[0].lower() in _GENERIC_MODIFIERS:
                 continue
             if subject.lower() not in {n.lower() for n in names}:
                 names.append(subject)
@@ -10185,8 +10230,12 @@ def propose_introduced_links(
                 continue
             for subject in introduced.get(target, []):
                 head = subject.split()[-1]
-                found = (_name_pattern(subject).search(text)
-                         or _name_pattern(head).search(text))
+                # The full phrase is the name. The bare head ("diagram" from "Mermaid
+                # diagram") counts only when the heading already uses it, so "limit"
+                # from "retry limit" under Sync is not a dependency.
+                found = _name_pattern(subject).search(text)
+                if not found and _heading_carries_noun(target, head):
+                    found = _name_pattern(head).search(text)
                 if found:
                     seen.add((dep, target))
                     edge = {"section": dep, "depends_on": target,
