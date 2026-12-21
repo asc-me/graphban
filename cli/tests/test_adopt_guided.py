@@ -44,6 +44,8 @@ def guided(fresh, monkeypatch, capsys):
 
     monkeypatch.setattr("builtins.input", fake_input)
     monkeypatch.setattr(server_mod, "installed_url", lambda: "")
+    # No port here is held unless a test says so: this computer's own ports are not the test's.
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: True)
 
     def install(opts, say=lambda t: None, hand_off=True):
         state["installs"].append({"hand_off": hand_off})
@@ -250,3 +252,115 @@ def test_the_install_summary_from_adopt_names_no_next_step():
     res = server_mod.Result(web_url=URL, version="v1", root="/x", bind="127.0.0.1")
     assert "next:" in server_mod.summary(res, server_mod.Options())
     assert "next:" not in server_mod.summary(res, server_mod.Options(), next_step=False)
+
+
+# ---- a default port is taken (GRPH-2693) -------------------------------------------------------
+
+
+def _adopt_flags() -> set[str]:
+    """Every flag `gban adopt` accepts: the top-level ones and the adopt subcommand's."""
+    import argparse
+    parser = cli_mod._parser()
+    flags = {s for a in parser._actions for s in a.option_strings}
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            flags |= {s for a in action.choices["adopt"]._actions for s in a.option_strings}
+    return flags
+
+
+@pytest.fixture()
+def held(guided, monkeypatch):
+    """`guided`, where Docker's agentledger-web-1 holds 8080 (and 8090 is taken too), and the
+    fake install runs the real port check on the ports it was handed."""
+    monkeypatch.delenv(server_mod.ROOT_ENV, raising=False)
+    state = guided["state"]
+    busy = {8080, 8090}
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port not in busy)
+    monkeypatch.setattr(server_mod, "_own_ports", lambda: set())
+    monkeypatch.setattr(server_mod, "_holder", lambda port: (
+        "Docker container agentledger-web-1 (compose project agentledger)"))
+    state["opts"] = []
+
+    def install(opts, say=lambda t: None, hand_off=True):
+        state["installs"].append({"hand_off": hand_off})
+        state["opts"].append((opts.web_port, opts.api_port, opts.https_port))
+        server_mod.check_ports(opts.web_port, opts.api_port, opts.lan, opts.https_port)
+        return server_mod.Result(code=0, web_url=URL,
+                                 version="v1", root="/x", bind="127.0.0.1")
+
+    monkeypatch.setattr(server_mod, "install", install)
+    return guided
+
+
+def test_a_taken_web_port_is_offered_the_next_free_one_and_the_install_uses_it(held, capsys):
+    state = held["state"]
+    state["answers"] = ["y", "", "n"]  # install, take the port offer ([Y/n]: empty is yes), apply
+
+    _gban("adopt")
+
+    assert state["asked"][:2] == [
+        "gban: Install a Graphban server on this computer now? [y/N]",
+        "gban: Port 8080 is held by Docker container agentledger-web-1 (compose project "
+        "agentledger). Use 8100 instead for the web port? [Y/n]"]
+    assert state["opts"] == [(8100, server_mod.DEFAULT_API_PORT, server_mod.DEFAULT_HTTPS_PORT)]
+
+
+def test_yes_takes_the_offered_ports_without_a_prompt(held, capsys, monkeypatch):
+    state = held["state"]
+    monkeypatch.setattr(cli_mod, "_terminal", lambda: False)
+
+    _gban("adopt", "--yes")
+
+    err = capsys.readouterr().err
+    assert "Use 8100 instead for the web port? [Y/n] yes (--yes)" in err
+    assert state["asked"] == []
+    assert state["opts"] == [(8100, server_mod.DEFAULT_API_PORT, server_mod.DEFAULT_HTTPS_PORT)]
+
+
+def _flags_in(text: str) -> set[str]:
+    return set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", text))
+
+
+def _adopt_part(err: str) -> str:
+    """What the adopt printed, less the commands it names for another subcommand to run."""
+    return re.sub(r"`gban server install[^`]*`", "", err)
+
+
+def test_a_declined_offer_names_the_server_install_flags_and_adopt_again(held, capsys):
+    repo, server, state = held["repo"], held["server"], held["state"]
+    state["answers"] = ["y", "n"]
+
+    assert _gban("adopt") != 0
+
+    err = capsys.readouterr().err
+    assert "`gban server install --web-port <port> --api-port <port> --https-port <port>`" in err
+    assert "then `gban adopt` again" in err
+    assert "pass --web-port" not in err
+    assert _flags_in(_adopt_part(err)) <= _adopt_flags()
+    assert state["installs"] == [] and server.writes == [] and adopt.manifests(repo) == []
+
+
+def test_a_port_refused_inside_the_install_names_no_flag_adopt_lacks(held, capsys, monkeypatch):
+    """A re-run whose env file already names a taken port: the install's own check refuses,
+    and the adopt says it in adopt's words."""
+    monkeypatch.setattr(server_mod, "will_read_ports_from_env", lambda: True)
+    held["state"]["answers"] = ["y"]
+
+    assert _gban("adopt") != 0
+
+    err = capsys.readouterr().err
+    assert "8080" in err and "agentledger-web-1" in err
+    assert "`gban server install --web-port" in err and "`gban adopt` again" in err
+    assert "pass --web-port" not in err
+    assert _flags_in(_adopt_part(err)) <= _adopt_flags()
+
+
+def test_no_free_port_near_a_taken_one_refuses_in_adopts_words(held, capsys, monkeypatch):
+    monkeypatch.setattr(server_mod, "free_port", lambda port, lan, avoid=frozenset(): None)
+    held["state"]["answers"] = ["y"]
+
+    assert _gban("adopt") != 0
+
+    err = capsys.readouterr().err
+    assert "No free port was found" in err and "`gban server install --web-port" in err
+    assert _flags_in(_adopt_part(err)) <= _adopt_flags()

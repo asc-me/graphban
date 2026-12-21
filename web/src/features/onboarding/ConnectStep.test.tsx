@@ -93,6 +93,7 @@ describe("ConnectStep gban route (GRPH-1449)", () => {
     expect(step).toHaveTextContent("No password prompt?");
     expect(screen.getByText("cd ~/code/widgets && gban adopt")).toBeInTheDocument();
     expect(screen.getByText("gban adopt --apply")).toBeInTheDocument();
+    expect(screen.getByText("cd ~/code && gban adopt --all")).toBeInTheDocument();
     expect(screen.getByText("gban adopt --undo")).toBeInTheDocument();
     expect(screen.queryByText(/gban setup/)).not.toBeInTheDocument();
     expect(screen.getByText(/what's in my backlog\?/)).toBeInTheDocument();
