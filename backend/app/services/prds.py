@@ -6914,6 +6914,28 @@ def _names_home_of(text: str, path: str, word: str) -> bool:
     return any(_word_in(s, text) for s in segments - _GENERIC_DIRS - {word})
 
 
+def _word_tied_to_home(text: str, path: str, word: str) -> bool:
+    """Whether `text` names `path`'s home directory beside the backticked `word` (GRPH-2671).
+
+    "The services `heartbeat`" ties the word to the file that defines it. A home named
+    elsewhere in the section — "The `gbfleet` entry" beside "the `graphban` entry" — names
+    another thing, and a plain word stays English before it is a name (GRPH-2028).
+    """
+    homes = {s.lower() for s in _dir_of(path).split("/") if s} - _GENERIC_DIRS - {word}
+    for home in homes:
+        forms = [home]
+        if home.endswith("s") and len(home) > 3:
+            forms.append(home[:-1])
+        elif len(home) >= 4:
+            forms.append(home + "s")
+        said = "|".join(re.escape(f) for f in forms)
+        if re.search(rf"\b(?:{said})\s+`{re.escape(word)}`", text, re.IGNORECASE) \
+                or re.search(rf"`{re.escape(word)}`\s+(?:(?:in|of|from|inside|under|within)\s+)?"
+                             rf"(?:the\s+|a\s+|an\s+)?(?:{said})\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def _module_file(stems: dict[str, list[str]], module: str) -> str:
     """The file a `module.name` reference means: `<services>/<module>.py` first (GRPH-1980).
 
@@ -7150,7 +7172,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
     before it is a name: it places only a symbol, or a single file of that name whose
     directory or package the section also names (GRPH-2028), never a
     file reached through a test or consumer that happens to use the word, and never one
-    of two same-named files in different trees (`heartbeat`).
+    of two same-named files in different trees (`heartbeat`). A name the producer's
+    `owns` edges list places the file itself, never a `file::name` end, and a plain word
+    among them places only when the section names its home beside the word (GRPH-2671).
     """
     symbols: dict[str, list[str]] = {}
     members: dict[str, list[str]] = {}
@@ -7200,14 +7224,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
         A plain word is English before it is a name (GRPH-2028): "an item whose `status`
         is review" asks for no change to any of the files that define a `status`, and "the
         agent's `heartbeat`" none to the one file that defines `heartbeat`. It places a
-        file only when one source file defines it and the section also names that file's
-        home. `resolve_project` is not a word, so its definer is where the work goes.
+        file only when one source file defines it and the section names that file's home
+        BESIDE the word (GRPH-2671): "The services `heartbeat`" ties it, while a home named
+        elsewhere — "The `gbfleet` entry" beside "the `graphban` entry" — names another
+        thing. `resolve_project` is not a word, so its definer is where the work goes.
         """
         files = defined.get(low, [])
         if not plain:
             return files
         source = [p for p in files if not _definition_rank(p)]
-        if len(source) == 1 and _names_home_of(text, source[0], low):
+        if len(source) == 1 and _word_tied_to_home(text, source[0], low):
             return source
         return []
 
@@ -7341,10 +7367,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if tier == 1 and "." in token and _passing_mention(text, token):
                 # GRPH-2105: a file name in a noun phrase says which thing, not a change.
                 continue
-            why = {
-                0: f"the section names `{token}`, a symbol this file defines",
-                1: f"the section names `{token}`, which is this file",
-            }[tier]
+            if tier == 0 and best(hits) not in symbols.get(low, []):
+                # GRPH-2671. The producer's `owns` edges list every public name, not a
+                # symbol an agent described: the placement is the FILE, and its evidence
+                # must not read as the symbol-node tier that proposes `file::name`.
+                why = f"the section names `{token}`, a name in this file's symbol list"
+            else:
+                why = {
+                    0: f"the section names `{token}`, a symbol this file defines",
+                    1: f"the section names `{token}`, which is this file",
+                }[tier]
             out.append((tier, best(hits), why, False))
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
@@ -8368,6 +8400,8 @@ def absent_named_paths(db: Session, prd: Prd, section: str, body: str) -> list[s
 # The resolver still returns the FILE (its tests pin that). The proposal is where the
 # touchpoint becomes `file::name`, and only when the section did not also name the file
 # (a named file is the whole file, and the symbol beside it changes nothing). GRPH-2609.
+# Only a symbol NODE's placement reads this way: a name the producer's `owns` edges list
+# places the file, evidence and all — a touchpoint is a file or glob (GRPH-2671).
 _SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file defines")
 
 
@@ -8455,6 +8489,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         if not _shadowed_directory(path, text, matched):
             add(path, evidence, create=path in outright_creates, outright=path in outright)
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
+    command_creates: set[str] = set()
+    surface_paths: set[str] = set()
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers):
         target = path
@@ -8469,6 +8505,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                     add(symbol, evidence, create)
                     continue
                 target = symbol
+        if _order == 4:
+            command_creates.add(target)
+        if _order == 5:
+            surface_paths.add(target)
         add(target, evidence, create)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
@@ -8478,9 +8518,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # a file the graph already has is not.
     cited_surfaces = cited_open_surfaces(
         db, f"{getattr(prd, 'body', '') or ''}\n{raw}")
+    view_paths: set[str] = set()
     for path, evidence, create in _view_homes(nodes, raw):
         if create and _cited_view_create(path, cited_surfaces):
             continue
+        view_paths.add(path)
         add(path, evidence, create)
     for path, evidence, create in _mcp_home(nodes, raw):
         add(path, evidence, create)
@@ -8510,10 +8552,26 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                        "kept because the section also names the path"))
     paths = list(found)
     kept = [entry for path, entry in found.items() if not _shadowed_directory(path, text, paths)]
-    # A path the section names outright is never truncated: they come first, and `_TP_MAX`
-    # bounds only what the graph inferred (GRPH-2024).
-    said = sum(1 for entry in kept if entry["path"] in outright)
-    return kept[:max(_TP_MAX, said)]
+    # A path the section names outright is never truncated, and neither is the command it
+    # says to create or a surface/view it describes: `_TP_MAX` bounds only the weakly
+    # inferred, so symbol placements arriving cannot push the section's own command create
+    # or view home past the cut (GRPH-2024, GRPH-2671). Record-home creates stay in the
+    # weak budget: they are many per section, and exempting them crowded out the named
+    # file whose `records` note carries a dependency (P104's S4 on S1). Strong entries keep
+    # their order and their slot wherever they sit; the budget fills the rest.
+    def strong(entry: dict) -> bool:
+        return (entry["path"] in outright or entry["path"] in command_creates
+                or entry["path"] in surface_paths or entry["path"] in view_paths)
+
+    budget = max(_TP_MAX - sum(1 for entry in kept if strong(entry)), 0)
+    out: list[dict] = []
+    for entry in kept:
+        if strong(entry):
+            out.append(entry)
+        elif budget:
+            out.append(entry)
+            budget -= 1
+    return out
 
 
 # GRPH-1691. One section became one item, including sections that are more than
