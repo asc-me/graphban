@@ -600,13 +600,19 @@ def release_grill_hold(db: Session, *, project: str, doc_id: str,
     return _hold_answer(data, want=False)
 
 
-def allocate_spec_id(db: Session, *, project: str, kind: str,
+def allocate_spec_id(db: Session, *, project: str, kind: str, floor: int | None = None,
                      transport: httpx.BaseTransport | None = None) -> SpecResult:
-    """``POST /api/sync/specs/ids {kind}`` → ``{doc_id}`` (contract section 9)."""
+    """``POST /api/sync/specs/ids {kind[, floor]}`` → ``{doc_id}`` (contract section 9).
+    ``floor`` is the highest number the box already holds of this kind; a current console
+    answers above it (GBC-630, graphban-control docs/contract.md "Shared specs"). Omitted
+    sends no floor, which is what consoles before GBC-630 understand."""
     if kind not in SPEC_KINDS:
         raise ValueError(f"kind must be one of {', '.join(SPEC_KINDS)}")
+    body: dict = {"kind": kind}
+    if floor is not None:
+        body["floor"] = floor
     result, data = _spec_call(db, "POST", "/api/sync/specs/ids", project=project,
-                              json_body={"kind": kind}, transport=transport)
+                              json_body=body, transport=transport)
     if result is not None:
         return result
     answered = data.get("doc_id")

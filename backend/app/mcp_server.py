@@ -6003,11 +6003,19 @@ def _success(id_: Any, result: Any, modern: bool = False) -> dict:
 
 def _tool_error(id_: Any, code: str, message: str, hint: str | None = None,
                 modern: bool = False, *, rule_id: str | None = None,
-                refusal: bool = False) -> dict:
+                refusal: bool = False, key: ApiKey | None = None) -> dict:
     """A tool-level failure. Reported via isError so the agent sees it, with a stable
     machine-readable `code` in structuredContent to branch on and an optional `hint`
     naming the corrective action (AL-47). An isError payload is still a Result, so it
     carries the modern stamps exactly like a successful one would."""
+    # GRPH-2683. The hint is the repair. When it names a tool this key was not
+    # minted to list, say which tier and that the call still dispatches. A key
+    # that holds the tier is handed the hint unchanged. Done here, once, so a
+    # handler that builds a hint cannot forget it and a handler that does not
+    # name a tiered tool pays nothing.
+    if hint and key is not None:
+        granted = list(key.tool_tiers or ()) + settings.default_tool_tier_list
+        hint = tool_tiers.annotate_refusal_hint(hint, granted)
     err: dict[str, Any] = {"code": code, "message": message}
     if hint:
         err["hint"] = hint
@@ -6141,7 +6149,7 @@ async def mcp_endpoint(
         def _fail(code: str, message: str, hint: str | None = None) -> dict:
             _record_call(db, key, name, args, None, scope, _session_id,
                          ok=False, error_code=code, started=_started)
-            return _tool_error(id_, code, message, hint, modern=modern)
+            return _tool_error(id_, code, message, hint, modern=modern, key=key)
 
         def _refused(e: errors.Refused) -> dict:
             # A typed policy refusal (GRPH-1158). Recorded once, here, with the TOOL name —
@@ -6163,7 +6171,7 @@ async def mcp_endpoint(
             _record_call(db, key, name, args, None, scope, _session_id,
                          ok=False, error_code=e.mcp_code, started=_started)
             return _tool_error(id_, e.mcp_code, str(e.detail), e.hint, modern=modern,
-                               rule_id=e.rule_id, refusal=True)
+                               rule_id=e.rule_id, refusal=True, key=key)
 
         try:
             # Validate arguments against the declared schema before dispatch, so a
@@ -6187,7 +6195,8 @@ async def mcp_endpoint(
                     return _rpc_result(id_, out)
                 err = cloud.get("error") or {}
                 return _tool_error(id_, "internal", err.get("message", "cloud proxy error"),
-                                   hint="safe to retry once; if it persists, report it", modern=modern)
+                                   hint="safe to retry once; if it persists, report it",
+                                   modern=modern, key=key)
             # Run tool dispatch (sync DB + any outbound IO like report_graphban_issue) off
             # the event loop, so a slow/hanging tool never blocks the async server — and a
             # same-host upstream loop-back can still be served concurrently.
