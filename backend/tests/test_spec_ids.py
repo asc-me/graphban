@@ -441,6 +441,107 @@ def test_a_pull_without_the_old_id_says_the_console_holds_nothing(
     assert db.get(RemoteSpec, (project["id"], old_id)) is None
 
 
+def _mcp(client, key, tool, args):
+    return client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": tool, "arguments": args}},
+        headers={"X-API-Key": key},
+    ).json()["result"]
+
+
+def _ok(result):
+    assert result.get("isError") is not True, result
+    return result["structuredContent"]
+
+
+def test_a_console_allocated_prd_2_is_found_by_every_prd_tool(
+        client, auth, db, monkeypatch):
+    """GRPH-2674. The console's second id is the stored id ``PRD-2``, which the seeded
+    core PRD already holds. A bare fetch refuses that guess. The display id and the
+    stored id, asked through a key scoped to this project, both name this PRD.
+    """
+    fake = _fake(monkeypatch)
+    _link(db)
+    project = _project(client, auth, "Console Grill")
+    _map(db, fake, project["id"], "cp_grill")
+    _silence(client, auth, db, fake, {project["id"]})
+
+    _create(client, auth, db, project["id"], "First allocation")
+    second = _create(client, auth, db, project["id"], "Console memory")
+    assert second.id == "PRD-2"
+    display = second.key
+    assert display != "PRD-2"
+    db.expire_all()
+    # Seeded core PRD-2 and this row. A bare get is not a choice between them.
+    assert db.get(Prd, "PRD-2") is None
+    held = db.get(Prd, (project["id"], "PRD-2"))
+    assert held.title == "Console memory" and held.key == display
+
+    scoped = client.post(
+        "/api/api-keys", headers=auth,
+        json={"name": "console-grill", "project_id": project["id"]},
+    ).json()["plaintext"]
+    # A key that can see both projects must still refuse the bare id.
+    open_key = client.post(
+        "/api/api-keys", headers=auth, json={"name": "sees-both"},
+    ).json()["plaintext"]
+    missed = _mcp(client, open_key, "get_prd", {"prd_id": "PRD-2"})
+    assert missed["structuredContent"]["error"]["code"] == "not_found"
+
+    title = "Console memory"
+    for asked in (display, "PRD-2"):
+        got = _ok(_mcp(client, scoped, "get_prd", {"prd_id": asked}))
+        assert got["id"] == display and got["project_id"] == project["id"]
+        assert got["title"] == title
+        assert got["title"] != "Memory & Semantic Recall"
+
+        title = f"Renamed via {asked}"
+        updated = _ok(_mcp(client, scoped, "update_prd", {"prd_id": asked, "title": title}))
+        assert updated["id"] == display and updated["title"] == title
+
+        grilled = _ok(_mcp(client, scoped, "grill_prd", {"prd_id": asked}))
+        assert grilled["prd_id"] == display and "?" in grilled["questions"]
+
+        answered = _ok(_mcp(client, scoped, "answer_grill", {
+            "prd_id": asked,
+            "answer": f"The author said the scope stays on this box for {asked}.",
+        }))
+        assert answered["prd_id"] == display
+
+        covered = _ok(_mcp(client, scoped, "prd_coverage", {"prd_id": asked}))
+        assert covered["prd_id"] == display and covered["title"] == title
+
+        acceptance = _ok(_mcp(client, scoped, "prd_acceptance", {
+            "prd_id": asked, "view": "completeness"}))
+        assert acceptance["prd_id"] == display and acceptance["view"] == "completeness"
+
+        decomposed = _ok(_mcp(client, scoped, "decompose_prd", {
+            "prd_id": asked, "create": False}))
+        assert decomposed.get("pending") is not True, decomposed
+        assert decomposed["prd_id"] == display
+        assert "prd not found" not in json.dumps(decomposed)
+
+        rebasing = _mcp(client, scoped, "request_rebaseline", {
+            "prd_id": asked, "reason_type": "learning",
+            "reason": "the console id is the stored id",
+        })
+        refusal = rebasing["structuredContent"]["error"]
+        assert refusal["code"] == "validation"
+        assert "baseline" in refusal["message"]
+        assert "prd not found" not in refusal["message"]
+
+    # Last: a draft with no baseline is refused, and that refusal is the proof it was found.
+    for asked in (display, "PRD-2"):
+        closed = _mcp(client, scoped, "close_prd", {"prd_id": asked, "dispositions": []})
+        err = (closed.get("structuredContent") or {}).get("error") or {}
+        if closed.get("isError"):
+            assert err.get("code") != "not_found", closed
+            assert "prd not found" not in (err.get("message") or ""), closed
+        else:
+            assert closed["structuredContent"].get("mode")
+
+
 def _seed_prds(db, project_id, numbers):
     """PRDs the box held before the console counter existed, with gaps like a real box."""
     for n in numbers:
