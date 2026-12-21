@@ -42,7 +42,7 @@
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "@vitejs/plugin-react": "^4.3.4",
-    "jsdom": "^25.0.1",
+    "jsdom": "^27.4.0",
     "knip": "6.47.0",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",
