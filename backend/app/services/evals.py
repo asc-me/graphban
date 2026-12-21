@@ -396,8 +396,10 @@ def _run_grill_prd(db: Session, case: dict) -> tuple[list[dict], str]:
         }, sort_keys=True)
         return _grill_outputs(text, done), project_id
 
-    questions, _retried = prd_svc.grill_questions(db, prd.id)
-    done = prd_svc.completion(db, prd.id)
+    # The runner already holds the project. A bare stored id shared with the
+    # seeded core PRD-2 is not a guess, and grill_questions refuses it (GRPH-2678).
+    questions, _retried = prd_svc.grill_questions(db, prd.id, project_id=project_id)
+    done = prd_svc.completion(db, prd.id, project_id=project_id)
     return _grill_outputs(questions, done), project_id
 
 

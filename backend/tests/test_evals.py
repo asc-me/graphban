@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import select
 
 from app.cli import build_parser
-from app.models import Prd
+from app.models import Prd, Project
 from app.services import evals as evals_svc
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
@@ -408,16 +408,81 @@ def test_deferred_stays_deferred_through_classify(db):
 def test_the_questions_runner_invokes_grill_questions(db, monkeypatch):
     """The eval has to call the function `grill_prd` calls. Patching the old
     body-only command stays green while the shipped path moves (GRPH-1123)."""
-    called = {"n": 0}
+    called = {"n": 0, "project_id": None}
     real = evals_svc.prd_svc.grill_questions
 
-    def wrapped(db, prd_id):
+    def wrapped(db, prd_id, **kwargs):
         called["n"] += 1
-        return real(db, prd_id)
+        called["project_id"] = kwargs.get("project_id")
+        return real(db, prd_id, **kwargs)
 
     monkeypatch.setattr(evals_svc.prd_svc, "grill_questions", wrapped)
     evals_svc.run_case(db, _grill("asks-dimensions"))
     assert called["n"] == 1
+    assert called["project_id"] == "core"
+
+
+def test_questions_eval_asks_a_shared_console_prd_2(db, monkeypatch):
+    """GRPH-2678. Seeded core already holds stored id PRD-2. The questions eval
+    against another project's PRD-2 asks questions, and passes that project into
+    grill_questions, instead of raising prd not found.
+
+    create_prd on an unlinked box mints the project's rendered key, so it cannot
+    produce the console's stored id. The row is the one the console allocated;
+    the runner is handed that row and must still scope the lookup.
+    """
+    core = db.get(Prd, ("core", "PRD-2"))
+    assert core is not None and core.title == "Memory & Semantic Recall"
+    project_id = "console-box"
+    db.add(Project(id=project_id, name="Console Box", tag="CBX"))
+    db.add(Prd(
+        id="PRD-2", number=2, project_id=project_id, title="Console memory",
+        status="draft", version="v0.1",
+        body=(
+            "# Console memory\n\n## Problem\n\n"
+            "This box stores the console's second id beside the seeded core PRD.\n"
+        ),
+        linked=[],
+    ))
+    db.commit()
+    # Two rows share the stored id. A bare get is not a choice between them.
+    assert db.get(Prd, "PRD-2") is None
+
+    seen = {}
+    real = evals_svc.prd_svc.grill_questions
+
+    def wrapped(session, prd_id, **kwargs):
+        seen["prd_id"] = prd_id
+        seen["project_id"] = kwargs.get("project_id")
+        return real(session, prd_id, **kwargs)
+
+    monkeypatch.setattr(evals_svc.prd_svc, "grill_questions", wrapped)
+
+    def held(session, **kwargs):
+        assert kwargs.get("project_id") == project_id
+        row = session.get(Prd, (project_id, "PRD-2"))
+        assert row is not None
+        return row
+
+    monkeypatch.setattr(evals_svc.prd_svc, "create_prd", held)
+
+    result = evals_svc.run_case(db, {
+        "id": "shared-console-prd-2",
+        "surface": "grill_prd",
+        "action": "questions",
+        "input": {"project_id": project_id, "title": "ignored", "body": "ignored"},
+        "expect": {
+            "min_shards": 4,
+            "must_contain": ["out of scope"],
+            "grill_complete": False,
+            "grill_answers": 0,
+        },
+    })
+    assert result["mechanical"]["passed"], result["mechanical"]
+    assert result["outputs"]
+    assert "prd not found" not in " ".join(result["outputs"]).lower()
+    assert seen["prd_id"] == "PRD-2"
+    assert seen["project_id"] == project_id
 
 
 def test_the_classify_runner_invokes_classify_grill(db, monkeypatch):
@@ -435,7 +500,7 @@ def test_the_classify_runner_invokes_classify_grill(db, monkeypatch):
 
 def test_a_silent_questions_runner_fails_min_shards(db, monkeypatch):
     monkeypatch.setattr(
-        evals_svc.prd_svc, "grill_questions", lambda db, prd_id: ("", False))
+        evals_svc.prd_svc, "grill_questions", lambda db, prd_id, **kwargs: ("", False))
     result = evals_svc.run_case(db, _grill("asks-dimensions"))
     assert result["outcome"] == "fail"
     assert result["mechanical"]["passed"] is False
