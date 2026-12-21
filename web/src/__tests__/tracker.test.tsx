@@ -299,7 +299,8 @@ describe("TrackerView", () => {
     expect(screen.getByRole("heading", { name: /Close as duplicate/ })).toBeInTheDocument();
     const submit = screen.getByRole("button", { name: /^Close as duplicate$/ });
     expect(submit).toBeDisabled();
-    await user.type(screen.getByPlaceholderText(/the finished item/), "AL-02");
+    // Enter picks a suggestion while the list is open, so the submit is a click.
+    await user.type(screen.getByRole("combobox", { name: "Duplicate of" }), "AL-02");
     await user.click(submit);
     await waitFor(() =>
       expect(api.resolveItem).toHaveBeenCalledWith("AL-01", {
@@ -319,7 +320,7 @@ describe("TrackerView", () => {
     await user.click(await screen.findByRole("menuitem", { name: /Set Done/ }));
     await screen.findByRole("heading", { name: /Close as merged/ });
     await user.click(screen.getByRole("radio", { name: "Superseded" }));
-    await user.type(screen.getByPlaceholderText(/item or PRD id/), "AL-02");
+    await user.type(screen.getByRole("combobox", { name: "Superseded by" }), "AL-02");
     const submit = screen.getByRole("button", { name: /^Close as superseded$/ });
     expect(submit).toBeDisabled();
     await user.type(screen.getByPlaceholderText(/what replaced it/), "narrower item");

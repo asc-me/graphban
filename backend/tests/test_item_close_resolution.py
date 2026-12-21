@@ -90,6 +90,58 @@ def test_each_bad_pointer_has_its_own_reason(db):
     assert _refused(db, dup, kind="wontfix", of=dup.key) == "bad_kind"
 
 
+def test_a_bare_number_resolves_to_this_projects_item(db):
+    """2596 means this project's item 2596, for duplicate and superseded.
+
+    Sabotage: drop the bare-number lookup in resolve_item and this fails — only the
+    full key would close, which is the refusal the owner hit typing 2596.
+    """
+    fix = _done(db, "the replacement")
+    dup = _item(db, "same work, filed as the number")
+    out = items_svc.resolve_item(db, dup.id, kind="duplicate", of=str(fix.number), actor="owner")
+    assert out.status == "done"
+    assert out.resolution["of"] == fix.key
+
+    old = _item(db, "the old approach")
+    out = items_svc.resolve_item(db, old.id, kind="superseded", of=str(fix.number),
+                                 reason="replaced by that item", actor="owner")
+    assert out.resolution["of"] == fix.key
+
+
+def test_a_bare_prd_number_resolves_for_superseded(db):
+    """P<n> means this project's PRD, and only on a superseded close."""
+    prd = prd_svc.create_prd(db, project_id="core", title="Successor", body="## A\n\nx\n")
+    old = _item(db, "folded into a PRD")
+    out = items_svc.resolve_item(db, old.id, kind="superseded", of=f"P{prd.number}",
+                                 reason="now a PRD", actor="owner")
+    assert out.resolution["of"] == prd.key
+
+    again = _item(db, "same fold, lowercase")
+    out = items_svc.resolve_item(db, again.id, kind="superseded", of=f"p{prd.number}",
+                                 reason="now a PRD", actor="owner")
+    assert out.resolution["of"] == prd.key
+
+    dup = _item(db, "a duplicate is not a PRD")
+    assert _refused(db, dup, kind="duplicate", of=f"P{prd.number}") == "target_missing"
+
+
+def test_a_bare_number_that_matches_no_item_is_target_missing(db):
+    """A number this project does not hold is target_missing, including one that another
+    project does hold. Matching any row with that number would point the close elsewhere."""
+    from app.models import Project
+
+    db.add(Project(id="other-proj", name="Other", tag="OTH"))
+    db.commit()
+    other = _done(db, "elsewhere", project_id="other-proj")
+    other.number = 888_888
+    db.commit()
+    dup = _item(db)
+    assert _refused(db, dup, kind="duplicate", of="99999") == "target_missing"
+    assert _refused(db, dup, kind="duplicate", of="888888") == "target_missing"
+    assert _refused(db, dup, kind="superseded", of="99999", reason="no such item") == "target_missing"
+    assert _refused(db, dup, kind="superseded", of="P99999", reason="no such PRD") == "target_missing"
+
+
 def test_superseded_needs_a_reason_and_may_point_at_open_work_or_a_prd(db):
     newer = _item(db, "the replacement", status="next")
     old = _item(db, "the old approach")
