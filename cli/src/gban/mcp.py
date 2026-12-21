@@ -141,7 +141,8 @@ def serve_fleet(url: str, here: Path, extra: list[str]) -> int:
 
 
 def cmd_mcp(args) -> int:
-    url = config.resolve(getattr(args, "server", None), config.URL_ENV, "url")
+    url = config.resolve(getattr(args, "mcp_server", None) or getattr(args, "server", None),
+                         config.URL_ENV, "url")
     if getattr(args, "fleet", False):
         return serve_fleet(url, Path.cwd(), list(getattr(args, "rest", []) or []))
     return serve(url, Path.cwd())

@@ -92,3 +92,48 @@ def test_a_stored_default_is_never_a_fallback(tmp_path, seen):
     other = _repo(tmp_path / "gamma", "https://example.invalid/o/gamma.git")
     _serve(other)
     assert seen == []
+
+
+@pytest.mark.parametrize("name", ["graphban", "gbfleet"])
+def test_the_written_entry_args_parse_and_reach_cmd_mcp(monkeypatch, name):
+    """The bounce: setup wrote `gban mcp --server URL`, which the parser refused (exit 2), so
+    every Grok/Codex entry died on start. Feed the args setup writes through `cli.main`.
+
+    Sabotage: drop `--server` from the mcp subparser; argparse exits 2 here."""
+    from gban import cli, setup as setup_mod
+
+    spec = setup_mod.directory_entries("http://gb.invalid")[name]
+    assert spec["command"] == "gban"
+    got = {}
+    monkeypatch.setattr(mcp_mod, "serve", lambda url, here: got.update(url=url, fleet=False) or 0)
+    monkeypatch.setattr(mcp_mod, "serve_fleet",
+                        lambda url, here, extra: got.update(url=url, fleet=True) or 0)
+    monkeypatch.setattr(cli, "_poll", lambda args: None)
+    monkeypatch.setitem(cli.COMMANDS, "mcp", mcp_mod.cmd_mcp)
+
+    assert cli.main(list(spec["args"])) == 0
+    assert got == {"url": "http://gb.invalid", "fleet": name == "gbfleet"}
+
+
+def test_the_top_level_server_flag_still_reaches_cmd_mcp(monkeypatch):
+    from gban import cli
+
+    got = {}
+    monkeypatch.setattr(mcp_mod, "serve", lambda url, here: got.update(url=url) or 0)
+    monkeypatch.setattr(cli, "_poll", lambda args: None)
+    assert cli.main(["--server", "http://top.invalid", "mcp"]) == 0
+    assert got == {"url": "http://top.invalid"}
+
+
+def test_a_harness_started_gban_mcp_does_not_poll_the_playbook_pack(monkeypatch):
+    """Grok/Codex start `gban mcp` in every repository they open; the hourly poll there wrote
+    the pack into the checkout. Sabotage: drop "mcp" from `_poll`'s skip list."""
+    from gban import cli, playbooks
+
+    polled = []
+    monkeypatch.setattr(playbooks, "poll", lambda *a, **k: polled.append(a) or {"note": ""})
+    monkeypatch.setattr(mcp_mod, "serve", lambda url, here: 0)
+    # Both spellings: the top-level --server is the one `_poll` reads.
+    assert cli.main(["--server", "http://gb.invalid", "mcp"]) == 0
+    assert cli.main(["mcp", "--server", "http://gb.invalid"]) == 0
+    assert polled == []
