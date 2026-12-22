@@ -104,6 +104,10 @@ def test_headless_approval_follows_the_build_number_not_the_public_version():
     assert needs_headless_approval(fit_version(late))
     assert not needs_headless_approval("grok 1.0.115 (d45bc0d81417) [stable]")
     assert not needs_headless_approval("")
+    # GNU true --version. The first dotted run is 9.4, which is not a grok build.
+    # Sabotage: drop the is_grok_banner guard in needs_headless_approval.
+    assert not needs_headless_approval("true (GNU coreutils) 9.4")
+    assert not needs_headless_approval("coreutils 9.4")
 
 
 def test_the_probe_argv_carries_allow_for_2_x_and_not_for_1_x(tmp_path: Path):
@@ -187,7 +191,9 @@ def test_the_probe_runs_the_approval_argv_and_reads_the_refusal(tmp_path: Path, 
     outcome = probe_grok_mcp_call(Path("/usr/bin/true"), UNIFIED, timeout=10)
     assert outcome.permission == REFUSAL
     assert outcome.called is False
-    assert seen["argv"][0] == "/usr/bin/true"
+    # Path, not the POSIX spelling. On Windows str(Path("/usr/bin/true")) is
+    # `\usr\bin\true`, and a string compare against "/usr/bin/true" fails there.
+    assert Path(seen["argv"][0]) == Path("/usr/bin/true")
     assert "MCPTool(graphban__*)" in seen["argv"]
     assert "--always-approve" not in seen["argv"]
     assert "--permission-mode" not in seen["argv"]

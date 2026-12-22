@@ -1019,6 +1019,9 @@ banner whose public version is still 1.x (`grok 2.0.21 (…, public 1.0.112) [un
 GRPH-2613), and again on grok 1.0.116, whose help lists `--allow` and which refused
 `graphban__ping` the same way. The support range compares the public version of a
 unified banner, so that grok launches; the approval flag follows the build number.
+It follows a grok banner only (`grok <version>`). Another program's `--version`
+is not a build: GNU `true` prints `true (GNU coreutils) 9.4`, and that 9.4 is
+not grok 2.x.
 
 From 1.0.116, and from build 2.0, the adapter passes `--allow` for `Read`, `Edit`,
 `Grep`, `Bash`, and `MCPTool(<name>__*)` for `graphban` and every other server in

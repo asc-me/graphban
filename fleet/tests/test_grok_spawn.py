@@ -35,6 +35,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from conftest import make_stub_binary  # noqa: E402
 from gbfleet.adapters import ADAPTERS  # noqa: E402
 from gbfleet.hostos import is_owner_only  # noqa: E402
 from gbfleet.seat import Seat  # noqa: E402
@@ -284,8 +285,15 @@ def test_a_server_name_that_would_break_the_rule_is_not_emitted(
 
 
 def test_an_unversioned_binary_is_not_handed_allow(git_repo: Path, tmp_path: Path):
-    """No banner was passed, and `/usr/bin/true --version` is not grok 2.x.
-    The flag stays off rather than being guessed."""
+    """No banner was passed, and the binary's `--version` is not a grok banner.
+
+    BSD `/usr/bin/true --version` prints nothing. GNU true prints
+    `true (GNU coreutils) 9.4`, and the first dotted run in that text is 9.4.
+    That is not grok 2.x. A stub that prints `coreutils 9.4` says the same
+    thing on a host whose `true` is silent. Sabotage: drop the
+    `is_grok_banner` guard in `needs_headless_approval` and the stub is handed
+    `--allow`.
+    """
     tree = create(git_repo, tmp_path / "wt", "probe", "plain")
     seat = Seat(code="PROBE-NOT-REAL", server_url=NOWHERE, api_key="gb_sk_NOT_REAL")
     instruction = tmp_path / "prompt.txt"
@@ -294,3 +302,7 @@ def test_an_unversioned_binary_is_not_handed_allow(git_repo: Path, tmp_path: Pat
         seat, tree, instruction, Path("/usr/bin/true"),
     ).argv
     assert "--allow" not in argv
+
+    stub = make_stub_binary(tmp_path / "not-grok", prints="coreutils 9.4")
+    stub_argv = ADAPTERS["grok"].launch(seat, tree, instruction, stub).argv
+    assert "--allow" not in stub_argv

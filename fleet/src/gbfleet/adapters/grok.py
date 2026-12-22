@@ -136,7 +136,14 @@ def needs_headless_approval(reported: str) -> bool:
     `--allow`. A banner older than 1.0.116 is left alone: the 1.0.25 help this
     adapter was verified against does not list the flag, and an unknown flag
     fails the launch.
+
+    The text has to read as grok (`grok <version>`). `parse_version` takes the
+    first dotted run in whatever the binary printed, and GNU `true --version`
+    prints `true (GNU coreutils) 9.4`. That 9.4 is not grok 2.x. Handing
+    `--allow` to it is the unknown-flag failure this gate exists to avoid.
     """
+    if not is_grok_banner(reported):
+        return False
     version = parse_version(reported)
     if not version:
         return False
