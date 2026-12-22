@@ -147,6 +147,16 @@ export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
 }
 
+/** The project page's connected repositories (GRPH-2692). Keyed under `machines` so a machine
+ *  removal refreshes it too. */
+export function useConnectedRepos(projectId: string) {
+  return useQuery({
+    queryKey: ["machines", "repos", projectId],
+    queryFn: () => api.connectedRepos(projectId),
+    enabled: !!projectId,
+  });
+}
+
 /** The local harnesses this server may offer — AI settings and the new-project wizard's Model
  *  step (GRPH-P106). Keyed under `machines` so a machine removal refreshes it too; `enabled`
  *  lets the wizard read it only while open. */

@@ -228,6 +228,33 @@ export interface MachineProjectReport {
   unknowns?: number;
   failing: ReportLine[];
   at: string;
+  /** GRPH-2692: checkouts `gban setup` / `gban adopt` wired, keyed by normalized remote. */
+  repos?: Record<string, { path: string; remote: string; at: string }>;
+}
+
+/** GET /machines/repos — one machine that reported a repository (GRPH-2692). */
+export interface ConnectedRepoMachine {
+  id: string;
+  machine: string;
+  path: string;
+  at: string;
+}
+
+/** One repository on the project page: listed on the project, and who has it connected. */
+export interface ConnectedRepo {
+  /** Normalized remote; "" for a reported checkout that has none. */
+  repo: string;
+  listed: boolean;
+  connected: boolean;
+  machines: ConnectedRepoMachine[];
+  /** The command that connects it; "" once connected. */
+  command: string;
+}
+
+export interface ConnectedRepos {
+  project_id: string;
+  command: string;
+  repos: ConnectedRepo[];
 }
 
 /** GET /api/machines — a dev machine that reported from `gban setup` / `gban doctor`. */
