@@ -75,6 +75,11 @@ setup+call was divided by 1.303.
   3.58/1.303 = 2.75.
 - `tests/test_reservation_shrink.py`: 3.62/3.65/3.89s (median 3.65), so
   3.65/1.303 = 2.80. The same file, measured again, lands on the same 2.80.
+
+On 2026-12-22 `tests/test_machine_repos.py` was the file that put the unweighted
+count at 26. Three serial Postgres passes beside 34 reference files in the
+1.2-3.0 band nearest 1.88s (committed sum 63.26). Each pass divided by that
+pass's ratio (0.990/0.948/0.960) is 1.314/1.397/1.545, median 1.40.
 """
 from __future__ import annotations
 
