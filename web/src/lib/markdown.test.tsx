@@ -3,17 +3,20 @@
  * follows a blank line or a heading, and is what the item drawer's description renders through.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
+import { api, type DiagramCitationBatch } from "@/lib/api";
 import {
   Markdown,
   SHAPE_KINDS,
   citationHref,
   citationsIn,
+  diagramCitationTokens,
+  extractCitationTokens,
   parseSketch,
   sectionAnchor,
   serialiseSketch,
@@ -23,7 +26,7 @@ import {
   type CitationVerdict,
   type SketchScene,
 } from "@/lib/markdown";
-import type { Item } from "@/lib/types";
+import type { Item, Project } from "@/lib/types";
 
 const PLAIN = "**Entity fields:** invariant holds.\n\n- one\n- two";
 
@@ -608,5 +611,153 @@ describe("GRPH-2708 visual editor", () => {
     expect(parsed.scene.arrows).toEqual([{ from: "a", to: "b", label: "go" }]);
     const moved = container.querySelector("[data-testid=sketch-arrow] line");
     expect(moved?.getAttribute("x1")).not.toBe(before);
+  });
+});
+
+function citedSketch(label: string): string {
+  return [
+    "```sketch",
+    JSON.stringify({
+      shapes: [{ id: "n", kind: "rectangle", x: 0, y: 0, w: 80, h: 32, label, style: "" }],
+      arrows: [],
+    }),
+    "```",
+  ].join("\n");
+}
+
+const SEVERAL = [
+  citedSketch("Retry @item:GRPH-1"),
+  "",
+  citedSketch('Box @code:web/src/lib/markdown.tsx and @prd:PRD-2#Rendering and failure states'),
+].join("\n");
+
+const PROJECT = { id: "core", tag: "GRPH", name: "GraphBan" } as Project;
+
+function hold<T>() {
+  let resolve: (value: T) => void = () => {};
+  let reject: (reason?: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function renderDocument(source: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/p/GRPH/prds"]}>
+        <Markdown source={source} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function states(): string[] {
+  return screen.getAllByTestId("citation-state").map((el) => el.textContent ?? "");
+}
+
+describe("GRPH-2705 citation checks", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("reads @code, @item, @prd and @stack tokens, and a heading runs to the next token", () => {
+    expect(extractCitationTokens('see @code:web/src/App.tsx] and @item:GRPH-1.')).toEqual([
+      "@code:web/src/App.tsx",
+      "@item:GRPH-1",
+    ]);
+    expect(
+      extractCitationTokens("@prd:PRD-2#Rendering and failure states @stack:api"),
+    ).toEqual(["@prd:PRD-2#Rendering and failure states", "@stack:api"]);
+    expect(extractCitationTokens("@nope:x @code:")).toEqual([]);
+  });
+
+  it("draws several diagrams before the one request answers, with every citation checking", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    renderDocument(SEVERAL);
+
+    expect(screen.getAllByTestId("sketch-diagram")).toHaveLength(2);
+    expect(states()).toEqual(["checking", "checking", "checking"]);
+
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(screen.getAllByTestId("sketch-diagram")).toHaveLength(2);
+    expect(states()).toEqual(["checking", "checking", "checking"]);
+    expect(resolve.mock.calls[0][0]).toBe("core");
+    expect(resolve.mock.calls[0][1]).toEqual([
+      "@item:GRPH-1",
+      "@code:web/src/lib/markdown.tsx",
+      "@prd:PRD-2#Rendering and failure states",
+    ]);
+    expect(diagramCitationTokens(SEVERAL)).toEqual(resolve.mock.calls[0][1]);
+  });
+
+  it("sends every citation in one request however many diagrams the document holds", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    const labels = Array.from({ length: 6 }, (_, i) => citedSketch(`Step @item:GRPH-${i + 1}`));
+    renderDocument(labels.join("\n\n"));
+
+    expect(screen.getAllByTestId("sketch-diagram")).toHaveLength(6);
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(resolve.mock.calls[0][1]).toEqual([
+      "@item:GRPH-1",
+      "@item:GRPH-2",
+      "@item:GRPH-3",
+      "@item:GRPH-4",
+      "@item:GRPH-5",
+      "@item:GRPH-6",
+    ]);
+    expect(states().every((state) => state === "checking")).toBe(true);
+  });
+
+  it("a failed request marks every citation could not check, never resolved or unresolved", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    renderDocument(SEVERAL);
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+
+    gate.reject(new Error("down"));
+    await waitFor(() => expect(states()).toEqual(["could not check", "could not check", "could not check"]));
+    expect(screen.getAllByTestId("diagram-citation").map((el) => el.getAttribute("data-citation-state"))).toEqual([
+      "could-not-check",
+      "could-not-check",
+      "could-not-check",
+    ]);
+    expect(screen.queryByText("resolved")).toBeNull();
+    expect(screen.queryByText("unresolved")).toBeNull();
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByTestId("sketch-diagram")).toHaveLength(2);
+  });
+
+  it("a finished check shows resolved and unresolved, which a failure does not", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    renderDocument(citedSketch("Retry @item:GRPH-1 @item:NO-SUCH"));
+    await waitFor(() => expect(screen.getAllByTestId("citation-state")).toHaveLength(2));
+
+    gate.resolve({
+      citations: [
+        { token: "@item:GRPH-1", status: "resolved", reason: "" },
+        { token: "@item:NO-SUCH", status: "unresolved", reason: "no such item" },
+      ],
+    });
+    await waitFor(() => expect(states()).toEqual(["resolved", "unresolved"]));
+    expect(screen.getByTestId("citation-reason").textContent).toContain("no such item");
+    expect(screen.queryByText("could not check")).toBeNull();
+  });
+
+  it("does not ask when a diagram cites nothing", () => {
+    const resolve = vi.spyOn(api, "resolveDiagramCitations");
+    render(<Markdown source={citedSketch("Retry")} />);
+    expect(screen.getByTestId("sketch-diagram")).toBeTruthy();
+    expect(screen.queryByTestId("citation-state")).toBeNull();
+    expect(resolve).not.toHaveBeenCalled();
   });
 });

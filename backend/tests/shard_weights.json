@@ -164,6 +164,7 @@
 "tests/test_design_review.py": 7.55,
 "tests/test_design_sets.py": 6.52,
 "tests/test_deterministic_judges.py": 1.67,
+"tests/test_diagram_citations.py": 0.92,
 "tests/test_digest_publish.py": 2.17,
 "tests/test_disjoint_touchpoints.py": 3.13,
 "tests/test_docs_completeness.py": 3.89,

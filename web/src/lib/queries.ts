@@ -1631,6 +1631,23 @@ export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
 }
 
+/** Every diagram citation in one document, one request (GRPH-2705).
+ *
+ *  `retry` is off: a failed check is "could not check", and a retry that later
+ *  succeeded would show resolved for a request that had already failed. No refetch
+ *  on focus either — the document's tokens are the key, so a new body is a new request.
+ */
+export function useDiagramCitations(projectId: string, tokens: readonly string[]) {
+  return useQuery({
+    queryKey: ["diagram-citations", projectId, tokens],
+    queryFn: () => api.resolveDiagramCitations(projectId, [...tokens]),
+    enabled: projectId !== "" && tokens.length > 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: Infinity,
+  });
+}
+
 /** The caller's seats, including `access` (`write` | `read` | `none`). */
 export function useMyMemberships() {
   return useQuery({ queryKey: ["my-memberships"], queryFn: () => api.myMemberships() });
