@@ -198,3 +198,168 @@ def test_propose_gh_source_overlays_the_token():
 def test_git_env_source_overlays_the_token():
     src = _code(wt_mod.git_env)
     assert "github_token.overlay_env(" in src
+
+
+# ---- clause 5: Graphban's record is the agents, not the App --------------------------------
+
+APP_BOT = "graphban-drains[bot]"
+BUILDER = "GRPH-A-BUILD"
+REVIEWER = "GRPH-A-REVIEW"
+MERGER = "GRPH-A-MERGE"
+
+
+class _AttributionLedger:
+    """Graphban's record of who built, reviewed and merged. Claim stamps `built_by`,
+    sign-off stamps `reviewed_by`, and the merger's receipt is the merge record.
+    A write that copies GitHub's App author into those fields is applied, so the
+    assertion below can see it."""
+
+    def __init__(self, item: dict):
+        self.items = {item["id"]: item}
+        self.calls: list[tuple[str, dict]] = []
+        self.release = {"ref": None, "source": "unmeasured"}
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, kw))
+        if tool == "claim_next":
+            item = next(iter(self.items.values()))
+            item["claimed_by"] = kw.get("agent_id")
+            item["built_by"] = kw.get("agent_id")
+            item["status"] = "in_progress"
+            return {"claimed": True, "item": dict(item)}
+        if tool == "sign_off":
+            item = self.items[kw["id"]]
+            item["reviewed_by"] = kw.get("agent_id")
+            item["status"] = "done"
+            item.setdefault("evidence", []).append({
+                "kind": "attestation", "adapter": "fleet.sign_off",
+                "commit": kw.get("commit") or "",
+                "predicates": [{"name": "independent_review", "passed": True}],
+            })
+            return {"id": kw["id"], "status": "done", "reviewed_by": item["reviewed_by"]}
+        if tool == "get_item_details":
+            return dict(self.items[kw["id"]])
+        if tool == "search_items":
+            status = kw.get("status")
+            return {"results": [dict(r) for r in self.items.values()
+                                if r["status"] == (status or r["status"])]}
+        if tool == "update_item":
+            item = self.items[kw["id"]]
+            if kw.get("status"):
+                item["status"] = kw["status"]
+            for field in ("built_by", "reviewed_by", "merged_by"):
+                if field in kw:
+                    item[field] = kw[field]
+            item.setdefault("evidence", []).extend(kw.get("evidence") or [])
+            return {"id": kw["id"]}
+        if tool == "fleet_status":
+            return {"agents": [], "release_ref": self.release}
+        if tool == "get_context":
+            return {"gitops": {"merge_method": {"value": None, "source": "unmeasured"}}}
+        raise AssertionError(f"unexpected call {tool}")
+
+
+class _AppAuthorForge:
+    """`gh` whose PR names the App as author and merger, the way GitHub does when
+    the drain acts with an installation token."""
+
+    def __init__(self, head: str, merge_oid: str):
+        self.pr = {
+            "number": 9, "url": "https://github.com/acme/widgets/pull/9",
+            "state": "OPEN", "isDraft": True, "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN", "headRefOid": head, "headRefName": "gb/w-1",
+            "baseRefName": "main", "isCrossRepository": False, "mergeCommit": None,
+            "author": {"login": APP_BOT}, "mergedBy": {"login": APP_BOT},
+        }
+        self.merge_oid = merge_oid
+        self.calls: list[list[str]] = []
+        self.envs: list[dict | None] = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        self.envs.append(kw.get("env"))
+        verb = " ".join(argv[1:3])
+        if verb == "pr view":
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.pr), "")
+        if verb == "pr list":
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+        if verb == "pr ready":
+            self.pr["isDraft"] = False
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if verb == "pr merge":
+            self.pr["state"] = "MERGED"
+            self.pr["isDraft"] = False
+            self.pr["mergeCommit"] = {"oid": self.merge_oid}
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+
+def test_with_the_app_in_use_built_reviewed_and_merged_by_still_name_the_agents(
+        monkeypatch):
+    """Acceptance clause 5. The App is the GitHub author; Graphban's built-by,
+    reviewed-by and merged-by still name the agents.
+
+    Sabotage: have `Merger._record` copy the PR's GitHub author into `built_by`
+    on the merge `update_item`. This test fails.
+    """
+    from gbfleet import propose as propose_mod
+    from gbfleet.supervisor import Merger, Wave
+    from tests.test_propose import MERGE_OID, REVIEWED, _att
+
+    _bind(FakeBox())
+    assert github_token.env()["GH_TOKEN"] == TOKEN
+    assert github_token.identity() == APP_BOT
+
+    item_id = "GRPH-2632-ATTR"
+    ledger = _AttributionLedger({
+        "id": item_id, "status": "next", "branch": "gb/w-1", "pr": None,
+        "built_by": None, "reviewed_by": None, "merged_by": None,
+        "evidence": [],
+    })
+
+    claimed = ledger.call("claim_next", agent_id=BUILDER)
+    assert claimed["item"]["built_by"] == BUILDER
+    ledger.call("update_item", id=item_id, status="review", evidence=[
+        _att("github-actions", REVIEWED, ("suite_green", True)),
+    ])
+    signed = ledger.call("sign_off", id=item_id, agent_id=REVIEWER, commit=REVIEWED)
+    assert signed["reviewed_by"] == REVIEWER
+    assert ledger.items[item_id]["status"] == "done"
+
+    forge = _AppAuthorForge(REVIEWED, MERGE_OID)
+    real_run = subprocess.run
+
+    def run(argv, **kw):
+        return forge(argv, **kw) if argv and argv[0] == "gh" else real_run(argv, **kw)
+
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod.subprocess, "run", run)
+
+    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True, base="main",
+                    agent_id=MERGER)
+    wave = Wave()
+    landed = merger.tick(wave)
+    assert landed is True, wave.failures
+    assert forge.calls, "the merge path made no gh call"
+    assert all(env is not None and env.get("GH_TOKEN") == TOKEN for env in forge.envs), (
+        "every gh call on the merge path must carry the App token")
+    assert forge.pr["author"]["login"] == APP_BOT
+    assert forge.pr["mergedBy"]["login"] == APP_BOT
+
+    row = ledger.call("get_item_details", id=item_id)
+    receipts = [e for e in row.get("evidence") or []
+                if str(e.get("detail") or "").startswith("merged by gbfleet")]
+    assert receipts, "the merge was not recorded on the item"
+    merged_by = row.get("merged_by") or merger.agent_id
+    assert row["built_by"] == BUILDER
+    assert row["reviewed_by"] == REVIEWER
+    assert merged_by == MERGER
+    named = " ".join([
+        str(row.get("built_by") or ""),
+        str(row.get("reviewed_by") or ""),
+        str(merged_by),
+        receipts[0]["detail"],
+        json.dumps([kw for tool, kw in ledger.calls if tool == "update_item"]),
+    ])
+    assert APP_BOT not in named
+    assert BUILDER in named and REVIEWER in named and MERGER in named
