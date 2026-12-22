@@ -339,3 +339,49 @@ describe("Set constraints document", () => {
     expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("Design set DS-nope was not found");
   });
 });
+
+/** GRPH-2703 — one mermaid fence and one sketch fence, drawn through the real reader. */
+function diagramBody(): string {
+  const sketch = JSON.stringify({
+    shapes: [
+      { id: "a", kind: "rectangle", x: 8, y: 8, w: 80, h: 36, label: "Retry", style: "" },
+      { id: "b", kind: "ellipse", x: 140, y: 8, w: 80, h: 36, label: "Ok", style: "" },
+    ],
+    arrows: [{ from: "a", to: "b", label: "then" }],
+  });
+  return ["```mermaid", "flowchart LR", "  Begin[Begin] --> EndNode[End]", "```", "", "```sketch", sketch, "```"].join("\n");
+}
+
+async function expectBothDiagrams(root: HTMLElement) {
+  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  expect(diagram.querySelector("svg")).not.toBeNull();
+  const sketch = within(root).getByTestId("sketch-diagram");
+  expect(sketch.tagName).toBe("svg");
+  expect(sketch.querySelector("rect")).not.toBeNull();
+  expect(sketch.textContent).toContain("Retry");
+  expect(sketch.textContent).toContain("then");
+}
+
+describe("GRPH-2703 diagram blocks on spec surfaces", () => {
+  it("draws a mermaid diagram and a sketch in a PRD body", async () => {
+    mocks.prd.mockResolvedValue({ ...prd("draft"), body: diagramBody() });
+    mocks.specPrd.mockResolvedValue(facts("draft", false));
+    show("/prds/GRPH-P9");
+    await screen.findByTestId("spec-reader-kind");
+    await expectBothDiagrams(document.body);
+  });
+
+  it("draws a mermaid diagram and a sketch in a preamble", async () => {
+    mocks.specPreamble.mockResolvedValue(preamble({ body: diagramBody() }));
+    show("/prds/preamble");
+    const reader = await screen.findByTestId("preamble-reader");
+    await expectBothDiagrams(reader);
+  });
+
+  it("draws a mermaid diagram and a sketch in set constraints", async () => {
+    mocks.specDesignSet.mockResolvedValue({ ...set(false), body: diagramBody() });
+    show("/prds/constraints/DS-1");
+    const reader = await screen.findByTestId("constraints-reader");
+    await expectBothDiagrams(reader);
+  });
+});
