@@ -181,6 +181,30 @@ class DrainView:
             prds = prds & set(merge_prds)
         return prds, self.keys("line")
 
+    def watcher_merge_choice(self, planner: Graphban) -> tuple[frozenset[str], tuple[str, ...]]:
+        """PRD scopes whose `watcher_merge` is on right now, and the ones this read missed.
+
+        A standing watcher's drain lives as long as the record has work (GRPH-2729), so
+        the set named at spawn is not the choice an owner makes later. Each cycle asks
+        `get_prd` for every PRD scope. A PRD this read did not answer for is the second
+        value, not a member of the first: unread is not an opt-in, and it is not a
+        withdrawal. The caller says so and asks again next cycle.
+        """
+        chosen: set[str] = set()
+        unread: list[str] = []
+        for key in sorted(self.keys("prd")):
+            try:
+                got = planner.call("get_prd", prd_id=key) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                unread.append(key)
+                continue
+            if not isinstance(got, dict):
+                unread.append(key)
+                continue
+            if got.get("watcher_merge"):
+                chosen.add(key)
+        return frozenset(chosen), tuple(unread)
+
     def sentence(self) -> str:
         named = ", ".join(s.key for s in self.scopes) or "no scopes"
         return f"drain {self.name or self.ref!r}: {named}"

@@ -247,9 +247,11 @@ def test_child_argv_swaps_on_for_the_shared_drain():
     argv = ["--repo", "/r", "--on", "prd-approved", "--server", "http://s", "--adapter", "claude"]
     assert watcher.child_argv(argv, REC) == [
         "--repo", "/r", "--server", "http://s", "--adapter", "claude",
+        "--merge", "--follow-watcher-merge",
         "--drain", REC, "--wave", "watch-prd-approved-shared"]
     assert watcher.child_argv(["--on=prd-approved", "--repo", "/r", "--wave=mine"], REC) == [
-        "--repo", "/r", "--drain", REC, "--wave", "watch-prd-approved-shared"]
+        "--repo", "/r", "--merge", "--follow-watcher-merge",
+        "--drain", REC, "--wave", "watch-prd-approved-shared"]
 
 
 def test_the_record_name_is_the_wave_tag_without_the_dash():
@@ -266,8 +268,9 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
 
     monkeypatch.setattr(watcher, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
     watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path, REC)
-    assert seen["cmd"][1:] == ["until", "--repo", "/r", "--drain", REC,
-                               "--wave", "watch-prd-approved-shared"]
+    assert seen["cmd"][1:] == ["until", "--repo", "/r",
+                               "--merge", "--follow-watcher-merge",
+                               "--drain", REC, "--wave", "watch-prd-approved-shared"]
     assert watcher.drain_running(tmp_path, REC)
 
 
@@ -383,82 +386,96 @@ def test_a_zombie_drain_is_not_running(tmp_path):
 
 # ---- per-PRD merge opt-in inside the shared drain (GRPH-2729) ----------------------------------
 
-def test_cycle_passes_only_the_merge_prds_to_start(tmp_path):
+def test_cycle_starts_one_drain_without_freezing_the_merge_set(tmp_path):
+    """The spawn does not take the opt-in this cycle happens to see. A and C chose merge
+    and B did not; the child re-reads that, so start is handed the record alone."""
     seen = []
 
-    def start(rec, merge_prds=()):
-        seen.append((rec, tuple(merge_prds)))
+    def start(*args):
+        seen.append(args)
 
     view = FakeView({**_prd("A"), "watcher_merge": True}, _prd("B"),
                     {**_prd("C"), "watcher_merge": True})
     watcher.cycle(view, directory=tmp_path, start=start, record=FakeRecord(),
                   log=lambda _l: None)
-    assert seen == [(REC, ("A", "C"))]  # one drain; B opens PRs and does not merge
+    assert seen == [(REC,)]
 
 
-def test_cycle_with_no_merge_prd_starts_a_plain_drain(tmp_path):
+def test_cycle_with_no_merge_prd_still_starts_the_drain(tmp_path):
+    """No PRD has watcher_merge yet. The child is still started, so one that opts in
+    later is landed — a drain with no --merge at all never would be."""
     seen = []
 
-    def start(rec, merge_prds=()):
-        seen.append((rec, tuple(merge_prds)))
+    def start(*args):
+        seen.append(args)
 
     watcher.cycle(FakeView(_prd("A")), directory=tmp_path, start=start, record=FakeRecord(),
                   log=lambda _l: None)
-    assert seen == [(REC, ())]
+    assert seen == [(REC,)]
 
 
-def test_watch_hands_the_merge_prds_to_start(tmp_path):
+def test_watch_starts_the_shared_drain_once(tmp_path):
     seen = []
 
-    def start(rec, merge_prds=()):
-        seen.append((rec, tuple(merge_prds)))
+    def start(*args):
+        seen.append(args)
         return FakeProc(polls_alive=0)
 
     watcher.watch(FakeView({**_prd("A"), "watcher_merge": True}, _prd("B")),
                   directory=tmp_path, start=start, every=1, record=FakeRecord(),
                   log=lambda _l: None, sleep=lambda _s: None)
-    assert seen == [(REC, ("A",))]
+    assert seen == [(REC,)]
 
 
-def test_watcher_drain_drops_merge_unless_a_prd_chose_it():
+def test_watcher_drain_follows_watcher_merge_instead_of_a_frozen_list():
+    """The installer's --merge is dropped. The child always re-reads, even when this
+    cycle's eligible PRDs have not opted in: a frozen list would miss a later opt-in."""
     argv = ["--on", "prd-approved", "--merge", "--repo", "/r"]
-    assert "--merge" not in watcher.child_argv(argv, REC)
-    out = watcher.child_argv(argv, REC, merge_prds=("B", "A"))
-    assert out[out.index("--merge"):out.index("--merge") + 3] == ["--merge", "--prd-merge", "A,B"]
-    assert watcher.child_argv(["--on", "prd-approved"], REC,
-                              merge_prds=("A",)).count("--merge") == 1
+    out = watcher.child_argv(argv, REC)
+    assert out[out.index("--merge"):out.index("--merge") + 2] == [
+        "--merge", "--follow-watcher-merge"]
+    assert "--prd-merge" not in out
+    assert watcher.child_argv(["--on", "prd-approved"], REC).count("--merge") == 1
 
 
 def test_watcher_drain_drops_an_abbreviated_merge_too():
-    """argparse allow_abbrev is on for `until`: `--merg` / `--me` reach the child as --merge."""
+    """argparse allow_abbrev is on for `until`: `--merg` / `--me` are the installer's
+    --merge and are dropped. The child still carries the explicit live flags."""
     from gbfleet.cli import build_parser
     for flag in ("--merg", "--mer", "--me"):
         argv = ["--on", "prd-approved", flag, "--server", "s", "--adapter", "claude", "--repo", "/r"]
         child = watcher.child_argv(argv, REC)
         assert flag not in child
-        assert build_parser().parse_args(["until", *child]).merge is False
-    assert watcher.child_argv(["--on", "prd-approved", "--merg"], REC,
-                              merge_prds=("A",)).count("--merge") == 1
+        parsed = build_parser().parse_args(["until", *child])
+        assert parsed.merge is True and parsed.follow_watcher_merge is True
+        assert parsed.merge_prds == ""
+    assert watcher.child_argv(["--on", "prd-approved", "--merg"], REC).count("--merge") == 1
 
 
-def test_watcher_drain_rebuilds_prd_merge_from_the_opt_in_not_the_installer():
-    """The installer's own `--prd-merge` is not the PRD owners' choice; it is dropped."""
+def test_watcher_drain_drops_the_installers_prd_merge():
+    """The installer's own `--prd-merge` is not the PRD owners' choice; it is dropped.
+    The child follows watcher_merge live instead of rebuilding that frozen list."""
     argv = ["--on", "prd-approved", "--merge", "--prd-merge", "X", "--repo", "/r"]
     child = watcher.child_argv(argv, REC)
-    assert "--merge" not in child and "--prd-merge" not in child and "X" not in child
-    child = watcher.child_argv(argv, REC, merge_prds=("A",))
-    assert child[child.index("--prd-merge") + 1] == "A"
+    assert "--prd-merge" not in child and "X" not in child
+    assert "--follow-watcher-merge" in child
+    assert child.count("--merge") == 1
 
 
 def test_child_argv_drops_abbreviated_on_cap_and_wave():
     argv = ["--on", "prd-approved", "--ca", "5", "--wav", "mine", "--repo", "/r"]
-    assert watcher.child_argv(argv, REC) == ["--repo", "/r", "--drain", REC,
-                                             "--wave", "watch-prd-approved-shared"]
+    assert watcher.child_argv(argv, REC) == [
+        "--repo", "/r", "--merge", "--follow-watcher-merge",
+        "--drain", REC, "--wave", "watch-prd-approved-shared"]
 
 
 @pytest.mark.parametrize("argv,needle", [
     (["--prd", "P1", "--merge", "--prd-merge", "P1"], "--drain"),
     (["--drain", "main", "--prd-merge", "P1"], "--merge"),
+    (["--prd", "P1", "--merge", "--follow-watcher-merge"], "--drain"),
+    (["--drain", "main", "--follow-watcher-merge"], "--merge"),
+    (["--drain", "main", "--merge", "--prd-merge", "P1", "--follow-watcher-merge"],
+     "frozen --prd-merge"),
 ])
 def test_prd_merge_is_refused_without_drain_or_merge(argv, needle, monkeypatch, capsys):
     from gbfleet import cli
@@ -477,8 +494,13 @@ def test_prd_merge_parses_and_merg_stays_an_abbreviation_of_merge():
     args = build_parser().parse_args(["until", "--drain", "main", "--merge",
                                       "--prd-merge", "A,B", *base])
     assert args.merge_prds == "A,B" and args.merge is True
+    assert args.follow_watcher_merge is False
+    live = build_parser().parse_args(["until", "--drain", "main", "--merge",
+                                      "--follow-watcher-merge", *base])
+    assert live.follow_watcher_merge is True and live.merge_prds == ""
     assert build_parser().parse_args(["until", "--drain", "main", "--merg", *base]).merge is True
     assert watcher.until_option("--merg") == "--merge"
+    assert watcher.until_option("--follow-watcher-merge") == "--follow-watcher-merge"
 
 
 # ---- ServerRecord: the record through the watcher's own credential -----------------------------
@@ -577,7 +599,8 @@ def test_main_drains_two_approved_prds_on_one_record_each_reported_under_its_own
         tmp_path, git_repo, monkeypatch, lock_polls, capsys):
     """The acceptance through `main`: GRPH-P7 and GRPH-P8 are approved and opted in; ONE
     `until --drain watch-prd-approved` child starts for both, the record holds both, and the
-    log names each PRD. P7 chose merge, P8 did not: only P7 rides as `--prd-merge`."""
+    log names each PRD. P7 chose merge and P8 did not, but the child is not handed that
+    frozen list: it re-reads watcher_merge each cycle."""
     import json
 
     import httpx
@@ -652,7 +675,7 @@ def test_main_drains_two_approved_prds_on_one_record_each_reported_under_its_own
     assert [c[2:] for c in spawned] == [["--repo", str(git_repo), "--server",
                                          "http://graphban.invalid", "--project", "agentledger",
                                          "--adapter", "claude",
-                                         "--merge", "--prd-merge", "GRPH-P7",
+                                         "--merge", "--follow-watcher-merge",
                                          "--drain", REC,
                                          "--wave", "watch-prd-approved-shared"]]
     assert spawned[0][1] == "until"
@@ -1103,19 +1126,24 @@ def test_include_unopted_still_skips_a_prd_a_person_turned_off(tmp_path):
     assert started == []
 
 
-def test_include_unopted_does_not_turn_on_merge(tmp_path):
+def test_include_unopted_does_not_freeze_a_merge_list(tmp_path):
+    """`--include-unopted` does not decide merge. The spawn is the same whether or not
+    the PRD currently chose merge; the child re-reads watcher_merge."""
     seen = []
 
-    def start(rec, merge_prds=()):
-        seen.append((rec, tuple(merge_prds)))
+    def start(*args):
+        seen.append(args)
 
     watcher.cycle(FakeView(_unopted("A")), directory=tmp_path, start=start,
                   record=FakeRecord(), log=lambda _l: None, unopted=True)
-    assert seen == [(REC, ())]
+    assert seen == [(REC,)]
     seen.clear()
     watcher.cycle(FakeView({**_unopted("B"), "watcher_merge": True}), directory=tmp_path,
                   start=start, record=FakeRecord(), log=lambda _l: None, unopted=True)
-    assert seen == [(REC, ("B",))]  # the PRD's own merge choice, as for an opted-in one
+    assert seen == [(REC,)]
+    child = watcher.child_argv(["--on", "prd-approved", "--include-unopted"], REC)
+    assert "--follow-watcher-merge" in child and "--prd-merge" not in child
+    assert "A" not in child and "B" not in child
 
 
 def test_child_argv_drops_include_unopted():

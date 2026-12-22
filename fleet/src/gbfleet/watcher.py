@@ -28,8 +28,10 @@ for them all: one supervisor, one `--max-workers` and one spend cap across the P
 items waiting on the reservation item by item. Each cycle it adds newly eligible PRDs to the
 record and takes off ones a person turned off or that are no longer approved — the running child
 re-reads the record every cycle, so an added PRD is seated without a restart and a removed one is
-seated no more, its in-flight children left to finish. Per-PRD merge opt-in rides to the child as
-`--merge --prd-merge`. It starts nothing while another supervisor holds this clone.
+seated no more, its in-flight children left to finish. The child is started with
+`--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle, so a
+PRD that opts in or withdraws while the drain is running is landed or not on the next cycle.
+It starts nothing while another supervisor holds this clone.
 """
 from __future__ import annotations
 
@@ -764,16 +766,17 @@ def drain_record_name(event: str) -> str:
     return wave_tag(event).rstrip("-")
 
 
-def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED,
-               merge_prds: "tuple[str, ...] | list[str]" = ()) -> list[str]:
+def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED) -> list[str]:
     """The watcher's own `until` argv with `--on` swapped for `--drain RECORD`, and `--wave` set
     under this watcher's tag so the drain's seats are counted against its cap (GRPH-2729).
 
-    `merge_prds` are the PRDs whose own opt-in says merge: they ride as `--merge --prd-merge`,
-    so the shared drain lands those and opens PRs for the rest. Merging is the PRD owner's
-    choice, not the watcher installer's, so any `--merge`/`--prd-merge` on the installer argv
-    is dropped and rebuilt from the per-PRD opt-in. The flag is `--prd-merge`, not a name
-    under `--merge`, so `--merg` stays the unambiguous abbreviation of `--merge`."""
+    The child always gets `--merge --follow-watcher-merge`. It re-reads each PRD scope's
+    `watcher_merge` every cycle, including a PRD that was not on the record at spawn and one
+    whose owner turns the opt-in off later. A frozen `--prd-merge` list would miss both: this
+    child lives as long as the record has work. Merging is the PRD owner's choice, not the
+    watcher installer's, so any `--merge` / `--prd-merge` / `--follow-watcher-merge` on the
+    installer argv is dropped and replaced by those two flags. The live flag does not share a
+    prefix with `--merge`, so `--merg` stays the unambiguous abbreviation of `--merge`."""
     out: list[str] = []
     skip = False
     for arg in argv:
@@ -789,23 +792,21 @@ def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED,
             continue
         elif name in ("--on", "--cap", "--wave"):
             skip = not eq
-        elif name == "--merge":
+        elif name in ("--merge", "--follow-watcher-merge"):
             continue
         elif name == "--prd-merge":
             skip = not eq
         else:
             out.append(arg)
-    if merge_prds:
-        out += ["--merge", "--prd-merge", ",".join(sorted(merge_prds))]
+    out += ["--merge", "--follow-watcher-merge"]
     return [*out, "--drain", record, "--wave", f"{wave_tag(event)}shared"]
 
 
 def spawn_drain(argv: list[str], directory: Path, record: str,
-                event: str = PRD_APPROVED,
-                merge_prds: "tuple[str, ...] | list[str]" = ()) -> subprocess.Popen:
+                event: str = PRD_APPROVED) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
-           "until", *child_argv(argv, record, event, merge_prds)]
+           "until", *child_argv(argv, record, event)]
     proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
                  env=child_environment())
     (directory / f"{record}.pid").write_text(str(proc.pid))
@@ -1136,7 +1137,8 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
     (`watcher_opt_in_source` is `person`) stays skipped either way. A reply that does not
     carry `watcher_opt_in_source` at all is not "not a person": under the flag that PRD is
     skipped, because a missing answer cannot prove a person left it alone. The flag never
-    turns on merging: a drain merges only the PRDs whose own `watcher_merge` says so.
+    turns on merging: the child re-reads each PRD's `watcher_merge` every cycle and lands
+    only the ones that are on.
 
     A PRD already on the record that is no longer approved or opted in is taken off it; its
     in-flight children are left to finish (the drain seats a removed scope no more). A PRD with
@@ -1226,7 +1228,8 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
     if drain_running(directory, record.name):
         # Said, so a cycle that starts nothing is not "nobody looked". The child re-reads
         # the record, so the adds and removals above reach it without a second `until`.
-        log(f"watcher: drain {record.name} is already running; it re-reads its record each cycle")
+        log(f"watcher: drain {record.name} is already running; it re-reads its record "
+            "and each PRD's merge choice each cycle")
         return added
     if (held := busy()):
         log(f"watcher: waiting: one until per clone, and {held}")
@@ -1234,8 +1237,10 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
     if (stop := gate()):
         log(f"watcher: waiting: {stop}")
         return added
-    merge_prds = tuple(p["id"] for p in eligible if p.get("watcher_merge"))
-    start(record.name, merge_prds)
+    # The merge set is not passed. The child re-reads `watcher_merge` every cycle, so a
+    # PRD that opts in after this spawn — or one whose owner turns it off — is not stuck
+    # with the set this cycle happens to see.
+    start(record.name)
     log(f"watcher: started drain {record.name} for {', '.join(p['id'] for p in eligible)}")
     return added
 
@@ -1324,13 +1329,13 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: begin(wait, start(wait)))
         else:
-            # GRPH-2729. One shared drain for every eligible PRD: `start(record, merge_prds)`
-            # carries the per-PRD merge opt-in, and the child is tracked under the record's name.
+            # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
+            # PRD's merge choice; the watcher does not freeze it into the spawn.
             if record is None:
                 raise ValueError("a prd-approved watcher needs its drain record (record=)")
             cycle(view, directory=directory, record=record, busy=busy, log=log, notify=notify,
                   gate=gate, unopted=unopted,
-                  start=lambda rec, merge_prds=(): begin(rec, start(rec, merge_prds)))
+                  start=lambda rec: begin(rec, start(rec)))
         children = _finish(children, announce)
         if not children:
             settled()

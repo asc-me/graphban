@@ -219,9 +219,11 @@ gbfleet service install --name grph-prd --every 300 -- \
 
   Approval does not opt a PRD in. A person sets it on the PRD, or the project's
   `watcher_opt_in_on_approval` sets it when the PRD is approved.
-- **Merging stays each PRD owner's choice.** The shared drain lands only the PRDs whose own
-  `watcher_merge` is set (they ride to the child as `--merge --prd-merge`); a PRD without merge
-  opens PRs and stops. The installer's own `--merge` does not turn merging on for every PRD.
+- **Merging stays each PRD owner's choice.** The shared drain is started with
+  `--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle.
+  A PRD that opts in while the drain is already running is landed on the next cycle; one
+  whose owner turns merge off is not. A PRD without merge opens PRs and stops. The
+  installer's own `--merge` or `--prd-merge` does not freeze the choice.
 - **A cycle that starts nothing exits 0.** That is not a drain of every approved PRD. A log of
   nothing but `skipped` lines, followed by exit 0, means the watcher found no PRD it was allowed
   to start. Read the reasons before reading the exit code.

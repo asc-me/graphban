@@ -241,6 +241,12 @@ def _drain_clients(workspace: Path, board: Board, **kw):
                     and args.get("limit") == 10_000 and args.get("status") in ("next", "backlog",
                                                                               "in_progress")):
                 return _mcp({"results": board.rows(args["status"])}, rid)
+            if tool == "get_prd" and getattr(board, "merge_opt_in", None) is not None:
+                pid = str(args.get("prd_id"))
+                if pid in getattr(board, "merge_fail", ()):
+                    return _error("internal", f"get_prd failed for {pid}", rid)
+                return _mcp({"id": pid, "status": "approved",
+                             "watcher_merge": bool(board.merge_opt_in.get(pid))}, rid)
             if tool == "delegate":
                 if str(args.get("id")) in board.refuse:
                     board.refused_attempts.append(str(args.get("id")))
@@ -262,7 +268,8 @@ def _drain_clients(workspace: Path, board: Board, **kw):
 def _go(git_repo, tmp_path, scripts, state, board, *, max_workers=1, drain="main",
         empty_ticks=3, **kw):
     workspace = tmp_path / "ws"
-    run_kw = {k: kw.pop(k) for k in ("prd", "line", "seats", "merge", "merge_prds") if k in kw}
+    run_kw = {k: kw.pop(k) for k in (
+        "prd", "line", "seats", "merge", "merge_prds", "follow_watcher_merge") if k in kw}
     planner, supervisor = _drain_clients(workspace, board, **kw)
     return run(
         git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
@@ -751,6 +758,98 @@ def test_a_shared_drain_lands_only_the_prds_that_chose_merge(
                   {"GRPH-1": {"prd_id": P2}})
     _go(git_repo, tmp_path, scripts, state, board, merge=True, merge_prds=frozenset({P1}))
     assert seen and all(s == ({P1}, {LINE}) for s in seen), seen
+
+
+def test_watcher_merge_choice_omits_a_no_and_names_an_unread_prd():
+    """A PRD that answered `watcher_merge` false is not an unread one. A read that
+    failed is not a no: it is named, and it is not landed."""
+    view = DrainView(ref="main", scopes=[sched.Scope(P1), sched.Scope(P2),
+                                         sched.Scope(LINE, "line")])
+
+    class Down:
+        def call(self, tool, /, **kw):
+            assert tool == "get_prd"
+            if kw["prd_id"] == P1:
+                raise ToolFailed("get_prd", "internal", "down")
+            return {"id": P2, "watcher_merge": False}
+
+    chosen, unread = view.watcher_merge_choice(Down())
+    assert chosen == frozenset() and unread == (P1,)
+
+    class Live:
+        def call(self, tool, /, **kw):
+            return {"id": kw["prd_id"], "watcher_merge": kw["prd_id"] == P1}
+
+    chosen, unread = view.watcher_merge_choice(Live())
+    assert chosen == frozenset({P1}) and unread == ()
+
+
+def _record_scopes(monkeypatch, mutate=None):
+    seen: list[tuple[set[str], set[str]]] = []
+    orig = Merger.tick
+
+    def tick(self, wave):
+        seen.append(self.scopes)
+        if mutate is not None and len(seen) == 1:
+            mutate()
+        return orig(self, wave)
+
+    monkeypatch.setattr(Merger, "tick", tick)
+    return seen
+
+
+def test_a_prd_added_with_watcher_merge_while_the_drain_runs_is_landed(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """GRPH-2729: P2 is added with watcher_merge after the first cycle, and a later
+    cycle lands it. P1 never opted in, so it is not landed.
+
+    Sabotage: skip the live read in `_set_merger_scopes` and keep `merge_prds`
+    (None, every PRD scope). P1 is landed on the first cycle.
+    """
+    opt_in = {P1: False}
+    board = Board(Ledger([_scope(P1)]), {"GRPH-1": {"prd_id": P1}})
+    board.merge_opt_in = opt_in
+
+    def add_p2():
+        board.ledger.add("main", P2)
+        opt_in[P2] = True
+
+    seen = _record_scopes(monkeypatch, add_p2)
+    _go(git_repo, tmp_path, scripts, state, board, merge=True, follow_watcher_merge=True)
+    assert len(seen) >= 2, seen
+    assert seen[0] == (set(), set())
+    assert any(scopes == ({P2}, set()) for scopes in seen[1:]), seen
+
+
+def test_a_prd_whose_merge_is_turned_off_mid_run_is_not_landed(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """P1 starts opted in. After the first cycle the owner turns watcher_merge off,
+    and a later cycle does not land it. P2 never opted in.
+
+    Sabotage: skip the live read and pass the spawn-time set `{P1}`. P1 stays landed.
+    """
+    opt_in = {P1: True, P2: False}
+    board = Board(Ledger([_scope(P1), _scope(P2)]), {"GRPH-1": {"prd_id": P2}})
+    board.merge_opt_in = opt_in
+    seen = _record_scopes(monkeypatch, lambda: opt_in.__setitem__(P1, False))
+    _go(git_repo, tmp_path, scripts, state, board, merge=True, follow_watcher_merge=True)
+    assert len(seen) >= 2, seen
+    assert seen[0] == ({P1}, set())
+    assert any(P1 not in prds and P2 not in prds for prds, _lines in seen[1:]), seen
+
+
+def test_an_unread_merge_choice_is_not_landed(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """get_prd fails for P1, which had opted in. P1 is not landed. P2 answered and is.
+
+    Sabotage: treat a failed get_prd as opted in. P1 appears in the merger scopes.
+    """
+    board = Board(Ledger([_scope(P1), _scope(P2)]), {"GRPH-1": {"prd_id": P2}})
+    board.merge_opt_in = {P1: True, P2: True}
+    board.merge_fail = {P1}
+    seen = _record_scopes(monkeypatch)
+    _go(git_repo, tmp_path, scripts, state, board, merge=True, follow_watcher_merge=True)
+    assert seen and all(scopes == ({P2}, set()) for scopes in seen), seen
 
 
 def test_a_shared_drain_with_no_merge_prds_choice_lands_every_prd_scope(
