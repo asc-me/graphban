@@ -71,10 +71,10 @@ def test_another_supervisor_opens_its_own_run(db, proj, prd):
     assert len(_runs(db, proj)) == 2
 
 
-@pytest.mark.parametrize("outcome", ["drained", "stalled"])
+@pytest.mark.parametrize("outcome", ["drained", "stalled", "reach_refused"])
 def test_drain_alert_closes_the_run(client, db, proj, prd, key, outcome):
     _mint(db, proj, prd)
-    items = [{"item": "GRPH-9", "reason": "blocked"}] if outcome == "stalled" else []
+    items = [{"item": "GRPH-9", "reason": "blocked"}] if outcome != "drained" else []
     r = client.post("/api/fleet/drain-notices", headers={"X-API-Key": key},
                     json={"prd": prd.id, "outcome": outcome, "open_items": items})
     assert r.status_code == 200
