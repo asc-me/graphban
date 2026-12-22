@@ -13,6 +13,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
@@ -381,11 +382,17 @@ def build_parser() -> argparse.ArgumentParser:
              "`--name nightly` and forgot has a service this program wrote and cannot see")
     svc_clear = svc_do.add_parser(
         "clear-spend",
-        help="a person's act: stop one finished child with no token report blocking a "
-             "standing watcher's starts (GRPH-P115 D2). The watcher's notice names the attempt")
+        help="a person's act: stop finished children with no token report blocking a "
+             "standing watcher's starts (GRPH-P115 D2). The watcher's notice names every "
+             "attempt; one call clears all of them (GRPH-2737)")
     svc_clear.add_argument("--name", default=service_mod.DEFAULT_NAME,
                            help="the watcher service, as given to `install --name`")
-    svc_clear.add_argument("attempt", help="the attempt id the watcher's notice named")
+    svc_clear.add_argument(
+        "--list", action="store_true",
+        help="print the unreported attempts in the last 24 hours and clear nothing")
+    svc_clear.add_argument(
+        "attempt", nargs="*",
+        help="attempt ids the watcher's notice named; one call clears every id given")
     svc_remove = svc_do.add_parser(
         "uninstall",
         help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
@@ -488,10 +495,11 @@ def build_parser() -> argparse.ArgumentParser:
              "children finish (GRPH-P115 D2)")
     until.add_argument(
         "--strict-spend", action="store_true",
-        help="with --on: a child that finishes with no token report blocks new starts until a "
-             "person runs `gbfleet service clear-spend`. Without it (the default) that spend "
-             "is unknown, counted as 0 toward the cap, and warned about once per attempt while "
-             "work continues (GRPH-2713)")
+        help="with --on: children that finish with no token report block new starts until a "
+             "person clears every one of them with `gbfleet service clear-spend` (one call "
+             "takes several attempt ids; `--list` shows the window and clears nothing). "
+             "Without it (the default) that spend is unknown, counted as 0 toward the cap, "
+             "and warned about once per attempt while work continues (GRPH-2713)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1861,9 +1869,43 @@ def _shared_servers(args) -> dict:
         raise SystemExit(2)
 
 
-def _clear_spend(name: str, attempt: str) -> int:
-    """`gbfleet service clear-spend --name N ATTEMPT` (GRPH-2288): read the watcher's event
-    from its installed unit and clear that one unreported child in the watcher's state."""
+def _list_unreported(name: str, event: str, argv: list[str], kind: str) -> int:
+    """Print the window's unreported attempts. Writes nothing, including on a failed read:
+    a list that could not be fetched is not an empty window."""
+    server = service_mod.value_of(argv, "--server") or ""
+    if not server:
+        print(f"gbfleet service: {name!r} names no --server, so the unreported attempts "
+              "cannot be listed; nothing was cleared", file=sys.stderr)
+        return 2
+    key = teardown_mod.read_key(service_mod.credential_path(name, kind))
+    if not key:
+        print(f"gbfleet service: no API key for {name!r}; the window cannot be listed "
+              "and nothing was cleared", file=sys.stderr)
+        return 2
+    project = service_mod.value_of(argv, "--project") or ""
+    client = Graphban(base_url=server, api_key=key, project_id=project,
+                      allowed=watcher_mod.WATCHER_TOOLS)
+    try:
+        now = datetime.now(timezone.utc)
+        try:
+            rows = client.get_watcher_attempts(
+                now - spend_mod.WINDOW, watcher_mod.wave_tag(event))
+            found = spend_mod.unreported_attempts(
+                rows, now=now, skip=spend_mod.cleared(watcher_mod.state_dir(event)))
+        except (ObservationRefused, TypeError, ValueError, KeyError) as exc:
+            print(f"gbfleet service: the window could not be read ({exc}); nothing was cleared",
+                  file=sys.stderr)
+            return 1
+    finally:
+        client.close()
+    print(spend_mod.format_unreported(found, name=name))
+    return 0
+
+
+def _clear_spend(name: str, attempts: list[str], *, list_only: bool = False) -> int:
+    """`gbfleet service clear-spend --name N ATTEMPT...` (GRPH-2288, GRPH-2737): read the
+    watcher's event from its installed unit and clear every named unreported child in one
+    write. `--list` prints the window and clears nothing."""
     found = service_mod.host()
     if not found.kind:
         print(f"gbfleet service: {found.why}", file=sys.stderr)
@@ -1874,12 +1916,24 @@ def _clear_spend(name: str, attempt: str) -> int:
         print(f"gbfleet service: {name!r} is not an installed standing watcher (no `--on` in "
               "its unit); nothing to clear", file=sys.stderr)
         return 2
-    if not attempt.strip():
-        print("gbfleet service: name the attempt id the watcher's notice gave", file=sys.stderr)
+    ids = [a.strip() for a in attempts if a.strip()]
+    if list_only and ids:
+        print("gbfleet service: --list prints the window and clears nothing; "
+              "pass attempt ids without --list", file=sys.stderr)
         return 2
-    spend_mod.clear_unreported(watcher_mod.state_dir(event), attempt.strip())
-    print(f"{name}: attempt {attempt.strip()} cleared; the watcher's next cycle may start work "
-          "if nothing else blocks it")
+    if list_only:
+        return _list_unreported(name, event, argv or [], found.kind)
+    if not ids:
+        print("gbfleet service: name the attempt ids the watcher's notice gave, "
+              "or pass --list to see them", file=sys.stderr)
+        return 2
+    written = spend_mod.clear_unreported(watcher_mod.state_dir(event), *ids)
+    if len(written) == 1:
+        print(f"{name}: attempt {written[0]} cleared; the watcher's next cycle may start work "
+              "if nothing else blocks it")
+    else:
+        print(f"{name}: attempts {', '.join(written)} cleared; the watcher's next cycle may "
+              "start work if nothing else blocks it")
     return 0
 
 
@@ -1925,7 +1979,7 @@ def _service(args) -> int:
         return code
 
     if act == "clear-spend":
-        return _clear_spend(args.name, args.attempt)
+        return _clear_spend(args.name, list(args.attempt or []), list_only=bool(args.list))
 
     if act == "uninstall":
         # GRPH-2395. A `--prd` / `--line` unit's one-scope drain record is released with the

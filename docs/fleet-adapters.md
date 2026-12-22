@@ -397,9 +397,13 @@ A child that finishes with no token report is spend **unknown**, not zero. By de
 watcher warns once per attempt (a notice naming the attempt and item), counts it as 0 toward the
 cap, reports the count of unknown-spend children in each pass as a log line (not a hook-firing
 notice), and keeps starting work;
-`--strict-spend` on `install`/`until --on` opts into blocking new starts on an unreported attempt
-until a person runs `gbfleet service clear-spend` (GRPH-2713). The measured cap blocks at `--cap`
-either way. See [the standing watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
+`--strict-spend` on `install`/`until --on` opts into blocking new starts while any attempt in the
+window has no token report (GRPH-2713). The notice names how many there are and lists every
+attempt id — the first few, and a count of the rest, when there are many (GRPH-2737). Clear them
+in one call: `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
+`gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the last 24
+hours and clears nothing. The measured cap blocks at `--cap` either way. See [the standing
+watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
 
 | adapter | reports tokens | read from |
 |---|---|---|
