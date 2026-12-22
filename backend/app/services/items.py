@@ -414,24 +414,42 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     and identity are per-project — so quietly dropping it would hide a caller's mistake
     instead of correcting it.
 
-    `resolve_prd` itself stays global on purpose. It also resolves the entity a call
-    *addresses*, and `prd_coverage("GRPH-P22")` legitimately crosses projects because the
-    caller may not hold that project as their key's default.
+    A stored id is unique per project, not per box (GRPH-2537). Console ids such as
+    ``PRD-2`` exist in more than one project. The owner check used to be one
+    ``select(Prd.project_id).where(Prd.id == resolved)`` via ``db.scalar``, which returns
+    whichever row the engine gives first. When that row was the other project's, a drain
+    scoped to this project's copy failed every cycle (GRPH-2741). With ``project_id``
+    given, the reference is this project's PRD when this project holds the resolved id.
+    It is refused only when this project has no such row and another project does.
+
+    A shared stored id does not resolve globally: ``LedgerSession.get`` returns None when
+    more than one row holds it, so an id this project holds is read from the composite
+    key before the check. ``resolve_prd`` itself stays global on purpose. It also resolves
+    the entity a call *addresses*, and ``prd_coverage("GRPH-P22")`` legitimately crosses
+    projects because the caller may not hold that project as their key's default.
     """
     if not prd_id:
         return prd_id
     resolved = keys.resolve_prd(db, prd_id)
+    if not project_id:
+        return resolved if resolved is not None else prd_id
     if resolved is None:
-        return prd_id
-    if project_id:
-        owner = db.scalar(select(Prd.project_id).where(Prd.id == resolved))
-        if owner and owner != project_id:
-            raise ValueError(
-                f"{prd_id} belongs to project {owner!r}, not {project_id!r} — an item "
-                "cannot reference a PRD in another project. PRD numbering is per-project, "
-                "so this key means a different document here or nothing at all."
-            )
-    return resolved
+        owned = db.get(Prd, (project_id, prd_id))
+        if owned is not None:
+            resolved = owned.id
+    candidate = resolved if resolved is not None else prd_id
+    in_project = db.get(Prd, (project_id, candidate))
+    if in_project is not None:
+        return in_project.id
+    other = db.scalar(
+        select(Prd.project_id).where(Prd.id == candidate, Prd.project_id != project_id))
+    if other:
+        raise ValueError(
+            f"{prd_id} belongs to project {other!r}, not {project_id!r} — an item "
+            "cannot reference a PRD in another project. PRD numbering is per-project, "
+            "so this key means a different document here or nothing at all."
+        )
+    return resolved if resolved is not None else prd_id
 
 
 def list_items(db: Session, project_id: str | None = None, status: str | None = None) -> list[Item]:
