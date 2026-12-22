@@ -17,6 +17,8 @@ Two claims are pinned here, and the second is the one that makes the first safe:
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from gbfleet import spend
@@ -107,6 +109,48 @@ def test_a_budget_over_an_adapter_that_reports_nothing_is_refused():
 
 def test_an_adapter_that_reports_is_accepted():
     until.check_budget_can_be_enforced("gbagent", 500)
+
+
+# ---- the watcher cap's unknown spend (GRPH-2713) -------------------------------------------
+#
+# assess is the decision; the gate and the watcher cycle that consume it are tested in
+# test_watcher_spend_cap.py. Both layers matter: a correct assess nobody calls is a clean
+# report wearing different clothes.
+
+NOW = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+
+
+def _attempt(i, tin, tout, hours_ago=1):
+    return {"id": i, "item_id": f"GRPH-{i}", "tokens_in": tin, "tokens_out": tout,
+            "reported_at": (NOW - timedelta(hours=hours_ago)).isoformat()}
+
+
+def test_assess_names_unknown_spend_and_does_not_block_by_default():
+    rows = [_attempt("a", 100, 50), _attempt("x", None, None)]
+    got = spend.assess(rows, 300, now=NOW)
+    assert got["blocked"] == "" and got["spent"] == 150
+    assert got["unknown"] == [{"attempt": "x", "item": "GRPH-x"}]
+
+
+def test_assess_blocks_on_unknown_spend_only_under_strict():
+    rows = [_attempt("x", None, None)]
+    assert spend.assess(rows, 300, now=NOW)["blocked"] == ""
+    got = spend.assess(rows, 300, now=NOW, strict=True)
+    assert "no token report" in got["blocked"] and got["key"] == "unreported:x"
+
+
+def test_assess_counts_unknown_as_zero_toward_the_cap_not_as_a_block():
+    """The cap is measured tokens only: an unknown child neither fires it nor hides it."""
+    rows = [_attempt("a", 200, 100), _attempt("x", None, None)]
+    got = spend.assess(rows, 300, now=NOW)
+    assert "spend cap" in got["blocked"] and got["spent"] == 300
+    assert got["unknown"] == [{"attempt": "x", "item": "GRPH-x"}]
+
+
+def test_assess_excludes_cleared_and_out_of_window_attempts_from_unknown():
+    rows = [_attempt("x", None, None), _attempt("old", None, None, hours_ago=25)]
+    got = spend.assess(rows, 300, now=NOW, skip={"x"})
+    assert got["unknown"] == [] and got["blocked"] == ""
 
 
 def test_reporting_is_derived_from_the_reader_not_a_second_declaration():

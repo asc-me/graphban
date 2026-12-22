@@ -168,6 +168,14 @@ gbfleet service install --name grph-prd --every 300 -- \
 - **`--cap TOKENS` is required with `--on`, and it has no default.** It is the tokens the
   watcher's children may spend in any rolling 24 hours. Without it `install` and `until` both
   refuse.
+- **A child that finishes with no token report is a warning, not a hold (GRPH-2713).** Its
+  spend is unknown: the watcher counts it as 0 toward the cap, posts one notice naming the
+  attempt and item ("spend unknown for one child … counted as 0 toward the cap"), says how
+  many children spent unknown in each pass, and keeps starting work. One silent child does
+  not stop every PRD on the watcher. Pass `--strict-spend` (beside `--cap`, after `--`) to
+  opt into the hold: an unreported attempt then blocks new starts until a person runs
+  `gbfleet service clear-spend --name <unit> <attempt>`, which is the behaviour before
+  GRPH-2713. The measured cap blocks at `--cap` either way.
 - **Each cycle starts a drain only for a PRD that is `approved`, has `watcher_opt_in` set, and
   has tasks filed**, and only when no drain for it is already running. Every other PRD is
   skipped, one log line each, naming why:

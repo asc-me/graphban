@@ -82,8 +82,10 @@ def over(spend: dict[str, dict], budget: int | None) -> str:
 # One cap per watcher, in tokens, over a rolling 24 hours. The window is read from the server's
 # attempt records for the children THIS watcher started (`GET /api/fleet/watcher-attempts`),
 # because the box keeps no timestamped spend history. A running child has no record yet, so it
-# counts once it exits. A finished child with no token report is not zero: it blocks the next
-# start until a person clears it.
+# counts once it exits. A finished child with no token report is spend UNKNOWN, not zero: by
+# default the watcher warns once per attempt, counts it as 0 toward the cap and keeps starting
+# work (GRPH-2713 — one silent child must not stop every PRD on the watcher). `--strict-spend`
+# opts into the old hold: an unreported attempt blocks the next start until a person clears it.
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -92,6 +94,9 @@ from typing import Callable
 
 WINDOW = timedelta(hours=24)
 _CLEARED = "cap-cleared.json"
+#: Attempts the watcher has already warned about (default mode). On disk like `_CLEARED`, so a
+#: restart or a pause repeats nothing; pruned to the window, so it does not grow without bound.
+_NOTIFIED = "cap-notified.json"
 
 
 def _when(row: dict) -> datetime:
@@ -114,27 +119,52 @@ def cleared(directory: Path) -> set[str]:
 
 
 def clear_unreported(directory: Path, attempt_id: str) -> None:
-    """A person's act: stop an unreported child blocking this watcher's starts."""
+    """A person's act: stop an unreported child blocking this watcher's starts (`--strict-spend`),
+    and silence its unknown-spend warning either way."""
     directory.mkdir(parents=True, exist_ok=True)
     (directory / _CLEARED).write_text(json.dumps(sorted(cleared(directory) | {attempt_id})))
 
 
-def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozenset()) -> dict:
-    """`{"blocked": reason|"", "key": str, "spent": int}` for the attempt records in the window.
+def notified(directory: Path) -> set[str]:
+    """The unreported attempts this watcher has already warned about (default mode)."""
+    try:
+        return set(json.loads((directory / _NOTIFIED).read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+def _record_notified(directory: Path, attempts: set[str]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / _NOTIFIED).write_text(json.dumps(sorted(attempts)))
+
+
+def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozenset(),
+           strict: bool = False) -> dict:
+    """`{"blocked": reason|"", "key": str, "spent": int, "unknown": [rows]}` for the window.
 
     `key` names the condition so a notice is posted once per condition, not once per cycle.
+    `unknown` names every attempt in the window that reported no tokens (`{"attempt", "item"}`,
+    a cleared one excluded): spend that cannot be known, never folded in as a measured zero.
+
+    By default an unknown spend does not block — it counts as 0 toward the cap and the caller
+    warns (GRPH-2713). `strict` is the owner's opt-in (`--strict-spend`): the first unreported
+    attempt blocks the next start until a person clears it, as it always did before.
     """
     inside = [r for r in rows if now - WINDOW < _when(r) <= now]
-    for row in inside:
-        if row["id"] not in skip and _tokens(row) is None:
-            return {"blocked": (f"child {row.get('item_id') or row['id']} (attempt {row['id']}) "
-                                "finished with no token report, so the spend cannot be known. "
-                                "Not starting new work until a person clears it"),
-                    "key": f"unreported:{row['id']}", "spent": 0}
+    unknown = [{"attempt": r["id"], "item": r.get("item_id")} for r in inside
+               if r["id"] not in skip and _tokens(r) is None]
+    if strict:
+        for row in inside:
+            if row["id"] not in skip and _tokens(row) is None:
+                return {"blocked": (f"child {row.get('item_id') or row['id']} "
+                                    f"(attempt {row['id']}) finished with no token report, so "
+                                    "the spend cannot be known. Not starting new work until a "
+                                    "person clears it"),
+                        "key": f"unreported:{row['id']}", "spent": 0, "unknown": unknown}
     counted = sorted((_when(r), _tokens(r) or 0) for r in inside)
     used = sum(t for _, t in counted)
     if used < cap:
-        return {"blocked": "", "key": "", "spent": used}
+        return {"blocked": "", "key": "", "spent": used, "unknown": unknown}
     # Room opens when enough of the oldest spend leaves the window to drop below the cap.
     running, opens = used, None
     for at, tokens in counted:
@@ -151,7 +181,7 @@ def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozen
         when = "unknown"
     return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({used} spent). Not "
                         f"starting new work; running children finish. Room opens at {when}"),
-            "key": f"cap:{cap}", "spent": used}
+            "key": f"cap:{cap}", "spent": used, "unknown": unknown}
 
 
 def due(latest: dict | None, condition: str) -> bool:
@@ -167,20 +197,59 @@ def due(latest: dict | None, condition: str) -> bool:
     return latest.get("condition") != condition or bool(latest.get("started_since"))
 
 
+def _warn_unknown(unknown: list[dict], directory: Path,
+                  post: Callable[[str, str], None],
+                  notice: Callable[[str], None]) -> None:
+    """One notice per unreported attempt, once, and the pass's count of them (GRPH-2713).
+
+    The server keeps only the watcher's LATEST notice, so it cannot say which attempts were
+    already warned about while work keeps starting; the disk record does, and survives a
+    restart like `cap-cleared.json`. A notice that did not land is not recorded, so the next
+    cycle retries it. Attempts that left the window (or were cleared) leave the record too."""
+    if not unknown:
+        return
+    said = notified(directory)
+    landed: set[str] = set()
+    for u in unknown:
+        attempt = u["attempt"]
+        if attempt in said:
+            continue
+        text = (f"spend unknown for one child: {u['item'] or attempt} (attempt {attempt}) "
+                "finished with no token report; counted as 0 toward the cap")
+        try:
+            post(f"unreported:{attempt}", text)
+        except Exception as exc:  # noqa: BLE001 — still said locally; next cycle retries
+            text = f"{text} (the drain notice did not land: {exc})"
+        else:
+            landed.add(attempt)
+        notice(text)
+    keep = (said & {u["attempt"] for u in unknown}) | landed
+    if keep != said:
+        _record_notified(directory, keep)
+    notice(f"spend unknown for {len(unknown)} child(ren) in the last 24 hours; "
+           "counted as 0 toward the cap")
+
+
 def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
          latest: Callable[[], dict | None],
          post: Callable[[str, str], None],
          notice: Callable[[str], None] = lambda text: None,
-         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+         strict: bool = False,
          ) -> Callable[[], str]:
     """The check a watcher runs before each start: "" to go ahead, else why it must not.
 
-    Posts one drain notice per stretch over the cap (or per named unreported child) through
-    `post(condition, text)`, deciding from `latest()` — the watcher's last notice on the
-    server and whether it has started anything since — so a restart or a pause loses
-    nothing and repeats nothing. `notice` is the local echo (log line, `--on-notify` hook)
-    of a notice that was due. A server that cannot be read refuses the start: an unreadable
-    spend is not zero; an unreadable last notice posts nothing rather than risk a repeat.
+    Posts one drain notice per stretch over the cap through `post(condition, text)`, deciding
+    from `latest()` — the watcher's last notice on the server and whether it has started
+    anything since — so a restart or a pause loses nothing and repeats nothing. `notice` is
+    the local echo (log line, `--on-notify` hook) of a notice that was due. A server that
+    cannot be read refuses the start: an unreadable spend is not zero; an unreadable last
+    notice posts nothing rather than risk a repeat.
+
+    An attempt that reported no tokens is spend unknown: by default it warns once per attempt
+    and counts as 0 toward the cap, and work starts (GRPH-2713). `strict` (`--strict-spend`)
+    is the owner's opt-in to the old hold — the first unreported attempt blocks until a person
+    clears it, posted once per condition like the cap.
     """
     def check() -> str:
         now = clock()
@@ -188,7 +257,9 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
             rows = fetch(now - WINDOW)
         except Exception as exc:  # noqa: BLE001 — any read failure blocks, never starts
             return f"spend cap could not be checked ({exc}); not starting new work"
-        got = assess(rows, cap, now=now, skip=cleared(directory))
+        got = assess(rows, cap, now=now, skip=cleared(directory), strict=strict)
+        if not strict:
+            _warn_unknown(got["unknown"], directory, post, notice)
         if not got["blocked"]:
             return ""
         try:
