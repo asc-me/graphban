@@ -1735,10 +1735,36 @@ def _start(
                 bounced = wt_mod.bounce_branch_of(row)
                 if not bounced:
                     # GRPH-1390: a committed or salvaged prior attempt is continued, never
-                    # rebuilt from the base.
-                    bounced = wt_mod.prior_branch_of(repo, row, base)
+                    # rebuilt from the base. GRPH-2735: a `--late` divert whose tip descends
+                    # from that attempt is the head the salvage was published on. Resuming
+                    # the attested ref drops it. A divert that does not descend is named,
+                    # with both tips, and the recorded branch is what continues.
+                    choice = wt_mod.prior_resume(repo, row, base, seat.item or "")
+                    bounced = choice.branch
+                    if bounced and choice.why:
+                        observe.emit(
+                            "continue_prior_branch", branch=bounced, item=seat.item,
+                            detail=choice.why,
+                        )
+                        # The child registers on this worktree's branch. Claim copies the
+                        # agent's branch onto the item (items._try_claim), so the ledger,
+                        # the PR and the next salvage name the divert. This row follows now
+                        # so the rest of the wave agrees. Do not post kind=moved: that
+                        # marker is a non-fast-forward push the remote refused (GRPH-2479).
+                        recorded = str((row or {}).get("branch") or "").strip()
+                        if row is not None and recorded and recorded != bounced:
+                            row["branch"] = bounced
+                    elif bounced and not choice.refused:
+                        observe.emit(
+                            "continue_prior_branch", branch=bounced, item=seat.item,
+                        )
                     if bounced:
-                        observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
+                        for name, tip, recorded_tip, detail in choice.refused:
+                            observe.emit(
+                                "continue_prior_branch", branch=bounced, item=seat.item,
+                                divert=name, divert_tip=tip, recorded_tip=recorded_tip,
+                                detail=detail,
+                            )
             if bounced and bounced in taken:
                 # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
                 # branch has no PR, and the item would go to review naming it, refused to
@@ -1747,7 +1773,10 @@ def _start(
                 raise ResumeBlocked(seat.item or "", bounced,
                                     "" if holder is None else str(holder))
             if bounced:
-                slot = bounced.rsplit("-", 1)[-1] or slot
+                # The slot is the branch the divert was cut from. The divert's
+                # own last segment is `late` (or a sha) for every item, so two
+                # resumes in one wave shared `<wave>-late-bounce` (GRPH-2735).
+                slot = wt_mod.resume_slot(bounced) or slot
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
                 if holder is not None and _reclaim_idle_worktree(
@@ -1813,7 +1842,7 @@ def _start(
                     if orphan.branch in taken:
                         orphan = None
                 if orphan is not None:
-                    slot = orphan.branch.rsplit("-", 1)[-1] or slot
+                    slot = wt_mod.resume_slot(orphan.branch) or slot
                     agent_slot = f"{wave_name}-{slot}"
                     target = workspace / f"{wave_name}-{slot}-resume"
                     # GRPH-2048. An earlier resume's checkout at this path, or
