@@ -403,7 +403,11 @@ def probe_push(root: Path, remote: str) -> PushProbe:
     up-to-date branch answers "Everything up-to-date". GitHub refuses a read-only deploy
     key at the receive-pack handshake, so a dry run is enough to hear it.
     """
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    # GRPH-2632. The drain's push probe uses the same App token as the pushes that
+    # follow it: a host with no personal SSH key still builds when the App covers
+    # the repository. `git_env` is None when there is nothing to overlay.
+    from . import worktree as wt_mod
+    env = wt_mod.git_env(root) or {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
         proc = subprocess.run(
             ["git", "push", "--dry-run", "--no-verify", remote, f"HEAD:{PROBE_REF}"],

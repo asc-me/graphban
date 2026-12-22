@@ -170,6 +170,7 @@
 "tests/test_drain_merger_lease.py": 7.57,
 "tests/test_drain_scope_notice.py": 1.24,
 "tests/test_drain_spend.py": 3.33,
+"tests/test_drain_tokens.py": 10.88,
 "tests/test_drains.py": 10.44,
 "tests/test_drains_join.py": 1.81,
 "tests/test_drains_merger_gh.py": 1.96,

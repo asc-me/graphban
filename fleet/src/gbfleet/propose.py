@@ -72,12 +72,14 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
-    from . import github_rate
+    from . import github_rate, github_token
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
+    # GRPH-2632. While the box's App token is in use it is the credential this call acts
+    # as (GH_TOKEN outranks the host's stored gh login); None keeps the person's login.
     done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=github_token.env())
     github_rate.note(done, repo=repo)
     return done
 

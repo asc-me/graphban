@@ -386,8 +386,9 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             raise AttemptRefused("run not found", status=404)
     if run_id is not None:
         from app.models import ApiKey
-        for k in db.scalars(select(ApiKey).where(
-                ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all():
+        scratch_keys = list(db.scalars(select(ApiKey).where(
+            ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
+        for k in scratch_keys:
             k.revoked = True
         # A run posts once. Completeness is the baseline row later posts join, not
         # this post's outcome count (GRPH-2656).
@@ -417,6 +418,14 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             open_row.adapter = adapter
             open_row.gbfleet_version = gbfleet_version or open_row.gbfleet_version
             db.flush()
+            if run_id is not None:
+                # GRPH-2632 (P134 owner decision 7): the revoked scratch credentials take
+                # their outstanding GitHub tokens with them. After the flush, so the
+                # revocation's commit publishes the whole post, not the revocation alone.
+                from app.services import drains as drains_svc
+
+                for k in scratch_keys:
+                    drains_svc.revoke_github_tokens_for_key(db, k.id)
             return view(open_row)
     reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
     walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
@@ -428,6 +437,13 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         wall_seconds=float(sum(walls)) if walls else None, **ident)
     db.add(row)
     db.flush()
+    if run_id is not None:
+        # GRPH-2632: as on the join path above — the post and the token revocation commit
+        # together, so a failed post never leaves a revoked key behind.
+        from app.services import drains as drains_svc
+
+        for k in scratch_keys:
+            drains_svc.revoke_github_tokens_for_key(db, k.id)
     return view(row)
 
 
