@@ -184,7 +184,7 @@ function DiagramTextEditor({
           type="button"
           onClick={onClose}
           data-testid="diagram-close"
-          className="rounded-lg border border-line-2 bg-surface-2 px-2.5 py-1 text-[11.5px] text-fg-2 hover:border-control-hover"
+          className="rounded-lg border border-control bg-surface-2 px-2.5 py-1 text-[11.5px] text-fg-2 hover:border-control-hover"
         >
           Close diagram
         </button>
@@ -261,7 +261,7 @@ export function DiagramTextSlot({
                 "rounded-lg border px-2.5 py-1 text-[11.5px]",
                 openIndex === b.index
                   ? "border-accent/30 bg-accent/10 text-accent"
-                  : "border-line-2 bg-surface-2 text-fg-2 hover:border-control-hover",
+                  : "border-control bg-surface-2 text-fg-2 hover:border-control-hover",
               )}
             >
               {openLabel(b, blocks)}
