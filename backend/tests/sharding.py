@@ -103,6 +103,12 @@ file that put the unweighted count at 26. Three serial Postgres passes beside
 the same 34 reference files (committed sum 63.26), 264 passed each pass:
 1.154/1.408/1.368s. The references ran at 0.7951x, 0.7930x and 0.7732x, so each
 pass divided by that pass's ratio is 1.451/1.776/1.769, median 1.77.
+
+On 2026-12-22 `tests/test_decompose_touchpoints_existing_view.py` was the file
+that put the unweighted count at 26. Three serial Postgres passes beside 34
+reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.26):
+4.306/3.603/3.704s. The references ran at 0.9272x, 0.9170x and 0.9192x, so
+each pass divided by that pass's ratio is 4.644/3.929/4.030, median 4.03.
 """
 from __future__ import annotations
 
