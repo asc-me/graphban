@@ -50,18 +50,16 @@ def _post_lease(client, payload: dict):
     alive — the release this item exists to prevent. Raises the last error when every
     attempt fails; the caller records that as a missed beat, never as a lapse or a release.
     """
-    last: ObservationRefused | None = None
     for attempt in range(LEASE_RETRIES + 1):
         try:
             return client.post_observation(**payload)
         except ObservationRefused as exc:
-            if exc.status not in LEASE_RETRY_HTTP:
+            # A non-gateway status, or the last attempt, is this beat's answer. Raising
+            # here (not `assert`) keeps the check under `python -O`: bandit B101, and an
+            # assert would be compiled out of the wheel the drain actually runs.
+            if exc.status not in LEASE_RETRY_HTTP or attempt >= LEASE_RETRIES:
                 raise
-            last = exc
-            if attempt < LEASE_RETRIES:
-                _lease_backoff(LEASE_BACKOFF * (2 ** attempt))
-    assert last is not None
-    raise last
+            _lease_backoff(LEASE_BACKOFF * (2 ** attempt))
 
 
 def note_refused(wave, item_id: str, failure: str, exc: Exception) -> None:
