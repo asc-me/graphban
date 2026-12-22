@@ -1519,9 +1519,26 @@ def _newest_manifest_change(repo: pathlib.Path, rng: str, run) -> str:
 
 
 def _newer_commit(repo: pathlib.Path, a: str, b: str, run) -> str:
-    """The newer of two shas in this repo; either one when the other is empty."""
+    """The descendant of two shas; either one when the other is empty.
+
+    Ancestry, not committer date. `git rev-list --max-count=1 a b` orders by date
+    and, on a tie, returns the first sha. Two commits in the same second, or a
+    skewed clock, then name the ancestor: a later version-line commit never raised
+    the RELEASED_WITH floor, so the floor test stayed green when that line counted
+    as backend (GRPH-2699). When neither contains the other, date is the remaining
+    signal. An unreadable pair is unmeasured, not a guess.
+    """
     if not a or not b or a == b:
         return a or b
+    a_of_b = run(repo, "merge-base", "--is-ancestor", a, b, check=False)
+    if a_of_b.returncode == 0:
+        return b
+    b_of_a = run(repo, "merge-base", "--is-ancestor", b, a, check=False)
+    if b_of_a.returncode == 0:
+        return a
+    if a_of_b.returncode != 1 or b_of_a.returncode != 1:
+        raise RuntimeError(
+            f"could not order {a[:12]} and {b[:12]}: the interval is unmeasured")
     proc = run(repo, "rev-list", "--max-count=1", a, b, check=False)
     newer = (proc.stdout or "").strip()
     if proc.returncode != 0 or not newer:
