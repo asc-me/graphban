@@ -17,11 +17,49 @@ import time
 from . import host_id as host_id_mod
 from . import observe
 from . import worktree as wt_mod
+from .client import ObservationRefused
 
 #: HTTP statuses that mean THIS KEY will never record a receipt for this wave (GRPH-1648):
 #: 403 is a key that cannot supervise, 404 the masked "a seat this key did not cut". Neither
 #: clears by retrying, so the second and later ones are counted, not printed.
 RECEIPTS_BLOCKED = (401, 403, 404)
+
+#: HTTP statuses on a LEASE extension that retry (GRPH-2685, the GRPH-2676 policy): a bad
+#: gateway / unavailable / gateway timeout is the box failing to answer, not a refusal. A
+#: lease post is idempotent — it only moves `claimed_at` forward — so re-posting after a
+#: gateway error cannot double-write a receipt the way an attestation could, and needs no
+#: receipt-read before the retry. Every other status (a 403/404/422) and every non-gateway
+#: error stays fatal to this beat: retrying all 5xx is explicitly not the decision.
+LEASE_RETRY_HTTP = (502, 503, 504)
+#: Retries after the first attempt, and the base backoff. Bounded so a standing outage costs
+#: a few seconds per beat rather than the poll loop; the whole retry fits well inside the
+#: 600s lease it exists to keep alive.
+LEASE_RETRIES = 3
+LEASE_BACKOFF = 1.0
+
+
+def _lease_backoff(seconds: float) -> None:
+    """The only sleep the lease retry owns. A test records this call instead of waiting."""
+    time.sleep(seconds)
+
+
+def _post_lease(client, payload: dict):
+    """Post `kind=lease`, retrying a 502/503/504 (GRPH-2685).
+
+    A gateway error left the extension to fail and the lease to lapse while the child was
+    alive — the release this item exists to prevent. Raises the last error when every
+    attempt fails; the caller records that as a missed beat, never as a lapse or a release.
+    """
+    for attempt in range(LEASE_RETRIES + 1):
+        try:
+            return client.post_observation(**payload)
+        except ObservationRefused as exc:
+            # A non-gateway status, or the last attempt, is this beat's answer. Raising
+            # here (not `assert`) keeps the check under `python -O`: bandit B101, and an
+            # assert would be compiled out of the wheel the drain actually runs.
+            if exc.status not in LEASE_RETRY_HTTP or attempt >= LEASE_RETRIES:
+                raise
+            _lease_backoff(LEASE_BACKOFF * (2 ** attempt))
 
 
 def note_refused(wave, item_id: str, failure: str, exc: Exception) -> None:
@@ -134,8 +172,10 @@ def keep(wave, children, client, *, now: float | None = None) -> None:
             if commit:
                 payload["commit"] = commit
             try:
-                reply = client.post_observation(**payload)
+                reply = _post_lease(client, payload)
             except Exception as exc:  # noqa: BLE001 — a wave is not broken by a missed beat
+                # A failed extension is a missed beat, not a lapse: the claim is unknown,
+                # never read as released. Only the server's own clock releases a lease.
                 note_refused(wave, item_id, "lease not extended", exc)
                 continue
             if (isinstance(reply, dict) and reply.get("extended") is False
