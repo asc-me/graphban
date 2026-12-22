@@ -187,10 +187,17 @@ def test_spawn_kwargs_match_the_platform():
 
 # --- the process tree --------------------------------------------------------------
 
+# The marker is published by rename, never written in place: the parent polls
+# `marker.exists()`, and a file created by `open(path, 'w')` exists before its pid is
+# flushed. On a loaded Windows runner the poll caught that window and `int('')` raised
+# (CI, 2026-12-21). Existence must mean the content is complete.
 _SPAWNS_A_HELPER = (
-    "import subprocess, sys, time\n"
+    "import os, subprocess, sys, time\n"
     "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
-    "open(sys.argv[1], 'w').write(str(h.pid))\n"
+    "tmp = sys.argv[1] + '.tmp'\n"
+    "with open(tmp, 'w') as f:\n"
+    "    f.write(str(h.pid))\n"
+    "os.replace(tmp, sys.argv[1])\n"
     "time.sleep(300)\n"
 )
 

@@ -314,6 +314,33 @@ def test_a_fleet_release_without_a_blocker_lands_on_next(db, path):
     assert not any("blocker cleared" in n for n in _notes(it))
 
 
+_SWEEPS = {k: _RELEASES[k] for k in ("quarantine", "end_wave", "retire_wave")}
+
+
+@pytest.mark.parametrize("path", sorted(_SWEEPS))
+def test_a_sweep_that_clears_a_claim_emits_an_event(db, path):
+    """GRPH-2685. These sweeps write `claimed_by=None` directly and used to leave no item
+    event, so a real claim-clear was silent — a wiped builder could not tell it apart from
+    a misread failed read. Each now records the item, the holder and the path.
+
+    Sabotage: drop the `_record_claim_release_events` call from the sweep. No event lands.
+    """
+    from app.models import Event
+    release, make_agent = _SWEEPS[path]
+    agent = make_agent(db)
+    it = _held(db, agent, "")
+    release(db, agent, it)
+    db.refresh(it)
+    assert it.claimed_by is None
+    ev = list(db.scalars(sa.select(Event).where(
+        Event.action == "claim_released_by_sweep", Event.target_id == it.id)).all())
+    assert len(ev) == 1, path
+    meta = ev[0].meta
+    assert meta["item"] == it.key
+    assert meta["holder"] == agent.id
+    assert meta["path"] == path
+
+
 def _red(monkeypatch):
     from app.services import fleet
     from app.services import rule_toggles as T

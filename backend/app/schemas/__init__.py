@@ -628,6 +628,8 @@ class ProjectOut(ORMModel):
     # The release branch, set on this box (PRD-P57 S2). Null is unmeasured, never `main`.
     release_ref: str | None = None
     repo_url: str | None = None
+    # GRPH-2689: every repository the project owns, `repo_url` first. [] = never set.
+    repos: list[str] = []
     publish_to_org: dict = {"specs": True, "item_digests": True}
     # GRPH-2406: PRDs approved from now on start opted in to the standing watcher.
     watcher_opt_in_on_approval: bool = False
@@ -847,12 +849,18 @@ class ItemOut(ORMModel):
     #: project, the filing agent (null when the call had none), the key, and the waiting
     #: item (null when none was named). Omitted when null so a list row stays the pinned set.
     filed_from: dict | None = None
+    #: Cherry-pick onto `stable` (GRPH-2622), from `Item.backport_public`. Omitted
+    #: when null so a list row that is not a backport stays the pinned set, and a
+    #: missing field cannot be read as on stable.
+    backport: dict | None = _key("backport_public", default=None)
 
     @model_serializer(mode="wrap")
     def _omit_absent_filing(self, handler):
         data = handler(self)
         if data.get("filed_from") is None:
             data.pop("filed_from", None)
+        if data.get("backport") is None:
+            data.pop("backport", None)
         return data
 
     @field_validator("decision", mode="before")
@@ -888,6 +896,8 @@ class ItemWritten(ItemOut):
         # The parent serializer does not run for this subclass. Same omission.
         if data.get("filed_from") is None:
             data.pop("filed_from", None)
+        if data.get("backport") is None:
+            data.pop("backport", None)
         return data
 
 
@@ -1405,6 +1415,9 @@ class SyncStatusOut(BaseModel):
     # GRPH-1575: the sign-in in flight, shown only to a box admin — the code a person types,
     # never the device code. None when nothing is in flight (or the viewer cannot link).
     pending_sign_in: "SyncPendingSignIn | None" = None
+    # GRPH-2537: undismissed PRD renames for the projects this person can read.
+    # Empty is "none open", which is a different fact from a client that predates the field.
+    renumbers: list[dict] = []
 
 
 class SyncOrgIdentity(BaseModel):
@@ -1567,6 +1580,9 @@ class ProjectUpdate(BaseModel):
     release_ref: str | None = None
     # Null or blank clears; stored normalized (services/projects.normalize_repo_url).
     repo_url: str | None = None
+    # GRPH-2689: the whole list, replacing the old one; each entry normalized, duplicates
+    # dropped, order kept (the first becomes `repo_url`). [] clears. Omit for no change.
+    repos: list[str] | None = None
 
     @field_validator("accent")
     @classmethod

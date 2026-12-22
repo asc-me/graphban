@@ -36,6 +36,7 @@ from . import drain_cycle as drain_cycle_mod
 from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
+from . import github_rate
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -54,7 +55,7 @@ from . import heartbeat as heartbeat_mod
 from .heartbeat import lapsed_under_live
 from . import spend as spend_mod
 from . import touchpoints as tp_mod
-from .spawn import LaunchFailed, VendorLimit
+from .spawn import LaunchFailed, ModelLimited, VendorLimit
 from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
@@ -76,7 +77,7 @@ from .supervisor import (
 from .until_record import (
     _OPEN_STATUSES, _CONFIG_CODES, ConfigError, read_drain, DrainView, SCOPE_CHECK_SECONDS,
     ScopeWatch, _scope_notice, drain_scope_pass, _drain_capacity, ensure_scope_record,
-    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, foreign_record,
+    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, foreign_record, record_repo,
     _SERVICE_NAME_ENV,
     _SERVICE_EVERY_ENV, service_drain, _merge_pending, _prd_open_items, PERSON_WAIT_TAGS,
     _missing_for_build,
@@ -87,10 +88,12 @@ from .until_notices import (
     FRUITLESS_BACKOFF_S, FRUITLESS_BACKOFF_MAX_S, SpawnTransient, _TRANSIENT_SIGNS,
     transient_spawn_failure, SlotStall, CapError, Report, _prd_stuck, notify_outcome,
     PRUNE_RECHECK_SECONDS, PRUNE_PR_LIMIT, _wave_prs, _prune_wave_slots, _note_slot_stall,
+    notify_worktree_unavailable,
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
     notify_no_progress, stage_timings_path, reservation_waits_path, time_stages,
+    notify_rate_limit,
     _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
@@ -132,14 +135,16 @@ from .until_merge import (
 )
 from .until_delegate import (
     CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, _effort_of, _fall_back,
-    notify_adapter_dead, _records_for, _ENTITLEMENT_LADDER, _ENTITLEMENT_USABLE, _aware, _rung_of,
+    notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
+    _ENTITLEMENT_USABLE, _aware, _rung_of,
     _adapter_vendors, _refresh_entitlement_registry, _ledger_row_for_record, _budget_spent_row,
     _record_sort_key, _ordered_records, _next_record, _mark_exhausted, _selecting,
     _capacity_detail, _report_capacity_utilization, _line_idle_for_bench, _need_past_refusals,
     _bench_wait_reason, BENCH_READ_SECONDS, _BenchWait, _BENCH_REFUSALS_LOGGED,
     _bench_request_tick, _spawn_one, _contention, _sharing, _free_and_blocked, _holders_key,
     _waiting, _review_hold_clause, _soft_key, _overlapping, _merged_on, _held_files, _joined,
-    plan, _outside_repo_rows, _dependency_holds, _scope, _clusters, _CLUSTER_STATUSES, _line_keys,
+    plan, _outside_repo_rows, _dependency_holds, _scope, _clusters, set_wave_repo,
+    _CLUSTER_STATUSES, _line_keys,
     _seat_scope, _delegate_scope, _seed_ready, _ready_rank, NEXT_BEFORE_BACKLOG, _hold, _lift,
     _release_delegated, _adopt_holds, _resume_holds, _rework_line, _keep_for_rework,
     _recheck_holds, _touchpoints_of, _outside, _UNREAD, _base_tree, _touchpoint_present,
@@ -362,6 +367,28 @@ def cross_project_hold(wave) -> bool:
     return True
 
 
+def _tier_lane(want: str, tiers: TierTable | None) -> tuple[str, str] | None:
+    """`(adapter, model)` when `want` is a configured tier that names a model.
+
+    An unmapped tier, or a lane with no model, is not "the limited model": holding it
+    would stop every child on that adapter (GRPH-2665).
+    """
+    if tiers is None or not want or want not in tiers.lanes:
+        return None
+    lane = tiers.resolve(want)
+    if not lane.adapter or not lane.model:
+        return None
+    return lane.adapter, lane.model
+
+
+def _model_hold_covers(wave, unfinished: dict) -> bool:
+    """True when every unfinished item is held on a model usage limit (GRPH-2665)."""
+    held = getattr(wave, "model_holds", None) or {}
+    if not held or not unfinished:
+        return False
+    return all(item in held for item in unfinished)
+
+
 def cross_project_covers(wave, unfinished: dict) -> bool:
     """True when every unfinished item is one of this wave's cross-project waits.
 
@@ -461,9 +488,14 @@ def run(
         raise ConfigError("until needs a planner client, not the supervisor allowlist")
 
     repo, workspace = _rooted(repo, workspace)
+    # GRPH-2690. Never a previous run's repository: set again below once the record is read.
+    set_wave_repo("")
     pool = list(seats or [])
     minted = 0
     wave = Wave()
+    # GRPH-2665. A previous process of this service already learned a model's reset.
+    # Loaded before the first delegate, so that model is not spawned again until then.
+    outcome_mod.load_model_limits(wave.adapters, state)
     view = DrainView(ref=drain) if drain else None
 
     def _stamp(report: Report) -> Report:
@@ -588,6 +620,12 @@ def run(
             # GRPH-2400. A drain already at its shared cap starts nothing: said here, before
             # the lock, the base and the first mint, with which scope used what.
             _spend_cap_reached(view)
+        # GRPH-2690. The repository the run's drain record is pinned to: the divvy asks for
+        # its items only. A `--drain` (or joined) run has the record in hand; a `--prd` /
+        # `--line` run reads the record holding its scope. "" filters nothing.
+        set_wave_repo(view.repo if view is not None
+                      else record_repo(planner, scope=prd or line)
+                      if (prd or line) else "")
         # GRPH-1012. Resolved ONCE for the wave, before anything is cut from it or
         # published against it: the operator's `--base`, else the project's MEASURED
         # gitops base, else the remote's default ref — fetched, and never this checkout's
@@ -666,6 +704,14 @@ def run(
                     f"{fruitless} pass(es) in a row spawned children that claimed nothing; "
                     f"waiting {delay:.0f}s before this one"))
                 sleep(delay)
+                # GRPH-2666. The wait is this run's own decision, not silence: a backoff as
+                # long as `stall_after` used to exit every pass `stall` before it seated
+                # anything, and a stall exit never counts the pass, so the persisted count
+                # never reset and the drain looped. The stall timer starts after the wait.
+                watchdog_mod.current.progress("fruitless_backoff")
+                observe.emit("fruitless_backoff_done", detail=(
+                    f"waited {delay:.0f}s out after {fruitless} fruitless pass(es); "
+                    "resuming"))
             # GRPH-2428. The backstop for any cause: passes that spawn children and move
             # nothing are counted, and at the limit their items are stopped and a person is
             # told once. A stop a person has lifted is read here, before anything is seated.
@@ -685,6 +731,10 @@ def run(
             # never writes a wait file, and a missing file starts the recorder clean.
             _reservation_waits.bind(reservation_waits_path(
                 repo, state, scope=drain or line or prd or ""))
+            # GRPH-2633. The GitHub budget belongs to the host's identity, not the scope:
+            # one file in the state dir, shared by every drain this host serves, so a hold
+            # learned on one scope gates the next. Loaded before the first gh call.
+            github_rate.bind(Path(state) if state else state_root(), repo)
             #: Stage timings of the cycles a hold ran before the last one (GRPH-2457).
             held_stages: dict = {"items": {}, "completed": []}
             #: One cycle is one pass. The wave's facts are cumulative over the process, so
@@ -765,6 +815,7 @@ def run(
                 on_notice=on_notice,
                 drain=view,
                 progress=progress,
+                state=state,
               )
               loop_minted = got.minted
               return got
@@ -982,6 +1033,9 @@ def hold_cycles(
                 f"than {owed:.0f}s from now"))
         wake = waker.wait(cycle_interest(children, progress), interval, at_least=owed)
         watchdog_mod.current.progress(f"wake:{wake.by}")
+        if owed:
+            observe.emit("fruitless_backoff_done", detail=(
+                f"the fruitless backoff ({owed:.0f}s) is over; resuming"))
         if on_wake is not None:
             on_wake(wake)
 
@@ -1260,6 +1314,38 @@ def observations_role_warning(client: Graphban) -> str:
     return ""
 
 
+def _done_for_prune(planner) -> tuple[set[str], set[str]]:
+    """`(done item ids, branches whose recorded items are all done)`.
+
+    The branch half is the item's own `branch` field, not a drain lease
+    (GRPH-2679). The server deletes the lease row when the child finishes, so
+    the checkout's item has to be read from the item record. A branch that
+    nobody records is absent: unknown is not finished. A branch recorded by an
+    item that is not done is absent too. `review` is not done — the branch may
+    still be the only copy of the work under review. An unread board is two
+    empty sets, which removes nothing.
+    """
+    rows = item_status(planner)
+    done = {
+        item for item, row in rows.items()
+        if isinstance(row, dict) and str(row.get("status") or "") == "done"
+    }
+    owners: dict[str, set[str]] = {}
+    for item, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        branch = str(row.get("branch") or "").strip()
+        if branch:
+            owners.setdefault(branch, set()).add(item)
+    finished = {branch for branch, items in owners.items() if items <= done}
+    return done, finished
+
+
+def _done_item_ids(planner) -> set[str]:
+    """Item ids the ledger says are done. An unread board is empty, which removes nothing."""
+    return _done_for_prune(planner)[0]
+
+
 def _loop(
     wave: Wave,
     children: list[Child],
@@ -1300,6 +1386,7 @@ def _loop(
     on_notice: Callable[[dict], None] | None = None,
     drain: "DrainView | None" = None,
     progress: dict | None = None,
+    state: Path | None = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -1328,6 +1415,8 @@ def _loop(
     # Not `delegated`: marking them delegated hides them until the process
     # restarts, and the restart is what the open row then refuses.
     cooled: set[str] = set()
+    # GRPH-2665. (adapter, model) pairs whose usage-limit notice was already sent.
+    announced_limits: set[tuple[str, str]] = set()
     # GRPH-2349. The cooled items whose spawn failed on something transient (origin did
     # not answer). Uncooled at the end of the next exhausted pass whether or not a child
     # is live: clearing `cooled` only when nothing was live kept such an item out of a
@@ -1615,7 +1704,8 @@ def _loop(
     host_leases = (heartbeat_mod.DrainLeases(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
-        tip=heartbeat_mod.remote_tip(repo), state_dir=CONFIG_DIR,
+        tip=heartbeat_mod.remote_tip(repo), landed=heartbeat_mod.merged_landed(repo),
+        state_dir=CONFIG_DIR,
         scopes=sorted(drain.seat_only) if drain.seat_only else None)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to
         # lease from; every real `Graphban` has the method, so a real drain never skips it.
@@ -1624,6 +1714,8 @@ def _loop(
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
+    #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
+    rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
     _resume_holds(planner, held, delegated, repo, base, prd=prd)
     quiet = _quiet_prd(planner, prd, merger, wave, _leave)
@@ -1782,6 +1874,27 @@ def _loop(
                     if chosen[0] and chosen[0] not in wave.vendors_launched:
                         wave.vendors_launched.append(chosen[0])
                     return "spawned"
+                except ModelLimited as caught:
+                    # GRPH-2665. Not a ConfigError and not a cooled failure: the same item
+                    # is offered again until this model has been limited three times, and
+                    # then only that model is held. Withdrawing keeps the delegation from
+                    # sitting open while the next tier on this adapter still spawns.
+                    outcome_mod.save_model_limits(wave.adapters, state)
+                    if seed:
+                        _withdraw_spawn(seed, want or "cheap")
+                        delegated.discard(seed)
+                        retry.discard(seed)
+                    key = (caught.adapter, (caught.model or "").casefold())
+                    hold = wave.adapters.limited.get(key)
+                    if hold is not None and key not in announced_limits:
+                        announced_limits.add(key)
+                        sentence = outcome_mod.hold_sentence(hold)
+                        if seed:
+                            wave.model_holds[seed] = sentence
+                        notify_model_limited(
+                            planner, wave, None if line else prd, hold,
+                            item=seed or "", on_notice=on_notice)
+                    return "limited"
                 except VendorLimit as caught:
                     exc = caught
                     _mark_exhausted(wave, caught, chosen[0], record)
@@ -1840,6 +1953,22 @@ def _loop(
                         cooled.add(seed)
                         delegated.discard(seed)
                     return "failed"
+                except wt_mod.WorktreeUnavailable as exc:
+                    # GRPH-2679. The slot search found no path it could cut. Not a
+                    # ConfigError the log alone carries, and not a spin: the item
+                    # stays next, and the notice names it and the path.
+                    notify_worktree_unavailable(
+                        planner, item=seed or exc.item, path=str(exc.path),
+                        prd=None if line else prd, on_notice=on_notice,
+                    )
+                    _record_spawn_failed(seed, exc)
+                    if seed:
+                        _withdraw_spawn(seed, want or "cheap")
+                        cooled.add(seed)
+                        delegated.discard(seed)
+                        retry.discard(seed)
+                        _note_left(seed, exc)
+                    return "failed"
                 except Exception as exc:
                     # GRPH-1753. One item's spawn failure is not the wave's death.
                     # Withdraw the delegation this pass opened and cool the item so
@@ -1879,11 +2008,29 @@ def _loop(
 
     # GRPH-2263: why the bench is still closed, logged once per distinct reason this run.
     bench_wait = _BenchWait()
+
+    def _model_hold_reason(_candidate: str, _details: dict, want: str) -> str | None:
+        """The notice when `want` maps only to a model this run is holding (GRPH-2665)."""
+        lane = _tier_lane(want, tiers)
+        if lane is None:
+            return None
+        hold = wave.adapters.matching_hold(lane[0], lane[1], outcome_mod.wall_now())
+        if hold is None:
+            return None
+        sentence = outcome_mod.hold_sentence(hold)
+        wave.model_holds[_candidate] = sentence
+        return sentence
     prune_state: dict = {}
     while True:
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        # GRPH-2665. A reset that arrived between polls puts the item back on offer.
+        # Sentences are rewritten by the next delegate pass, so a lifted hold is not
+        # still reported as the reason the run is waiting.
+        if wave.adapters.release_expired(outcome_mod.wall_now()):
+            outcome_mod.save_model_limits(wave.adapters, state)
+            wave.model_holds.clear()
         if drain is not None:
             # GRPH-2395. The record is read at the START of every cycle, before anything is
             # reaped, classified or seated against it: a scope a planner added since the
@@ -1909,7 +2056,10 @@ def _loop(
         # hosts serving a scope this run does not seat. A run with no record passes none.
         _prune_wave_slots(
             wave, repo, wave_name, base, prune_state,
-            leases=drain.leases if drain is not None else None)
+            leases=drain.leases if drain is not None else None,
+            children=children,
+            done_of=lambda: _done_for_prune(planner),
+        )
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.
         # Touching here is what keeps a long drain from being read as that.
@@ -2196,10 +2346,16 @@ def _loop(
             # from here would run unrecorded. The CapError path waits for the live ones.
             raise CapError("receipts", wave.receipts_blocked)
         _keep_host(live)
+        # GRPH-2633. One drain notice per run while a GitHub rate limit holds this drain;
+        # the empty text clears it when the reset passes. Building goes on regardless:
+        # only the GitHub calls wait.
+        rate_notice = notify_rate_limit(
+            planner, (drain.name or drain.ref) if drain is not None else merger.drain,
+            posted=rate_notice)
         try:
             need = _wanted_workers(planner, supervisor, live_n=len(live),
                                    max_workers=limits.max_workers, prd=prd, line=line,
-                                   **_drain_args(live))
+                                   wave=wave, **_drain_args(live))
         except (ServerUnreachable, ToolFailed) as exc:
             # D-i: no new spawns while unreachable. Live children run to their lease.
             # GRPH-1813: with nobody live this is not the spawn cap. A fleet_status
@@ -2242,7 +2398,7 @@ def _loop(
             try:
                 need = _wanted_workers(planner, supervisor, live_n=len(live),
                                        max_workers=limits.max_workers, prd=prd, line=line,
-                                       **_drain_args(live))
+                                       wave=wave, **_drain_args(live))
             except ServerUnreachable as exc:
                 wd.retry("wanted_workers(recheck)", exc)
                 sleep(poll)
@@ -2275,6 +2431,7 @@ def _loop(
                                               acknowledge_reach=acknowledge_reach,
                                               leases=host_leases,
                                               refused_text=refused_text,
+                                              model_hold=_model_hold_reason,
                                               **{k: v for k, v in _drain_args(live).items()
                                                  if k != "capacity"})
             # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
@@ -2289,6 +2446,15 @@ def _loop(
             for pin_line in flags.get("pin_waits") or []:
                 if pin_line not in wave.pin_waits:
                     wave.pin_waits.append(pin_line)
+            # GRPH-2701. Present even when empty: this pass looked, and an empty list
+            # clears a path that has since appeared. Absent means the pass returned
+            # before it could read the clusters, so the previous finding stays.
+            if "touchpoints_missing" in flags:
+                wave.touchpoints_missing = [
+                    {"item": str(row.get("item") or ""),
+                     "paths": [str(p) for p in (row.get("paths") or [])]}
+                    for row in flags["touchpoints_missing"]
+                    if isinstance(row, dict) and row.get("item") and row.get("paths")]
             if seed is not None:
                 # The server accepted this item. Its pin, if any, is over.
                 prefix = f"{seed}: "
@@ -2300,7 +2466,8 @@ def _loop(
                     s_fallback_said = True
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused") or stopped
-                                  or flags.get("outside_repo"))
+                                  or flags.get("outside_repo")
+                                  or flags.get("touchpoints_missing"))
                     and not flags.get("pinned_until")
                     and _unreviewed_rows(rows, live, reviewing_seen)
                     and not _review_busy(live, review_spawned)):
@@ -2324,6 +2491,10 @@ def _loop(
                 # the loop hears it. Counting that cluster toward `need` left a line
                 # drain exiting `review-unsigned` every cycle over review rows it
                 # never spawned a reviewer for.
+                #
+                # GRPH-2701. A path that names no file in this repo is the same shape:
+                # the item stays ready, the cluster stays free, and nothing else names
+                # the skip. `touchpoints_missing` is how the loop hears it.
                 need = 0
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
@@ -2889,6 +3060,13 @@ def _finish(
                 reason = "waiting"
                 exit_code = 0
                 waiting_detail = "; ".join(wave.cross_project_waits or [])
+            elif unfinished and _model_hold_covers(wave, unfinished):
+                # GRPH-2665. Every remaining build item is waiting on a model's reset.
+                # That is waiting, not stuck: the adapter's other models already ran.
+                reason = "waiting"
+                exit_code = 0
+                waiting_detail = "; ".join(
+                    f"{item}: {wave.model_holds[item]}" for item in sorted(unfinished))
             elif unfinished:
                 reason = outcome_mod.STUCK
                 exit_code = 1

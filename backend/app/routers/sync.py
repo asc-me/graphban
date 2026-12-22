@@ -17,7 +17,7 @@ place.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -70,7 +70,9 @@ def _status(db: Session, user: User) -> dict:
         for pid in order
     ]
     can_link = code_sync.is_box_admin(db, user)
+    from app.services import spec_ids
     return {**link, **deployment, "projects": projects,
+            "renumbers": spec_ids.open_notices(db, project_ids=readable),
             "can_link": can_link,
             # The code in flight is for the person who may approve it: a box admin (GRPH-1575).
             "pending_sign_in": link_device.pending_code(db) if can_link else None,
@@ -492,13 +494,18 @@ def put_project_map(body: ProjectMapIn, db: Session = Depends(get_db),
 
 
 @router.put("/projects/{project_id}")
-def put_project_sync(project_id: str, body: ProjectSyncIn, db: Session = Depends(get_db),
-                     user: User = Depends(get_current_user)):
+def put_project_sync(project_id: str, body: ProjectSyncIn, background: BackgroundTasks,
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Set one project's sync level, cloud permission, or create it in the org (box admin).
 
     ``409`` ``{detail: tag_taken, owner_label}`` stores no mapping. The admin check is
     this function's first act: an invalid level is ``422`` only after it, so a non-admin
     is refused rather than told the body is wrong.
+
+    A move to sync answers ``backfill.state = running`` as soon as the mapping and
+    level are stored. Seeding the outbox runs after the response (GRPH-2660): on a
+    large project it is minutes of work, and a request that held it ended in
+    "Failed to fetch".
     """
     refuse_unless_box_admin(db, user, "set the sync level of")
     try:
@@ -506,7 +513,7 @@ def put_project_sync(project_id: str, body: ProjectSyncIn, db: Session = Depends
             db, project_id, sync_level=body.sync_level,
             cloud_permission=body.cloud_permission, create_in_org=body.create_in_org,
             purge=body.purge, user=user, cloud_project_id=body.cloud_project_id,
-            cloud_project_tag=body.cloud_project_tag,
+            cloud_project_tag=body.cloud_project_tag, defer=background.add_task,
         )
     except project_admin.TagTaken as e:
         return JSONResponse(

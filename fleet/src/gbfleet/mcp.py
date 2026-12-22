@@ -36,6 +36,8 @@ import threading
 import time
 
 import json
+import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,8 +47,9 @@ from . import worktree as wt_mod
 from .adapters import AdapterError, Tuning
 from .tiers import TierTable
 from . import matrix as matrix_mod
-from .client import Graphban, ToolFailed
-from .lock import Acquired, Holder, describe_holder
+from .client import Graphban, ProtocolError, ToolFailed
+from .hostos import pid_is_alive, who_holds_file_check
+from .lock import Acquired, Holder, RepoLocked, acquire, describe_holder, release
 from .seat import Seat
 from .spawn import Child, LaunchFailed, Reason, stop
 from .progress import NEVER_WROTE
@@ -330,6 +333,11 @@ class Fleet:
     #: Not `Child.attached`, which is per-child and says that one was adopted from a
     #: previous roster rather than spawned here.
     attached: bool = False
+    #: Set when a write call takes the lock after this process attached read-only
+    #: (GRPH-2728). `serve` releases that lock on the way out. Left false when
+    #: `hold` owns the descriptor: releasing it here would close an fd the
+    #: context manager still closes.
+    releases_lock: bool = False
     #: GRPH-1012: the ref every child this process cuts, and the rule that named it —
     #: resolved ONCE, by `cli._serve_stdio` at startup or by the first `spawn` that finds it
     #: unset, and fixed for the life of the process like `tiers` and `shared`, so "what were
@@ -532,29 +540,81 @@ def _checked_tuning(adapter: str, tuning: "Tuning") -> "Tuning":
     return checked_tuning(adapter, tuning)
 
 
+#: Calls that write into the repository as THIS supervisor. Each one re-tries
+#: the lock first (GRPH-2728). `ps`, `stop` and `orphans` are not in here: while
+#: attached they are how a planner looks at and stops the holder's children
+#: without becoming a second supervisor (GRPH-881). A new write joins this set;
+#: a check pasted only onto `spawn` is how the frozen refusal comes back.
+_WRITE_CALLS = frozenset({"spawn"})
+
+
+def _readonly_refusal(fleet: Fleet, exc: RepoLocked) -> str:
+    """Why this write cannot proceed, from the lock file as it reads NOW.
+
+    `fleet.attached_holder` is who held the lock when this process started. That
+    pid can have exited weeks ago while the file names someone else, or names
+    them and the flock is free. The refusal never consults the snapshot
+    (GRPH-2728). A dead pid with the flock still taken is not "nobody": say the
+    pid is gone and name the command that shows who has the file open.
+    """
+    h = exc.holder
+    path = exc.path
+    if h is None:
+        # holder=None is NOT "nobody holds it": the lock file was empty, which is what a
+        # gc sweep leaves behind for the seconds its pass takes, and what a supervisor
+        # leaves before `hold` writes its record (GRPH-1011). Saying "free" would invite
+        # the planner to retry into the same refusal, and saying "nobody" would invite
+        # it to delete a live lock — the two readings `RepoLocked` refuses for the same
+        # reason.
+        who = "a process that has not written its record (possibly a gc sweep)"
+        liveness = ""
+        repo = fleet.repo
+    else:
+        who = describe_holder(h)
+        repo = h.repo
+        # pid <= 0 is not a process. `kill(0, 0)` signals our own group and would
+        # report that pid as alive.
+        alive = h.pid > 0 and pid_is_alive(h.pid)
+        if alive:
+            liveness = f" pid {h.pid} is alive."
+        else:
+            liveness = (
+                f" pid {h.pid} is not alive, but the lock is still held. "
+                f"Check who has it open: {who_holds_file_check(path)}."
+            )
+    return (
+        f"this supervisor is attached read-only: {repo} is held by {who}.{liveness} "
+        f"spawn refuses while another supervisor holds the lock "
+        f"(PRD-22 D-h). Lock: {path}"
+    )
+
+
+def _claim_for_write(fleet: Fleet) -> None:
+    """Take the repository lock if this process only attached read-only.
+
+    A free flock is taken and the call proceeds as the supervisor. A held one
+    raises ValueError from the current lock file, not from the attach-time
+    snapshot. A process that already holds the lock (`attached` false) is left
+    alone — asking again would refuse our own descriptor.
+    """
+    if not fleet.attached:
+        return
+    try:
+        acquired = acquire(fleet.repo)
+    except RepoLocked as exc:
+        raise ValueError(_readonly_refusal(fleet, exc)) from None
+    fleet.lock = acquired
+    fleet.attached = False
+    fleet.attached_holder = None
+    fleet.releases_lock = True
+
+
 def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
     """Dispatch one tool. Raises nothing the caller has to translate — failures return
     a message, and `handle` wraps them in `isError`."""
+    if name in _WRITE_CALLS:
+        _claim_for_write(fleet)
     if name == "spawn":
-        if fleet.attached:
-            h = fleet.attached_holder
-            # holder=None is NOT "nobody holds it": the lock file was empty, which is what a
-            # gc sweep leaves behind for the seconds its pass takes, and what a supervisor
-            # leaves before `hold` writes its record (GRPH-1011). Saying "free" would invite
-            # the planner to retry into the same refusal, and saying "nobody" would invite
-            # it to delete a live lock — the two readings `RepoLocked` refuses for the same
-            # reason.
-            who = (
-                describe_holder(h)
-                if h is not None
-                else "a process that has not written its record (possibly a gc sweep)"
-            )
-            raise ValueError(
-                f"this supervisor is attached read-only: "
-                f"{h.repo if h is not None else fleet.repo} is held by {who}. "
-                f"spawn refuses while another supervisor holds the lock "
-                f"(PRD-22 D-h). Lock: {fleet.repo}"
-            )
         adapter = args.get("adapter") or ""
         model = args.get("model") or ""
         tier = args.get("tier") or ""
@@ -936,8 +996,141 @@ def serve(fleet: Fleet, stdin: TextIO | None = None, stdout: TextIO | None = Non
             fleet.tick()
         except Exception as exc:  # noqa: BLE001 — shutdown must not fail on the way out
             fleet.wave.failures.append(f"final reap on shutdown failed: {exc}")
+        # A write that took the lock after a read-only attach owns the descriptor
+        # (GRPH-2728). Releasing here is the clean shutdown `hold` does for a
+        # process that had the lock from the start. The final tick above still
+        # ran while we held it.
+        if fleet.releases_lock and fleet.lock is not None:
+            release(fleet.lock)
+            fleet.releases_lock = False
 
 
 def _write(sink: TextIO, message: dict) -> None:
     sink.write(json.dumps(message) + "\n")
     sink.flush()
+
+
+# ---- GRPH-2688: the harness entry resolves its project from the directory -------------------
+#
+# Grok and Codex keep ONE global `mcp_servers` table, so an entry naming `--repo X --project P`
+# makes every session, in every repository, talk to P. The entry instead names neither, and
+# `gbfleet mcp` works out both from the directory the harness started it in: the repository is
+# the checkout around cwd, the project is the one whose repository that checkout is. The rule
+# is `gban setup`'s (`cli/src/gban/setup.py: resolve_project`) — remote first, then the
+# directory name, refuse rather than guess — copied because a separate distribution cannot
+# import it, the same way `normalize_remote` is already copied there from the backend.
+
+#: The reads resolution makes, on a client of its own. Deliberately NOT added to the serving
+#: client's set: the supervisor's authority (PRD-22 §4) stays what it was, and these two reads
+#: happen once, before anything is served.
+RESOLVE_READS: frozenset[str] = frozenset({"list_projects", "get_context"})
+
+
+class Unresolved(RuntimeError):
+    """This directory is no readable project's repository, or is several. Never guessed."""
+
+
+def slug(text: str) -> str:
+    """`Super Arc`, `super-arc` and `SUPER_ARC` are one name. Same rule as `gban`'s."""
+    out = [c.lower() if c.isalnum() else "-" for c in (text or "")]
+    return "-".join(part for part in "".join(out).split("-") if part)
+
+
+def normalize_remote(raw: str) -> str:
+    """`host/owner/name`, lowercased, no scheme, credentials, port or `.git`; "" when it does
+    not look like a remote. The same rule as backend `normalize_repo_url` and `gban`'s copy."""
+    value = (raw or "").strip()
+    m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
+                 value, re.IGNORECASE)
+    if not m or any(ch.isspace() for ch in value):
+        return ""
+    path = m.group(3).strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
+
+
+def git_remotes(here: Path) -> list[str]:
+    """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when
+    there is none — "no signal", which falls through to the name match."""
+    try:
+        listed = subprocess.run(["git", "-C", str(here), "remote"], capture_output=True,
+                                text=True, timeout=10)
+        if listed.returncode != 0:
+            return []
+        out: list[str] = []
+        for name in sorted(listed.stdout.split(), key=lambda n: n != "origin"):
+            got = subprocess.run(["git", "-C", str(here), "remote", "get-url", name],
+                                 capture_output=True, text=True, timeout=10)
+            norm = normalize_remote(got.stdout) if got.returncode == 0 else ""
+            if norm and norm not in out:
+                out.append(norm)
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def resolve_project(client, root: Path) -> tuple[str, str]:
+    """`(project_id, how)` for the checkout at `root`, or `Unresolved`.
+
+    Remote first — a directory can be renamed, a remote names the repository — then the
+    checkout's directory name against each readable project's id and name. Several matches
+    refuse as firmly as none: serving the wrong project's fleet is the failure this exists
+    to prevent, and `--project` costs a person nothing next to it.
+
+    A project whose repository could not be read refuses too. The remote match is only an
+    answer when every project was asked: the one that did not answer may be the one whose
+    repository this is, and falling through to the directory name would then serve some
+    other project that merely shares the checkout's name. The same holds beside one match —
+    the silent project could be the second, which is a refusal when it answers. So the
+    result never depends on which lookups happened to fail.
+    """
+    listed = client.call("list_projects")
+    rows = listed.get("results") if isinstance(listed, dict) else None
+    projects = [p for p in (rows or []) if isinstance(p, dict) and p.get("id")]
+    remotes = git_remotes(root)
+    if remotes:
+        by_remote: list[tuple[str, str]] = []
+        silent: list[tuple[str, str]] = []
+        for p in projects:
+            pid = str(p["id"])
+            try:
+                ctx = client.call("get_context", project_id=pid)
+            except (ToolFailed, ProtocolError) as exc:
+                # The server answered, but not for this project. Remembered, not skipped:
+                # see the docstring. An unreachable server is not caught here — that is a
+                # verdict on the whole resolution and the caller refuses on it.
+                silent.append((pid, str(exc)))
+            else:
+                url = normalize_remote(str((ctx or {}).get("repo_url") or ""))
+                if url and url in remotes:
+                    by_remote.append((pid, url))
+        if silent and len(by_remote) < 2:
+            matched = (f"; {by_remote[0][0]} matched, and a second match would be a refusal"
+                       if by_remote else "")
+            raise Unresolved(
+                f"unable to resolve a project for {root}: the repository of "
+                f"{', '.join(sorted(pid for pid, _ in silent))} could not be read "
+                f"({silent[0][1]}), so this checkout's remote ({', '.join(remotes)}) was not "
+                f"compared against every project you can read{matched}. None was chosen — "
+                f"try again, or name one with --project")
+        if len(by_remote) == 1:
+            pid, url = by_remote[0]
+            return pid, f"matched the git remote {url!r}"
+        if len(by_remote) > 1:
+            raise Unresolved(
+                f"this checkout's remote matches several projects "
+                f"({', '.join(sorted(pid for pid, _ in by_remote))}), so none was chosen — "
+                f"name one with --project")
+    name = slug(root.name)
+    hits = sorted(str(p["id"]) for p in projects
+                  if name in {slug(str(p.get(k) or "")) for k in ("id", "name")} - {""})
+    if len(hits) == 1:
+        return hits[0], f"matched the directory name {root.name!r}"
+    if len(hits) > 1:
+        raise Unresolved(f"{root.name!r} matches several projects ({', '.join(hits)}), so "
+                         f"none was chosen — name one with --project")
+    known = ", ".join(sorted(str(p["id"]) for p in projects)) or "none"
+    raise Unresolved(
+        f"unable to resolve a project for {root}: no readable project has this checkout's "
+        f"remote ({', '.join(remotes) or 'none'}) or is named {name!r} (you can read: "
+        f"{known}). Name one with --project")

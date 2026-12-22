@@ -253,6 +253,10 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
         # GRPH-2612. Always present. Null on the row is "not measured", which is not
         # "nothing waited" — that reading is a measured summary whose lists are empty.
         "reservation_waits": merge_reservation_waits(drain.reservation_waits),
+        # GRPH-2633. Always present. Null on the row is "no host has reported a GitHub
+        # rate limit", not "no limit was hit" — that reading is a measured budget whose
+        # identity list is empty.
+        "github_rate_limits": github_rate_limits_payload(drain.github_rate_limits, now=now),
     }
 
 
@@ -348,6 +352,18 @@ def _pin_repo(db: Session, drain: Drain) -> None:
         project = db.get(Project, drain.project_id)
         if project is not None and project.repo_url:
             drain.repo = project.repo_url
+
+
+def claims_item(db: Session, drain: Drain, item) -> bool:
+    """Does `drain` take `item`? Only when the item builds in the drain's repo (GRPH-2690).
+
+    A project with several repositories runs one drain per repository. An item names its
+    repository, or builds in the project's first (`items.item_repo`); an unpinned drain
+    takes every item, as it did before the item carried a repository.
+    """
+    from app.services import items as items_svc
+
+    return items_svc.builds_in(db, item, drain.repo)
 
 
 def ensure(db: Session, project_id: str, name: str, *, created_by: str | None = None) -> Drain:
@@ -766,8 +782,10 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
 # `drain_leases.item_id` is UNIQUE, so two hosts asking for overlapping clusters at once cannot
 # both be granted. A host that stops renewing lapses after the drain's window (the presence
 # timeout unless the drain overrides it). Another host may then take a lapsed item that had a
-# branch only after checking the branch did not move after the lease lapsed; if it moved, the
-# cluster is held for a person (`hold_lapsed`) instead of being built twice.
+# branch only after checking the branch did not move after the lease lapsed; if it moved with
+# work that has not landed, the items that own that branch are held for a person (`hold_lapsed`)
+# instead of being built twice — a move whose PR is merged with an identical tree already landed
+# (GRPH-2677).
 
 
 def lease_seconds_for(drain: Drain) -> int:
@@ -1216,7 +1234,8 @@ HOLDABLE_STATUSES = ("backlog", "next", "in_progress")
 
 
 def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
-                items: Iterable[str], reason: str, now: datetime | None = None,
+                items: Iterable[str], reason: str, branch: str = "",
+                now: datetime | None = None,
                 allowed_project_ids: Iterable[str] | None = None) -> dict:
     """Hold a lapsed cluster for a person: a dead host's branch moved after its lease lapsed.
 
@@ -1224,6 +1243,11 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     other — builds them until a person has looked at that branch; the lapsed lease rows go, so
     the person clearing the blocker frees the cluster with nothing left behind. Refused, with
     nothing written, while any of the items is leased live: that host is still building.
+
+    `branch` names the moved branch (GRPH-2677): then only the items whose lease row names it
+    own that branch's work and are held; the rest of the cluster is not blocked for work that
+    is not theirs, and their rows stay for the normal takeover check. No row naming it means
+    nothing is held. Empty keeps the whole-cluster hold an older caller sends.
     """
     from app.services import items as items_svc
 
@@ -1235,8 +1259,15 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     text = (reason or "").strip()
     if not text:
         raise DrainRefused("say why the cluster is held for a person")
-    live = [r for r in db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
-            if _live(r.expires_at, now)]
+    rows = list(db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all())
+    if branch:
+        owned = {r.item_id for r in rows if r.branch == branch}
+        wanted = [(item_id, key) for item_id, key in wanted if item_id in owned]
+        ids = [item_id for item_id, _ in wanted]
+        rows = [r for r in rows if r.item_id in owned]
+        if not wanted:
+            return {"drain": drain.name, "held": False, "blocked": [], "held_by": []}
+    live = [r for r in rows if _live(r.expires_at, now)]
     if live:
         return {"drain": drain.name, "held": False, "blocked": [],
                 "held_by": [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id}
@@ -1366,6 +1397,139 @@ def _sanitize_reservation_waits(raw) -> tuple[dict | None, str | None]:
     }, None
 
 
+# ---- the GitHub budget (GRPH-2633, P134 "Seeing the GitHub budget") -------------------------
+#
+# A GitHub rate limit belongs to an identity (the person's token today, an App installation
+# later), not to a host: every host using that identity shares the one allowance. Each host
+# posts the last rate-limit event it saw per identity under `by_host`, so one declaration does
+# not erase another's, and the record aggregates the last event per identity across hosts.
+# Null on the column is "no host has reported", not "no limit was hit".
+
+#: The most identities one host's post may name, and the most hosts aggregated per identity.
+_RATE_IDENTITIES = 32
+_RATE_HOSTS = 64
+_RATE_LIMITS = frozenset({"graphql", "rest"})
+_RATE_KINDS = frozenset({"person", "app"})
+
+
+def _rate_reset(value) -> str | None:
+    """A reset instant as an ISO string, or None. An unreadable value is None, not a guess."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+
+def _sanitize_github_rate_limits(raw) -> tuple[dict | None, str | None]:
+    """The slice to store, or `(None, note)` when this post must not touch the stored budget.
+
+    A bad shape does not fail the host declaration and does not wipe a budget already
+    stored. A rate limit that cannot be read is not a clean allowance.
+    """
+    if not isinstance(raw, dict) or not isinstance(raw.get("measured"), bool):
+        return None, ("github rate limits were not a measured summary, so this post left "
+                      "the stored budget as it was")
+    identities: dict[str, dict] = {}
+    raw_ids = raw.get("identities")
+    if isinstance(raw_ids, dict):
+        for identity, row in raw_ids.items():
+            if len(identities) >= _RATE_IDENTITIES:
+                break
+            name = str(identity or "").strip()
+            if not name or not isinstance(row, dict):
+                continue
+            limit = str(row.get("limit") or "").strip().lower()
+            if limit not in _RATE_LIMITS:
+                continue  # an event that cannot name its limit is not one we can show
+            seen_at = _rate_reset(row.get("seen_at"))
+            if seen_at is None:
+                continue  # no clock to order the last event per identity
+            kind = str(row.get("kind") or "").strip().lower()
+            remaining = row.get("remaining")
+            identities[name[:200]] = {
+                "kind": kind if kind in _RATE_KINDS else "person",
+                "limit": limit,
+                "reset_at": _rate_reset(row.get("reset_at")),
+                "remaining": (remaining if isinstance(remaining, int)
+                              and not isinstance(remaining, bool) and remaining >= 0
+                              else None),
+                "seen_at": seen_at,
+            }
+    return {"measured": raw["measured"], "identities": identities}, None
+
+
+def _rate_active(reset_at: str | None, now: datetime) -> bool:
+    """True while the hold stands. A reset that cannot be read stays held: treating it as
+    free now is the quiet reading (the same rule the model-limit holds use)."""
+    if reset_at is None:
+        return True
+    try:
+        parsed = datetime.fromisoformat(reset_at)
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return now < parsed
+
+
+def github_rate_limits_payload(stored, *, now: datetime | None = None) -> dict:
+    """The last rate-limit event per identity across every host that reported one.
+
+    An absent column is `measured: False` — not "no limit was hit". One host's
+    `measured: True` makes the budget measured; the newest `seen_at` per identity is
+    the event shown, and `hosts` names every host that reported that identity.
+    """
+    now = now or datetime.now(timezone.utc)
+    if not isinstance(stored, dict):
+        return {"measured": False, "identities": []}
+    by_host = stored.get("by_host")
+    if not isinstance(by_host, dict) or not by_host:
+        return {"measured": False, "identities": []}
+    latest: dict[str, dict] = {}
+    hosts: dict[str, list[str]] = {}
+    any_measured = False
+    for host, summary in by_host.items():
+        if not isinstance(summary, dict) or summary.get("measured") is not True:
+            continue
+        any_measured = True
+        ids = summary.get("identities")
+        if not isinstance(ids, dict):
+            continue
+        for identity, row in ids.items():
+            if not isinstance(row, dict):
+                continue
+            seen = str(row.get("seen_at") or "")
+            cur = latest.get(identity)
+            if cur is None or seen > str(cur.get("seen_at") or ""):
+                latest[identity] = row
+            names = hosts.setdefault(identity, [])
+            if host not in names:
+                names.append(str(host))
+    if not any_measured:
+        return {"measured": False, "identities": []}
+    out = []
+    for identity in sorted(latest):
+        row = latest[identity]
+        reset_at = row.get("reset_at")
+        out.append({
+            "identity": identity,
+            "kind": row.get("kind") or "person",
+            "limit": row.get("limit") or "graphql",
+            "reset_at": reset_at,
+            "remaining": row.get("remaining"),
+            "seen_at": row.get("seen_at"),
+            "active": _rate_active(reset_at, now),
+            "hosts": sorted(hosts.get(identity, []))[:_RATE_HOSTS],
+        })
+    return {"measured": True, "identities": out}
+
+
 #: 16 hex chars is 64 bits, the floor a declared host id must clear (GRPH-2596). Longer
 #: hex is the same kind of id. Anything else is refused rather than stored: a short token
 #: would make the collision check look strict while two hosts could still share it.
@@ -1472,6 +1636,7 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
                  host: str, capacity: int | None = None, adapters: Iterable[str] = (),
                  seats: int = 0, keep: Iterable[dict] = (), host_id: str | None = None,
                  host_proof: str | None = None, reservation_waits=None,
+                 github_rate_limits=None,
                  now: datetime | None = None, scopes: Iterable[str] | None = None,
                  scope_ref: str = "", capabilities: Iterable[str] | None = None,
                  renew_leases: bool = True, update_offer: bool = True,
@@ -1636,6 +1801,16 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
             by_host[name] = stored
             # A new dict, so SQLAlchemy writes the JSON column instead of missing the mutation.
             drain.reservation_waits = {"by_host": by_host}
+    # GRPH-2633. Omitted means "this post did not measure the GitHub budget", which must
+    # not clear a budget already stored. A bad shape is the same: the lease still renews.
+    rate_note = None
+    if github_rate_limits is not None:
+        stored_rate, rate_note = _sanitize_github_rate_limits(github_rate_limits)
+        if stored_rate is not None:
+            current = dict(drain.github_rate_limits or {})
+            by_host = dict(current.get("by_host") or {})
+            by_host[name] = stored_rate
+            drain.github_rate_limits = {"by_host": by_host}
     merger_released = False
     if capabilities is not None:
         caps = sorted({str(a).strip() for a in capabilities if str(a or "").strip()})
@@ -1674,6 +1849,8 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
         # A bad shape was skipped above; say so on this return too.
         if waits_note:
             reply["reservation_waits_unrecorded"] = waits_note
+        if rate_note:
+            reply["github_rate_limits_unrecorded"] = rate_note
         return _note_lacks_push(reply, capabilities)
     by_key: dict[str, dict] = {}
     for entry in keep or ():
@@ -1715,6 +1892,8 @@ def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
                          conceal=conceal)
     if waits_note:
         reply["reservation_waits_unrecorded"] = waits_note
+    if rate_note:
+        reply["github_rate_limits_unrecorded"] = rate_note
     return _note_lacks_push(reply, capabilities)
 
 

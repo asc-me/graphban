@@ -404,6 +404,10 @@ describe("Organization window, linked: the P67 overview (GRPH-1564, L3/L4)", () 
     const dialog = await toStepFourFromOverview(user, onOpenChange);
     await within(dialog).findByRole("combobox", { name: "Cloud project for core" });
     await user.click(await within(dialog).findByRole("button", { name: "Next →" }));
+    // GRPH-2660: ③ Next opens the live sync list; Continue goes on once every row is saved.
+    const cont = await within(dialog).findByRole("button", { name: "Continue" });
+    await waitFor(() => expect(cont).toBeEnabled());
+    await user.click(cont);
     await user.click(await within(dialog).findByRole("button", { name: "Push now" }));
     expect(mocks.syncPushAll).toHaveBeenCalled();
     await user.click(await within(dialog).findByRole("button", { name: "Done" }));

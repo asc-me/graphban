@@ -53,7 +53,9 @@ def lenient_grader(monkeypatch):
 def three_questions(monkeypatch):
     from app.services import prds as prd_svc
 
-    monkeypatch.setattr(prd_svc, "grill_questions", lambda _db, _pid: (THREE, False))
+    # grill_prd passes project_id= after it has already resolved the row (GRPH-2674).
+    monkeypatch.setattr(
+        prd_svc, "grill_questions", lambda _db, _pid, **_kw: (THREE, False))
 
 
 def _call(client, key, tool, args):
@@ -117,7 +119,8 @@ def test_a_later_round_that_says_stop_does_not_answer_the_open_question(
     from app.services import prds as prd_svc
 
     rounds = iter([THREE, prd_svc._GRILL_STOP])
-    monkeypatch.setattr(prd_svc, "grill_questions", lambda _db, _pid: (next(rounds), False))
+    monkeypatch.setattr(
+        prd_svc, "grill_questions", lambda _db, _pid, **_kw: (next(rounds), False))
 
     _call(client, key, "grill_prd", {"prd_id": prd["id"]})
     for answer in ("Kotlin is tier two.", "Missing means no match in any file."):

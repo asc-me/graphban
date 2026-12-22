@@ -7,7 +7,9 @@ commits `.grok/config.toml` refuses at worktree creation; a rejected api key arr
 mid-wave looking like a partition; an adapter that cannot honour `--debug` says so after
 it has already spawned.
 
-None of those needs a child running to be answerable.
+None of those needs a child running to be answerable, except one. `gbfleet doctor
+--adapter qwen-code --model <m>` runs a single minimal prompt and reads the model
+Qwen Code recorded for it (GRPH-2662). Every other check still spawns nothing.
 
 **Three outcomes, not two.** A check that could not run reports `UNKNOWN` with the
 reason, and `UNKNOWN` is neither counted as success nor left out of the summary. Two
@@ -23,7 +25,6 @@ quietly acquired one would be the authority model leaking out through the back.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import platform
 import re
@@ -38,6 +39,7 @@ from pathlib import Path
 from . import __version__, headroom, hostos, server_compat
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
+from .adapters.qwen_code import FREE_SIGN_IN_CAUSE, probe_served_model
 from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
 from .seat import codes_from_text, parse_seat_line
@@ -412,6 +414,42 @@ def check_adapter(report: Report, name: str) -> None:
     report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
 
 
+def check_qwen_model(report: Report, model: str, *, probe=None) -> None:
+    """One minimal prompt. PASS only when the usage record names `model`.
+
+    An unreadable record is UNKNOWN. PASS would say the sign-in serves what was asked,
+    and that is the reading a free sign-in earns by writing nothing this check can see.
+    """
+    name = "qwen-code served model"
+
+    def _real(asked: str) -> str | None:
+        try:
+            found = resolve("qwen-code")
+        except AdapterError as exc:
+            raise OSError(str(exc)) from exc
+        return probe_served_model(str(found.binary), asked)
+
+    runner = probe if probe is not None else _real
+    try:
+        served = runner(model)
+    except Exception as exc:  # noqa: BLE001 — a probe that could not run is not a pass
+        report.add(name, UNKNOWN, f"the probe could not be read: {exc}",
+                   "an unreadable record is not a pass")
+        return
+    if not isinstance(served, str) or not served.strip():
+        report.add(
+            name, UNKNOWN,
+            f"no usage record named a model after asking for {model}",
+            "an unreadable record is not a pass",
+        )
+        return
+    served = served.strip()
+    if served == model:
+        report.add(name, PASS, f"recorded {served}")
+        return
+    report.add(name, FAIL, f"asked for {model}, {served} served", FREE_SIGN_IN_CAUSE)
+
+
 def check_claude_login(report: Report) -> None:
     """GRPH-2548. Whether a claude child has a login it can carry, as its own line.
 
@@ -468,9 +506,10 @@ def check_project(report: Report, server: str, api_key: str | None, project: str
 def _reinstall_remedy(box_channel: str = "") -> str:
     """The byte-drift remedy. Stable (and an unread channel) keep the `@latest` command.
 
-    Beta names `--prerelease allow`. The stable spelling is what
-    `tests/test_installed_matches_checkout.py` and `docs/upgrading.md` pin; the beta
-    spelling still contains `graphban-fleet@latest`.
+    Beta names `--prerelease if-necessary-or-explicit` (GRPH-2672 — `allow` let
+    dependencies resolve to pre-releases and killed the install). The stable spelling
+    is what `tests/test_installed_matches_checkout.py` and `docs/upgrading.md` pin;
+    the beta spelling still contains `graphban-fleet@latest`.
     """
     if box_channel == server_compat.CHANNEL_BETA:
         cmd = server_compat.install_command(server_compat.CHANNEL_BETA)
@@ -671,38 +710,48 @@ def check_setup_executables(report: Report, repo: Path | None) -> None:
         report.add(name, PASS, "every [setup] executable is on PATH")
 
 
-def check_required_servers(report: Report, repo: Path | None) -> None:
-    """GRPH-2557. A required `.gbfleet/servers` name absent from `~/.claude.json`.
+def check_required_servers(report: Report, repo: Path | None, adapter: str = "") -> None:
+    """A required `.gbfleet/servers` name the grant would not find (GRPH-2557, GRPH-2570).
 
-    That file is what the grant reads; a vendor's own status list is not. A trailing `?`
-    marks a server that may be absent. Names only — no config value is read into the report.
+    The names are whatever `mcpshare.available` returns for `source_for(adapter)` —
+    the same `source_paths` plus `_read` / `_json_servers` the grant uses. A server
+    that lives only under `projects.<path>.mcpServers` (where `claude mcp add` writes
+    by default), or only in `~/.grok/config.toml` when the adapter is grok, is present
+    here exactly when the child would receive it. A trailing `?` may be absent. The
+    report is names only: a token, header or env value from the stanza is not copied
+    onto the line. A vendor's own MCP status list is not read.
     """
     if repo is None:
         return
-    from .mcpshare import ShareRefused, project_entries, split_optional
+    from .mcpshare import (
+        ShareRefused, available, describe, project_entries, source_for, split_optional,
+    )
 
+    name = "required mcp servers"
     try:
         required, _optional = split_optional(project_entries(repo))
     except ShareRefused as exc:
-        report.add("required mcp servers", FAIL, str(exc))
+        report.add(name, FAIL, str(exc))
         return
     if not required:
         return
-    source = Path(os.path.expanduser("~/.claude.json"))
+    source = source_for(adapter)
+    where = describe(source)
     try:
-        blob = json.loads(source.read_text(encoding="utf-8"))
-        have = set((blob.get("mcpServers") or {}) if isinstance(blob, dict) else {})
-    except (OSError, ValueError, AttributeError):
-        have = set()
+        # Keys only. `available` returns the stanza, and a stanza holds the credential.
+        have = set(available(source))
+    except ShareRefused as exc:
+        report.add(name, FAIL,
+                   f"{', '.join(required)} named in .gbfleet/servers; {exc}",
+                   "add the server to a file the grant reads; a vendor's own MCP list is not read")
+        return
     absent = [n for n in required if n not in have]
-    name = "required mcp servers"
     if absent:
         report.add(name, FAIL,
-                   f"{', '.join(absent)} named in .gbfleet/servers, absent from "
-                   "~/.claude.json mcpServers",
-                   "add the server to ~/.claude.json; a vendor's own MCP list is not read")
+                   f"{', '.join(absent)} named in .gbfleet/servers, absent from {where}",
+                   "add the server to a file the grant reads; a vendor's own MCP list is not read")
     else:
-        report.add(name, PASS, "every required server is in ~/.claude.json")
+        report.add(name, PASS, f"every required server is in {where}")
 
 
 def check_gh_login(report: Report) -> None:
@@ -776,8 +825,14 @@ def run(
     matrix_path: str | None = None,
     surface: bool = False,
     surface_scan=None,
+    model: str = "",
+    qwen_probe=None,
 ) -> Report:
     """Every check that can be made without spawning anything.
+
+    Except `model` with `adapter="qwen-code"`, which runs one prompt and reads the
+    usage record. Without `model`, nothing is spawned. `qwen_probe` replaces that
+    prompt in tests; production leaves it unset and uses `probe_served_model`.
 
     `out` resolves at CALL time, not as a default. `out=sys.stdout` in the signature
     binds whatever stdout was when this module was imported, so anything that redirects
@@ -808,6 +863,8 @@ def run(
         check_adapter(report, adapter)
         if adapter == "claude":
             check_claude_login(report)
+        if adapter == "qwen-code" and str(model or "").strip():
+            check_qwen_model(report, str(model).strip(), probe=qwen_probe)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")
@@ -820,7 +877,7 @@ def run(
         report.add("server reachable", UNKNOWN, "no --server given")
     check_seats(report, seats_file)
     check_setup_executables(report, root)
-    check_required_servers(report, root)
+    check_required_servers(report, root, adapter)
     check_gh_login(report)
     check_gh_version(report)
     check_supervision_mode(report)

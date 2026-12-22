@@ -1423,6 +1423,19 @@ function servesLabel(serves: FleetDrainHost["serves"]): string {
   return "scopes not reported";
 }
 
+/** The active GitHub rate-limit holds this host reported (GRPH-2633). An expired hold is
+ *  history, not a wait; a reset that could not be read still holds. */
+function hostRateWaits(drain: FleetDrain, host: FleetDrainHost) {
+  const budget = drain.github_rate_limits;
+  if (!budget || budget.measured !== true) return [];
+  const name = host.host || host.agent_id;
+  return (budget.identities ?? []).filter((row) => row.active && row.hosts.includes(name));
+}
+
+function rateLimitLabel(limit: string): string {
+  return limit === "rest" ? "REST" : "GraphQL";
+}
+
 /** One drain record and the hosts serving it (GRPH-2600). Notices stay on the record. */
 function DrainRecords({ drains, loading, failed }: {
   drains: FleetDrain[] | undefined;
@@ -1456,6 +1469,17 @@ function DrainRecords({ drains, loading, failed }: {
                   No live host of {drain.name} declares gh.
                 </div>
               )}
+              {/* GRPH-2633. An absent budget is "no host has reported", not "no limit was
+                  hit"; a measured one with nothing active says the wait is over. */}
+              {(!drain.github_rate_limits || drain.github_rate_limits.measured !== true) ? (
+                <div className="mt-1 text-small text-muted" data-testid="drain-rate-unreported">
+                  GitHub rate limits have not been reported for this record.
+                </div>
+              ) : (drain.github_rate_limits.identities ?? []).every((row) => !row.active) ? (
+                <div className="mt-1 text-small text-muted" data-testid="drain-rate-clear">
+                  Measured. No GitHub rate limit holds this record.
+                </div>
+              ) : null}
               {(drain.hosts ?? []).length === 0 ? (
                 <div className="mt-1 text-small text-muted">No host has declared on this record.</div>
               ) : (
@@ -1488,6 +1512,14 @@ function DrainRecords({ drains, loading, failed }: {
                             {host.host || host.agent_id} is missing {missing.join(", ")}
                           </div>
                         )}
+                        {hostRateWaits(drain, host).map((row) => (
+                          <div key={row.identity}
+                               className="text-small text-[color:var(--color-st-blocked)]"
+                               data-testid="drain-host-rate-limit">
+                            waiting on GitHub's {rateLimitLabel(row.limit)} limit for {row.identity}
+                            {" "}until {row.reset_at ?? "the reset could not be read"}
+                          </div>
+                        ))}
                       </li>
                     );
                   })}

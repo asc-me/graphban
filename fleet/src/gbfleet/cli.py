@@ -23,6 +23,7 @@ from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, 
 from . import doctor
 from . import server_compat
 from . import drain as drain_mod
+from .drain_outcome import touchpoints_name_no_file
 from . import service as service_mod
 from . import surface as surface_mod
 from . import teardown as teardown_mod
@@ -34,6 +35,7 @@ from .spawn import Launch
 from .state import NotARepository
 from .lock import hold
 from .mcp import Fleet, serve, read_preferences
+from .mcp import RESOLVE_READS, Unresolved, resolve_project as resolve_project_here
 from .state import repo_root
 from .supervisor import (
     DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_base, saved_host_id, up,
@@ -228,6 +230,14 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--repo", default=".", help="repository to check (default: cwd)")
     doc.add_argument("--workspace", default=None, help="where worktrees would go")
     doc.add_argument("--adapter", default="", help="vendor you intend to run")
+    doc.add_argument(
+        "--model", default="",
+        help=(
+            "with --adapter qwen-code, run one minimal prompt and PASS only when "
+            "Qwen Code's usage record names this model (GRPH-2662). Other adapters "
+            "ignore it. An unreadable record is UNKNOWN, not PASS"
+        ),
+    )
     doc.add_argument("--server", default="", help="Graphban base URL")
     doc.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
     doc.add_argument("--matrix", default="", help="path to a preference matrix (PRD-37); default is the one shipped with gbfleet")
@@ -261,9 +271,9 @@ def build_parser() -> argparse.ArgumentParser:
             "yours."
         ),
     )
-    stdio.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
+    stdio.add_argument("--repo", default="", help="repository to supervise (default: the checkout around cwd)")
     stdio.add_argument("--server", required=True, help="Graphban base URL")
-    stdio.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
+    stdio.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718). Default: the project whose repository the checkout around cwd is (remote, then directory name); refused when none or several match (GRPH-2688)")
     stdio.add_argument("--matrix", default="", help="path to a preference matrix (PRD-37); default is the one shipped with gbfleet")
     stdio.add_argument("--workspace", default=None, help="where worktrees go")
     stdio.add_argument(
@@ -325,9 +335,11 @@ def build_parser() -> argparse.ArgumentParser:
         "install", help="write the unit, load it, and check it is actually running",
         add_help=False)
     svc_install.add_argument(
-        "--name", default=service_mod.DEFAULT_NAME,
-        help=f"one service per name (default {service_mod.DEFAULT_NAME}), so two clones of a "
-             "repository can each have a drain")
+        "--name", default=None,
+        help=f"one service per name (default {service_mod.DEFAULT_NAME}, or the first free "
+             f"{service_mod.DEFAULT_NAME}-N when {service_mod.DEFAULT_NAME} drains another "
+             "repository or project), so two clones of a repository can each have a drain. "
+             "A name given here that drains another repository or project is refused")
     svc_install.add_argument(
         "--dry-run", action="store_true",
         help="print the unit that WOULD be written and change nothing. Read it before you "
@@ -474,6 +486,12 @@ def build_parser() -> argparse.ArgumentParser:
              "hours, read from the server's attempt records. Required with --on; there is no "
              "default. At the cap the watcher starts nothing, posts a notice, and lets running "
              "children finish (GRPH-P115 D2)")
+    until.add_argument(
+        "--strict-spend", action="store_true",
+        help="with --on: a child that finishes with no token report blocks new starts until a "
+             "person runs `gbfleet service clear-spend`. Without it (the default) that spend "
+             "is unknown, counted as 0 toward the cap, and warned about once per attempt while "
+             "work continues (GRPH-2713)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -933,6 +951,12 @@ def report(wave: Wave, out=None) -> None:
     print(f"HELD IN BASE {len(wave.in_base)}", file=out)
     for item_id, why in sorted(wave.in_base.items()):
         print(f"  {item_id}: {why}", file=out)
+    # GRPH-2701. A path under a directory this repo has, that names no file. Printed
+    # here because the observe log already said "another repo" for hours and nobody
+    # running the pass saw it.
+    for row in wave.touchpoints_missing:
+        print(f"{row.get('item')}: {touchpoints_name_no_file(row.get('paths') or [])}",
+              file=out)
     for child in wave.spawned:
         latency = (
             f"{child.registration_latency:.1f}s"
@@ -1013,8 +1037,20 @@ def report(wave: Wave, out=None) -> None:
     for branch, (asked, ran) in sorted(wave.substituted.items()):
         print(f"SUBSTITUTED {branch}: asked for {asked}, {ran} answered — the measured cell "
               f"belongs to {ran}", file=out)
+    # GRPH-2662. Once per run, not once per child: the first usage record that disagreed
+    # with its request wrote this, and later children do not replace it.
+    if wave.model_notice:
+        print(f"NOTICE {wave.model_notice}", file=out)
     for line in wave.lease_moved:
         print(f"LEASE MOVED {line}", file=out)
+    # GRPH-2675. Claims the server's offline sweep cleared while this wave ran. The holder
+    # may have been a live builder gone quiet, so the count is printed where a planner sees
+    # it, not left to read as ordinary in_progress/next churn.
+    if wave.requeued_offline:
+        print(f"REQUEUED {len(wave.requeued_offline)} claim(s) cleared by the offline sweep",
+              file=out)
+        for line in wave.requeued_offline:
+            print(f"  {line}", file=out)
     for key, seconds in sorted(wave.silent.items()):
         print(f"QUIET {key}: wrote nothing for {seconds:.0f}s (local)", file=out)
     for key, seconds in sorted(wave.quiet.items()):
@@ -1118,7 +1154,11 @@ def _watch(args, api_key: str) -> int:
             outcome="cap", watcher=tag, condition=condition, text=text,
             **({"project_id": args.project} if args.project else {})),
         notice=lambda text: (print(f"watcher: {text}"), hook and hook(
-            {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0])
+            {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0],
+        # The per-pass unknown-spend count repeats every check; it is a log line, never a
+        # hook push (GRPH-2713 bounce: `notice` fires --on-notify on every start check).
+        log=lambda text: print(f"watcher: {text}"),
+        strict=args.strict_spend)
     def paused() -> bool:
         return tag in gate_client.get_paused_watchers()
 
@@ -1305,6 +1345,10 @@ def _until(args) -> int:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
 
+    if args.strict_spend and not args.on:
+        print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
+              "spend hold, and a plain drain has none", file=sys.stderr)
+        return 2
     if args.on:
         problem = service_mod.watcher_refusal(args.on, args.cap, args.adapter)
         if problem:
@@ -1460,6 +1504,9 @@ def _until(args) -> int:
         for row in got.get("outside_repo") or []:
             print(f"{row['item']} skipped: none of its touchpoints is in {dry_base} "
                   f"({', '.join(row['missing'])})", file=sys.stderr)
+        for row in got.get("touchpoints_missing") or []:
+            print(f"{row['item']}: {touchpoints_name_no_file(row.get('paths') or [])}",
+                  file=sys.stderr)
         if got["capped_by_max_workers"]:
             print(f"capped at --max-workers {args.max_workers}; "
                   f"{got['clusters_free']} clusters are free", file=sys.stderr)
@@ -1539,8 +1586,8 @@ def _serve_stdio(args) -> int:
         print(f"gbfleet mcp: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
 
-    repo = Path(args.repo)
-    client = Graphban(base_url=args.server, api_key=api_key, allowed=SPAWN_READS, project_id=args.project)
+    # No `--repo`: the checkout around the directory the harness started us in (GRPH-2688).
+    repo = Path(args.repo or ".")
     try:
         root = repo_root(repo)
     except NotARepository as exc:
@@ -1566,6 +1613,28 @@ def _serve_stdio(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    project = (args.project or "").strip()
+    if not project:
+        # GRPH-2688. The global harness entry (Grok, Codex) names no project, so the one
+        # entry serves every adopted repository: the project is the one whose repository
+        # this checkout is. Unresolved refuses, exactly as `gban setup` does — serving some
+        # other project's fleet because it happened to be the key's default is the
+        # shadowing GRPH-928 refuses above, arrived at by a different road.
+        resolver = Graphban(base_url=args.server, api_key=api_key, allowed=RESOLVE_READS)
+        try:
+            project, how = resolve_project_here(resolver, root)
+        except Unresolved as exc:
+            print(f"gbfleet mcp: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # unreachable server, refused key: still no project
+            print(f"gbfleet mcp: could not resolve a project for {root} ({exc}). "
+                  f"Name one with --project", file=sys.stderr)
+            return 2
+        finally:
+            resolver.close()
+        print(f"gbfleet mcp: project {project} — {how} (from this directory)", file=sys.stderr)
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=SPAWN_READS, project_id=project)
 
     workspace = Path(args.workspace) if args.workspace else root.parent / f"{root.name}-gbfleet"
     try:
@@ -1844,6 +1913,8 @@ def _service(args) -> int:
     # has to load the unit as written (GRPH-1872). A name with no unit still falls
     # through to the refusal inside this branch.
     if not rest:
+        if args.name is None:
+            args.name = service_mod.DEFAULT_NAME
         return _reload_named_service(args)
     try:
         plan = service_mod.make_plan(rest, name=args.name, every=args.every,
@@ -1853,6 +1924,9 @@ def _service(args) -> int:
         print(f"gbfleet service: {exc}", file=sys.stderr)
         return 2
 
+    if plan.renamed:
+        print(f"name  {plan.name} ({service_mod.DEFAULT_NAME} is installed for another "
+              f"repository or project; use --name {plan.name} with status and uninstall)")
     if args.dry_run:
         _print_observations_warning(_observations_warning_for_plan(plan))
         print(f"# would write {plan.unit_path}")
@@ -2743,6 +2817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             project=args.project,
             matrix_path=args.matrix or None,
             surface=True,
+            model=args.model,
         )
         # FAIL only. An UNKNOWN is loud in the report and does not stop a run — refusing
         # on a check that could not be made would ground the fleet on a slow network.

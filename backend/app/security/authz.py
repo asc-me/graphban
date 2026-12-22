@@ -251,6 +251,48 @@ def through_link(db: Session, key: ApiKey, tool: str,
     )
 
 
+def missing_link_hint(db: Session, key: ApiKey, tool: str,
+                      target_project_id: str | None, *,
+                      link_type: str | None = None) -> str | None:
+    """The hint for a scope refusal that a project link would have admitted (GRPH-2657).
+
+    ``None`` — today's refusal, unchanged — unless all of these hold: the key has a
+    home project, the target is another project, `tool` is one a link allows (a
+    linked read, ``create_item``, or a dependency ``link_items``), no link row
+    exists, and the key's OWNER already has write membership on the target. That
+    last condition is the point: `through_link` keeps a missing link and a project
+    the key was never aimed at as one sentence so a refusal does not reveal which
+    projects exist. Naming the link to someone who can already write the target
+    reveals nothing new; everyone else keeps the bare sentence.
+
+    This sentence is the whole hint when the caller's key was minted with the tier
+    that lists `create_project_link`. When it was not, the MCP edge appends which
+    tier that is and that an authorised call still dispatches
+    (`tool_tiers.annotate_refusal_hint`). The sentence here stays the repair.
+    """
+    home = key.project_id
+    target = target_project_id.strip() if isinstance(target_project_id, str) else ""
+    if not home or not target or target == home:
+        return None
+    if tool == "link_items":
+        if (link_type or "dependency") != "dependency":
+            return None
+    elif tool not in LINKED_READ_TOOLS and tool != "create_item":
+        return None
+    if target not in writable_project_ids(db, key.user_id):
+        return None
+    from app.services import project_links as project_links_svc
+
+    if project_links_svc.find(db, home, target) is not None:
+        return None
+    return (
+        f"{LINK_REACH_RULE}: there is no project link from {home} to {target}. "
+        f"A one-way link {home} → {target} allows {tool} with this key; a planner "
+        f"on {home} creates it with create_project_link(to_project_id={target!r}) "
+        f"(planner-only, called with a key on {home})"
+    )
+
+
 def refuse_if_narrowed(db: Session, link, act: str) -> None:
     """Refuse `act` when an adopted link rule on this direction excludes it.
 

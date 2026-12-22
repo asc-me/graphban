@@ -66,7 +66,11 @@ function renderNav(ui: ReactNode, path = "/p/APP/tracker") {
   );
 }
 
-describe("Admin row is admin-only", () => {
+// The first render of the rail is cold: on a loaded runner it outlasts the default one-second
+// wait, and the Admin row reads as missing (CI, GRPH-2689). Same allowance as LeftNav.test.tsx.
+const LANDED = { timeout: 10_000 };
+
+describe("Admin row is admin-only", { timeout: 20_000 }, () => {
   beforeEach(() => {
     spies.projects.mockReset();
     spies.orgs.mockReset();
@@ -77,21 +81,21 @@ describe("Admin row is admin-only", () => {
   it("shows the Admin row for an owner as a link to the console", async () => {
     renderNav(<LeftNav hosted />);
     // Gitops, Users & access and the rest live in the console's admin section (GRPH-1141).
-    const admin = await screen.findByRole("link", { name: "Admin" });
+    const admin = await screen.findByRole("link", { name: "Admin" }, LANDED);
     expect(admin).toHaveAttribute("href", consoleHref(adminPath()));
   });
 
   it("shows the Admin row for an admin", async () => {
     spies.orgs.mockResolvedValue([{ id: "org_1", name: "Acme", plan: "team", role: "admin" }]);
     renderNav(<LeftNav hosted />);
-    expect(await screen.findByRole("link", { name: "Admin" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Admin" }, LANDED)).toBeInTheDocument();
   });
 
   it("leaves the Admin row out of the DOM for a member", async () => {
     spies.orgs.mockResolvedValue([{ id: "org_1", name: "Acme", plan: "team", role: "member" }]);
     renderNav(<LeftNav hosted />);
-    expect(await screen.findByText("Tracker")).toBeInTheDocument();
-    await screen.findByText(/Acme/);
+    expect(await screen.findByText("Tracker", {}, LANDED)).toBeInTheDocument();
+    await screen.findByText(/Acme/, {}, LANDED);
     // Absent, not hidden: the rail copy is aria-hidden, so query the whole document.
     expect(document.querySelector(`a[href="${consoleHref(adminPath())}"]`)).toBeNull();
     expect(document.querySelector('[aria-label="Admin"]')).toBeNull();

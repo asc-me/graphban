@@ -17,11 +17,49 @@ import time
 from . import host_id as host_id_mod
 from . import observe
 from . import worktree as wt_mod
+from .client import ObservationRefused
 
 #: HTTP statuses that mean THIS KEY will never record a receipt for this wave (GRPH-1648):
 #: 403 is a key that cannot supervise, 404 the masked "a seat this key did not cut". Neither
 #: clears by retrying, so the second and later ones are counted, not printed.
 RECEIPTS_BLOCKED = (401, 403, 404)
+
+#: HTTP statuses on a LEASE extension that retry (GRPH-2685, the GRPH-2676 policy): a bad
+#: gateway / unavailable / gateway timeout is the box failing to answer, not a refusal. A
+#: lease post is idempotent — it only moves `claimed_at` forward — so re-posting after a
+#: gateway error cannot double-write a receipt the way an attestation could, and needs no
+#: receipt-read before the retry. Every other status (a 403/404/422) and every non-gateway
+#: error stays fatal to this beat: retrying all 5xx is explicitly not the decision.
+LEASE_RETRY_HTTP = (502, 503, 504)
+#: Retries after the first attempt, and the base backoff. Bounded so a standing outage costs
+#: a few seconds per beat rather than the poll loop; the whole retry fits well inside the
+#: 600s lease it exists to keep alive.
+LEASE_RETRIES = 3
+LEASE_BACKOFF = 1.0
+
+
+def _lease_backoff(seconds: float) -> None:
+    """The only sleep the lease retry owns. A test records this call instead of waiting."""
+    time.sleep(seconds)
+
+
+def _post_lease(client, payload: dict):
+    """Post `kind=lease`, retrying a 502/503/504 (GRPH-2685).
+
+    A gateway error left the extension to fail and the lease to lapse while the child was
+    alive — the release this item exists to prevent. Raises the last error when every
+    attempt fails; the caller records that as a missed beat, never as a lapse or a release.
+    """
+    for attempt in range(LEASE_RETRIES + 1):
+        try:
+            return client.post_observation(**payload)
+        except ObservationRefused as exc:
+            # A non-gateway status, or the last attempt, is this beat's answer. Raising
+            # here (not `assert`) keeps the check under `python -O`: bandit B101, and an
+            # assert would be compiled out of the wheel the drain actually runs.
+            if exc.status not in LEASE_RETRY_HTTP or attempt >= LEASE_RETRIES:
+                raise
+            _lease_backoff(LEASE_BACKOFF * (2 ** attempt))
 
 
 def note_refused(wave, item_id: str, failure: str, exc: Exception) -> None:
@@ -134,8 +172,10 @@ def keep(wave, children, client, *, now: float | None = None) -> None:
             if commit:
                 payload["commit"] = commit
             try:
-                reply = client.post_observation(**payload)
+                reply = _post_lease(client, payload)
             except Exception as exc:  # noqa: BLE001 — a wave is not broken by a missed beat
+                # A failed extension is a missed beat, not a lapse: the claim is unknown,
+                # never read as released. Only the server's own clock releases a lease.
                 note_refused(wave, item_id, "lease not extended", exc)
                 continue
             if (isinstance(reply, dict) and reply.get("extended") is False
@@ -204,7 +244,9 @@ def _note_lapsed_live(wave, child, item_id: str) -> None:
 # adapters and seats and renews the leases its live seats still build (`keep`); a lease whose
 # seat is gone is given back on that cycle. A host that stops lapses on the drain's window, and
 # another host may then take its work — after checking that the dead host's branch did not move
-# after the lease lapsed. If it moved, the cluster is held for a person instead of built twice.
+# after the lease lapsed. If it moved with work that has not landed, the items that OWN that
+# branch are held for a person instead of built twice (GRPH-2677); a move whose PR is merged
+# with an identical tree already landed, and is taken.
 
 #: How often `keep` posts when nothing it holds changed, as a share of the lease window: three
 #: posts fit in one window, so one missed post never lapses a live seat's lease.
@@ -236,6 +278,20 @@ def _reservation_digest(summary: dict | None) -> tuple:
     return (items, paths)
 
 
+def _rate_digest(summary: dict | None) -> tuple:
+    """What makes a posted GitHub budget NEW (GRPH-2633): the identity, its limit and the
+    reset it waits on. `seen_at` is when the event was recorded, not a change of the wait.
+    An expired hold leaves the summary, so the digest changes when the reset passes."""
+    if not isinstance(summary, dict) or summary.get("measured") is not True:
+        return ()
+    ids = summary.get("identities")
+    if not isinstance(ids, dict):
+        return ()
+    return tuple(sorted(
+        (str(identity), str(row.get("limit") or ""), str(row.get("reset_at") or ""))
+        for identity, row in ids.items() if isinstance(row, dict)))
+
+
 def _worktree_head(child) -> str | None:
     """HEAD of the seat's worktree, the base included: the value a host taking this lease after
     a lapse compares the remote branch against. None when it cannot be read."""
@@ -258,6 +314,53 @@ def remote_tip(repo):
             return False, None
         return True, (got.sha if got.exists else None)
     return tip
+
+
+def merged_landed(repo):
+    """`(branch, head) -> bool | None` for `DrainLeases(landed=…)` (GRPH-2677).
+
+    True when the branch's PR is MERGED and the remote head's tree is exactly the merge
+    commit's tree: the move carries nothing a person needs to look at, so a lapsed lease on
+    it is taken, not held. False when the forge could be read and the PR is not merged, or
+    the trees could be read and differ. None when any of it could not be read — an unread
+    landing is not a landed one, and the hold stands.
+
+    `head` is the last commit the lease holder reported: it tells this branch's PR apart from
+    an older PR of a reused branch name (the `propose` lookup's own rule).
+    """
+    from . import propose as propose_mod
+
+    def landed(branch: str, head: str | None) -> bool | None:
+        pr, _line = propose_mod._existing_any(repo, branch, head=head or "")
+        if not pr:
+            return None
+        if str(pr.get("state") or "").upper() != "MERGED":
+            return False
+        full, _err = propose_mod.view(repo, pr["url"])
+        merge = propose_mod._merge_commit(full or {})
+        if not merge:
+            return None
+        named = wt_mod.remote_name(repo, branch)
+        if not named.known or not named.exists or not named.sha:
+            return None
+        remote = wt_mod.remote_for(repo)
+        if not remote:
+            return None
+        # Both trees must be readable HERE: the tip was pushed by a host that may be gone,
+        # and the merge commit landed on a trunk this clone may last have fetched before it.
+        wt_mod._git(repo, "fetch", "--quiet", remote, branch, check=False)
+        trunk = wt_mod.default_ref(repo, remote)
+        if trunk:
+            wt_mod.refresh_ref(repo, remote, trunk)
+        tip_tree = wt_mod._git(repo, "rev-parse", "--verify", "--quiet",
+                               f"{named.sha}^{{tree}}", check=False).strip()
+        merge_tree = wt_mod._git(repo, "rev-parse", "--verify", "--quiet",
+                                 f"{merge}^{{tree}}", check=False).strip()
+        if not tip_tree or not merge_tree:
+            return None
+        return tip_tree == merge_tree
+
+    return landed
 
 
 def _probe(fn, repo):
@@ -335,17 +438,22 @@ class DrainLeases:
     `held` maps the seed a cluster was seated under to the items leased with it. `client` is the
     supervisor's Graphban client (`post_cluster_lease`, `post_drain_host`); `tip(branch)` is how
     a moved branch is read (`remote_tip(repo)`), injectable so the decision is tested without git.
+    `landed(branch, head)` is how a moved branch whose work already landed is read
+    (`merged_landed(repo)`, GRPH-2677): its PR merged and the head's tree the merge commit's.
     Every failure to reach the server fails CLOSED: a cluster whose lease was not granted is
-    never seated, and an unread remote tip never takes a lapsed lease.
+    never seated, an unread remote tip never takes a lapsed lease, and an unread landing is
+    not a landed one — the hold stands.
     """
 
     def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
-                 clock=time.monotonic, state_dir=None, scopes: list[str] | None = None):
+                 clock=time.monotonic, state_dir=None, scopes: list[str] | None = None,
+                 landed=None):
         self.client = client
         self.drain = drain
         self.agent_id = agent_id
         self.host = host
         self.tip = tip
+        self.landed_probe = landed
         self.clock = clock
         # Where this machine's host id is saved (GRPH-2596). None keeps the id in memory
         # only, so a unit test that never passes a directory does not write ~/.config.
@@ -404,6 +512,19 @@ class DrainLeases:
             return True
         return not _same_commit(sha, head)
 
+    def landed(self, branch: str, head: str | None) -> bool | None:
+        """Whether a moved branch's work already landed (GRPH-2677): its PR merged and the
+        branch head's tree identical to the merge commit's, so the move carries nothing a
+        person needs to look at. None when it cannot be read — no probe, a probe that raised,
+        or an answer that is not a verdict. An unread landing is not a landed one."""
+        if self.landed_probe is None:
+            return None
+        try:
+            got = self.landed_probe(branch, head)
+        except Exception:  # noqa: BLE001 — an unread landing is not a landed one
+            return None
+        return got if isinstance(got, bool) else None
+
     def note_capabilities(self, capabilities: list[str] | None) -> None:
         """Remember an explicit list. None does not clear one already posted."""
         if capabilities is None:
@@ -449,6 +570,7 @@ class DrainLeases:
         branches = sorted({(str(x.get("branch") or ""), x.get("head") or None,
                             str(x.get("host") or "another host"),
                             str(x.get("lapsed_at") or "")) for x in lapsed})
+        landed_branches: list[str] = []
         for branch, head, host, lapsed_at in branches:
             moved = self.moved(branch, head)
             if moved is None:
@@ -457,10 +579,22 @@ class DrainLeases:
                           "not be read on the remote; not taken until it can be", item=seed)
                 return False
             if moved:
+                # GRPH-2677. A move whose work already landed — the branch's PR merged and
+                # the head's tree the merge commit's — carries nothing a person must look at.
+                if self.landed(branch, head) is True:
+                    if branch not in landed_branches:
+                        landed_branches.append(branch)
+                    self._say(f"landed:{seed}:{branch}", "cluster_lapse_landed",
+                              f"{seed}: host {host}'s branch {branch} moved after its cluster "
+                              "lease lapsed, but its PR is merged and the head's tree is the "
+                              "merge commit's; the work already landed", item=seed)
+                    continue
                 reason = (f"host {host}'s branch {branch} moved after its cluster lease lapsed "
                           f"at {lapsed_at} (last reported {head or 'no commit'}); look at that "
                           "branch before this work is built again")
-                held = self._ask(items, hold=True, reason=reason)
+                # The branch goes with the ask: the server holds only the items whose lease
+                # names it, not the whole cluster (GRPH-2677).
+                held = self._ask(items, hold=True, reason=reason, branch=branch)
                 if held is not None and held.get("held"):
                     observe.emit("cluster_held_for_person", item=seed,
                                  detail=f"{seed}: held for a person: {reason}")
@@ -468,9 +602,12 @@ class DrainLeases:
         took = self._ask(items, takeover=True)
         if took is not None and took.get("granted"):
             self.held[seed] = items
+            branch_note = (
+                f"the moved branch {', '.join(landed_branches)} already landed (PR merged, "
+                "identical tree)" if landed_branches else "its branch did not move")
             observe.emit("cluster_taken_over", item=seed,
                          detail=f"{seed}: host {branches[0][2]}'s cluster lease lapsed and "
-                                "its branch did not move; this host builds it")
+                                f"{branch_note}; this host builds it")
             return True
         return False
 
@@ -539,17 +676,23 @@ class DrainLeases:
             measured = _reservation_waits.summary()
             if measured.get("measured") is True:
                 posted = measured
+        # GRPH-2633. The GitHub budget this host's gate holds. The page reads the posted
+        # summary, and another host serving the record seeds its own gate from it. An
+        # empty identity list is "looked, and no limit holds this host", not "nobody looked".
+        from . import github_rate
+        rate_posted = github_rate.summary()
         cap_part = tuple(capabilities) if capabilities is not None else None
         key = (tuple(sorted((r["item"], r.get("branch") or "", r.get("head") or "")
                             for r in rows)), len(running), capacity,
-               _reservation_digest(posted), cap_part)
+               _reservation_digest(posted), _rate_digest(rate_posted), cap_part)
         interval = max(5.0, self.lease_seconds / KEEP_SHARE)
         if (not force and not dropped and key == self._kept_key
                 and moment - self._kept_at < interval):
             return None
         names = sorted({str(a) for a in adapters or () if a})
         got = self._declare(capacity=capacity, names=names, seats=len(running), rows=rows,
-                            reservation_waits=posted, capabilities=capabilities)
+                            reservation_waits=posted, github_rate_limits=rate_posted,
+                            capabilities=capabilities)
         if got is _UNREAD:
             return None
         self._kept_at = moment
@@ -592,11 +735,13 @@ class DrainLeases:
                       f"drain {self.drain!r}: the host proof could not be saved ({exc})")
 
     def _post_host(self, *, capacity, names, seats, rows, reservation_waits=None,
-                   capabilities=None) -> dict:
+                   github_rate_limits=None, capabilities=None) -> dict:
         proof = self._proof()
         extra = {"host_proof": proof} if proof else {}
         if reservation_waits is not None:
             extra["reservation_waits"] = reservation_waits
+        if github_rate_limits is not None:
+            extra["github_rate_limits"] = github_rate_limits
         if capabilities is not None:
             extra["capabilities"] = list(capabilities)
         if self.scopes:
@@ -625,7 +770,7 @@ class DrainLeases:
         return got
 
     def _declare(self, *, capacity, names, seats, rows, reservation_waits=None,
-                 capabilities=None):
+                 github_rate_limits=None, capabilities=None):
         """Post this host. `accepted: false` draws one new id and posts that once.
 
         A second refusal sets `id_blocked` and returns the refusal. An exception is not
@@ -636,6 +781,7 @@ class DrainLeases:
         try:
             got = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows,
                                   reservation_waits=reservation_waits,
+                                  github_rate_limits=github_rate_limits,
                                   capabilities=capabilities)
         except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
             self._say("keep", "drain_host_unread",
@@ -666,6 +812,7 @@ class DrainLeases:
         try:
             again = self._post_host(capacity=capacity, names=names, seats=seats, rows=rows,
                                     reservation_waits=reservation_waits,
+                                    github_rate_limits=github_rate_limits,
                                     capabilities=capabilities)
         except Exception as exc:  # noqa: BLE001 — unread is not a second refusal
             self._say("keep", "drain_host_unread",

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Callable
 from . import deps
 from . import drain_outcome as outcome_mod
+from . import github_rate
 from . import observe
 from . import waits as wait_mod
 from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
@@ -120,6 +121,9 @@ class DrainView:
     seat_only: frozenset[str] = field(default_factory=frozenset)
     joined: bool = False
     joined_phrase: str = ""
+    #: GRPH-2690. The repository the record is pinned to (`drains[].repo`), "" when it is
+    #: not pinned. The divvy is asked for that repository's items only.
+    repo: str = ""
 
     def refresh(self, planner: Graphban) -> bool:
         """Read the record once. True when the scopes are not what the last read named.
@@ -153,6 +157,11 @@ class DrainView:
         changed = fresh != self.scopes
         self.scopes = fresh
         self.leases = [r for r in record.get("leases") or [] if isinstance(r, dict)]
+        self.repo = str(record.get("repo") or "")
+        # GRPH-2633. The identity's allowance is shared by every host serving the record:
+        # a hold another host posted is this host's wait too, so the gate seeds from the
+        # last good read without having to hit the limit itself.
+        github_rate.seed_from_record(record.get("github_rate_limits"))
         return changed
 
     def keys(self, kind: str) -> set[str]:
@@ -296,7 +305,8 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
         found = outcome_mod.scope_state(
             items, seated=key in seated, closed=_prd_status(planner, key) == "closed",
             dependency_holds=holds, review_waits=list(wave.review_waits),
-            delegate_refused=list(wave.delegate_refused))
+            delegate_refused=list(wave.delegate_refused),
+            touchpoints_missing=list(wave.touchpoints_missing))
         if found.state == outcome_mod.DRAINED:
             landing = sorted(merging & {i.id for i in items})
             if landing:
@@ -435,6 +445,29 @@ def foreign_record(planner: Graphban, *, scope: str, own: str = "") -> str | Non
     if not held or held == name:
         return None
     return held
+
+
+def record_repo(planner: Graphban, *, scope: str) -> str:
+    """The repository pinned on the drain record holding `scope`, else "" (GRPH-2690).
+
+    A project with several repositories runs one drain per repository, and a drain takes
+    only its own repository's items. "" (no record, an unpinned one, a server that keeps no
+    drains, a failed read) asks for no filter: the run divvies as it did before items
+    carried a repository.
+    """
+    try:
+        got = planner.call("fleet_status")
+    except Exception:  # noqa: BLE001 — an unread record filters nothing
+        return ""
+    if not isinstance(got, dict):
+        return ""
+    held = _record_holding(got, scope)
+    if not held:
+        return ""
+    for row in got.get("drains") or []:
+        if isinstance(row, dict) and held in (row.get("name"), row.get("id")):
+            return str(row.get("repo") or "")
+    return ""
 
 
 #: What removing a `--prd` / `--line` unit may call to release its one-scope record

@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from .adapters import explain_exit
+from .adapters.qwen_code import served_model_of, substitution_notice
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import drain_outcome as outcome_mod
@@ -55,8 +56,8 @@ from . import touchpoints as tp_mod
 from .observe import NEVER_REGISTERED, ChildRecord
 from .seat import Seat, instruction_for
 from .spawn import (
-    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, NeverRegistered, Reason, VendorLimit,
-    await_registration, build_holdings, review_holdings,
+    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, ModelLimited, NeverRegistered, Reason,
+    VendorLimit, await_registration, build_holdings, review_holdings,
     spawn, stop,
 )
 from .spawn import _resolved
@@ -356,6 +357,14 @@ class Wave:
     #: and empty by default: "no substitution was observed" and "no stream could be read" are
     #: different, and `spend` already says which children reported at all.
     substituted: dict[str, tuple] = field(default_factory=dict)
+    #: branch -> the model Qwen Code's usage record says ran (GRPH-2662). Beside the
+    #: request, which stays on the child and on the attempt's declared model. Absent
+    #: means the ledger was not read, not that the request was served.
+    served: dict[str, str] = field(default_factory=dict)
+    #: One sentence for the whole run when a usage record disagreed with the request.
+    #: Empty means none was seen. Set on the first disagreement and not replaced, so a
+    #: wave of substitutions is one notice rather than one per child.
+    model_notice: str = ""
     #: branch -> (commits behind, the ref it was measured against). How much had landed on
     #: the trunk that this worker never had in front of it (GRPH-786). A reviewer reading a
     #: branch cut from a base the trunk has moved past is reading a diff against a world
@@ -431,6 +440,9 @@ class Wave:
     #: called dead after `ADAPTER_DEAD_AFTER` of them. `until` stops spawning a dead adapter
     #: and falls back to another configured one; reported in the terminal JSON.
     adapters: outcome_mod.AdapterHealth = field(default_factory=outcome_mod.AdapterHealth)
+    #: GRPH-2665. Item id -> the notice for a tier whose only model is usage-limited.
+    #: Not a stall and not `adapters.dead`: the other models on that adapter still spawn.
+    model_holds: dict[str, str] = field(default_factory=dict)
     #: GRPH-1372. Adapters a child was started on, and adapters tried that never started
     #: one, in order. Both always reported, so "the wave continued" names who it continued on.
     vendors_launched: list[str] = field(default_factory=list)
@@ -474,6 +486,10 @@ class Wave:
     #: alive (GRPH-1349). One line per item, naming the pid — a lapse under a live child is
     #: an event, not silence.
     lease_lapsed_live: list[str] = field(default_factory=list)
+    #: Claims the server's offline sweep cleared while this wave ran (GRPH-2675). One line
+    #: per item, deduped. The holder may have been a live builder gone quiet, so the pass
+    #: summary counts these instead of letting them read as ordinary in_progress/next churn.
+    requeued_offline: list[str] = field(default_factory=list)
     #: `review` rows held up because a live child is running: one line per row, naming the
     #: child's item (GRPH-1349).
     review_waits: list[str] = field(default_factory=list)
@@ -544,6 +560,11 @@ class Wave:
     #: the item is still ready. Empty means none were refused. A missing list would
     #: read the same way, which is how a drain exited idle for hours.
     delegate_refused: list[dict] = field(default_factory=list)
+    #: GRPH-2701. `{item, paths}` for a ready item whose touchpoints name no file in
+    #: this repo, though a top-level directory they name does. Empty means this pass
+    #: found none. A missing list would read as "another repo", which is how a wrong
+    #: path sat for hours with the drain calling it someone else's.
+    touchpoints_missing: list[dict] = field(default_factory=list)
     #: GRPH-2576. What `list_project_links` said about filing. None means the drain
     #: did not read links — not the same as none gone. "" means it read and none
     #: are gone. "the link is gone" is the sentence when a row's filing says so.
@@ -675,6 +696,9 @@ def item_status(client: Graphban) -> dict[str, dict]:
             # resumes. Absent from the lean projection; `fields=full` carries both.
             "branch": row.get("branch") or "",
             "bounce_reason": row.get("bounce_reason") or "",
+            # GRPH-2622: a conflicted backport is cut from stable. `_start` can
+            # only see that when this snapshot keeps the column.
+            "backport": row.get("backport") if isinstance(row.get("backport"), dict) else {},
         }
     return out
 
@@ -1582,6 +1606,48 @@ def _worktree_in_resume_error(detail: str) -> str:
     return raw.strip()
 
 
+def conflict_backport_resume(repo: Path, row: dict | None) -> tuple[str, str]:
+    """The branch and stable sha a conflicted backport is rebuilt from.
+
+    ``("", "")`` when this row is not a backport conflict. ``(branch, "")``
+    when it is and ``stable`` is not in this clone: the caller must not cut
+    from main. An existing branch is left where the builder put it. A missing
+    one is created at stable, which is the conflicted pick's base.
+    """
+    if not isinstance(row, dict):
+        return "", ""
+    column = row.get("backport")
+    if not isinstance(column, dict) or str(column.get("state") or "") != "conflict":
+        return "", ""
+    item_id = str(row.get("id") or "").strip()
+    named = str(column.get("branch") or "").strip()
+    branch = named if named.startswith("backport/") else propose_mod.backport_branch(item_id)
+    if not branch.startswith("backport/"):
+        return "", ""
+    onto = propose_mod.stable_rev(repo)
+    if not onto:
+        return branch, ""
+    if not wt_mod.branch_exists(repo, branch):
+        try:
+            wt_mod._git(repo, "branch", branch, onto)
+        except wt_mod.GitError:
+            return branch, ""
+    return branch, onto
+
+
+def proposal_base(branch: str, wave_base: str) -> str:
+    """The PR base. A ``backport/`` branch is proposed into ``stable``."""
+    if (branch or "").startswith("backport/"):
+        return propose_mod.STABLE_BRANCH
+    return wave_base
+
+
+#: How far the slot search walks before it says the wave has no free name (GRPH-2234).
+#: A path taken by a dirty checkout uses the next slot; past this many, the spawn
+#: cannot get a worktree (GRPH-2679). A test of that refusal sets this to 1.
+SLOT_SEARCH_LIMIT = 1000
+
+
 def _start(
     wave: Wave,
     seats: Sequence[Seat],
@@ -1652,13 +1718,27 @@ def _start(
             # work. Bound seats know the item; resume THAT branch, merged with the
             # wave base. Unbound seats still take salvage, then a fresh cut.
             row = (items or {}).get(seat.item) if seat.item else None
-            bounced = wt_mod.bounce_branch_of(row)
-            if not bounced:
-                # GRPH-1390: a committed or salvaged prior attempt is continued, never
-                # rebuilt from the base.
-                bounced = wt_mod.prior_branch_of(repo, row, base)
-                if bounced:
-                    observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
+            # GRPH-2622. A conflicted backport is rebuilt on `backport/<id>` from
+            # stable. Resuming the item's main branch, or cutting from the wave
+            # base, opens a PR into main that the merger will not land.
+            resume_base = base
+            conflict_branch, conflict_base = conflict_backport_resume(repo, row)
+            if conflict_branch and not conflict_base:
+                wave.resume_misses.append(
+                    f"{conflict_branch}: stable is not in this clone; not cutting from main"
+                )
+                raise ResumeBlocked(seat.item or "", conflict_branch, "")
+            if conflict_branch:
+                bounced = conflict_branch
+                resume_base = conflict_base
+            else:
+                bounced = wt_mod.bounce_branch_of(row)
+                if not bounced:
+                    # GRPH-1390: a committed or salvaged prior attempt is continued, never
+                    # rebuilt from the base.
+                    bounced = wt_mod.prior_branch_of(repo, row, base)
+                    if bounced:
+                        observe.emit("continue_prior_branch", branch=bounced, item=seat.item)
             if bounced and bounced in taken:
                 # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
                 # branch has no PR, and the item would go to review naming it, refused to
@@ -1694,7 +1774,7 @@ def _start(
                         generator, generated = _regen_config(client)
                         tree = wt_mod.resume_bounced(
                             repo, workspace / f"{wave_name}-{slot}-bounce", bounced,
-                            base=base, generator=generator, generated=generated,
+                            base=resume_base, generator=generator, generated=generated,
                         )
                         wave.resumed.append(bounced)
                         taken.add(bounced)
@@ -1785,12 +1865,23 @@ def _start(
                         wave.remote_taken.append(said)
                     taken.add(branch)
                     (remote_taken if branch in listed.names else local_taken).add(branch)
-                    if slot_n > 1000:
+                    if slot_n > SLOT_SEARCH_LIMIT:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 try:
                     tree = _tree_for(repo, workspace, wave_name, slot, base=base,
                                      listed=listed, host=host)
+                except wt_mod.PathOccupied as exc:
+                    # The branch name is free; the directory is not. A dirty
+                    # checkout, or a path that is not ours, stays put. The next
+                    # slot is another path.
+                    if slot_n > SLOT_SEARCH_LIMIT:
+                        raise wt_mod.WorktreeUnavailable(
+                            seat.item or "", exc.path,
+                            f"{seat.item or agent_slot}: no worktree; {exc.path} is "
+                            f"taken and no free slot path remains",
+                        ) from exc
+                    continue
                 except wt_mod.BranchExists as exc:
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):
@@ -1801,7 +1892,7 @@ def _start(
                     # The pre-check above caps a local collision at 1000. A remote
                     # that already has the name raises here instead, and an uncapped
                     # continue would spin for as long as every name is taken.
-                    if slot_n > 1000:
+                    if slot_n > SLOT_SEARCH_LIMIT:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
@@ -1881,7 +1972,11 @@ def _start(
                 }
             if isinstance(exc, NeverRegistered):
                 _count_unregistered(wave, exc)
-            vendor_limit = isinstance(exc, VendorLimit)
+            elif isinstance(exc, ModelLimited):
+                # GRPH-2665. Not `_count_unregistered`: that keys `dead` on the adapter,
+                # and a Fable limit would then stop Opus. The hold is this model only.
+                _note_model_limited(wave, exc)
+            vendor_limit = isinstance(exc, (VendorLimit, ModelLimited))
             if tree is not None and tree.path.exists() and not any(
                 c.worktree == tree.path for c in started
             ):
@@ -1907,6 +2002,9 @@ def _start(
                 # failure still recorded — the caller decides what a wave does about it, and
                 # a supervisor that quietly kept spawning would burn its whole child budget
                 # on a wall it has already hit.
+                # GRPH-2665. A model limit takes the same door: re-raised so `_spawn_one`
+                # does not turn it into a ConfigError and cool the item toward spawn_failed.
+                # The caller holds that model and keeps spawning the adapter's other tiers.
                 raise exc
             break
 
@@ -1928,6 +2026,21 @@ def _count_unregistered(wave: Wave, exc: NeverRegistered) -> None:
     if dead:
         observe.emit("adapter_dead", adapter=exc.adapter, detail=dead,
                      streak=wave.adapters.streak.get(exc.adapter, 0))
+
+
+def _note_model_limited(wave: Wave, exc: ModelLimited) -> None:
+    """One child hit a model's usage limit. The third holds that model, not the adapter."""
+    hold = wave.adapters.note_model_limit(
+        exc.adapter, exc.model, display=exc.model, reset_text=exc.reset_text,
+        reset_at=exc.reset_at, said=exc.said,
+    )
+    if hold is None:
+        return
+    observe.emit(
+        "model_limited", adapter=exc.adapter, model=exc.model,
+        detail=outcome_mod.hold_sentence(hold),
+        streak=wave.adapters.model_streak.get((exc.adapter, (exc.model or "").casefold()), 0),
+    )
 
 
 def _instruction_file(tree: Worktree, seat: Seat, wave_name: str,
@@ -2615,6 +2728,7 @@ def watch_tick(
     """
     keep_leases(wave, children, client)
     roster = _roster(client, wave.partition)
+    note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
 
     for child in children:
@@ -2897,6 +3011,25 @@ def _note_lease_moved(wave: Wave, item_id: str, agent_id: str, holder: str) -> N
         return
     where = f"held by {holder}" if holder else "no longer held by it"
     wave.lease_moved.append(f"{item_id}: not released for {agent_id}; lease {where}")
+
+
+def note_requeued_offline(wave: Wave, roster: dict | None) -> None:
+    """GRPH-2675: count the claims the server's offline sweep cleared on this roster read.
+
+    The holder may have been a live builder gone quiet, so each release is a line the pass
+    summary prints, not silence. Deduped per item: the sweep is idempotent, but several reads
+    in one pass can report the same freed row before it is claimed again. The holder and the
+    full detail are on the server's `claim_requeued_offline` event.
+    """
+    if wave is None or not isinstance(roster, dict):
+        return
+    for item_id in roster.get("requeued") or []:
+        if not item_id:
+            continue
+        if any(line.startswith(f"{item_id}:") for line in wave.requeued_offline):
+            continue
+        wave.requeued_offline.append(f"{item_id}: claim cleared by requeue_offline_items")
+        observe.emit("claim_requeued_offline", item=item_id)
 
 
 def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = None,
@@ -4194,6 +4327,11 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     # directory by the time this runs — resolving the repo from a path that no longer
     # exists is how the first version of this failed every wave.
     target = tree.branch
+    # Computed from the child's branch, before a rejected push renames it.
+    # A backport seat is proposed into stable. Every other branch keeps the
+    # wave base, and the call below still passes that name: the integration
+    # --base pin reads `base_override=base_branch`.
+    base_branch = proposal_base(tree.branch, base_branch)
     divert_reason = ""
     item = ""
     if child is not None:
@@ -4960,6 +5098,7 @@ _LEAVE_DONE_MARKERS = (
     "no PR for",
     "names no PR",
     "done without a PR",
+    "could not be viewed",
     "gh pr ready failed",
     "branch protection blocks",
     "not an ancestor of",
@@ -5035,7 +5174,70 @@ def _should_leave_done(got: "propose_mod.Merged") -> bool:
     if got.ok or got.pending or got.conflicts or got.rereview:
         return False
     reason = got.reason or ""
+    # GRPH-2636. A spent GitHub limit resets on its own. The reason can still
+    # contain "no PR for" when the lookup's last line is the limit sentence;
+    # that marker must not take the item out of done.
+    if propose_mod.is_rate_limit_hold(reason):
+        return False
     return any(marker in reason for marker in _LEAVE_DONE_MARKERS)
+
+
+def _lookup_tail(reason: str) -> str:
+    """The part of a `no PR for <sel>: <tail>` reason after the selector.
+
+    The prefix is a leave-done marker. A hold that quotes the whole reason would
+    reopen the item for the marker it was trying not to match."""
+    text = (reason or "").strip()
+    low = text.lower()
+    key = "no pr for "
+    at = low.find(key)
+    if at < 0:
+        return text
+    rest = text[at + len(key):]
+    colon = rest.find(": ")
+    if colon < 0:
+        return text
+    return rest[colon + 2:].strip()
+
+
+def _lookup_is_a_plain_miss(reason: str) -> bool:
+    """True when the lookup said there is no PR, not that gh could not answer.
+
+    A plain miss with a PR already on the item is reopened as "could not be
+    viewed" (GRPH-2561). gh with no credential, a spent limit, or a transport
+    error is a hold (GRPH-2588): that failure says nothing about the recorded PR.
+    """
+    text = reason or ""
+    if (propose_mod.gh_unauthenticated(text)
+            or text.startswith(propose_mod.GH_UNAUTHENTICATED)
+            or propose_mod.is_rate_limit_hold(text)
+            or propose_mod.github_rate_limited(text)):
+        return False
+    low = text.lower()
+    if any(sign in low for sign in (
+            "dial tcp", "lookup ", "could not resolve host",
+            "connection refused", "connection reset", "connection timed out",
+            "network is unreachable", "temporary failure in name resolution",
+            "gh could not run", "gh is not installed")):
+        return False
+    return ("no pull request" in low or ": could not resolve" in low or ": none" in low)
+
+
+def _branch_pr_receipt(item: dict, branch: str) -> str:
+    """The PR the item's evidence records for `branch` (its `pr` field, or a `pr_opened`
+    receipt naming the branch), or "" when it records none (GRPH-2561)."""
+    pr = item.get("pr")
+    if isinstance(pr, str) and pr.strip():
+        return pr.strip()
+    found = ""
+    for e in item.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") != "url":
+            continue
+        url = str(e.get("url") or "").strip()
+        if ("/pull/" in url and branch
+                and propose_mod._receipt_branch(str(e.get("detail") or "")) == branch):
+            found = url
+    return found
 
 
 #: The words of the server's refusal when a `done` item carries no pending-PR receipt
@@ -5124,6 +5326,10 @@ class Merger:
     asked_at: dict[str, float] = field(default_factory=dict)
     #: The last reason reported per item, so a wave's log says a thing once, not per tick.
     said: dict[str, str] = field(default_factory=dict)
+    #: The last rate-limit sentence logged per item (GRPH-2636). Distinct from `said`,
+    #: which keys the merge line: a limit that has not reset must not be said again
+    #: on every tick, and saying it must not swallow the merge line.
+    _rate_said: dict[str, str] = field(default_factory=dict, repr=False)
     #: The ref children are cut from, and the remote it lives on — re-fetched after a
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
@@ -5211,6 +5417,13 @@ class Merger:
                 continue
             wave.merged[item_id] = got
             self._say(item_id, got)
+            if propose_mod.is_rate_limit_hold(got.reason or ""):
+                # GRPH-2636. Ask again on the first cycle after the reset GitHub
+                # named. With no reset, MERGE_RECHECK_S is the next cycle.
+                self._say_rate_limit(item_id, got.reason)
+                delay = propose_mod.rate_limit_wait_seconds(got.reason)
+                if delay is not None and delay > MERGE_RECHECK_S:
+                    self.asked_at[item_id] = stamp + delay - MERGE_RECHECK_S
             if got.ok:
                 merged_any = True
             if got.final:
@@ -5467,7 +5680,10 @@ class Merger:
                     continue
             # GRPH-1719: a merge this supervisor already recorded is read from the item, so
             # a restarted process does not look the PR up again.
-            if _merge_recorded(row):
+            # GRPH-2622. A main-merge receipt is not the end of a backport: the
+            # stable cherry-pick still has to be opened. Skipping here is how a
+            # restarted merger would never ask.
+            if _merge_recorded(row) and not propose_mod.backport_outstanding(row):
                 self._seen.add(item_id)
                 self.watching.pop(item_id, None)
                 receipt = propose_mod.merge_receipt(row)
@@ -5631,7 +5847,7 @@ class Merger:
             self.watching.pop(item_id, None)
             return None
         selector = propose_mod.pr_selector(item) or self.watching.get(item_id, "")
-        if propose_mod.merge_receipt(item):
+        if propose_mod.merge_receipt(item) and not propose_mod.backport_outstanding(item):
             # GRPH-1709: this merge landed and was written down, so there is nothing left to
             # ask GitHub — and every call this would make shares one rate limit with every
             # other drain on the account. When `view` misses under that limit the pass reads
@@ -5640,6 +5856,11 @@ class Merger:
             # Skipped, which is final: the item leaves `watching` and no later tick re-asks.
             self.watching.pop(item_id, None)
             return self._recorded_skip(item_id, item, selector)
+        if propose_mod.merge_receipt(item) and propose_mod.backport_outstanding(item):
+            # GRPH-2622. Main has landed. Stable has not. Returning the recorded
+            # skip here would drop the cherry-pick on every later tick.
+            self._advance_backport(wave, item)
+            return None
         if propose_mod.uncovered_merge(item):
             # GRPH-2511: already found merged at an unreviewed head and written down.
             self.watching.pop(item_id, None)
@@ -5669,10 +5890,17 @@ class Merger:
         # GRPH-2598. The call. A `gh` failure is not "no PR": do not propose, and
         # do not take the item out of done. `skipped` false keeps it due. `_say`
         # emits the ordinary merge failure; nothing else is written on the item.
+        # This is checked before the rate-limit hold: an auth failure is this host,
+        # and a spent GitHub limit is the account. Neither is "no PR".
         from .until_merge import gh_merge_failure
         if gh_merge_failure(got.reason or ""):
             return replace(got, skipped=False, ok=False)
-        if got.skipped and got.reason.startswith("no PR for"):
+        if propose_mod.is_rate_limit_hold(got.reason or ""):
+            # GRPH-2636. Reading the PR died on the limit. Do not open another, and
+            # do not leave `done`: the limit resets, and the item stays watched.
+            if got.skipped:
+                got = replace(got, skipped=False)
+        elif got.skipped and got.reason.startswith("no PR for"):
             # GRPH-1457: commits on a branch with no PR are proposed here. A PR that opens
             # stays watched for the next tick. One that cannot be opened is terminal; the
             # caller takes the item out of done (GRPH-1348).
@@ -5684,6 +5912,9 @@ class Merger:
             got = self._require_on_default(got)
         if got.ok and got.commit:
             got = self._record(wave, got)
+            if propose_mod.marked_for_stable(item):
+                # The receipt just written is not on this in-memory item yet.
+                self._advance_backport(wave, item, main_commit=got.commit)
         if got.uncovered and got.skipped and not got.ok:
             self._record_uncovered(wave, got)
         if got.conflicts or got.rereview:
@@ -5691,6 +5922,13 @@ class Merger:
         elif _should_leave_done(got):
             self._leave_done(wave, item_id, got)
         return got
+
+    def _say_rate_limit(self, item_id: str, reason: str) -> None:
+        """Log a spent GitHub limit once per distinct sentence (GRPH-2636)."""
+        if self._rate_said.get(item_id) == reason:
+            return
+        self._rate_said[item_id] = reason
+        observe.emit("wait", item=item_id, kind="github_rate_limited", detail=reason)
 
     def _notice_gh_unauthenticated(self, reason: str) -> None:
         """Say ONCE per run that gh holds no credential (GRPH-2588). Repeating it for every
@@ -5720,19 +5958,50 @@ class Merger:
             return propose_mod.Merged(item=item_id, selector=got.selector,
                                       reason=f"done without a PR; {why}")
 
+        recorded = _branch_pr_receipt(item, branch)
+        if recorded:
+            # A PR is already on the ledger. Do not open a second one.
+            if not _lookup_is_a_plain_miss(got.reason or ""):
+                # GRPH-2588: gh could not be asked. Held, and the reason does not
+                # carry a leave-done marker, so the item stays `done`.
+                tail = _lookup_tail(got.reason or "") or "no reason given"
+                return propose_mod.Merged(
+                    item=item_id, selector=got.selector,
+                    reason=f"held: {item_id} records {recorded} for "
+                           f"{branch or 'the item'}, but gh could not view it or "
+                           f"open one ({tail})")
+            # GRPH-2561: a failed lookup is not "done without a PR". The reason
+            # names the PR that could not be viewed, and the item leaves `done`.
+            why = f"the PR on record for {branch or 'the item'} ({recorded}) could not be " \
+                  f"viewed: {got.reason}"
+            observe.emit("wait", item=item_id, branch=branch, kind="pr_not_viewable",
+                         detail=f"{item_id}: {why}")
+            return propose_mod.Merged(item=item_id, selector=got.selector, reason=why)
         if not branch:
             return stuck("the item names no branch to propose")
         base = self.base or "main"
         try:
-            ahead = wt_mod.commits_beyond_base(self.repo, branch, base)
+            # GRPH-2561: the strict count, at the ref this repository can read the branch
+            # by. `commits_beyond_base` reads a failed rev-list as 0, which turned a branch
+            # only the remote holds into "no commits beyond".
+            ref = wt_mod.branch_ref(self.repo, branch)
+            ahead = wt_mod.count_beyond_base(self.repo, ref, base)
+        except wt_mod.RemoteNotAsked as exc:
+            # The remote did not answer. That says nothing about the item, so it is not
+            # taken out of `done`: a wait names it and the next tick asks again.
+            why = f"could not compare {branch} with {base}: {exc}"
+            observe.emit("wait", item=item_id, branch=branch, kind="branch_not_compared",
+                         detail=f"{item_id} is done with no PR found, and {why}")
+            return propose_mod.Merged(item=item_id, selector=got.selector,
+                                      reason=f"{why}; asked again next tick")
         except Exception as exc:  # noqa: BLE001 - unreadable is a wait, not a skip
             return stuck(f"could not compare {branch} with {base}: {exc}")
         if ahead <= 0:
             return stuck(f"{branch} has no commits beyond {base} to propose")
         title, body = propose_mod.describe(
-            branch, [item_id], propose_mod.title_subject(self.repo, branch, base) or "")
+            branch, [item_id], propose_mod.title_subject(self.repo, ref, base) or "")
         prop = propose_mod.propose(self.repo, branch, base, title=title, body=body,
-                                   head=_branch_head(self.repo, branch) or "",
+                                   head=_branch_head(self.repo, ref) or "",
                                    items=[item_id])
         if not prop.url:
             if (prop.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
@@ -5740,6 +6009,13 @@ class Merger:
                 # Held, not "done without a PR": the item stays `done` and stays watched.
                 return propose_mod.Merged(item=item_id, selector=got.selector,
                                           reason=prop.reason)
+            if propose_mod.is_rate_limit_hold(prop.reason or ""):
+                # GRPH-2636. Opening the PR died on the limit. Not "done without a PR":
+                # that sentence is what `_leave_done` blocks a person for.
+                reason = prop.reason or ""
+                if not reason.startswith(propose_mod.GH_RATE_LIMITED):
+                    reason = propose_mod.rate_limit_reason("pr create", reason)
+                return propose_mod.Merged(item=item_id, selector=got.selector, reason=reason)
             recorded = _recorded_pr_for_branch(item, branch)
             if recorded:
                 # GRPH-2588: the item records a PR for this very branch. A lookup and a
@@ -5943,6 +6219,62 @@ class Merger:
             wave.failures.append(
                 f"{item_id}: reopened to next but the note was not recorded ({exc})")
 
+    def _advance_backport(self, wave: Wave, item: dict, main_commit: str = "") -> None:
+        """Open or land the stable cherry-pick for one item (GRPH-2622).
+
+        A conflict reopens the same item to `next`. That is not `bounce`: the
+        server refuses a bounce once the main merge receipt is on the row.
+        """
+        item_id = str(item.get("id") or "")
+        try:
+            from .until_merge import advance_stable_backport
+            result = advance_stable_backport(
+                self.repo, item,
+                green=propose_mod.green_commits(item),
+                main_commit=main_commit,
+            )
+        except Exception as exc:  # noqa: BLE001 — a backport miss is not a failed main merge
+            observe.emit("merge_unread", item=item_id,
+                         detail=f"backport not advanced: {exc}")
+            return
+        if result is None or not result.write:
+            return
+        self._write_backport(item_id, result)
+        if result.state == "on_stable":
+            self._seen.add(item_id)
+            self.watching.pop(item_id, None)
+        elif result.reopen:
+            self._seen.discard(item_id)
+            self.watching.pop(item_id, None)
+
+    def _write_backport(self, item_id: str, result) -> None:
+        note = f"gbfleet: backport {result.state} — {result.reason}".strip()
+        evidence: list[dict] = [{"kind": "note", "detail": note[:500]}]
+        if result.state == "on_stable" and result.stable_commit:
+            # Not a main-merge receipt: the detail must not start with
+            # "merged by gbfleet:".
+            evidence.append({
+                "kind": "url",
+                "detail": f"{propose_mod.BACKPORT_MERGED_DETAIL} {result.stable_commit[:12]}",
+                "url": result.pr,
+                "commit": result.stable_commit,
+            })
+        fields: dict = {"id": item_id, "backport": result.column(), "evidence": evidence}
+        if result.reopen:
+            fields["status"] = "next"
+            # The column is what the next cut reads. `branch` is what a reviewer
+            # fetches, and only a planner may write it. An unidentified fleet key
+            # refuses the whole update, which would also drop the conflict state.
+            if self.agent_id and result.branch:
+                fields["branch"] = result.branch
+        try:
+            self.client.call("update_item", **fields)
+        except NotPermitted as exc:
+            self._disable(f"cannot record the backport of {item_id}: {exc}")
+        except (ToolFailed, ServerUnreachable) as exc:
+            observe.emit("merge_unread", item=item_id,
+                         detail=f"backport not recorded: {exc}")
+
     def _record(self, wave: Wave, got: "propose_mod.Merged") -> "propose_mod.Merged":
         """The receipt. `commit` is on the row so `deps._commits` reads the merge commit as
         one of the item's attested commits — the squash SHA is the only one the trunk has.
@@ -6074,24 +6406,51 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
         # What the vendor's own result record says this run cost (PRD-38 D3). A vendor that
         # prints nothing contributes nothing here and its token fields stay NULL, which the
         # page renders as "not reported" — never as zero.
-        facts = adapters.result_facts(child.adapter, child.stdout_text())
-        if wave is not None and facts:
+        stdout = child.stdout_text()
+        facts = adapters.result_facts(child.adapter, stdout)
+        # GRPH-2662. Qwen's usage ledger is what ran. The `-o json` init event can echo
+        # the request while the ledger records a different model, so the ledger wins when
+        # it can be read and the stream stays the fallback when it cannot. Never copy the
+        # request into this field: a missing file is an absent served model, not a match.
+        served = ""
+        if child.adapter == "qwen-code":
+            found = served_model_of(stdout)
+            served = found or ""
+        if served:
+            facts = {**facts, "served_model": served}
+        if wave is not None and (facts or served):
             # Kept HERE rather than recomputed at the end of the wave: the vendor's record
             # lives only in this child's stdout and the wave summary has no other route to
             # it. It does NOT depend on running before the reap — the log sits in the
             # workspace's `logs/` directory and the reap removes the worktree beside it, so
             # the two are ordered by what the POST needs, not by what this reading needs.
             wave.spend[child.branch] = {"adapter": child.adapter, **facts}
+            if served:
+                wave.served[child.branch] = served
             _report_child_spend(wave, ledger if ledger is not None else client, child, facts)
             # GRPH-982. The model that ANSWERED against the one that was asked for. `-m` is
             # passed through unchecked by at least one vendor and an unknown name is replaced
             # by the configured default with no warning anywhere — so a wave can run a model
-            # nobody chose and report the one they typed. Recorded only when both are known
-            # and they DIFFER: "we could not read the stream" is not a substitution, and
-            # flagging it as one would manufacture a finding out of an absence.
-            swap = substitution(child.model, facts.get("model"), child.adapter)
+            # nobody chose and report the one they typed. The usage record, when present,
+            # is that answer (GRPH-2662); the stream is the answer only when the record is
+            # not. Recorded only when both are known and they DIFFER: "we could not read it"
+            # is not a substitution, and flagging it as one would manufacture a finding
+            # out of an absence.
+            answered = served or facts.get("model")
+            swap = substitution(child.model, answered, child.adapter)
             if swap is not None:
                 wave.substituted[child.branch] = swap
+                if served and served != (child.model or ""):
+                    # One log line per child. The drain notice below is once per run.
+                    observe.emit(
+                        "model_substituted",
+                        requested=child.model or "",
+                        served=served,
+                        branch=child.branch,
+                        adapter=child.adapter,
+                    )
+                    if not wave.model_notice:
+                        wave.model_notice = substitution_notice(child.model or "", served)
         if not child.seat_id:
             # No seat, so there is no attempt row to address — but the run still COST
             # something, and the wave summary is entitled to it (GRPH-834). The seat guard

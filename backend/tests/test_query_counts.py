@@ -427,6 +427,10 @@ def _snapshot(client, auth, db, seeded):
     assert status.pop("drains") == []
     # GRPH-2427: dependency deadlocks, added after the snapshot; the fixture has none.
     assert status.pop("deadlocks") == []
+    # GRPH-2675: ids the offline sweep released on this call. The settle call above already
+    # released the silent holders, so this read is empty. A non-empty list is covered in
+    # test_fleet_presence.py.
+    assert status.pop("requeued") == []
     return _normalise({
         "measured": dsvc.measured(db, proj, window_days=10_000),
         "finished_by_model": {f"{v}/{m}": c for (v, m), c in sorted(
@@ -508,6 +512,9 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         assert got[part].pop("drains") == []
         # GRPH-2427: dependency deadlocks, added after this snapshot; the fixture has none.
         assert got[part].pop("deadlocks") == []
+        # GRPH-2675: ids the offline sweep released on this call. The settle call above
+        # already released the silent holders, so this read is empty.
+        assert got[part].pop("requeued") == []
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:

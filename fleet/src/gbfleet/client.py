@@ -614,18 +614,22 @@ class Graphban:
 
     def post_cluster_lease(self, *, agent_id: str, drain: str, items: list[str],
                            host: str = "", takeover: bool = False, release: bool = False,
-                           hold: bool = False, reason: str = "",
+                           hold: bool = False, reason: str = "", branch: str = "",
                            scopes: list[str] | None = None,
                            timeout: float = 10.0) -> dict:
         """Lease a cluster of this host's drain whole, take a lapsed one, hold one for a
         person, or give one back (GRPH-2411). `granted` in the reply is whether this host may
         seat it. Raises ObservationRefused when it did not land — an unread lease is not held.
 
+        `branch` names the moved branch on a hold, so the server holds only the items whose
+        lease names it (GRPH-2677). Omitted holds the whole cluster, as an older caller does.
         `scopes` (GRPH-2594) limits this ask to those scope keys. Omitted seats any scope
         the host's declaration allows."""
         payload = {"agent_id": agent_id, "drain": drain, "items": list(items), "host": host,
                    "takeover": takeover, "release": release, "hold": hold, "reason": reason,
                    "project_id": self.project_id or None}
+        if branch:
+            payload["branch"] = branch
         if scopes:
             payload["scopes"] = list(scopes)
         got = self._post(CLUSTER_LEASE_PATH, payload, timeout=timeout, strict=True)
@@ -641,6 +645,7 @@ class Graphban:
                         host_id: str | None = None, host_proof: str | None = None,
                         scopes: list[str] | None = None,
                         reservation_waits: dict | None = None,
+                        github_rate_limits: dict | None = None,
                         timeout: float = 10.0) -> dict:
         """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
         the leased items it still builds; every other lease it holds there is given back.
@@ -656,6 +661,9 @@ class Graphban:
         Omitted seats the whole record.
         `reservation_waits` is this host's measurement (GRPH-2612). Omitted when this process
         has not looked, so an older post does not wipe a summary already stored.
+        `github_rate_limits` is this host's GitHub budget (GRPH-2633): the last rate-limit
+        event per identity its gate holds. Omitted on the same rule — an older post must
+        not wipe a budget already stored.
         Raises ObservationRefused when it did not land.
         """
         payload = {"agent_id": agent_id, "drain": drain or None, "host": host,
@@ -671,6 +679,8 @@ class Graphban:
             payload["scopes"] = list(scopes)
         if reservation_waits is not None:
             payload["reservation_waits"] = reservation_waits
+        if github_rate_limits is not None:
+            payload["github_rate_limits"] = github_rate_limits
         got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")

@@ -102,6 +102,8 @@ export interface Project {
   embed_model: string;
   /** Normalized repository (`github.com/acme/app`); null = never set (GRPH-1365). */
   repo_url?: string | null;
+  /** Every repository the project owns, normalized, `repo_url` first (GRPH-2689); [] = never set. */
+  repos?: string[];
   /** What a linked box publishes to the org for this project (GRPH-1674); both default on. */
   publish_to_org?: { specs: boolean; item_digests: boolean };
   /** GRPH-2406: PRDs approved from now on start opted in to the standing watcher. Default off. */
@@ -226,6 +228,33 @@ export interface MachineProjectReport {
   unknowns?: number;
   failing: ReportLine[];
   at: string;
+  /** GRPH-2692: checkouts `gban setup` / `gban adopt` wired, keyed by normalized remote. */
+  repos?: Record<string, { path: string; remote: string; at: string }>;
+}
+
+/** GET /machines/repos — one machine that reported a repository (GRPH-2692). */
+export interface ConnectedRepoMachine {
+  id: string;
+  machine: string;
+  path: string;
+  at: string;
+}
+
+/** One repository on the project page: listed on the project, and who has it connected. */
+export interface ConnectedRepo {
+  /** Normalized remote; "" for a reported checkout that has none. */
+  repo: string;
+  listed: boolean;
+  connected: boolean;
+  machines: ConnectedRepoMachine[];
+  /** The command that connects it; "" once connected. */
+  command: string;
+}
+
+export interface ConnectedRepos {
+  project_id: string;
+  command: string;
+  repos: ConnectedRepo[];
 }
 
 /** GET /api/machines — a dev machine that reported from `gban setup` / `gban doctor`. */
@@ -945,6 +974,18 @@ export interface Item {
   reach: Reach;
   /** Absent unless the item was filed through a project link (GRPH-2577). */
   filed_from?: FiledFrom | null;
+  /** Cherry-pick onto `stable` (GRPH-2622). Absent when this item is not a backport.
+   *  `on_stable` is false until the state is exactly that — a missing field is not landed. */
+  backport?: {
+    target: string;
+    state: string;
+    on_stable: boolean;
+    pr: string;
+    main_commit: string;
+    stable_commit: string;
+    branch: string;
+    needs_signoff: boolean;
+  } | null;
   created_at: string;
   updated_at: string;
   /** When it last reached `done` (GRPH-1134); null while it is not done. */
@@ -1361,11 +1402,23 @@ export interface TriageAnsweredRow extends TriageFeedBase {
   blocks?: { id: string; title: string };
 }
 
+/** A pending PRD-link request addressed to this project (GRPH-2668). The receiving project's
+ *  Triage is its inbox; the decision is taken in Link oversight. `from` is the requesting PRD
+ *  (key only — a pending link shares no title); `to` is this project's own PRD. */
+export interface TriagePrdLinkRow extends TriageFeedBase {
+  kind: "prd_link";
+  by: string;
+  reason: string;
+  from: { id: string };
+  to: { id: string; title: string | null };
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
-  | TriageAnsweredRow;
+  | TriageAnsweredRow
+  | TriagePrdLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
@@ -1566,6 +1619,21 @@ export interface SyncStatus {
     expires_at?: string | null;
     interval?: number | null;
   } | null;
+  /** GRPH-2537: undismissed PRD renames. Absent on an older API, empty when none are open. */
+  renumbers?: PrdRenumberNotice[];
+}
+
+export interface PrdRenumberNotice {
+  id: number;
+  project_id: string;
+  prd_id: string;
+  old_id: string;
+  new_id: string;
+  /** pending until the pull after the rename, then held or absent. */
+  console_spec: "pending" | "held" | "absent" | string;
+  /** ``id`` is the row that was rewritten: a PRD or item id, or a version's integer id. */
+  citations: { where: string; id: string | number; owner: string }[];
+  message: string;
 }
 
 export interface LinkStartResult {
@@ -1641,8 +1709,20 @@ export interface SyncBudget {
 }
 
 export interface ProjectSyncResult {
-  project: LocalSyncProject;
-  backfill: (SyncBackfill & { seeded?: number; skipped?: number; reason?: string | null; owner_label?: string | null }) | null;
+  /** GRPH-2660: a move to sync answers `{state: running, seeding: true}` at once — the seed runs
+   *  after the response, so there are no counts yet (not 0 of 0). The status read has them. */
+  project: Omit<LocalSyncProject, "backfill"> & { backfill: SyncBackfill | { state: "running"; seeding: true } };
+  backfill: ({
+    state: "running" | "done" | "parked" | "refused";
+    total?: number;
+    confirmed?: number;
+    parked?: number;
+    seeding?: boolean;
+    seeded?: number;
+    skipped?: number;
+    reason?: string | null;
+    owner_label?: string | null;
+  }) | null;
 }
 
 export interface CloudProjectsResult {
@@ -2806,6 +2886,27 @@ export interface FleetReservationWaits {
   paths: { path: string; waits: number; seconds: number }[];
 }
 
+/**
+ * The last GitHub rate-limit event per identity across the record's hosts (GRPH-2633).
+ * `measured: false` is "no host has reported a budget", not "no limit was hit".
+ */
+export interface FleetGithubRateLimits {
+  measured: boolean;
+  identities: {
+    identity: string;
+    kind: string;
+    limit: string;
+    /** ISO instant, or null when the reset could not be read — the hold stands. */
+    reset_at: string | null;
+    remaining: number | null;
+    seen_at: string | null;
+    /** True while the hold stands; false once the reset passed. */
+    active: boolean;
+    /** Every host that reported this identity. */
+    hosts: string[];
+  }[];
+}
+
 /** A drain record as `GET /fleet` carries it — only the fields the Fleet page reads. */
 export interface FleetDrain {
   id: string;
@@ -2827,6 +2928,8 @@ export interface FleetDrain {
   unjoined?: FleetDrainUnjoined[];
   /** Absent on a server that predates the measurement — not "nothing waited". */
   reservation_waits?: FleetReservationWaits | null;
+  /** Absent on a server that predates the budget — not "no limit was hit" (GRPH-2633). */
+  github_rate_limits?: FleetGithubRateLimits | null;
 }
 
 export interface FleetOverview {

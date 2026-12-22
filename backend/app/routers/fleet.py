@@ -512,7 +512,9 @@ class ClusterLeaseIn(BaseModel):
 
     `items` is the whole cluster: granted whole or refused whole. `takeover` takes items whose
     holder's lease lapsed with a branch, after the caller checked that branch did not move;
-    `hold` (with `reason`) holds them for a person because it did; `release` gives them back."""
+    `hold` (with `reason`) holds them for a person because it did, and `branch` names the moved
+    branch so only the items whose lease names it are held (GRPH-2677); `release` gives them
+    back."""
 
     project_id: str | None = None
     agent_id: str
@@ -523,6 +525,7 @@ class ClusterLeaseIn(BaseModel):
     release: bool = False
     hold: bool = False
     reason: str = ""
+    branch: str = ""
     #: GRPH-2594. Public scope keys this ask may seat. Empty seats whatever the host
     #: declared; together with a declaration, the limit is the intersection.
     scopes: list[str] = []
@@ -549,7 +552,8 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
         if body.hold:
             return drains_svc.hold_lapsed(db, project_id=pid, agent_id=agent,
                                           drain_ref=body.drain, items=body.items,
-                                          reason=body.reason, allowed_project_ids=allowed)
+                                          reason=body.reason, branch=body.branch,
+                                          allowed_project_ids=allowed)
         return drains_svc.cluster_lease(db, project_id=pid, agent_id=agent,
                                         drain_ref=body.drain, items=body.items,
                                         host=body.host, takeover=body.takeover,
@@ -595,6 +599,10 @@ class DrainHostIn(BaseModel):
     # GRPH-2612. Not typed as `dict`: a bad shape must not 422 the host post. The
     # service skips it, renews the leases, and says the waits were left as they were.
     reservation_waits: Any = None
+    # GRPH-2633. The last GitHub rate-limit event per identity this host saw. Omitted
+    # when this post did not measure, so a stamp does not wipe a budget already stored.
+    # Not typed as `dict`: a bad shape must not 422 the host post.
+    github_rate_limits: Any = None
     #: None: the field was omitted. [] is a declaration that measured none.
     capabilities: list[str] | None = None
     renew_leases: bool = True
@@ -619,6 +627,7 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
             host_proof=body.host_proof, capacity=body.capacity,
             adapters=body.adapters, seats=body.seats, keep=body.keep,
             scopes=body.scopes, reservation_waits=body.reservation_waits,
+            github_rate_limits=body.github_rate_limits,
             capabilities=body.capabilities, renew_leases=body.renew_leases,
             update_offer=body.update_offer,
             allowed_project_ids=authz.key_writable_ids(db, key))
@@ -825,6 +834,9 @@ class AttemptIn(BaseModel):
     #: GRPH-2447: on the EXIT shape, the adapter's own "context is full" signal. The rework
     #: after a true one starts fresh.
     context_full: bool | None = None
+    #: GRPH-2662. What the vendor's usage record says ran. Beside the declared model,
+    #: which this post does not set. Absent is not the request.
+    served_model: str | None = Field(default=None, max_length=64)
 
 
 @router.post("/attempts")
@@ -867,6 +879,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
             "context_full": body.context_full,
+            "served_model": (body.served_model or "").strip() or None,
         })
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
@@ -991,6 +1004,8 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
         return _post_cap_notice(body, db, key)
     if body.outcome == CAPABILITY_OUTCOME:
         return _post_capability_notice(body, db, key)
+    if body.outcome == RATE_LIMIT_OUTCOME:
+        return _post_rate_limit_notice(body, db, key)
     if body.outcome == REFUSED_OUTCOME:
         return _post_refused_notice(body, db, key)
     if body.outcome in WATCHER_OUTCOMES:
@@ -998,7 +1013,7 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
         raise HTTPException(422, "outcome is one of " + ", ".join(
             (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, CAPABILITY_OUTCOME,
-             REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
+             RATE_LIMIT_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -1030,6 +1045,10 @@ CAP_OUTCOME = "cap"
 #: A record waiting on a capability no live host declares (GRPH-2599). One notice
 #: on the drain, not a status change on the items. `condition` is the capability.
 CAPABILITY_OUTCOME = "capability"
+
+#: A drain held by a GitHub rate limit (GRPH-2633). One notice on the drain, raised the
+#: first time a run is held and cleared when the reset passes. `text` is the wait sentence.
+RATE_LIMIT_OUTCOME = "rate_limit"
 
 
 #: A watcher's start/idle/stuck notices (GRPH-2292, P115 D3), posted as `outcome`.
@@ -1174,6 +1193,24 @@ def _post_capability_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> di
     return {"outcome": CAPABILITY_OUTCOME, "drain": drain, "capability": capability,
             "items": items, "alerts": len(out["alerts"]), "cleared": out["cleared"],
             "posted": out["posted"], "text": text}
+
+
+def _post_rate_limit_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    """One notice on the drain naming the GitHub rate-limit wait (GRPH-2633).
+
+    `text` is the sentence the drain composes from its active holds. Empty `text`
+    clears it — the reset passed. The items' statuses are not written.
+    """
+    from app.services import alerts as alerts_svc
+
+    drain = (body.drain or "").strip()
+    if not drain:
+        raise HTTPException(422, "a rate-limit notice names the drain")
+    pid = _watcher_project(db, key, body.project_id)
+    out = alerts_svc.post_rate_limit_notice(db, pid, drain=drain, text=body.text)
+    return {"outcome": RATE_LIMIT_OUTCOME, "drain": drain,
+            "alerts": len(out["alerts"]), "cleared": out["cleared"],
+            "posted": out["posted"], "text": out["text"]}
 
 
 def _post_cap_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:

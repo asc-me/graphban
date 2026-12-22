@@ -888,16 +888,28 @@ def test_a_relinked_box_pushes_on_the_consoles_version_and_is_not_renumbered(
     db.expire_all()
     assert lifecycle.held_parent_hash(db, prd["id"]) == latest.base_hash
 
-    # No console version held: the push names no parent, and the console may renumber it.
+    # No console version held: the push names no parent. A clash stores the body under a
+    # new console id and this box rewrites the stored id to match (GRPH-2537). The wire
+    # body still names the id the box held when it pushed.
+    from sqlalchemy import select
+
+    from app.models import PrdRenumber
+
     db.delete(db.get(SpecPublish, prd["id"]))
     db.commit()
     assert lifecycle.held_parent_hash(db, prd["id"]) is None
     _edit_locally(db, prd["id"], "\nno parent\n")
     forgotten = _publish(db)
-    assert forgotten["published"] == []
-    assert forgotten["failed"][0]["renumbered_to"] not in (None, prd["id"])
+    new_id = fake.specs.renumberings[-1]["doc_id"]
+    assert forgotten["published"] == [new_id]
+    assert "failed" not in forgotten
     bare = json.loads(fake.specs.bodies[-1])
-    assert "parent_hash" not in bare
+    assert "parent_hash" not in bare and bare["prd_id"] == prd["id"]
     assert fake.specs.renumberings[-1]["was"] == prd["id"]
-    assert fake.specs.renumberings[-1]["doc_id"] != prd["id"]
-    assert prd_svc.get_prd(db, prd["id"]) is not None
+    assert new_id != prd["id"]
+    db.expire_all()
+    assert db.get(Prd, (p["id"], prd["id"])) is None
+    moved = db.get(Prd, (p["id"], new_id))
+    assert moved is not None and moved.spec_id_provisional is False
+    notices = list(db.scalars(select(PrdRenumber).where(PrdRenumber.project_id == p["id"])))
+    assert [(n.old_id, n.new_id) for n in notices] == [(prd["id"], new_id)]

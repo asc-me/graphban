@@ -36,6 +36,7 @@ def test_an_outside_repo_ready_item_gives_its_seat_to_an_unheld_review_row(
     repo = _repo_with_remote(tmp_path)
     workspace = tmp_path / "ws"
     monkeypatch.setattr(until_delegate, "_outside", {})
+    monkeypatch.setattr(until_delegate, "_no_file", {})
     events = _capture_emit(monkeypatch)
     delegations: list[dict] = []
     mints: list[dict] = []

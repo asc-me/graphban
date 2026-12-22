@@ -35,6 +35,8 @@ def _wire(monkeypatch, *, ahead=2, url="https://github.com/o/r/pull/7"):
                         lambda repo, sel: (None, f"no PR for {sel}: none") if "/pull/" not in sel
                         else (None, "later"))
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a, **k: ahead)
+    monkeypatch.setattr(sup.wt_mod, "count_beyond_base", lambda *a, **k: ahead)
+    monkeypatch.setattr(sup.wt_mod, "branch_ref", lambda repo, branch: branch)
     monkeypatch.setattr(propose_mod, "title_subject", lambda *a, **k: "subject")
     proposals = []
 

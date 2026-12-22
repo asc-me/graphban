@@ -58,6 +58,11 @@ weights:
   weight, two past the budget of 25.
 - `tests/test_drains_merger_gh.py`: 3.393/3.451/3.498s (median 3.451), the 34 at 1.76x, so
   3.451/1.76 = 1.96. Adding the file put the unweighted count at 26, one past the budget.
+- `tests/test_decompose_view_existence.py`: 0.957/0.858/0.804s (median 0.858). Three
+  serial Postgres passes beside 34 reference files in the 1.2s–3.0s band (committed
+  sum 63.06). The references ran at 1.007x, 0.975x and 0.944x, so each pass divided
+  by that pass's ratio is 0.95/0.88/0.85, median 0.88. Adding the file had put the
+  unweighted count at 26, one past the budget of 25.
 
 On 2026-12-17 the 26 files that still had no weight were put on that same scale,
 not appended raw. One serial Postgres session held those 26 plus 34 reference
@@ -75,6 +80,17 @@ setup+call was divided by 1.303.
   3.58/1.303 = 2.75.
 - `tests/test_reservation_shrink.py`: 3.62/3.65/3.89s (median 3.65), so
   3.65/1.303 = 2.80. The same file, measured again, lands on the same 2.80.
+
+On 2026-12-22 `tests/test_machine_repos.py` was the file that put the unweighted
+count at 26. Three serial Postgres passes beside 34 reference files in the
+1.2-3.0 band nearest 1.88s (committed sum 63.26). Each pass divided by that
+pass's ratio (0.990/0.948/0.960) is 1.314/1.397/1.545, median 1.40.
+
+On 2026-12-22 `tests/test_completeness_resolved.py` was the file that put the
+unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.26), 268 passed each pass: 2.857/2.691/2.770s.
+The references ran at 0.9895x, 0.9472x and 0.9695x, so each pass divided by
+that pass's ratio is 2.888/2.842/2.857, median 2.86.
 """
 from __future__ import annotations
 

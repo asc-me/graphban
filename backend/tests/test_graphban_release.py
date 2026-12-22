@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -1515,18 +1516,31 @@ _FLEET_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\
                '[[package]]\nname = "graphban-fleet"\nversion = "{v}"\n')
 
 
-def _fg(repo, *a):
+# One second later than the previous commit, so `git log` matches ancestry. A shared
+# second makes `rev-list --max-count=1` name the first sha, which is the ancestor
+# (GRPH-2699). Pass `when` to pin two commits to one timestamp on purpose.
+_COMMIT_CLOCK = 1_735_689_600
+
+
+def _fg(repo, *a, env=None):
     return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
-                           *a], check=True, capture_output=True, text=True).stdout
+                           *a], check=True, capture_output=True, text=True,
+                          env=None if env is None else {**os.environ, **env}).stdout
 
 
-def _fcommit(repo, edits, msg):
+def _fcommit(repo, edits, msg, *, when=None):
+    global _COMMIT_CLOCK
     for path, text in edits.items():
         p = repo / path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
     _fg(repo, "add", "-A")
-    _fg(repo, "commit", "-q", "-m", msg)
+    if when is None:
+        when = _COMMIT_CLOCK
+        _COMMIT_CLOCK += 1
+    stamp = f"@{int(when)} +0000"
+    _fg(repo, "commit", "-q", "-m", msg,
+        env={"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
 
 
 _MATRIX = ("# Adapters\n\ngbfleet 0.18.1 was the first to ship gbagent.\n\n## The matrix\n\n"
@@ -1535,17 +1549,20 @@ _MATRIX = ("# Adapters\n\ngbfleet 0.18.1 was the first to ship gbagent.\n\n## Th
            "| `gbagent` | `gbagent 0.18.1` | **exactly `0.18.1`** — a pin, not a range |\n")
 
 
-def _fleet_repo(tmp_path, *, released_with="2026.12.1"):
+def _fleet_repo(tmp_path, *, released_with="2026.12.1", extra=None):
     repo = tmp_path / "fleet-repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _fg(repo, "init", "-q")
-    _fcommit(repo, {
+    files = {
         "docs/fleet-adapters.md": _MATRIX,
         "backend/app/version.py": '__version__ = "2026.12.1"\n',
         "fleet/pyproject.toml": '[project]\nname = "graphban-fleet"\nversion = "0.18.1"\n',
         "fleet/uv.lock": _FLEET_LOCK.format(v="0.18.1"),
         "fleet/src/gbfleet/server_compat.py": _COMPAT.format(v=released_with),
-    }, "base")
+    }
+    if extra:
+        files.update(extra)
+    _fcommit(repo, files, "base")
     _fg(repo, "tag", "2026.12.1")
     _fg(repo, "tag", "fleet-v0.18.1")
     return repo
@@ -1737,6 +1754,117 @@ def test_the_package_runbook_names_fleet_bump_and_what_it_writes():
     assert "RELEASED_WITH" in text and rel.SERVER_COMPAT.as_posix() in text
 
 
+def _skills(version, skills=("graphban-work",)):
+    return json.dumps({"version": version, "skills": list(skills)}, indent=2) + "\n"
+
+
+def test_THE_CALL_check_fleet_tag_passes_when_the_only_backend_edit_is_the_skills_version(
+        tmp_path, monkeypatch, capsys):
+    """GRPH-2699. A CLI bump writes only `"version"` in backend/scripts/gban_skills.json.
+    After the box stamp that line is not a backend change, so the fleet tag passes.
+
+    Sabotage: put the manifest back under the plain `backend/` prefix
+    (`_backend_log_paths` returns `BACKEND_PATHS` alone). This test goes red.
+    """
+    repo = _fleet_repo(tmp_path, extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills("0.8.2")}, "cli version line")
+    _fcommit(repo, {"fleet/src/gbfleet/x.py": "x = 1\n"}, "fleet bump")
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-fleet-tag", "fleet-v0.18.2"]) == 0
+    out = capsys.readouterr().out
+    assert "no backend changes" in out
+    assert "no published CalVer" not in out
+
+
+def test_a_version_only_skills_edit_does_not_raise_the_released_with_floor(tmp_path):
+    """The second refusal on 2026-12-21: a CalVer cut only to carry the version line became
+    the floor, so RELEASED_WITH from the real box was 'older' and the fleet tag was refused
+    again. The version line must not be that floor, for the tag or for fleet-bump.
+
+    Sabotage: `_manifest_version_only` returns False, so the version line counts as
+    backend. This test goes red — the floor becomes 2026.12.3.
+    """
+    repo = _fleet_repo(tmp_path, released_with="2026.12.1", extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/app/x.py": "x = 1\n"}, "real backend")
+    _fg(repo, "tag", "2026.12.2")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": _COMPAT.format(v="2026.12.2")},
+             "stamp the real box")
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills("0.8.2")}, "cli version line")
+    _fg(repo, "tag", "2026.12.3")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+    assert "2026.12.2" in msg and "2026.12.3" not in msg
+    assert "older than" not in msg
+    rel.fleet_bump(repo, "0.18.2")
+    assert 'RELEASED_WITH = "2026.12.2"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+def test_a_shared_timestamp_still_picks_the_descendant_as_the_floor(tmp_path):
+    """Two backend commits in the same second. Date order names the ancestor, because
+    `rev-list --max-count=1 a b` returns the first sha on a tie, so the later skills edit
+    would not raise RELEASED_WITH. Ancestry does: the floor is the CalVer on the descendant.
+
+    Sabotage: `_newer_commit` goes back to `rev-list --max-count=1`. This test goes red
+    and carrying_calver returns 2026.12.2.
+    """
+    same = 1_800_000_000
+    repo = _fleet_repo(tmp_path, extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/app/x.py": "x = 1\n"}, "real backend", when=same)
+    _fg(repo, "tag", "2026.12.2")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": _COMPAT.format(v="2026.12.2")},
+             "stamp the real box", when=same)
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills(
+        "0.8.2", ("graphban-work", "graphban-wave"))}, "skills list", when=same)
+    _fg(repo, "tag", "2026.12.3")
+    carrying, last, _ = rel.carrying_calver(repo, (0, 18, 2), "HEAD")
+    assert carrying == "2026.12.3", (carrying, last)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "older than 2026.12.3" in msg
+
+
+def test_a_real_backend_change_is_still_refused_including_the_skills_manifest(tmp_path):
+    """Any other backend file, or a gban_skills.json edit beyond `"version"`, is still a
+    backend change. A version edit in the same commit as another backend file is too."""
+    repo = _fleet_repo(tmp_path, extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/app/x.py": "x = 1\n"}, "another backend file")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "backend changes" in msg and "no published CalVer" in msg
+
+    repo = _fleet_repo(tmp_path / "skills", extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills("0.8.2", ("graphban-work",
+                                                                          "graphban-wave"))},
+             "skills list, not just version")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "no published CalVer" in msg
+
+    repo = _fleet_repo(tmp_path / "both", extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {
+        "backend/scripts/gban_skills.json": _skills("0.8.2"),
+        "backend/app/y.py": "y = 1\n",
+    }, "version line and a real file")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "no published CalVer" in msg
+
+
+def test_the_package_runbook_says_a_fleet_and_cli_bump_can_share_a_pr_after_the_box_stamp():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "A fleet and CLI bump can share one PR after the box stamp" in text
+    assert "backend/scripts/gban_skills.json" in text
+    assert "does not move `RELEASED_WITH`" in text
+
+
 def test_the_carrying_calver_is_picked_by_number_not_by_string(tmp_path):
     """Two CalVers contain the newest backend change: 2026.12.9, which shipped it, and
     2026.12.10 after it. As strings ".10" sorts first and the fleet would require a box
@@ -1749,3 +1877,244 @@ def test_the_carrying_calver_is_picked_by_number_not_by_string(tmp_path):
     assert last and carrying == "2026.12.9"
     rel.fleet_bump(repo, "0.18.2")
     assert 'RELEASED_WITH = "2026.12.9"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+# ---- GRPH-2663: a Beta cut bumps to the rc version with the script, fleet and CLI ----
+
+def test_fleet_bump_writes_an_rc_version_in_all_three_places_and_the_rc_tag_agrees(tmp_path):
+    """0.18.78rc1 was refused as "not a fleet version" and finished by hand (PR #3428)."""
+    repo = _fleet_repo(tmp_path)
+    _ship_backend_in(repo, "2026.12.4")
+    written, said = rel.fleet_bump(repo, "0.18.2rc1")
+    assert 'version = "0.18.2rc1"' in (repo / "fleet/pyproject.toml").read_text()
+    assert 'name = "graphban-fleet"\nversion = "0.18.2rc1"' in (repo / "fleet/uv.lock").read_text()
+    matrix = (repo / rel.FLEET_MATRIX).read_text()
+    assert "| `gbagent` | `gbagent 0.18.2rc1` | **exactly `0.18.2rc1`** — a pin" in matrix
+    assert 'RELEASED_WITH = "2026.12.4"' in (repo / rel.SERVER_COMPAT).read_text()
+    assert set(written) == {rel.FLEET_PYPROJECT, rel.FLEET_LOCK, rel.SERVER_COMPAT,
+                            rel.FLEET_MATRIX}
+    _fg(repo, "commit", "-q", "-am", "Bump fleet 0.18.2rc1")
+    assert rel.cmd_check_tag_version(repo, "fleet-v0.18.2rc1",
+                                     pyproject="fleet/pyproject.toml") == 0
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 15))
+    assert ok, msg
+
+
+def test_fleet_bump_from_an_rc_to_its_final_rewrites_the_rc_and_not_back(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    rel.fleet_bump(repo, "0.18.2rc1")
+    rel.fleet_bump(repo, "0.18.2rc2")
+    rel.fleet_bump(repo, "0.18.2")
+    assert 'version = "0.18.2"' in (repo / "fleet/pyproject.toml").read_text()
+    assert "**exactly `0.18.2`**" in (repo / rel.FLEET_MATRIX).read_text()
+    assert rel.cmd_fleet_bump(repo, "0.18.2rc3", ref="HEAD") == 1
+    assert "0.18.2rc3 is before the fleet version in this tree, 0.18.2" in capsys.readouterr().err
+
+
+def test_the_fleet_bump_subcommand_takes_an_rc_tag(tmp_path, capsys, monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "fleet-v0.18.2rc1"]) == 0
+    assert "git tag fleet-v0.18.2rc1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["0.18.2.post1", "0.18", "v0.18.2rcx", "0.18.2b1"])
+def test_fleet_bump_still_refuses_what_is_not_a_final_or_an_rc(tmp_path, bad):
+    repo = _fleet_repo(tmp_path)
+    with pytest.raises(ValueError, match="is not a fleet version"):
+        rel.fleet_bump(repo, bad)
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+_CLI_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\n'
+             '[[package]]\nname = "graphban-cli"\nversion = "{v}"\nsource = {{ editable = "." }}\n')
+
+
+def _cli_repo(tmp_path):
+    repo = tmp_path / "cli-repo"
+    repo.mkdir()
+    _fg(repo, "init", "-q")
+    _fcommit(repo, {
+        "cli/pyproject.toml": '[project]\nname = "graphban-cli"\nversion = "0.8.44"\n',
+        "cli/uv.lock": _CLI_LOCK.format(v="0.8.44"),
+    }, "base")
+    return repo
+
+
+def test_THE_CALL_cli_bump_writes_an_rc_to_pyproject_and_the_lock_and_the_tag_agrees(
+        tmp_path, capsys, monkeypatch):
+    """0.8.45rc1 was cut by editing both files by hand (PR #3426): there was no command."""
+    repo = _cli_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["cli-bump", "cli-v0.8.45rc1"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("graphban-cli 0.8.45rc1")
+    assert "git tag cli-v0.8.45rc1" in out
+    assert 'version = "0.8.45rc1"' in (repo / "cli/pyproject.toml").read_text()
+    lock = (repo / "cli/uv.lock").read_text()
+    assert 'name = "graphban-cli"\nversion = "0.8.45rc1"' in lock
+    assert 'name = "anyio"\nversion = "4.0.0"' in lock
+    _fg(repo, "commit", "-q", "-am", "Bump cli")
+    assert rel.cmd_check_tag_version(repo, "cli-v0.8.45rc1", pyproject="cli/pyproject.toml") == 0
+
+
+def test_cli_bump_takes_a_final_and_refuses_going_back(tmp_path, capsys):
+    repo = _cli_repo(tmp_path)
+    assert rel.cli_bump(repo, "0.8.45") == [rel.CLI_PYPROJECT, rel.CLI_LOCK]
+    assert 'version = "0.8.45"' in (repo / "cli/pyproject.toml").read_text()
+    assert rel.cmd_cli_bump(repo, "0.8.45rc1") == 1
+    assert "0.8.45rc1 is before the CLI version in this tree, 0.8.45" in capsys.readouterr().err
+
+
+def test_a_refused_cli_bump_writes_nothing(tmp_path):
+    repo = _cli_repo(tmp_path)
+    _fcommit(repo, {"cli/uv.lock": 'version = 1\n'}, "lock without the package")
+    with pytest.raises(ValueError, match="cli/uv.lock has no graphban-cli version"):
+        rel.cli_bump(repo, "0.8.45rc1")
+    assert _fg(repo, "status", "--porcelain") == ""
+
+
+def test_this_repos_cli_files_carry_what_cli_bump_writes():
+    assert rel._PYPROJECT_VER_RE.search((REPO / rel.CLI_PYPROJECT).read_text())
+    assert rel._CLI_LOCK_VER_RE.search((REPO / rel.CLI_LOCK).read_text())
+
+
+def test_the_package_runbook_shows_the_beta_cut_with_the_bump_commands():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert re.search(r"graphban_release\.py fleet-bump \d+\.\d+\.\d+rc1", text)
+    assert re.search(r"graphban_release\.py cli-bump \d+\.\d+\.\d+rc1", text)
+
+
+# ---- GRPH-2667: the fleet tag goes on the reviewed bump head, not the merge commit ----
+
+def _bump_squash_merged(repo, version="0.18.2rc1"):
+    """The shape that refused fleet-v0.18.76 and fleet-v0.18.78rc1: a bump PR cut right
+    after the CalVer published, squash-merged after a later backend change landed on main.
+    Returns the bump PR head sha."""
+    _ship_backend_in(repo, "2026.12.4")
+    base = _fg(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    _fg(repo, "checkout", "-q", "-b", "bump")
+    rel.fleet_bump(repo, version)
+    _fg(repo, "commit", "-q", "-am", f"Bump fleet {version}")
+    head = _fg(repo, "rev-parse", "HEAD").strip()
+    _fg(repo, "checkout", "-q", base)
+    _fcommit(repo, {"backend/app/later.py": "later = 1\n"}, "later backend change")
+    _fg(repo, "merge", "--squash", "bump")
+    _fg(repo, "commit", "-q", "-m", f"Bump fleet {version} (#9999)")
+    return head
+
+
+def test_THE_CALL_refusal_on_the_merge_commit_names_the_bump_head_as_the_alternative(tmp_path):
+    """Sabotage: drop the pr_head suggestion in check_fleet_tag — this test goes red."""
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    later = _fg(repo, "rev-parse", "HEAD~1").strip()
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18), pr_head=head)
+    assert not ok
+    assert later[:12] in msg  # the newest backend commit, the one no CalVer contains
+    assert head[:12] in msg
+    assert f"git tag fleet-v0.18.2rc1 {head}" in msg
+    assert "instead of cutting another CalVer" in msg
+    assert "Publish CalVer" not in msg  # the head replaces the cut-another-CalVer advice
+
+
+def test_the_bump_head_itself_is_accepted(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref=head,
+                                  today=dt.date(2026, 12, 18))
+    assert ok, msg
+
+
+def test_without_the_bump_head_the_refusal_still_names_a_calver_to_publish(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18))
+    assert not ok
+    assert "Publish CalVer 2026.12.5 first" in msg
+
+
+def test_a_bump_head_that_also_fails_earns_no_suggestion(tmp_path):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    merge = _fg(repo, "rev-parse", "HEAD").strip()
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                  today=dt.date(2026, 12, 18), pr_head=merge)
+    assert not ok
+    assert "Publish CalVer 2026.12.5 first" in msg
+    assert "reviewed bump head" not in msg
+
+
+def test_THE_CALL_check_fleet_tag_pr_takes_the_bump_branch(tmp_path, capsys, monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-fleet-tag", "fleet-v0.18.2rc1", "--pr", "bump"]) == 1
+    err = capsys.readouterr().err
+    assert head[:12] in err
+    assert f"git tag fleet-v0.18.2rc1 {head}" in err
+
+
+def test_THE_CALL_check_fleet_tag_pr_takes_a_pr_number_through_gh(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    head = _bump_squash_merged(repo)
+    calls = []
+
+    def gh_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps({"headRefOid": head}), "")
+
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="3430", gh_run=gh_run)
+    assert rc == 1
+    assert calls == [["pr", "view", "3430", "--json", "headRefOid"]]
+    assert f"git tag fleet-v0.18.2rc1 {head}" in capsys.readouterr().err
+
+
+def test_an_unreadable_pr_head_refuses_rather_than_reading_as_considered(tmp_path, capsys):
+    repo = _fleet_repo(tmp_path)
+    _bump_squash_merged(repo)
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="no-such-branch")
+    assert rc == 1
+    assert "not readable in this clone" in capsys.readouterr().err
+
+    def gh_fail(args):
+        return subprocess.CompletedProcess(args, 1, "", "not found")
+
+    rc = rel.cmd_check_fleet_tag(repo, "fleet-v0.18.2rc1", ref="HEAD",
+                                 today=dt.date(2026, 12, 18), pr="9999", gh_run=gh_fail)
+    assert rc == 1
+    assert "not readable in this clone" in capsys.readouterr().err
+
+
+def test_THE_CALL_fleet_bump_prints_tagging_the_reviewed_bump_head(tmp_path, capsys,
+                                                                   monkeypatch):
+    repo = _fleet_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert rel.main(["fleet-bump", "0.18.2rc1"]) == 0
+    out = capsys.readouterr().out
+    assert "reviewed bump HEAD" in out
+    assert "not the merge commit" in out
+    assert "git tag fleet-v0.18.2rc1 <bump-head-sha>" in out
+    assert "Promotion is the final tag fleet-v0.18.2 on that same commit." in out
+
+
+def test_tag_step_of_a_final_cut_names_no_promotion():
+    step = rel.tag_step("0.18.2")
+    assert "reviewed bump HEAD" in step and "not the merge commit" in step
+    assert "git tag fleet-v0.18.2 <bump-head-sha>" in step
+    assert "Promotion" not in step
+
+
+def test_the_package_runbook_says_tag_the_reviewed_bump_head_and_why():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "reviewed bump head" in text
+    assert "not the squash-merge commit" in text
+    assert "newer than the published CalVer" in text
+    assert "--pr" in text and "instead of cutting another CalVer" in text
+    promo = text.split("Promotion is the final tag", 1)[1].split("\n\n", 1)[0]
+    assert "reviewed bump head" in promo

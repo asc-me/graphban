@@ -160,8 +160,9 @@ def spec_payload(db: Session, prd: Prd, project: Project,
     holds (protocol 2); without one the body is the protocol 1 body."""
     from app.services import prds as prd_svc
 
-    grill = prd_svc.completion(db, prd.id)
-    items = list(db.scalars(select(Item.id).where(Item.prd_id == prd.id).order_by(Item.id)))
+    grill = prd_svc.completion(db, prd.id, project_id=prd.project_id)
+    items = list(db.scalars(select(Item.id).where(
+        Item.prd_id == prd.id, Item.project_id == prd.project_id).order_by(Item.id)))
     payload = {
         "project": (project.name or "").strip(),
         "prd_id": prd.id,
@@ -665,8 +666,8 @@ def _current_grill_state(base: str, api_key: str, *, project_name: str,
 def _publish_queued_specs(db: Session, *, base: str, api_key: str) -> tuple[list[str], list[dict]]:
     """Push pulled PRDs this box did not create. A local PRD is the other loop's.
 
-    The queue row stays until the console accepts the version. A refusal, including one
-    this box cannot retry (a clash to rename is GRPH-2537), leaves the edit in place.
+    The queue row stays until the console accepts the version. A link-time clash renames
+    the pulled copy to the id the console stored (GRPH-2537) instead of leaving the edit.
     `grill_state` is the console's current one, read just before the push: this box does
     not hold the grill and must not change it.
     """
@@ -680,9 +681,11 @@ def _publish_queued_specs(db: Session, *, base: str, api_key: str) -> tuple[list
         select(SyncOutbox).where(SyncOutbox.entity_type == outbox.SPEC_ENTITY)))
     for queued in rows:
         doc_id = queued.entity_id
-        if db.get(Prd, doc_id) is not None:
+        if db.get(Prd, (queued.project_id, doc_id)) is not None:
             continue
-        remote = db.get(RemoteSpec, doc_id)
+        remote = db.get(RemoteSpec, (queued.project_id, doc_id))
+        if remote is None:
+            remote = db.get(RemoteSpec, doc_id)
         if remote is None or remote.project_id != queued.project_id:
             continue
         if remote.not_on_console_at is not None:
@@ -729,7 +732,12 @@ def _publish_queued_specs(db: Session, *, base: str, api_key: str) -> tuple[list
             continue
         renamed = _renumbered_to(resp)
         if speaks_protocol_2(resp) and renamed not in (None, doc_id):
-            failed.append({"prd_id": doc_id, "op": "publish", "renumbered_to": renamed})
+            remote.prd_id = renamed
+            outbox.drop_spec(db, project_id=remote.project_id, doc_id=doc_id)
+            if speaks_protocol_2(resp):
+                remote.base_hash = _answered_hash(resp, base_hash)
+            db.commit()
+            published.append(renamed)
             continue
         if speaks_protocol_2(resp):
             remote.base_hash = _answered_hash(resp, base_hash)
@@ -763,14 +771,23 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         return {"published": [], "purged": [], "reason": "not linked"}
     if not console_serves_specs(cloud_url):
         raise NotServed()
+    from app.services import spec_ids
+
     base = cloud_url.rstrip("/")
-    recorded = {r.prd_id: r for r in db.scalars(select(SpecPublish))}
-    wanted: dict[str, tuple[Prd, Project]] = {}
+    recorded = {(r.project_id, r.prd_id): r for r in db.scalars(select(SpecPublish))}
+    wanted: dict[tuple[str, str], tuple[Prd, Project]] = {}
     for project in db.scalars(select(Project).order_by(Project.id)):
         if not box_push.publish_enabled(db, project.id, "specs"):
             continue
         for prd in prd_svc.list_prds(db, project.id):
-            wanted[prd.id] = (prd, project)
+            if prd.spec_id_provisional:
+                # A provisional id is renamed from the allocator before it is pushed, so a
+                # clash never renumbers it. Still unreachable: leave it for the next sync.
+                claimed = spec_ids.claim_provisional(db, prd)
+                if claimed is None:
+                    continue
+                prd = claimed
+            wanted[(project.id, prd.id)] = (prd, project)
 
     published: list[str] = []
     purged: list[str] = []
@@ -780,13 +797,14 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
     behind: list[dict] = []
     failed: list[dict] = []
 
-    for prd_id, row in sorted(recorded.items()):
-        if prd_id in wanted:
+    for key, row in sorted(recorded.items()):
+        if key in wanted:
             continue
+        prd_id = row.prd_id
         if row.not_on_console_at is not None:
             # Purged in the console already: there is nothing to ask it to delete. The mark
             # stays while the PRD does, so turning publishing back on does not push it again.
-            if db.get(Prd, prd_id) is None:
+            if db.get(Prd, (row.project_id, prd_id)) is None:
                 db.delete(row)
                 db.commit()
             continue
@@ -811,9 +829,10 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             logger.warning("console refused the spec purge for %s: %s", prd_id, resp.status_code)
             failed.append({"prd_id": prd_id, "op": "purge", "status": resp.status_code})
 
-    for prd_id, (prd, project) in sorted(wanted.items()):
+    for key, (prd, project) in sorted(wanted.items()):
+        prd_id = prd.id
         current = prd_svc.body_hash(prd.body or "")
-        row = recorded.get(prd_id)
+        row = recorded.get(key)
         if row is not None and row.base_hash == current:
             continue
         if row is not None and row.not_on_console_at is not None:
@@ -821,7 +840,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             # unknown_parent. The box keeps its copy and does not push it again by itself.
             not_on_console.append(prd_id)
             continue
-        parent = lifecycle.held_parent_hash(db, prd_id)
+        parent = lifecycle.held_parent_hash(db, prd_id, project.id)
         body = spec_payload(db, prd, project, parent_hash=parent)
         # Queued before the call: a crash or a refusal leaves the version here, and the
         # body on the PRD, so the next sync sends it again.
@@ -880,11 +899,35 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             logger.warning("console refused the spec %s: %s", prd_id, resp.status_code)
             failed.append({"prd_id": prd_id, "op": "publish", "status": resp.status_code})
             continue
-        if speaks_protocol_2(resp) and _renumbered_to(resp) not in (None, prd_id):
-            # A link-time clash (contract section 5 step 5): the console stored this version
-            # under another id. Nothing is recorded under this id; renaming is GRPH-2537.
-            failed.append({"prd_id": prd_id, "op": "publish",
-                           "renumbered_to": _renumbered_to(resp)})
+        renamed_to = _renumbered_to(resp) if speaks_protocol_2(resp) else None
+        if renamed_to not in (None, prd_id):
+            # A link-time clash (contract section 5): the console stored this version under
+            # another id. The stored id moves with it. A provisional was renamed before
+            # this push, so a clash is never how a provisional id changes.
+            if prd.spec_id_provisional:
+                failed.append({"prd_id": prd_id, "op": "publish", "renumbered_to": renamed_to})
+                continue
+            try:
+                citations = spec_ids.rewrite_prd_id(db, project.id, prd_id, renamed_to)
+            except spec_ids.SpecIdError as exc:
+                failed.append({"prd_id": prd_id, "op": "publish", "renumbered_to": renamed_to,
+                               "detail": str(exc)})
+                continue
+            db.commit()
+            spec_ids.note_renumber(db, project.id, prd_id, renamed_to, citations)
+            row = db.get(SpecPublish, (project.id, renamed_to))
+            if row is None:
+                row = SpecPublish(prd_id=renamed_to, project_id=project.id)
+                db.add(row)
+            row.project_name = body["project"]
+            row.base_hash = current
+            row.held_hash = _answered_hash(resp, body["base_hash"])
+            row.published_at = utcnow()
+            row.not_on_console_at = None
+            outbox.drop_spec(db, project_id=project.id, doc_id=renamed_to)
+            outbox.drop_spec(db, project_id=project.id, doc_id=prd_id)
+            db.commit()
+            published.append(renamed_to)
             continue
         if row is None:
             row = SpecPublish(prd_id=prd_id, project_id=project.id)

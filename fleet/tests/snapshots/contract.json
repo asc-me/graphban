@@ -79,6 +79,7 @@
       "--adapter",
       "--help",
       "--matrix",
+      "--model",
       "--project",
       "--repo",
       "--seats-file",
@@ -113,6 +114,12 @@
     ],
     "drain remove": [
       "--help",
+      "-h"
+    ],
+    "drain status": [
+      "--help",
+      "--project",
+      "--server",
       "-h"
     ],
     "entitlement": [
@@ -206,6 +213,10 @@
       "--name",
       "--on-notify"
     ],
+    "service restart": [
+      "--help",
+      "-h"
+    ],
     "service status": [
       "--help",
       "--name",
@@ -246,6 +257,7 @@
       "--dry-run",
       "--entitlement",
       "--help",
+      "--include-unopted",
       "--line",
       "--matrix",
       "--max-children",
@@ -263,6 +275,7 @@
       "--seats-file",
       "--server",
       "--stall-after",
+      "--strict-spend",
       "--subagents",
       "--tier",
       "--wave",

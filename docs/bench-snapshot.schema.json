@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://graphban.dev/schemas/bench-snapshot.schema.json",
+  "title": "Graphban published bench snapshot",
+  "description": "The file `POST /api/bench/snapshot` returns and graphban-site builds its benchmarks page from (GRPH-P135, GRPH-2653). The site build validates the snapshot against this schema and fails on a missing, corrupt or unknown-version snapshot. Rows are grouped by suite and mode and never summed across suites. Any string inside a row or list may be null: the snapshot's final scrub pass nulls a string that carried a key, an agent id, a person's or org's name, or an absolute path, and lists where under `redacted`. See docs/bench.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "box_version", "generated_at", "snapshot_date", "floor", "rows",
+    "suites", "missing", "invalid", "flagged", "withheld", "vendor_terms", "redacted"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "The snapshot format version. A version this schema does not name is a format the site does not know: the build fails rather than guess.",
+      "const": 1
+    },
+    "box_version": {
+      "description": "The CalVer of the Graphban box that made the snapshot.",
+      "type": "string",
+      "pattern": "^\\d{4}\\.\\d{2}\\.\\d+$"
+    },
+    "generated_at": {
+      "description": "When the snapshot was made, UTC, to the second.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "snapshot_date": {
+      "description": "The date part of generated_at. Shown on the page; nothing expires by age.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "floor": {
+      "description": "The sample floor: a cell scored on fewer tasks shows \"not enough data\".",
+      "type": "integer",
+      "minimum": 1
+    },
+    "rows": {
+      "description": "One published row per posted bench run a person named.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/row" }
+    },
+    "suites": {
+      "description": "Row ids grouped by suite and mode. A quick run is never grouped beside full runs.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["suite_id", "mode", "rows"],
+        "properties": {
+          "suite_id": { "$ref": "#/$defs/text" },
+          "mode": { "$ref": "#/$defs/mode" },
+          "rows": { "$ref": "#/$defs/ids" }
+        }
+      }
+    },
+    "missing": {
+      "description": "Run ids a person named that the box does not hold.",
+      "$ref": "#/$defs/ids"
+    },
+    "invalid": {
+      "description": "Tasks `gbfleet bench validate` found invalid: their outcomes are dropped from every row's cells.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["suite_id", "task_id", "reason", "rows"],
+        "properties": {
+          "suite_id": { "$ref": "#/$defs/text" },
+          "task_id": { "$ref": "#/$defs/text" },
+          "reason": { "$ref": "#/$defs/text" },
+          "rows": { "$ref": "#/$defs/ids" }
+        }
+      }
+    },
+    "flagged": {
+      "description": "Tasks red in every named run that scored them. Listed for a person to look at; not dropped.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["suite_id", "task_id", "runs"],
+        "properties": {
+          "suite_id": { "$ref": "#/$defs/text" },
+          "task_id": { "$ref": "#/$defs/text" },
+          "runs": { "$ref": "#/$defs/ids" }
+        }
+      }
+    },
+    "withheld": {
+      "description": "Vendors with no recorded terms approval: their rows are not published.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["vendor", "rows"],
+        "properties": {
+          "vendor": { "$ref": "#/$defs/text" },
+          "rows": { "$ref": "#/$defs/ids" }
+        }
+      }
+    },
+    "vendor_terms": {
+      "description": "Each published vendor and the link to the terms a person approved.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["vendor", "terms_url"],
+        "properties": {
+          "vendor": { "$ref": "#/$defs/text" },
+          "terms_url": {
+            "anyOf": [{ "type": "string", "pattern": "^https?://\\S+$" }, { "type": "null" }]
+          }
+        }
+      }
+    },
+    "redacted": {
+      "description": "Where the scrub pass nulled a string (never what it held). `row` is the row id, or null for a top-level field.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["row", "field"],
+        "properties": {
+          "row": { "$ref": "#/$defs/text" },
+          "field": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "text": { "type": ["string", "null"] },
+    "ids": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "mode": {
+      "description": "full, quick (the suite's fixed quick sample) or partial (fewer tasks done than planned).",
+      "enum": ["full", "quick", "partial", null]
+    },
+    "date": {
+      "anyOf": [{ "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }, { "type": "null" }]
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "vendor", "model", "adapter", "harness_version", "gbfleet_version", "suite_id",
+        "suite_version", "run_date", "mode", "capabilities", "label", "manifest_version", "tasks"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/text" },
+        "vendor": { "$ref": "#/$defs/text" },
+        "model": { "$ref": "#/$defs/text" },
+        "adapter": { "$ref": "#/$defs/text" },
+        "harness_version": {
+          "description": "The harness binary version. Null when unreported, never guessed.",
+          "$ref": "#/$defs/text"
+        },
+        "gbfleet_version": { "$ref": "#/$defs/text" },
+        "suite_id": { "$ref": "#/$defs/text" },
+        "suite_version": { "$ref": "#/$defs/text" },
+        "run_date": { "$ref": "#/$defs/date" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "capabilities": {
+          "description": "One cell per capability leaf.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/cell" }
+        },
+        "label": {
+          "description": "\"older suite version\" when the row's suite or harness version is older than the newest in the snapshot for its suite and adapter.",
+          "enum": ["older suite version", null]
+        },
+        "manifest_version": {
+          "description": "The repo-suite manifest version the task pins were read from; null for a template-suite row.",
+          "type": ["integer", "null"]
+        },
+        "tasks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/task" }
+        }
+      }
+    },
+    "cell": {
+      "description": "Scored n, green, the plumbing excluded from n, and what is shown: a rate only at n >= floor, else \"not enough data\" with rate null.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n", "green", "excluded", "rate", "shown"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 0 },
+        "green": { "type": "integer", "minimum": 0 },
+        "excluded": { "type": "integer", "minimum": 0 },
+        "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "shown": {
+          "anyOf": [
+            { "type": "string", "pattern": "^(\\d{1,3}%|not enough data)$" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "task": {
+      "description": "A task the row ran, pinned to its suite id and version and, for a repo-suite task adopted before the run, its base sha and brief. Unknown pins are null.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "suite_id", "suite_version", "base_sha", "title", "brief"],
+      "properties": {
+        "task_id": { "$ref": "#/$defs/text" },
+        "suite_id": { "$ref": "#/$defs/text" },
+        "suite_version": { "$ref": "#/$defs/text" },
+        "base_sha": {
+          "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{7,64}$" }, { "type": "null" }]
+        },
+        "title": { "$ref": "#/$defs/text" },
+        "brief": { "$ref": "#/$defs/text" }
+      }
+    }
+  }
+}

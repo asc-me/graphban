@@ -672,6 +672,34 @@ def normalize_repo_url(raw: str | None) -> str | None:
     return f"{m.group(1) or m.group(2)}/{path}".lower()
 
 
+def set_repos(project: Project, raw: list[str] | None) -> list[str]:
+    """Replace the project's repositories (GRPH-2689). Each normalized; duplicates dropped,
+    first spelling's position kept; `repo_url` becomes the first entry (None when empty), so
+    a client that reads only `repo_url` still sees the project's primary repository.
+    `ValueError` names the first entry that is not a remote — nothing is written then."""
+    out: list[str] = []
+    for value in raw or []:
+        norm = normalize_repo_url(str(value) if value is not None else None)
+        if norm and norm not in out:
+            out.append(norm)
+    project.repos = out
+    project.repo_url = out[0] if out else None
+    return out
+
+
+def set_repo_url(project: Project, raw: str | None) -> str | None:
+    """The older one-string write (GRPH-1365), kept in step with `repos` (GRPH-2689): a value
+    becomes the FIRST repository (moved there if already listed); null clears only that first
+    entry, so the project's other repositories are not lost to a client that never knew them."""
+    norm = normalize_repo_url(raw)
+    rest = list(project.repos or [])
+    if norm is None:
+        set_repos(project, rest[1:])
+    else:
+        set_repos(project, [norm] + [r for r in rest if r != norm])
+    return project.repo_url
+
+
 def normalize_release_ref(raw: str | None) -> str | None:
     """`None` or blank clears; anything else must be ONE literal branch name.
 
@@ -812,6 +840,8 @@ _UNLINKED_PROJECT_REFS = (
     ("code_sync_state", "project_id"),
     ("document_chunks", "project_id"),
     ("prd_link_messages", "project_id"),
+    # No foreign key at all: the append-only old→new map would outlive its project.
+    ("prd_renumbers", "project_id"),
     ("remote_spec", "project_id"),
     ("sync_manifest", "project_id"),
     ("sync_outbox", "project_id"),
@@ -819,6 +849,9 @@ _UNLINKED_PROJECT_REFS = (
     ("sync_proposal", "project_id"),
     ("watcher_reports", "project_id"),
 )
+# grill_turns, grill_dimensions, prd_versions, verdicts and prd_request_links also hold a
+# project_id, but on a composite foreign key into prds (GRPH-2537): the walk from projects
+# reaches them through prds and takes them with it, so they are not unlinked and not listed.
 
 # Columns that name a project and that delete leaves alone, each with why. Together with
 # _UNLINKED_PROJECT_REFS and _SCRUBBED_PROJECT_REFS this accounts for every such column that

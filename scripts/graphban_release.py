@@ -25,10 +25,14 @@ with no Beta pre-release is not a promotion — `beta-pypi` rewrites it to
     python3 scripts/graphban_release.py promote 2026.12.50   # after the soak, a person
     python3 scripts/graphban_release.py promote 2026.12.49.1 # a patch, after patch_soak_hours
     python3 scripts/graphban_release.py promote fleet-v0.18.76.post1
+    python3 scripts/graphban_release.py promote 2026.12.52 fleet-v0.18.78  # box first
     python3 scripts/graphban_release.py check-major-bump fleet-v2.0.0   # release-*.yml run this
+    python3 scripts/graphban_release.py check-fleet-tag fleet-v0.18.78rc1 --pr 3430  # or the branch
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # no pre-release: X.Y.Z -> rc1
     python3 scripts/graphban_release.py beta-pypi fleet-v0.18.76         # promotion: rcN -> X.Y.Z
     python3 scripts/graphban_release.py fleet-bump 0.18.75   # fleet version + RELEASED_WITH
+    python3 scripts/graphban_release.py fleet-bump 0.18.76rc1  # a Beta cut carries the rc
+    python3 scripts/graphban_release.py cli-bump 0.8.45rc1   # cli/pyproject.toml + cli/uv.lock
     python3 scripts/graphban_release.py v1-ready       # do the 1.0 exit criteria hold today?
     python3 scripts/graphban_release.py check-promotion fleet-v0.18.76 --ref HEAD
     python3 scripts/graphban_release.py check-tag-version fleet-v0.18.76rc1 --pyproject fleet/pyproject.toml
@@ -100,6 +104,12 @@ PYPROJECT = pathlib.Path("backend/pyproject.toml")
 #: and checked in, so a stamp that skips it leaves `uv lock --check` red on main (GRPH-1933).
 UV_LOCK = pathlib.Path("backend/uv.lock")
 PACKAGE_JSON = pathlib.Path("web/package.json")
+#: What `stamp()` writes. Touching only these is not a re-stamp: a dependency
+#: bump lands in the same files. `_is_version_restamp` also requires the bytes
+#: to be that stamp of a patch version. Main's next cut stamps a different
+#: version, so a pure re-stamp on `stable` is never in the cut, and a reset
+#: may drop it. A matching `commit_message` is not that evidence.
+STAMP_PATHS = (VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON)
 FLEET_PYPROJECT = pathlib.Path("fleet/pyproject.toml")
 PACK_SCRIPT = pathlib.Path(__file__).resolve().parent / "graphban_pack.py"
 #: The release rules, read at the commit being cut (GRPH-1114). See `release_rules`.
@@ -317,6 +327,40 @@ def _replace_one(path: pathlib.Path, pattern: re.Pattern[str], repl: str, *, lab
     return new
 
 
+def _stamp_edits(version: str) -> tuple[tuple[pathlib.Path, re.Pattern[str], str, str], ...]:
+    """The one substitution `stamp()` writes into each version file.
+
+    The restamp check replays these on `commit^` and requires the commit's
+    files. A second copy of the substitutions would let the two disagree.
+    """
+    edits = (
+        (VERSION_PY, _VERSION_PY_RE, f'__version__ = "{version}"', "__version__"),
+        (PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"', "pyproject version"),
+        (UV_LOCK, _LOCK_VER_RE, version, "uv.lock graphban-api version"),
+        (PACKAGE_JSON, _PACKAGE_VER_RE, f'"version": "{version}"', "package.json version"),
+    )
+    if [path for path, _pattern, _repl, _label in edits] != list(STAMP_PATHS):
+        raise ValueError("stamp edits and STAMP_PATHS disagree")
+    return edits
+
+
+def _text_after_stamp(rel: pathlib.Path, text: str, version: str) -> str | None:
+    """`text` after the substitution `stamp()` would write into `rel`.
+
+    `None` means that substitution does not apply once, which is what `stamp()`
+    refuses. Any other edit in the file stays, so the result is not the commit
+    when the commit changed more than the version scalar.
+    """
+    for path, pattern, repl, _label in _stamp_edits(version):
+        if path != rel:
+            continue
+        new, count = pattern.subn(repl, text, count=1)
+        if count != 1:
+            return None
+        return new
+    return None
+
+
 def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
     """Write the version files. Does not commit, push, tag, or touch fleet.
 
@@ -339,27 +383,17 @@ def stamp(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
     if not (repo / UV_LOCK).is_file():
         raise ValueError(f"{UV_LOCK} is missing — the stamp cannot keep its version scalar in step")
 
-    _replace_one(repo / VERSION_PY, _VERSION_PY_RE, f'__version__ = "{version}"',
-                 label="__version__")
-    _replace_one(repo / PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"',
-                 label="pyproject version")
-    _replace_one(repo / UV_LOCK, _LOCK_VER_RE, version,
-                 label="uv.lock graphban-api version")
-    _replace_one(repo / PACKAGE_JSON, _PACKAGE_VER_RE, f'"version": "{version}"',
-                 label="package.json version")
+    edits = _stamp_edits(version)
+    for rel, pattern, repl, label in edits:
+        _replace_one(repo / rel, pattern, repl, label=label)
 
     if fleet_before is not None:
         fleet_after = (repo / FLEET_PYPROJECT).read_text(encoding="utf-8")
         if fleet_after != fleet_before:
             raise ValueError("stamp changed fleet — fleet stays 0.1.0")
-    written = [VERSION_PY, PYPROJECT, UV_LOCK, PACKAGE_JSON]
-    for rel in written:
-        got = {
-            VERSION_PY: _VERSION_PY_RE,
-            PYPROJECT: _PYPROJECT_VER_RE,
-            UV_LOCK: _LOCK_VER_RE,
-            PACKAGE_JSON: _PACKAGE_VER_RE,
-        }[rel].search((repo / rel).read_text(encoding="utf-8"))
+    written = list(STAMP_PATHS)
+    for rel, pattern, _repl, _label in edits:
+        got = pattern.search((repo / rel).read_text(encoding="utf-8"))
         if not got or got.group(1) != version:
             raise ValueError(f"{rel} did not stamp {version}")
     return written
@@ -1380,6 +1414,12 @@ FLEET_TAG_RE = re.compile(r"^fleet-v(\d+)\.(\d+)\.(\d+)(?:\.post[1-9]\d*|rc\d+)?
 #: Paths whose change means the box's server half moved. A fleet release over these before a
 #: CalVer carries them ships a fleet that talks to a server nobody can install (GRPH-2498).
 BACKEND_PATHS = ("backend/",)
+#: The image pack reads this file's `"version"` (a CLI bump writes it). That field is not a
+#: server half (GRPH-2699): `check-fleet-tag` takes the file back out of the plain `backend/`
+#: prefix, and a version-only edit does not move the CalVer the fleet requires. Any other edit
+#: of the file still counts. Putting the path back under the plain prefix — dropping the
+#: exclude — counts the version line again.
+SKILLS_MANIFEST = "backend/scripts/gban_skills.json"
 
 
 def parse_fleet_tag(raw: str) -> tuple[int, int, int] | None:
@@ -1393,7 +1433,19 @@ SERVER_COMPAT = pathlib.Path("fleet/src/gbfleet/server_compat.py")
 FLEET_LOCK = pathlib.Path("fleet/uv.lock")
 _RELEASED_WITH_RE = re.compile(r'^(RELEASED_WITH\s*=\s*")([^"]*)(")', re.M)
 _FLEET_LOCK_VER_RE = re.compile(r'(?<=\[\[package\]\]\nname = "graphban-fleet"\nversion = ")([^"]+)')
-_FLEET_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+#: A version `fleet-bump` / `cli-bump` writes: a final `X.Y.Z`, or its Beta `X.Y.ZrcN`
+#: (GRPH-2663) — docs/releasing.md has a Beta cut carry the rc version in pyproject, and the
+#: final tag on that same commit promotes it.
+_FLEET_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$")
+
+
+def _bump_order(version: str) -> tuple[int, int, int, int, int] | None:
+    """Sort key of a bump version: every `rcN` before the final of the same `X.Y.Z`."""
+    m = _FLEET_VER_RE.fullmatch(version or "")
+    if not m:
+        return None
+    numbers = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (*numbers, 0, int(m.group(4))) if m.group(4) is not None else (*numbers, 1, 0)
 
 
 def _fleet_range(repo: pathlib.Path, want: tuple[int, int, int], ref: str, run) -> str:
@@ -1410,6 +1462,90 @@ def _calver_key(tag: str) -> tuple[int, int, int]:
     return parse_calver(tag) or (0, 0, 0)
 
 
+def _backend_log_paths() -> tuple[str, ...]:
+    """`backend/`, with the skills manifest taken back out of that prefix.
+
+    A version-only edit of the manifest is not a server half (GRPH-2699). Changes beyond
+    `"version"` are read separately (`_newest_manifest_change`) and still count. Returning
+    `BACKEND_PATHS` alone puts the file back under the plain prefix.
+    """
+    return (*BACKEND_PATHS, f":(exclude,top){SKILLS_MANIFEST}")
+
+
+def _range_log(repo: pathlib.Path, rng: str, run, *paths: str, one: bool = False) -> list[str]:
+    """Commit shas in `rng` touching `paths`, newest first. Raises when the range is unreadable."""
+    args = ("log", *(("-1",) if one else ()), "--format=%H", rng, "--", *paths)
+    log = run(repo, *args, check=False)
+    if log.returncode != 0:
+        raise RuntimeError(f"could not read the range {rng}: the interval is unmeasured")
+    return [s for s in (log.stdout or "").split() if s]
+
+
+def _json_object_at(repo: pathlib.Path, rev: str, run) -> dict | None:
+    """The skills manifest at `rev` when it is a JSON object; None when it is absent or not."""
+    proc = run(repo, "show", f"{rev}:{SKILLS_MANIFEST}", check=False)
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _manifest_version_only(repo: pathlib.Path, sha: str, run) -> bool:
+    """True when this commit's manifest differs from its parent only in `"version"`.
+
+    Unreadable JSON, a missing file, or any other field is not this: those stay a backend
+    change. An absent difference must not read as a clean server half.
+    """
+    parent = run(repo, "rev-parse", "--verify", "--quiet", f"{sha}^", check=False)
+    if parent.returncode != 0:
+        return False
+    before = _json_object_at(repo, (parent.stdout or "").strip(), run)
+    after = _json_object_at(repo, sha, run)
+    if before is None or after is None:
+        return False
+    return ({k: v for k, v in before.items() if k != "version"}
+            == {k: v for k, v in after.items() if k != "version"})
+
+
+def _newest_manifest_change(repo: pathlib.Path, rng: str, run) -> str:
+    """Newest commit in `rng` that edits the skills manifest beyond its `"version"` field."""
+    for sha in _range_log(repo, rng, run, SKILLS_MANIFEST):
+        if not _manifest_version_only(repo, sha, run):
+            return sha
+    return ""
+
+
+def _newer_commit(repo: pathlib.Path, a: str, b: str, run) -> str:
+    """The descendant of two shas; either one when the other is empty.
+
+    Ancestry, not committer date. `git rev-list --max-count=1 a b` orders by date
+    and, on a tie, returns the first sha. Two commits in the same second, or a
+    skewed clock, then name the ancestor: a later version-line commit never raised
+    the RELEASED_WITH floor, so the floor test stayed green when that line counted
+    as backend (GRPH-2699). When neither contains the other, date is the remaining
+    signal. An unreadable pair is unmeasured, not a guess.
+    """
+    if not a or not b or a == b:
+        return a or b
+    a_of_b = run(repo, "merge-base", "--is-ancestor", a, b, check=False)
+    if a_of_b.returncode == 0:
+        return b
+    b_of_a = run(repo, "merge-base", "--is-ancestor", b, a, check=False)
+    if b_of_a.returncode == 0:
+        return a
+    if a_of_b.returncode != 1 or b_of_a.returncode != 1:
+        raise RuntimeError(
+            f"could not order {a[:12]} and {b[:12]}: the interval is unmeasured")
+    proc = run(repo, "rev-list", "--max-count=1", a, b, check=False)
+    newer = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not newer:
+        raise RuntimeError(f"could not order {a[:12]} and {b[:12]}: the interval is unmeasured")
+    return newer
+
+
 def carrying_calver(repo: pathlib.Path, want: tuple[int, int, int], ref: str, *,
                     git_run=None) -> tuple[str, str, str]:
     """(calver, last_backend_sha, range) for a fleet release `want` cut at `ref`.
@@ -1418,13 +1554,17 @@ def carrying_calver(repo: pathlib.Path, want: tuple[int, int, int], ref: str, *,
     fleet range — the oldest box that carries every server half this fleet can lean on. ""
     with a sha: no published CalVer contains it. "" with no sha: the range has no backend
     change. Raises RuntimeError when the range cannot be read.
+
+    A commit that only edits `"version"` in `backend/scripts/gban_skills.json` is not a
+    backend change (GRPH-2699). A CLI bump writes that field for the image pack. Counting it
+    refused the fleet tag and, once a later CalVer was cut to carry the line, raised
+    `RELEASED_WITH` to a box that held no server change.
     """
     run = git_run or git
     rng = _fleet_range(repo, want, ref, run)
-    log = run(repo, "log", "-1", "--format=%H", rng, "--", *BACKEND_PATHS, check=False)
-    if log.returncode != 0:
-        raise RuntimeError(f"could not read the range {rng}: the interval is unmeasured")
-    last = (log.stdout or "").strip()
+    others = _range_log(repo, rng, run, *_backend_log_paths(), one=True)
+    last = _newer_commit(repo, others[0] if others else "",
+                         _newest_manifest_change(repo, rng, run), run)
     if not last:
         return "", "", rng
     contains = run(repo, "tag", "--contains", last, check=False)
@@ -1444,8 +1584,28 @@ def released_with_at(repo: pathlib.Path, ref: str, *, git_run=None) -> str | Non
     return m.group(2) if m and parse_calver(m.group(2)) else None
 
 
+def bump_pr_head(repo: pathlib.Path, pr: str, *, git_run=None, gh_run=None) -> str:
+    """The bump PR's head commit sha: a PR number read through `gh`, or a branch/ref by git.
+
+    "" when it cannot be read — the sha must resolve in THIS clone, so an unfetched head is
+    unreadable, not a guess. GRPH-2667: this is the commit `check-fleet-tag` suggests tagging
+    when the merge commit carries backend changes newer than the published CalVer.
+    """
+    pr = (pr or "").strip()
+    if not pr:
+        return ""
+    if pr.isdigit():
+        data = _gh_json((gh_run or gh)(["pr", "view", pr, "--json", "headRefOid"]))
+        sha = data.get("headRefOid", "") if isinstance(data, dict) else ""
+        if not sha:
+            return ""
+        pr = sha
+    proc = (git_run or git)(repo, "rev-parse", "--verify", f"{pr}^{{commit}}", check=False)
+    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+
 def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: dt.date,
-                    git_run=None) -> tuple[bool, str]:
+                    git_run=None, pr_head: str = "") -> tuple[bool, str]:
     """(ok, message). Refuses a `fleet-v*` tag whose range has backend changes in no CalVer.
 
     The range is the previous fleet tag to `ref`. The newest backend-touching commit in it must
@@ -1456,6 +1616,11 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
       the 2026-12-13 fleet tag raced): that version, and the fix is `publish`.
     - otherwise the next one, and the fix is stamp, merge, then publish — `publish` refuses a
       ref that does not carry the version.
+
+    `pr_head` is the reviewed bump PR's head commit (`bump_pr_head`). When it is known and
+    passes this same check, the refusal suggests tagging it instead of cutting another CalVer
+    (GRPH-2667): the merge commit carries whatever backend change merged after the stamp, the
+    bump head does not. A head that does not pass earns no suggestion.
     """
     run = git_run or git
     want = parse_fleet_tag(tag)
@@ -1484,6 +1649,14 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
                       + (f"; RELEASED_WITH {stamped_with}" if stamped_with else ""))
     why = (f"{tag}: {rng} has backend changes (newest {last[:12]}) that no published "
            f"CalVer contains.")
+    if pr_head:
+        head_ok, _ = check_fleet_tag(repo, tag, ref=pr_head, today=today, git_run=run)
+        if head_ok:
+            return False, (
+                f"{why} The reviewed bump head {pr_head[:12]} passes this check: tag it "
+                f"instead of cutting another CalVer — git tag {tag} {pr_head} && "
+                f"git push origin {tag}. {ref} carries backend changes that merged after "
+                f"the bump was cut; the bump head does not.")
     tags = existing_tags(repo, git_run=run)
     # `--contains` above only sees tags this clone has. A CalVer that exists on origin and not
     # here may already carry the change, so naming a new cut would be a guess.
@@ -1506,8 +1679,16 @@ def check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str = "HEAD", today: d
 
 
 def cmd_check_fleet_tag(repo: pathlib.Path, tag: str, *, ref: str, today: dt.date,
-                        git_run=None) -> int:
-    ok, msg = check_fleet_tag(repo, tag, ref=ref, today=today, git_run=git_run)
+                        git_run=None, pr: str = "", gh_run=None) -> int:
+    pr_head = ""
+    if pr:
+        pr_head = bump_pr_head(repo, pr, git_run=git_run, gh_run=gh_run)
+        if not pr_head:
+            return _fail(f"--pr {pr!r}: the bump PR head is not readable in this clone "
+                         f"(gh pr view / git rev-parse). Fetch the branch or pass its head "
+                         f"sha, then rerun — an unreadable head is not a head that passed")
+    ok, msg = check_fleet_tag(repo, tag, ref=ref, today=today, git_run=git_run,
+                              pr_head=pr_head)
     if not ok:
         return _fail(msg)
     print(msg)
@@ -1851,6 +2032,24 @@ def cmd_check_major_bump(repo: pathlib.Path, tag: str, *, ref: str = "HEAD",
     return 0
 
 
+def _package_version_texts(repo: pathlib.Path, pyproject: pathlib.Path, lock: pathlib.Path,
+                           lock_re: re.Pattern[str], name: str,
+                           version: str) -> dict[pathlib.Path, str]:
+    """The new texts of a package's pyproject and its uv.lock entry, written by nobody yet."""
+    texts: dict[pathlib.Path, str] = {}
+    for rel, pat, val in ((pyproject, _PYPROJECT_VER_RE, f'version = "{version}"'),
+                          (lock, lock_re, version)):
+        try:
+            text = (repo / rel).read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
+        text, count = pat.subn(val, text, count=1)
+        if count != 1:
+            raise ValueError(f"{rel.as_posix()} has no {name} version to write")
+        texts[rel] = text
+    return texts
+
+
 #: The adapter matrix quotes the fleet version in gbagent's row ("exactly `X.Y.Z`" — gbagent is
 #: pinned to the fleet it ships in), and `fleet/tests/test_adapters.py` fails when the row and
 #: the package disagree. So the bump writes that row too, and only that row.
@@ -1863,7 +2062,7 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
     """Write fleet `version` and the box CalVer it ships with, in one change (GRPH-2526).
 
     `fleet/pyproject.toml`, `fleet/uv.lock` and gbagent's row in the adapter matrix take the
-    version; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
+    version — `X.Y.Z`, or `X.Y.ZrcN` for a Beta cut, which sorts before its final; `RELEASED_WITH` takes the first published CalVer that carries the fleet range's
     backend changes — never moving back, so a range with no backend change keeps what the
     last release required. Raises ValueError, naming why, when no published CalVer carries
     those changes yet, or when `version` is before the one the tree already carries.
@@ -1872,11 +2071,13 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
     was, never a version in one file and not the next. The same version again is allowed —
     that is how a stale `RELEASED_WITH` is moved after `check-fleet-tag` refused the tag.
     """
-    if not _FLEET_VER_RE.fullmatch(version):
-        raise ValueError(f"{version!r} is not a fleet version (X.Y.Z, no prefix)")
-    want = tuple(int(g) for g in version.split("."))
+    order = _bump_order(version)
+    if order is None:
+        raise ValueError(f"{version!r} is not a fleet version (X.Y.Z or X.Y.ZrcN, no prefix)")
+    want = order[:3]
     before = fleet_version(repo)
-    if _FLEET_VER_RE.fullmatch(before) and want < tuple(int(g) for g in before.split(".")):
+    before_order = _bump_order(before)
+    if before_order is not None and order < before_order:
         raise ValueError(f"{version} is before the fleet version in this tree, {before}")
     try:
         carrying, last, rng = carrying_calver(repo, want, ref, git_run=git_run)  # type: ignore[arg-type]
@@ -1886,17 +2087,8 @@ def fleet_bump(repo: pathlib.Path, version: str, *, ref: str = "HEAD",
         raise ValueError(f"{rng} has backend changes (newest {last[:12]}) that no published "
                          "CalVer contains: publish that CalVer first, then bump fleet "
                          f"(check-fleet-tag fleet-v{version} names it)")
-    texts: dict[pathlib.Path, str] = {}
-    for rel, pat, val in ((FLEET_PYPROJECT, _PYPROJECT_VER_RE, f'version = "{version}"'),
-                          (FLEET_LOCK, _FLEET_LOCK_VER_RE, version)):
-        try:
-            text = (repo / rel).read_text(encoding="utf-8")
-        except OSError as e:
-            raise ValueError(f"could not read {rel.as_posix()}: {e}") from e
-        text, count = pat.subn(val, text, count=1)
-        if count != 1:
-            raise ValueError(f"{rel.as_posix()} has no graphban-fleet version to write")
-        texts[rel] = text
+    texts = _package_version_texts(repo, FLEET_PYPROJECT, FLEET_LOCK, _FLEET_LOCK_VER_RE,
+                                   "graphban-fleet", version)
     try:
         compat = (repo / SERVER_COMPAT).read_text(encoding="utf-8")
     except OSError as e:
@@ -1941,6 +2133,26 @@ def roll_out_step(version: str) -> str:
             f"The other hosts wait until the canary passes.")
 
 
+def tag_step(version: str) -> str:
+    """The tag instruction `fleet-bump` prints: the reviewed bump head, not the merge commit.
+
+    GRPH-2667: with drains merging continuously, the squash-merge commit almost always carries
+    backend changes newer than the published CalVer, and `check-fleet-tag` refuses a tag on it
+    (fleet-v0.18.76 and fleet-v0.18.78rc1 both died there). The bump head was cut right after
+    the CalVer published and passes. Promotion is the final tag on that same commit.
+    """
+    m = _FLEET_VER_RE.fullmatch(version)
+    promo = ""
+    if m and m.group(4):
+        promo = (f" Promotion is the final tag fleet-v{m.group(1)}.{m.group(2)}.{m.group(3)} "
+                 f"on that same commit.")
+    return (f"Commit, open a PR, merge it to main, then tag the reviewed bump HEAD (the PR "
+            f"head commit), not the merge commit: git tag fleet-v{version} <bump-head-sha> "
+            f"&& git push origin fleet-v{version}. The merge commit also carries whatever "
+            f"backend change merged after the CalVer stamp, which check-fleet-tag refuses; "
+            f"the bump head is what passed review.{promo}")
+
+
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
     version = normalize_tag(version.strip().removeprefix("fleet-v"))
     try:
@@ -1951,10 +2163,52 @@ def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) 
     for rel in written:
         print(f"  {rel.as_posix()}")
     print()
-    print(f"Commit, open a PR, merge to main, then: git tag fleet-v{version} && "
-          f"git push origin fleet-v{version}")
+    print(tag_step(version))
     print()
     print(roll_out_step(version))
+    return 0
+
+
+CLI_PYPROJECT = PACKAGE_PYPROJECTS["cli"]
+CLI_LOCK = pathlib.Path("cli/uv.lock")
+_CLI_LOCK_VER_RE = re.compile(r'(?<=\[\[package\]\]\nname = "graphban-cli"\nversion = ")([^"]+)')
+
+
+def cli_bump(repo: pathlib.Path, version: str) -> list[pathlib.Path]:
+    """Write CLI `version` (`X.Y.Z` or `X.Y.ZrcN`) to `cli/pyproject.toml` and `cli/uv.lock`.
+
+    GRPH-2663: 0.8.45rc1 was cut by editing both by hand. Both texts are worked out before
+    either is written, and a version before the tree's is refused, as `fleet_bump` does.
+    """
+    order = _bump_order(version)
+    if order is None:
+        raise ValueError(f"{version!r} is not a CLI version (X.Y.Z or X.Y.ZrcN, no prefix)")
+    try:
+        before = _read_pyproject_version(repo, CLI_PYPROJECT)
+    except ValueError:
+        before = ""
+    before_order = _bump_order(before)
+    if before_order is not None and order < before_order:
+        raise ValueError(f"{version} is before the CLI version in this tree, {before}")
+    texts = _package_version_texts(repo, CLI_PYPROJECT, CLI_LOCK, _CLI_LOCK_VER_RE,
+                                   "graphban-cli", version)
+    for rel, text in texts.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    return list(texts)
+
+
+def cmd_cli_bump(repo: pathlib.Path, version: str) -> int:
+    version = normalize_tag(version.strip().removeprefix("cli-v"))
+    try:
+        written = cli_bump(repo, version)
+    except ValueError as e:
+        return _fail(str(e))
+    print(f"graphban-cli {version}")
+    for rel in written:
+        print(f"  {rel.as_posix()}")
+    print()
+    print(f"Commit, open a PR, merge to main, then: git tag cli-v{version} && "
+          f"git push origin cli-v{version}")
     return 0
 
 
@@ -2996,29 +3250,272 @@ def publish_final_package(repo: pathlib.Path, sha: str, package: str, version: s
     return 0
 
 
+def _stable_tip(repo: pathlib.Path, git_run) -> tuple[str | None, str]:
+    """The commit `refs/heads/stable` on origin points at.
+
+    `(None, "")` means the branch is not there yet — a missing ref, not a failed read.
+    `(None, reason)` means the read failed or the answer was not a commit, and a move
+    must stop: an unread tip is not "stable has no patches".
+    """
+    proc = git_run(repo, "ls-remote", "origin", "refs/heads/stable", check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "ls-remote failed").strip()
+        return None, f"could not read origin/stable — not moving it: {detail}"
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None, ""
+    sha, sep, name = lines[0].partition("\t")
+    sha = sha.strip().lower()
+    if (len(lines) != 1 or not sep or name.strip() != "refs/heads/stable"
+            or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
+        return None, ("origin/stable answered unreadable — not moving it: "
+                      + lines[0][:120])
+    return sha, ""
+
+
+def _is_patch_stamp_message(message: str) -> bool:
+    """True when `message` is exactly `commit_message` for a patch version.
+
+    The patch number, the previous cut and the fleet note are read back out of
+    the text and checked by calling `commit_message` again. A subject that only
+    starts with `Stamp patch`, or a product-cut message, is not one.
+    """
+    text = (message or "").strip()
+    subject, sep, rest = text.partition("\n")
+    if not sep:
+        return False
+    matched = re.fullmatch(r"Stamp patch (\d{4}\.\d{2}\.\d+\.\d+)", subject.strip())
+    if not matched:
+        return False
+    version = matched.group(1)
+    box = parse_box_version(version)
+    if box is None or box[3] < 1:
+        return False
+    body = rest.strip()
+    base = format_box_version(box[0], box[1], box[2])
+    untouched = " Fleet is versioned separately and is untouched by this stamp."
+    stays = " Fleet stays "
+    if body.endswith(untouched):
+        fleet = ""
+        head = body[:-len(untouched)]
+    else:
+        at = body.rfind(stays)
+        if at < 0 or not body.endswith("."):
+            return False
+        fleet = body[at + len(stays):-1]
+        if not fleet or "\n" in fleet:
+            return False
+        head = body[:at]
+    prefix = f"Patch {box[3]} of {base}, cut from stable, so a box still on "
+    suffix = " can Install from Settings. git_sha remains identity."
+    if not head.startswith(prefix) or not head.endswith(suffix):
+        return False
+    previous = head[len(prefix):-len(suffix)]
+    if not previous:
+        return False
+    return commit_message(version, previous, fleet).strip() == text
+
+
+def _show_text(repo: pathlib.Path, git_run, spec: str) -> str | None:
+    """Blob text at `spec` (`commit:path`). `None` is an unreadable blob."""
+    proc = git_run(repo, "show", spec, check=False)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout or ""
+
+
+def _is_version_restamp(repo: pathlib.Path, commit: str, git_run) -> bool:
+    """A pure re-stamp of a patch version, so the cut does not have to contain it.
+
+    Both have to hold. Every changed path is one `stamp()` writes, and applying
+    that function's own substitutions for the version read at `commit` to each
+    version file at `commit^` reproduces the commit's files. The version is a
+    patch (`box[3] >= 1`) and it is after the parent's. A dependency bump
+    touches these paths and changes other lines, so it stays a patch the reset
+    must keep. `commit_message` is not a signal: a matching message used to
+    drop a commit that also carried a fix. An unreadable commit is not a
+    restamp, because dropping it would reset past a fix the read did not show.
+    """
+    listed = git_run(
+        repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit, check=False)
+    if listed.returncode != 0:
+        return False
+    paths = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]
+    allowed = {path.as_posix() for path in STAMP_PATHS}
+    if not paths or not set(paths) <= allowed:
+        return False
+    version = read_stamped_at(repo, commit, git_run=git_run)
+    parent_version = read_stamped_at(repo, f"{commit}^", git_run=git_run)
+    parsed = parse_box_version(version)
+    previous = parse_box_version(parent_version)
+    if parsed is None or previous is None or parsed[3] < 1 or parsed <= previous:
+        return False
+    for rel in STAMP_PATHS:
+        before = _show_text(repo, git_run, f"{commit}^:{rel.as_posix()}")
+        after = _show_text(repo, git_run, f"{commit}:{rel.as_posix()}")
+        if before is None or after is None:
+            return False
+        rewritten = _text_after_stamp(rel, before, version)
+        if rewritten is None or rewritten != after:
+            return False
+    return True
+
+
+def _patches_not_in_cut(repo: pathlib.Path, tip: str, sha: str,
+                        git_run) -> tuple[list[str] | None, str]:
+    """Commits reachable from `tip` whose patch is not in the promoted cut `sha`.
+
+    `git cherry <sha> <tip>` marks an equivalent patch `-` and a patch that cut does
+    not have `+`. The upstream is `sha`, not `origin/main`: a fix can merge to main
+    after the cut and be cherry-picked onto stable, and current main then contains
+    the patch while `sha` does not. Resetting stable onto that cut would drop the
+    backport. A `+` commit that only re-stamps the release version is left out: the
+    box patch flow writes that commit on `stable` (`cmd_patch --stamp`), and main's
+    next cut stamps a different version, so cherry always marks it `+`. Empty means
+    every remaining stable-only commit is already in the cut, which is what a reset
+    is allowed to drop. `None` means cherry did not answer: that is not "all in the
+    cut".
+    """
+    proc = git_run(repo, "cherry", sha, tip, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "git cherry failed").strip()
+        return None, ("could not tell whether origin/stable's patches are in "
+                      f"{sha[:12]} — not resetting: {detail}")
+    missing: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        mark, sep, rest = text.partition(" ")
+        commit = rest.split()[0] if rest.strip() else ""
+        if mark not in ("+", "-") or not sep or not commit:
+            return None, ("could not tell whether origin/stable's patches are in "
+                          f"{sha[:12]} — not resetting: {text[:120]}")
+        if mark == "+" and not _is_version_restamp(repo, commit, git_run):
+            missing.append(commit)
+    return missing, ""
+
+
 def _move_stable(repo: pathlib.Path, sha: str, *, dry_run: bool, git_run) -> int:
-    if dry_run:
-        print(f"would move stable to {sha[:12]}")
+    """Point `refs/heads/stable` at `sha`, which is a cut from `main`.
+
+    No branch yet, or one with no commits of its own, is a fast-forward (or the push
+    that creates it). A branch that has its own commits is reset to `sha` only after
+    `git cherry` says each of those patches is already in `sha` — a cherry-pick back
+    onto stable does not share the main commit's id, and dropping one the promoted
+    commit does not have would lose the fix. A commit that only re-stamps the
+    version files is not one of those patches. Current `origin/main` is the wrong
+    upstream for that question: the fix can land there after the cut. The reset is
+    `--force-with-lease` on the tip just read, so a stable that moved in between is
+    left where it is.
+
+    This updates the ref. It does not change branch protection, and it does not tell a
+    drain to build on `stable`: drains keep cutting from the remote's default branch.
+    """
+    tip, unread = _stable_tip(repo, git_run)
+    if unread:
+        return _fail(unread)
+    short = sha[:12]
+    action = "create"
+    if tip == sha:
+        print(f"stable already at {short}")
         return 0
-    pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
+    if tip is not None:
+        fetched = git_run(
+            repo, "fetch", "origin",
+            "refs/heads/stable:refs/remotes/origin/stable", check=False)
+        if fetched.returncode != 0:
+            detail = (fetched.stderr or fetched.stdout or "fetch failed").strip()
+            return _fail(f"could not fetch origin/stable — not moving it: {detail}")
+        ancestor = git_run(repo, "merge-base", "--is-ancestor", tip, sha, check=False)
+        if ancestor.returncode == 0:
+            action = "fast-forward"
+        elif ancestor.returncode != 1:
+            detail = (ancestor.stderr or ancestor.stdout or "merge-base failed").strip()
+            return _fail("could not tell whether origin/stable fast-forwards to "
+                         f"{short} — not moving it: {detail}")
+        else:
+            missing, unread_patches = _patches_not_in_cut(repo, tip, sha, git_run)
+            if unread_patches:
+                return _fail(unread_patches)
+            if missing:
+                shown = ", ".join(commit[:12] for commit in missing)
+                return _fail(f"stable has {shown} which is not in {short} — not resetting")
+            action = "reset"
+    if dry_run:
+        if action == "reset":
+            print(f"would reset stable to {short} (its patches are in the cut)")
+        else:
+            print(f"would move stable to {short}")
+        return 0
+    if action == "reset":
+        pushed = git_run(
+            repo, "push", f"--force-with-lease=refs/heads/stable:{tip}",
+            "origin", f"{sha}:refs/heads/stable", check=False)
+    else:
+        pushed = git_run(repo, "push", "origin", f"{sha}:refs/heads/stable", check=False)
     if pushed.returncode != 0:
         return _fail("stable did not move to "
-                     f"{sha[:12]}: {(pushed.stderr or pushed.stdout).strip()}")
-    print(f"moved stable to {sha[:12]}")
+                     f"{short}: {(pushed.stderr or pushed.stdout).strip()}")
+    if action == "reset":
+        print(f"reset stable to {short} (its patches are in the cut)")
+    else:
+        print(f"moved stable to {short}")
     return 0
+
+
+def box_order_failure(tag: str, required: str | None, *, gh_run,
+                      promoted: frozenset[str] = frozenset()) -> str:
+    """Why a fleet or CLI cut `tag` cannot reach Stable before its box, or "".
+
+    `required` is `RELEASED_WITH` at the cut's commit (`released_with_at`): "" when
+    the file is not there (a fleet older than the check), None when it is there and
+    unreadable. A gbfleet refuses every box older than that CalVer, so Stable would
+    hold a fleet that refuses every Stable box until that CalVer is promoted. The box
+    is on Stable when its release is neither a draft nor a pre-release, or when it is
+    in `promoted` (promoted earlier in this same `promote` call). `--override` does
+    not reach this: it covers the soak and the cycle check only (GRPH-P133).
+    """
+    if required == "":
+        return ""
+    if required is None:
+        return (f"box first: {SERVER_COMPAT.as_posix()} at {tag} has no readable "
+                "RELEASED_WITH — cannot tell which box it needs; not promoting")
+    if required in promoted:
+        return ""
+    proc = gh_run(["release", "view", required, "--json", "tagName,isDraft,isPrerelease"])
+    view = _gh_json(proc) if proc.returncode == 0 else None
+    draft = view.get("isDraft") if isinstance(view, dict) else None
+    pre = view.get("isPrerelease") if isinstance(view, dict) else None
+    if not isinstance(draft, bool) or not isinstance(pre, bool):
+        return (f"box first: {tag} needs box {required} (its RELEASED_WITH), and GitHub "
+                f"did not say whether {required} is on Stable — not promoting")
+    if draft or pre:
+        return (f"box first: {tag} needs box {required} (its RELEASED_WITH), which is "
+                f"not on Stable yet — a Stable fleet would refuse every Stable box. "
+                f"Promote {required} first, or both in one call: "
+                f"`promote {required} {tag}`")
+    return ""
 
 
 def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run: bool = False,
                 fetch: bool = True, now: float | None = None, git_run=None, gh_run=gh,
                 cycles=None, blockers=None, holder: str | None = None,
-                publish_final=None) -> int:
+                publish_final=None, promoted_boxes: frozenset[str] = frozenset()) -> int:
     """Promote a Beta cut that has soaked, or refuse and name every check that failed.
 
     A box cut loses its pre-release mark and becomes `/releases/latest`. A fleet or CLI
     cut publishes the final `X.Y.Z` from the same commit the pre-release was built from.
-    A cut from `main` also moves `stable` to that commit. `--override` skips the soak
-    and the clean-cycle check, never an open blocker, and the reason is written on the
-    release with who promoted it.
+    A cut from `main` also moves `stable` to that commit: a fast-forward when `stable`
+    has no patches of its own, otherwise a reset once those patches are in that
+    commit. A patch the commit does not contain refuses and leaves `stable` where it
+    is, including a backport of a fix that landed on `main` only after the cut.
+    `--override` skips the soak and the clean-cycle check, never an open blocker, and
+    the reason is written on the release with who promoted it. Drains are not retargeted;
+    they keep building on the remote's default branch. A fleet or CLI cut whose
+    `RELEASED_WITH` box is not on Stable is refused, override or not
+    (`box_order_failure`); `promoted_boxes` names boxes this same call already
+    promoted.
     """
     run = git_run or git
     try:
@@ -3083,6 +3580,11 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
         version=tag, kind=kind, ran=ran, on_main=on_main, published_at=published_at,
         now=moment, rules=rules, cycles=cycle_body["cycles"], blockers=open_blockers,
         override=override)
+    if kind != "box":
+        order = box_order_failure(tag, released_with_at(repo, sha, git_run=run),
+                                  gh_run=gh_run, promoted=promoted_boxes)
+        if order:
+            failed.append(order)
     if failed:
         return _fail("; ".join(failed))
     who = holder or default_holder()
@@ -3096,6 +3598,8 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
         print(f"promote {tag}: soak {rules[rule]}h met ({where})")
         print(f"promote {tag}: clean cycle of {ran} on a Beta host")
     print(f"promote {tag}: no open blocker")
+    if kind != "box":
+        print(f"promote {tag}: the box its RELEASED_WITH names is on Stable")
     if kind == "box":
         body = (release_body.rstrip() + "\n\n" + note).strip() + "\n"
         # The soak already passed. The box edit still has to keep the tarball: a
@@ -3141,6 +3645,35 @@ def cmd_promote(repo: pathlib.Path, version: str, *, override: str = "", dry_run
     print(note)
     if on_main and not patch:
         return _move_stable(repo, sha, dry_run=False, git_run=run)
+    return 0
+
+
+def promote_order(versions: list[str]) -> list[str]:
+    """Box cuts first, then fleet and CLI, each group in the order given.
+
+    A fleet or CLI cut needs its `RELEASED_WITH` box on Stable, so `promote <box>
+    <fleet>` and `promote <fleet> <box>` both promote the box first.
+    """
+    boxes, rest = [], []
+    for v in versions:
+        (boxes if parse_box_version(normalize_tag((v or "").strip())) else rest).append(v)
+    return boxes + rest
+
+
+def cmd_promote_many(repo: pathlib.Path, versions: list[str], **kw) -> int:
+    """Promote each version, boxes first; stop at the first refusal.
+
+    A box promoted here counts as on Stable for a fleet or CLI cut later in the same
+    call (a dry run counts what it would promote).
+    """
+    promoted: set[str] = set()
+    for v in promote_order(versions):
+        rc = cmd_promote(repo, v, promoted_boxes=frozenset(promoted), **kw)
+        if rc != 0:
+            return rc
+        box = parse_box_version(normalize_tag(v.strip()))
+        if box is not None:
+            promoted.add(format_box_version(*box))
     return 0
 
 
@@ -3316,6 +3849,10 @@ def main(argv: list[str] | None = None) -> int:
                              help="refuse a fleet-v* tag whose backend changes are in no CalVer")
     p_fleet.add_argument("tag")
     p_fleet.add_argument("--ref", default="HEAD")
+    p_fleet.add_argument("--pr", default="",
+                         help="the bump PR number, or its branch/head sha: when that head "
+                              "passes, the refusal suggests tagging it instead of cutting "
+                              "another CalVer")
 
     p_major = sub.add_parser(
         "check-major-bump",
@@ -3338,6 +3875,10 @@ def main(argv: list[str] | None = None) -> int:
                              help="write the fleet version and the box CalVer it ships with")
     p_fbump.add_argument("version")
     p_fbump.add_argument("--ref", default="HEAD")
+
+    p_cbump = sub.add_parser("cli-bump",
+                             help="write the CLI version to cli/pyproject.toml and cli/uv.lock")
+    p_cbump.add_argument("version", help="X.Y.Z or X.Y.ZrcN (a cli-v prefix is dropped)")
 
     p_v1 = sub.add_parser("v1-ready",
                           help="print each 1.0 exit criterion as met or unmet, with evidence")
@@ -3387,7 +3928,9 @@ def main(argv: list[str] | None = None) -> int:
         "promote",
         help="promote a soaked Beta cut to Stable, or refuse and name the check")
     p_promote.add_argument(
-        "version", help="YYYY.MM.N, YYYY.MM.N.P, fleet-vX.Y.Z, fleet-vX.Y.Z.postN, or cli-v…")
+        "version", nargs="+",
+        help="YYYY.MM.N, YYYY.MM.N.P, fleet-vX.Y.Z, fleet-vX.Y.Z.postN, or cli-v…; "
+             "several are promoted box first")
     p_promote.add_argument("--override", default="",
                            help="skip the soak and the cycle check, never an open blocker")
     p_promote.add_argument("--no-fetch", action="store_true")
@@ -3408,7 +3951,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "stamp":
         return cmd_stamp(repo, args.version or None, today=today)
     if args.cmd == "check-fleet-tag":
-        return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today)
+        return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today, pr=args.pr)
     if args.cmd == "check-major-bump":
         return cmd_check_major_bump(repo, args.tag, ref=args.ref,
                                     notes_path=args.notes or None)
@@ -3416,6 +3959,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_beta_pypi(repo, args.tag, ref=args.ref)
     if args.cmd == "fleet-bump":
         return cmd_fleet_bump(repo, args.version, ref=args.ref)
+    if args.cmd == "cli-bump":
+        return cmd_cli_bump(repo, args.version)
     if args.cmd == "check-promotion":
         return cmd_check_promotion(repo, args.tag, ref=args.ref)
     if args.cmd == "check-tag-version":
@@ -3446,8 +3991,8 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
     if args.cmd == "promote":
-        return cmd_promote(repo, args.version, override=args.override,
-                           dry_run=args.dry_run, fetch=not args.no_fetch)
+        return cmd_promote_many(repo, args.version, override=args.override,
+                                dry_run=args.dry_run, fetch=not args.no_fetch)
     return _fail(f"unknown command {args.cmd}")
 
 

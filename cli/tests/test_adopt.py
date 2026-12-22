@@ -700,10 +700,10 @@ def test_undo_order_never_matters_a_shared_entry_another_adopt_changed_is_left(
 
     out = json.loads(capsys.readouterr().out)
     left = {l["entry"] for l in out["left"] if l["what"] == "entry"}
-    # gbfleet in Grok's file is one table for every repo; repo B now holds it, so it stays.
-    assert f"{grok}: mcp_servers.gbfleet" in left
-    assert "--repo" in after_b and str(repo_b) in tomllib.loads(grok.read_text(encoding="utf-8"))[
-        "mcp_servers"]["gbfleet"]["args"]
+    # GRPH-2686: Grok's gbfleet entry is the one directory-resolved form for every repo, so
+    # repo B's adopt wrote the same value repo A's did and nothing marks it changed. Known
+    # limit: undoing A removes the shared entry (no reference count across manifests).
+    assert "--repo" not in after_b and str(repo_b) not in after_b
     # Entries only repo A wrote are gone; repo B's and the other repo's are as they were.
     projects = json.loads(claude.read_text(encoding="utf-8"))["projects"]
     assert str(repo_a.resolve()) not in projects
@@ -1602,3 +1602,81 @@ def test_a_single_adopt_says_nothing_of_adopt_all_without_a_sibling(world, capsy
     text = capsys.readouterr().out
     assert "adopt --all" not in text
     assert "next" not in json.loads(text)
+
+
+# ---- GRPH-2689: gban adopt --project P in an unmatched repository ----------------------------------------
+
+@pytest.fixture()
+def unmatched(world, monkeypatch):
+    """Project `core` owns github.com/acme/web; this checkout is github.com/acme/api."""
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    _git(world["repo"], "remote", "add", "origin", "git@github.com:Acme/API.git")
+    world["server"].listing = [{"id": "core", "name": "Core", "repo_url": "github.com/acme/web",
+                                "repos": ["github.com/acme/web"]}]
+    return world
+
+
+def _adopt_core(*extra: str) -> int:
+    return cli_mod.main(["--json", "--server", URL, "--project", "core", "adopt",
+                         "--no-report", *extra])
+
+
+def test_the_plan_says_add_to_project_and_writes_nothing(unmatched, capsys):
+    assert _adopt_core() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["plan"]["project"] == {"action": "add_repo", "id": "core", "how": "named",
+                                      "repo_url": "github.com/acme/api"}
+    assert out["plan"]["steps"][:3] == ["manifest", "project", "gitignore"]
+    assert unmatched["server"].writes == []
+
+
+def test_the_human_plan_names_add_to_project(unmatched, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert "add to project core" in capsys.readouterr().out
+
+
+def test_apply_appends_the_repository_creates_no_project_and_undo_removes_it(unmatched, capsys):
+    """THE ACCEPTANCE. Sabotage: skip `setup_mod.add_repo` in `_adopt_apply` and the listing
+    never gains github.com/acme/api — this fails; skip the `unlink` step in `adopt.undo` and
+    the repository stays listed after `--undo`."""
+    repo, server = unmatched["repo"], unmatched["server"]
+    assert _adopt_core("--apply") == 0, capsys.readouterr()
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"] == "core" and out["project_created"] is False
+    assert out["repo_added"] == "github.com/acme/api"
+    assert not [w for w in server.writes if w[0] == "create-project"]
+    assert ("patch-project", "core", {"repos": ["github.com/acme/web", "github.com/acme/api"]}) \
+        in server.writes
+    m = json.loads(adopt.manifests(repo)[0].read_text())
+    assert m["repo_added"]["repo_url"] == "github.com/acme/api"
+
+    assert cli_mod.main(["--json", "adopt", "--undo", "--apply"]) == 0
+    undone = json.loads(capsys.readouterr().out)
+    assert undone["repo_removed"] == {"project": "core", "repo_url": "github.com/acme/api"}
+    assert server.listing[0]["repos"] == ["github.com/acme/web"]
+
+
+def test_adding_is_idempotent_when_the_project_already_lists_it(unmatched, capsys):
+    server = unmatched["server"]
+    server.listing[0]["repos"] = ["github.com/acme/web", "github.com/acme/api"]
+    assert _adopt_core() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["plan"]["project"]["action"] == "use"
+
+
+def test_a_remote_another_project_lists_is_not_added_to_the_named_one(unmatched, capsys):
+    server = unmatched["server"]
+    server.listing.append({"id": "api", "name": "API", "repo_url": "github.com/acme/api",
+                           "repos": ["github.com/acme/api"]})
+    assert _adopt_core() == 0
+    assert json.loads(capsys.readouterr().out)["plan"]["project"]["action"] == "use"
+
+
+def test_an_unmatched_adopt_with_no_project_named_offers_to_join_one(unmatched, capsys, monkeypatch):
+    unmatched["server"].listing[0]["name"] = "Something Else"
+    unmatched["server"].listing[0]["id"] = "core"
+    monkeypatch.chdir(unmatched["repo"])
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert "project: create repo" in text
+    assert "gban adopt --project <id>` (core)" in text

@@ -396,7 +396,8 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
 def clusters_for_project(db: Session, project_id: str | None, status: str | None = None,
                          lease_seconds: int = items_svc.DEFAULT_LEASE_SECONDS,
                          prd_id: str | None = None,
-                         line_id: str | None = None) -> list[dict]:
+                         line_id: str | None = None,
+                         repo: str | None = None) -> list[dict]:
     """Collision clusters over a project's work pool. Defaults to everything an agent could
     actually take right now — which is NOT the same as the unstarted pool.
 
@@ -437,6 +438,11 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     if line_id:
         # GRPH-1685. The same filter on the same side of the partition, for the same reason.
         pool = [it for it in pool if (it.line_id or "") == line_id]
+    if repo:
+        # GRPH-2690 (P127 "Several repositories per project"). A drain runs in ONE checkout,
+        # so it takes only the items that build in that repository (`items.builds_in`). On the
+        # pool, before the partition, for the reason the PRD filter above gives.
+        pool = [it for it in pool if items_svc.builds_in(db, it, repo)]
     # GRPH-885: filter out items with unmet dependencies. A cluster that includes a blocked
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from

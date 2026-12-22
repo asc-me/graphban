@@ -109,6 +109,32 @@ class BranchExists(RuntimeError):
     """
 
 
+class PathOccupied(GitError):
+    """The slot path is taken by something this cut will not move (GRPH-2679).
+
+    A dirty worktree, a seat file, or a directory that is not a worktree of this
+    clone stays where it is. The slot loop asks for another path. A clean
+    worktree of another branch is moved aside instead, and does not raise this.
+    """
+
+    def __init__(self, path: Path, detail: str) -> None:
+        self.path = Path(path)
+        super().__init__(detail)
+
+
+class WorktreeUnavailable(RuntimeError):
+    """No slot path could be cut (GRPH-2679). The drain posts a notice; the item is not left next in silence.
+
+    Not a `GitError`: the slot loop's broad handler would record that as a
+    config failure and the only trace would be a log line.
+    """
+
+    def __init__(self, item: str, path: Path, detail: str = "") -> None:
+        self.item = item
+        self.path = Path(path)
+        super().__init__(detail or f"{item}: no worktree at {path}")
+
+
 class RemoteBranchTaken(BranchExists):
     """This name is already on the remote. The slot loop takes the next one.
 
@@ -556,6 +582,71 @@ def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
     return {ref[len(strip):] for ref in out.splitlines() if ref.startswith(strip)}
 
 
+def _path_is_worktree(repo: Path, path: Path) -> bool:
+    """True when git lists `path` as a worktree of `repo`."""
+    try:
+        want = path.resolve()
+    except OSError:
+        want = path
+    registered = registered_worktrees(repo)
+    if want in registered:
+        return True
+    key = worktree_key(path)
+    return any(worktree_key(got) == key for got in registered)
+
+
+def _aside_path(path: Path, branch: str) -> Path:
+    """A sibling directory that is not a slot path, so the branch stays checked out."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", branch).strip("-") or "branch"
+    slug = slug[-40:]
+    parent = path.parent
+    candidate = parent / f"{path.name}-held-{slug}"
+    n = 2
+    while candidate.exists():
+        candidate = parent / f"{path.name}-held-{slug}-{n}"
+        n += 1
+        if n > 100:
+            raise PathOccupied(path, f"{path}: no free aside path under {parent}")
+    return candidate
+
+
+def prepare_slot_path(repo: Path, path: Path) -> str:
+    """Free `path` for `git worktree add`, or refuse without changing it (GRPH-2679).
+
+    "" when `path` is absent or an empty directory. The path a clean worktree was
+    moved to, when one was sitting here on another branch — the branch is kept.
+    `PathOccupied` when the path is dirty, holds a seat file, or is not a worktree
+    of this clone: nothing was moved or deleted.
+    """
+    path = Path(path)
+    if not path.exists():
+        return ""
+    if path.is_dir():
+        try:
+            empty = not any(path.iterdir())
+        except OSError as exc:
+            raise PathOccupied(
+                path, f"{path} already exists and cannot be read ({exc})") from exc
+        if empty:
+            return ""
+    if not _path_is_worktree(repo, path):
+        raise PathOccupied(
+            path, f"{path} already exists and is not a worktree of this clone")
+    if is_dirty(path):
+        raise PathOccupied(path, f"{path} is a dirty worktree; not moving it")
+    branch = _git(path, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
+    if not branch:
+        head = _git(path, "rev-parse", "--short", "HEAD", check=False).strip()
+        branch = f"detached-{head or 'unknown'}"
+    dest = _aside_path(path, branch)
+    try:
+        _git(repo, "worktree", "move", str(path), str(dest))
+    except GitError as exc:
+        raise PathOccupied(
+            path, f"{path}: could not move the clean worktree aside ({exc})") from exc
+    return str(dest)
+
+
 def create(
     repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
     listed: TakenNames | None = None, host: str = "",
@@ -593,6 +684,13 @@ def create(
             f"`grok mcp add --scope user`), or run the fleet against a checkout that "
             f"does not."
         )
+
+    # GRPH-2679. An older checkout can sit on this slot's path under another
+    # branch (`gb/<wave>-N` at `<wave>-N`, while this cut is `gb/<wave>-<host>-N`).
+    # `git worktree add` then fails "already exists" on every cycle. A clean
+    # checkout is moved aside and its branch kept; a dirty one is refused so
+    # the caller can pick another path, and is not modified.
+    prepare_slot_path(repo, Path(path))
 
     # GRPH-2479. The `ls-remote` below is a read, and a branch only reaches the remote at
     # its first push — so two clones cutting at once both read "free" and both took
@@ -1325,6 +1423,77 @@ def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
     except OSError as exc:
         return "", f"could not read {branch}: {exc}"
     return "", f"{branch} is not in this clone and it has no remote"
+
+
+def _resolves(repo: Path | str, ref: str) -> bool:
+    proc = _bounded_git(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], repo)
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+
+
+class RemoteNotAsked(GitError):
+    """The remote could not be asked for a branch, or could not hand over its tip. A fact
+    about this machine at this moment, not about the branch (GRPH-2561)."""
+
+
+def branch_ref(repo: Path | str, branch: str) -> str:
+    """What to read `branch` at in this repository: its bare name when that resolves
+    here, else the commit the REMOTE holds for it, fetched (GRPH-2561).
+
+    A drain's own repository fetches only the default branch
+    (`+refs/heads/main:refs/remotes/origin/main`), so a signed-off branch whose worktree
+    is gone resolves neither as `gb/x` nor as `origin/gb/x` there, while the remote still
+    carries it — the state GRPH-2551 was reopened from. The remote is asked rather than a
+    tracking ref trusted, which is only as fresh as the last fetch that covered it; the
+    tracking ref is the fallback when the remote cannot be asked. The tip is fetched by
+    ref and read by sha, so no ref in this repository moves.
+
+    `RemoteNotAsked` when the remote could not answer or the tip could not be fetched.
+    A plain `GitError` when the answer is known: the branch is in neither place.
+    """
+    if _resolves(repo, branch):
+        return branch
+    there = remote_name(repo, branch)
+    if not there.remote:
+        raise GitError(f"{branch} is not a branch in this repository, which has no remote "
+                       f"to ask for it")
+    if not there.known:
+        tracking = f"{there.remote}/{branch}"
+        if _resolves(repo, tracking):
+            return tracking
+        raise RemoteNotAsked(f"{branch} is not a branch in this repository and "
+                             f"{there.remote} could not be asked for it: {there.reason}")
+    if not there.exists:
+        raise GitError(f"{branch} is not a branch in this repository and {there.remote} "
+                       f"has no such head")
+    if not _resolves(repo, there.sha):
+        proc = _bounded_git(["git", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                             there.remote, f"refs/heads/{branch}"], repo)
+        if proc.returncode != 0 or not _resolves(repo, there.sha):
+            reason = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+            raise RemoteNotAsked(f"{branch} is on {there.remote} at {there.sha[:12]} but "
+                                 f"could not be fetched: "
+                                 f"{reason or 'the commit did not arrive'}")
+    return there.sha
+
+
+def count_beyond_base(repo: Path | str, branch: str, base: str) -> int:
+    """`commits_beyond_base` that never reads a failure as zero (GRPH-2561).
+
+    The branch is read at `branch_ref`, so one only the remote holds is still counted.
+    When git cannot answer — the branch is nowhere, a non-zero exit, output that is not a
+    number — `GitError` carries the reason, so the caller says "could not compare" instead
+    of "no commits beyond".
+    """
+    ref = branch_ref(repo, branch)
+    proc = _bounded_git(["git", "rev-list", "--count", f"{base}..{ref}"], repo)
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+        raise GitError(reason or f"git rev-list exited {proc.returncode}")
+    out = (proc.stdout or "").strip()
+    try:
+        return int(out)
+    except ValueError:
+        raise GitError(f"git rev-list --count answered {out[:80]!r}, not a number") from None
 
 
 def remote_name(repo: Path | str, branch: str) -> RemoteName:
@@ -3030,14 +3199,20 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
     """
-    from . import observe
+    from . import github_rate, observe
 
     observe.touch_loop()
+    # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
+    # prune's "no credential vs unread" choice, and both answers read the same there. Unread
+    # is not "not logged in": the credential is fine; the allowance is what waits.
+    if github_rate.gate(repo) is not None:
+        return None
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
                               text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
+    github_rate.note(done, repo=repo)
     if done.returncode == 0:
         return True
     if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
@@ -3077,9 +3252,14 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     repo's PRs are refused (403/404). None when `gh` could not be asked: unread
     is not a capability (GRPH-2598).
     """
-    from . import observe
+    from . import github_rate, observe
 
     observe.touch_loop()
+    # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
+    # budget is spent it is not asked again before the reset, and the answer is unread, not
+    # a lost credential — the same reading a real rate-limited listing gives.
+    if github_rate.gate(repo, limit="graphql") is not None:
+        return None
     try:
         if not remote_for(repo):
             return False
@@ -3092,6 +3272,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    github_rate.note(done, repo=repo)
     if done.returncode == 0:
         return True
     text = f"{done.stderr or ''}\n{done.stdout or ''}"
@@ -3147,6 +3328,10 @@ KEPT_OPEN_PR = "open_pr"
 KEPT_UNIQUE = "unique_commits"
 #: GRPH-2597. Another host's live cluster lease names this branch. A lapsed lease does not.
 KEPT_LEASE = "live_lease"
+#: GRPH-2679. The checkout is dirty, so the prune left it and said so.
+KEPT_DIRTY = "dirty_worktree"
+#: GRPH-2679. A live child has this checkout. The prune left it.
+KEPT_LIVE = "live_child"
 
 
 @dataclass
@@ -3160,6 +3345,9 @@ class Pruned:
     removed: list[str] = field(default_factory=list)
     kept: dict[str, str] = field(default_factory=dict)
     skipped: str = ""
+    #: GRPH-2679. Slot branches whose checkout was removed, and dirty ones left in place.
+    worktrees_removed: list[str] = field(default_factory=list)
+    left_dirty: list[str] = field(default_factory=list)
 
     def kept_unique(self) -> int:
         return sum(1 for why in self.kept.values() if why == KEPT_UNIQUE)
@@ -3199,6 +3387,167 @@ def live_lease_branches(leases) -> set[str]:
         if name:
             names.add(name)
     return names
+
+
+def checkout_paths(repo: Path | str) -> dict[str, Path]:
+    """Local branch name to the checkout that has it, from `git worktree list`."""
+    found: dict[str, Path] = {}
+    current: Path | None = None
+    for line in _git(repo, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            current = Path(line.split(" ", 1)[1])
+        elif current is not None and line.startswith("branch refs/heads/"):
+            found[line.split("refs/heads/", 1)[1].strip()] = current
+    return found
+
+
+@dataclass
+class WorktreesReleased:
+    """Checkouts `release_finished_worktrees` removed, and the ones it left on purpose."""
+
+    removed: list[str] = field(default_factory=list)
+    dirty: list[str] = field(default_factory=list)
+    held: list[str] = field(default_factory=list)
+
+
+#: The seat instruction's binding sentences, and nothing else in that file. The
+#: standing orders mention other ids (a PRD number, an example). Those are not
+#: this checkout's work. The enrolment code sits in the same file and is not an item.
+_BOUND_ITEM = re.compile(
+    r"This seat is BOUND to ([A-Z][A-Z0-9]{0,9}-\d+)\b"
+)
+_BATCH_ORDER = re.compile(
+    r"to build in this order: ([^.]+)\."
+)
+
+
+def instruction_items(path: Path) -> set[str]:
+    """Item ids the checkout's seat instruction names. Empty when it names none.
+
+    The file is the seat record a finished child leaves behind after the server
+    has deleted the drain lease (GRPH-2679). Only the binding sentences count.
+    A missing or unreadable file is "no item named", which is not "finished".
+    """
+    try:
+        text = (Path(path) / ".gbfleet-instruction").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    found = {match.group(1) for match in _BOUND_ITEM.finditer(text)}
+    order = _BATCH_ORDER.search(text)
+    if order:
+        found.update(
+            f"{match.group(1)}-{match.group(2)}"
+            for match in _ITEM_ID.finditer(order.group(1))
+        )
+    return found
+
+
+def release_finished_worktrees(
+    repo: Path | str, wave: str, *,
+    leases=None,
+    done_items: "Iterable[str] | None" = None,
+    live_paths: "Iterable[Path] | None" = None,
+    finished_branches: "Iterable[str] | None" = None,
+) -> WorktreesReleased:
+    """Remove this wave's checkouts whose item is done or whose lease lapsed (GRPH-2679).
+
+    The item is not read from the lease alone. The server deletes a host's lease
+    row on the next declare once the child stops listing the item, which is the
+    normal end of a build, so a finished checkout often arrives here with no row.
+    `finished_branches` is the ledger's item record: every item that records that
+    branch is done. The seat instruction in the checkout names its item the same
+    way, with no lease and no ledger. Either one is enough. No lease, no
+    instruction, and a branch no done item records: the checkout stays, and that
+    silence is not "it was finished".
+
+    A porcelain-dirty checkout is left, named in `dirty`. Seat files alone are
+    that same dirt when the item is not done — a credential may still be in use.
+    When the item is done they are leftover credentials and the checkout is
+    removed. A checkout a live child holds is left, named in `held`. A live
+    lease whose item is not done stays. The branch ref is not deleted here:
+    unique commits are still the only copy until `prune_wave_branches` looks.
+    """
+    result = WorktreesReleased()
+    done = {str(item) for item in (done_items or ()) if str(item)}
+    finished_names = {
+        str(name).strip() for name in (finished_branches or ()) if str(name).strip()
+    }
+    live: set[Path] = set()
+    for raw in live_paths or ():
+        try:
+            live.add(Path(raw).resolve())
+        except OSError:
+            live.add(Path(raw))
+    by_branch: dict[str, list[dict]] = {}
+    for row in leases or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("branch") or "").strip()
+        if name:
+            by_branch.setdefault(name, []).append(row)
+    try:
+        main = Path(repo).resolve()
+    except OSError:
+        main = Path(repo)
+    for branch, path in sorted(checkout_paths(repo).items()):
+        if not is_wave_slot(branch, wave):
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved == main:
+            continue
+        if resolved in live:
+            result.held.append(branch)
+            continue
+        try:
+            changed = porcelain(path)
+        except GitError:
+            # Unreadable is not clean. Leaving it is the safe reading.
+            result.dirty.append(branch)
+            continue
+        if changed:
+            result.dirty.append(branch)
+            continue
+        rows = by_branch.get(branch) or []
+        lease_items = {str(row.get("item") or "").strip() for row in rows}
+        lease_items.discard("")
+        local = instruction_items(path)
+        # The instruction is this checkout's own claim. An item it names that
+        # is not done means the checkout is still that item's, whatever the
+        # branch record says.
+        if local and not local <= done:
+            attributed = False
+        else:
+            attributed = (
+                bool(local & done) or bool(lease_items & done)
+                or branch in finished_names
+            )
+        # A live lease means the lease has not lapsed. One lapsed row beside a
+        # live one does not make the checkout finished. A live lease whose item
+        # is not done keeps the checkout even when a branch record says done.
+        lapsed = bool(rows) and all(not row.get("live") for row in rows)
+        live_open = (
+            bool(rows) and any(row.get("live") for row in rows)
+            and not (lease_items & done)
+        )
+        seats = seats_present(path)
+        if seats and not attributed:
+            result.dirty.append(branch)
+            continue
+        if live_open:
+            continue
+        if not (lapsed or attributed):
+            continue
+        try:
+            remove_worktree(repo, path)
+        except GitError:
+            result.dirty.append(branch)
+            continue
+        result.removed.append(branch)
+    return result
 
 
 def prune_wave_branches(

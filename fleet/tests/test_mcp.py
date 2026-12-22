@@ -809,14 +809,27 @@ def test_spawn_refuses_as_a_tool_error_naming_the_holder(
     git_repo: Path, tmp_path: Path
 ):
     """NOT a process exit. A tool result carrying isError, so the planner can read it
-    and the process stays up for ps/stop/orphans."""
+    and the process stays up for ps/stop/orphans.
+
+    The pid in the message is whoever holds the lock now, not the 99999 this
+    fleet attached against (GRPH-2728). Sabotage: build the refusal from
+    `attached_holder` again and 99999 is back while this process's pid is not.
+    """
+    import os
+
+    from gbfleet.lock import hold
+
     fleet = _attached_fleet(git_repo, tmp_path)
-    result = _call(fleet, "spawn", enrolment_code="WORKER-1")
+    with hold(git_repo):
+        result = _call(fleet, "spawn", enrolment_code="WORKER-1")
     assert result["isError"] is True
     msg = result["content"][0]["text"]
     assert "read-only" in msg
-    assert "99999" in msg
+    assert str(os.getpid()) in msg
+    assert "99999" not in msg, msg
+    assert f"pid {os.getpid()} is alive" in msg
     assert "PRD-22 D-h" in msg
+    assert fleet.attached is True, "a held lock must not be taken out from under its holder"
 
 
 def test_ps_returns_an_empty_roster_when_no_children_are_attached(
@@ -845,15 +858,25 @@ def test_spawn_refuses_when_the_lock_file_names_nobody(git_repo: Path, tmp_path:
     """`lock.sweep_hold` holds the flock for the length of a gc pass and deliberately
     writes no record, so the `RepoLocked` reaching `_serve_attached` carries holder=None.
     An EMPTY lock file is a held one. Refusing is what stops an `mcp` started mid-sweep
-    from spawning past --max-workers beside a holder it could not see."""
+    from spawning past --max-workers beside a holder it could not see.
+
+    The flock has to actually be held. A fleet marked attached with no lock at all
+    is the GRPH-2728 case — the holder has gone — and spawn takes the lock.
+    """
+    from gbfleet.lock import sweep_hold
+    from gbfleet.state import lock_path
+
     fleet = _fleet_attached_to(git_repo, tmp_path, None)
-    result = _call(fleet, "spawn", enrolment_code="WORKER-1")
+    with sweep_hold(lock_path(git_repo)) as answer:
+        assert answer.state == "free"
+        result = _call(fleet, "spawn", enrolment_code="WORKER-1")
     assert result["isError"] is True
     msg = result["content"][0]["text"]
     assert "read-only" in msg
     assert "has not written its record" in msg
     assert "gc sweep" in msg
     assert "PRD-22 D-h" in msg
+    assert fleet.attached is True
 
 
 def test_tick_writes_no_roster_when_the_lock_file_names_nobody(git_repo: Path, tmp_path: Path):
@@ -879,7 +902,7 @@ def _run_mcp(git_repo: Path, workspace: Path, monkeypatch) -> Fleet:
     monkeypatch.setenv("GBFLEET_API_KEY", KEY)
     monkeypatch.chdir(git_repo)
     code = cli.main(["mcp", "--repo", str(git_repo),
-                     "--server", "http://gb.invalid",
+                     "--server", "http://gb.invalid", "--project", "test",
                      "--workspace", str(workspace)])
     assert code == 0, "gbfleet mcp exited nonzero"
     assert len(served) == 1, f"gbfleet mcp reached serve() {len(served)} time(s)"
@@ -900,11 +923,23 @@ def test_mcp_refused_by_a_sweep_serves_read_only(git_repo: Path, tmp_path: Path,
     from gbfleet.lock import sweep_hold
     from gbfleet.state import lock_path
 
+    from gbfleet.lock import release
+
     workspace = tmp_path / "ws"
     workspace.mkdir()
     with sweep_hold(lock_path(git_repo)) as answer:
         assert answer.free, "something else already held this repository's lock"
         fleet = _run_mcp(git_repo, workspace, monkeypatch)
+        # While the sweep holds the flock, spawn is still a read-only refusal.
+        # The REFUSAL, and not merely an error: with the spawn gate bypassed, `spawn`
+        # falls through to adapter resolution and fails there too, so `isError` on
+        # its own is satisfied by exactly the hole this test exists to catch.
+        refused = _call(fleet, "spawn", enrolment_code="WORKER-1")
+        assert refused["isError"] is True
+        assert "attached read-only" in refused["content"][0]["text"]
+        fleet.tick()
+        roster = adopt.children_path(git_repo)
+        assert not roster.exists(), f"an attached process wrote {roster}"
 
     err = capsys.readouterr().err
     assert "attached read-only" in err, err
@@ -913,15 +948,19 @@ def test_mcp_refused_by_a_sweep_serves_read_only(git_repo: Path, tmp_path: Path,
     assert fleet.attached is True
     assert fleet.attached_holder is None
     assert fleet.lock is None
-    refused = _call(fleet, "spawn", enrolment_code="WORKER-1")
-    assert refused["isError"] is True
-    # The REFUSAL, and not merely an error: with the spawn gate bypassed, `spawn` falls
-    # through to adapter resolution and fails there too, so `isError` on its own is
-    # satisfied by exactly the hole this test exists to catch.
-    assert "attached read-only" in refused["content"][0]["text"]
-    fleet.tick()
-    roster = adopt.children_path(git_repo)
-    assert not roster.exists(), f"an attached process wrote {roster}"
+    # The sweep has released. The next write re-tries and takes the lock
+    # (GRPH-2728) instead of repeating the attach-time refusal. No adapter is
+    # named, so the call fails at argument checking — past that gate.
+    try:
+        again = _call(fleet, "spawn", enrolment_code="WORKER-1")
+        assert again["isError"] is True
+        assert "attached read-only" not in again["content"][0]["text"], again
+        assert "adapter" in again["content"][0]["text"]
+        assert fleet.attached is False
+        assert fleet.lock is not None
+    finally:
+        if fleet.releases_lock and fleet.lock is not None:
+            release(fleet.lock)
 
 
 def test_mcp_that_got_the_lock_is_not_attached(git_repo: Path, tmp_path: Path, monkeypatch):

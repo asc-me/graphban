@@ -166,6 +166,31 @@ describe("SyncLinkPanel", () => {
     expect(await screen.findByTestId("sync-savings-sent")).toHaveTextContent("none sent yet");
   });
 
+  it("lists each citation a renumber changed on sync status", async () => {
+    api.syncStatus.mockResolvedValue({
+      ...linked,
+      renumbers: [
+        {
+          id: 4,
+          project_id: "core",
+          prd_id: "PRD-4",
+          old_id: "PRD-1",
+          new_id: "PRD-4",
+          console_spec: "absent",
+          citations: [{ where: "prds.body", id: "PRD-4", owner: "prd" }],
+          message:
+            "Renamed PRD-1 to PRD-4. The console holds no spec under PRD-1; local citations of PRD-1 point at nothing.",
+        },
+      ],
+    });
+    renderPanel();
+    const notice = await screen.findByTestId("prd-renumber-notice");
+    expect(notice).toHaveTextContent("Renamed PRD-1 to PRD-4");
+    expect(within(notice).getByTestId("prd-renumber-citations")).toHaveTextContent(
+      "prds.body (PRD-4)",
+    );
+  });
+
   it("says the code graph stays local when the privacy toggle is off", async () => {
     api.syncStatus.mockResolvedValue({
       ...linked,
