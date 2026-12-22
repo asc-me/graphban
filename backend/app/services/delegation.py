@@ -1304,17 +1304,21 @@ def _refuse_by_reach(item: Item, acknowledged: bool) -> str | None:
                  "really repository work, change its reach in the UI")
     if acknowledged:
         return None
-    ack = item.reach_ack if isinstance(item.reach_ack, dict) else None
-    if ack and str(ack.get("by") or "").strip():
-        return str(ack["by"])
+    # Signals first. An acknowledgement is a judgement on prose that tripped the
+    # heuristic. Honouring a leftover ack on text that does not trip would record
+    # `reach_ack_by` for a delegation the ack did not let through.
     found = reach_svc.signals(item.description)
-    if found:
-        raise Refused(409, reach_svc.refusal(item.key, found),
-                      rule_id="reach.acknowledge_signals",
-                      hint="record an acknowledgement on the item (update_item ack_reach), "
-                           "pass acknowledge_reach=true, or set the item's reach to deploy "
-                           "in the UI")
-    return None
+    if not found:
+        return None
+    ack = item.reach_ack if isinstance(item.reach_ack, dict) else None
+    author = str(ack.get("by") or "").strip() if ack else ""
+    if author:
+        return author
+    raise Refused(409, reach_svc.refusal(item.key, found),
+                  rule_id="reach.acknowledge_signals",
+                  hint="record an acknowledgement on the item (update_item ack_reach), "
+                       "pass acknowledge_reach=true, or set the item's reach to deploy "
+                       "in the UI")
 
 
 def refuse_bound_collision(db: Session, *, agent: Agent, item: Item) -> None:

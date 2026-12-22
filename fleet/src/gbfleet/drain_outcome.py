@@ -268,13 +268,17 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
     # GRPH-2727. The exit `_finish` takes when only reach-refused items remain. Before the
     # spawned/live check: `spawned` counts the whole run, and a run that built other items
     # earlier still ends here once their work is done and only the refused items are left.
-    if reason == REACH_REFUSED_EXIT and not any(i.live for i in open_items) \
-            and only_reach_refused({i.id for i in open_items}, delegate_refused):
+    # Parked items are not that remainder: `_finish` asks `unfinished`, which excludes them.
+    # Counting a parked sibling here made the exit read `working`, and that notice clears
+    # the alert the watcher is skipping on.
+    active = [i for i in open_items if not i.parked]
+    if reason == REACH_REFUSED_EXIT and not any(i.live for i in active) \
+            and only_reach_refused({i.id for i in active}, delegate_refused):
         return Outcome(REACH_REFUSED, {
             i.id: _reason_for(i, held or [], dependency_holds or [],
                               review_waits or [], delegate_refused or [],
                               touchpoints_missing=touchpoints_missing)
-            for i in open_items})
+            for i in active})
     if spawned or any(i.live for i in open_items):
         return Outcome(WORKING)
     # GRPH-2469. A review item whose hold only waits on CI is in flight, not stalled: once
@@ -296,11 +300,15 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
                               review_waits or [], delegate_refused or [],
                               touchpoints_missing=touchpoints_missing)
             for i in open_items}
-        # GRPH-2727. A stall whose every open item is reach-refused is the reach_refused
-        # state, whatever exit reason carried it here: no retry moves these items, and the
-        # watcher reads the notice as finished for the PRD.
-        if only_reach_refused(reasons, delegate_refused):
-            return Outcome(REACH_REFUSED, reasons)
+        # GRPH-2727. A stall whose every non-parked open item is reach-refused is the
+        # reach_refused state, whatever exit reason carried it here: no retry moves these
+        # items, and the watcher reads the notice as finished for the PRD. Parked waits
+        # are not that remainder (`unfinished` excludes them); naming them here would keep
+        # the stall and the watcher would start the PRD again.
+        parked = {i.id for i in open_items if i.parked}
+        moving = {k: v for k, v in reasons.items() if k not in parked}
+        if only_reach_refused(moving, delegate_refused):
+            return Outcome(REACH_REFUSED, moving)
         return Outcome(STALLED, reasons)
     return Outcome(WORKING)
 

@@ -3401,11 +3401,15 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
-    if item.description != prev_description and item.reach_ack is not None:
-        # GRPH-2727. The acknowledgement was a judgement on the text as it stood. Changed text
-        # is judged again: the next delegation re-reads the prose, so a stale "this is repo
-        # work" cannot ride an edit that made it something else.
-        item.reach_ack = None
+    if item.description != prev_description:
+        # GRPH-2727. The acknowledgement was a judgement on the text as it stood. Changed
+        # text is judged again, so a stale "this is repo work" cannot ride an edit. The
+        # PRD notice said the remaining work is reach-refused on the text the drain read.
+        # That sentence is stale once any item's text moves, and the watcher starts no
+        # drain while it stands — so nothing would re-read the new text. Clearing costs
+        # one run: if the new text still trips, that run re-posts the notice.
+        if item.reach_ack is not None:
+            item.reach_ack = None
         _clear_reach_refused_notice(db, item)
     if "tags" in fields and fields["tags"] is not None:
         # Removing the mark clears the progress. Adding it starts at `marked`

@@ -2670,10 +2670,10 @@ _FLEET_ONLY_ARGS = {
         # headroom. The dispatcher accepts it whether or not it was advertised.
         "ack_reach": {
             "type": "string",
-            "description": "Planner: record on the ITEM that its prose reads like deployment "
-                           "work but the work is confined to the worktree; the reason is "
-                           "required. Attributed, honoured for every later delegation, and "
-                           "cleared by a description edit. Never overrides reach=deploy.",
+            # Short on purpose (test_mcp_role_manifest): the planner manifest's saving
+            # floor has no room for a paragraph, and the dispatcher documents the rule.
+            "description": "Planner: reason this prose is repository work. Required. "
+                           "Cleared on a description edit. Never overrides reach=deploy.",
         },
     },
     # GRPH-1061. A tests scan's counts. Fleet-only for the reason every entry here is: the
