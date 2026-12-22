@@ -299,6 +299,7 @@
 "tests/test_item_details_full_record.py": 1.17,
 "tests/test_item_done_at.py": 1.46,
 "tests/test_item_kind.py": 2.74,
+"tests/test_item_prd_shared_stored_id.py": 3.86,
 "tests/test_item_reach.py": 175.21,
 "tests/test_items.py": 3.81,
 "tests/test_items_list.py": 4.56,
