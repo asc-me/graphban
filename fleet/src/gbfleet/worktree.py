@@ -1425,6 +1425,77 @@ def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
     return "", f"{branch} is not in this clone and it has no remote"
 
 
+def _resolves(repo: Path | str, ref: str) -> bool:
+    proc = _bounded_git(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], repo)
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+
+
+class RemoteNotAsked(GitError):
+    """The remote could not be asked for a branch, or could not hand over its tip. A fact
+    about this machine at this moment, not about the branch (GRPH-2561)."""
+
+
+def branch_ref(repo: Path | str, branch: str) -> str:
+    """What to read `branch` at in this repository: its bare name when that resolves
+    here, else the commit the REMOTE holds for it, fetched (GRPH-2561).
+
+    A drain's own repository fetches only the default branch
+    (`+refs/heads/main:refs/remotes/origin/main`), so a signed-off branch whose worktree
+    is gone resolves neither as `gb/x` nor as `origin/gb/x` there, while the remote still
+    carries it — the state GRPH-2551 was reopened from. The remote is asked rather than a
+    tracking ref trusted, which is only as fresh as the last fetch that covered it; the
+    tracking ref is the fallback when the remote cannot be asked. The tip is fetched by
+    ref and read by sha, so no ref in this repository moves.
+
+    `RemoteNotAsked` when the remote could not answer or the tip could not be fetched.
+    A plain `GitError` when the answer is known: the branch is in neither place.
+    """
+    if _resolves(repo, branch):
+        return branch
+    there = remote_name(repo, branch)
+    if not there.remote:
+        raise GitError(f"{branch} is not a branch in this repository, which has no remote "
+                       f"to ask for it")
+    if not there.known:
+        tracking = f"{there.remote}/{branch}"
+        if _resolves(repo, tracking):
+            return tracking
+        raise RemoteNotAsked(f"{branch} is not a branch in this repository and "
+                             f"{there.remote} could not be asked for it: {there.reason}")
+    if not there.exists:
+        raise GitError(f"{branch} is not a branch in this repository and {there.remote} "
+                       f"has no such head")
+    if not _resolves(repo, there.sha):
+        proc = _bounded_git(["git", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                             there.remote, f"refs/heads/{branch}"], repo)
+        if proc.returncode != 0 or not _resolves(repo, there.sha):
+            reason = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+            raise RemoteNotAsked(f"{branch} is on {there.remote} at {there.sha[:12]} but "
+                                 f"could not be fetched: "
+                                 f"{reason or 'the commit did not arrive'}")
+    return there.sha
+
+
+def count_beyond_base(repo: Path | str, branch: str, base: str) -> int:
+    """`commits_beyond_base` that never reads a failure as zero (GRPH-2561).
+
+    The branch is read at `branch_ref`, so one only the remote holds is still counted.
+    When git cannot answer — the branch is nowhere, a non-zero exit, output that is not a
+    number — `GitError` carries the reason, so the caller says "could not compare" instead
+    of "no commits beyond".
+    """
+    ref = branch_ref(repo, branch)
+    proc = _bounded_git(["git", "rev-list", "--count", f"{base}..{ref}"], repo)
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+        raise GitError(reason or f"git rev-list exited {proc.returncode}")
+    out = (proc.stdout or "").strip()
+    try:
+        return int(out)
+    except ValueError:
+        raise GitError(f"git rev-list --count answered {out[:80]!r}, not a number") from None
+
+
 def remote_name(repo: Path | str, branch: str) -> RemoteName:
     """Ask the remote whether `branch` is already a head.
 
