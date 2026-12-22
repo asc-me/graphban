@@ -662,6 +662,55 @@ def person_act(row: dict) -> str:
     return ""
 
 
+#: A PRD key and the pin that names one state of it, as the backend's `items._LEDGER_PRD` /
+#: `items._LEDGER_PIN` (GRPH-2006). Fleet does not import the backend, so they are repeated.
+_LEDGER_PRD = re.compile(r"\b(?:PRD-\d+|[A-Z][A-Z0-9]*-P\d+)\b")
+_LEDGER_PIN = re.compile(
+    r"\b(?:[0-9a-f]{16}|v\d+(?:\.\d+)*|version\s+\d+(?:\.\d+)*)\b", re.IGNORECASE)
+
+
+def _ledger_only(row: dict) -> bool:
+    """The server's `items.is_ledger_only`: no touchpoints and a receipt naming a PRD version
+    as the artifact (GRPH-2006). Such an item's deliverable is ledger state, not code, so it
+    never gets a PR and `pr_unlinked` does not hold it."""
+    if [t for t in row.get("touchpoints") or [] if str(t).strip()]:
+        return False
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") == "attestation":
+            continue
+        detail = str(e.get("detail") or "")
+        if _LEDGER_PRD.search(detail) and _LEDGER_PIN.search(_LEDGER_PRD.sub(" ", detail)):
+            return True
+    return False
+
+
+def pr_unlinked(row: dict) -> bool:
+    """Whether `claim_review` withholds this review row `pr_unlinked` (GRPH-1730, GRPH-2738).
+
+    The server's `fleet._review_pr_unlinked`, read from the row a review listing carries: a
+    branch (or a head the builder reported) with no PR url anywhere on the row, no owner-close
+    `on_base` receipt, and no `done` refusal but `pr_missing`. `sign_off` would refuse such a
+    row `pr_missing`, so the server withholds it until a PR url is recorded — and a watcher
+    that spawns a reviewer for it spends a seat that can only come back empty.
+
+    The listing renders no `head_commit`, so the reported head is read from the build-outcome
+    note (`review_head`), the same spelling the supervisor stamps. A row with neither a branch
+    nor a reported head is not this hold (the server's `nothing_to_read` is a different rule).
+    """
+    from .supervisor import _owner_closed_on_base
+    from .until_merge import _pr_missing_is_the_only_refusal, _recorded_pr_url
+
+    if _recorded_pr_url(row):
+        return False
+    if _ledger_only(row):
+        return False
+    if not str(row.get("branch") or "").strip() and not review_head(row):
+        return False
+    if _owner_closed_on_base(row):
+        return False
+    return _pr_missing_is_the_only_refusal(row)
+
+
 def ci_in_progress(row: dict) -> bool:
     """CI has started on the row's current head and not yet finished: an attestation at that
     head carries `ci_in_progress` and none carries `suite_green`. Read from the row alone."""
@@ -1795,6 +1844,12 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                        "stale": "its hold names an old head; waiting on the server to release it",
                        }.get(kind, "waiting on a person")
             log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")
+        elif pr_unlinked(row):
+            # GRPH-2738. The server withholds this row from `claim_review` (pr_unlinked), so a
+            # seat minted for it comes back empty. Skip it like the other server-side holds;
+            # it is not `unsafe` — the server enforces the rule on the child itself.
+            log(f"watcher: {iid} skipped: its branch has no linked PR (pr_unlinked); "
+                "claim_review withholds it until a PR url is recorded")
         elif drain_running(directory, f"review-{iid}"):
             log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
         elif (left := launch_failed_recently(directory, iid)):
