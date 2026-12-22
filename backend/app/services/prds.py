@@ -7633,7 +7633,7 @@ _VIEW_PHRASE = re.compile(
 _UI_HOMES = ("features", "pages", "views", "screens")
 
 
-def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
+def _view_homes(nodes, text: str, gone=frozenset()) -> list[tuple[str, str, bool]]:
     """`(path, evidence, create)` for the UI a section that describes a view needs (GRPH-1980).
 
     P104's S5 opens "An org-level view lists every pending link request and every open
@@ -7643,6 +7643,12 @@ def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
     under `features/` (or `pages/`, `views/`, `screens/`). A feature directory named by the
     view's own qualifier (`org` for "org-level") is that view's home; otherwise the view is
     a create under the screens' directory.
+
+    GRPH-2700. A view the graph already holds a file for is that file, never a fabricated
+    sibling: "The project page shows …" is `projecthome/ProjectHome.tsx`, not a new
+    `project/ProjectView.tsx`. And a create is never proposed at a path the repository no
+    longer has (`gone`) — that would re-propose the deleted file (GRPH-2012); the section
+    then reports no touchpoint rather than a path nobody can edit.
     """
     clean = _FENCED_BLOCK.sub(" ", text or "")
     match = _VIEW_PHRASE.search(clean)
@@ -7678,10 +7684,79 @@ def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
     if held and held[1] == "module":
         # GRPH-2247: a `<feature>/` directory beside an existing `<feature>` file clashes.
         return [(held[0], f"{why}; `{held[0]}` is that view's module", False)]
+    # GRPH-2700. An existing view file whose name carries the view's words is that view;
+    # fabricating a create beside it is the path origin/main does not have.
+    existing = _existing_view_file(nodes, home, words)
+    if existing:
+        return [(existing, f"{why}; `{existing}` is the existing view the section describes",
+                 False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
+    if path in gone:
+        # GRPH-2700. The view's file is one the repository no longer has; a create would
+        # re-propose the deleted path (GRPH-2012). Propose nothing instead.
+        return []
     return [(path, f"create: {why}; a new screen under `{home}/`, which holds the web "
                    "screens", True)]
+
+
+def _existing_view_file(nodes, home: str, words: list[str]) -> str:
+    """The live web view file under `home` whose name carries the view's words (GRPH-2700).
+
+    "The project page shows …" is the page the graph already holds
+    (`projecthome/ProjectHome.tsx`), not a new `project/ProjectView.tsx`. The screen itself
+    (a `…View`/`…Page`/`…Home` file) wins over a sub-component sharing the name.
+    """
+    want = {_name_word(w) for w in words if w}
+    if not want:
+        return ""
+    best = ""
+    best_rank: tuple | None = None
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or not path.startswith(f"{home}/") or not _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path) or "::" in (getattr(n, "path", "") or "")):
+            continue
+        pw = {_name_word(w) for w in _view_path_words(path)}
+        if not want <= pw:
+            continue
+        screen = bool(re.search(r"(?:View|Page|Home|Screen|Dashboard)$", _node_stem(path)))
+        rank = (not screen, len(path), path)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, path
+    return best
+
+
+#: "Settings → Machines": a named settings destination and the screen it opens (GRPH-2700).
+_SETTINGS_DEST = re.compile(r"\bSettings\s*(?:→|->|>|/)\s*([A-Z][A-Za-z0-9_-]*)")
+
+
+def _settings_destination_files(nodes, text: str) -> list[tuple[str, str]]:
+    """`(path, evidence)` for the API files a named settings destination refers to (GRPH-2700).
+
+    P127's "Each report (Settings → Machines) carries the repository path and remote" names
+    the Machines screen and the API report behind it. The graph's router and service named
+    for the destination are that report; the view phrase alone never placed them.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in _SETTINGS_DEST.finditer(clean):
+        word = match.group(1).lower()
+        stems = {_name_word(word), word}
+        for n in nodes:
+            path = _node_file(n)
+            if (not path or path in seen or _is_web_touchpoint(path)
+                    or _TESTISH_PATH.search(path) or _MIGRATION_PATH.search(path)):
+                continue
+            if _node_stem(path).lower() not in stems:
+                continue
+            if _dir_of(path).rsplit("/", 1)[-1] not in {"routers", "routes", "services"}:
+                continue
+            seen.add(path)
+            out.append((path, f"the section names Settings → {match.group(1)}; this file is "
+                              "that destination's API report"))
+    return out
 
 
 #: "**The oversight view.**": the bold label a view's sentence sits under names the view.
@@ -8981,11 +9056,16 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     cited_surfaces = cited_open_surfaces(
         db, f"{getattr(prd, 'body', '') or ''}\n{raw}")
     view_paths: set[str] = set()
-    for path, evidence, create in _view_homes(nodes, raw):
+    for path, evidence, create in _view_homes(nodes, raw, gone):
         if create and _cited_view_create(path, cited_surfaces):
             continue
         view_paths.add(path)
         add(path, evidence, create)
+    # GRPH-2700. A named settings destination ("Settings → Machines") places the existing
+    # router and service behind it, which the view phrase alone never proposed.
+    for path, evidence in _settings_destination_files(nodes, raw):
+        surface_paths.add(path)
+        add(path, evidence)
     # GRPH-2680. Prose that names a component the graph already describes ("the PRD
     # editor", "the in-app assistant"), and a framing `web/` path the section refers to
     # ("the shared Markdown component" after Problem named the shared renderer).
