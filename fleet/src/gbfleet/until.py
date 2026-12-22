@@ -93,7 +93,7 @@ from .until_notices import (
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
     notify_no_progress, stage_timings_path, reservation_waits_path, time_stages,
-    notify_rate_limit,
+    notify_rate_limit, note_stall_exit,
     _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
@@ -513,6 +513,17 @@ def run(
         # later recorder change does not rewrite a summary that already printed.
         if report.reservation_waits is None:
             report.reservation_waits = _reservation_waits.summary()
+        # GRPH-2619. A line or shared drain counts its exits here, where every exit of
+        # run() lands — a stall, a config refusal and a server error never reach _finish.
+        # Two failing runs in a row raise one notice; the next run that moves clears it.
+        # A PRD run (joined or not) keeps notify_outcome, which posts against the PRD.
+        if line is not None or drain is not None:
+            note_stall_exit(
+                report,
+                name=(view.name or view.ref) if drain is not None else (line or "maintenance line"),
+                kind="drain" if drain is not None else "line",
+                scope=drain or line or "",
+                repo=repo, state=state, on_notice=on_notice)
         return report
 
     from . import observe
