@@ -1,0 +1,285 @@
+import * as React from "react";
+
+import { cn } from "@/lib/cn";
+import { Markdown, parseSketch } from "@/lib/markdown";
+
+/** A fenced diagram in a document body. Offsets cover the fence's inner text only,
+ *  so a replacement leaves every other byte of the body as it was. */
+export interface DiagramBlock {
+  index: number;
+  lang: "mermaid" | "sketch";
+  text: string;
+  innerStart: number;
+  innerEnd: number;
+}
+
+const DIAGRAM_LANG = new Set(["mermaid", "sketch"]);
+
+function fenceLang(line: string): string {
+  return (line.slice(3).trim().split(/\s+/)[0] ?? "").toLowerCase();
+}
+
+/** Diagram fences in `body`, in order. Same fence rule as `Markdown`: a line that
+ *  starts with ``` opens, and the next such line closes. An unclosed fence is not
+ *  a block that can be opened. A ```ts fence is skipped, not offered as a diagram. */
+export function diagramBlocks(body: string): DiagramBlock[] {
+  const blocks: DiagramBlock[] = [];
+  let i = 0;
+  while (i < body.length) {
+    const nl = body.indexOf("\n", i);
+    const lineEnd = nl === -1 ? body.length : nl;
+    const line = body.slice(i, lineEnd);
+    if (!line.startsWith("```")) {
+      i = nl === -1 ? body.length : nl + 1;
+      continue;
+    }
+    if (nl === -1) break;
+    const lang = fenceLang(line);
+    const innerStart = nl + 1;
+    let j = innerStart;
+    let closerAt = -1;
+    while (j <= body.length) {
+      const nl2 = body.indexOf("\n", j);
+      const stop = nl2 === -1 ? body.length : nl2;
+      if (body.slice(j, stop).startsWith("```")) {
+        closerAt = j;
+        break;
+      }
+      if (nl2 === -1) break;
+      j = nl2 + 1;
+    }
+    if (closerAt === -1) break;
+    if (DIAGRAM_LANG.has(lang)) {
+      const empty = closerAt <= innerStart;
+      blocks.push({
+        index: blocks.length,
+        lang: lang as DiagramBlock["lang"],
+        text: empty ? "" : body.slice(innerStart, closerAt - 1),
+        innerStart,
+        innerEnd: empty ? innerStart : closerAt - 1,
+      });
+    }
+    const closerNl = body.indexOf("\n", closerAt);
+    i = closerNl === -1 ? body.length : closerNl + 1;
+  }
+  return blocks;
+}
+
+/** Splice `text` into diagram `index`. An index that is not there returns `body`. */
+export function replaceDiagramText(body: string, index: number, text: string): string {
+  const block = diagramBlocks(body)[index];
+  if (!block) return body;
+  return body.slice(0, block.innerStart) + text + body.slice(block.innerEnd);
+}
+
+function openLabel(block: DiagramBlock, blocks: DiagramBlock[]): string {
+  const same = blocks.filter((b) => b.lang === block.lang);
+  const n = same.findIndex((b) => b.index === block.index) + 1;
+  return same.length > 1 ? `Open ${block.lang} ${n}` : `Open ${block.lang}`;
+}
+
+function parseError(err: unknown): string {
+  let detail = "";
+  if (typeof err === "string") detail = err.trim();
+  else if (err && typeof err === "object") {
+    const o = err as { str?: unknown; message?: unknown };
+    if (typeof o.str === "string") detail = o.str.trim();
+    else if (typeof o.message === "string") detail = o.message.trim();
+  }
+  if (!detail) return "did not render: the diagram could not be parsed";
+  if (/did not render/i.test(detail)) return detail;
+  return `did not render: ${detail}`;
+}
+
+function DiagramParseError({ reason, source }: { reason: string; source: string }) {
+  return (
+    <figure data-testid="diagram-parse-error" className="rounded-lg border border-line-2 bg-surface-2 p-3">
+      <figcaption className="mb-2 text-[13px] text-fg-2">{reason}</figcaption>
+      <pre data-testid="diagram-error-source" className="overflow-x-auto font-mono text-[12px] text-muted">
+        {source}
+      </pre>
+    </figure>
+  );
+}
+
+/** Mermaid's shared renderer drops the parser's reason and shows the source alone.
+ *  This pane is where the text is being edited, so the reason has to sit in the preview. */
+function MermaidTextPreview({ text }: { text: string }) {
+  const reactId = React.useId();
+  const seq = React.useRef(0);
+  const [svg, setSvg] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const n = ++seq.current;
+    const id = `gb-mmd-edit-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
+    setSvg(null);
+    setError(null);
+    (async () => {
+      try {
+        const { default: mermaid } = await import("mermaid");
+        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
+        const { svg: out } = await mermaid.render(id, text);
+        if (cancelled) return;
+        if (!out.includes("<svg")) {
+          setError("did not render: the diagram produced no drawing");
+          return;
+        }
+        setSvg(out);
+      } catch (err) {
+        document.getElementById(id)?.remove();
+        if (!cancelled) setError(parseError(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [text, reactId]);
+
+  if (error) return <DiagramParseError reason={error} source={text} />;
+  if (!svg) {
+    return (
+      <p data-testid="diagram-drawing" className="text-[13px] text-muted">
+        Drawing diagram…
+      </p>
+    );
+  }
+  return (
+    <div
+      data-testid="mermaid-diagram"
+      className="overflow-x-auto"
+      // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
+      dangerouslySetInnerHTML={{ __html: svg }}
+    />
+  );
+}
+
+function DiagramPreview({ lang, text }: { lang: DiagramBlock["lang"]; text: string }) {
+  if (lang === "sketch") {
+    const parsed = parseSketch(text);
+    if (!parsed.ok) return <DiagramParseError reason={parsed.reason} source={text} />;
+    return <Markdown source={"```sketch\n" + text + "\n```"} />;
+  }
+  return <MermaidTextPreview text={text} />;
+}
+
+function DiagramTextEditor({
+  block,
+  readOnly,
+  inset,
+  onText,
+  onClose,
+}: {
+  block: DiagramBlock;
+  readOnly?: boolean;
+  inset?: boolean;
+  onText: (text: string) => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="diagram-text-editor">
+      <div className={cn("flex flex-none items-center gap-2 py-2", inset ? "" : "border-b border-line px-5")}>
+        <button
+          type="button"
+          onClick={onClose}
+          data-testid="diagram-close"
+          className="rounded-lg border border-line-2 bg-surface-2 px-2.5 py-1 text-[11.5px] text-fg-2 hover:border-control-hover"
+        >
+          Close diagram
+        </button>
+        <span className="text-[12px] text-muted">
+          {block.lang} text beside its preview. The preview redraws as the text changes. Save still writes the whole document.
+        </span>
+      </div>
+      <div className={cn("grid min-h-0 flex-1 grid-cols-2", inset && "min-h-[50vh]")}>
+        <textarea
+          value={block.text}
+          readOnly={readOnly}
+          aria-label="Diagram source"
+          data-testid="diagram-source"
+          spellCheck={false}
+          onChange={readOnly ? undefined : (e) => onText(e.target.value)}
+          className={cn(
+            "min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none",
+            readOnly && "cursor-default text-muted",
+          )}
+        />
+        <div className="min-h-0 overflow-y-auto p-5" data-testid="diagram-preview" aria-label="Diagram preview">
+          <DiagramPreview lang={block.lang} text={block.text} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Opens one diagram fence from a document editor. While none is open, `children` is the
+ *  editor the caller already had. An edit replaces that fence's text and nothing else;
+ *  the caller saves the body the way it already does. */
+export function DiagramTextSlot({
+  body,
+  onBody,
+  readOnly,
+  inset,
+  children,
+}: {
+  body: string;
+  onBody: (body: string) => void;
+  readOnly?: boolean;
+  /** Set when the slot sits inside a padded, scrolling document rather than the PRD split. */
+  inset?: boolean;
+  children: React.ReactNode;
+}) {
+  const blocks = diagramBlocks(body);
+  const [openIndex, setOpenIndex] = React.useState<number | null>(null);
+  const open = openIndex != null ? blocks[openIndex] : undefined;
+
+  React.useEffect(() => {
+    if (openIndex != null && !diagramBlocks(body)[openIndex]) setOpenIndex(null);
+  }, [body, openIndex]);
+
+  return (
+    <div className={cn("flex min-h-0 flex-1 flex-col", inset && "min-h-[60vh]")}>
+      {blocks.length > 0 && (
+        <div
+          data-testid="diagram-open-bar"
+          className={cn(
+            "flex flex-none flex-wrap items-center gap-2",
+            inset ? "mb-2" : "border-b border-line px-5 py-2",
+          )}
+        >
+          <span className="font-mono text-[10px] uppercase tracking-wide text-faint">Diagrams</span>
+          {blocks.map((b) => (
+            <button
+              key={b.index}
+              type="button"
+              data-testid="open-diagram"
+              data-diagram-index={b.index}
+              data-diagram-lang={b.lang}
+              onClick={() => setOpenIndex(b.index)}
+              className={cn(
+                "rounded-lg border px-2.5 py-1 text-[11.5px]",
+                openIndex === b.index
+                  ? "border-accent/30 bg-accent/10 text-accent"
+                  : "border-line-2 bg-surface-2 text-fg-2 hover:border-control-hover",
+              )}
+            >
+              {openLabel(b, blocks)}
+            </button>
+          ))}
+        </div>
+      )}
+      {open ? (
+        <DiagramTextEditor
+          block={open}
+          readOnly={readOnly}
+          inset={inset}
+          onText={(text) => onBody(replaceDiagramText(body, open.index, text))}
+          onClose={() => setOpenIndex(null)}
+        />
+      ) : (
+        children
+      )}
+    </div>
+  );
+}

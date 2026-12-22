@@ -32,6 +32,7 @@ import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
 import { DesignSetSummary, HashChip, LinkedItemsList, ReaderHeader, errText } from "./SpecReaderView";
+import { DiagramTextSlot } from "./DiagramTextEditor";
 import { RenumberNotice } from "./RenumberNotice";
 
 const AI_COMMANDS = [
@@ -234,7 +235,8 @@ export function PrdEditorView() {
 
       <NoModelBanner className="mx-5 mt-2 flex-none" />
 
-      {/* Body: editor | right pane */}
+      {/* Body: editor | right pane. A diagram fence can open as its own text beside a preview. */}
+      <DiagramTextSlot body={body} onBody={setBody} readOnly={closed}>
       <div className="grid min-h-0 flex-1 grid-cols-2">
         <textarea
           value={body}
@@ -288,6 +290,7 @@ export function PrdEditorView() {
           )}
         </div>
       </div>
+      </DiagramTextSlot>
     </div>
   );
 }
@@ -355,6 +358,7 @@ function NewPrdReader({ projectId }: { projectId: string }) {
         <span data-testid="draft-line">A draft is not the spec. Default search does not return it.</span>
       </div>
       {err && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{err}</p>}
+      <DiagramTextSlot body={body} onBody={setBody}>
       <div className="grid min-h-0 flex-1 grid-cols-2">
         <textarea
           value={body}
@@ -366,6 +370,7 @@ function NewPrdReader({ projectId }: { projectId: string }) {
           <Markdown source={body} />
         </div>
       </div>
+      </DiagramTextSlot>
     </div>
   );
 }
