@@ -7633,7 +7633,8 @@ _VIEW_PHRASE = re.compile(
 _UI_HOMES = ("features", "pages", "views", "screens")
 
 
-def _view_homes(nodes, text: str, gone=frozenset()) -> list[tuple[str, str, bool]]:
+def _view_homes(nodes, text: str, gone=frozenset(),
+               prd_body: str = "") -> list[tuple[str, str, bool]]:
     """`(path, evidence, create)` for the UI a section that describes a view needs (GRPH-1980).
 
     P104's S5 opens "An org-level view lists every pending link request and every open
@@ -7649,6 +7650,12 @@ def _view_homes(nodes, text: str, gone=frozenset()) -> list[tuple[str, str, bool
     `project/ProjectView.tsx`. And a create is never proposed at a path the repository no
     longer has (`gone`) — that would re-propose the deleted file (GRPH-2012); the section
     then reports no touchpoint rather than a path nobody can edit.
+
+    GRPH-2725. "The keys page shows …" still fabricated `features/keys/KeysView.tsx` when
+    the panel's path words were not on a live node. The same PRD names that panel in
+    another section (`web/src/features/settings/ApiKeysPanel.tsx`), and a node whose name
+    or summary is that noun ("API keys panel") is the page even when its path does not
+    spell the noun. Either one is the existing file, not a create.
     """
     clean = _FENCED_BLOCK.sub(" ", text or "")
     match = _VIEW_PHRASE.search(clean)
@@ -7690,6 +7697,15 @@ def _view_homes(nodes, text: str, gone=frozenset()) -> list[tuple[str, str, bool
     if existing:
         return [(existing, f"{why}; `{existing}` is the existing view the section describes",
                  False)]
+    # GRPH-2725. The path-word match above is silent when the panel is not a live node.
+    # The PRD already named it, or the graph's name for a screen is this noun.
+    named = _prd_named_view(prd_body, words, gone)
+    if named:
+        return [(named, f"{why}; `{named}` is the existing view another section of this "
+                        "PRD names", False)]
+    by_noun = _graph_view_for_noun(nodes, home, words)
+    if by_noun:
+        return [(by_noun, f"{why}; the code graph names `{by_noun}` for that noun", False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
     if path in gone:
@@ -7722,6 +7738,83 @@ def _existing_view_file(nodes, home: str, words: list[str]) -> str:
             continue
         screen = bool(re.search(r"(?:View|Page|Home|Screen|Dashboard)$", _node_stem(path)))
         rank = (not screen, len(path), path)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, path
+    return best
+
+
+def _screenish(path: str) -> bool:
+    """Whether `path` is the screen itself, including a panel the page already is."""
+    return bool(re.search(
+        r"(?:View|Page|Home|Screen|Dashboard|Panel)$", _node_stem(path)))
+
+
+def _view_word_set(words: list[str]) -> set[str]:
+    return {_name_word(w) for w in words if w}
+
+
+def _prd_named_view(prd_body: str, words: list[str], gone) -> str:
+    """A web file the PRD backticks whose name carries the view's words (GRPH-2725).
+
+    "The keys page shows …" is `ApiKeysPanel.tsx` when another section writes that
+    path, even if the code graph has no live node for it. A path the graph says is
+    gone stays out: naming a deleted file is not an existing page.
+    """
+    want = _view_word_set(words)
+    if not want or not prd_body:
+        return ""
+    best = ""
+    best_rank: tuple | None = None
+    body = _FENCED_BLOCK.sub(" ", prd_body)
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = span.group(1).strip().strip(".,)")
+        if (not token or "/" not in token or token in gone or not _is_web_touchpoint(token)
+                or _TESTISH_PATH.search(token)):
+            continue
+        have = {_name_word(w) for w in _view_path_words(token)}
+        if not want <= have:
+            continue
+        rank = (not _screenish(token), len(token), token)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, token
+    return best
+
+
+def _graph_view_for_noun(nodes, home: str, words: list[str]) -> str:
+    """A live screen under `home` whose name or summary is the view's noun (GRPH-2725).
+
+    Path words already cover `ApiKeysPanel.tsx` for "keys". This is the file the graph
+    calls "API keys panel", or whose summary says "the keys page", when the path itself
+    does not spell the noun. A summary that merely mentions the word, with no page or
+    panel beside it, is not that screen.
+    """
+    want = _view_word_set(words)
+    if not want:
+        return ""
+    best = ""
+    best_rank: tuple | None = None
+    ui = re.compile(r"\b(?:view|page|screen|dashboard|panel)\b", re.IGNORECASE)
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or not path.startswith(f"{home}/") or not _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path) or "::" in (getattr(n, "path", "") or "")):
+            continue
+        name = getattr(n, "name", "") or ""
+        summary = getattr(n, "summary", "") or ""
+        name_words = {_name_word(w) for w in re.findall(r"[a-z0-9]+", name.lower())}
+        name_hit = bool(want <= name_words and (ui.search(name) or _screenish(path)))
+        summary_hit = False
+        if not name_hit:
+            for word in words:
+                if re.search(
+                        rf"\b{re.escape(word)}\b.{{0,40}}\b(?:view|page|screen|dashboard|panel)\b"
+                        rf"|\b(?:view|page|screen|dashboard|panel)\b.{{0,40}}\b{re.escape(word)}\b",
+                        summary, re.IGNORECASE):
+                    summary_hit = True
+                    break
+        if not name_hit and not summary_hit:
+            continue
+        rank = (0 if name_hit else 1, not _screenish(path), len(path), path)
         if best_rank is None or rank < best_rank:
             best_rank, best = rank, path
     return best
@@ -9056,7 +9149,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     cited_surfaces = cited_open_surfaces(
         db, f"{getattr(prd, 'body', '') or ''}\n{raw}")
     view_paths: set[str] = set()
-    for path, evidence, create in _view_homes(nodes, raw, gone):
+    for path, evidence, create in _view_homes(
+            nodes, raw, gone, getattr(prd, "body", "") or ""):
         if create and _cited_view_create(path, cited_surfaces):
             continue
         view_paths.add(path)
@@ -10918,6 +11012,70 @@ def _file_walk_item(db: Session, prd: Prd, walks: list[str], build_ids: list[str
     return item.key
 
 
+_COMMAND_TOUCH = re.compile(r"names the command `([^`]+)`")
+#: A backticked token that is one program, not a path and not the command itself.
+_OTHER_PACKAGE = re.compile(r"^[A-Za-z][\w-]*$")
+
+
+def _one_command_touchpoint(evidence: list[dict]) -> str:
+    """The single command every touchpoint came from, or "" when any came from elsewhere.
+
+    GRPH-2725. "Idle expiry and renewal" placed only `cli/src/gban/cli.py`, and the
+    evidence was the command `gban login`. A second path, or two commands, is not that.
+    """
+    if not evidence:
+        return ""
+    commands: set[str] = set()
+    for entry in evidence:
+        match = _COMMAND_TOUCH.search(entry.get("evidence") or "")
+        if not match:
+            return ""
+        commands.add(" ".join(match.group(1).split()).lower())
+    if len(commands) != 1:
+        return ""
+    return next(iter(commands))
+
+
+def _names_past_the_command(text: str, command: str) -> str:
+    """What the section names besides `command`: another package, the box, or "".
+
+    `gban login` already accounts for `gban`. A backticked `gbfleet`, or the word
+    "box" (a box setting, the box records), is work that one command file does not
+    cover. Empty means the command file is the whole section.
+    """
+    program = command.split()[0].lower() if command else ""
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    others: list[str] = []
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = " ".join(span.group(1).split())
+        if (not token or " " in token or "/" in token or "." in token
+                or not _OTHER_PACKAGE.match(token) or len(token) < 3):
+            continue
+        if token.lower() == program or token.lower() in others:
+            continue
+        others.append(token)
+    box = re.search(r"\bbox\b", body, re.IGNORECASE) is not None
+    bits: list[str] = []
+    if others:
+        bits.append("names " + ", ".join(f"`{name}`" for name in others))
+    if box:
+        bits.append("names the box")
+    return " and ".join(bits)
+
+
+def _thin_reason(text: str, evidence: list[dict]) -> str:
+    """Why a command-only proposal is thin, or "" when it is not (GRPH-2725)."""
+    command = _one_command_touchpoint(evidence)
+    if not command:
+        return ""
+    extra = _names_past_the_command(text, command)
+    if not extra:
+        return ""
+    paths = ", ".join(entry.get("path") or "" for entry in evidence)
+    return (f"only touchpoint {paths} came from the command `{command}`; "
+            f"the section also {extra}")
+
+
 def _timed_decompose(fn):
     """`decompose`, timed per phase and logged (GRPH-2377).
 
@@ -11050,6 +11208,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     clock = _lap("clauses", clock)
     no_acceptance: list[str] = []
     no_touchpoints: list[str] = []
+    # GRPH-2725. A command-only proposal that also names another package or the box.
+    # Empty means each proposal was read and none was thin — not "nobody looked".
+    thin: list[dict] = []
     ui_items: list[dict] = []
     ui_skipped: list[dict] = []
     # Sections that can carry an edge: the ones becoming items, plus every other
@@ -11561,6 +11722,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 f"{blocker}\noversized section refused: {split_refused}"
             ).strip()
         offered_split = bool(sub_items)
+        # GRPH-2725. Judged on the touchpoints about to be filed, after overrides and
+        # the UI split, so a caller list or a second path is not reported as one command.
+        thin_why = _thin_reason(f"{p['section']}\n{body}", tp_evidence)
+        if thin_why:
+            thin.append({"section": p["section"], "why": thin_why})
         # Named pages (inline or the set's external artifact) mean the prototype
         # already exists (GRPH-1692). The section is then specifiable against that
         # reference, so it is low even when the heading is a UI term. The UI item
@@ -11578,6 +11744,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
+            # "" means this proposal was read and is not a command-only thin one.
+            "thin": thin_why,
             # GRPH-2105. What the section names that the graph placed nowhere, so the
             # planner can pass `touchpoints`. A section with touchpoints lists only the
             # function, class and field names nothing placed (GRPH-2514).
@@ -11885,7 +12053,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "no_acceptance": no_acceptance, "unowned_creates": unowned_creates,
             # GRPH-2433: clause-less sections carried as framing rather than filed.
             "framing_carried": carried,
-            "no_touchpoints": no_touchpoints, "ui_items": ui_items,
+            "no_touchpoints": no_touchpoints,
+            # GRPH-2725. Sections whose only touchpoint is one command while the text
+            # also names another package or the box. Empty means none were thin.
+            "thin": thin,
+            "ui_items": ui_items,
             "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
             "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
