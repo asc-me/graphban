@@ -177,8 +177,6 @@ class DrainView:
         --merge` run does. Lines are unaffected: the watcher records PRDs, and a line a person
         added keeps the merge choice the run was started with."""
         prds = self.keys("prd")
-        if merge_prds is not None:
-            prds = prds & set(merge_prds)
         return prds, self.keys("line")
 
     def sentence(self) -> str:
