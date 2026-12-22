@@ -3114,14 +3114,29 @@ def withdraw_filed_item(db: Session, item: Item) -> bool:
     return True
 
 
+def _clear_reach_refused_notice(db: Session, item: Item) -> None:
+    """GRPH-2727. An item that is no longer reach-refused releases its PRD's `reach_refused`
+    drain notice, so the watcher may start that PRD's drain again. Called when the item's
+    acknowledgement is recorded or its description edited. If another item of the PRD is still
+    reach-refused, the next drain run re-posts the notice; clearing here only costs that run.
+    No PRD, no notice: nothing to do.
+    """
+    if not item.prd_id:
+        return
+    from app.services import alerts as alerts_svc
+
+    alerts_svc.clear_reach_refused_notice(db, item.prd_id)
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
-    credential (`fleet.caller_identity`). It is read in exactly one place: an item entering
-    `review` with no author gets it as `built_by`. See the stamp below for why.
+    credential (`fleet.caller_identity`). It is read where an item entering `review` with no
+    author gets it as `built_by` (see the stamp below), and as the author of a reach
+    acknowledgement recorded with `ack_reach` (GRPH-2727).
     """
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
@@ -3379,12 +3394,19 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if fields.get("repo") is not None:
         # GRPH-2690. Blank clears it: the item builds in its project's first repository again.
         item.repo = normalize_item_repo(fields["repo"])
+    prev_description = item.description
     for key in ("title", "description", "status", "tags", "effort", "blocker", "pr", "date",
                 "head_commit",
                 "github_url", "assignee", "prd_id", "prd_section", "fidelity", "kind",
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
+    if item.description != prev_description and item.reach_ack is not None:
+        # GRPH-2727. The acknowledgement was a judgement on the text as it stood. Changed text
+        # is judged again: the next delegation re-reads the prose, so a stale "this is repo
+        # work" cannot ride an edit that made it something else.
+        item.reach_ack = None
+        _clear_reach_refused_notice(db, item)
     if "tags" in fields and fields["tags"] is not None:
         # Removing the mark clears the progress. Adding it starts at `marked`
         # and does not knock a later state back to marked when the tag is re-saved.
@@ -3549,6 +3571,17 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             # A later version is a new hash and flags again. Nothing is closed.
             from app.services import project_links as project_links_svc
             project_links_svc.acknowledge_contracts(db, item)
+    if fields.get("ack_reach") is not None:
+        # GRPH-2727. A planner's recorded judgement that this item's prose reads like
+        # deployment work but the work is confined to the worktree. Attributed and kept on
+        # the item, so every later delegation honours it without re-asking — the drain need
+        # not type `acknowledge_reach` each cycle. The role gate (planner only) lives at the
+        # MCP boundary, as `resolution`'s does; the service stays principal-free.
+        reason = str(fields["ack_reach"]).strip()
+        if reason:
+            item.reach_ack = {"by": submitted_by or "", "reason": reason,
+                              "at": utcnow().isoformat()}
+            _clear_reach_refused_notice(db, item)
     if item.status != prev_status:
         # GRPH-2427: the link checks again whenever either end moves.
         flag_dependency_deadlocks(db, item)
@@ -3603,6 +3636,13 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # post about clears once that PRD has no open build item.
         from app.services.alerts import clear_settled_stall
         clear_settled_stall(db, prev_prd_id)
+        # GRPH-2727. The reach_refused notice said "only reach-refused work remains", and
+        # the watcher starts no drain while it stands. An item leaving the open build set
+        # can make that false with no drain left to re-post it, so clear it here; the next
+        # run re-establishes the truth (and re-posts if another item is still refused).
+        from app.services import alerts as alerts_svc
+        if alerts_svc.clear_reach_refused_notice(db, prev_prd_id):
+            db.commit()
 
     if item.status == "done" and prev_status != "done":
         from app.services.waits import (
@@ -4058,6 +4098,10 @@ def item_dict(item: Item) -> dict:
         # `"reach": "repo"` on every row would spend the manifest's remaining headroom saying
         # "ordinary" a thousand times.
         out["reach"] = item.reach
+    if item.reach_ack:
+        # GRPH-2727. The planner's recorded reach acknowledgement, `{by, reason, at}`. Present
+        # only when set, like `reach`: an unacknowledged item says nothing. Reply-only.
+        out["reach_ack"] = dict(item.reach_ack)
     if item.repo:
         # GRPH-2690. Present only when set, like `reach`: NULL builds in the project's
         # first repository, and saying so on every row would spend the manifest headroom.

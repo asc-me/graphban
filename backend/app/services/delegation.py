@@ -1268,12 +1268,13 @@ def _open_rows(db: Session, item: Item) -> list[Delegation]:
     return [r for r in rows if _unlinked(r)]
 
 
-def _refuse_by_reach(item: Item, acknowledged: bool) -> None:
+def _refuse_by_reach(item: Item, acknowledged: bool) -> str | None:
     """Two refusals, and they are not the same kind of thing (GRPH-832).
 
     **A `deploy` item is refused outright, and no argument gets past it.** That is a
     DECLARATION a signed-in person made — the field is unreachable from any agent credential —
-    so overriding it here would be this code second-guessing the one input it can trust.
+    so overriding it here would be this code second-guessing the one input it can trust. An
+    item-level reach acknowledgement does not override it either: the deploy check comes first.
 
     **Prose that reads like deployment asks, once.** That is a heuristic, and a heuristic must
     never be a boundary: it fires on descriptions of past incidents as readily as on
@@ -1285,6 +1286,11 @@ def _refuse_by_reach(item: Item, acknowledged: bool) -> None:
     A planner that is an agent CAN acknowledge its way through. What it cannot do is act
     without an acknowledgement existing, attributed, and readable afterwards. That is the
     honest extent of it.
+
+    Returns the author of the item-level acknowledgement (GRPH-2727) when that is what let
+    this delegation through, else None. The acknowledgement lives on the item, so a drain
+    that never types `acknowledge_reach` still passes on a planner's recorded judgement — and
+    the delegation records WHOSE judgement it used.
     """
     from app.services import reach as reach_svc
 
@@ -1297,13 +1303,18 @@ def _refuse_by_reach(item: Item, acknowledged: bool) -> None:
             hint="a person set this field and only a person can clear it; if the item is "
                  "really repository work, change its reach in the UI")
     if acknowledged:
-        return
+        return None
+    ack = item.reach_ack if isinstance(item.reach_ack, dict) else None
+    if ack and str(ack.get("by") or "").strip():
+        return str(ack["by"])
     found = reach_svc.signals(item.description)
     if found:
         raise Refused(409, reach_svc.refusal(item.key, found),
                       rule_id="reach.acknowledge_signals",
-                      hint="pass acknowledge_reach=true, or set the item's reach "
-                           "to deploy in the UI")
+                      hint="record an acknowledgement on the item (update_item ack_reach), "
+                           "pass acknowledge_reach=true, or set the item's reach to deploy "
+                           "in the UI")
+    return None
 
 
 def refuse_bound_collision(db: Session, *, agent: Agent, item: Item) -> None:
@@ -1429,7 +1440,7 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             f"{item.key} is blocked"
             + (f": {item.blocker}" if item.blocker else " (status blocked)"),
             hint="clear the blocker before delegating")
-    _refuse_by_reach(item, acknowledge_reach)
+    reach_ack_by = _refuse_by_reach(item, acknowledge_reach)
     batch_seat = _batch_seat(db, agent=agent, item=item, batch_of=batch_of, seat=seat,
                              bound_only=bound_only) if batch_of else None
     if bound_only and not seat:
@@ -1501,6 +1512,9 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
         # Recorded, not merely checked (GRPH-832): an acknowledgement nobody can look up
         # afterwards is a dialog box. This one has an author and a timestamp already.
         reach_acknowledged=bool(acknowledge_reach),
+        # GRPH-2727: whose item-level acknowledgement let this through, when that — not the
+        # delegator's own argument — is what `_refuse_by_reach` honoured.
+        reach_ack_by=reach_ack_by,
         capabilities_at_delegate=capabilities_of(item),
         tier_basis=tier_basis, tier_head=tier_head,
     )

@@ -28,7 +28,10 @@ from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, Item, Run
 NOT_RECORDED = "not recorded"
 #: What a run reads as when every seat agent has left presence and no exit alert closed it.
 ENDED_NO_EXIT = "ended, no exit recorded"
-CLOSING_OUTCOMES = ("drained", "stalled")
+#: `reach_refused` (GRPH-2727): the drain's only remaining work is reach-refused items. It
+#: closes the run like a stall does — the run ended and said why — but the watcher reads it
+#: as finished for the PRD, so the next queued PRD may start.
+CLOSING_OUTCOMES = ("drained", "stalled", "reach_refused")
 
 
 #: gbfleet's `--wave` default. A run tagged with it is named by its scope, never `wave`: every

@@ -116,7 +116,7 @@ REASON_NO_OPEN = "no-open-items"
 #: (GRPH-1645). ``merge-pending`` is an exit 0 while a signed-off pull request is
 #: still open (GRPH-1818).
 _NOT_BETWEEN_RUNS = (
-    "", "unready", "stalled", "stuck", "waiting", "merge-pending",
+    "", "unready", "stalled", "stuck", "waiting", "merge-pending", "reach-refused",
     REASON_PRD_CLOSED, REASON_NO_OPEN,
 )
 
@@ -183,6 +183,9 @@ def last_run(name: str) -> tuple[str, int, str]:
         stall = _stall_phrase(doc.get("refused"))
     elif doc["reason"] == "stuck":
         # GRPH-1962: the unfinished PRD items and why, the same clause shape.
+        stall = _stall_phrase(doc.get("stuck"))
+    elif doc["reason"] == "reach-refused":
+        # GRPH-2727: the reach-refused items and why, the same clause shape.
         stall = _stall_phrase(doc.get("stuck"))
     elif doc["reason"] == "waiting":
         # GRPH-2579. The detail names the other project's item. A list of
@@ -1881,7 +1884,7 @@ def _load_schtasks(plan: Plan) -> str:
 #: request is still open (GRPH-1818): reading it as idle is how that PR was left behind.
 #: ``prd-closed`` and ``no-open-items`` are the same exclusion (GRPH-1645).
 _NOT_A_DRAINED_EXIT = frozenset(_NOT_BETWEEN_RUNS)
-_UNSETTLED_EXIT = frozenset({"", "unready", "merge-pending"})
+_UNSETTLED_EXIT = frozenset({"", "unready", "merge-pending", "reach-refused"})
 
 
 @dataclass(frozen=True)
@@ -2035,6 +2038,13 @@ class Status:
             # project's item, and the phrase names that item.
             phrase = self.stall or "waiting on a linked project's item"
             return f"{self.name}: waiting: {phrase} ({where}, {self.unit_path})"
+        if self.run_reason == "reach-refused":
+            # GRPH-2727. Not idle between runs: only reach-refused items remain, and a
+            # planner's ack_reach or a person clears them — a restart re-reads the same
+            # prose and gets the same refusal.
+            phrase = self.stall or "only reach-refused items remain"
+            return (f"{self.name}: reach-refused: {phrase}; a planner's ack_reach or a "
+                    f"person clears it ({where}, {self.unit_path})")
         if self.run_reason == REASON_PRD_CLOSED:
             return (f"{self.name}: PRD closed; not restarting "
                     f"({where}, {self.unit_path})")
