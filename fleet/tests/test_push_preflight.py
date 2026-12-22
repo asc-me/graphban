@@ -44,8 +44,19 @@ def _origin(repo: Path, tmp_path: Path, *, denied: bool) -> Path:
     _git(repo, "fetch", "-q", "origin")
     if denied:
         script = tmp_path / "denied-receive-pack.sh"
-        script.write_text(f"#!/bin/sh\necho '{DENIED}' >&2\nexit 128\n", encoding="utf-8")
+        # LF, not the platform default. Path.write_text turns `\n` into `\r\n` on
+        # Windows, and that `\r` stays on the shebang. Git never runs the script
+        # (`/bin/sh^M: bad interpreter`, or `exit 128\r` once its own parser has
+        # stripped the shebang) and reports only "Could not read from remote
+        # repository", which classify_push calls no_credential — the three Windows
+        # failures.
+        script.write_text(
+            f"#!/bin/sh\necho '{DENIED}' >&2\nexit 128\n",
+            encoding="utf-8", newline="\n",
+        )
         script.chmod(0o755)
+        if b"\r" in script.read_bytes():
+            raise AssertionError("denied receive-pack must be LF so git runs it")
         _git(repo, "config", "remote.origin.receivepack", str(script))
     return bare
 
