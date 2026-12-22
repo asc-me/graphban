@@ -5343,7 +5343,8 @@ class Merger:
     #: GRPH-2395. A `--drain` run's scopes, `(PRD keys, line keys)`, set by `until` from the
     #: drain record at the start of every cycle. None on every other run. With it, only an
     #: item of one of those scopes is a candidate — a drain does not land another PRD's PRs —
-    #: and an empty record merges nothing rather than everything.
+    #: and an empty record merges nothing rather than everything. A candidate already in
+    #: `watching` is dropped when its scope leaves this set (GRPH-2729); a hold is not.
     scopes: "tuple[set[str], set[str]] | None" = None
     #: The planner this wave registered. `bounce` on a fleet credential refuses an
     #: unidentified caller, which is what left a conflicted `done` item unbounced.
@@ -5351,6 +5352,9 @@ class Merger:
     #: Candidates: item id -> the branch it was last seen on (a selector hint; the item's
     #: own PR and receipts are preferred once it is read).
     watching: dict[str, str] = field(default_factory=dict)
+    #: GRPH-2729. Ids `note_hold` named. They stay candidates when `scopes` shrinks; an
+    #: ordinary candidate whose PRD left the merge set does not.
+    holds: set[str] = field(default_factory=set)
     #: When each candidate was last asked, for `MERGE_RECHECK_S`.
     asked_at: dict[str, float] = field(default_factory=dict)
     #: The last reason reported per item, so a wave's log says a thing once, not per tick.
@@ -5404,6 +5408,7 @@ class Merger:
         for row in absent:
             item_id = str(row.get("id") or "")
             if item_id:
+                self.holds.add(item_id)
                 self.watching.setdefault(item_id, "")
 
     def tick(self, wave: Wave, *, now: Callable[[], float] = time.monotonic) -> bool:
@@ -5749,6 +5754,32 @@ class Merger:
                 continue
             self._seen.add(item_id)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
+        self._drop_outside_merge_set(
+            {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)})
+
+    def _drop_outside_merge_set(self, rows: dict[str, dict]) -> None:
+        """Stop landing an item whose scope left this cycle's merge set (GRPH-2729).
+
+        `tick` asks everything in `watching`, and a candidate stays there until the
+        attempt is final. `scopes` is replaced every cycle from a live `watcher_merge`
+        read, so without this an owner who turns the opt-in off is still merged.
+        A hold stays: `note_hold` named it, and that merge is what clears a dependency.
+        A row this read did not return is left — unread is not a withdrawal.
+        """
+        if self.scopes is None:
+            return
+        prds, lines = self.scopes
+        for item_id in list(self.watching):
+            if item_id in self.holds:
+                continue
+            row = rows.get(item_id)
+            if not isinstance(row, dict):
+                continue
+            if (str(row.get("prd_id") or "") in prds
+                    or str(row.get("line_id") or "") in lines):
+                continue
+            self.watching.pop(item_id, None)
+            self._seen.discard(item_id)
 
     def _recorded_skip(self, item_id: str, item: dict,
                        selector: str = "") -> "propose_mod.Merged":

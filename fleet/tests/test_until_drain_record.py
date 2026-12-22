@@ -733,6 +733,64 @@ def test_an_empty_record_merges_nothing_rather_than_everything(monkeypatch):
     assert asked == []
 
 
+def test_a_prd_that_joins_the_merge_set_is_landed_on_the_next_tick(monkeypatch):
+    """P2 opts in after the first tick. That tick lands G-2. G-1 never opted in.
+
+    Sabotage: drop the scopes check in `_discover_candidates`. G-1 is landed on
+    the first tick.
+    """
+    asked = _merge_lookups(monkeypatch)
+    ledger = _Ledger({"G-1": _done("G-1", prd_id=P1), "G-2": _done("G-2", prd_id=P2)})
+    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True)
+    merger.scopes = (set(), set())
+    merger.tick(Wave(), now=lambda: 0.0)
+    assert asked == []
+    merger.scopes = ({P2}, set())
+    merger.tick(Wave(), now=lambda: 1000.0)
+    assert asked == ["G-2"]
+
+
+def test_a_candidate_already_watched_is_not_landed_after_merge_is_turned_off(monkeypatch):
+    """G-1 is landed while P1 is opted in. The owner turns watcher_merge off. The next
+    tick does not land it, and turning the opt-in back on lands it again.
+
+    Sabotage: skip `_drop_outside_merge_set`. The second tick asks for G-1 again.
+    """
+    asked = _merge_lookups(monkeypatch)
+    ledger = _Ledger({"G-1": _done("G-1", prd_id=P1), "G-2": _done("G-2", prd_id=P2)})
+    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True)
+    merger.scopes = ({P1}, set())
+    merger.tick(Wave(), now=lambda: 0.0)
+    assert asked == ["G-1"]
+    assert "G-1" in merger.watching
+    merger.scopes = (set(), set())
+    merger.tick(Wave(), now=lambda: 1000.0)
+    assert asked == ["G-1"]
+    assert "G-1" not in merger.watching
+    merger.scopes = ({P1}, set())
+    merger.tick(Wave(), now=lambda: 2000.0)
+    assert asked == ["G-1", "G-1"]
+
+
+def test_a_hold_outside_the_merge_set_is_still_landed(monkeypatch):
+    """A dependency named by note_hold is the merge that clears a hold. It is landed
+    even when its PRD is not in the merge set, including on the tick after the set shrinks.
+
+    Sabotage: drop holds along with every other out-of-scope candidate. G-2 is not asked.
+    """
+    asked = _merge_lookups(monkeypatch)
+    ledger = _Ledger({"G-1": _done("G-1", prd_id=P1), "G-2": _done("G-2", prd_id=P2)})
+    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True)
+    merger.scopes = ({P1}, set())
+    merger.note_hold([{"id": "G-2"}])
+    merger.tick(Wave(), now=lambda: 0.0)
+    assert sorted(asked) == ["G-1", "G-2"]
+    merger.scopes = (set(), set())
+    merger.tick(Wave(), now=lambda: 1000.0)
+    assert asked.count("G-2") == 2
+    assert asked.count("G-1") == 1
+
+
 # ---- per-PRD merge opt-in inside a shared drain (GRPH-2729) ------------------------------------
 
 def test_merge_scopes_narrows_the_prds_and_keeps_the_lines():
