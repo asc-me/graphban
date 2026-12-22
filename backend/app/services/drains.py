@@ -426,14 +426,35 @@ def update_settings(db: Session, *, project_id: str, ref: str, settings: dict,
     return payload(db, drain)
 
 
-def _resolve_scope(db: Session, ref: str) -> tuple[str, Prd | Line]:
+def _resolve_scope(db: Session, ref: str, project_ids=None) -> tuple[str, Prd | Line]:
+    """The PRD or line `ref` names.
+
+    `project_ids`, when given, disambiguates a stored id or a number inside the
+    caller's projects first (GRPH-2718: `db.get(Prd, "PRD-2")` is None once two
+    projects hold that id). A display key is then resolved globally, so a drain
+    can still hold a sibling project's PRD on the same repo (GRPH-2398). A stored
+    id that is unique across the box still names that sibling; an ambiguous one
+    is not a guess. A number with no project is not a stored id.
+    """
     ref = (ref or "").strip()
     if not ref:
         raise DrainRefused("scope is required: a PRD key or a line key")
-    prd_id = keys_svc.resolve_prd(db, ref)
-    prd = db.get(Prd, prd_id) if prd_id else None
-    if prd is not None:
-        return "prd", prd
+    ids = [p for p in (project_ids or []) if p]
+    if ids:
+        prd = keys_svc.prd_for_ref(db, ref, ids)
+        if prd is not None:
+            return "prd", prd
+    parsed = tagging.parse(ref)
+    if parsed and parsed[1] == "prd":
+        row = keys_svc.find(db, ref, "prd")
+        if row is not None:
+            return "prd", row
+    elif not ref.isdigit():
+        sid = keys_svc.resolve_prd_in(db, ref, None)
+        if sid:
+            row = db.get(Prd, sid)
+            if row is not None:
+                return "prd", row
     line_id = keys_svc.resolve_line(db, ref)
     line = db.get(Line, line_id) if line_id else None
     if line is not None:
@@ -513,7 +534,12 @@ def add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str
 def _add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str,
                   settings: dict | None, added_by: str | None,
                   allowed_project_ids: Iterable[str] | None) -> dict:
-    kind, target = _resolve_scope(db, scope_ref)
+    # The caller's projects first, so a console id shared with another project
+    # still names this drain's own PRD. A sibling display key misses that and
+    # is resolved globally inside `_resolve_scope`.
+    scope_projects = (
+        list(allowed_project_ids) if allowed_project_ids is not None else [project_id])
+    kind, target = _resolve_scope(db, scope_ref, scope_projects)
     if allowed_project_ids is not None and target.project_id not in set(allowed_project_ids):
         raise DrainNotFound(f"unknown scope {scope_ref!r}: not a PRD or line key")
     parsed = _scope_settings(settings)
@@ -642,7 +668,7 @@ def _lease_drain_for_scope(db: Session, scope_ref: str,
         raise DrainRefused("name the drain, or the scope the merger runs on")
     unknown = DrainNotFound(f"unknown scope {ref!r}: not a PRD or line key")
     try:
-        kind, target = _resolve_scope(db, ref)
+        kind, target = _resolve_scope(db, ref, allowed)
     except DrainNotFound:
         raise unknown from None
     row = _scope_row(db, kind, target.id)

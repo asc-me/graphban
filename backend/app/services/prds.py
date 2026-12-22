@@ -78,21 +78,17 @@ def list_prds(db: Session, project_id: str | None = None) -> list[Prd]:
 
 
 def get_prd(db: Session, prd_id: str, *, project_ids=None) -> Prd | None:
-    # ``find`` returns the grammar's row. Re-getting by the stored id drops it when
-    # another project holds the same id (seeded ``PRD-1`` plus a console id).
-    row = keys.find(db, prd_id, "prd")
-    if row is None and project_ids:
-        # A console-allocated stored id (``PRD-2``) is unique per PROJECT, not per box
-        # (GRPH-2537), so the bare id can name two rows and ``find`` refuses the guess.
-        # The caller's own project scope is not a guess: within it, exactly one row is
-        # that row, and two still mean nobody can say which (GRPH-2674).
-        ids = list(project_ids)
-        if ids:
-            found = list(db.scalars(
-                select(Prd).where(Prd.id == prd_id, Prd.project_id.in_(ids)).limit(2)))
-            if len(found) == 1:
-                row = found[0]
-    return row
+    # A display key, a stored id, or a number, inside the caller's projects
+    # (GRPH-2718). ``find`` alone refuses a stored id two projects share, and a
+    # number is not a key. Two hits is still nobody can say which (GRPH-2674).
+    if project_ids:
+        row = keys.prd_for_ref(db, prd_id, list(project_ids))
+        if row is not None:
+            return row
+    # A display key outside that list is still returned: the caller 403s or
+    # admits it through a project link. Dropping it here would hide a PRD the
+    # key is allowed to read by link. ``find`` also keeps the unscoped path.
+    return keys.find(db, prd_id, "prd")
 
 
 def _prd_row(db: Session, prd_id: str, project_id: str | None = None) -> Prd | None:

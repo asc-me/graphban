@@ -3385,23 +3385,24 @@ def _seat_line_id(db: Session, project_id: str | None, asked: str | None) -> str
 def _scope_id(db: Session, project_id: str | None, asked: str | None) -> str | None:
     """Resolve a PRD scope the caller typed into the stored id the columns hold (GRPH-827).
 
-    An agent quotes KEYS — `SA-P11` — and `Item.prd_id` holds a frozen stored id. Those two
-    agree at issue time and diverge permanently the moment a project is retagged, which this
-    project has been (AL to GRPH). So a scope that reads correct would match nothing on a
-    retagged project, and "matches nothing" for a SEAT means a child that can claim no work at
-    all while its wave reports as scoped.
+    An agent quotes KEYS — `SA-P11`, or `GRPH-P2` when the console stored `PRD-2` — and
+    `Enrolment.prd_id` holds a frozen stored id. Those two agree at issue time and diverge
+    when a project is retagged or the console allocates the id (GRPH-2718). A scope that
+    reads correct and then fails `db.get(Prd, stored_id)` — because another project holds
+    the same stored id — means a child that can claim no work while its wave reports as
+    scoped.
 
-    An unknown PRD is refused rather than dropped. Dropping it is the failure this whole item
-    is about: a scope the operator set that quietly stops applying one layer down.
+    The scope has to belong to the item's project. Another project's display key is not
+    this project's stored id. An unknown PRD is refused rather than dropped: a scope the
+    operator set that quietly stops applying one layer down is the failure GRPH-827 names.
+
+    Sabotage (GRPH-2718): put `db.get(Prd, asked)` back in place of `resolve_prd_in` and
+    the display key, the stored id and the number all refuse.
     """
-    resolved = _prd_ref(db, project_id, asked)
-    if resolved is None:
+    if not asked:
         return None
-    if db.get(Prd, resolved) is None:
-        # Refused rather than stored as given, which is where this parts company with an
-        # item's `prd_id`. A dangling REFERENCE on an item is recoverable and reads as
-        # dangling; a dangling SCOPE reads as a correctly scoped wave whose children can
-        # claim nothing, and the operator finds out as an idle fleet.
+    resolved = keys.resolve_prd_in(db, asked, project_id)
+    if resolved is None:
         raise errors.Validation(
             f"unknown PRD scope: {asked!r}",
             hint="pass a PRD key from this project, or omit it for no scope")
