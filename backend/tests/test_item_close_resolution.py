@@ -200,7 +200,9 @@ def test_a_resolved_item_does_not_deliver_its_prd_section(db):
     report = prd_svc.completeness(db, prd)
     assert report["governed"], report
     sec = next(s for s in report["sections"] if s["section"] == "Judging")
-    assert sec["planned"] == 1 and sec["delivered"] == 0
+    # GRPH-2717: the closure is out of `planned` too — it is not work left to do. The section
+    # still reads undelivered (work was planned, nothing built), never delivered.
+    assert sec["planned"] == 0 and sec["delivered"] == 0
     assert sec["state"] != "delivered"
     assert "Judging" in report["undelivered"]
 

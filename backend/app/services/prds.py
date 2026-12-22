@@ -2627,12 +2627,20 @@ def completeness(db: Session, prd: Prd) -> dict:
         aliases = [title] + ([renames[title]] if title in renames else [])
         its = [it for a in aliases for it in by_section.get(a, [])]
         claimed.update(aliases)
-        # `delivered`, not `status == "done"`: a duplicate or superseded item is done but
-        # carries no work, so it must not make a section look delivered (GRPH-1671).
-        delivered = sum(1 for it in its if it.delivered)
+        # A closure that built nothing (duplicate/superseded/moved) is not planned work left
+        # to do: it is out of BOTH counts, so a section whose standing items are all delivered
+        # reads `delivered` rather than `partial` forever (GRPH-2717). A framing close IS
+        # delivery — its dependencies built the section (GRPH-2433) — so `_is_resolved` keeps
+        # it in. `delivered`, not `status == "done"` (GRPH-1671).
+        standing = [it for it in its if not _is_resolved(it)]
+        delivered = sum(1 for it in standing if it.delivered)
         if not its:
             state = _ABSENT
-        elif delivered == len(its):
+        elif not standing:
+            # Every item here was closed without building anything. Work WAS planned, so this
+            # is non-delivery, not absence — and it must not read delivered (GRPH-1671).
+            state = _UNDELIVERED
+        elif delivered == len(standing):
             state = _DELIVERED
         elif delivered:
             state = _PARTIAL
@@ -2643,9 +2651,13 @@ def completeness(db: Session, prd: Prd) -> dict:
             "renamed_to": renames.get(title),
             "framing": not is_implementable_section(title, _bodies.get(title, "")),
             "state": state,
-            "planned": len(its),
+            "planned": len(standing),
             "delivered": delivered,
-            "items": [{"id": it.key, "status": it.status} for it in its],
+            # Resolved items stay listed, marked with their resolution kind, so the history of
+            # what was superseded/duplicated remains visible even though it no longer counts
+            # toward the section's delivery (GRPH-2717).
+            "items": [{"id": it.key, "status": it.status,
+                       "resolution": (it.resolution or {}).get("kind")} for it in its],
         })
 
     demanded = [p for p in per if not p["framing"]]
