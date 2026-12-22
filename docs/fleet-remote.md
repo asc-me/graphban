@@ -201,9 +201,12 @@ gbfleet service install --name grph-prd --every 300 -- \
   starting work. The count of unknown-spend children is a log line in each pass, not a
   notice — it repeats every check, so it never fires the `--on-notify` hook. One silent child
   does not stop every PRD on the watcher. Pass `--strict-spend` (beside `--cap`, after `--`) to
-  opt into the hold: an unreported attempt then blocks new starts until a person runs
-  `gbfleet service clear-spend --name <unit> <attempt>`, which is the behaviour before
-  GRPH-2713. The measured cap blocks at `--cap` either way.
+  opt into the hold: every unreported attempt in the window then blocks new starts until a
+  person clears them. The notice names how many there are and lists every attempt id (the first
+  few, plus a count, when there are many). One call clears all of them:
+  `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
+  `gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the window
+  and clears nothing (GRPH-2737). The measured cap blocks at `--cap` either way.
 - **Each cycle keeps the record in step with every PRD that is `approved`, has `watcher_opt_in` set, and
   has tasks filed**, and starts one shared drain for them when none is already running.
   A newly eligible PRD is added to the record and seated by the running child without a restart;

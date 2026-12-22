@@ -85,7 +85,9 @@ def over(spend: dict[str, dict], budget: int | None) -> str:
 # counts once it exits. A finished child with no token report is spend UNKNOWN, not zero: by
 # default the watcher warns once per attempt, counts it as 0 toward the cap and keeps starting
 # work (GRPH-2713 — one silent child must not stop every PRD on the watcher). `--strict-spend`
-# opts into the old hold: an unreported attempt blocks the next start until a person clears it.
+# opts into the old hold: every unreported attempt in the window blocks the next start until a
+# person clears them. The notice names all of them; one `clear-spend` call clears all of them
+# (GRPH-2737 — naming only the first taught them one per cycle).
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -118,11 +120,26 @@ def cleared(directory: Path) -> set[str]:
         return set()
 
 
-def clear_unreported(directory: Path, attempt_id: str) -> None:
-    """A person's act: stop an unreported child blocking this watcher's starts (`--strict-spend`),
-    and silence its unknown-spend warning either way."""
+def clear_unreported(directory: Path, *attempt_ids: str) -> list[str]:
+    """A person's act: stop these unreported children blocking this watcher's starts
+    (`--strict-spend`), and silence their unknown-spend warnings either way.
+
+    Every id is written in one go. Clearing them one call at a time is how a window of N
+    looked like N new failures, a cycle apart (GRPH-2737). Blanks and duplicates are dropped.
+    An empty call writes nothing: clearing nobody must not rewrite the file, and must not
+    read as a cleared window. Returns the ids recorded this call, in the order given."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw in attempt_ids:
+        one = str(raw).strip()
+        if one and one not in seen:
+            seen.add(one)
+            ids.append(one)
+    if not ids:
+        return []
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / _CLEARED).write_text(json.dumps(sorted(cleared(directory) | {attempt_id})))
+    (directory / _CLEARED).write_text(json.dumps(sorted(cleared(directory) | seen)))
+    return ids
 
 
 def notified(directory: Path) -> set[str]:
@@ -138,6 +155,77 @@ def _record_notified(directory: Path, attempts: set[str]) -> None:
     (directory / _NOTIFIED).write_text(json.dumps(sorted(attempts)))
 
 
+#: How many attempt ids a strict-hold notice spells out. The rest are a count: the notice
+#: still says how many there are, and the condition key still names every id, so clearing one
+#: is a new notice rather than the same sentence with a different first row (GRPH-2737).
+_NOTICE_IDS = 8
+
+
+def _in_window(rows: list[dict], now: datetime) -> list[dict]:
+    return [r for r in rows if now - WINDOW < _when(r) <= now]
+
+
+def _unknown(row: dict, skip: set[str]) -> bool:
+    return row["id"] not in skip and _tokens(row) is None
+
+
+def unreported_attempts(rows: list[dict], *, now: datetime,
+                        skip: set[str] = frozenset()) -> list[dict]:
+    """Every attempt in the window with no token report and not cleared.
+
+    `[{"attempt", "item", "reported_at"}]`, oldest first. An empty list means the window was
+    read and none qualify. A row with no id, or a `reported_at` that is not a timestamp, raises:
+    dropping it would list a shorter window than the one the hold is enforcing, and a person
+    would clear what they were shown."""
+    found = []
+    for row in _in_window(rows, now):
+        if not isinstance(row, dict) or "id" not in row:
+            raise ValueError("an attempt row had no id")
+        if _unknown(row, skip):
+            found.append({"attempt": row["id"], "item": row.get("item_id"),
+                          "reported_at": row.get("reported_at")})
+    found.sort(key=lambda u: str(u["reported_at"] or ""))
+    return found
+
+
+def format_unreported(found: list[dict], *, name: str) -> str:
+    """The lines `clear-spend --list` prints. Zero is a count, not a blank: a blank reads as
+    a window nobody looked at."""
+    n = len(found)
+    if n == 0:
+        return "0 unreported attempts in the last 24 hours"
+    noun = "attempt" if n == 1 else "attempts"
+    lines = [f"{n} unreported {noun} in the last 24 hours:"]
+    for u in found:
+        lines.append(f"  {u['attempt']}  {u.get('item') or '-'}  {u.get('reported_at') or '-'}")
+    ids = " ".join(str(u["attempt"]) for u in found)
+    lines.append(f"clear them with: gbfleet service clear-spend --name {name} {ids}")
+    return "\n".join(lines)
+
+
+def _strict_hold(rows: list[dict]) -> tuple[str, str]:
+    """The block reason and its condition key for every unreported row in the window.
+
+    One row keeps the sentence the hold has always posted. Several name the count and each
+    id (the first `_NOTICE_IDS`, then how many are left). The key is every id, sorted, so the
+    same set posts once and a different set posts again."""
+    named = [{"attempt": r["id"], "item": r.get("item_id")} for r in rows]
+    key = "unreported:" + ",".join(sorted(u["attempt"] for u in named))
+    if len(named) == 1:
+        u = named[0]
+        who = u["item"] or u["attempt"]
+        text = (f"child {who} (attempt {u['attempt']}) finished with no token report, so "
+                "the spend cannot be known. Not starting new work until a person clears it")
+        return text, key
+    shown, rest = named[:_NOTICE_IDS], named[_NOTICE_IDS:]
+    listing = ", ".join(f"{u['item'] or u['attempt']} (attempt {u['attempt']})" for u in shown)
+    if rest:
+        listing += f", and {len(rest)} more"
+    text = (f"{len(named)} children finished with no token report, so the spend cannot be "
+            f"known: {listing}. Not starting new work until a person clears them")
+    return text, key
+
+
 def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozenset(),
            strict: bool = False) -> dict:
     """`{"blocked": reason|"", "key": str, "spent": int, "unknown": [rows]}` for the window.
@@ -147,20 +235,17 @@ def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozen
     a cleared one excluded): spend that cannot be known, never folded in as a measured zero.
 
     By default an unknown spend does not block — it counts as 0 toward the cap and the caller
-    warns (GRPH-2713). `strict` is the owner's opt-in (`--strict-spend`): the first unreported
-    attempt blocks the next start until a person clears it, as it always did before.
+    warns (GRPH-2713). `strict` is the owner's opt-in (`--strict-spend`): every unreported
+    attempt in the window blocks the next start until a person clears them. The reason names
+    how many and lists each id (GRPH-2737); it used to stop at the first row, so the rest
+    surfaced one per cycle.
     """
-    inside = [r for r in rows if now - WINDOW < _when(r) <= now]
-    unknown = [{"attempt": r["id"], "item": r.get("item_id")} for r in inside
-               if r["id"] not in skip and _tokens(r) is None]
-    if strict:
-        for row in inside:
-            if row["id"] not in skip and _tokens(row) is None:
-                return {"blocked": (f"child {row.get('item_id') or row['id']} "
-                                    f"(attempt {row['id']}) finished with no token report, so "
-                                    "the spend cannot be known. Not starting new work until a "
-                                    "person clears it"),
-                        "key": f"unreported:{row['id']}", "spent": 0, "unknown": unknown}
+    inside = _in_window(rows, now)
+    unknown_rows = [r for r in inside if _unknown(r, skip)]
+    unknown = [{"attempt": r["id"], "item": r.get("item_id")} for r in unknown_rows]
+    if strict and unknown_rows:
+        text, key = _strict_hold(unknown_rows)
+        return {"blocked": text, "key": key, "spent": 0, "unknown": unknown}
     counted = sorted((_when(r), _tokens(r) or 0) for r in inside)
     used = sum(t for _, t in counted)
     if used < cap:
@@ -257,8 +342,8 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
 
     An attempt that reported no tokens is spend unknown: by default it warns once per attempt
     and counts as 0 toward the cap, and work starts (GRPH-2713). `strict` (`--strict-spend`)
-    is the owner's opt-in to the old hold — the first unreported attempt blocks until a person
-    clears it, posted once per condition like the cap.
+    is the owner's opt-in to the old hold — every unreported attempt in the window blocks
+    until a person clears them, posted once per set like the cap (GRPH-2737).
     """
     def check() -> str:
         now = clock()

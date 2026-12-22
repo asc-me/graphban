@@ -407,6 +407,174 @@ def test_clear_spend_command_unblocks_the_named_watcher(tmp_path, monkeypatch, c
     assert "not an installed standing watcher" in capsys.readouterr().err
 
 
+def test_three_unreported_attempts_are_named_and_one_clear_starts_the_next_cycle(
+        tmp_path, monkeypatch):
+    """GRPH-2737. The notice before the clear names all three, and one `clear-spend` call —
+    the command, not the function it calls — lets the next cycle start work.
+
+    Sabotage: have `_clear_spend` pass only the first id through. This test goes red while
+    `clear_unreported` itself still accepts several ids."""
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", lambda name, kind: (
+        ["--on", "prd-approved", "--cap", "300"] if name == "watch" else None))
+    rows = [_unreported("a", "GRPH-1"), _unreported("b", "GRPH-2"), _unreported("c", "GRPH-3")]
+    notes, started, server = [], [], Server()
+    directory = tmp_path / "prd-approved"
+    gate = _gate(rows, directory, notes, server=server, strict=True)
+    record = Record()
+
+    def start(rec):
+        started.append(rec)
+
+    watcher.cycle(View(), directory=directory, start=start, log=lambda m: None,
+                  record=record, gate=gate)
+    assert started == [], "the hold let a cycle start with three unreported attempts"
+    assert len(notes) == 1 and "3 children" in notes[0]
+    for attempt in ("a", "b", "c"):
+        assert f"attempt {attempt}" in notes[0]
+    assert [c for c, _t, _a in server.posted] == ["unreported:a,b,c"]
+    assert cli.main(["service", "clear-spend", "--name", "watch", "a", "b", "c"]) == 0
+    started.clear()
+    watcher.cycle(View(), directory=directory, start=start, log=lambda m: None,
+                  record=record, gate=gate)
+    assert started == ["watch-prd-approved"]
+
+
+def _watch_unit(name, kind):
+    if name != "watch":
+        return None
+    return ["--on", "prd-approved", "--server", "http://ledger", "--project", "agentledger",
+            "--cap", "300"]
+
+
+def _freeze_list_clock(monkeypatch, cli):
+    """`clear-spend --list` reads the real clock. The rows in this file are stamped at NOW."""
+
+    class Clock:
+        @staticmethod
+        def now(tz=None):
+            return NOW
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+
+
+def test_clear_spend_list_prints_the_window_and_clears_nothing(tmp_path, monkeypatch, capsys):
+    """`--list` is a read. Sabotage: have it call `clear_unreported` — the cleared set grows
+    and this test goes red."""
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+    monkeypatch.setattr(service, "credential_path", lambda name, kind: tmp_path / "watch.env")
+    monkeypatch.setattr("gbfleet.teardown.read_key", lambda path: "k")
+    rows = [_unreported("newer", "GRPH-2", hours_ago=1), _row("ok", 1),
+            _unreported("older", "GRPH-1", hours_ago=4),
+            _unreported("gone", "GRPH-9", hours_ago=1)]
+    spend.clear_unreported(tmp_path / "prd-approved", "gone")
+    seen = {}
+
+    class Fake:
+        def __init__(self, **kwargs):
+            seen["key"] = kwargs.get("api_key")
+            seen["server"] = kwargs.get("base_url")
+            seen["project"] = kwargs.get("project_id")
+
+        def get_watcher_attempts(self, since, prefix):
+            seen["since"] = since
+            seen["prefix"] = prefix
+            return rows
+
+        def close(self):
+            seen["closed"] = True
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    _freeze_list_clock(monkeypatch, cli)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list"]) == 0
+    out = capsys.readouterr().out
+    assert "2 unreported attempts in the last 24 hours:" in out
+    assert out.index("older") < out.index("newer")
+    assert "GRPH-1" in out and "GRPH-2" in out
+    assert "gone" not in out and "ok" not in out
+    assert "clear them with: gbfleet service clear-spend --name watch older newer" in out
+    assert spend.cleared(tmp_path / "prd-approved") == {"gone"}
+    assert seen["prefix"] == watcher.wave_tag("prd-approved")
+    assert seen["server"] == "http://ledger" and seen["project"] == "agentledger"
+    assert seen["key"] == "k" and seen["closed"] is True
+
+
+def test_clear_spend_list_says_zero_when_the_window_was_read(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+    monkeypatch.setattr(service, "credential_path", lambda name, kind: tmp_path / "watch.env")
+    monkeypatch.setattr("gbfleet.teardown.read_key", lambda path: "k")
+
+    class Fake:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_watcher_attempts(self, since, prefix):
+            return [_row("ok", 1)]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    _freeze_list_clock(monkeypatch, cli)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list"]) == 0
+    assert capsys.readouterr().out.strip() == "0 unreported attempts in the last 24 hours"
+
+
+def test_clear_spend_list_refuses_a_window_it_could_not_read(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+    from gbfleet.client import ObservationRefused
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+    monkeypatch.setattr(service, "credential_path", lambda name, kind: tmp_path / "watch.env")
+    monkeypatch.setattr("gbfleet.teardown.read_key", lambda path: "k")
+
+    class Fake:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_watcher_attempts(self, since, prefix):
+            raise ObservationRefused("down")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list"]) == 1
+    err = capsys.readouterr().err
+    assert "could not be read" in err and "nothing was cleared" in err
+    assert "0 unreported" not in err
+    assert spend.cleared(tmp_path / "prd-approved") == set()
+
+
+def test_clear_spend_list_with_ids_clears_nothing(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+
+    def refuse(**kwargs):
+        raise AssertionError("a refused --list must not open a client")
+
+    monkeypatch.setattr(cli, "Graphban", refuse)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list", "a"]) == 2
+    assert "clears nothing" in capsys.readouterr().err
+    assert spend.cleared(tmp_path / "prd-approved") == set()
+
+
 def test_child_argv_drops_the_cap():
     out = watcher.child_argv(["--on", "prd-approved", "--cap", "5", "--repo", "/r"], "P")
     assert "--cap" not in out and "5" not in out
