@@ -191,7 +191,10 @@ def test_one_named_full_path_beats_a_live_file_of_the_same_name(client, auth, mo
         db.close()
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     touch = {p["section"]: p for p in dry["proposals"]}["Pointer"]["touchpoints"]
-    assert touch == ["backend/app/services/memory.py"]
+    assert touch[0] == "backend/app/services/memory.py"
+    assert "backend/app/routers/memory.py" not in touch
+    # Sibling tests follow the placed service (GRPH-2712). They are not the router.
+    assert set(touch[1:]) <= set(prd_svc._sibling_tests("backend/app/services/memory.py"))
 
 
 # ── GRPH-2028: a quoted plain word is not a file by its stem alone ─────────────────────────
