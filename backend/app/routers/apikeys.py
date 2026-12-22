@@ -114,8 +114,15 @@ def revoke_key(key_id: str, db: Session = Depends(get_db), user: User = Depends(
     project_id, name = row.project_id, row.name
     row.revoked = True
     db.commit()
+    # GRPH-2632 (P134 owner decision 7): a revoked drain credential takes its outstanding
+    # GitHub installation tokens with it, so a lost host's token dies at once.
+    from app.services import drains as drains_svc
+
+    tokens = drains_svc.revoke_github_tokens_for_key(db, key_id)
     events_svc.record_user(db, user, action="revoke_api_key", target_type="api_key",
-                           target_id=key_id, project_id=project_id, meta={"name": name})
+                           target_id=key_id, project_id=project_id,
+                           meta={"name": name, "github_tokens_revoked": tokens["revoked"],
+                                 "github_token_revoke_problems": tokens["problems"]})
 
 
 ROTATE_RULE = "keys.rotate_only_where_it_replaces"
@@ -159,6 +166,10 @@ def rotate_key(key_id: str, body: ApiKeyRotate, db: Session = Depends(get_db),
     except Exception:
         db.rollback()
         raise
+    # GRPH-2632: the old credential is revoked, so its outstanding GitHub tokens go with it.
+    from app.services import drains as drains_svc
+
+    drains_svc.revoke_github_tokens_for_key(db, old.id)
     db.refresh(row)
     events_svc.record_user(db, user, action="rotate_api_key", target_type="api_key",
                            target_id=old.id, project_id=row.project_id,
