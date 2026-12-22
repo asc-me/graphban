@@ -527,9 +527,9 @@ def check_grok_headless_mcp(report: Report, *, probe=None) -> None:
     if outcome.permission:
         report.add(
             name, FAIL, outcome.permission,
-            "grok 2.x headless refuses a tool call unless the launch passes --allow "
-            "for Read, Edit, Grep, Bash and MCPTool(<server>__*); a 1.x banner is "
-            "not handed that flag",
+            "headless grok refuses a tool call unless the launch passes --allow "
+            "for Read, Edit, Grep, Bash and MCPTool(<server>__*); a banner older "
+            "than 1.0.116 is not handed that flag",
         )
         return
     if outcome.called:

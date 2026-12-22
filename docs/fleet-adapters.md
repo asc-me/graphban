@@ -73,7 +73,7 @@ without stopping the other.
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
 | `gbagent` | `gbagent 0.18.78rc6` | **exactly `0.18.78rc6`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
-| `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 2.0, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
+| `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
 | `agy` | `1.3.5` | 1.3 – 2.0 | workspace `.agents/mcp_config.json`; entry must be `serverUrl` (not `url` / `httpUrl`) | stdin — do **not** pass `--print`, it swallows the next argv token as the prompt | **yes** — `.agents/mcp_config.json` |
 | `dsh` | `0.2.0-rc.2` | 0.2 – 0.3 | `--patch <path>` Cordis YAML overlay (`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `url` + `headers`); `DSH_PERMISSION_MODE=danger-full-access` | stdin | **no** — private temp file |
@@ -1001,29 +1001,29 @@ run on a ChatGPT account wrote a file, exited 0 in 7 s and ended with `turn.comp
 `claude` gets `--dangerously-skip-permissions`; `cursor-agent` gets `--force`,
 `--approve-mcps` and `--trust`; `codex` gets `--dangerously-bypass-approvals-and-sandbox`. There is nobody to answer a prompt in a headless run.
 
-**`grok` 1.x gets no approval flag. From grok 2.0 it gets `--allow`.** On 1.x,
+**`grok` before 1.0.116 gets no approval flag. From 1.0.116, and on every 2.x build, it gets `--allow`.** On 1.0.25,
 grok's own user guide said headless mode "accepts a single prompt, executes it with
 **full tool access**, and returns the result" (user-guide 14). Tested rather than taken
 on trust — a child launched with no approval flag at all, stdout to a file, stdin
 `/dev/null`, no tty, was asked to create a file. It created it and exited 0.
 `--always-approve` (alias `--yolo`, or `--permission-mode bypassPermissions`) would
-have been a no-op on that binary, which is why a 1.x banner is still not handed a
-flag: the 1.0 help this adapter was verified against does not list `--allow`, and an
-unknown flag fails the launch.
+have been a no-op on that binary, which is why a banner older than 1.0.116 is still
+not handed a flag: the 1.0.25 help this adapter was verified against does not list
+`--allow`, and an unknown flag fails the launch.
 
-That stopped being true on grok 2.x. A headless run refuses a tool call it would
-have to ask about, and stderr names it once: `permission required:
+That stopped being true by grok 1.0.116, and on grok 2.x. A headless run refuses a
+tool call it would have to ask about, and stderr names it once: `permission required:
 graphban__register_agent was not run, as a headless run cannot ask for approval`.
-The child exits without registering. The binary that showed this was grok 2.0.21,
-including the unified banner whose public version is still 1.x (`grok 2.0.21 (…,
-public 1.0.112) [unified]`, GRPH-2613). The support range compares the public
-version, so that grok launches; the approval flag follows the build number, which
-is 2.
+The child exits without registering. Measured on grok 2.0.21, including the unified
+banner whose public version is still 1.x (`grok 2.0.21 (…, public 1.0.112) [unified]`,
+GRPH-2613), and again on grok 1.0.116, whose help lists `--allow` and which refused
+`graphban__ping` the same way. The support range compares the public version of a
+unified banner, so that grok launches; the approval flag follows the build number.
 
-From build 2.0 the adapter passes `--allow` for `Read`, `Edit`, `Grep`, `Bash`, and
-`MCPTool(<name>__*)` for `graphban` and every other server in the seat. `--allow`
-can name those tools. `--permission-mode` and `--always-approve` are not passed:
-they would also approve web search, subagents and every other tool.
+From 1.0.116, and from build 2.0, the adapter passes `--allow` for `Read`, `Edit`,
+`Grep`, `Bash`, and `MCPTool(<name>__*)` for `graphban` and every other server in
+the seat. `--allow` can name those tools. `--permission-mode` and `--always-approve`
+are not passed: they would also approve web search, subagents and every other tool.
 
 `gbfleet doctor --adapter grok` makes one harmless MCP call (`ping` on a local
 stdio server) with the same flags a child of that version would get, and fails

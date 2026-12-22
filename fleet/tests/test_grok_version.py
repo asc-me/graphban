@@ -97,7 +97,12 @@ def test_headless_approval_follows_the_build_number_not_the_public_version():
     assert needs_headless_approval(PLAIN_2)
     assert needs_headless_approval(fit_version(UNIFIED))
     assert not needs_headless_approval(ONE_X)
-    assert not needs_headless_approval("grok 1.0.116 (d45bc0d81417) [stable]")
+    # 1.0.116 lists --allow and refuses graphban__ping without it. 1.0.25 does not
+    # list the flag. A fitted 1.0.116 banner still carries 1.0.116.
+    late = "grok 1.0.116 (d45bc0d81417) [stable]"
+    assert needs_headless_approval(late)
+    assert needs_headless_approval(fit_version(late))
+    assert not needs_headless_approval("grok 1.0.115 (d45bc0d81417) [stable]")
     assert not needs_headless_approval("")
 
 
@@ -233,6 +238,37 @@ def test_the_ping_server_records_a_tools_call(tmp_path: Path):
             proc.stdin.close()
         proc.wait(timeout=5)
     assert marker.read_text(encoding="utf-8") == "called"
+
+
+def test_the_probe_reuses_login_and_not_the_permission_config(tmp_path: Path, monkeypatch):
+    """A fresh GROK_HOME never reaches a tool call: grok stops at login, and the
+    doctor says UNKNOWN whether the flags would have been refused. The login
+    file has to come along. config.toml must not: that is permission_mode, and
+    copying it would make a missing --allow read as a pass.
+
+    Sabotage: drop `seed_probe_login(home)` from `probe_grok_mcp_call` and
+    `auth` stays missing.
+    """
+    operator = tmp_path / "real-home"
+    operator.mkdir()
+    (operator / "auth.json").write_text('{"token":"probe-not-a-real-secret"}\n', encoding="utf-8")
+    (operator / "config.toml").write_text(
+        '[ui]\npermission_mode = "always-approve"\n', encoding="utf-8",
+    )
+    monkeypatch.setenv("GROK_HOME", str(operator))
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        home = Path(kwargs["env"]["GROK_HOME"])
+        seen["auth"] = (home / "auth.json").read_text(encoding="utf-8")
+        seen["config"] = (home / "config.toml").exists()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("gbfleet.adapters.grok.subprocess.run", fake_run)
+    outcome = probe_grok_mcp_call(Path("/usr/bin/true"), ONE_X, timeout=10)
+    assert seen["auth"] == '{"token":"probe-not-a-real-secret"}\n'
+    assert seen["config"] is False
+    assert outcome.permission == ""
 
 
 def test_permission_refusal_quotes_groks_line_and_ignores_other_text():

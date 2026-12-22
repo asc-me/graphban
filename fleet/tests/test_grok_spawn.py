@@ -235,12 +235,32 @@ def test_a_2_x_child_is_launched_with_allow_rules_and_not_always_approve(
 
 
 def test_a_1_x_child_is_not_handed_allow(git_repo: Path, tmp_path: Path):
-    """1.0 help, the version this adapter was verified against, does not list
+    """1.0.25 help, the version this adapter was verified against, does not list
     `--allow`. An unknown flag fails the launch before the child can register."""
     argv = _approval_argv(git_repo, tmp_path, ONE_X)
     assert "--allow" not in argv
     assert "--always-approve" not in argv
     assert "--permission-mode" not in argv
+
+
+def test_grok_1_0_116_is_launched_with_allow(git_repo: Path, tmp_path: Path):
+    """1.0.116 lists --allow and refuses a headless MCP call without it. The
+    same rules as a 2.x child."""
+    argv = _approval_argv(
+        git_repo, tmp_path, "grok 1.0.116 (d45bc0d81417) [stable]",
+    )
+    assert "MCPTool(graphban__*)" in _allows(argv)
+    assert "--always-approve" not in argv
+    assert "--permission-mode" not in argv
+
+
+def test_grok_1_0_115_is_not_handed_allow(git_repo: Path, tmp_path: Path):
+    """1.0.115 was not the build that was measured. An unknown flag fails the
+    launch, so the flag starts at 1.0.116."""
+    argv = _approval_argv(
+        git_repo, tmp_path, "grok 1.0.115 (d45bc0d81417) [stable]",
+    )
+    assert "--allow" not in argv
 
 
 def test_a_unified_2_x_build_gets_allow_even_though_its_public_version_is_1_x(
