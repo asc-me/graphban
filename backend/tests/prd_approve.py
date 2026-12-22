@@ -6,6 +6,7 @@ from app.services import prds as prd_svc
 def approve(db, prd):
     """Record answers on every dimension and derive status. Commits."""
     ensure_acceptance(db, prd)
+    ensure_drain_cost(db, prd)
     window = prd_svc.grill_window(db, prd.id)
     prior = prd_svc.grill_history(db, prd.id, since=window)
     prd_svc.record_grill_turns(db, prd.id, prior + [
@@ -43,5 +44,31 @@ def ensure_acceptance(db, prd):
                 if prd_svc.is_implementable_section(t, text)]
     clauses = "\n".join(f"- {t}: built as the section says." for t in sections)
     prd.body = f"{prd.body.rstrip()}\n\n## Acceptance\n\n{clauses}\n"
+    db.commit()
+    return prd
+
+
+#: What `ensure_drain_cost` states in a per-cycle section.
+DRAIN_COST_STATEMENT = (
+    "Per-cycle scope and cost: a `--prd` run reads that PRD's items, a `--line` run the "
+    "line's, a `--drain` run its scopes' items; one list call per cycle each."
+)
+
+
+def ensure_drain_cost(db, prd):
+    """Give a per-cycle drain section the scope and cost a grill now requires (GRPH-2616).
+
+    A grill does not complete while a section that adds per-cycle drain work leaves out
+    which items it reads on `--prd`, `--line` and `--drain` runs and what that costs.
+    Fixtures written before that rule get one statement appended to each such section.
+    Commits; a body with nothing missing is left alone.
+    """
+    if not prd_svc.missing_drain_cost(prd.body):
+        return prd
+    body = prd.body
+    for title in prd_svc.per_cycle_sections(body):
+        text = prd_svc.section_bodies(body).get(title, "")
+        body = prd_svc.replace_section(body, title, f"{text.rstrip()}\n\n{DRAIN_COST_STATEMENT}\n")
+    prd.body = body
     db.commit()
     return prd

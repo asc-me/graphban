@@ -620,8 +620,9 @@ def test_a_merge_lifts_the_dependency_hold_on_the_next_tick(
     # The reap ALSO fetches the base (GRPH-786's staleness check), and with a child exiting
     # between ticks that fetch was bringing the merge commit in — so the first version of
     # this walk passed with the merger's own re-fetch deleted. Neutralised here, so the only
-    # fetch left is the one this criterion is about.
-    monkeypatch.setattr(sup, "_note_staleness", lambda wave, tree: None)
+    # fetch left is the one this criterion is about. The reap passes `client` (GRPH-2610);
+    # a two-argument stub raises TypeError before it can neutralise the fetch.
+    monkeypatch.setattr(sup, "_note_staleness", lambda wave, tree, client=None: None)
 
     items = {
         "SA-417": _done_item("SA-417", reviewed=dep_commit, green=dep_commit, branch="gb/dep"),

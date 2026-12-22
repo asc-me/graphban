@@ -1,7 +1,7 @@
 {
   "name": "graphban-web",
   "private": true,
-  "version": "2026.12.47",
+  "version": "2026.12.58",
   "license": "SEE LICENSE IN LICENSE.md",
   "type": "module",
   "packageManager": "pnpm@10.32.1",
@@ -42,15 +42,16 @@
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "@vitejs/plugin-react": "^4.3.4",
-    "jsdom": "^25.0.1",
+    "jsdom": "^27.4.0",
     "knip": "6.47.0",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",
-    "vite": "^6.4.5",
+    "vite": "^6.4.6",
     "vitest": "^4.1.12"
   },
   "pnpm": {
     "overrides": {
+      "semver": "6.3.2",
       "tinypool": "2.2.0",
       "ws": ">=8.23.0"
     },

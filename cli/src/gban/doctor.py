@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -21,6 +22,63 @@ from gban import config, gitignore
 from gban.client import Client, NoSession, Refused, Unreachable, authenticated
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
+
+#: Same classifier as `fleet/src/gbfleet/server_compat.py`. This package is stdlib
+#: only and cannot import gbfleet, so the copy has to stay in step: a pre-release
+#: is Beta, a final or post-release is Stable, and dev / local / unparseable is
+#: unknown — not Stable.
+CHANNEL_STABLE, CHANNEL_BETA, CHANNEL_UNKNOWN = "stable", "beta", "unknown"
+_PEP440 = re.compile(
+    r"^v?(?P<release>(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))*)"
+    r"(?P<pre>[-_.]?(?:alpha|beta|preview|rc|a|b|c)\d+)?"
+    r"(?P<post>(?:[-_.]?post\d+)|(?:-\d+))?"
+    r"(?P<dev>[-_.]?dev\d+)?"
+    r"(?P<local>\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?$",
+    re.IGNORECASE,
+)
+
+
+def version_channel(version: object) -> str:
+    """Stable, Beta, or unknown. Unknown is not Stable."""
+    if not isinstance(version, str):
+        return CHANNEL_UNKNOWN
+    match = _PEP440.match(version.strip())
+    if match is None or match.group("dev") or match.group("local"):
+        return CHANNEL_UNKNOWN
+    if match.group("pre"):
+        return CHANNEL_BETA
+    return CHANNEL_STABLE
+
+
+def install_command(channel: object, package: str) -> str:
+    """The install command for the box's channel, or "" when the channel was not read.
+
+    `@latest` with no flag is the Stable command. Naming it for an unknown channel
+    would tell the operator the box is on Stable. Beta is
+    `--prerelease if-necessary-or-explicit`, NOT `--prerelease allow` (GRPH-2672):
+    `allow` applies to every dependency, so it resolved httpx 1.0.dev6 and gbfleet
+    died at import. This strategy takes a pre-release of the named package when it
+    has only pre-releases (or an exact pre-release is pinned) and otherwise prefers
+    a final; dependencies resolve to finals either way. Same spelling as
+    `fleet/src/gbfleet/server_compat.py`, which this copy has to stay in step with.
+    """
+    if channel == CHANNEL_STABLE:
+        return f"uv tool install {package}@latest"
+    if channel == CHANNEL_BETA:
+        return f"uv tool install --prerelease if-necessary-or-explicit {package}@latest"
+    return ""
+
+
+def _installed_cli_version() -> str:
+    """This gban's installed version, or "" when the distribution is not installed."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # pragma: no cover
+        return ""
+    try:
+        return version("graphban-cli")
+    except PackageNotFoundError:
+        return ""
 
 #: Worst first. The exit code is the worst finding across BOTH halves, never whichever ran
 #: last — a local pass after a ledger failure must not report success.
@@ -57,6 +115,11 @@ def ledger(url: str, project: str) -> list[dict]:
     except Unreachable as exc:
         return out + [_line("ledger", UNKNOWN, "session", str(exc))]
 
+    # GRPH-2625. `/health` is public; the session above is what proved the box
+    # answers at all. A missing or other channel is UNKNOWN, not Stable, and it
+    # does not name an install command.
+    out.append(_release_channel_line(client))
+
     if not project:
         out.append(_line("ledger", UNKNOWN, "project",
                          "no project configured; pass --project or set one with `gban login`"))
@@ -89,6 +152,29 @@ def ledger(url: str, project: str) -> list[dict]:
             out.append(_line("ledger", FAIL, f"agent {agent.get('id')}",
                              f"refused {refusal['tool']}{times} — {refusal.get('reason', '')}"))
     return out
+
+
+def _release_channel_line(client) -> dict:
+    """The box's channel from `GET /health`, and the install command for it."""
+    try:
+        health = client.call("GET", "/health")
+    except Exception as exc:  # noqa: BLE001 — a doctor line, never a traceback
+        return _line("ledger", UNKNOWN, "release channel",
+                     f"could not read the box's channel ({type(exc).__name__})")
+    raw = health.get("release_channel") if isinstance(health, dict) else None
+    if raw not in (CHANNEL_STABLE, CHANNEL_BETA):
+        return _line("ledger", UNKNOWN, "release channel",
+                     "this box did not say which channel it is on")
+    fleet_cmd = install_command(raw, "graphban-fleet")
+    cli_cmd = install_command(raw, "graphban-cli")
+    own = version_channel(_installed_cli_version())
+    if own in (CHANNEL_STABLE, CHANNEL_BETA) and own != raw:
+        detail = (f"this gban is on {own} and this box is on {raw}. "
+                  "Channel alignment is advice; this command still runs. "
+                  f"gbfleet: `{fleet_cmd}`. gban: `{cli_cmd}`")
+    else:
+        detail = f"this box is on {raw}. gbfleet: `{fleet_cmd}`. gban: `{cli_cmd}`"
+    return _line("ledger", PASS, "release channel", detail)
 
 
 def _https_lines(client, url: str) -> list[dict]:

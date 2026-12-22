@@ -431,3 +431,40 @@ def test_a_lost_unpushed_note_is_logged_and_the_wait_still_names_it(monkeypatch)
     assert waiting == [row] and not ready
     assert [ev for ev, _ in events] == ["unpushed_note_lost", "review_waits_on_pr"]
     assert "never pushed" in events[1][1]["detail"]
+
+
+# ---- gh with no credential (GRPH-2559) ------------------------------------------------------
+# Sabotage: drop the gh_not_authenticated rewrite in `_note_pr_wait`; this goes red.
+
+NO_AUTH = ("To get started with GitHub CLI, please run:  gh auth login\n"
+           "Alternatively, populate the GH_TOKEN environment variable with a GitHub API "
+           "authentication token.")
+
+
+def test_a_create_refused_for_no_gh_login_says_the_deploy_key_does_not_log_gh_in(
+        monkeypatch):
+    _wire(monkeypatch, _Gh(create_error=NO_AUTH))
+    events: list[tuple] = []
+    monkeypatch.setattr(until_merge.observe, "emit",
+                        lambda ev, **kw: events.append((ev, kw)))
+    row = _row()
+
+    ready, waiting = _open(row, _Planner())
+
+    assert waiting == [row] and not ready
+    waits = [kw["detail"] for ev, kw in events if ev == "review_waits_on_pr"]
+    assert len(waits) == 1
+    assert "not logged in" in waits[0] and "deploy key only pushes" in waits[0]
+    assert "Alternatively, populate" not in waits[0]
+
+
+def test_a_create_that_failed_for_another_reason_keeps_its_reason(monkeypatch):
+    _wire(monkeypatch, _Gh(create_error="HTTP 502 Bad Gateway"))
+    events: list[tuple] = []
+    monkeypatch.setattr(until_merge.observe, "emit",
+                        lambda ev, **kw: events.append((ev, kw)))
+
+    _open(_row(), _Planner())
+
+    waits = [kw["detail"] for ev, kw in events if ev == "review_waits_on_pr"]
+    assert waits and "502" in waits[0] and "not logged in" not in waits[0]

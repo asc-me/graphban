@@ -395,6 +395,44 @@ describe("Fleet view", () => {
     expect(screen.queryByTestId("review-takes")).not.toBeInTheDocument();
   });
 
+  it("shows how long items waited on a reservation, and which path", async () => {
+    // The work tab is where an operator looks. A summary that exists only in the
+    // drain's JSON never answers "what are we waiting on".
+    fleet.data = {
+      ...BASE,
+      drains: [{
+        id: "d1", name: "main",
+        reservation_waits: {
+          measured: true,
+          total_seconds: 12.5,
+          items: [{
+            item: "GRPH-9", seconds: 12.5, holder: "GRPH-A2",
+            reserved: "fleet/src/gbfleet/until.py", seated: true,
+          }],
+          paths: [{ path: "fleet/src/gbfleet/until.py", waits: 1, seconds: 12.5 }],
+        },
+      }],
+    };
+    renderView();
+    await openWork(userEvent.setup());
+    const section = await screen.findByTestId("reservation-waits");
+    expect(section).toHaveTextContent("12.5s");
+    expect(section).toHaveTextContent("GRPH-9");
+    expect(section).toHaveTextContent("fleet/src/gbfleet/until.py");
+    expect(section).toHaveTextContent("paths waited on most often");
+  });
+
+  it("does not read an unmeasured drain as nothing waited", async () => {
+    // A missing field is "nobody has looked". "Nothing waited" is the other answer,
+    // and it is the reassuring one.
+    fleet.data = { ...BASE, drains: [{ id: "d1", name: "main" }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const section = await screen.findByTestId("reservation-waits");
+    expect(section).toHaveTextContent("Reservation waits have not been measured.");
+    expect(section).not.toHaveTextContent("Nothing waited");
+  });
+
   it("says why a held-back cluster is waiting", async () => {
     // Without the reason a queued cluster looks like the fleet being stuck, and a human
     // overrides the divvy.
@@ -1422,6 +1460,148 @@ describe("re-tasking an agent", () => {
     renderView();
     expect(screen.queryByText(/No agents yet/)).toBeNull();
     expect(screen.getByText(/retry/i)).toBeTruthy();
+  });
+});
+
+describe("Fleet drain records (GRPH-2600)", () => {
+  beforeEach(() => {
+    fleet.data = { ...BASE };
+    fleet.isError = false;
+  });
+
+  it("calls out a record with no capable merger and names each host", async () => {
+    fleet.data = {
+      ...BASE,
+      drains: [{
+        id: "d1", name: "main", capable_merger: false,
+        hosts: [{
+          host: "box-a", agent_id: "A1", capacity: null, adapters: [],
+          seats: 1, leased_items: 1, live: true, seen_at: "2026-12-17T00:00:00+00:00",
+          capabilities: ["push"], capabilities_known: true, missing: ["psql", "gh"],
+          serves: "all", leases: ["GRPH-1"], holds_merger: false,
+        }],
+        unjoined: [{ host: "old-box", agent_id: "A9", version: "unknown", scope: "GRPH-P1" }],
+      }],
+    };
+    renderView();
+    await openWave(userEvent.setup());
+    const record = await screen.findByTestId("drain-record-main");
+    expect(record).toHaveTextContent("No live host of main declares gh.");
+    expect(record).toHaveTextContent("box-a");
+    expect(record).toHaveTextContent("serves all");
+    expect(record).toHaveTextContent("capabilities push");
+    expect(record).toHaveTextContent("box-a is missing psql, gh");
+    expect(record).toHaveTextContent("leases GRPH-1");
+    expect(record).toHaveTextContent(
+      "old-box (gbfleet unknown) is draining GRPH-P1 and has not joined this record.");
+  });
+
+  it("does not treat a missing capable_merger as no capable merger", async () => {
+    fleet.data = { ...BASE, drains: [{ id: "d1", name: "main", hosts: [] }] };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(screen.queryByTestId("drain-no-merger")).not.toBeInTheDocument();
+    expect(screen.getByTestId("drain-record-main")).toHaveTextContent("No host has declared");
+  });
+
+  it("does not read a missing drains key as no records", async () => {
+    renderView();
+    await openWave(userEvent.setup());
+    expect(screen.getByTestId("drain-records-unreported")).toBeInTheDocument();
+    expect(screen.queryByTestId("drain-records-empty")).not.toBeInTheDocument();
+  });
+
+  it("says there are no records only when the list was empty", async () => {
+    fleet.data = { ...BASE, drains: [] };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(screen.getByTestId("drain-records-empty")).toHaveTextContent("No drain records.");
+  });
+});
+
+describe("Fleet drain GitHub budget (GRPH-2633)", () => {
+  const host = (name: string) => ({
+    host: name, agent_id: `A-${name}`, capacity: null, adapters: [],
+    seats: 1, leased_items: 0, live: true, seen_at: "2026-12-20T00:00:00+00:00",
+    capabilities: ["gh", "push"], capabilities_known: true, missing: [],
+    serves: "all", leases: [], holds_merger: false,
+  });
+  const identity = (over = {}) => ({
+    identity: "octocat", kind: "person", limit: "graphql",
+    reset_at: "2026-12-20T12:00:00+00:00", remaining: 0,
+    seen_at: "2026-12-20T11:00:00+00:00", active: true, hosts: ["box-a"],
+    ...over,
+  });
+  const record = (budget: unknown) => ({
+    id: "d1", name: "main", hosts: [host("box-a"), host("box-b")],
+    github_rate_limits: budget,
+  });
+
+  beforeEach(() => {
+    fleet.data = { ...BASE };
+    fleet.isError = false;
+  });
+
+  it("shows the wait and its reset on each affected host, not on the others", async () => {
+    fleet.data = { ...BASE, drains: [record({ measured: true, identities: [identity()] })] };
+    renderView();
+    await openWave(userEvent.setup());
+    const a = await screen.findByTestId("drain-host-box-a");
+    expect(a).toHaveTextContent(
+      "waiting on GitHub's GraphQL limit for octocat until 2026-12-20T12:00:00+00:00");
+    const b = screen.getByTestId("drain-host-box-b");
+    expect(b).not.toHaveTextContent("waiting on GitHub's");
+    expect(screen.queryByTestId("drain-rate-unreported")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("drain-rate-clear")).not.toBeInTheDocument();
+  });
+
+  it("names the REST limit and says when the reset could not be read", async () => {
+    fleet.data = {
+      ...BASE,
+      drains: [record({ measured: true, identities: [
+        identity({ limit: "rest", reset_at: null }),
+      ] })],
+    };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(await screen.findByTestId("drain-host-rate-limit")).toHaveTextContent(
+      "waiting on GitHub's REST limit for octocat until the reset could not be read");
+  });
+
+  it("reads an absent budget as not reported, not as no limit", async () => {
+    fleet.data = { ...BASE, drains: [{ id: "d1", name: "main", hosts: [host("box-a")] }] };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(await screen.findByTestId("drain-rate-unreported")).toHaveTextContent(
+      "GitHub rate limits have not been reported for this record.");
+    expect(screen.queryByTestId("drain-rate-clear")).not.toBeInTheDocument();
+  });
+
+  it("reads an unmeasured budget as not reported too", async () => {
+    fleet.data = { ...BASE, drains: [record({ measured: false, identities: [] })] };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(await screen.findByTestId("drain-rate-unreported")).toBeInTheDocument();
+    expect(screen.queryByTestId("drain-rate-clear")).not.toBeInTheDocument();
+  });
+
+  it("says nothing holds only when the budget was measured and nothing is active", async () => {
+    fleet.data = { ...BASE, drains: [record({ measured: true, identities: [] })] };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(await screen.findByTestId("drain-rate-clear")).toHaveTextContent(
+      "Measured. No GitHub rate limit holds this record.");
+    expect(screen.queryByTestId("drain-host-rate-limit")).not.toBeInTheDocument();
+  });
+
+  it("treats an expired hold as history, not a wait", async () => {
+    fleet.data = { ...BASE, drains: [record({ measured: true, identities: [
+      identity({ active: false }),
+    ] })] };
+    renderView();
+    await openWave(userEvent.setup());
+    expect(await screen.findByTestId("drain-rate-clear")).toBeInTheDocument();
+    expect(screen.queryByTestId("drain-host-rate-limit")).not.toBeInTheDocument();
   });
 });
 

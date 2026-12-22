@@ -10,7 +10,8 @@ def _draft(**kw):
 
 
 def test_every_primitive_declares_stage_and_direction():
-    assert len(rp.PRIMITIVES) == 17
+    # shared_files (GRPH-2610) is the one past the previous census.
+    assert len(rp.PRIMITIVES) == 19
     for p in rp.PRIMITIVES.values():
         assert p.stage in rp.STAGES and p.on_direction in rp.DIRECTIONS
 
@@ -38,6 +39,17 @@ def test_direction_generated_files():
     assert d("generated_files", {"paths": ["a", "b"]}, {"paths": ["a"]}) == "tighten"
     assert d("generated_files", {"paths": ["a"]}, {"paths": ["a", "b"]}) == "loosen"
     assert d("generated_files", None, {"paths": ["a"]}) == "loosen"
+
+
+def test_direction_shared_files():
+    """A longer `paths` list lets more files build in parallel, so it loosens. Turning the
+    rule on loosens too. `generator` has no comparator, so changing it is not a proposal."""
+    d = rp.direction
+    assert d("shared_files", None, {"paths": ["docs/**"]}) == "loosen"
+    assert d("shared_files", {"paths": ["docs/**"]}, None) == "tighten"
+    assert d("shared_files", {"paths": ["docs/**"]}, {"paths": ["docs/**", "README.md"]}) == "loosen"
+    assert d("shared_files", {"paths": ["docs/**", "README.md"]}, {"paths": ["docs/**"]}) == "tighten"
+    assert d("shared_files", {"generator": "a"}, {"generator": "b"}) == "not_proposable"
 
 
 def test_direction_others():

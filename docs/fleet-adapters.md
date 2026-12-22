@@ -38,6 +38,14 @@ by default for exactly that reason: it reaches outside the worktree with the cre
 whoever started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a
 failure, and the summary says what to install.
 
+**The drain wants gh 2.97.0 or later.** It reads a red check's Actions log with
+`gh api .../actions/jobs/<id>/logs --allow-escape-sequences`; from 2.97.0 gh refuses a log
+carrying pytest colour without that flag (GHSA-3m3g-3wcr-px46). An older gh — Ubuntu packages
+2.46 — does not know the flag and answers `unknown flag`, so the read is retried without it and
+the escapes are stripped in Python; the CI-red note still names the failing tests (GRPH-2606).
+`gbfleet doctor` prints a `gh version` line that FAILs below 2.97.0, naming both versions, so
+the host owner upgrades rather than relying on the fallback.
+
 Neither travels on argv. The key comes from the environment and the seats from a file,
 because argv is world-readable.
 
@@ -63,7 +71,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.74` | **exactly `0.18.74`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc5` | **exactly `0.18.78rc5`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -137,7 +145,7 @@ Omit it and the argv is byte-identical to before this existed.
 | `cursor-agent` | `--model <model>` | **sometimes.** `--list-models` works, but an account with no entitlements answers *"No models available for this account"* — a fact about the account, not the model, so that case passes through too |
 | `grok` | `-m <MODEL>` (also `--model`) | **yes.** `grok models` enumerated `grok-4.6` (default) and `grok-4.5` on the machine this was written on |
 | `gbagent` | `--model <model>` | **when an endpoint is configured.** `gbagent models` asks it what it serves; with no `GBAGENT_BASE_URL` there is nothing to ask and the model passes through |
-| `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A named model for this vendor is a claim the binary will not enforce |
+| `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A free sign-in ignores `-m` entirely and records a fixed model (measured 2026-12-17: `-m qwen4-max` recorded `qwen3.7-plus` in `~/.qwen/usage/token-usage-*.jsonl`). Check with `gbfleet doctor --adapter qwen-code --model <m>`; that file's `model` field is what ran. An API-key provider honors `-m`. A named model for this vendor is a claim the binary will not enforce |
 | `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on; agy 1.5.25 lists only `gemini-4-hydrogen-{low,medium,high,xhigh}`, so the packaged rows name `gemini-4-hydrogen-high` (cheap) and `gemini-4-hydrogen-xhigh` (frontier) (GRPH-2295). A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
 | `codex` | `-m <model>` | **yes.** `codex debug models` prints the catalog as JSON and every `slug` in it counts, hidden ones included. An unknown `-m` gets through startup and then fails the turn (`model is not supported`, exit 1), so it is refused at `resolve` |
 | `dsh` | no `--model` flag; the adapter writes `agent-default-model` into the `--patch` overlay (`provider: deepseek-account`, named model or `deepseek-flash`) | **no.** `--model` is `unknown option`; `dsh models` boots a profile named `models`. A named model is passed through UNCHECKED |
@@ -336,6 +344,23 @@ obvious shapes were wrong in ways the binary does not report.
   the child dies at once (`No auth type is selected`, exit 1).
 - **A wrong `-m` is not refused.** `-m bogus-model-name` ran `qwen3.7-plus`. So the matrix row
   ships with **no model** and stays `unverified` until a spawn walk signs an item off.
+- **A free sign-in ignores `-m`.** Measured 2026-12-17: on a Qwen free sign-in (no API key),
+  `-m qwen4-max`, the settings default `qwen3.8-max`, and a bogus name all recorded
+  `qwen3.7-plus` in `~/.qwen/usage/token-usage-*.jsonl`, exit 0, no warning. The `-o json`
+  init event can echo the name that was asked for while that file names what ran. An
+  API-key provider honors `-m` (the same flag recorded `qwen4-max` on an OpenAI-compatible
+  host). After a child exits, gbfleet stores the usage record's model on the attempt as
+  `served_model`, beside the requested one, and a drain that sees them differ logs one
+  `model_substituted` event per child and one notice for the run.
+  Check a host before pointing a tier at it:
+
+  ```
+  gbfleet doctor --adapter qwen-code --model qwen4-max
+  ```
+
+  PASS only when the usage record written by that prompt names `qwen4-max`. Anything else
+  FAILs and names the model that was served: a free sign-in serves a fixed model; configure
+  an API-key provider. A prompt that leaves no readable record is UNKNOWN, not a pass.
 - **Exit codes:** 0 normal; **55** `FatalBudgetExceededError` when `--max-wall-time` or
   `--max-tool-calls` is exceeded (the JSON tail names which); 1 when the run could not start.
 - **Debug:** `-d` exists but writes to stderr with no file flag, so `--debug` gets nothing from
@@ -424,6 +449,17 @@ What does fit is the first run of dotted numbers, compared as a tuple of ints:
 `2.1.233` → `(2, 1, 233)`, `2026.04.17-787b533` → `(2026, 4, 17)`. Both order correctly
 *within their own scheme*, which is all a per-adapter range needs. A range is never
 compared across vendors.
+
+One exception, grok's unified channel (GRPH-2613). Its banner carries two versions —
+`grok 2.0.21 (87734434fd21, public 1.0.112) [unified]` — a 2.x build number and the public
+CLI version it ships. On a `[unified]` banner the adapter compares the **public** version
+against the 1.0 – 2.0 range, because that is the CLI surface (`--trust`, `--prompt-file`,
+the project seat) the range guards; the build number is named and not compared. `gbfleet
+doctor --adapter grok` says so on its PASS line (`public 1.0.112 compared, build 2.0.21 not
+compared`). A unified build whose public version is 2.0 or later is refused naming that
+public version, and a plain `grok 2.x` banner without `[unified]` is still compared on its
+first version and refused, as before. The unified channel has no 1.x artifacts, so a host
+on it cannot pin back to a stable 1.x.
 
 ## Nothing carrying a credential goes on argv
 
@@ -816,6 +852,21 @@ Only `FAIL` sets a non-zero exit. Refusing to start because a check could not be
 would ground the fleet on a slow network, so unknowns are printed loudly and the
 operator decides.
 
+## Restarting a drain service (GRPH-2592)
+
+`launchctl kickstart -k` on a drain whose launchd state is `spawn scheduled` hangs
+until `ThrottleInterval` elapses. That interval is the drain's poll (`--every`, five
+minutes by default). There is no `until` process while launchd waits, and the command
+prints nothing, so it looks stuck. Do not use `kickstart -k` on a service in
+`spawn scheduled`.
+
+`gbfleet service restart <name>` boots the job out and bootstraps the unit already on
+disk, which drops that wait, and returns within a few seconds. It prints that the
+drain is running, or that it is still `spawn scheduled` and the next start time (now
+plus the unit's `ThrottleInterval`, which is the wait `kickstart -k` would have
+blocked on). A `launchctl print` that does not say which is reported as unknown, not
+as running.
+
 ## After the drain: `gbfleet teardown` (GRPH-1296)
 
 When a PRD drain is finished, `gbfleet teardown --name <service> [--prd <id>] [--dry-run]
@@ -1006,19 +1057,41 @@ the cheap tier through the preference matrix with no --tier flag.
 ## Soft leases and rebase-before-merge (GRPH-1389)
 
 Area leases are **soft by default**. `areas_collide` still groups overlapping items into one
-cluster, but a reservation blocks another drain only where git cannot see the collision:
-`backend/alembic/versions/*` (`HARD_AREAS` in `backend/app/services/fleet.py`). Two new
-migrations both merge cleanly and leave two heads, so those leases stay exclusive. Every
-other overlap may be claimed by two drains at once; git reports a real conflict at merge time.
+cluster, but a reservation blocks another drain only on a project's `plan.exclusive_areas`.
+`HARD_AREAS` in `backend/app/services/fleet.py` is empty (GRPH-2607): migrations are not
+exclusive during the build, so two items that each add a migration are seated at the same
+time in one drain. The merger renumbers the chain onto the base head before merge
+(GRPH-2608). Every other overlap may be claimed by two drains at once; git reports a real
+conflict at merge time. A project that still has a single-writer path lists it on the rule.
 `collision_clusters` marks such a cluster with `soft_overlap` (who holds what) rather than
 `held_by`, and the drain logs a `contention` line saying it is spawning alongside that lease
 instead of "Not spawning". Refusals that do fire (`claim_cluster`, a bound seat) name only
 the hard pairs.
 
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
-and left for CI to attest the new head before merging. A rebase conflict bounces the item
-naming the conflicting files. Before merging, the merged tree's alembic heads are counted
-and a result with more than one head is refused with a reason.
+and left for CI to attest the new head before merging. When that PR's new migration has a
+stale `down_revision`, or its revision id or numbered filename collides with the base, the
+merger rewrites and pushes the renumbered chain first and only then rebases (GRPH-2608).
+Rebasing the stale file first leaves two migrations declaring the same revision; Alembic
+refuses `head`, CI goes red, and that red returns before the rewrite can run. A rebase
+conflict bounces the item naming the conflicting files. Before merging, the merged tree's
+alembic heads are counted and a result with more than one head is refused.
+
+## Migrations renumbered at merge (GRPH-2608)
+
+Builders write migrations in parallel. When a PR is about to merge and one of its new
+migrations has a `down_revision` that is no longer the base's single Alembic head — or its
+revision id or numbered filename collides with the base — the merger rewrites those new
+migrations on the branch: the chain's first `down_revision` becomes the current head, the
+migrations keep their own order, and a numbered filename (`0277_…`) takes the next free
+number. It commits and pushes that rewrite, then waits for `suite_green` on the new head
+before merging, the same way a rebase-before-merge waits. A PR GitHub reports as `BEHIND`
+is rewritten and pushed before `gh pr update-branch --rebase`, and CI attests the rebased
+head: the rewrite alone does not contain the base's new migration, and a rebase of the
+stale file does not renumber it. A CI result for the old head is not reused. A branch that edits an existing migration, or whose new migration imports
+another migration's revision, is not rewritten and not merged. The item goes back to its
+builder with a note that starts `migration could not be renumbered` and names the file and
+the reason. The merge-time single-head check stays.
 
 ## Resuming a prior branch (GRPH-1440)
 

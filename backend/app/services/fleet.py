@@ -32,6 +32,27 @@ from app.services.items import DEFAULT_LEASE_SECONDS
 ROLES = ("planner", "worker")
 DEFAULT_ROLE = "worker"
 
+
+def published_box_channel() -> str:
+    """The channel agents and tools install for (GRPH-2625).
+
+    Callers look this up at call time (`fleet.published_box_channel()`), so a later
+    choice — GRPH-2624, or a test — is what the reply says. The choice itself is
+    `instance_update.box_channel`. A value that is not Stable or Beta is published
+    as unknown: a typo must not go out as the Stable default.
+    """
+    from app.services.instance_update import (
+        CHANNEL_BETA,
+        CHANNEL_STABLE,
+        CHANNEL_UNKNOWN,
+        box_channel,
+    )
+
+    chosen = box_channel()
+    if chosen in (CHANNEL_STABLE, CHANNEL_BETA):
+        return chosen
+    return CHANNEL_UNKNOWN
+
 #: One company, one spelling, for COMPARISON (GRPH-1090; the grok half was
 #: GRPH-1120). The matrix row says the company (`xai`, `anthropic`, `google`,
 #: `alibaba`, `deepseek`, `cursor`, `openai`). A child that copies the adapter
@@ -1283,7 +1304,9 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # GRPH-850: release items held by offline agents BEFORE building the roster, so the
     # supervisor sees the freed rows on the same tick it detects the absence. Idempotent —
     # a second call on the same tick finds nothing to release.
-    requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    # GRPH-2675: the released ids ride back on the roster so a drain's pass summary can
+    # count claims the sweep cleared instead of reading them as ordinary churn.
+    requeued = requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
     # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
     # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
     # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on
@@ -1334,6 +1357,10 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         "heartbeat_interval_seconds": heartbeat_interval_seconds(lease_seconds),
         **fleet_profiles.attach(db, {}, user_id=caller_user_id, project_id=project_id),
         **matrix,
+        # GRPH-2675: item ids whose claim the offline sweep cleared on THIS call. Always
+        # present: empty means nothing was released, not that nobody looked. A drain counts
+        # these per pass so a planner sees a live holder's claim being cleared.
+        "requeued": requeued,
         # GRPH-950: unstarted work that a blocker keeps out of every claim path — above all
         # the dependents `gbfleet until` holds while their dependency's PR is unmerged
         # ("waiting on #397 to merge"). The roster showed who is working; it could not show
@@ -1632,6 +1659,11 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # Adding one is what makes a supervisor mint seats for it, so it sits with minting.
     "add_to_drain": ("planner",),
     "remove_from_drain": ("planner",),
+    # GRPH-2576. Opening or closing a project link is the planner's. A worker may
+    # later file through a live link (GRPH-2577); it does not create or remove one.
+    # A person removes through REST, which is not this gate.
+    "create_project_link": ("planner",),
+    "remove_project_link": ("planner",),
     # GRPH-1856. A planner opens a bench run: it mints seats on a scratch project, as it does
     # for a wave. A worker has no seats to mint.
     "bench": ("planner",),
@@ -1781,6 +1813,13 @@ OPEN_TOOLS: dict[str, str] = {
     "unlink_code": "the inverse of link_code and gated the same",
     "report_graphban_issue": "feedback about Graphban itself, to its maintainers. It touches "
                              "no project data, so no project role bears on it",
+    "list_project_links": "every role that files or waits across a link has to see "
+                          "whether it is open or gone; a role that could not read that "
+                          "would treat a removed link as if nobody had looked",
+    "put_contract": "both ends of a link write or file a contract change, and a worker "
+                    "on either project has to; a planner gate would hide the owning side's edit",
+    "get_contract": "both ends read the contract the link carries, including a worker "
+                    "whose brief must include it; a role that could not read it would omit the spec",
 
     # ---- open, and NOBODY HAS ARGUED IT (GRPH-516) ---------------------------------------
     # Each of these is a candidate the ticket names and none is obvious. They are recorded as
@@ -2205,13 +2244,16 @@ def quarantine(db: Session, agent_id: str) -> dict:
         return {"quarantined": False}
 
     released = []
+    cleared: list[tuple[Item, str]] = []
     for it in db.scalars(select(Item).where(Item.claimed_by == agent.id)).all():
+        holder = it.claimed_by
         it.claimed_by = None
         it.claimed_at = None
         it.assignee = ""
         if it.status == "in_progress":
             _release_to_open(db, it)
         released.append(it.id)
+        cleared.append((it, holder))
     reservations = db.scalars(
         select(AreaReservation).where(AreaReservation.agent_id == agent.id)).all()
     for row in reservations:
@@ -2219,6 +2261,7 @@ def quarantine(db: Session, agent_id: str) -> dict:
 
     agent.state = "quarantined"
     db.commit()
+    _record_claim_release_events(db, cleared, "quarantine")
     # Derived, not written (GRPH-396). A quarantined agent that declared a branch left it
     # behind — and so does a dead one, which is what writing it here could never say.
     return {"quarantined": True, "released_items": released,
@@ -2595,13 +2638,14 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
         # Now that a review claim is a real lease (GRPH-395) it can be the reason for an empty
         # answer, and "nothing waiting" would be a lie with a queue full of work: the fleet is
         # busy, not idle, and this reviewer should wait rather than go looking for a problem.
-        # WHAT ACTUALLY RELEASES IT. "if they go silent" described a mechanism that does not
-        # exist: `review_claim_holder` expires on AGE, so the hold lapses on a clock whether
-        # the holder is alive or not (GRPH-771). A reviewer told to wait for silence waits for
-        # a signal that never arrives and concludes the queue is broken.
+        # WHAT ACTUALLY RELEASES IT: both exits, named. The holder stopping its heartbeat, or
+        # the ceiling (GRPH-771/2564) — a live reviewer keeps the hold past the lease, so a
+        # sentence naming only the lease tells the next reviewer to wait for a moment that
+        # does not come while the first is still reading.
         return (f"every item awaiting review is already being reviewed — by "
-                f"{', '.join(sorted(set(taken)))}; a claim lapses "
-                f"{DEFAULT_LEASE_SECONDS // 60} minutes after it is taken, held or not")
+                f"{', '.join(sorted(set(taken)))}; a claim lapses when its holder stops "
+                f"heartbeating, and at most {review_hold_ceiling_seconds() // 60} minutes "
+                f"after it is taken")
     # GRPH-1652. Every other rule `claim_review` filters by. "Nothing awaiting" with an item
     # in review is the sentence that kept GBC-136 unreviewed: three reviewers were told the
     # queue was empty while a rule they could not see withheld the one item in it.
@@ -3052,10 +3096,10 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         # to make a stall visible measured time-since-last-poll, so an item stuck for an hour
         # rendered as "held 5s" — fresher-looking the harder the loop spun.
         #
-        # The hold now lapses 600 seconds after it was FIRST taken, whoever is holding it and
-        # however often they ask again. A review that legitimately runs longer returns to the
-        # queue and is re-taken, which is the trade a lease makes everywhere else in this
-        # codebase; a loop that never decides releases the item instead of owning it.
+        # The hold is measured from when it was FIRST taken, however often the holder asks
+        # again. It lapses when the holder stops heartbeating, and in any case at the ceiling
+        # (`review_hold_ceiling_seconds`, GRPH-2564): a live reviewer reading a large diff
+        # keeps it past the 600s lease, and a loop that never decides still releases it.
         item.review_claimed_at = datetime.now(timezone.utc)
         # And COUNT the take. Releasing the item is not the same as noticing: a loop that
         # re-takes what it just let lapse looks, on any single read, exactly like a reviewer
@@ -5148,6 +5192,8 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     from app.services.waits import release_when_blocking_fix_done
     release_when_blocking_fix_done(db, item)
     # GRPH-1530. Same reason: a named dependency blocker clears on this writer too.
+    # GRPH-2574. The helper reads `work_on_base`: an open PR with no merge receipt
+    # leaves the dependent blocked. The Merger's later receipt is what clears it.
     items_svc.release_when_named_blockers_done(db, item)
     # GRPH-1972. Same reason: a stall whose last open build item this was clears here too.
     from app.services.alerts import clear_settled_stall
@@ -5219,6 +5265,39 @@ def merge_landed(item: Item) -> bool:
             return True
     return any(items_svc.is_owner_close_merge(a)
                for a in items_svc.valid_attestations(item.evidence or []))
+
+
+def pr_recorded(item: Item) -> bool:
+    """A pull request is on the record for this item.
+
+    The Merger's pending receipt, a PR url stored on the item, or any evidence url
+    that points at a pull/merge request. The merge receipt is one of those urls;
+    `work_on_base` asks `merge_landed` first, so a landed merge is not read as open.
+    """
+    if merger_holds(item):
+        return True
+    if items_svc.recorded_pr_url(item):
+        return True
+    return any(
+        isinstance(e, dict) and items_svc.is_pr_url(str(e.get("url") or ""))
+        for e in (item.evidence or [])
+    )
+
+
+def work_on_base(item: Item) -> bool:
+    """Whether a delivered item's work is on the base, for a blocker that names it (GRPH-2574).
+
+    `merge_landed` is the receipt: a gbfleet merge commit, or an owner close with
+    `on_base`. A delivered item with no recorded pull request is on the base too —
+    closed without a PR, or merged outside the drain with nothing recorded. An open
+    PR with neither receipt is done in the ledger and absent from the base, so a
+    drain must not cut a dependent from that base.
+    """
+    if not item.delivered:
+        return False
+    if merge_landed(item):
+        return True
+    return not pr_recorded(item)
 
 
 def _require_bounceable(item: Item) -> None:
@@ -5525,12 +5604,13 @@ def review_claim_lapse(item: Item, *, now: datetime | None = None,
     board and a queue come to contradict each other in front of an operator.
 
     The hold lapses on the CLOCK (GRPH-395/771) and on PRESENCE. Presence is the half PRD-48
-    S5 asks for — "a review claim must expire when its holder stops heartbeating, the way a
-    build lease does" — and a build lease is released by `requeue_offline_items` on presence,
-    not on age. Age alone left the gap it was written for: presence says "gone" after
-    `presence_ttl_seconds` (150s by default) while the item stayed unclaimable for the rest of
-    a 600s lease, which on a fleet polling every 50s is four and a half minutes of a review
-    queue that looks stocked and is not.
+    S5 asks for — a review claim expires when its holder stops heartbeating. Age alone left
+    the gap it was written for: presence says "gone" after `presence_ttl_seconds` (150s by
+    default) while the hold stayed unclaimable for the rest of a 600s lease, which on a fleet
+    polling every 50s is four and a half minutes of a review queue that looks stocked and is
+    not. A BUILD claim is the other way round (GRPH-2675): `requeue_offline_items` keeps it
+    until `claimed_at` + the lease, because releasing on presence alone was wiping a live
+    builder who had gone quiet between heartbeats. Review stays on presence.
 
     A holder with NO Agent row — a human, or a bare credential — is left to the clock. There is
     no presence to consult, and "I could not find the holder" is not "the holder is gone"; that
@@ -5543,15 +5623,59 @@ def review_claim_lapse(item: Item, *, now: datetime | None = None,
         # no-expiry behaviour stranded rather than carrying the strand forward.
         return "untimed"
     now = now or datetime.now(timezone.utc)
-    if now - _aware(item.review_claimed_at) > timedelta(seconds=lease_seconds):
+    age = now - _aware(item.review_claimed_at)
+    # The CEILING binds every holder, live or not: a loop that polls and never decides is
+    # live by presence (any call stamps it, GRPH-932), and GRPH-771 is that loop owning an
+    # item forever. It now owns it for at most the ceiling, then the item goes back.
+    if age > timedelta(seconds=review_hold_ceiling_seconds(lease_seconds)):
         return "age"
-    db = object_session(item)
-    holder = db.get(Agent, item.review_claimed_by) if db is not None else None
+    holder = _review_holder_agent(item)
     if holder is not None:
         state = presence_state(holder, lease_seconds=lease_seconds, now=now)
         if state in REVIEW_LAPSE_PRESENCE:
             return state
+        # GRPH-2564. A holder that is still heartbeating keeps its hold past the lease.
+        # The lease alone handed a careful review of a large diff to a second reviewer at
+        # 600s while the first was still reading, and the first one's sign_off was then
+        # refused after it had done the whole review — three times over on one item.
+        return None
+    # No presence to consult (a human, a bare credential, a detached row): the lease clock.
+    if age > timedelta(seconds=lease_seconds):
+        return "age"
     return None
+
+
+def review_hold_ceiling_seconds(lease_seconds: int = DEFAULT_LEASE_SECONDS) -> int:
+    """The longest a review hold lasts, however live its holder (GRPH-2564).
+
+    Six leases: an hour at the default. Long enough for a careful read of a large diff,
+    short enough that a loop that never decides releases the item within the hour.
+    DERIVED from the lease, so a fleet run on a shorter lease gets a proportionally
+    shorter ceiling rather than one that silently dwarfs it.
+    """
+    return REVIEW_HOLD_CEILING_LEASES * lease_seconds
+
+
+#: How many leases a live reviewer's hold may run (GRPH-2564). See `review_hold_ceiling_seconds`.
+REVIEW_HOLD_CEILING_LEASES = 6
+
+
+def _review_holder_agent(item: Item) -> Agent | None:
+    """The holder's Agent row, read through the item's own session; None when it has none."""
+    db = object_session(item)
+    return db.get(Agent, item.review_claimed_by) if db is not None else None
+
+
+def review_hold_limit_seconds(item: Item, *,
+                              lease_seconds: int = DEFAULT_LEASE_SECONDS) -> int:
+    """How old this hold may grow before the age clock ends it (GRPH-2564).
+
+    The ceiling for a holder with presence — it keeps the hold while it heartbeats — and
+    the lease for one without, which is left to the clock.
+    """
+    if item.review_claimed_by and _review_holder_agent(item) is not None:
+        return review_hold_ceiling_seconds(lease_seconds)
+    return lease_seconds
 
 
 def review_claim_holder(item: Item, *, now: datetime | None = None,
@@ -5599,7 +5723,8 @@ def review_hold_read(item: Item, *, now: datetime | None = None,
     if holder and item.review_claimed_at is not None:
         now = now or datetime.now(timezone.utc)
         elapsed = int((now - _aware(item.review_claimed_at)).total_seconds())
-        lapses_in = max(0, lease_seconds - elapsed)
+        lapses_in = max(0, review_hold_limit_seconds(item, lease_seconds=lease_seconds)
+                        - elapsed)
     return {"holder": holder, "lapse": lapse, "lapses_in": lapses_in}
 
 
@@ -5686,10 +5811,12 @@ def extend_reservations(db: Session, *, agent_id: str, item_id: str,
 def sweep_offline(db: Session, agent: Agent, *, dead_keys: set[str] | None = None,
                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
                  now: datetime | None = None) -> bool:
-    """Whether `requeue_offline_items` will release what this agent holds.
+    """Whether the roster calls this agent offline, the set `requeue_offline_items` looks at.
 
     The same two facts the roster uses to say `offline`: a revoked credential, or presence
-    lapsed. Bound seats are not a third fact (GRPH-1057). A child that registered on an
+    lapsed. A presence lapse does not by itself clear a live item lease; the sweep keeps
+    that claim until `claimed_at` plus the lease (GRPH-2675). A revoked key does release
+    inside the lease. Bound seats are not a third fact (GRPH-1057). A child that registered on an
     enrolment is an Agent row, and `enrolment_id` is not read here. Filtering it out would
     leave the item `in_progress` under a process that has exited — the stuck lease this
     sweep exists to clear.
@@ -5747,6 +5874,12 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
     on the same tick as an unbound agent that went quiet. A correct predicate that this
     function stopped calling would still leave the row stuck: the supervisor does not call
     `sweep_offline` itself.
+
+    GRPH-2675: presence is not death. A holder inside its live lease (`claimed_at` +
+    `lease_seconds`) is spared even when the roster calls it offline — it may be a live
+    builder gone quiet. Only a revoked credential releases inside the lease. Each release
+    records an event naming the item, the holder and this path, and `fleet_status` returns
+    the released ids so a drain can count them.
     """
     from app.models import ApiKey
 
@@ -5772,11 +5905,72 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
     if not offline_ids:
         return []
 
+    # GRPH-2675. A revoked credential is a deliberate kill; a presence lapse is not. Only the
+    # second gets the lease grace below — a revoked holder is released even inside its lease.
+    revoked_ids = {a.id for a in agents if a.api_key_id and a.api_key_id in dead_keys}
+
     released: list[str] = []
     for it in db.scalars(select(Item).where(Item.claimed_by.in_(offline_ids))).all():
-        if items_svc.release_item(db, it.id, it.claimed_by):
+        holder = it.claimed_by
+        # GRPH-2675. Presence lapses at lease//4, a quarter of the lease. A holder that
+        # registered and is inside its lease — `claimed_at`, stamped at claim/registration
+        # and re-stamped by every heartbeat and lease post — may be alive but quiet: a long
+        # tool call, or a supervisor idle in a cycle hold that stops posting keep-alives.
+        # Releasing on presence alone wiped live builders (GRPH-2671). The live lease is the
+        # grace window; the sweep waits for it to lapse before clearing the claim.
+        if holder not in revoked_ids:
+            claimed = _aware(it.claimed_at)
+            # `<=`, matching `_is_claimable`: stale is age strictly past the lease. Releasing
+            # at the exact second would clear a hold the claim path still calls live.
+            if claimed is not None and now - claimed <= timedelta(seconds=lease_seconds):
+                continue
+        # GRPH-2637. This loop only sees holders the roster calls offline. A live
+        # builder waiting on CI is not here, and `_is_claimable` keeps their item.
+        # An offline holder is released even while that wait is open: a dead builder
+        # whose CI never reports must not pin the item past the lease.
+        if items_svc.release_item(db, it.id, holder):
             released.append(it.id)
+            _record_requeue_event(db, it, holder)
     return released
+
+
+def _record_requeue_event(db: Session, item: Item, holder: str) -> None:
+    """GRPH-2675: a sweep release that clears a holder's claim is an event, not silence.
+
+    Names the item, the holder and the path, so a planner can see that a claim was cleared
+    by the offline sweep — the holder may have been a live builder gone quiet — instead of
+    reading ordinary `in_progress`/`next` churn. Best-effort, like every audit write.
+    """
+    from app.services import events as events_svc
+
+    events_svc.record(
+        db, actor_type="system", surface="fleet", action="claim_requeued_offline",
+        target_type="item", target_id=item.id, project_id=item.project_id,
+        meta={"item": item.key, "holder": holder, "path": "requeue_offline_items"},
+    )
+
+
+def _record_claim_release_events(db: Session, cleared: list[tuple[Item, str]],
+                                 path: str) -> None:
+    """GRPH-2685: a sweep that clears a holder's claim is an event, not silence.
+
+    `quarantine`, `end_wave` and `retire_wave` write `claimed_by=None` directly and never
+    reached the audit the presence sweep (`_record_requeue_event`) and `release_item` carry,
+    so a real claim-clear left no item event to read — the silent path a wiped builder could
+    not distinguish from a misread. Names the item, the holder and the path.
+
+    `cleared` is `(item, holder)` captured BEFORE the claim was cleared. Emitted AFTER the
+    sweep's own commit: `events.record` commits/rolls back its own transaction, so a
+    best-effort audit must not be able to roll back the sweep's work mid-loop.
+    """
+    from app.services import events as events_svc
+
+    for item, holder in cleared:
+        events_svc.record(
+            db, actor_type="system", surface="fleet", action="claim_released_by_sweep",
+            target_type="item", target_id=item.id, project_id=item.project_id,
+            meta={"item": item.key, "holder": holder, "path": path},
+        )
 
 
 def active_reservations(db: Session, project_id: str | None = None, *,
@@ -5921,7 +6115,8 @@ def _normalise_area(area: str) -> str:
     return (area or "").strip().rstrip("/").lower()
 
 
-def areas_collide(a: list[str], b: list[str]) -> list[str]:
+def areas_collide(a: list[str], b: list[str], *,
+                  shared: tuple[str, ...] | list[str] | None = None) -> list[str]:
     """The overlapping areas between two sets — the UNION of two rules, deliberately.
 
     The reservation check and the partition must never disagree about what "collides" means,
@@ -5940,8 +6135,18 @@ def areas_collide(a: list[str], b: list[str]) -> list[str]:
     LAXER than the partition hands out work the partition had already judged colliding, which
     is precisely the failure the reservation exists to prevent. Being stricter only costs a
     little parallelism, and it costs it visibly, as a queued cluster with a stated reason.
+
+    `shared` is the project's non-chaining patterns (GRPH-2610). The partition drops the same
+    paths before it compares, so a reservation that still collided on a doc would be stricter
+    than the cluster it guards. Pass the same list both places. Omitting it leaves every path
+    in the comparison, which is what callers without a project do.
     """
     from app.services.clustering import _match
+    from app.services.rules import matches_shared
+
+    if shared:
+        a = [x for x in a if not matches_shared(x, shared)]
+        b = [y for y in b if not matches_shared(y, shared)]
 
     out = []
     for x in a:
@@ -5985,10 +6190,13 @@ def describe_pairs(pairs: list[tuple[str, str]], *, cap: int = 3) -> str:
     return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
 
 
-#: Areas whose collisions git cannot see (GRPH-1389). Two new migrations both merge cleanly
-#: and leave two alembic heads, so a lease over these stays exclusive. Every other overlap
-#: is a SOFT lease: git reports a real conflict at merge time, so drains may overlap.
-HARD_AREAS: tuple[str, ...] = ("backend/alembic/versions",)
+#: Areas whose collisions git cannot see (GRPH-1389). Empty since GRPH-2607: two new
+#: migrations are renumbered onto the base head at merge (GRPH-2608), so the migrations
+#: directory is not exclusive during the build and two items that each add one are seated
+#: together. A project that still has a single-writer path lists it on `plan.exclusive_areas`.
+#: A box whose pack lacks that rule reads this tuple. Every other overlap is a SOFT lease:
+#: git reports a real conflict at merge time, so drains may overlap.
+HARD_AREAS: tuple[str, ...] = ()
 
 
 def is_hard_area(area: str, hard_areas: tuple[str, ...] | list[str] | None = None) -> bool:
@@ -6358,6 +6566,167 @@ def holds_reservation(db: Session, *, agent_id: str, item_id: str) -> bool:
         .where(AreaReservation.agent_id == agent_id, AreaReservation.item_id == item_id)
         .limit(1)
     ).first() is not None
+
+
+def reservation_covers(area: str, path: str) -> bool:
+    """Does reserved `area` name `path`? A glob, a directory, and `file::name` all count.
+
+    This is "did the diff touch the reserved area", not "would clustering collide".
+    A test-folder glob does not collide with the test file under it (GRPH-1399) and
+    still covers that file: the diff changed it, so the reservation stays.
+    """
+    import fnmatch
+
+    raw = (area or "").strip().rstrip("/")
+    file = (path or "").strip()
+    if not raw or not file:
+        return False
+    if "::" in raw and not any(c in raw for c in "*?["):
+        raw = raw.split("::", 1)[0].rstrip("/")
+    if any(c in raw for c in "*?["):
+        return fnmatch.fnmatch(file, raw)
+    return file == raw or file.startswith(raw + "/")
+
+
+def _symbols_for_file(path: str, hunks: list, spans: list) -> list[str] | None:
+    """The symbols that contain every hunk, or None when a line is unknown.
+
+    None keeps the whole file. A deletion (end below start), a hunk in a gap, a
+    hunk that crosses two symbols, or a map with no spans is unknown (GRPH-2611).
+    """
+    if not hunks or not spans:
+        return None
+    names: list[str] = []
+    for pair in hunks:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return None
+        try:
+            start, end = int(pair[0]), int(pair[1])
+        except (TypeError, ValueError):
+            return None
+        if end < start:
+            return None
+        hit = [s for s in spans
+               if isinstance(s, dict)
+               and isinstance(s.get("start"), int) and isinstance(s.get("end"), int)
+               and s["start"] <= start and end <= s["end"] and s.get("name")]
+        if len(hit) != 1:
+            return None
+        sym = f"{path}::{hit[0]['name']}"
+        if sym not in names:
+            names.append(sym)
+    return names or None
+
+
+def symbol_line_spans(db: Session, project_id: str | None, files: list[str]) -> dict:
+    """Line spans the code map knows for `files`.
+
+    `CodeNode` stores the symbol as `file::name` and no line range, so this is
+    empty and every changed line is unknown: a touched file stays reserved whole
+    (GRPH-2611). The caller still asks, so a map that later carries spans narrows
+    without a second shrink.
+    """
+    if not project_id or not files:
+        return {}
+    return {}
+
+
+def _symbol_area(area: str) -> bool:
+    """A concrete `file::name`, not a glob that happens to contain a colon."""
+    return "::" in (area or "") and not any(c in area for c in "*?[")
+
+
+def kept_areas(reserved: list[str], files: list[str], hunks: dict | None,
+               spans: dict | None, *, holds=None) -> list[str]:
+    """Reservation areas the diff still occupies.
+
+    An area that covers no changed file is dropped, glob and directory included:
+    a push that edited one file under `pkg/*` stops reserving the rest of `pkg`.
+    A changed file stays the whole file unless every hunk sits inside one known
+    symbol AND that symbol still collides with the file. A symbol that does not
+    collide would free the file it was meant to narrow, so the file stays.
+    A `file::name` reservation is released only when the map places every hunk
+    in some other symbol (GRPH-2611).
+    """
+    holds = holds or (lambda sym, area: bool(areas_collide([sym], [area])))
+    changed = [f.strip() for f in (files or []) if isinstance(f, str) and f.strip()]
+    ranges = hunks or {}
+    known = spans or {}
+    out: list[str] = []
+
+    def add(area: str) -> None:
+        if area and area not in out:
+            out.append(area)
+
+    for area in reserved or []:
+        if not area:
+            continue
+        covered = [f for f in changed if reservation_covers(area, f)]
+        if not covered:
+            continue
+        if _symbol_area(area):
+            file = area.split("::", 1)[0]
+            placed = _symbols_for_file(file, ranges.get(file) or [], known.get(file) or [])
+            # Unknown lines keep the symbol. Placed lines release it only when
+            # none of them are this symbol — the file reservation, if there is
+            # one, is what requirement 8 refuses to free.
+            if placed is None or area in placed:
+                add(area)
+            continue
+        for file in covered:
+            placed = _symbols_for_file(file, ranges.get(file) or [], known.get(file) or [])
+            if placed and all(holds(sym, file) for sym in placed):
+                for sym in placed:
+                    add(sym)
+            else:
+                add(file)
+    return out
+
+
+def apply_reservation_shrink(db: Session, item: Item, diff: dict) -> dict:
+    """Release this item's reservations the diff did not touch. The claim stays.
+
+    Touchpoints are not written: a predicted path the diff missed stops reserving
+    and stays declared for the PR gate (GRPH-2611). A narrowed area is a new row
+    under the lease the claim already holds — `reserve_areas`, the one constructor —
+    so the shrink does not mint a clock. Does not commit.
+    """
+    files = [f for f in (diff.get("files") or []) if isinstance(f, str)]
+    rows = list(db.scalars(
+        select(AreaReservation).where(AreaReservation.item_id == item.id)).all())
+    spans = symbol_line_spans(db, item.project_id, files)
+    kept = kept_areas([r.area for r in rows], files, diff.get("hunks") or {}, spans)
+    keep = set(kept)
+    present = {row.area for row in rows}
+    groups: dict[tuple, list[str]] = {}
+    for area in kept:
+        if area in present:
+            continue
+        file = area.split("::", 1)[0]
+        sources = [r for r in rows if reservation_covers(r.area, file)] or list(rows)
+        expiries = [r.expires_at for r in sources if r.expires_at is not None]
+        if not sources or not expiries or not sources[0].agent_id:
+            # No lease to copy. Keep the source rows rather than free a file the
+            # diff touched under a clock this shrink would have had to invent.
+            for source in sources:
+                keep.add(source.area)
+            continue
+        key = (sources[0].agent_id, min(expiries),
+               all(bool(r.predicted) for r in sources))
+        groups.setdefault(key, []).append(area)
+    released: list[str] = []
+    for row in rows:
+        if row.area in keep:
+            continue
+        released.append(row.area)
+        db.delete(row)
+    for (agent_id, expires_at, predicted), areas in groups.items():
+        reserve_areas(db, agent_id=agent_id, item_id=item.id, areas=areas,
+                      expires_at=expires_at, predicted=predicted)
+    written = [row.area for row in rows if row.area in keep]
+    for areas in groups.values():
+        written.extend(a for a in areas if a not in written)
+    return {"released": released, "kept": written}
 
 
 def release_reservations(db: Session, *, item_id: str | None = None,
@@ -6997,14 +7366,17 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
                 agents.append(a)
 
     released, reservations = [], 0
+    cleared: list[tuple[Item, str]] = []
     for a in agents:
         for it in db.scalars(select(Item).where(Item.claimed_by == a.id)).all():
+            holder = it.claimed_by
             it.claimed_by = None
             it.claimed_at = None
             it.assignee = ""
             if it.status == "in_progress":
                 _release_to_open(db, it)
             released.append(it.id)
+            cleared.append((it, holder))
         reservations += len(db.scalars(
             select(AreaReservation).where(AreaReservation.agent_id == a.id)).all())
         for row in db.scalars(
@@ -7019,6 +7391,7 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
     for s in seats:
         s.revoked = True
     db.commit()
+    _record_claim_release_events(db, cleared, "end_wave")
     return {"keys_revoked": len(keys), "seats_revoked": len(seats), "agents": len(agents),
             "leases_released": len(released), "reservations_released": reservations}
 
@@ -7070,14 +7443,17 @@ def retire_wave(db: Session, *, minter_id: str, project_id: str | None,
         agents = list(db.scalars(select(Agent).where(Agent.enrolment_id.in_(seat_ids))).all())
 
     released, reservations = [], 0
+    cleared: list[tuple[Item, str]] = []
     for a in agents:
         for it in db.scalars(select(Item).where(Item.claimed_by == a.id)).all():
+            holder = it.claimed_by
             it.claimed_by = None
             it.claimed_at = None
             it.assignee = ""
             if it.status == "in_progress":
                 _release_to_open(db, it)
             released.append(it.id)
+            cleared.append((it, holder))
         for row in db.scalars(
                 select(AreaReservation).where(AreaReservation.agent_id == a.id)).all():
             db.delete(row)
@@ -7092,6 +7468,7 @@ def retire_wave(db: Session, *, minter_id: str, project_id: str | None,
     for seat in seats:
         seat.revoked = True
     db.commit()
+    _record_claim_release_events(db, cleared, "retire_wave")
 
     return {
         "seats_revoked": len(seats),
@@ -7602,7 +7979,8 @@ def park(db: Session, attempt, *, agent_id: str | None = None,
 #: that field, and left on the old name they would read the other item's work.
 OBSERVATION_KINDS = ("cut_from", "pr_opened", "salvage", "withheld", "merged_trunk",
                      "behind_conflict", "undeclared_warned", "undeclared_held",
-                     "rule_would_have", "unpushed", "build_outcome", "moved")
+                     "rule_would_have", "unpushed", "build_outcome", "moved",
+                     "changed_symbols")
 
 #: The prefix of a `moved` note (GRPH-2479), followed by the new branch in backticks.
 BRANCH_MOVED_MARKER = "gbfleet: branch moved to "
@@ -7848,6 +8226,18 @@ def _head_tail(commit: str | None) -> str:
     return f"; {items_svc.HEAD_MARKER}{sha}" if _CUT_BASE.fullmatch(sha) else ""
 
 
+def _changed_symbol_paths(reason: str | None) -> list[str]:
+    """Non-empty lines of a `changed_symbols` reason, in order, duplicates dropped."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in (reason or "").splitlines():
+        path = line.strip()
+        if path and path not in seen:
+            seen.add(path)
+            out.append(path)
+    return out
+
+
 def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str | None,
                          commit: str | None, reason: str | None,
                          outcome: str | None = None) -> dict:
@@ -7925,6 +8315,16 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not why:
             raise ObservationError(422, "undeclared_held names the files outside touchpoints")
         return {"kind": "note", "detail": f"gbfleet: `{branch}` held from review — {why}"}
+    if kind == "changed_symbols":
+        paths = _changed_symbol_paths(reason)
+        if not paths:
+            raise ObservationError(
+                422, "changed_symbols names the paths the diff changed, one per line")
+        shown = ", ".join(paths[:8])
+        more = len(paths) - min(len(paths), 8)
+        if more > 0:
+            shown += f" and {more} more"
+        return {"kind": "note", "detail": f"gbfleet: `{branch}` changed {shown}"}
     raise ObservationError(
         422,
         f"unknown observation kind {kind!r}; this route records "
@@ -8035,9 +8435,11 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     """Keep `agent_id`'s lease alive while its process is, without becoming the author.
 
     The supervisor posts this because the child cannot: a long test run makes no
-    server call, `fleet_status` then reads the agent offline, and `requeue_offline_items`
-    releases the item. Two clocks have to move. `last_seen_at` is what presence reads;
-    `claimed_at` is what `_is_claimable` reads. Moving either one through `items.heartbeat`
+    server call, and `fleet_status` then reads the agent offline. `requeue_offline_items`
+    keeps a build claim until `claimed_at` plus the lease, and releases it once that
+    lease has lapsed (GRPH-2675). Two clocks have to move. `last_seen_at` is what presence
+    reads; `claimed_at` is what `_is_claimable` and that grace read. Moving either one
+    through `items.heartbeat`
     would be the worker tool this credential does not have, and it would also let
     `onupdate` stamp `updated_at` a moment later, so a keep-alive would look like a write
     and a child that never touched the item would keep `built_by` (GRPH-434).
@@ -8080,10 +8482,12 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     # Once per sha, not once per agent (GRPH-2429): a child that commits again — a merge
     # from main after a conflict send-back — has moved the head, and only a note naming
     # the new sha makes it one `sign_off` will accept.
-    if (_CUT_BASE.fullmatch(sha)
-            and not any(items_svc.same_commit(sha, base) for base in bases)
-            and not any(items_svc.same_commit(sha, seen)
-                        for seen in items_svc.committed_commits(evidence))):
+    on_branch = (
+        bool(_CUT_BASE.fullmatch(sha))
+        and not any(items_svc.same_commit(sha, base) for base in bases)
+    )
+    if (on_branch and not any(items_svc.same_commit(sha, seen)
+                              for seen in items_svc.committed_commits(evidence))):
         evidence = items_svc.append_evidence(evidence, [{
             "kind": "note",
             "detail": f"{items_svc.COMMITTED_MARKER}{sha} on `{branch}` by {who}",
@@ -8092,6 +8496,12 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     values: dict = {"claimed_at": now, "updated_at": kept}
     if evidence is not item.evidence:
         values["evidence"] = evidence
+    # GRPH-2637. The column is what `engine_evidence` used to bind, and only a gate key
+    # could write it. The same raw UPDATE moves it to the push the supervisor observed,
+    # including a later beat of a sha whose note already landed, without moving
+    # `updated_at`. A cut-from base is not this item's head.
+    if on_branch and not items_svc.same_commit(sha, item.head_commit):
+        values["head_commit"] = sha
     db.execute(update(Item).where(Item.id == item.id).values(**values))
     db.expire(item)
 
@@ -8133,7 +8543,8 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
                        url: str | None = None, commit: str | None = None,
                        reason: str | None = None, agent_id: str | None = None,
                        seats: Sequence[str] | None = None, rule_id: str | None = None,
-                       outcome: str | None = None) -> dict:
+                       outcome: str | None = None,
+                       diff: dict | None = None) -> dict:
     """Record one supervisor fact on an item this credential's wave cut.
 
     `kind="seats"` writes nothing: it is the start-up check (`check_seats`, GRPH-1648),
@@ -8182,6 +8593,12 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         _send_back_behind(db, item, branch=cleaned, reason=(reason or "").strip())
     if kind == "undeclared_held":
         _hold_undeclared(db, item, branch=cleaned, reason=(reason or "").strip())
+    if kind == "changed_symbols":
+        # GRPH-2609. Union only. The declared file touchpoint stays: this records what
+        # the diff changed, and it does not shrink the reservation (that is a later item).
+        # An empty reason is refused in the receipt, before this write.
+        item.touchpoints = items_svc.union_touchpoints(
+            item.touchpoints, _changed_symbol_paths(reason))
     if kind == "moved":
         # GRPH-2479. The old name is another item's ref on the remote. Everything that
         # reads `item.branch` — the PR, a reviewer's fetch, `items_on_branch` in the CI
@@ -8195,4 +8612,15 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     from app.services import gitops as gitops_svc
     gitops_svc.apply_observe_answer(db, item)
     gitops_svc.apply_already_evidence(item)
-    return {"item_id": item.key, "kind": kind, "recorded": True}
+    # GRPH-2611. Only a committed push whose diff was read. `diff is None` is an
+    # unreadable diff and leaves the reservation. `nothing` and `stranded` are not
+    # a push. The seat and the touchpoints are not touched.
+    shrink = None
+    if (kind == "build_outcome" and (outcome or "").strip() == "committed"
+            and isinstance(diff, dict)):
+        shrink = apply_reservation_shrink(db, item, diff)
+    result = {"item_id": item.key, "kind": kind, "recorded": True}
+    if shrink is not None:
+        result["reservations_released"] = shrink["released"]
+        result["reservations_kept"] = shrink["kept"]
+    return result

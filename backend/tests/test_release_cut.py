@@ -96,10 +96,12 @@ class FakeGH:
         if argv[:2] == ["release", "create"]:
             tag = argv[2]
             files = _create_files(argv)
+            # What `gh release create` records. Drop `--prerelease` and the view comes
+            # back as a final release, which publish must refuse.
             self.releases[tag] = {
                 "tagName": tag,
-                "isDraft": False,
-                "isPrerelease": False,
+                "isDraft": "--draft" in argv or "--draft=true" in argv,
+                "isPrerelease": "--prerelease" in argv and "--prerelease=false" not in argv,
                 "assets": [{"name": pathlib.Path(f).name} for f in files],
             }
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -258,9 +260,13 @@ def test_THE_CALL_publish_packs_the_ref_not_cwd_and_attaches_the_tarball(tmp_pat
     assert rel.asset_name(VER) in " ".join(argv)
     assert "--target" in argv
     assert sha in argv
-    assert "--latest" in argv
+    assert "--prerelease" in argv
+    assert "--latest=false" in argv
+    assert "--latest" not in argv
     assert "--draft" not in argv
     assert VER in gh.releases
+    assert gh.releases[VER]["isPrerelease"] is True
+    assert gh.releases[VER]["isDraft"] is False
     assert rel.asset_name(VER) in rel.release_assets(gh.releases[VER])
 
 
@@ -293,10 +299,14 @@ def test_publish_refuses_a_release_that_already_has_the_tarball(tmp_path, capsys
 
 
 def test_publish_uploads_when_the_release_exists_without_the_tarball(tmp_path):
-    """2026.09.1 was a tag whose GitHub Release had no packed asset."""
+    """2026.09.1 was a tag whose GitHub Release had no packed asset.
+
+    Resume stays on Beta: the existing release is a pre-release. A final one is
+    not this path.
+    """
     src = make_git_src(tmp_path)
     gh = FakeGH({VER: {
-        "tagName": VER, "isDraft": False, "isPrerelease": False,
+        "tagName": VER, "isDraft": False, "isPrerelease": True,
         "assets": [{"name": "source.zip"}],
     }})
     out = tmp_path / "dist"
@@ -316,6 +326,76 @@ def test_publish_uploads_when_the_release_exists_without_the_tarball(tmp_path):
     assert rel.asset_name(VER) in rel.release_assets(gh.releases[VER])
     creates = [c for c in gh.calls if c[:2] == ["release", "create"]]
     assert creates == []
+
+
+def test_THE_CALL_publish_refuses_a_release_that_is_not_a_prerelease(tmp_path, capsys):
+    """Drop the channel check, and an existing Stable release gets the tarball.
+
+    `/releases/latest` would then advertise the cut. The fake is a final release
+    with no asset — the old resume path.
+    """
+    src = make_git_src(tmp_path)
+    gh = FakeGH({VER: {
+        "tagName": VER, "isDraft": False, "isPrerelease": False,
+        "assets": [{"name": "source.zip"}],
+    }})
+    packed = []
+    rc = rel.cmd_publish(
+        src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=False,
+        pack=lambda *a, **k: packed.append(1) or 0,
+        gh_run=gh,
+    )
+    assert rc == 1
+    assert packed == []
+    err = capsys.readouterr().err
+    assert "not a Beta pre-release" in err
+    assert "Stable" in err
+    assert not any(c[:2] == ["release", "upload"] for c in gh.calls)
+    assert not any(c[:2] == ["release", "create"] for c in gh.calls)
+
+
+def test_THE_CALL_a_missing_prerelease_mark_is_not_beta(tmp_path, capsys):
+    """Pop `isPrerelease`. `if body.get("isPrerelease") is not False` treats a
+    missing mark as Beta and publishes. Absence is not a pre-release.
+    """
+    src = make_git_src(tmp_path)
+
+    class QuietGH(FakeGH):
+        def __call__(self, args):
+            proc = FakeGH.__call__(self, args)
+            if args[:2] == ["release", "view"] and proc.returncode == 0:
+                body = json.loads(proc.stdout)
+                body.pop("isPrerelease", None)
+                return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
+            return proc
+
+    gh = QuietGH()
+    rc = rel.cmd_publish(
+        src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=False,
+        pack=lambda ref, dest, api_only=False: (
+            dest.mkdir(parents=True, exist_ok=True),
+            (dest / rel.asset_name(VER)).write_bytes(b"tarball"),
+            0,
+        )[-1],
+        gh_run=gh,
+    )
+    assert rc == 1
+    assert "did not say" in capsys.readouterr().err
+
+
+def test_publish_dry_run_names_a_pre_release_and_not_latest(tmp_path, capsys):
+    src = make_git_src(tmp_path)
+    rc = rel.cmd_publish(
+        src, None, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=True, pack=lambda *a, **k: 1, gh_run=FakeGH(),
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "--prerelease" in out and "--latest=false" in out
+    assert "would not mark it latest" in out
+    assert "--latest " not in out
 
 
 def test_publish_does_not_create_a_github_release_when_pack_fails(tmp_path, capsys):
@@ -624,3 +704,163 @@ def test_the_real_repository_agrees_with_its_own_pyproject():
     assert rel.fleet_version(repo) == declared
     assert declared in rel.commit_message("2026.09.17", "2026.09.16",
                                               rel.fleet_version(repo))
+
+
+# ---- GRPH-2623: a patch is the next suffix of origin/stable ---------------------------
+
+PATCH = "2026.09.4.1"
+
+
+def _push_stable(src: pathlib.Path) -> None:
+    _git(src, "push", "origin", "HEAD:stable")
+    _git(src, "fetch", "origin", "stable")
+
+
+def test_next_ignores_a_patch_suffix_and_a_patch_sorts_after_its_base():
+    assert rel.next_calver("2026.12.49.1", dt.date(2026, 12, 20), set()) == "2026.12.50"
+    assert rel.next_box_patch("2026.12.49", set()) == "2026.12.49.1"
+    assert rel.next_box_patch("2026.12.49.1", set()) == "2026.12.49.2"
+    assert rel.next_box_patch("2026.12.49", {"2026.12.49.1", "2026.12.50"}) == "2026.12.49.2"
+    assert rel.parse_box_version("2026.12.49.0") is None
+    assert rel.previous_tag("2026.09.4.1", {"2026.09.4", "2026.09.5"}) == "2026.09.4"
+    assert rel.previous_tag("2026.09.4.2", {"2026.09.4", "2026.09.4.1"}) == "2026.09.4.1"
+    assert rel.next_package_patch("0.18.76", set(), "fleet") == "0.18.76.post1"
+    assert rel.next_package_patch("0.18.76", {"fleet-v0.18.76.post1"}, "fleet") == "0.18.76.post2"
+    assert rel.next_package_patch("0.18.76.post1", set(), "fleet") == "0.18.76.post2"
+
+
+def test_stamp_of_a_patch_is_after_the_base_and_points_at_stable(tmp_path, capsys):
+    src = make_src(tmp_path)
+    assert rel.cmd_stamp(src, PATCH, today=dt.date(2026, 9, 2)) == 0
+    out = capsys.readouterr().out
+    assert rel.read_stamped(src) == PATCH
+    assert "PR into stable" in out
+    assert f"publish {PATCH} --ref origin/stable" in out
+    assert f"Stamp patch {PATCH}" in out
+    assert 'version = "0.1.0"' in (src / "fleet/pyproject.toml").read_text()
+    with pytest.raises(ValueError, match="not CalVer"):
+        rel.stamp(src, "2026.09.4.0")
+    with pytest.raises(ValueError, match="not after"):
+        rel.stamp(src, VER)
+
+
+def test_patch_refuses_when_origin_stable_is_absent(tmp_path, capsys):
+    """A missing branch is not a cut from main and not a cut from cwd."""
+    src = make_git_src(tmp_path)
+    rc = rel.cmd_patch(src, "box", stamp_files=False, fetch=False)
+    assert rc == 1
+    assert "origin/stable is not in this clone" in capsys.readouterr().err
+    assert rel.read_stamped(src) == VER
+    rc = rel.cmd_patch(src, "box", stamp_files=True, fetch=True)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "could not fetch origin/stable" in err
+    assert rel.read_stamped(src) == VER
+
+
+def test_THE_CALL_patch_prints_the_next_suffix_and_skips_one_that_exists(tmp_path, capsys):
+    """Drop include_patches and the existing .1 is invisible, so this prints .1 again."""
+    src = make_git_src(tmp_path)
+    _push_stable(src)
+    assert rel.cmd_patch(src, "box", stamp_files=False, fetch=False) == 0
+    assert capsys.readouterr().out.strip() == PATCH
+    _git(src, "tag", PATCH)
+    assert rel.cmd_patch(src, "box", stamp_files=False, fetch=False) == 0
+    assert capsys.readouterr().out.strip() == "2026.09.4.2"
+
+
+def test_patch_stamp_refuses_a_tree_that_is_not_stable(tmp_path, capsys):
+    src = make_git_src(tmp_path)
+    _push_stable(src)
+    (src / "backend/app/version.py").write_text('__version__ = "2026.09.9"\n', encoding="utf-8")
+    rc = rel.cmd_patch(src, "box", stamp_files=True, fetch=False)
+    assert rc == 1
+    assert "Check out stable" in capsys.readouterr().err
+    assert 'version = "2026.09.4"' in (src / "backend/pyproject.toml").read_text()
+
+
+def test_patch_fleet_stamps_the_post_and_not_released_with(tmp_path, capsys):
+    src = make_git_src(tmp_path)
+    (src / "fleet/uv.lock").write_text(
+        '[[package]]\nname = "graphban-fleet"\nversion = "0.1.0"\n', encoding="utf-8")
+    (src / "fleet/src/gbfleet").mkdir(parents=True)
+    (src / "fleet/src/gbfleet/server_compat.py").write_text(
+        'RELEASED_WITH = "2026.09.4"\n', encoding="utf-8")
+    (src / "docs").mkdir()
+    (src / "docs/fleet-adapters.md").write_text(
+        "| `gbagent` | `gbagent 0.1.0` | **exactly `0.1.0`** |\n", encoding="utf-8")
+    (src / "cli").mkdir()
+    (src / "cli/pyproject.toml").write_text(
+        '[project]\nname = "graphban-cli"\nversion = "0.8.44"\n', encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-m", "package files")
+    _push_stable(src)
+    assert rel.cmd_patch(src, "fleet", stamp_files=False, fetch=False) == 0
+    assert capsys.readouterr().out.strip() == "0.1.0.post1"
+    assert rel.cmd_patch(src, "cli", stamp_files=False, fetch=False) == 0
+    assert capsys.readouterr().out.strip() == "0.8.44.post1"
+    assert rel.cmd_patch(src, "fleet", stamp_files=True, fetch=False) == 0
+    out = capsys.readouterr().out
+    assert "stamped fleet 0.1.0.post1" in out
+    assert "0.1.0.post1.dev1" in out
+    assert "promote fleet-v0.1.0.post1" in out
+    assert "PR into stable" in out
+    assert 'version = "0.1.0.post1"' in (src / "fleet/pyproject.toml").read_text()
+    lock = (src / "fleet/uv.lock").read_text()
+    assert 'name = "graphban-fleet"\nversion = "0.1.0.post1"' in lock
+    assert 'RELEASED_WITH = "2026.09.4"' in (
+        src / "fleet/src/gbfleet/server_compat.py").read_text()
+    matrix = (src / "docs/fleet-adapters.md").read_text()
+    assert "0.1.0.post1" in matrix
+    assert "0.1.0" not in matrix.replace("0.1.0.post1", "")
+    assert 'version = "0.8.44"' in (src / "cli/pyproject.toml").read_text()
+
+
+def test_publish_of_a_patch_from_main_is_refused(tmp_path, capsys):
+    src = make_git_src(tmp_path)
+    packed = []
+    rc = rel.cmd_publish(
+        src, PATCH, ref="origin/main", out=tmp_path / "dist", fetch=False,
+        api_only=True, dry_run=True, pack=lambda *a, **k: packed.append(1) or 0,
+        gh_run=FakeGH(),
+    )
+    assert rc == 1
+    assert "--ref origin/stable" in capsys.readouterr().err
+    assert packed == []
+
+
+def test_THE_CALL_publish_of_a_patch_from_stable_is_a_prerelease(tmp_path):
+    """Drop `--prerelease` and the patch lands on `/releases/latest` during its soak."""
+    src = make_git_src(tmp_path)
+    _push_stable(src)
+    assert rel.cmd_patch(src, "box", stamp_files=True, fetch=False) == 0
+    _git(src, "add", "-A")
+    _git(src, "commit", "-m", f"Stamp patch {PATCH}")
+    _push_stable(src)
+    out = tmp_path / "dist"
+
+    def pack(ref, dest, api_only=False):
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / rel.asset_name(PATCH)).write_bytes(b"tarball")
+        return 0
+
+    gh = FakeGH()
+    rc = rel.cmd_publish(
+        src, PATCH, ref="origin/stable", out=out, fetch=False, api_only=True,
+        dry_run=False, pack=pack, gh_run=gh,
+    )
+    assert rc == 0
+    create = [c for c in gh.calls if c[:2] == ["release", "create"]]
+    assert create, gh.calls
+    argv = create[0]
+    assert "--prerelease" in argv and "--latest=false" in argv
+    assert rel.asset_name(PATCH) in " ".join(argv)
+    assert gh.releases[PATCH]["isPrerelease"] is True
+
+
+def test_runbook_names_the_patch_cut():
+    text = (REPO / "docs" / "release.md").read_text(encoding="utf-8")
+    assert "python3 scripts/graphban_release.py patch" in text
+    assert "publish 2026.12.49.1 --ref origin/stable" in text
+    assert "fleet-v0.18.76.post1" in text
+    assert "release.patch_soak_hours" in text

@@ -167,6 +167,8 @@ spawn(enrolment_code="…", tier="cheap", item="<item>", wave="<name>")
 
 Paste `brief.text` from step 4 into the child's instructions.
 
+A problem you work around while building (tooling, config, credentials, drains, docs) that a user could also hit is filed as a bug, even after a hand fix, naming what failed, why nothing surfaced it, and what check would have; a problem in Graphban itself goes upstream with `report_graphban_issue`, one this project's users could hit is filed in this project.
+
 ### Brief → pstack template (PRD-44 D3)
 
 When the child is a pstack `poteto-agent`, map `brief.text` fields to the pstack template so

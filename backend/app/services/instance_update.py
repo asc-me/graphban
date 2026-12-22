@@ -8,6 +8,17 @@ a failed feed fetch, or a running version that is still the `0.1.0` placeholder,
 unix socket, or `/opt/graphban/current` is a native install). The API container
 does not get a Docker socket. Native apply fetches the GitHub Release tarball
 and starts `graphban_host.py upgrade` — not the source zip.
+
+`FEED_URL` is the Stable channel. GitHub's `/releases/latest` is the release
+marked latest, and a pre-release is never that. A Beta cut is that same release
+with `prerelease` set; promoting it clears the mark and leaves the tarball's
+`digest` unchanged. A body that does not say whether it is a pre-release is
+`unknown`, not Stable.
+
+The box chooses Stable or Beta. Stable offers this feed, as before. Beta offers
+the newer of that cut and the newest pre-release. A choice that is not stored
+reads as Stable. Moving to Stable never offers a cut older than the version
+already running: the box stays on it and takes the next newer Stable release.
 """
 from __future__ import annotations
 
@@ -36,7 +47,11 @@ logger = logging.getLogger("graphban.instance_update")
 STATES = ("current", "available", "unknown")
 PLACEHOLDER_VERSIONS = frozenset({"", "unknown", "0.1.0"})
 FEED_URL = "https://api.github.com/repos/asc-me/graphban/releases/latest"
+RELEASES_URL = "https://api.github.com/repos/asc-me/graphban/releases?per_page=100"
 TAG_URL = "https://api.github.com/repos/asc-me/graphban/releases/tags/{tag}"
+CHANNEL_STABLE = "stable"
+CHANNEL_BETA = "beta"
+CHANNEL_UNKNOWN = "unknown"
 _FETCH_TIMEOUT = 3.0
 # httpx timeouts are per phase and do not cover name resolution, so the whole check
 # also runs under one wall-clock deadline (CHECK_DEADLINE).
@@ -45,6 +60,7 @@ CHECK_DEADLINE = 5.0
 # spend GitHub's whole unauthenticated 60/hour on its own. The Check button refreshes.
 CACHE_TTL = 600.0
 _TAG_PREFIX = re.compile(r"^v", re.I)
+_CALVER = re.compile(r"^(\d{4})\.(\d{2})\.(\d+)(?:\.(\d+))?$")
 _GH_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "graphban-api"}
 NOTES_STATES = ("present", "empty", "unknown")
 # Inside the API container. Compose mounts GRAPHBAN_APPLY_DIR here. Not a Settings
@@ -64,6 +80,9 @@ NOTE_PLACEHOLDER = (
 NOTE_UNREACHABLE = "could not reach the update feed — not current"
 NOTE_CURRENT = ""
 NOTE_AVAILABLE = ""
+NOTE_NEXT_STABLE = (
+    "This box stays on {version} and will take the next Stable release newer than it."
+)
 
 
 def running() -> dict:
@@ -110,6 +129,89 @@ def talk(msg: dict, path: str | None = None, *, timeout: float = _HELPER_TIMEOUT
         return {"ok": False, "error": type(e).__name__}
 
 
+def box_channel() -> str:
+    """The channel this box has chosen for `gban` and gbfleet to install (GRPH-2625).
+
+    The choice is the Updates setting stored on the box (GRPH-2624). No row, and a
+    blank column, read as Stable. That is the product default, not an unread field:
+    tools name the Stable install command until someone chooses. A feed body is
+    classified by `release_channel`; this function is the box's own choice, and the
+    two are not the same question.
+
+    Callers (`published_box_channel`, `/health`, MCP) have no session. The read opens
+    its own, so a choice stored on another request is what the next reply says.
+    """
+    from app.db import SessionLocal
+    from app.services.auto_update import box_channel as stored_channel
+
+    db = SessionLocal()
+    try:
+        return stored_channel(db)
+    finally:
+        db.close()
+
+
+def release_channel(body: dict) -> str:
+    """`stable`, `beta`, or `unknown`. A missing `prerelease` flag is unknown, not Stable.
+
+    A draft is unknown too: it is not a cut on either channel.
+    """
+    if not isinstance(body, dict) or body.get("draft") is True:
+        return CHANNEL_UNKNOWN
+    flag = body.get("prerelease")
+    if flag is True:
+        return CHANNEL_BETA
+    if flag is False:
+        return CHANNEL_STABLE
+    return CHANNEL_UNKNOWN
+
+
+def version_key(tag: str) -> tuple[int, int, int, int] | None:
+    """Box calver `YYYY.MM.N` or a patch `YYYY.MM.N.P`, or None when the tag is not one.
+
+    The fourth component is 0 when the tag has no patch suffix, so `2026.12.49.1`
+    is newer than `2026.12.49` and older than `2026.12.50`. None is unmeasured,
+    not older and not newer. A `.0` suffix is neither the base cut nor a patch.
+    """
+    tag = _TAG_PREFIX.sub("", (tag or "").strip())
+    m = _CALVER.fullmatch(tag)
+    if not m:
+        return None
+    year, month, n = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m.group(4) is None:
+        return (year, month, n, 0)
+    patch = int(m.group(4))
+    if patch < 1:
+        return None
+    return (year, month, n, patch)
+
+
+def newer_than(candidate: str, current: str) -> bool | None:
+    """True when `candidate` is a newer box calver than `current`.
+
+    None when either tag is not `YYYY.MM.N` or `YYYY.MM.N.P`.
+    """
+    a, b = version_key(candidate), version_key(current)
+    if a is None or b is None:
+        return None
+    return a > b
+
+
+def tarball_digest(body: dict, tag: str) -> str:
+    """Checksum GitHub recorded for `graphban-<tag>.tar.gz`. Empty when it recorded none.
+
+    Empty is unmeasured, not a match. Promotion keeps this digest: it does not upload
+    a new tarball, so a before and after that both carry it are the same file.
+    """
+    if not isinstance(body, dict):
+        return ""
+    want = f"graphban-{tag}.tar.gz"
+    for item in body.get("assets") or []:
+        if str(item.get("name") or "") == want:
+            return str(item.get("digest") or "").strip()
+    return ""
+
+
 def _parse_release(body: dict) -> dict | None:
     """Shared GitHub Release shape. `notes_body` is the markdown; missing/null is empty."""
     tag = _TAG_PREFIX.sub("", str(body.get("tag_name") or "").strip())
@@ -124,7 +226,14 @@ def _parse_release(body: dict) -> dict | None:
             break
     raw = body.get("body")
     notes_body = "" if raw is None else str(raw)
-    return {"tag": tag, "url": url, "asset": asset, "notes_body": notes_body}
+    return {
+        "tag": tag,
+        "url": url,
+        "asset": asset,
+        "notes_body": notes_body,
+        "channel": release_channel(body),
+        "digest": tarball_digest(body, tag),
+    }
 
 
 #: Where a release's rule-primitive contract ships: docs/rule-primitive-contract.json in the
@@ -200,8 +309,9 @@ _etags: dict[str, tuple[str, dict]] = {}
 #: tag -> parsed release from any successful fetch. Apply reads the advertised tag here
 #: instead of calling the API again.
 _by_tag: dict[str, dict] = {}
-#: The latest tag the feed last advertised ("" = none yet).
-_advertised: dict[str, str] = {"tag": ""}
+#: The cut this process last chose to offer, and the channel it chose for.
+#: `channel` "" is a choice made before channels existed: that cut is Stable.
+_advertised: dict[str, str] = {"tag": "", "channel": ""}
 #: Wall-clock epoch seconds before which no api.github.com call is made (0 = none).
 _backoff: dict[str, float] = {"until": 0.0}
 
@@ -212,6 +322,7 @@ def reset_github_state() -> None:
         _etags.clear()
         _by_tag.clear()
         _advertised["tag"] = ""
+        _advertised["channel"] = ""
         _backoff["until"] = 0.0
 
 
@@ -269,8 +380,11 @@ def _remember(url: str, resp, body: dict, rel: dict | None) -> None:
             _etags[url] = (etag, body)
         if rel and rel.get("tag"):
             _by_tag[rel["tag"]] = rel
-            if url == FEED_URL:
-                _advertised["tag"] = rel["tag"]
+            # The Stable feed's tag is a candidate, not the cut this process will
+            # install. Only `_remember_offer` names that cut, and it records the
+            # channel with it. Writing the tag here left the channel stale, so
+            # Install of the Stable feed tag could succeed on a Beta box that had
+            # already offered a newer pre-release.
 
 
 def _get_release(url: str, label: str) -> dict | None:
@@ -316,6 +430,72 @@ def fetch_latest() -> dict | None:
     return _get_release(FEED_URL, "update feed")
 
 
+def _normalise_release(rel: dict | None) -> dict | None:
+    """One release in the shape `_parse_release` returns.
+
+    A GitHub body (`tag_name`) is parsed. A dict that already has `tag` is kept,
+    and a missing `channel` is `unknown`, not Stable.
+    """
+    if not isinstance(rel, dict):
+        return None
+    if "tag" not in rel or "tag_name" in rel:
+        return _parse_release(rel)
+    tag = _TAG_PREFIX.sub("", str(rel.get("tag") or "").strip())
+    if not tag:
+        return None
+    ch = rel.get("channel")
+    if ch not in (CHANNEL_STABLE, CHANNEL_BETA, CHANNEL_UNKNOWN):
+        ch = CHANNEL_UNKNOWN
+    notes = rel["notes_body"] if "notes_body" in rel else rel.get("body")
+    return {
+        "tag": tag,
+        "url": str(rel.get("url") or ""),
+        "asset": str(rel.get("asset") or ""),
+        "notes_body": "" if notes is None else str(notes),
+        "channel": ch,
+        "digest": str(rel.get("digest") or ""),
+    }
+
+
+def fetch_release_list() -> list[dict] | None:
+    """Recent GitHub Releases, parsed. None when the list could not be read.
+
+    An empty list means GitHub returned none — looked, and there is no cut.
+    Never raises. Inside a rate-limit backoff it makes no call.
+    """
+    until = backoff_until()
+    if until:
+        _note_reason(_retry_note(until))
+        return None
+    try:
+        resp = httpx.get(RELEASES_URL, headers=_gh_headers(RELEASES_URL),
+                         timeout=_FETCH_TIMEOUT)
+        if resp.status_code != 200:
+            logger.warning("release list status=%s", resp.status_code)
+            if resp.status_code in (403, 429):
+                limited = _record_rate_limit(resp)
+                _note_reason(_retry_note(limited) if limited else
+                             f"GitHub returned {resp.status_code} — rate limited or throttled")
+            else:
+                _note_reason(f"GitHub returned {resp.status_code}")
+            return None
+        body = resp.json()
+        if not isinstance(body, list):
+            _note_reason("the releases list was not a list")
+            return None
+        out = []
+        for item in body:
+            rel = _normalise_release(item) if isinstance(item, dict) else None
+            if rel:
+                out.append(rel)
+        return out
+    except (httpx.TimeoutException, httpx.HTTPError, OSError, ValueError, TypeError,
+            KeyError) as e:
+        logger.warning("release list failed: %s", type(e).__name__)
+        _note_reason(f"could not reach GitHub ({type(e).__name__})")
+        return None
+
+
 def fetch_tag(tag: str) -> dict | None:
     """GitHub Release for one tag, or None on any failure (including 404). Never raises."""
     tag = _TAG_PREFIX.sub("", (tag or "").strip())
@@ -332,22 +512,33 @@ def cached_release(tag: str) -> dict | None:
     return _by_tag.get(_TAG_PREFIX.sub("", (tag or "").strip()))
 
 
-def _check_for_apply(*, hosted: bool | None = None, tag: str = "") -> dict:
-    """`check()` for apply: when THIS process's feed last advertised the requested tag,
-    reuse that record and make no api.github.com call, so Install works whenever Check
-    already succeeded here.
+def _box_channel(channel: str | None) -> str:
+    """Stable unless the box explicitly chose Beta. Anything else, including unset, is Stable."""
+    return channel if channel in (CHANNEL_STABLE, CHANNEL_BETA) else CHANNEL_STABLE
+
+
+def _check_for_apply(*, hosted: bool | None = None, tag: str = "",
+                     channel: str | None = None) -> dict:
+    """`check()` for apply: when THIS process last offered the requested tag on this
+    channel, reuse that record and make no api.github.com call, so Install works
+    whenever Check already succeeded here.
 
     The cache is per process, and the API runs several workers (GRPH-1673). Check can land
     on one worker and Install on another whose last advertised tag is older — often the
     version now running, which reads as `current` and refused the install with "no
-    advertised cut". So a cached record is reused only when it IS the tag being installed;
-    otherwise ask the feed again and decide on that answer."""
+    advertised cut". So a cached record is reused only when it IS the tag being installed
+    and it was chosen for the same channel; otherwise ask the feed again and decide on
+    that answer. A cached choice with no channel recorded is Stable."""
+    chosen = _box_channel(channel)
     advertised = _advertised["tag"]
     rel = _by_tag.get(advertised) if advertised else None
     want = _TAG_PREFIX.sub("", (tag or "").strip())
-    if rel is None or (want and rel.get("tag") != want):
-        return check(hosted=hosted)
-    return check(fetch=lambda: rel, fetch_running=cached_release, hosted=hosted)
+    cached_channel = _advertised.get("channel") or CHANNEL_STABLE
+    if rel is not None and want and rel.get("tag") == want and cached_channel == chosen:
+        releases = [rel] if rel.get("channel") == CHANNEL_BETA else []
+        return check(fetch=lambda: rel, fetch_running=cached_release, hosted=hosted,
+                     channel=chosen, fetch_releases=lambda: releases)
+    return check(hosted=hosted, channel=chosen, fetch_releases=fetch_release_list)
 
 
 def _run_concurrently(jobs: dict, deadline: float) -> tuple[dict, dict]:
@@ -380,21 +571,32 @@ def _run_concurrently(jobs: dict, deadline: float) -> tuple[dict, dict]:
     return dict(out), dict(reasons)
 
 
-_cache: dict = {"at": 0.0, "payload": None}
+_cache: dict = {"at": 0.0, "payload": None, "channel": "", "cuts": False}
 
 
-def check_cached(*, refresh: bool = False) -> dict:
+def invalidate_check_cache() -> None:
+    """Drop the cached check. A channel change must not keep serving the other channel."""
+    _cache.update(at=0.0, payload=None, channel="", cuts=False)
+
+
+def check_cached(*, refresh: bool = False, channel: str | None = None,
+                 cuts: bool = False) -> dict:
     """`check()` with a 10-minute cache. `refresh` bypasses it (the Check button) but
     not the rate-limit backoff: inside one, check() makes no GitHub call.
     Only a definite answer is cached; `unknown` is retried on the next call.
+
+    The cache is per channel. `cuts` asks for the newest cut on each channel, which
+    reads the releases list. Callers that do not pass it keep today's single feed read.
     """
+    chosen = _box_channel(channel)
     now = time.monotonic()
     hit = _cache["payload"]
-    if not refresh and hit is not None and now - _cache["at"] < CACHE_TTL:
+    same = (_cache.get("channel") or "") == chosen and bool(_cache.get("cuts")) == cuts
+    if not refresh and hit is not None and same and now - _cache["at"] < CACHE_TTL:
         return hit
-    payload = check()
+    payload = check(channel=chosen, fetch_releases=fetch_release_list if cuts else None)
     if payload["state"] != "unknown":
-        _cache["at"], _cache["payload"] = now, payload
+        _cache.update(at=now, payload=payload, channel=chosen, cuts=cuts)
     else:
         _cache["payload"] = None
     return payload
@@ -471,14 +673,15 @@ def _download_asset(url: str) -> bytes:
 
 
 def apply(tag: str, *, check_fn=None, send=None, native_start=None,
-          hosted: bool | None = None) -> dict:
+          hosted: bool | None = None, channel: str | None = None) -> dict:
     """Start an apply of the advertised latest tag. JWT gate is the router.
 
     Compose: host helper runs deploy.sh. Native: fetch tarball, start upgrade.
     Waiting for either to finish is wrong: both stop this process.
+    `channel` is the box's choice. Unset is Stable, the same offer as before.
     """
     payload = (check_fn(hosted=hosted) if check_fn is not None
-               else _check_for_apply(hosted=hosted, tag=tag))
+               else _check_for_apply(hosted=hosted, tag=tag, channel=channel))
     if payload["hosted"]:
         return {"ok": False, "status": 403, "error": "hosted instances are updated by the operator"}
     if not payload.get("apply"):
@@ -513,8 +716,25 @@ def apply(tag: str, *, check_fn=None, send=None, native_start=None,
             "via": via, **({"sha": got["sha"]} if got.get("sha") else {})}
 
 
-def check(*, fetch=None, fetch_running=None, run=None, hosted: bool | None = None,
-          helper=None, native=None) -> dict:
+def _remember_offer(offer: dict | None, channel: str) -> None:
+    """The cut this process will install, so a later apply on this worker makes no call."""
+    if not offer or not offer.get("tag"):
+        return
+    with _lock:
+        _by_tag[offer["tag"]] = offer
+        _advertised["tag"] = offer["tag"]
+        _advertised["channel"] = channel
+
+
+def _public_cut(rel: dict | None) -> dict | None:
+    if not rel:
+        return None
+    return {"tag": rel["tag"], "url": rel.get("url") or ""}
+
+
+def check(*, fetch=None, fetch_running=None, fetch_releases=None, run=None,
+          hosted: bool | None = None, helper=None, native=None,
+          channel: str | None = None) -> dict:
     """The three-state payload the Updates page renders. `fetch` is injectable so the
     CALL tests can pin the feed without opening a socket.
 
@@ -526,8 +746,17 @@ def check(*, fetch=None, fetch_running=None, run=None, hosted: bool | None = Non
     `empty`; a failed fetch is `unknown` — not the same. When `fetch=` is
     injected, the running tag is not fetched from GitHub unless `fetch_running`
     is passed.
+
+    `channel` is the box's choice. Unset is Stable, and Stable offers `fetch` exactly
+    as before. Beta offers the newer of that cut and the newest pre-release in
+    `fetch_releases`. Omitting `fetch_releases` does not look, so a Beta check then
+    says the list was not read rather than offering Stable as if it had looked.
+    A Stable cut older than the running version is not offered. A patch suffix
+    counts: `2026.12.49.1` is newer than `2026.12.49` and older than `2026.12.50`.
     """
+    chosen = _box_channel(channel)
     fetch_fn = fetch if fetch is not None else fetch_latest
+    releases_fn = fetch_releases
     if fetch_running is not None:
         running_fn = fetch_running
     elif fetch is None:
@@ -540,18 +769,58 @@ def check(*, fetch=None, fetch_running=None, run=None, hosted: bool | None = Non
     if version and version not in PLACEHOLDER_VERSIONS:
         # Concurrent with the latest fetch; dropped below when latest is the running tag.
         jobs["running"] = lambda: running_fn(version)
+    if releases_fn is not None:
+        jobs["releases"] = releases_fn
     done, reasons = _run_concurrently(jobs, CHECK_DEADLINE)
     timed_out = "latest" not in done
-    raw = done.get("latest")
+    raw = _normalise_release(done.get("latest")) if "latest" in done else None
+
+    if releases_fn is None or "releases" not in done:
+        release_rows = None
+        beta_unread = True
+    else:
+        release_rows = done.get("releases")
+        beta_unread = not isinstance(release_rows, list)
+
+    beta_rows: list[dict] = []
+    if isinstance(release_rows, list):
+        for item in release_rows:
+            rel = _normalise_release(item)
+            if rel and rel["channel"] == CHANNEL_BETA and version_key(rel["tag"]):
+                beta_rows.append(rel)
+    beta_cut = max(beta_rows, key=lambda c: version_key(c["tag"])) if beta_rows else None
+    beta_state = "unknown" if beta_unread else ("present" if beta_cut else "none")
+
+    stable_cut = raw
+    if stable_cut and stable_cut["channel"] == CHANNEL_STABLE:
+        stable_display = _public_cut(stable_cut)
+        stable_state = "present"
+    else:
+        stable_display = None
+        stable_state = "unknown"
+
+    offer = None
+    beta_blocked = False
+    if chosen == CHANNEL_BETA:
+        if beta_unread:
+            beta_blocked = True
+        else:
+            pool = list(beta_rows)
+            if (stable_cut and stable_cut["channel"] != CHANNEL_BETA
+                    and version_key(stable_cut["tag"])):
+                pool.append(stable_cut)
+            if pool:
+                offer = max(pool, key=lambda c: version_key(c["tag"]))
+    elif stable_cut and stable_cut["channel"] != CHANNEL_BETA:
+        offer = stable_cut
+
     latest = None
     latest_tag = ""
-    if raw and raw.get("tag"):
-        latest_tag = _TAG_PREFIX.sub("", str(raw["tag"]).strip())
-        latest = {
-            "tag": latest_tag,
-            "url": str(raw.get("url") or ""),
-            "asset": str(raw.get("asset") or ""),
-        }
+    if offer:
+        latest_tag = offer["tag"]
+        latest = {"tag": latest_tag, "url": offer.get("url") or "",
+                  "asset": offer.get("asset") or ""}
+
     hosted_flag = settings.hosted_mode if hosted is None else hosted
     present = helper if helper is not None else helper_present()
     nat = native if native is not None else native_present()
@@ -567,19 +836,33 @@ def check(*, fetch=None, fetch_running=None, run=None, hosted: bool | None = Non
 
     running_rel = None
     if version and version not in PLACEHOLDER_VERSIONS:
-        if raw and latest_tag == version:
+        if offer and offer["tag"] == version:
+            running_rel = offer
+        elif raw and raw["tag"] == version:
             running_rel = raw
         else:
-            running_rel = done.get("running")
+            running_rel = _normalise_release(done.get("running")) if "running" in done else None
+    running_channel = CHANNEL_UNKNOWN
+    if running_rel and running_rel.get("channel") in (
+            CHANNEL_STABLE, CHANNEL_BETA, CHANNEL_UNKNOWN):
+        running_channel = running_rel["channel"]
     notes_running = notes_payload(running_rel, version or "unknown")
     notes_latest = None
     if latest and latest_tag != version:
-        notes_latest = notes_payload(raw, latest_tag)
+        notes_latest = notes_payload(offer, latest_tag)
 
     base = {
         "state": "unknown",
-        "running": {"version": version or "unknown", "git_sha": got.get("git_sha") or "unknown"},
+        "channel": chosen,
+        "running": {
+            "version": version or "unknown",
+            "git_sha": got.get("git_sha") or "unknown",
+            "channel": running_channel,
+        },
         "latest": latest,
+        "cuts": {"stable": stable_display, "beta": _public_cut(beta_cut)},
+        "cuts_state": {"stable": stable_state, "beta": beta_state},
+        "hold": "",
         "notes": {"running": notes_running, "latest": notes_latest},
         "apply": can,
         "via": via,
@@ -587,19 +870,53 @@ def check(*, fetch=None, fetch_running=None, run=None, hosted: bool | None = Non
         "note": NOTE_UNREACHABLE,
         "feed_error": "",
     }
-    if raw is None:
+    if raw is None and "latest" in done:
+        base["feed_error"] = reasons.get("latest") or "the update feed returned nothing"
+    elif timed_out:
         base["feed_error"] = (
-            f"the update feed did not answer within {CHECK_DEADLINE:g}s"
-            if timed_out else (reasons.get("latest") or "the update feed returned nothing"))
+            f"the update feed did not answer within {CHECK_DEADLINE:g}s")
     if version in PLACEHOLDER_VERSIONS:
         base["note"] = NOTE_PLACEHOLDER
         return base
+    if beta_blocked:
+        # Looked for nothing, or the list did not answer. Do not offer Stable and
+        # call it the newest cut Beta could see.
+        base["latest"] = None
+        base["notes"]["latest"] = None
+        base["feed_error"] = (
+            reasons.get("releases") or "the Beta releases were not read — not current")
+        base["note"] = NOTE_UNREACHABLE
+        return base
     if latest is None:
+        if (chosen == CHANNEL_STABLE and stable_cut
+                and stable_cut["channel"] == CHANNEL_BETA):
+            base["note"] = (
+                "the latest feed release is a Beta pre-release — Stable does not offer it")
+            base["feed_error"] = ""
         return base
     if version == latest["tag"]:
+        _remember_offer(offer, chosen)
         base["state"] = "current"
         base["note"] = NOTE_CURRENT
         return base
+    order = newer_than(latest["tag"], version)
+    if order is False and chosen == CHANNEL_STABLE:
+        base["state"] = "current"
+        base["latest"] = None
+        base["notes"]["latest"] = None
+        base["hold"] = "next_stable"
+        base["note"] = NOTE_NEXT_STABLE.format(version=version)
+        base["feed_error"] = ""
+        return base
+    if order is False:
+        # Beta's newest considered cut is older than what is running. Do not install it.
+        base["state"] = "current"
+        base["latest"] = None
+        base["notes"]["latest"] = None
+        base["note"] = NOTE_CURRENT
+        base["feed_error"] = ""
+        return base
+    _remember_offer(offer, chosen)
     base["state"] = "available"
     base["note"] = NOTE_AVAILABLE
     return base

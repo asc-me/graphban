@@ -488,7 +488,28 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0273"]
+    assert script.get_heads() == ["0295"]
+    assert script.get_revision("0295").down_revision == "0294"  # GRPH-2689, project repositories
+    assert script.get_revision("0294").down_revision == "0293"  # GRPH-2690, item repo
+    assert script.get_revision("0293").down_revision == "0292"  # GRPH-2633, drain GitHub rate limits
+    assert script.get_revision("0292").down_revision == "0291"  # GRPH-2631, the org's GitHub App
+    assert script.get_revision("0291").down_revision == "0290"  # GRPH-2622, item backport
+    assert script.get_revision("0290").down_revision == "0289"  # GRPH-2651, bench vendor terms
+    assert script.get_revision("0289").down_revision == "0288"  # GRPH-2537, per-project spec ids
+    assert script.get_revision("0288").down_revision == "0287"  # GRPH-2662, attempt served model
+    assert script.get_revision("0287").down_revision == "0286"  # GRPH-2646, bench baseline provenance
+    assert script.get_revision("0286").down_revision == "0285"  # GRPH-2627, drain cycles
+    assert script.get_revision("0285").down_revision == "0284"  # GRPH-2598, drain host capabilities
+    assert script.get_revision("0284").down_revision == "0283"  # GRPH-2624, box release channel
+    assert script.get_revision("0283").down_revision == "0282"  # GRPH-2594, drain host scopes
+    assert script.get_revision("0282").down_revision == "0281"  # GRPH-2612, drain reservation waits
+    assert script.get_revision("0281").down_revision == "0280"  # GRPH-2596, displaced host seen
+    assert script.get_revision("0280").down_revision == "0279"  # GRPH-2596, drain host proof
+    assert script.get_revision("0279").down_revision == "0278"  # GRPH-2596, drain host id
+    assert script.get_revision("0278").down_revision == "0277"  # GRPH-2580, item contract stamp
+    assert script.get_revision("0277").down_revision == "0276"  # GRPH-2577, item filed_from
+    assert script.get_revision("0276").down_revision == "0275"  # GRPH-2576, project link removal
+    assert script.get_revision("0274").down_revision == "0273"  # GRPH-2532, not on console
     assert script.get_revision("0273").down_revision == "0272"  # GRPH-2531, spec held_hash
     assert script.get_revision("0272").down_revision == "0271"  # GRPH-2495, seat batch_of
     assert script.get_revision("0271").down_revision == "0270"  # GRPH-2447, attempt resume

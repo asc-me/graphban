@@ -35,8 +35,10 @@ say "signed off" about the attempt that bounced.
 """
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -251,6 +253,31 @@ def _cheap_models(db: Session, project_id: str | None) -> set[str]:
             if c.get("tier") == "cheap" and c.get("effective_model")}
 
 
+#: Seconds spent in the named phases of the brief currently being built.
+#: None unless `get_item_details` is timing that one call (GRPH-2639). A caller
+#: outside that window records nothing.
+brief_phases: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "brief_phases", default=None)
+
+
+class _brief_phase:
+    """Add this block's wall time onto `brief_phases[name]`, when a timer is set."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.started = 0.0
+
+    def __enter__(self) -> "_brief_phase":
+        self.started = time.perf_counter()
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        phases = brief_phases.get()
+        if phases is not None:
+            phases[self.name] = phases.get(self.name, 0.0) + (time.perf_counter() - self.started)
+        return False
+
+
 def _decider_tier(db: Session, item: Item) -> dict | None:
     """The `delegation.tier` decider's suggestion for a first delegation, or None.
 
@@ -365,7 +392,8 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
         if marked_s(item):
             return {"value": "s", "basis": "planner"}
         if db is not None and item is not None:
-            suggested = _decider_tier(db, item)
+            with _brief_phase("decider"):
+                suggested = _decider_tier(db, item)
             if suggested is not None:
                 return suggested
         return {"value": "cheap", "basis": "none"}
@@ -513,11 +541,24 @@ def test_scope_line(mode: str, engines: list[str] | None = None) -> str:
     return line
 
 
+# GRPH-2641. Appended to every mode, so the mode still decides a code defect in the
+# item's files. An operational problem the agent works around by hand (a read-only
+# deploy key, a refused merge, a doctor message, a missing docs step) is filed too,
+# or the next user hits it. Each mode carries its own copy: dropping it from one
+# mode must leave the others intact.
+_USER_COULD_HIT = (
+    "A problem you work around while building (tooling, config, credentials, drains, docs) "
+    "that a user could also hit is filed as a bug, even after a hand fix, naming what failed, "
+    "why nothing surfaced it, and what check would have; a problem in Graphban itself goes "
+    "upstream with `report_graphban_issue`, one this project's users could hit is filed in "
+    "this project."
+)
+
 _FOUND_BUG_BRIEF = {
     "fix_in_build": "a bug in the files of this item is fixed on this item; a bug outside them "
-                    "is a ticket.",
+                    "is a ticket. " + _USER_COULD_HIT,
     "file_ticket": "a bug found during the work is a new ticket, including a bug in this "
-                   "item's files.",
+                   "item's files. " + _USER_COULD_HIT,
 }
 
 
@@ -541,7 +582,8 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
           attempts: list[dict], test_scope: str | None = None,
           test_engines: list[str] | None = None,
           checklist_matched: list[str] | None = None, found_bug: str | None = None,
-          answered: list[dict] | None = None, guidance: list[dict] | None = None) -> str:
+          answered: list[dict] | None = None, guidance: list[dict] | None = None,
+          contract: dict | None = None) -> str:
     """Prose for a spawn prompt, derived from the fields and nothing else (D16). Deliberately
     excludes the lane and tier suggestions so a pasted brief cannot become the default."""
     lines = [f"Item {item.key}: {item.title}"]
@@ -596,6 +638,14 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
             lines.append(_CI_HANDOFF_LINE)
     if found_bug:
         lines.append(found_bug_line(found_bug))
+    if contract is not None:
+        # A filed item always says what the link's contract is. Omitting the
+        # line would read as "there is no contract" when nobody looked.
+        body = (contract.get("body") or "").strip() if contract.get("attached") else ""
+        if body:
+            lines.append("Contract:\n" + body)
+        else:
+            lines.append("Contract: " + (contract.get("reason") or "the link carries no contract"))
     lines.append(FIX_EXITS_LINE)
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
@@ -663,6 +713,11 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     readable = authz.readable_project_ids(db, user_id) if user_id else None
     blocked_by = [items_svc.render_ref(db, d, readable)
                   for d in prioritization.blocked_by(ctx, item)]
+    # GRPH-2579. Keys of linked-project dependencies whose work has not landed.
+    # Always present: an empty list means this brief looked and found none. The
+    # key stays out of `blocked_by`, which renders a far item the reader cannot
+    # see as a placeholder (GRPH-1063). The drain names the wait from this field.
+    cross_project_waits = prioritization.cross_project_waits(ctx, item)
     # Retired/rejected shards are not lessons (GRPH-1234).
     shards = db.scalars(select(MemoryShard).where(
         MemoryShard.item_id == item.id,
@@ -690,7 +745,8 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     policy_caps = policy.get("caps") if isinstance(policy, dict) else None
     if isinstance(policy_caps, dict) and policy_caps.get("period"):
         spend.update(period_spend(db, item.project_id, str(policy_caps["period"])))
-    measured_lane = measured_for_lane(db, item, caps)
+    with _brief_phase("measured"):
+        measured_lane = measured_for_lane(db, item, caps)
     mix = mix_counts(db, item.project_id)
     test_scope = rule_toggles.test_scope_mode(db, item.project_id)
     test_scope_text = test_scope
@@ -704,7 +760,11 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     guidance = rule_proposals.adopted_for_stage(
         db, item.project_id, rule_proposals.STAGE_OF_STATUS.get(item.status, "Build"),
         GUIDANCE_MAX)
-    return {
+    contract = None
+    if item.filed_from_project_id:
+        from app.services import project_links as project_links_svc
+        contract = project_links_svc.contract_for_filed_item(db, item)
+    out = {
         "item": item.key,
         "title": item.title,
         "summary": summary,
@@ -713,6 +773,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         "guidance": guidance,
         "touchpoints": touchpoints,
         "blocked_by": blocked_by,
+        "cross_project_waits": cross_project_waits,
         "ready": bool(items_svc.claimable(item)) and prioritization.ready(ctx, item),
         "checklist": checklist,
         "lessons": lessons,
@@ -733,7 +794,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
                       checklist=checklist, lessons=lessons, previous=previous,
                       attempts=attempts, test_scope=test_scope_text,
                       test_engines=test_engines, checklist_matched=checklist_matched, found_bug=found_bug,
-                      answered=answered, guidance=guidance),
+                      answered=answered, guidance=guidance, contract=contract),
         "test_scope": test_scope,
         "found_bug": found_bug,
         # PRD-41 D5 / D15: the set the resolver will score, inside the measured_for_lane cap.
@@ -747,6 +808,9 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         # resolves the tier. NOT in `text` — the spawn text carries no suggestion (PRD-35 D5).
         **fleet_profiles.attach(db, {}, user_id=user_id, project_id=item.project_id),
     }
+    if contract is not None:
+        out["contract"] = contract
+    return out
 
 
 def capabilities_of(item: Item | None) -> list[str]:

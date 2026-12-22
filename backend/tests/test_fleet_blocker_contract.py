@@ -32,6 +32,11 @@ FLEET = Path(__file__).resolve().parents[2] / "fleet" / "src" / "gbfleet"
 #: given a marker check below — that is the point.
 KNOWN_WRITERS = {
     ("supervisor.py", "merge_blocker(reason)"),
+    # GRPH-2579. `_absorb_wait` writes `text` from `cross_project_wait_text`.
+    # `sync_cross_project_waits` calls it for the brief pass and the scoped pass
+    # (GRPH-2614). `test_cross_project_wait_sentence_is_accepted` holds that
+    # sentence to the server rule.
+    ("supervisor.py", "text"),
     ("until_merge.py", "external_hold_text(checks)"),
     ("until_delegate.py", "text"),
     ("until_notices.py", "text"),
@@ -140,6 +145,63 @@ def test_merge_blocker_prefix_names_a_person():
     assert blocker_names_person_or_decision(prefix), prefix
     assert _accepted(prefix)
     assert _returns_use(_function("supervisor.py", "merge_blocker"), "MERGE_BLOCKER_PREFIX")
+
+
+def test_cross_project_wait_sentence_is_accepted(client, auth):
+    """`_absorb_wait` writes `blocker: text` from `cross_project_wait_text`.
+
+    `sync_cross_project_waits` calls it for the brief pass and the scoped pass
+    (GRPH-2614). The fleet posts that sentence through `update_item`. The
+    server accepts it because the other item's key resolves, and refuses the
+    same sentence when that key resolves to nothing — the mark alone is not a
+    hold the rule knows.
+    """
+    mark = _module_str("supervisor.py", "CROSS_PROJECT_WAIT")
+    assert _returns_use(
+        _function("supervisor.py", "cross_project_wait_text"), "CROSS_PROJECT_WAIT")
+    writer = _function("supervisor.py", "_absorb_wait")
+    built = [ast.unparse(n.value) for n in ast.walk(writer)
+             if isinstance(n, ast.Assign)
+             and any(isinstance(t, ast.Name) and t.id == "text" for t in n.targets)]
+    assert built == ["cross_project_wait_text(keys)"], built
+    writes = [ast.unparse(v) for name, v, fn in _writers()
+              if name == "supervisor.py" and fn is not None
+              and fn.name == "_absorb_wait"]
+    assert writes == ["text"], writes
+
+    def _make(title: str) -> dict:
+        response = client.post(
+            "/api/items", json={"title": title, "project_id": "core"}, headers=auth)
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body.get("id"), body
+        return body
+
+    other = _make("the other project's item")
+    waiter = _make("the item that waits")
+
+    from app.db import SessionLocal
+    from app.models import Item
+
+    db = SessionLocal()
+    try:
+        # `cross_project_waits` names `dep.key`, the rendered key, which is what
+        # the fleet puts in the sentence. The create reply's id is the stored id.
+        other_row = db.get(Item, other["id"])
+        waiter_row = db.get(Item, waiter["id"])
+        assert other_row is not None and waiter_row is not None
+        text = _rendered("supervisor.py", "cross_project_wait_text", {
+            "', '.join(keys)": other_row.key,
+            "CROSS_PROJECT_WAIT": mark,
+        })
+        assert text == f"waiting on {other_row.key} {mark}", text
+        item = SimpleNamespace(id=waiter_row.id, key=waiter_row.key, tags=[])
+        refuse_unnamed_blocker(db, item, text, tags=[])
+        missing = text.replace(other_row.key, "ZZZZ-999", 1)
+        with pytest.raises(Refused):
+            refuse_unnamed_blocker(db, item, missing, tags=[])
+    finally:
+        db.close()
 
 
 def test_dependency_hold_mark_is_a_gbfleet_hold():

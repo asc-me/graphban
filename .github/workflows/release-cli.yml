@@ -11,11 +11,26 @@
 # (and least-privileged) possible separate workflow". A change to the fleet release path
 # cannot publish graphban-cli, because graphban-cli's publisher trusts this file and no other.
 #
-#     git tag cli-v0.2.0 && git push origin cli-v0.2.0
+#     git tag cli-v0.2.0rc1 && git push origin cli-v0.2.0rc1   # publishes 0.2.0rc1
+#     git tag cli-v0.2.0    && git push origin cli-v0.2.0      # same commit: publishes 0.2.0
 #
-# THE TAG AND THE PYPROJECT MUST AGREE, and this refuses when they do not. Tagging a version
-# the file does not carry is the ordinary release mistake and it is unrecoverable in the way
-# that matters: a version on PyPI can never be reused, so a wrong one published once is
+# A BETA CUT is the tag cli-vX.Y.ZrcN. pyproject carries that rc version and this
+# publishes it. check-major-bump accepts the rc tag. An rc and the final of the same
+# X.Y.Z are not a major bump.
+#
+# A PROMOTION is the final tag on that same commit. pyproject still says X.Y.ZrcN.
+# check-tag-version accepts that, and beta-pypi sets the built version from the tag
+# before uv build. The wheel is the final. The commit is the pre-release's commit.
+#
+# A FINAL TAG WITH NO BETA PRE-RELEASE is not a promotion. beta-pypi rewrites the
+# checkout to X.Y.Zrc1 and the final is not uploaded. A version on PyPI can never be
+# reused, so publishing the final here would be Stable, forever.
+#
+# THE TAG AND THE PYPROJECT MUST AGREE, and this refuses when they do not. An rc tag
+# agrees with its rc version. A final agrees with the final version, or with the rc
+# version when this commit is that pre-release. Tagging a version the file does not
+# carry is the ordinary release mistake and it is unrecoverable in the way that
+# matters: a version on PyPI can never be reused, so a wrong one published once is
 # published forever and the only remedy is another number.
 #
 # A MAJOR BUMP IS HELD TO ITS RELEASE NOTES (GRPH-2524): docs/release-notes/<tag>.md in the
@@ -46,23 +61,27 @@ jobs:
       - name: Refuse a major bump whose release notes do not say what breaks
         run: python3 scripts/graphban_release.py check-major-bump "$GITHUB_REF_NAME" --ref "$GITHUB_SHA"
 
+      # A final version is published from its Beta pre-release's commit. An rc tag is
+      # the Beta cut; this step does not turn it into a Stable release.
+      - name: A final version is the same commit as its Beta pre-release
+        run: python3 scripts/graphban_release.py check-promotion "$GITHUB_REF_NAME" --ref "$GITHUB_SHA"
+
+      # The gban formula is Formula/gban.rb in github.com/asc-me/homebrew-tap
+      # (docs/releasing.md, "Then Homebrew"). This repository does not contain it,
+      # so this step does not bump it and gates nothing: it prints
+      # homebrew_follows=true only for a Stable cli-vX.Y.Z tag, which is when a
+      # person updates that tap. A Beta tag prints homebrew_follows=false and the
+      # tap stays.
+      - name: Homebrew follows Stable only
+        run: python3 scripts/graphban_release.py homebrew-channel "$GITHUB_REF_NAME"
+
       - name: Check the tag and cli/pyproject.toml agree
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          want="${TAG#cli-v}"
-          have=$(python3 - cli/pyproject.toml <<'PY'
-          import sys, tomllib
-          print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])
-          PY
-          )
-          if [ "$want" != "$have" ]; then
-            echo "::error::tag $TAG says $want, cli/pyproject.toml says $have."\
-                 "Nothing is published: a version on PyPI can never be reused."
-            exit 1
-          fi
-          echo "publishing graphban-cli $have from cli/"
+        run: python3 scripts/graphban_release.py check-tag-version "$GITHUB_REF_NAME" --pyproject cli/pyproject.toml --ref "$GITHUB_SHA"
+
+      # An rc tag is already that pre-release. A promotion writes the final version
+      # from the tag. A final tag with no pre-release is rewritten to X.Y.Zrc1.
+      - name: Set the built version from the tag
+        run: python3 scripts/graphban_release.py beta-pypi "$GITHUB_REF_NAME"
 
       - run: uv build --out-dir dist cli
       - name: Check the artifacts before anything leaves the machine

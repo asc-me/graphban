@@ -116,6 +116,9 @@ class Report:
     #: scope over a rolling 24 hours, the cap that binds, `reached`, `over_by`), plus `stopped`,
     #: the sentence for whatever stopped minting ("" when nothing did). None on a one-scope run.
     drain_spend: dict | None = None
+    #: GRPH-2594. `joined <record>` when a `--prd` / `--line` run joined another host's
+    #: record. Absent when this run did not join. One value per start, not per cycle.
+    joined: str | None = None
     #: GRPH-2428. `{count, stalled, reason, stopped}`: passes in a row that spawned children
     #: and moved nothing, whether that reached the limit (with the reason), and the items
     #: the drain no longer spawns for. None when the run ended before a pass could be
@@ -130,6 +133,10 @@ class Report:
     #: length (`events.Wake.record` for the rest). Absent on a run that never waits; `[]`
     #: when it could have and no cycle was held.
     stages: dict | None = None
+    #: GRPH-2612. Time items waited because a reservation held their cluster, and the paths
+    #: they waited on. Always present in `as_json`. `measured: false` is "not looked", not
+    #: "nothing waited". None on the dataclass means "read the live recorder".
+    reservation_waits: dict | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -147,6 +154,15 @@ class Report:
                if self.wave and self.wave.review_waits else {}),
             **({"lease_lapsed_live": list(self.wave.lease_lapsed_live)}
                if self.wave and self.wave.lease_lapsed_live else {}),
+            # GRPH-2576. Absent when the drain did not read links. "" means it
+            # read and none are gone; the sentence means one filing says gone.
+            **({"link_status": self.wave.link_status}
+               if self.wave and self.wave.link_status is not None else {}),
+            # GRPH-2579. Absent when briefs were not read. [] means they were
+            # read and no item waits on a linked project. A sentence names the
+            # other project's item.
+            **({"cross_project_waits": list(self.wave.cross_project_waits)}
+               if self.wave and self.wave.cross_project_waits is not None else {}),
             "review": list(self.review),
             # GRPH-1188: with `--prd`, items in review that belong to another PRD or to none.
             # Informational only — this run neither spawns for them nor fails on them, since
@@ -163,6 +179,8 @@ class Report:
                 "drain_reads": self.drain_reads or 0,
                 "scopes_left": list(self.scopes_left or [])}
                if self.drain is not None else {}),
+            # GRPH-2594. Once per start, the record a `--prd` / `--line` run joined.
+            **({"joined": self.joined} if self.joined else {}),
             # GRPH-2400. Only on a `--drain` run: which scope used what, against which cap.
             # Beside `spend` below, which is this RUN's own children; this is the drain's
             # rolling 24 hours as the server counts it, across every host and restart.
@@ -181,6 +199,11 @@ class Report:
             # `idle` for hours with the refusal only in the observe log.
             "refused": [dict(row) for row in (
                 self.wave.delegate_refused if self.wave else [])],
+            # GRPH-2701. Always present. Empty means this pass found no touchpoint that
+            # names a directory of this repo and no file in it. A missing key reads as
+            # "another repo", which is how a wrong path sat for hours with no notice.
+            "touchpoints_missing": [dict(row) for row in (
+                self.wave.touchpoints_missing if self.wave else [])],
             "headroom_bytes": self.wave.headroom_at_start if self.wave else None,
             # PRD-41 D21 / criterion 24: every stage of every resolution. Always present;
             # empty means this run resolved nothing, not that the record was not kept.
@@ -224,6 +247,11 @@ class Report:
             # empty by default, so "none observed" cannot be read as "not checked".
             "substituted": {k: list(v) for k, v in (self.wave.substituted.items()
                                                     if self.wave else [])},
+            # GRPH-2662. Always present. "" means this run saw no usage record that
+            # disagreed with its request, not that the ledger was never consulted.
+            # A missing key would read the same way, which is how a free sign-in
+            # would keep serving a model the drain never named.
+            "model_notice": self.wave.model_notice if self.wave else "",
         }
         # GRPH-1247. Every exhausted entitlement with the vendor's own reset text, quoted.
         # GRPH-1346. Always present: 0 means every record landed, not "not counted".
@@ -252,6 +280,11 @@ class Report:
         # GRPH-2118. Always present. adapter -> why this run stopped spawning it (the
         # adapter and the last line its child printed). Empty means none was called dead.
         payload["adapters_dead"] = dict(self.wave.adapters.dead) if self.wave else {}
+        # GRPH-2665. Always present. adapter -> model -> the vendor's reset. Empty means
+        # no model was held; a missing key would read as that, including when a limit
+        # was what stopped the adapter.
+        payload["models_limited"] = (
+            outcome_mod.models_limited_view(self.wave.adapters) if self.wave else {})
         # GRPH-1024. Always present, zero included. `held_in_base` is how many items
         # this wave refused to rebuild because their work is already in the base;
         # `in_base` names each one and the signal it believed. Zero means it looked
@@ -268,6 +301,14 @@ class Report:
             payload["stages"] = dict(self.stages)
         if self.detail:
             payload["detail"] = self.detail
+        # GRPH-2612. Always present. A missing key reads as "nothing waited", which is the
+        # reading an unmeasured drain must not give. The field, when set, is the snapshot
+        # `run` froze; otherwise the live recorder, which is unmeasured until it looks.
+        waits = self.reservation_waits
+        if waits is None:
+            from .until_delegate import reservation_summary
+            waits = reservation_summary()
+        payload["reservation_waits"] = waits
         return payload
 
 
@@ -286,7 +327,8 @@ def _prd_stuck(planner: Graphban, prd: str, wave: Wave, waits: list[str],
     stuck = outcome_mod.unfinished(
         items, dependency_holds=holds,
         review_waits=list(wave.review_waits) + list(waits),
-        delegate_refused=list(wave.delegate_refused))
+        delegate_refused=list(wave.delegate_refused),
+        touchpoints_missing=list(wave.touchpoints_missing))
     return stuck, items, holds
 
 
@@ -311,7 +353,9 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
         found = outcome_mod.classify(
             reason, items, spawned=len(wave.spawned),
             dependency_holds=holds,
-            review_waits=list(wave.review_waits), delegate_refused=list(wave.delegate_refused))
+            review_waits=list(wave.review_waits),
+            delegate_refused=list(wave.delegate_refused),
+            touchpoints_missing=list(wave.touchpoints_missing))
         open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
         got = planner.post_drain_notice(prd=prd, outcome=found.state, open_items=open_items)
     except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
@@ -336,6 +380,46 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
     return notice
 
 
+def rate_limit_text(events) -> str:
+    """The sentence a drain posts for its active GitHub holds (GRPH-2633): one clause per
+    identity, naming the limit and the reset. Empty when nothing holds — the reset passed.
+    The limit is capitalised as the hosts view capitalises it: GitHub's GraphQL limit."""
+    parts = []
+    for ev in events:
+        reset = (ev.reset_at.strftime("%Y-%m-%dT%H:%M:%SZ") if ev.reset_at
+                 else "the reset could not be read")
+        label = {"graphql": "GraphQL", "rest": "REST"}.get(ev.limit, ev.limit)
+        parts.append(f"waiting on GitHub's {label} limit for {ev.identity} until {reset}")
+    return "; ".join(parts)
+
+
+def notify_rate_limit(planner: Graphban, drain: str, *,
+                      posted: str | None = None) -> str | None:
+    """Post this drain's GitHub rate-limit wait once per change (GRPH-2633).
+
+    `posted` is the last text this run landed (None: never posted). The same text is not
+    posted again; when the reset passes, the empty text clears the notice. A failed post
+    returns `posted` unchanged, so the next cycle retries. No item status is written.
+    Returns the new `posted` value.
+    """
+    from . import github_rate
+    if not drain:
+        return posted
+    text = rate_limit_text(github_rate.active())
+    if text == (posted or ""):
+        return posted
+    post = getattr(planner, "post_drain_notice", None)
+    if not callable(post):
+        return posted
+    try:
+        post(outcome="rate_limit", drain=drain, text=text)
+    except Exception as exc:  # noqa: BLE001 — an unread notice is posted next cycle
+        observe.emit("wait", item="", kind="rate_limit_notice",
+                     detail=f"rate-limit notice not posted: {exc}")
+        return posted
+    return text
+
+
 #: How long an unchanged set of local wave branches is trusted before the prune asks again.
 #: The answer only moves when a branch moves or a PR changes state; this bounds the second.
 PRUNE_RECHECK_SECONDS = 600.0
@@ -349,6 +433,12 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     None is "unknown", and the prune then deletes nothing: an unread listing is not
     "no open PR".
     """
+    from . import github_rate
+    # GRPH-2633. A spent GraphQL budget is not asked again before the reset (the pr
+    # lookups speak GraphQL, GRPH-1752's rule). The gate's answer reads as the same limit,
+    # so this is an unread listing — the prune deletes nothing.
+    if github_rate.gate(repo, limit="graphql") is not None:
+        return None
     try:
         done = subprocess.run(
             ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
@@ -357,6 +447,7 @@ def _wave_prs(repo: Path) -> list[dict] | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    github_rate.note(done, repo=repo)
     if done.returncode != 0:
         return None
     try:
@@ -368,9 +459,66 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     return [r for r in rows if isinstance(r, dict)]
 
 
+def notify_worktree_unavailable(planner: Graphban, *, item: str, path: str,
+                                prd: str | None = None,
+                                on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """One drain notice when a spawn cannot get a worktree (GRPH-2679).
+
+    The notice names the item and the path. A line drain has no PRD to post
+    against; the service record and `on_notice` still carry it. The same text
+    posted again changes nothing.
+    """
+    reason = f"no worktree: {path}"
+    open_items = [{"item": item or "?", "reason": reason}]
+    if prd:
+        try:
+            got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                            open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            observe.emit("drain_notice_failed", detail=str(exc))
+            return None
+        if not got.get("changed"):
+            return None
+    notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
+              "reason": reason, "item": item, "path": str(path),
+              "sent_at": datetime.now(timezone.utc).isoformat()}
+    drain = service_drain(prd)
+    if drain is not None:
+        from . import service as service_mod
+
+        last = service_mod.last_notice(drain["service"]) or {}
+        if (not prd and last.get("outcome") == outcome_mod.STALLED
+                and last.get("open") == open_items):
+            return None
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    observe.emit("worktree_unavailable", item=item or "", path=str(path), detail=reason)
+    return notice
+
+
+def _live_worktree_paths(children) -> list[Path]:
+    """Checkouts a running child holds. An exited child holds nothing."""
+    paths: list[Path] = []
+    for child in children or []:
+        if not getattr(child, "running", False):
+            continue
+        path = getattr(child, "worktree", None)
+        if path:
+            paths.append(Path(path))
+    return paths
+
+
 def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
                       *, prs: Callable[[Path], list[dict] | None] = _wave_prs,
-                      clock: Callable[[], float] = time.monotonic):
+                      clock: Callable[[], float] = time.monotonic,
+                      leases=None, children=None,
+                      done_items: Collection[str] | None = None,
+                      done_of: Callable[[], Collection[str] | tuple] | None = None,
+                      finished_branches: Collection[str] | None = None):
     """Delete this wave's spent local branches at the start of a cycle (GRPH-2234).
 
     The rules are `wt_mod.prune_wave_branches`. Here is only when to ask: not when the
@@ -378,6 +526,20 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
     unchanged and was asked about less than PRUNE_RECHECK_SECONDS ago. One `branch_prune` event per run,
     with the count removed and each kept branch's reason. A failure is logged, never
     raised: a prune that cannot run must not stop the drain.
+
+    `leases` is the drain record's lease rows (`fleet_status.drains[].leases`), every
+    host and every scope. A live row's branch is kept. None is "this run has no record".
+
+    Before the branch delete, a checkout is removed when no running child holds it
+    and its item is done or its lease has lapsed (GRPH-2679). The item is the
+    lease row, or — once that row is gone — the branch's item record and the seat
+    instruction in the checkout. The branch is kept when it still has commits the
+    trunk does not. A dirty checkout is left and named on the `branch_prune`
+    event. `done_items` is the done set; `finished_branches` is branches whose
+    recorded items are all done. `done_of` is asked only when this cycle actually
+    prunes, so a skipped cycle does not read the ledger. It may return the done
+    set, or `(done ids, finished branches)` from one read. An unread answer is
+    not "every item is done".
     """
     try:
         branches = wt_mod.wave_branches(repo, wave_name)
@@ -388,7 +550,40 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
         if (state.get("fingerprint") == fingerprint
                 and now - state.get("at", float("-inf")) < PRUNE_RECHECK_SECONDS):
             return None
-        pruned = wt_mod.prune_wave_branches(repo, wave_name, base, prs(repo))
+        recorded = finished_branches
+        if done_items is None and done_of is not None:
+            try:
+                got = done_of()
+            except Exception:  # noqa: BLE001 — unread is not "every item is done"
+                got = ()
+            # One ledger read returns the done ids and the branches they record.
+            # A bare set is the ids alone, which removes nothing the lease does not.
+            if (isinstance(got, tuple) and len(got) == 2
+                    and not isinstance(got[0], (str, bytes))):
+                done_items, recorded = got
+            else:
+                done_items = got
+        # GRPH-2679. Drop finished checkouts first, so a branch whose only keeper
+        # was the worktree can then be judged by the branch rules. A dirty checkout
+        # and one a live child holds stay, and the event names the dirty ones.
+        # `recorded` is the item's branch, not the lease: the lease row is gone
+        # by the time a finished child is pruned.
+        released = wt_mod.release_finished_worktrees(
+            repo, wave_name, leases=leases, done_items=done_items,
+            live_paths=_live_worktree_paths(children),
+            finished_branches=recorded)
+        # GRPH-2597. The record's live leases, not this host's own. Dropping `leased`
+        # here deletes a branch another host is building, including one on a scope
+        # this host does not seat.
+        pruned = wt_mod.prune_wave_branches(
+            repo, wave_name, base, prs(repo),
+            leased=wt_mod.live_lease_branches(leases))
+        for name in released.dirty:
+            pruned.kept[name] = wt_mod.KEPT_DIRTY
+        for name in released.held:
+            pruned.kept[name] = wt_mod.KEPT_LIVE
+        pruned.worktrees_removed = list(released.removed)
+        pruned.left_dirty = list(released.dirty)
     except Exception as exc:  # noqa: BLE001 — best effort, said once per cycle it fails
         observe.emit("branch_prune_failed", wave=wave_name,
                      detail=f"{type(exc).__name__}: {exc}")
@@ -399,6 +594,8 @@ def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
     observe.emit(
         "branch_prune", wave=wave_name, removed=len(pruned.removed),
         kept=dict(pruned.kept), skipped=pruned.skipped,
+        dirty=list(pruned.left_dirty),
+        worktrees_removed=list(pruned.worktrees_removed),
     )
     return pruned
 
@@ -732,6 +929,15 @@ def stage_timings_path(repo: Path | str, state: Path | str | None = None, *,
     if state:
         return Path(state) / f"stage-timings.{tag}.json"
     return state_root() / f"{repo_key(repo_root(repo))}.stage-timings.{tag}.json"
+
+
+def reservation_waits_path(repo: Path | str, state: Path | str | None = None, *,
+                           scope: str = "") -> Path:
+    """Where this drain's open reservation waits persist, beside the stage record (GRPH-2612)."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"reservation-waits.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.reservation-waits.{tag}.json"
 
 
 def _pass_items(wave: Wave, progress: dict, record: dict) -> list[str]:

@@ -172,7 +172,10 @@ gbfleet mcp --repo . --server <url> --project <project> \
 ```
 
 - **`--project` matters when the credential spans several projects.** It is named on every
-  call so the spawn lands where the seats were minted.
+  call so the spawn lands where the seats were minted. Left out, `gbfleet mcp` resolves the
+  project from the checkout (git remote, then directory name) and exits 2 when that names
+  none or several; `--repo` left out is the checkout around cwd
+  ([`fleet/README.md`](../fleet/README.md)).
 - **`--tier` is optional.** A flag, when present, *is* the resolution, and the spawn reply
   says `source: flag`. Without one, the tier resolves through the shipped preference matrix
   — harness × model × lane × tier, filtered by what is installed on this machine, your
@@ -297,6 +300,9 @@ clear it.
 ---
 
 ## 8. The refusals, and what each looks like
+
+A touchpoint may name one function or class as `path::name`, the code map's symbol form, as well as a whole file. Two items that name different symbols of the same file are different clusters, so one drain can seat both. A touchpoint that names the whole file, or a `path::name` the code map cannot place (the file failed to parse, the map is stale for it, or the name is not in the map), reserves the whole file. A real merge conflict still goes back to the builder to rebase.
+
 
 | Symptom | What it means |
 | --- | --- |

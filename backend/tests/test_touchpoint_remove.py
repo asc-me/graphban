@@ -107,17 +107,20 @@ def test_rest_patch_removes_touchpoints_and_plain_field_still_unions(client, aut
     assert r.json()["touchpoints"] == ["a.py", "b.py"]
 
 
-WIDE = "backend/alembic/versions/*"  # a hard area (fleet.HARD_AREAS)
+WIDE = "backend/alembic/versions/*"  # listed as exclusive for this test; the default is empty
 
 
-def test_claim_that_collided_only_on_a_removed_path_now_succeeds(db):
+def test_claim_that_collided_only_on_a_removed_path_now_succeeds(db, monkeypatch):
     """Acceptance 3. The holder's `backend/alembic/versions/*` refuses a second agent's claim
     on a file under it; once the holder removes that glob, the same claim goes through.
 
     The held path is a HARD area on purpose. Since GRPH-1389 an ordinary overlap (`wide/*`)
     is a soft lease that never refuses a claim, so only a hard area can set up the refusal
-    this test needs."""
+    this test needs. GRPH-2607 dropped migrations from the platform default, so this test
+    lists the directory itself."""
     from app.models import Agent
+
+    monkeypatch.setattr(fleet_svc, "HARD_AREAS", ("backend/alembic/versions",))
 
     holder = _agent(db)
     it = _item(db, ["a.py", WIDE], status="in_progress", claimed_by=holder)

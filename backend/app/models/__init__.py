@@ -16,12 +16,15 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
+    and_,
     event,
     select,
     false,
@@ -188,6 +191,10 @@ class Project(Base):
     # normalize_repo_url). `gban setup` matches a checkout's git remote against it before it falls
     # back to the name match. NULL = never set — not "no repository".
     repo_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Every repository this project owns, normalized, `repo_url` first (GRPH-2689). A checkout
+    # whose remote is ANY of them resolves to this project. Written only through
+    # services/projects.set_repos / set_repo_url, which keep `repo_url == repos[0]`. [] = never set.
+    repos: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
     # Publish to org (GRPH-1674): what a linked box sends the console for this project.
     # Both on by default, for new projects and (via the migration's server_default) existing
     # ones. An unlinked box publishes nothing whatever these say (box_push.publish_enabled).
@@ -208,6 +215,11 @@ class Project(Base):
     watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # Spec sync protocol 2 (GRPH-2532): a digest of the last held-versions report the console
+    # acknowledged for this project (`POST /api/sync/specs/held`). The box reports again when
+    # what it holds hashes differently. Empty = never reported, which the console reads as
+    # unavailable, so the first protocol 2 sync always reports.
+    spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
 
     @property
     def publish_to_org(self) -> dict:
@@ -710,6 +722,18 @@ class TeamGrant(Base):
     __table_args__ = (UniqueConstraint("team_id", "project_id", name="uq_team_grant"),)
 
 
+#: A filed item the linking project took back before the linked project claimed
+#: it (GRPH-2578). A tag, not a status: that project never sets status. Claim
+#: skips a row that carries it. Missing means not withdrawn.
+LINK_WITHDRAWN_TAG = "link:withdrawn"
+
+#: A person or a planner asks for a fix to be cherry-picked onto the long-lived
+#: `stable` branch (GRPH-2622). A builder does not set this. The `backport`
+#: column tracks whether that cherry-pick has landed; the tag is the request.
+BACKPORT_TAG = "backport: stable"
+BACKPORT_STATES = ("marked", "pending", "on_stable", "conflict")
+
+
 class Item(Base):
     __tablename__ = "items"
 
@@ -735,6 +759,11 @@ class Item(Base):
     #: which is enforced by which ROUTE carries the field rather than by a check: the REST
     #: patch takes a bearer JWT and no agent credential reaches it.
     reach: Mapped[str] = mapped_column(String, default="repo", server_default="repo")
+    #: WHICH repository this item builds in (GRPH-2690, P127 "Several repositories per
+    #: project"), normalized like `Project.repo_url` (`github.com/acme/api`). NULL builds in
+    #: the project's first repository (`items.item_repo`), so every row that predates the
+    #: column keeps building where it always did. A drain claims only its own repository's.
+    repo: Mapped[str | None] = mapped_column(String, nullable=True)
     #: What KIND of change this is: `feature`, `fix`, `chore`, or empty = NOT RECORDED
     #: (GRPH-1358), so a release can say which of its changes are new features. Empty is not
     #: "not a feature": rows that predate the column stay empty, because guessing would put a
@@ -820,9 +849,17 @@ class Item(Base):
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's
-    # FROZEN id, never a rendering, like `prd_id`. Mutually exclusive with `prd_id`, and only
-    # a `fix` may carry it: `services/items.py:check_line`.
+    # FROZEN id, never a rendering, like `prd_id`. Mutually exclusive with `prd_id`. Only
+    # a `fix` may carry it, or a `chore` filed through a project link: `check_line`.
     line_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    # Filed through a project link (GRPH-2577). All four stay null on an item that was
+    # not: omitting the object is "not filed through a link", and a null object on every
+    # row would say the same thing. `filed_by_agent_id` and `filed_waiting_item_id` are
+    # null when that fact was absent, which a read says in words.
+    filed_from_project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_waiting_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # `security` or empty (GRPH-1683); only a fix carries it.
     severity: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
     prd_section: Mapped[str] = mapped_column(String, default="")
@@ -877,6 +914,16 @@ class Item(Base):
     # because someone dismissed it. NULL means work started before this was recorded, and
     # no claim about which intent it targeted can honestly be made.
     baseline_at_claim: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The contract versions this item's work started against (GRPH-2580). Null
+    # means it did not start against a contract: a first version published later
+    # is not a change of something this item started on. A map of link id to
+    # {spec_id, version, content_hash}, written once and never overwritten.
+    contract_at_start: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # What the holder has acknowledged, per link id: the contract's content hash,
+    # or "" when the contract was gone and that absence was acknowledged. Null
+    # means nobody has acknowledged a contract change. A later version, a new
+    # hash, flags again.
+    contract_ack: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Fidelity (AL-68): `low` = specifiable in words now; `high` = needs a prototype
     # to answer (the grill → prototype → grill handoff). Routes prototype-first work.
     fidelity: Mapped[str] = mapped_column(String, default="low")  # low | high
@@ -901,6 +948,41 @@ class Item(Base):
     resolution: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Hide this blocker from triage until then (GRPH-1137). NULL = not snoozed.
     snoozed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Cherry-pick of this item onto `stable` (GRPH-2622). NULL means it is not a
+    # backport. The tag without a column is "marked, not started". A missing or
+    # unknown state is `marked`, and `on_stable` is true only for that exact state,
+    # so an empty column never reads as the fix having reached stable.
+    backport: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    @property
+    def backport_public(self) -> dict | None:
+        """What the board reads. None when this item is not a backport.
+
+        `on_stable` is a separate boolean from `state` so a client that only
+        checks the boolean cannot treat a missing column as landed.
+        """
+        raw = self.backport if isinstance(self.backport, dict) else None
+        tagged = BACKPORT_TAG in (self.tags or [])
+        if raw is None and not tagged:
+            return None
+        state = str((raw or {}).get("state") or "")
+        if state not in BACKPORT_STATES:
+            state = "marked"
+
+        def _text(key: str) -> str:
+            value = (raw or {}).get(key)
+            return value if isinstance(value, str) else ""
+
+        return {
+            "target": "stable",
+            "state": state,
+            "on_stable": state == "on_stable",
+            "pr": _text("pr"),
+            "main_commit": _text("main_commit"),
+            "stable_commit": _text("stable_commit"),
+            "branch": _text("branch"),
+            "needs_signoff": bool((raw or {}).get("needs_signoff")),
+        }
 
     @property
     def delivered(self) -> bool:
@@ -944,6 +1026,34 @@ class Item(Base):
     @property
     def line_key(self) -> str | None:
         return _key_of(self, self.line_id, "line")
+
+    @property
+    def filed_from(self) -> dict | None:
+        """Provenance of an item filed through a project link, or None.
+
+        None means this item was not filed through a link. A filed item always
+        names the linking project. `agent_id` is null when the call had no agent.
+        `waiting_item_id` is the waiting item's rendered key, the stored id when
+        that item is gone, or null when none was named.
+        """
+        if not self.filed_from_project_id:
+            return None
+        waiting = None
+        if self.filed_waiting_item_id:
+            session = object_session(self)
+            other = session.get(Item, self.filed_waiting_item_id) if session is not None else None
+            waiting = other.key if other is not None else self.filed_waiting_item_id
+        out = {
+            "project_id": self.filed_from_project_id,
+            "agent_id": self.filed_by_agent_id,
+            "key_id": self.filed_by_key_id,
+            "waiting_item_id": waiting,
+        }
+        # Present only when withdrawn. A missing key is "still filed", and a
+        # false on every other row would read as a check that did not happen.
+        if LINK_WITHDRAWN_TAG in (self.tags or []):
+            out["withdrawn"] = True
+        return out
 
 
 @event.listens_for(Item.status, "set", active_history=True)
@@ -1575,7 +1685,10 @@ class Line(Base):
 class Prd(Base):
     __tablename__ = "prds"
 
-    id: Mapped[str] = mapped_column(String, primary_key=True)  # frozen; see Item.id
+    # Identity is ``(project_id, id)`` (GRPH-2537). The stored id is still frozen on an
+    # unlinked box. A linked box may rewrite it when the console renumbers the spec; two
+    # projects on one box may each hold the console's ``PRD-1``.
+    id: Mapped[str] = mapped_column(String)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     number: Mapped[int] = mapped_column(Integer)  # renders as <TAG>-P<number>
     title: Mapped[str] = mapped_column(String)
@@ -1668,12 +1781,17 @@ class Prd(Base):
     body_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=True
     )
-
-    versions: Mapped[list[PrdVersion]] = relationship(
-        back_populates="prd", cascade="all, delete-orphan", order_by="desc(PrdVersion.id)"
+    # Minted locally because the console allocator could not be reached (GRPH-2537).
+    # Cleared when ``POST /api/sync/specs/ids`` names the id, before the spec is pushed.
+    # A clash on the push never renumbers a row this flag is still set on.
+    spec_id_provisional: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
     )
 
-    __table_args__ = (UniqueConstraint("project_id", "number", name="uq_prd_number"),)
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "id", name="pk_prds"),
+        UniqueConstraint("project_id", "number", name="uq_prd_number"),
+    )
 
     project: Mapped[Project] = relationship()
 
@@ -1713,7 +1831,8 @@ class GrillTurn(Base):
     __tablename__ = "grill_turns"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     # Position in the conversation. Unique per PRD so a double-submit can't interleave.
     seq: Mapped[int] = mapped_column(Integer)
     role: Mapped[str] = mapped_column(String)  # "agent" (question) | "user" (answer)
@@ -1726,7 +1845,13 @@ class GrillTurn(Base):
     actor: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
-    __table_args__ = (UniqueConstraint("prd_id", "seq", name="uq_grill_turn_seq"),)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_grill_turns_prd",
+        ),
+        UniqueConstraint("project_id", "prd_id", "seq", name="uq_grill_turn_seq"),
+    )
 
 
 class GrillDimension(Base):
@@ -1749,7 +1874,8 @@ class GrillDimension(Base):
     __tablename__ = "grill_dimensions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     dimension: Mapped[str] = mapped_column(String)  # see prds.DIMENSIONS
     outcome: Mapped[str] = mapped_column(String)  # resolved | deferred | unanswered
     note: Mapped[str] = mapped_column(Text, default="")  # why — the deferral reason, etc.
@@ -1766,7 +1892,13 @@ class GrillDimension(Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
 
-    __table_args__ = (UniqueConstraint("prd_id", "dimension", name="uq_grill_dimension"),)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_grill_dimensions_prd",
+        ),
+        UniqueConstraint("project_id", "prd_id", "dimension", name="uq_grill_dimension"),
+    )
 
 
 class WorkClassification(Base):
@@ -1834,7 +1966,8 @@ class Verdict(Base):
     __tablename__ = "verdicts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     # The baseline this was judged against. A verdict outlives the intent it was made
     # about, and without this it silently reads as a judgement of the current spec.
     baseline_version: Mapped[str] = mapped_column(String, default="")
@@ -1868,12 +2001,20 @@ class Verdict(Base):
     self_signed_items: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_verdicts_prd",
+        ),
+    )
+
 
 class PrdVersion(Base):
     __tablename__ = "prd_versions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"))
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
     version: Mapped[str] = mapped_column(String)
     date: Mapped[str] = mapped_column(String, default="")
     note: Mapped[str] = mapped_column(String, default="")
@@ -1912,7 +2053,12 @@ class PrdVersion(Base):
     requested_by: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
-    prd: Mapped[Prd] = relationship(back_populates="versions")
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_prd_versions_prd",
+        ),
+    )
 
 
 class ProjectTagHistory(Base):
@@ -1972,9 +2118,18 @@ class PrdRequestLink(Base):
     """Many-to-many PRD <-> request link (PRD-60 D10 / GRPH-1140)."""
     __tablename__ = "prd_request_links"
 
-    prd_id: Mapped[str] = mapped_column(ForeignKey("prds.id"), primary_key=True)
-    request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String)
+    prd_id: Mapped[str] = mapped_column(String)
+    request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "prd_id", "request_id", name="pk_prd_request_links"),
+        ForeignKeyConstraint(
+            ["project_id", "prd_id"], ["prds.project_id", "prds.id"],
+            onupdate="CASCADE", ondelete="CASCADE", name="fk_prd_request_links_prd",
+        ),
+    )
 
 
 class CollisionDecision(Base):
@@ -2602,8 +2757,12 @@ class SpecPublish(Base):
 
     __tablename__ = "spec_publish"
 
-    prd_id: Mapped[str] = mapped_column(String, primary_key=True)
-    project_id: Mapped[str] = mapped_column(String, index=True)
+    prd_id: Mapped[str] = mapped_column(String)
+    project_id: Mapped[str] = mapped_column(String)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "prd_id", name="pk_spec_publish"),
+    )
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     #: Spec sync protocol 2 (GRPH-2531): the console's `base_hash` for the version this box
@@ -2612,6 +2771,12 @@ class SpecPublish(Base):
     #: Empty until a protocol 2 console answered for the spec.
     held_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Spec sync protocol 2: when this spec is not on the console. Set when a pull came back
+    #: without it (GRPH-2532) or a push was refused `unknown_parent` (GRPH-2536) — the console
+    #: purged it or never held that parent. The box keeps its PRD and does not push it again
+    #: by itself. NULL = on the console as far as the box knows; a pull that serves it clears it.
+    not_on_console_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class RemoteSpec(Base):
@@ -2619,18 +2784,26 @@ class RemoteSpec(Base):
 
     Read-only on this box: never a `Prd` row, so nothing here can be edited, approved or
     decomposed. `home` names the deployment that owns it and `base_hash` is the version it
-    published. Replaced whole on each pull; a spec the console stops serving is dropped."""
+    published. Replaced whole on each pull. Against a protocol 1 console a spec it stops
+    serving is dropped; against a protocol 2 console (GRPH-2532) the copy is kept and
+    `not_on_console_at` says when the pull first came back without it."""
 
     __tablename__ = "remote_spec"
 
-    prd_id: Mapped[str] = mapped_column(String, primary_key=True)
-    project_id: Mapped[str] = mapped_column(String, index=True)
+    prd_id: Mapped[str] = mapped_column(String)
+    project_id: Mapped[str] = mapped_column(String)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("project_id", "prd_id", name="pk_remote_spec"),
+    )
     project_name: Mapped[str] = mapped_column(String, default="", server_default="")
     title: Mapped[str] = mapped_column(String, default="", server_default="")
     home: Mapped[str] = mapped_column(String, default="", server_default="")
     base_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     body: Mapped[str] = mapped_column(Text, default="", server_default="")
     pulled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    not_on_console_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class SyncProject(Base):
@@ -3072,6 +3245,58 @@ class TlsCustom(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class GitHubApp(Base):
+    """The org's own GitHub App, connected to this box (GRPH-2631, P134). ONE row under the
+    fixed id `box`, like `TlsAuthority`: the App is a fact about the deployment, not about a
+    project, and every drain host serving any of its projects acts as the same App.
+
+    `private_key` goes through `security.secrets.encrypt` and no API returns it — only
+    `key_fingerprint`, which is stored beside it so the page can name the key even when
+    `SECRET_ENCRYPTION_KEY` has been rotated and the ciphertext no longer opens.
+
+    The manifest flow's CSRF `state` lives here too, single-use and expiring: the callback is
+    a browser redirect from GitHub and carries no bearer token, so the state is the only thing
+    tying it to the operator who started the flow.
+
+    `reach` is the last measured answer per repository, not a live read. Opening the page must
+    not spend the App's own rate allowance, and "never checked" has to stay distinguishable
+    from "checked, and the App is not installed there".
+    """
+
+    __tablename__ = "github_app"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    app_id: Mapped[str] = mapped_column(String(32), default="", server_default="", nullable=False)
+    slug: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    name: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    #: The org login the App was created in. The App belongs to that org, not to Graphban.
+    owner: Mapped[str] = mapped_column(String(120), default="", server_default="", nullable=False)
+    html_url: Mapped[str] = mapped_column(String(300), default="", server_default="", nullable=False)
+    private_key: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    key_fingerprint: Mapped[str] = mapped_column(String(120), default="", server_default="",
+                                                nullable=False)
+    key_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manifest_state: Mapped[str] = mapped_column(String(64), default="", server_default="",
+                                               nullable=False)
+    manifest_org: Mapped[str] = mapped_column(String(120), default="", server_default="",
+                                              nullable=False)
+    #: Who started the flow. The callback is a browser redirect with no bearer token, so this
+    #: is the only way the connection it completes is attributed to a person rather than to
+    #: nobody — an audit row with an empty actor reads as "no one did this".
+    manifest_started_by: Mapped[str] = mapped_column(String, default="", server_default="",
+                                                     nullable=False)
+    manifest_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                                 nullable=True)
+    #: `{"owner/repo": {state, installation_id, detail}}` from the last reach check.
+    reach: Mapped[dict] = mapped_column(JSON, default=dict)
+    reach_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reach_problem: Mapped[str] = mapped_column(String(300), default="", server_default="",
+                                               nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
 class IdempotencyKey(Base):
     """Maps an agent-supplied idempotency key to the resource a create tool produced,
     so a retried call returns the original resource instead of a duplicate."""
@@ -3346,6 +3571,10 @@ class AttemptTelemetry(Base):
     # ---- the runner (declared by the child, GRPH-732) ----
     vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: GRPH-2662. The model the vendor's usage record says ran, beside `model`, which
+    #: stays the one the child declared. Null when that record could not be read — not
+    #: a copy of the request, which would name a model that never ran.
+    served_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     binary_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # ---- the work ----
@@ -3718,7 +3947,28 @@ class BenchBaseline(Base):
     planned: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: Set by the request, never inferred from which tasks ran. A quick record is never full.
     quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    #: The adapter the run used, as posted before `vendor` folds it to the company (`claude`
+    #: under `anthropic`), and the gbfleet version that ran it (GRPH-2646). Empty: not reported.
+    adapter: Mapped[str] = mapped_column(String(32), default="", server_default="", nullable=False)
+    gbfleet_version: Mapped[str] = mapped_column(String(32), default="", server_default="",
+                                                 nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BenchVendorTerms(Base):
+    """A person's record that a vendor's terms allow publishing its bench rows (GRPH-P135
+    "Publish snapshot", GRPH-2651), with a link to those terms. One per project and vendor
+    (the canonical vendor: `claude` is `anthropic`). A published snapshot omits every vendor
+    without one and lists it as withheld.
+    """
+
+    __tablename__ = "bench_vendor_terms"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(32), primary_key=True)
+    terms_url: Mapped[str] = mapped_column(String(512))
+    recorded_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class BenchRequest(Base):
@@ -4334,7 +4584,9 @@ class AutoUpdateConfig(Base):
     `id` is always `services/auto_update.SINGLETON_ID`. Windows are local wall-clock
     times in `timezone`; `*_days` are Monday=0..Sunday=6 and name the day a window STARTS
     (a window may cross midnight). The `last_*` columns are runtime state beside the
-    config and are not in the PATCH schema.
+    config and are not in the PATCH schema. `release_channel` is the Updates choice
+    (GRPH-2624): Stable or Beta. A row from before that column, and a box that never
+    chose, read as Stable.
     """
 
     __tablename__ = "auto_update_config"
@@ -4342,6 +4594,10 @@ class AutoUpdateConfig(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                           nullable=False)
+    #: Stable or Beta (GRPH-2624). Not in the auto-update PATCH: a hosted box that cannot
+    #: enable auto-update can still choose which channel Check and Install follow.
+    release_channel: Mapped[str] = mapped_column(
+        String(16), default="stable", server_default="stable", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", server_default="UTC",
                                           nullable=False)
     #: True once a PATCH has written `timezone` (GRPH-1302). "UTC" can be a real choice, so
@@ -5196,6 +5452,41 @@ class PrdLink(Base):
     __table_args__ = (UniqueConstraint("prd_a_id", "prd_b_id", name="uq_prd_link_pair"),)
 
 
+class ProjectLink(Base):
+    """A one-way link from one project to another on this deployment (GRPH-P130).
+
+    Records both projects, who created it (an agent and key, or a user) and when.
+    `rule_spec_ids` and `contract_spec_ids` are the attachment slots; an empty list
+    means none are attached, not that the field was never written. Reach is the
+    direct `to_project_id` only: A→B does not reach what B links to, and B→A is a
+    second row. Removal (GRPH-2576) sets `removed_at` and who removed it. Null
+    `removed_at` is a live link. A set timestamp means the link is gone, which is
+    not the same fact as there being no row.
+    """
+
+    __tablename__ = "project_links"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # pjl_...
+    from_project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    to_project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    created_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    rule_spec_ids: Mapped[list] = mapped_column(JSON, default=list)
+    contract_spec_ids: Mapped[list] = mapped_column(JSON, default=list)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    removed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    removed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
+        CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),
+        Index("ix_project_links_to_project_id", "to_project_id"),
+    )
+
+
 class PrdLinkRead(Base):
     """What a PRD has read on one link (GRPH-P104 S3). Delivery is to the PRD, not a session:
     the first agent working the PRD to be handed a request or message advances the PRD's cursor,
@@ -5302,6 +5593,82 @@ class RegistrationIntake(Base):
     forwarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class PrdRenumber(Base):
+    """One rewrite of a stored PRD id on a linked box (GRPH-2537).
+
+    Append-only. A second renumber inserts another row; it does not update this one.
+    ``old_id`` stays the id that was rewritten, including here, so the map is still
+    readable after every other column has moved. ``console_spec`` is ``pending`` until
+    the pull that follows, then ``held`` (the console still has a spec under ``old_id``)
+    or ``absent`` (it does not, and the notice says so). ``dismissed_at`` null means a
+    person has not dismissed the notice.
+    """
+
+    __tablename__ = "prd_renumbers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
+    old_id: Mapped[str] = mapped_column(String)
+    new_id: Mapped[str] = mapped_column(String, index=True)
+    citations: Mapped[list] = mapped_column(JSON, default=list)
+    console_spec: Mapped[str] = mapped_column(
+        String, default="pending", server_default="pending", nullable=False)
+    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# Versions join on both halves of the PRD key. A join on ``prd_id`` alone would mix two
+# projects that each hold ``PRD-1``.
+Prd.versions = relationship(
+    PrdVersion,
+    back_populates="prd",
+    cascade="all, delete-orphan",
+    order_by=PrdVersion.id.desc(),
+    primaryjoin=and_(Prd.id == PrdVersion.prd_id, Prd.project_id == PrdVersion.project_id),
+    foreign_keys=[PrdVersion.prd_id, PrdVersion.project_id],
+)
+PrdVersion.prd = relationship(
+    Prd,
+    back_populates="versions",
+    primaryjoin=and_(Prd.id == PrdVersion.prd_id, Prd.project_id == PrdVersion.project_id),
+    foreign_keys=[PrdVersion.prd_id, PrdVersion.project_id],
+)
+
+
+def _fill_prd_project_id(mapper, connection, target) -> None:
+    """Stamp ``project_id`` from the parent PRD when the caller named only ``prd_id``.
+
+    Existing constructors (``PrdVersion(prd_id=...)``) predate the composite key. The
+    fill is unambiguous only while one project holds that stored id; a shared console
+    id has to be set by the caller, because guessing would attach the row to the wrong
+    PRD.
+    """
+    if getattr(target, "project_id", None) or not getattr(target, "prd_id", None):
+        return
+    pid = target.prd_id
+    sess = object_session(target)
+    if sess is not None:
+        fresh = [o for o in sess.new if isinstance(o, Prd) and o.id == pid]
+        if len(fresh) == 1:
+            target.project_id = fresh[0].project_id
+            return
+        if len(fresh) > 1:
+            return
+        loaded = [o for o in sess.identity_map.values() if isinstance(o, Prd) and o.id == pid]
+        if len(loaded) == 1:
+            target.project_id = loaded[0].project_id
+            return
+        if len(loaded) > 1:
+            return
+    rows = connection.execute(select(Prd.project_id).where(Prd.id == pid)).all()
+    if len(rows) == 1:
+        target.project_id = rows[0][0]
+
+
+for _child in (GrillTurn, GrillDimension, Verdict, PrdVersion, PrdRequestLink):
+    event.listen(_child, "before_insert", _fill_prd_project_id)
+
+
 # The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and
 # every `from app.models import ...` see it like any other table.
-from app.models.drain import Drain, DrainHost, DrainLease, DrainScope  # noqa: E402,F401
+from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope  # noqa: E402,F401

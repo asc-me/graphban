@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -72,7 +72,8 @@ def _parser() -> argparse.ArgumentParser:
                      "harness will actually read — and installs the supervisor. Only seats "
                      "expire; a credential that died overnight would make 'delegation is set "
                      "up' quietly stop being true. Re-running is safe: a working key is "
-                     "reused, a missing gbfleet entry is still repaired."))
+                     "reused, unless --tier names a tier it lacks — tiers are fixed at mint, "
+                     "so that key is replaced. A missing gbfleet entry is still repaired."))
     setup_cmd.add_argument(
         "--scope", choices=["user", "project"], default="user",
         help="user (default) writes ~/.claude.json and, when it exists, ~/.grok/config.toml; "
@@ -90,6 +91,12 @@ def _parser() -> argparse.ArgumentParser:
                                 ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
+    setup_cmd.add_argument(
+        "--tier", action="append", default=None, metavar="NAME",
+        help=("also grant this tool tier on the minted key (repeatable). fleet and prd are "
+              "always included. A working key that lacks a name given here is replaced, "
+              "because tiers are fixed at mint. "
+              f"Valid: {', '.join(setup_mod.KNOWN_TIERS)}"))
 
     adopt_cmd = sub.add_parser(
         "adopt", help="move this repo onto Graphban, with a manifest of everything it changes",
@@ -317,6 +324,17 @@ def _parser() -> argparse.ArgumentParser:
         add_help=False)
     fleet.add_argument("rest", nargs=argparse.REMAINDER,
                        help="arguments for gbfleet; try `gban fleet --help`")
+    mcp_cmd = sub.add_parser(
+        "mcp", help="stdio MCP server for the directory the harness started in",
+        description=("Resolves the project from the current directory (git remote, then "
+                     "directory name) and forwards to the server with that project's stored "
+                     "key. --fleet runs gbfleet for the same checkout."))
+    mcp_cmd.add_argument("--fleet", action="store_true", help="run `gbfleet mcp` for this directory")
+    # The harness entry writes `gban mcp --server URL` (GRPH-2686), so the subcommand takes it
+    # too. Its own dest: a subparser default would otherwise clobber the top-level --server.
+    mcp_cmd.add_argument("--server", dest="mcp_server", default=None,
+                         help="Graphban server URL (same as the top-level --server)")
+    mcp_cmd.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     sub.add_parser("whoami", help="who this session belongs to, and where it points")
 
     seats = sub.add_parser(
@@ -553,16 +571,59 @@ def cmd_whoami(args) -> int:
     url = _server(args)
     client = authenticated(url)
     me = client.call("GET", "/api/auth/me")
-    project = config.resolve(args.project, config.PROJECT_ENV, "project")
-    payload: dict = {"server": url, "project": project, **me}
-    human = (f"{PROG}: {me.get('email') or me.get('id')} at {url}"
-             + (f"\n     project {project}" if project else "\n     no default project set"))
-    mismatch = _cwd_project_mismatch(client, project)
+    project, source = _reading_project(args, client)
+    stored = _stored_project()
+    payload: dict = {"server": url, **me, "project": project, "project_source": source}
+    human = f"{PROG}: {me.get('email') or me.get('id')} at {url}"
+    if project:
+        human += f"\n     project {project} ({PROJECT_SOURCES[source]})"
+        if source == "directory" and stored and stored != project:
+            human += f"\n     the stored default {stored!r} is not used in this directory"
+    else:
+        human += "\n     no project: this directory matches none and no default is set"
+    mismatch = _cwd_project_mismatch(client, project) if source == "named" else ""
     if mismatch:
         payload["cwd_project"] = mismatch
         human += f"\n     WARNING: cwd resolves to project {mismatch!r}, not {project!r}"
     _out(payload, human, args.as_json)
     return 0
+
+
+#: How a reading verb came by its project, in words (GRPH-2687). The reader of `whoami` /
+#: `doctor` / `fleet` output must be able to tell a directory match from a stale default.
+PROJECT_SOURCES = {
+    "named": "named by --project or $GRAPHBAN_PROJECT",
+    "directory": "from this directory",
+    "stored": "the stored default; this directory matches no project",
+}
+
+
+def _stored_project() -> str:
+    return str(config.settings().get("project") or "").strip()
+
+
+def _reading_project(args, client=None) -> tuple[str, str]:
+    """`(project, source)` for a READING verb — `whoami`, `doctor`, `fleet` (GRPH-2687).
+
+    Precedence: a project named by flag or environment; then the directory (the checkout's
+    remote, then its name, exactly as `setup.resolve_project` matches); then the default
+    `gban login` stored — only outside any matching checkout. With several projects the stored
+    default is usually some other repository's, so it is the last resort, never the first.
+
+    `source` is a key of `PROJECT_SOURCES` ("" when there is no project at all) so every verb
+    can say which it used. Never fatal: a directory that cannot be resolved (no session, no
+    server, ambiguous match) falls through to the stored default.
+    """
+    named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    if named:
+        return named, "named"
+    stored = _stored_project()
+    here = _cwd_project(args, stored, client)
+    if here:
+        return here, "directory"
+    if stored:
+        return stored, "stored"
+    return "", ""
 
 
 def _cwd_project_mismatch(client, configured: str) -> str:
@@ -588,7 +649,7 @@ def _cwd_project_mismatch(client, configured: str) -> str:
 
 def cmd_doctor(args) -> int:
     url = config.resolve(args.server, config.URL_ENV, "url")
-    project = config.resolve(args.project, config.PROJECT_ENV, "project")
+    project, source = _reading_project(args)
     api_key = doctor_mod.resolve_supervisor_key(project, url=url)
     lines, code = doctor_mod.run(url, project, api_key)
     poll_line = doctor_mod.playbooks_line(getattr(args, "poll_result", None))
@@ -596,6 +657,12 @@ def cmd_doctor(args) -> int:
         lines.append(poll_line)
     if not getattr(args, "no_report", False):
         lines += machine_mod.send(url, project, lines)  # UNKNOWN when undelivered: exit unchanged
+    if project:
+        # Which project was checked, and why that one (GRPH-2687): a PASS for the stored
+        # default while standing in another repository would certify the wrong thing. Shown
+        # to the reader only; the machine report already carries the project it is about.
+        lines.insert(0, doctor_mod._line("ledger", doctor_mod.PASS, "project",
+                                         f"{project} ({PROJECT_SOURCES[source]})"))
     _out({"lines": lines, "ok": code == 0}, doctor_mod.render(lines), args.as_json)
     return code
 
@@ -623,14 +690,15 @@ def cmd_setup(args) -> int:
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
                                       install=not args.no_install,
-                                      permissions=not args.no_permissions)
+                                      permissions=not args.no_permissions,
+                                      tiers=list(args.tier or []))
     # The bridge before the report, so the report carries its token (GRPH-2125).
     bridge = setup_mod.harness_step(url, install=not args.no_install)
     lines += bridge
     if any(l["status"] == doctor_mod.FAIL for l in bridge):
         code = 1
     if not args.no_report:
-        lines += machine_mod.send(url, project, lines)
+        lines += machine_mod.send(url, project, lines, repo=Path.cwd())
     human = [doctor_mod.render(lines)]
     if how != "named":
         human.insert(0, f"{PROG}: {project} — {how}")
@@ -668,10 +736,11 @@ def _setup_auto(args, url: str, client) -> int:
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
                                         install=not args.no_install,
-                                        permissions=not args.no_permissions)
+                                        permissions=not args.no_permissions,
+                                        tiers=list(args.tier or []))
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
-            lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
+            lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got, repo=repo)]
         done[pid], worst = {"repo": str(repo), "ok": code == 0, **made}, max(worst, code)
     human = [doctor_mod.render(lines),
              f"\n     {sum(1 for d in done.values() if d['ok'])} of {len(done)} enabled. "
@@ -767,6 +836,27 @@ def _adopt_siblings_hint(repo: Path) -> str:
         return ""
     return (f"     {n} more git checkout{'s' if n != 1 else ''} beside this one "
             f"{'are' if n != 1 else 'is'} not adopted; `{PROG} adopt --all` plans them all")
+
+
+def _folder_checkouts(folder: Path) -> list[Path]:
+    """Unadopted git checkouts in `folder` itself or its direct children: one level, no walk."""
+    try:
+        kids = [folder, *sorted(folder.iterdir())]
+    except OSError:
+        return []
+    return [p for p in kids if p.is_dir() and setup_mod.is_repo(p) and adopt_mod.current(p) is None]
+
+
+def _adopt_all_next(folder: Path) -> str:
+    """The multi-repository next step for an install run outside a checkout (GRPH-2691): name
+    the folder that holds your repositories; `gban adopt --all` plans them in one table."""
+    n = len(_folder_checkouts(folder))
+    if n:
+        return (f"     or all {n} git checkout{'s' if n != 1 else ''} in {folder}: "
+                f"`cd {folder} && {PROG} adopt --all` plans them in one table, "
+                f"`{PROG} adopt --all --apply` adopts them with one confirmation")
+    return (f"     or every repository in a folder: `cd <folder that holds your repositories> "
+            f"&& {PROG} adopt --all`")
 
 
 def _adopt_all_plan(client, here: Path) -> list[dict]:
@@ -898,6 +988,8 @@ def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = ""):
     try:
         project, how = setup_mod.resolve_project(client, repo, asked, stored)
         target = {"action": "use", "id": project, "how": how}
+        if how == "named":
+            target = _adopt_add_repo_target(client, repo, project) or target
     except setup_mod.NoProject as exc:
         # Nothing here matches: the adopt makes the project, named after the directory, with
         # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
@@ -913,8 +1005,45 @@ def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = ""):
             target = {"action": "unarchive", "id": project, "how": how}
         else:
             create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+            # The other answer (GRPH-2689): an existing project this repository could join
+            # instead. Readable ones; the server refuses one you cannot write when `--apply`
+            # patches it. Only said when there is one to say.
+            joinable = _readable_ids(client)
+            if joinable:
+                create["could_join"] = joinable
             project, how, target = "", "will be created", create
     return project, how, create, target
+
+
+def _readable_ids(client) -> list[str]:
+    try:
+        rows = client.call("GET", "/api/projects")
+    except (Unreachable, Refused, NoSession):
+        return []
+    return sorted(str(r.get("id")) for r in (rows if isinstance(rows, list) else [])
+                  if isinstance(r, dict) and r.get("id"))
+
+
+def _adopt_add_repo_target(client, repo: Path, project: str) -> dict | None:
+    """`--project P` in a checkout NO project lists by remote: "add to project P" (GRPH-2689).
+
+    None — plain "use" — when the checkout has no remote (nothing to add), when P already
+    lists it, or when another project does (adding it to P too would make the remote resolve
+    to two projects, which every resolver refuses). The plan names the repository; `--apply`
+    appends it; `--undo` removes it again."""
+    remotes = setup_mod.git_remotes(repo)
+    if not remotes:
+        return None
+    try:
+        rows = client.call("GET", "/api/projects")
+    except (Unreachable, Refused, NoSession):
+        return None
+    rows = [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+    if any(setup_mod._remote_hit(r, remotes) for r in rows):
+        return None
+    if not any(str(r.get("id") or "") == project for r in rows):
+        return None
+    return {"action": "add_repo", "id": project, "how": "named", "repo_url": remotes[0]}
 
 
 def _adopt_pack(client):
@@ -947,6 +1076,13 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
                 # Before the credential step: the key is minted in the project made here.
                 step = adopt_mod.PROJECT_STEP
                 project = setup_mod.create_project(client, create["name"], create["repo_url"])
+                done.append(step)
+                step = "gitignore"
+            elif target.get("action") == "add_repo":
+                # Joined, not made (GRPH-2689): the repository goes on the project's list
+                # before the credential step, which reuses that project's key.
+                step = adopt_mod.PROJECT_STEP
+                setup_mod.add_repo(client, project, target["repo_url"])
                 done.append(step)
                 step = "gitignore"
             elif target.get("action") == "unarchive":
@@ -1063,16 +1199,19 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
         manifest.finish()
     lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
     if not args.no_report:
-        lines += machine_mod.send(url, project, lines)
+        lines += machine_mod.send(url, project, lines, repo=repo)
     unarchived = target.get("action") == "unarchive"
+    joined = target.get("repo_url") if target.get("action") == "add_repo" else None
     human = [f"{PROG}: server {url}",
              f"     project: {project} — {'created by this adopt' if create else how}"
-             + (" — unarchived by this adopt, same id and tag" if unarchived else ""),
+             + (" — unarchived by this adopt, same id and tag" if unarchived else "")
+             + (f" — repository {joined} added to it by this adopt" if joined else ""),
              doctor_mod.render(lines)]
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     return code, {"lines": lines, "ok": code == 0, "applied": True, "project": project,
                   "project_created": bool(create), "project_unarchived": unarchived,
+                  "repo_added": joined,
                   "server": url, "project_how": "created by this adopt" if create else how,
                   "manifest": str(manifest.path), "done": done,
                   "import_run": (run or {}).get("id"), "rules": trial, **made}, "\n".join(human)
@@ -1093,8 +1232,9 @@ def _terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _adopt_ask(args, question: str) -> bool:
-    """One [y/N] question on stderr; --yes answers it. Anything but y/yes is no."""
+def _adopt_ask(args, question: str, default: bool = False) -> bool:
+    """One [y/N] question on stderr; --yes answers it. Anything but y/yes is no — and an empty
+    answer is `default` ([Y/n] questions pass True)."""
     if getattr(args, "yes", False):
         print(f"{PROG}: {question}yes (--yes)", file=sys.stderr)
         return True
@@ -1104,7 +1244,41 @@ def _adopt_ask(args, question: str) -> bool:
     except (EOFError, KeyboardInterrupt):
         print(file=sys.stderr)
         return False
-    return answer.strip().lower() in ("y", "yes")
+    answer = answer.strip().lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
+def _adopt_port_refusal(reason: str) -> str:
+    """A port refusal as `gban adopt` prints it: `gban adopt` has no port flags, so it names
+    the `gban server install` that has them, then the adopt again (GRPH-2693)."""
+    return (f"{PROG}: {reason} Free it, or run `{PROG} server install --web-port <port> "
+            f"--api-port <port> --https-port <port>` and then `{PROG} adopt` again.")
+
+
+def _adopt_choose_ports(args, opts) -> str | None:
+    """Move each default port something else holds to the next free one, asking once per port
+    ([Y/n]; --yes takes the offer). Returns None when the ports are settled, else the refusal
+    to print. A re-run whose env file already names its ports keeps them: the install checks
+    those itself."""
+    if server_mod.will_read_ports_from_env():
+        return None
+    keys = {label: key for label, key, _flag in server_mod.PORT_ROLES}
+    ports = {key: getattr(opts, key) for key in keys.values()}
+    for label, port, _flag, holder in server_mod.taken_ports(
+            opts.web_port, opts.api_port, opts.lan, opts.https_port):
+        held = (f"Port taken: the {label} port {port} is held by "
+                f"{holder or 'another program'}.")
+        offer = server_mod.free_port(port, opts.lan, avoid=set(ports.values()))
+        if offer is None:
+            return _adopt_port_refusal(f"{held} No free port was found near it.")
+        if not _adopt_ask(args, f"Port {port} is held by {holder or 'another program'}. "
+                          f"Use {offer} instead for the {label} port? [Y/n] ", default=True):
+            return _adopt_port_refusal(held)
+        ports[keys[label]] = offer
+        setattr(opts, keys[label], offer)
+    return None
 
 
 def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
@@ -1133,8 +1307,17 @@ def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
     stopped = (f"{PROG}: adopt stopped: the server install did not finish, and the adopt wrote "
                f"nothing. Run `{PROG} adopt` again: the install resumes at its unfinished step")
     try:
+        refused = _adopt_choose_ports(args, opts)
+        if refused:
+            print(f"{refused}\n{stopped}", file=sys.stderr)
+            return None, 2
         # P110's own install, prompts and waits included; it hands nothing back to adopt.
         res = server_mod.install(opts, say=say, hand_off=False)
+    except server_mod.PortTaken as exc:
+        reason = (f"Port taken: the {exc.label} port {exc.port} is held by "
+                  f"{exc.holder or 'another program'}.")
+        print(f"{_adopt_port_refusal(reason)}\n{stopped}", file=sys.stderr)
+        return None, exc.code or 1
     except server_mod.Stop as exc:
         print(f"{PROG}: {exc}\n{stopped}", file=sys.stderr)
         return None, exc.code or 1
@@ -1271,6 +1454,15 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
                  + " — will be created: no project here matches this directory; a name taken by a project "
                  "you cannot read stops the apply (name one with --project). "
                  f"`{PROG} adopt --undo` asks on a terminal whether to archive it (default no)"]
+        if target.get("could_join"):
+            human.append(f"     or add this repository to an existing project instead: "
+                         f"`{PROG} adopt --project <id>` ({', '.join(target['could_join'])})")
+    elif target.get("action") == "add_repo":
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     server: {url}",
+                 f"     project: add to project {project} — named; no project lists "
+                 f"{target['repo_url']}, so `--apply` appends it to {project}'s repositories "
+                 f"(no new project, no new key); `{PROG} adopt --undo` removes it again"]
     elif target.get("action") == "unarchive":
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
                  f"     server: {url}",
@@ -1519,8 +1711,11 @@ def cmd_adopt_undo(args, repo: Path) -> int:
 
     # The project is archived inside the undo, before the manifest folder goes: the folder is
     # removed last, only when every step — this one too — succeeded (GRPH-2418).
+    def unlink(pid, repo_url):
+        setup_mod.remove_repo(client, pid, repo_url)
+
     result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
-                            archive=archive_project if archive else None)
+                            archive=archive_project if archive else None, unlink=unlink)
     result["project"] = {"id": project or None, "server": url, "created": created,
                          "archived": result.pop("project_archived")}
     ok = not result["failed"]
@@ -1537,6 +1732,9 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     cred = result["credential"] or {}
     if cred.get("revoked"):
         human.append(f"     credential {cred['id']} revoked")
+    if result.get("repo_removed"):
+        human.append(f"     repository {result['repo_removed']['repo_url']} removed from "
+                     f"project {result['repo_removed']['project']}")
     for left in result["left"]:
         what = left.get("path") or left.get("entry")
         human.append(f"     LEFT {what}: written {left.get('sha256_written')}, now "
@@ -1901,15 +2099,18 @@ def cmd_fleet(args) -> int:
         argv += ["--server", url]
     named = _named_project(args, rest)
     project = named or config.resolve(args.project, config.PROJECT_ENV, "project")
-    if rest[:1] == ["until"] and not named and "--prd" in rest:
-        # No project was named, so the login default would be used. The PRD belongs to the
-        # project the directory resolves to, which `setup` and `whoami` already agree on
-        # (GRPH-1660): prefer it, and say so.
-        here = _cwd_project(args, project)
-        if here and here != project:
-            print(f"{PROG}: using project {here!r} (this directory), not {project!r} "
+    if takes and not named:
+        # No project was named. A command that takes one gets the directory's project first
+        # and the login default only outside any matching checkout (GRPH-1660, GRPH-2687),
+        # and says which. Machine-wide commands (`ps`, `service status`) take no project
+        # and are left exactly as they were: no lookup, no line.
+        project, source = _reading_project(args)
+        stored = _stored_project()
+        if source == "directory" and stored and stored != project:
+            print(f"{PROG}: using project {project!r} (this directory), not {stored!r} "
                   f"(the login default). Pass --project to choose.", file=sys.stderr)
-            project = here
+        elif project:
+            print(f"{PROG}: project {project} ({PROJECT_SOURCES[source]})", file=sys.stderr)
     if takes and project and "--project" not in argv:
         argv += ["--project", project]
     # Its exit code, unchanged. `gban` adds nothing and explains nothing: the supervisor's
@@ -1960,10 +2161,18 @@ def _named_project(args, rest: list[str]) -> str:
     return (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
 
 
-def _cwd_project(args, configured: str) -> str:
-    """The project the cwd resolves to, or "" when it cannot be told (never fatal)."""
+def _cwd_project(args, configured: str, client=None) -> str:
+    """The project the cwd resolves to, or "" when it cannot be told (never fatal).
+
+    Silent when there is no server or no session to ask: a reading verb then falls back to
+    the stored default, and says so, rather than printing a login instruction it did not need.
+    """
     try:
-        client = authenticated(_server(args))
+        if client is None:
+            url = config.resolve(args.server, config.URL_ENV, "url")
+            if not url or not config.session().get("refresh_token"):
+                return ""
+            client = authenticated(url)
         found, _ = setup_mod.resolve_project(client, Path.cwd(), "", configured)
         return found
     except (SystemExit, Exception):
@@ -2206,10 +2415,13 @@ def cmd_server(args) -> int:
                "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper,
                "lines": res.lines, "adopt": None}
     if not res.adopt:
-        _out(payload, server_mod.summary(res, opts), args.as_json)
+        folder = Path.cwd()
+        payload["adopt_all"] = {"folder": str(folder), "unadopted": len(_folder_checkouts(folder))}
+        _out(payload, server_mod.summary(res, opts, more=_adopt_all_next(folder)), args.as_json)
         return res.code
     if not args.as_json:
-        print(server_mod.summary(res, opts), flush=True)
+        print(server_mod.summary(res, opts, more=_adopt_siblings_hint(Path(res.adopt))),
+              flush=True)
     code, adopted = _install_hands_off_to_adopt(args, res)
     if args.as_json:
         payload["adopt"] = adopted
@@ -2271,7 +2483,7 @@ def cmd_update(args) -> int:
 
 
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
-            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "seats": cmd_seats,
+            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
             "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
@@ -2282,8 +2494,10 @@ def _poll(args) -> None:
         # Adopt polls inside its manifest, after the snapshot; a poll here would write pack
         # files before anything recorded them.
         return
-    if args.command in ("logout", "harness", "server"):
+    if args.command in ("logout", "harness", "server", "mcp"):
         # `harness serve` runs under a service: it must not rewrite agent files on a start.
+        # `gban mcp` is started by Grok/Codex in whatever repository they open (GRPH-2686):
+        # the same rule, and a pack write there would land in every adopted checkout.
         return
     if args.command == "clean" and not args.apply:
         return  # a dry run changes nothing, agent files included

@@ -37,6 +37,7 @@ from .headroom import Headroom
 from . import scheduler as sched
 from .supervisor import (
     _declared_into, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, _start, item_status,
+    note_requeued_offline, saved_host_id,
 )
 from .until_record import (
     ConfigError, DrainView, _CONFIG_CODES, _Repeats, _dependencies_not_done, _held_on_server,
@@ -174,6 +175,43 @@ def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
         from . import service as service_mod
 
         service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
+
+
+def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *,
+                         item: str = "",
+                         on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """A notice that one model is usage-limited, not that the drain stalled (GRPH-2665).
+
+    The outcome is `waiting`: the item is held until the vendor's reset and the other
+    tiers on the same adapter keep spawning. A `stalled` outcome would read as the
+    adapter death this hold exists to avoid. Sent once, by the caller, when the hold
+    is first stored.
+    """
+    from .drain_outcome import hold_sentence
+
+    sentence = hold_sentence(hold)
+    open_items = [{"item": item or hold.display, "reason": sentence}]
+    notice = {
+        "prd": prd or None,
+        "outcome": "waiting",
+        "open": open_items,
+        "reason": sentence,
+        "model": hold.display,
+        "adapter": hold.adapter,
+        "reset": hold.reset_text if hold.reset_at is not None else "",
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if prd:
+        try:
+            planner.post_drain_notice(prd=prd, outcome="waiting", open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            observe.emit("drain_notice_failed", detail=str(exc))
     if on_notice is not None:
         try:
             on_notice(notice)
@@ -596,6 +634,39 @@ def batch_factory(inner, seat: Seat, repo: Path, base: str = "", *,
     return wrapped
 
 
+def release_own_branch(occupied: set[str], children: list, item: str | None,
+                       rows: dict | None) -> str:
+    """Take a seat item's own recorded branch out of `occupied` when no running child is on
+    it, and return that branch ("" when nothing was freed) (GRPH-2563).
+
+    `occupied` gains every child's branch at each spawn and is never emptied for the rest
+    of the run, while `children` drops a child once it exits. So the branch a child built an
+    item on stayed "taken" after that child finished. When the item came back for a rework
+    later in the same run (signed off at A, the head moved to B, sent back), `_start` read
+    its branch as taken, skipped the resume and cut a fresh `gb/<wave>-N` with no PR. The
+    rework child registered that branch on the item, and every reviewer was refused it as
+    publish-pending until a planner pointed the item back at the PR branch.
+
+    The item's own branch is the one its PR follows, so a rework continues on it. A child
+    still running on it keeps it taken, and `_start` then refuses to start the rework on any
+    other branch (`ResumeBlocked`).
+    """
+    if not item:
+        return ""
+    row = (rows or {}).get(item)
+    branch = str(row.get("branch") or "").strip() if isinstance(row, dict) else ""
+    if not branch or branch not in occupied:
+        return ""
+    if any(getattr(c, "branch", None) == branch and getattr(c, "running", False)
+           for c in children or []):
+        return ""
+    occupied.discard(branch)
+    observe.emit("own_branch_released", item=item, branch=branch,
+                 detail=f"{item}: {branch} is this item's own branch and no running child "
+                        "is on it; its rework continues there")
+    return branch
+
+
 def _spawn_one(
     wave: Wave,
     children: list[Child],
@@ -613,6 +684,7 @@ def _spawn_one(
     base: str = "",
     ledger: Graphban | None = None,
     rework: "warm_mod.Rework | None" = None,
+    host: str | None = None,
 ) -> None:
     before = len(wave.spawned)
     had = len(children)
@@ -631,7 +703,8 @@ def _spawn_one(
                                    post=getattr(planner, "post_observation", None),
                                    subagents=limits.subagents)
     mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats,
-            dict(wave.adapters.streak), dict(wave.adapters.dead))
+            dict(wave.adapters.streak), dict(wave.adapters.dead),
+            dict(wave.adapters.model_streak), dict(wave.adapters.limited))
 
     def start() -> None:
         # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides
@@ -639,11 +712,15 @@ def _spawn_one(
         # a seat minted into a full machine is a consumed enrolment nothing registers on.
         # Passing one here would gate the same spawn twice and count the refusal as a
         # reviewer failure.
+        rows = _declared_into(wave, item_status(planner))
+        # GRPH-2563. The item's own branch, left in `occupied` by a child that has exited,
+        # is the branch its PR is on: free it so `_start` resumes it.
+        release_own_branch(occupied, children, seat.item, rows)
         _start(
             wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
-            limits, debug=debug, occupied=occupied,
-            items=_declared_into(wave, item_status(planner)),
+            limits, debug=debug, occupied=occupied, items=rows,
             into=children, persist=persist, base=base, ledger=ledger,
+            host=saved_host_id() if host is None else host,
         )
 
     start()
@@ -670,6 +747,8 @@ def _spawn_one(
         wave.unused_seats = mark[2]
         wave.adapters.streak = dict(mark[3])
         wave.adapters.dead = dict(mark[4])
+        wave.adapters.model_streak = dict(mark[5])
+        wave.adapters.limited = dict(mark[6])
         warm.force_fresh = why
         warm.resumed = ""
         start()
@@ -703,6 +782,312 @@ def _spawn_one(
 _contention = _Repeats()
 #: The same, for clusters spawned into ALONGSIDE another drain's soft lease (GRPH-1389).
 _sharing = _Repeats()
+
+# ---- GRPH-2612: how long a reservation held an item back ------------------------------------
+#
+# Contention logs who holds a cluster. They do not say how long an item waited, or which
+# path it waited on. Only this drain knows it looked and did not seat, so the record lives
+# here. A review occupation (`reserved == "review"`) and a host lease with no reserved path
+# are not reservations. The path is stored whole: a file with any unplaceable change stays
+# one file, and splitting on `:` or `#` would turn that fallback into a symbol nobody reserved.
+
+_CLOSED_CAP = 100
+_SUMMARY_ITEMS = 100
+_SUMMARY_PATHS = 40
+_REVIEW_RESERVED = "review"
+
+
+def _unmeasured_waits() -> dict:
+    """Nobody has looked. Not the same answer as "looked, and nothing waited"."""
+    return {"measured": False, "total_seconds": None, "items": [], "paths": []}
+
+
+def _wait_seconds(value: float) -> float:
+    return round(max(0.0, float(value)), 3)
+
+
+def _clean_holds(holds) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for hold in holds or []:
+        if not isinstance(hold, dict):
+            continue
+        reserved = hold.get("reserved")
+        if not isinstance(reserved, str):
+            continue
+        reserved = reserved.strip()
+        if not reserved or reserved == _REVIEW_RESERVED:
+            continue
+        holder = str(hold.get("holder") or hold.get("by") or "").strip() or "another agent"
+        key = (holder, reserved)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"holder": holder, "reserved": reserved})
+    return out
+
+
+def _reservation_holds(cluster: dict) -> list[dict]:
+    """File reservations on a held cluster. Empty when the hold is a review or a host lease."""
+    if not cluster.get("held_by"):
+        return []
+    return _clean_holds(cluster.get("held_because"))
+
+
+def _wait_item_row(item: str, seconds: float, holds: list[dict], *, seated: bool) -> dict:
+    holders = sorted({h["holder"] for h in holds if h.get("holder")})
+    reserved = sorted({h["reserved"] for h in holds if h.get("reserved")})
+    return {
+        "item": item,
+        "seconds": _wait_seconds(seconds),
+        "holder": ", ".join(holders),
+        "reserved": ", ".join(reserved),
+        "seated": seated,
+    }
+
+
+class ReservationWaits:
+    """Open reservation waits, and the episodes this drain has already seated.
+
+    Time starts when the item is first seen blocked and ends when THIS drain's delegate
+    succeeds, not when the reservation clears. An item that leaves the divvy without being
+    seated is dropped with no credit. `measured` becomes true on the first look, including
+    a look that found nothing: an unread recorder is "not measured", and a measured empty
+    summary is "nothing waited".
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.path: Path | None = None
+        self.clock = time.time
+        self.measured = False
+        self.open: dict[str, dict] = {}
+        self.closed: list[dict] = []
+        self.paths: dict[str, dict] = {}
+
+    def bind(self, path) -> None:
+        """Read an existing record, or start clean when the file is not there yet.
+
+        A missing file must not keep the previous run's waits in memory: tests and a fresh
+        `until` share this process-global recorder.
+        """
+        self.path = Path(path) if path else None
+        if self.path is not None and self.path.is_file():
+            self._load()
+            return
+        self.measured = False
+        self.open = {}
+        self.closed = []
+        self.paths = {}
+
+    def observe(self, clusters, now: float | None = None) -> None:
+        moment = self.clock() if now is None else now
+        was = self.measured
+        self.measured = True
+        seen: set[str] = set()
+        changed = False
+        for cluster in clusters or []:
+            if not isinstance(cluster, dict):
+                continue
+            items = [i for i in (cluster.get("items") or []) if isinstance(i, str) and i]
+            seen.update(items)
+            holds = _reservation_holds(cluster)
+            if not holds:
+                continue
+            for item in items:
+                row = self.open.get(item)
+                if row is None:
+                    self.open[item] = {"since": float(moment), "holds": [dict(h) for h in holds]}
+                    changed = True
+                    continue
+                have = {(h["holder"], h["reserved"]) for h in row["holds"]}
+                for hold in holds:
+                    key = (hold["holder"], hold["reserved"])
+                    if key not in have:
+                        row["holds"].append(dict(hold))
+                        have.add(key)
+                        changed = True
+        for item in list(self.open):
+            if item not in seen:
+                self.open.pop(item, None)
+                changed = True
+        if changed or not was:
+            self._save()
+
+    def seated(self, items, now: float | None = None) -> None:
+        """Close open waits for items this drain just delegated. Unknown items are a no-op."""
+        moment = self.clock() if now is None else now
+        changed = False
+        for item in items or []:
+            if not isinstance(item, str) or not item:
+                continue
+            row = self.open.pop(item, None)
+            if row is None:
+                continue
+            changed = True
+            seconds = _wait_seconds(float(moment) - float(row["since"]))
+            holds = [dict(h) for h in row["holds"]]
+            self.closed.append({"item": item, "seconds": seconds, "holds": holds, "seated": True})
+            for hold in holds:
+                bucket = self.paths.setdefault(hold["reserved"], {"waits": 0, "seconds": 0.0})
+                bucket["waits"] += 1
+                bucket["seconds"] = _wait_seconds(bucket["seconds"] + seconds)
+        while len(self.closed) > _CLOSED_CAP:
+            self._forget_oldest()
+            changed = True
+        if changed:
+            self._save()
+
+    def summary(self, now: float | None = None) -> dict:
+        if not self.measured and not self.open and not self.closed:
+            return _unmeasured_waits()
+        moment = self.clock() if now is None else now
+        items: list[dict] = []
+        for episode in self.closed:
+            holds = _clean_holds(episode.get("holds"))
+            if not holds or not isinstance(episode.get("item"), str):
+                continue
+            items.append(_wait_item_row(
+                episode["item"], float(episode.get("seconds") or 0), holds, seated=True))
+        live_paths: dict[str, dict] = {}
+        for item, row in self.open.items():
+            holds = _clean_holds(row.get("holds"))
+            if not holds:
+                continue
+            seconds = _wait_seconds(float(moment) - float(row["since"]))
+            items.append(_wait_item_row(item, seconds, holds, seated=False))
+            for hold in holds:
+                bucket = live_paths.setdefault(hold["reserved"], {"waits": 0, "seconds": 0.0})
+                bucket["waits"] += 1
+                bucket["seconds"] = _wait_seconds(bucket["seconds"] + seconds)
+        items.sort(key=lambda r: (r["seated"], -r["seconds"], r["item"]))
+        total = _wait_seconds(sum(r["seconds"] for r in items))
+        paths = []
+        for path in set(self.paths) | set(live_paths):
+            closed = self.paths.get(path) or {"waits": 0, "seconds": 0.0}
+            live = live_paths.get(path) or {"waits": 0, "seconds": 0.0}
+            paths.append({
+                "path": path,
+                "waits": int(closed["waits"]) + int(live["waits"]),
+                "seconds": _wait_seconds(float(closed["seconds"]) + float(live["seconds"])),
+            })
+        paths.sort(key=lambda r: (-r["waits"], -r["seconds"], r["path"]))
+        return {
+            "measured": True,
+            "total_seconds": total,
+            "items": items[:_SUMMARY_ITEMS],
+            "paths": paths[:_SUMMARY_PATHS],
+        }
+
+    def _forget_oldest(self) -> None:
+        dropped = self.closed.pop(0)
+        seconds = float(dropped.get("seconds") or 0)
+        for hold in _clean_holds(dropped.get("holds")):
+            bucket = self.paths.get(hold["reserved"])
+            if not bucket:
+                continue
+            bucket["waits"] -= 1
+            bucket["seconds"] = _wait_seconds(bucket["seconds"] - seconds)
+            if bucket["waits"] <= 0:
+                self.paths.pop(hold["reserved"], None)
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        body = {
+            "measured": self.measured,
+            "open": self.open,
+            "closed": self.closed[-_CLOSED_CAP:],
+            "paths": self.paths,
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(body), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError as exc:
+            observe.emit("reservation_waits_unrecorded",
+                         detail=f"reservation waits not recorded ({exc})")
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+            observe.emit("reservation_waits_unrecorded",
+                         detail=f"reservation waits not read ({exc})")
+            self.measured = False
+            self.open = {}
+            self.closed = []
+            self.paths = {}
+            return
+        if not isinstance(raw, dict):
+            self.measured = False
+            self.open = {}
+            self.closed = []
+            self.paths = {}
+            return
+        self.measured = raw.get("measured") is True
+        self.open = {}
+        opened = raw.get("open")
+        if isinstance(opened, dict):
+            for item, row in opened.items():
+                if not isinstance(item, str) or not isinstance(row, dict):
+                    continue
+                since = row.get("since")
+                if isinstance(since, bool) or not isinstance(since, (int, float)):
+                    continue
+                holds = _clean_holds(row.get("holds"))
+                if holds:
+                    self.open[item] = {"since": float(since), "holds": holds}
+        self.closed = []
+        for row in (raw.get("closed") or [])[-_CLOSED_CAP:]:
+            if isinstance(row, dict) and isinstance(row.get("item"), str):
+                holds = _clean_holds(row.get("holds"))
+                seconds = row.get("seconds")
+                if not holds or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                    continue
+                self.closed.append({
+                    "item": row["item"], "seconds": _wait_seconds(seconds),
+                    "holds": holds, "seated": True,
+                })
+        self.paths = {}
+        stored = raw.get("paths")
+        if isinstance(stored, dict):
+            for path, bucket in stored.items():
+                if not isinstance(path, str) or not isinstance(bucket, dict):
+                    continue
+                waits = bucket.get("waits")
+                seconds = bucket.get("seconds")
+                if isinstance(waits, bool) or not isinstance(waits, int) or waits < 0:
+                    continue
+                if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                    continue
+                self.paths[path] = {"waits": waits, "seconds": _wait_seconds(seconds)}
+
+
+_reservation_waits = ReservationWaits()
+
+
+def reservation_summary(now: float | None = None) -> dict:
+    """The recorder's summary. Imported lazily by `Report.as_json` so the print cannot omit it."""
+    return _reservation_waits.summary(now)
+
+
+def _seated_ids(seed: str, bound_out: dict | None) -> list[str]:
+    """The seed, plus batch mates when this delegate handed them to the same worker."""
+    batch = bound_out.get("batch") if isinstance(bound_out, dict) else None
+    if not batch:
+        return [seed]
+    ids: list[str] = []
+    for row in batch:
+        item = row[0] if isinstance(row, (tuple, list)) and row else row
+        if isinstance(item, str) and item and item not in ids:
+            ids.append(item)
+    if seed not in ids:
+        ids.insert(0, seed)
+    return ids or [seed]
 
 
 def _free_and_blocked(clusters: dict) -> tuple[list[dict], list[dict]]:
@@ -880,6 +1265,7 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     clusters = _clusters(planner, prd, line or None, holds=True)
     free, blocked = _free_and_blocked(clusters)
     would = [c for c in free[:max_workers]]
+    outside_rows, no_file_rows = _scope_rows(planner, free, repo, base)
     return {
         "prd": prd or None,
         "line": line or None,
@@ -917,7 +1303,10 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
         "dependency_holds": _dependency_holds(planner, free, repo, base, prd=prd),
         # GRPH-2254: ready members the loop would skip because none of their touchpoints is
         # in the base tree — another repo's work filed on this scope. Empty without a base.
-        "outside_repo": _outside_repo_rows(planner, free, repo, base),
+        "outside_repo": outside_rows,
+        # GRPH-2701: the same absence, except the top-level directory is one this repo has.
+        # Not another repo. Empty means none, including when the tree could not be read.
+        "touchpoints_missing": no_file_rows,
         "capped_by_max_workers": len(free) > max_workers,
         # GRPH-1311. Absent when the flag was not passed, so a dry run without it
         # prints the same plan it printed before. Present, it is the operator's list
@@ -929,13 +1318,19 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     }
 
 
-def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
-                       base: str) -> list[dict]:
-    """The GRPH-2254 skips a wave would make now. READS ONLY; emits nothing."""
+def _scope_rows(planner: Graphban, free: list[dict], repo: Path | None,
+                base: str) -> tuple[list[dict], list[dict]]:
+    """Ready members this wave would skip, split by why. READS ONLY; emits nothing.
+
+    First list is another repo (GRPH-2254): `{item, missing}`. Second is a path whose
+    top-level directory is in this repo and that names no file (GRPH-2701): `{item, paths}`.
+    Both empty without a base the tree can be read from.
+    """
     tree = _base_tree(repo, base)
     if tree is None:
-        return []
-    out: list[dict] = []
+        return [], []
+    outside: list[dict] = []
+    no_file: list[dict] = []
     seen: set[str] = set()
     for cluster in free:
         for item_id in cluster.get("items") or []:
@@ -948,10 +1343,18 @@ def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
                 continue
             if not isinstance(details, dict) or not _seed_ready(details):
                 continue
-            missing = _outside_repo(details, tree)
-            if missing:
-                out.append({"item": item_id, "missing": missing})
-    return out
+            kind, paths = _classify_touchpoints(details, tree)
+            if kind == "outside":
+                outside.append({"item": item_id, "missing": paths})
+            elif kind == "no_file":
+                no_file.append({"item": item_id, "paths": paths})
+    return outside, no_file
+
+
+def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
+                       base: str) -> list[dict]:
+    """The GRPH-2254 skips a wave would make now. READS ONLY; emits nothing."""
+    return _scope_rows(planner, free, repo, base)[0]
 
 
 def _dependency_holds(planner: Graphban, free: list[dict], repo: Path | None,
@@ -994,39 +1397,53 @@ def _scope(prd: str | None, line: str | None = None) -> dict:
     return {"prd_id": prd} if prd else {}
 
 
+#: GRPH-2690. The repository this run's drain record is pinned to; "" asks for no filter.
+#: Set once per run by `until.run` (`set_wave_repo`), read by every `_clusters` call so the
+#: divvy that sizes the fleet and the one that delegates ask for the same repository.
+_wave_repo: dict[str, str] = {"repo": ""}
+
+
+def set_wave_repo(repo: str) -> None:
+    _wave_repo["repo"] = (repo or "").strip()
+
+
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
               owner: "sched.CycleOwners | None" = None,
               leased: dict | None = None, **kw) -> dict:
-    """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697).
+    """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697, GRPH-2639).
 
-    A `--line` wave cannot ask the server to filter: `collision_clusters` takes `prd_id` and
-    no `line_id`, and an argument it does not know is dropped, so the reply would be the whole
-    project's clusters. The line filter is applied here instead, to each cluster's members,
-    from the items' own `line_id`. A cluster left with no members is dropped. A `--prd` or
-    unscoped wave sends exactly what it sent before.
+    A `--line` wave sends `line_id` and asks the server to filter before the partition.
+    It also makes ONE light `search_items` (`hold=true`) for that line. That page is both
+    the membership check and the stale-review-hold read: status, line and the review claim,
+    not one `get_item_details` (and its brief) per held cluster. The same rows still drop a
+    member the server returned from outside the line, so a server that ignored `line_id`
+    cannot hand the rest of the project out. A cluster left with no members is dropped.
+    A `--prd` or unscoped wave sends exactly what it sent before, and still reads each
+    review hold with `get_item_details`.
 
     GRPH-2396. A multi-scope drain passes `scopes` (and `ours`, its live seats' agent ids):
     the divvy is read ONCE, unscoped, so the partition spans the whole project, then
     restricted to the drain's scopes, held where its own seats already are, and put in the
     drain's order (`scheduler`). `prd` and `line` are ignored then — the scopes are the filter.
+    That path is not the `--line` cycle this batches; a single line is `--line`.
     `owner` is the cycle's owner map (GRPH-2410): every call in one cycle shares its one read.
     """
+    if _wave_repo["repo"] and "repo" not in kw:
+        # GRPH-2690. A drain takes only items that build in its repository.
+        kw = {**kw, "repo": _wave_repo["repo"]}
     if scopes is not None:
         got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
         return sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
-    got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **_scope(prd), **kw))
+    scope = dict(_scope(prd))
+    if line:
+        scope["line_id"] = line
+    raw = planner.call("collision_clusters", **scope, **kw)
+    rows = _hold_rows(planner, line) if line else None
+    got = _lift_stale_review_holds(planner, raw, rows)
     if not line:
         return got
-    keys = _line_keys(planner, line)
-    out = []
-    for c in (got or {}).get("clusters") or []:
-        if not isinstance(c, dict):
-            continue
-        members = [i for i in (c.get("items") or []) if i in keys]
-        if members:
-            out.append({**c, "items": members})
-    return {**(got or {}), "clusters": out, "total": len(out)}
+    return _line_clusters(got, rows or {}, line)
 
 
 #: Statuses a collision cluster can hold a member in: the claim pool plus `review`, which
@@ -1034,15 +1451,45 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
 _CLUSTER_STATUSES = ("next", "backlog", "in_progress", "review")
 
 
+def _hold_rows(planner: Graphban, line: str) -> dict[str, dict]:
+    """One light read of this line's cluster-status items (GRPH-2639).
+
+    `hold=true` asks for status, line_id, the review claim and `blocked_by` — not a brief.
+    The same page answers "is this item on the line?" and "is this review hold still a hold?".
+    """
+    got = planner.call(
+        "search_items", line_id=line, hold=True, statuses=list(_CLUSTER_STATUSES), limit=10_000)
+    out: dict[str, dict] = {}
+    for r in (got or {}).get("results") or []:
+        if isinstance(r, dict) and r.get("id"):
+            out[str(r["id"])] = r
+    return out
+
+
+def _line_clusters(got: dict | None, rows: dict[str, dict], line: str) -> dict:
+    """Keep members the one hold read places on this line. A row with no `line_id` is not
+    on the line: absence is not membership."""
+    out = []
+    for c in (got or {}).get("clusters") or []:
+        if not isinstance(c, dict):
+            continue
+        members = []
+        for i in (c.get("items") or []):
+            row = rows.get(str(i))
+            if row is not None and row.get("line_id") == line:
+                members.append(i)
+        if members:
+            out.append({**c, "items": members})
+    return {**(got or {}), "clusters": out, "total": len(out)}
+
+
 def _line_keys(planner: Graphban, line: str) -> set[str]:
-    """The ids of this line's items in any status a cluster can hold (GRPH-1697)."""
-    keys: set[str] = set()
-    for status in _CLUSTER_STATUSES:
-        got = planner.call("search_items", status=status, fields="full", limit=10_000)
-        for r in (got or {}).get("results") or []:
-            if isinstance(r, dict) and r.get("id") and r.get("line_id") == line:
-                keys.add(str(r["id"]))
-    return keys
+    """The ids of this line's items in any status a cluster can hold (GRPH-1697).
+
+    One hold read, the same one `_clusters` uses (GRPH-2639). Four `fields=full` searches
+    were a second copy of the project on every `--line` cycle.
+    """
+    return {i for i, r in _hold_rows(planner, line).items() if r.get("line_id") == line}
 
 
 def _seat_scope(prd: str | None, line: str | None = None) -> dict:
@@ -1275,6 +1722,8 @@ def _touchpoints_of(details: dict) -> list[str]:
 #: GRPH-2254. One `_Repeats` per item: the same item outside this repo, with the same missing
 #: paths, is said once and then on the heartbeat, not on every tick of a drain that runs all day.
 _outside: dict[str, "_Repeats"] = {}
+#: GRPH-2701. Same rule for a path that names no file in THIS repo.
+_no_file: dict[str, "_Repeats"] = {}
 #: Sentinel: the base tree has not been read on this pass yet.
 _UNREAD = object()
 
@@ -1303,12 +1752,16 @@ def _base_tree(repo: Path | None, base: str) -> tuple[set[str], set[str]] | None
     return files, dirs
 
 
-def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
-    """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
-    path = tp.strip()
+def _normalise_touchpoint(tp: str) -> str:
+    path = str(tp).strip()
     while path.startswith("./"):
         path = path[2:]
-    path = path.lstrip("/").rstrip("/")
+    return path.lstrip("/").rstrip("/")
+
+
+def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
+    """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
+    path = _normalise_touchpoint(tp)
     if path in ("", "."):
         return True
     if path in files or path in dirs:
@@ -1334,21 +1787,56 @@ def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
     return parent in dirs
 
 
-def _outside_repo(details: dict, tree: tuple[set[str], set[str]] | None) -> list[str]:
-    """The item's touchpoints when not one of them belongs to `tree`, else [] (GRPH-2254).
+def _top_level_here(path: str, dirs: set[str]) -> bool:
+    """Does this path's top-level directory exist in this repo?
 
-    An item with no touchpoints, or a tree git could not read, is never outside: "cannot
-    tell" must not stop a drain, and the item would be delegated exactly as before.
+    A name with no slash sits in the root, which every tree has. A glob in the first
+    component names a directory here when some top-level directory matches it.
+    """
+    path = _normalise_touchpoint(path)
+    if path in ("", ".") or "/" not in path:
+        return True
+    top = path.split("/", 1)[0]
+    if any(ch in top for ch in "*?["):
+        tops = {d.split("/", 1)[0] for d in dirs if d}
+        return any(fnmatch.fnmatchcase(name, top) for name in tops)
+    return top in dirs
+
+
+def _classify_touchpoints(details: dict,
+                          tree: tuple[set[str], set[str]] | None) -> tuple[str, list[str]]:
+    """`'here'`, `'outside'`, or `'no_file'`, and the paths for the last two.
+
+    `'here'`: at least one touchpoint belongs to the tree, or there is nothing to judge
+    (no touchpoints, or git could not be read). Delegated as before.
+    `'outside'`: every touchpoint sits under a top-level directory this repo does not
+    have (GRPH-2254). Left for the other repo's drain.
+    `'no_file'`: none of the paths is in the tree, but a top-level directory they name
+    does exist here (GRPH-2701). The path names nothing in this repo; it is not another one.
     """
     if tree is None:
-        return []
+        return "here", []
     tps = _touchpoints_of(details)
     if not tps:
-        return []
+        return "here", []
     files, dirs = tree
     if any(_touchpoint_present(tp, files, dirs) for tp in tps):
-        return []
-    return tps
+        return "here", []
+    if all(not _top_level_here(tp, dirs) for tp in tps):
+        return "outside", tps
+    return "no_file", tps
+
+
+def _outside_repo(details: dict, tree: tuple[set[str], set[str]] | None) -> list[str]:
+    """The item's touchpoints when every one sits in another repo, else [] (GRPH-2254).
+
+    An item with no touchpoints, or a tree git could not read, is never outside: "cannot
+    tell" must not stop a drain, and the item would be delegated exactly as before. A path
+    whose top-level directory is in this repo is not outside either (GRPH-2701): that is
+    `'no_file'`, and calling it another repo is how a wrong path was left for hours.
+    """
+    kind, paths = _classify_touchpoints(details, tree)
+    return paths if kind == "outside" else []
 
 
 def _note_outside(item_id: str, missing: list[str], base: str) -> None:
@@ -1364,6 +1852,26 @@ def _note_outside(item_id: str, missing: list[str], base: str) -> None:
 def _settle_outside(item_id: str) -> None:
     """The item is in this repo now: its next skip reports at once."""
     rep = _outside.pop(item_id, None)
+    if rep is not None:
+        rep.clear()
+
+
+def _note_no_file(item_id: str, paths: list[str]) -> None:
+    """One `touchpoints_missing` event per change (the `_Repeats` rule).
+
+    The detail is the sentence the drain notice and the pass summary also carry, so a
+    log line and a notice cannot disagree about which paths.
+    """
+    key = "\n".join(sorted(paths))
+    if _no_file.setdefault(item_id, _Repeats()).changed(key):
+        observe.emit(
+            "touchpoints_missing", item=item_id,
+            detail=(f"{item_id}: {outcome_mod.touchpoints_name_no_file(paths)}; "
+                    "not delegated"))
+
+
+def _settle_no_file(item_id: str) -> None:
+    rep = _no_file.pop(item_id, None)
     if rep is not None:
         rep.clear()
 
@@ -1687,6 +2195,7 @@ def _delegate_next(
     leases: "heartbeat_mod.DrainLeases | None" = None,
     refused_text: dict[str, str] | None = None,
     batch_cap: int | None = None,
+    model_hold: Callable[[str, dict, str], str | None] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -1759,6 +2268,8 @@ def _delegate_next(
     prepared: list[dict] = []
     # GRPH-2254: the base tree, read once per pass and only when a seed reaches the check.
     tree: object = _UNREAD
+    # GRPH-2701. Paths that name no file in this repo, collected for the whole pass.
+    no_file_rows: list[dict] = []
     for cluster in clusters.get("clusters") or []:
         if not isinstance(cluster, dict) or cluster.get("held_by"):
             continue
@@ -1864,11 +2375,30 @@ def _delegate_next(
             # unwritten and unmarked, so a drain on the right repo can still take it.
             if tree is _UNREAD:
                 tree = _base_tree(repo, base)
-            missing = _outside_repo(details, tree)
-            if missing:
-                _note_outside(candidate, missing, base)
+            kind, paths = _classify_touchpoints(details, tree if tree is not _UNREAD else None)
+            if kind == "outside":
+                _note_outside(candidate, paths, base)
+                # GRPH-2589. The event is the log line; the loop also has to hear the
+                # skip. An outside-repo item stays ready, so `_wanted_workers` keeps
+                # counting its cluster, and nothing else (cooled, refused, stopped)
+                # names the skip. Without this the review branch, which spawns only
+                # at `need <= 0`, never starts.
+                if bound_out is not None:
+                    skipped = bound_out.setdefault("outside_repo", [])
+                    if candidate not in skipped:
+                        skipped.append(candidate)
+                continue
+            if kind == "no_file":
+                # GRPH-2701. The top-level directory is in this repo, so this is not
+                # another repo's item. Not delegated: there is no file to build, and a
+                # child would burn a branch on a path that names nothing. The loop hears
+                # the skip the same way it hears outside_repo, or the cluster stays
+                # wanted and a review row never gets a seat.
+                _note_no_file(candidate, paths)
+                no_file_rows.append({"item": candidate, "paths": list(paths)})
                 continue
             _settle_outside(candidate)
+            _settle_no_file(candidate)
             # GRPH-1414. Not marked delegated: when that child exits the item is offered again.
             if (builder := _live_builder(candidate, details, live, owners)) is not None:
                 observe.emit("redelegate_skipped_live_child", item=candidate,
@@ -1910,6 +2440,10 @@ def _delegate_next(
                          "seat_scope": str(cluster.get("seat_scope") or ""),
                          "items": list(items),
                          "predicted": _grouped_on_a_guess(cluster)})
+    # Set even when empty, so a pass that found none clears last pass's list. Absent
+    # only when this call returned before it could read the clusters.
+    if bound_out is not None:
+        bound_out["touchpoints_missing"] = no_file_rows
     old_first: str | None = None
     old_details: dict | None = None
     for row in prepared:
@@ -1955,6 +2489,18 @@ def _delegate_next(
                              detail=f"{candidate}: last bounce needs_tier={suggested['value']}; "
                                     f"requesting it instead of {want}")
                 want = str(suggested["value"])
+            # GRPH-2665. A tier whose only model is usage-limited is not delegated until
+            # the vendor's reset. The next candidate — another model on the same adapter —
+            # is still seated. Not marked delegated: after the reset the same walk offers it.
+            if model_hold is not None:
+                held_reason = model_hold(candidate, details, want)
+                if held_reason:
+                    observe.emit("model_limited_hold", item=candidate, detail=held_reason)
+                    if bound_out is not None:
+                        held_ids = bound_out.setdefault("model_holds", [])
+                        if candidate not in held_ids:
+                            held_ids.append(candidate)
+                    continue
             note = f"gbfleet until, wave {wave_name}"
             code: str | None = None
             seed_delegation = ""
@@ -2074,6 +2620,9 @@ def _delegate_next(
                 and str(old_details[old_first].get("status") or "") == "backlog"
             ):
                 bound_out["delegated_reason"] = NEXT_BEFORE_BACKLOG
+            # GRPH-2612. The wait ends when this drain seats the item, including batch mates.
+            # A reservation that merely clears is not a seating.
+            _reservation_waits.seated(_seated_ids(seed, bound_out))
             return seed, code, want
     # No cluster was delegable
     return None, None, None
@@ -2359,6 +2908,7 @@ def _wanted_workers(
     owner: "sched.CycleOwners | None" = None,
     spend: dict | None = None,
     leased: dict | None = None,
+    wave: Wave | None = None,
 ) -> int:
     """How many more workers to start: free clusters, bounded by the slots live children leave.
 
@@ -2391,6 +2941,10 @@ def _wanted_workers(
     # exited — one real wave burned all ten children and minted nothing, failing purely by
     # arriving early.
     free, blocked = _free_and_blocked(clusters)
+    # GRPH-2612. Every cluster the divvy returned, before review-unstaffed clusters are
+    # dropped from the contention log. A spend-gate return above never got this far: a
+    # failed read is not "nobody waited".
+    _reservation_waits.observe(clusters.get("clusters") or [])
     total = len(free)
     # GRPH-1832: a review hold nobody is reviewing is a wait for a reviewer, which the
     # unheld-review branch staffs. It still spawns no builder, but it is not contention.
@@ -2433,7 +2987,9 @@ def _wanted_workers(
     # other view builds the whole measured matrix — 371KB of a 382KB reply on the box, which
     # timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
     # an unknown view as `lean`, so this is no worse there.
-    supervisor.call("fleet_status", view="roster")
+    # GRPH-2675: this read fires the offline sweep too, so count what it clears here — the
+    # sweep is idempotent and a later watch_tick read would report nothing for the same row.
+    note_requeued_offline(wave, supervisor.call("fleet_status", view="roster"))
     if scopes is not None:
         seated = sched.plan(free, scopes, live_n=live_n, max_workers=max_workers,
                             capacity=capacity, live_scopes=live_scopes)

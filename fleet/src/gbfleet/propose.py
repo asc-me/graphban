@@ -25,7 +25,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 INSTALL = "brew install gh   # or see https://cli.github.com"
@@ -51,9 +53,33 @@ def find() -> str:
     return shutil.which("gh") or ""
 
 
+def _call_limit(args: tuple[str, ...]) -> str:
+    """Which GitHub budget a `gh` argv draws on (GRPH-2633). `gh api` on a REST path, `run`
+    and `auth` are the REST core quota; `gh api graphql` and the pr commands speak GraphQL
+    (GRPH-1752's rule for the pr commands). The two allowances are separate: a spent
+    GraphQL side must not hold the REST create fallback, and a spent REST side must not
+    hold a GraphQL read.
+    """
+    if args and args[0] == "api":
+        return "graphql" if any(a in ("graphql", "/graphql") for a in args[1:]) else "rest"
+    if args and args[0] in ("run", "auth"):
+        return "rest"
+    return "graphql"
+
+
 def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
-    return subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
+    # GRPH-2633. The identity's budget gates every gh call: while a rate limit holds the
+    # budget this call draws on, no real call is made before the reset — the answer reads
+    # as the same limit, so the caller waits exactly as it would on a real one. A call that
+    # dies on the limit records one event naming the limit, the identity and the reset.
+    from . import github_rate
+    blocked = github_rate.gate(repo, limit=_call_limit(args))
+    if blocked is not None:
+        return blocked
+    done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
                           timeout=timeout)
+    github_rate.note(done, repo=repo)
+    return done
 
 
 def _gh_text(done: subprocess.CompletedProcess) -> str:
@@ -77,16 +103,157 @@ def _graphql_rate_limited(done: subprocess.CompletedProcess) -> bool:
     return False
 
 
+#: How a merge hold for a spent GitHub limit starts (GRPH-2636). Not "no PR" and not
+#: "done without a PR": those markers take a signed-off item out of `done`.
+GH_RATE_LIMITED = "gh rate limited"
+
+_RESET_HEADER = re.compile(
+    r"(?:x-)?ratelimit-reset\s*[:=]\s*(\d{9,12})\b",
+    re.IGNORECASE,
+)
+_RESET_AT_ISO = re.compile(
+    r"reset(?:At|_at)?\s*[:=]\s*\"?"
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d{9,12})\"?",
+    re.IGNORECASE,
+)
+_RETRY_AFTER = re.compile(r"\bretry-after\s*[:=]\s*(\d{1,6})\b", re.IGNORECASE)
+_RESET_CLAUSE = re.compile(r"\(resets at ([^)]+)\)")
+
+
+def github_rate_limited(text: str) -> bool:
+    """True when `gh` died because GitHub's own limit is exhausted (GRPH-2636).
+
+    The sentence gh prints is `GraphQL: API rate limit already exceeded`, with or
+    without the `GraphQL:` prefix. A REST 403 that only says `rate limit exceeded`
+    is not this: that stays a create failure, and the REST fallback (GRPH-1752)
+    still runs only for the GraphQL sentence.
+    """
+    if not text:
+        return False
+    for line in text.splitlines():
+        low = line.lower()
+        if "api rate limit already exceeded" in low:
+            return True
+        if "graphql" in low and "rate limit" in low:
+            return True
+    return False
+
+
+def _parse_epoch(token: str) -> float | None:
+    token = (token or "").strip().strip('"')
+    if token.isdigit():
+        return float(token)
+    try:
+        dt = datetime.fromisoformat(token.replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def rate_limit_reset_epoch(text: str) -> float | None:
+    """Unix time GitHub named for the reset, or None when the text names none."""
+    if not text:
+        return None
+    for pattern in (_RESET_HEADER, _RESET_AT_ISO):
+        match = pattern.search(text)
+        if match:
+            epoch = _parse_epoch(match.group(1))
+            if epoch is not None:
+                return epoch
+    match = _RETRY_AFTER.search(text)
+    if match:
+        return time.time() + float(match.group(1))
+    match = _RESET_CLAUSE.search(text)
+    if match:
+        return _parse_epoch(match.group(1))
+    return None
+
+
+def _reset_clause(epoch: float | None) -> str:
+    if epoch is None:
+        return ""
+    shown = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f" (resets at {shown})"
+
+
+def rate_limit_reason(what: str, text: str) -> str:
+    """The hold sentence: the limit line, and the reset when GitHub gave one."""
+    line = ""
+    for raw in (text or "").splitlines():
+        if github_rate_limited(raw) or "rate limit" in raw.lower():
+            line = raw.strip()
+            break
+    line = (line or "GitHub rate limit")[:200]
+    return f"{GH_RATE_LIMITED}: {what}: {line}{_reset_clause(rate_limit_reset_epoch(text))}"
+
+
+def _rest_also_limited(text: str) -> bool:
+    """True when the REST fallback died on the same kind of limit, not a refusal."""
+    if not text:
+        return False
+    low = text.lower()
+    if "validation" in low or "422" in low:
+        return False
+    return github_rate_limited(text) or "rate limit" in low or rate_limit_reset_epoch(text) is not None
+
+
+def is_rate_limit_hold(text: str) -> bool:
+    """True when this outcome is only a GitHub rate limit (GRPH-2636).
+
+    A validation failure after the REST fallback is not one: the limit sentence
+    is absent and the detail names a different refusal. Both quotas spent — the
+    REST detail still says rate limit — is still the limit.
+    """
+    if not text:
+        return False
+    # The sentence, not the prefix. A prefix check would stay true after
+    # `github_rate_limited` was gutted, and the item would not be blocked.
+    if github_rate_limited(text):
+        return True
+    low = text.lower()
+    if "rest create failed:" in low:
+        detail = low.split("rest create failed:", 1)[1]
+        # The GraphQL side was already spent. REST naming the limit, or only the
+        # reset header (the sentence was the line above, and a last-line slice
+        # keeps the header), is still that limit. A validation detail is not.
+        if "rate limit" in detail or "ratelimit-reset" in detail:
+            return True
+    return False
+
+
+def rate_limit_wait_seconds(text: str) -> float | None:
+    """Seconds until the reset named in `text`, or None when none is named.
+
+    Negative once that moment has passed: the next cycle is already due.
+    """
+    epoch = rate_limit_reset_epoch(text)
+    if epoch is None:
+        return None
+    return epoch - time.time()
+
+
 def _rate_limit_line(done: subprocess.CompletedProcess) -> str:
+    """The limit line plus any reset GitHub put on its own line.
+
+    Keeping only the line that says "rate limit" drops `X-RateLimit-Reset`, and
+    the merger then cannot wait for the reset it was given (GRPH-2636).
+    """
+    kept: list[str] = []
     for line in _gh_text(done).splitlines():
-        if "rate limit" in line.lower():
-            return line.strip()[:200]
-    return "GraphQL rate limit"
+        low = line.lower()
+        if ("rate limit" in low or _RESET_HEADER.search(line)
+                or _RESET_AT_ISO.search(line) or _RETRY_AFTER.search(line)):
+            kept.append(line.strip())
+    if not kept:
+        return "GraphQL rate limit"
+    return " | ".join(kept)[:400]
 
 
 def _limited(branch: str, what: str, line: str) -> Proposed:
     """A lookup that died on the rate limit. Not ok, and not a reason to open a PR."""
-    return Proposed(branch=branch, reason=f"gh {what} rate limited: {line}")
+    return Proposed(branch=branch, reason=rate_limit_reason(what, line))
 
 
 def existing(repo: Path, branch: str) -> str:
@@ -152,6 +319,30 @@ def is_actions_job(check: dict) -> bool:
 
 def _check_verdict(check: dict) -> str:
     return str(check.get("conclusion") or check.get("state") or "").upper()
+
+
+def _checks_still_running(pr: dict) -> bool:
+    """True when the rollup still has a check that has not finished.
+
+    GitHub reports ``mergeStateStatus`` ``BLOCKED`` both for a missing review and
+    for a required check that is still pending. The required check here is the
+    job named CI, and that job posts ``suite_green`` before it exits, so a green
+    ledger and a ``BLOCKED`` pull request are the same moment. A check whose
+    ``status`` is ``COMPLETED`` has finished even when its conclusion is empty.
+    An empty rollup is not "still running": there is no check to wait for, and
+    ``BLOCKED`` stays branch protection.
+    """
+    rollup = pr.get("statusCheckRollup") or []
+    if not isinstance(rollup, list):
+        return False
+    for check in rollup:
+        if not isinstance(check, dict):
+            continue
+        if str(check.get("status") or "").upper() == "COMPLETED":
+            continue
+        if _check_verdict(check) in _RUNNING:
+            return True
+    return False
 
 
 def _check_name(check: dict) -> str:
@@ -305,6 +496,165 @@ def ci_green(repo: Path, branch: str, head: str) -> bool:
         return False
     state, at, _ = ci_rollup(repo, branch)
     return state == "green" and at == head
+
+
+@dataclass(frozen=True)
+class PrHead:
+    """Mergeability and the check runs on a review PR's head (GRPH-2591).
+
+    `readable` is False when `gh` could not be asked. That is not "clean" and not
+    "no runs": a caller that cannot see the PR must not bounce it.
+    """
+
+    readable: bool
+    mergeable: str = ""
+    status: str = ""
+    head: str = ""
+    base: str = ""
+    runs: tuple[dict, ...] = ()
+    # Head commit's committedDate. Not the push: a commit can be old when it is pushed.
+    pushed_at: float | None = None
+    # PR updatedAt. A push moves it, so it floors the no-run window above.
+    updated_at: float | None = None
+
+
+def _commit_epoch(text: str) -> float | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _head_pushed_at(commits: object, head: str) -> float | None:
+    """Committer time of the head, or of the last listed commit when the oid is absent."""
+    if not isinstance(commits, list) or not commits:
+        return None
+    wanted = (head or "").strip().lower()
+    chosen = None
+    for entry in commits:
+        if not isinstance(entry, dict):
+            continue
+        oid = str(entry.get("oid") or "").strip().lower()
+        if wanted and oid and (oid == wanted or oid.startswith(wanted) or wanted.startswith(oid)):
+            chosen = entry
+    if chosen is None and isinstance(commits[-1], dict):
+        chosen = commits[-1]
+    if not isinstance(chosen, dict):
+        return None
+    return _commit_epoch(str(chosen.get("committedDate") or ""))
+
+
+def pr_head_state(repo: Path, branch: str) -> PrHead:
+    """`mergeable`, `mergeStateStatus`, and the check runs on `branch`'s PR head.
+
+    Unreadable (no `gh`, no PR, a non-JSON answer) is `readable=False`. An empty
+    rollup is a readable PR on which GitHub registered no run for the head.
+    """
+    if not branch or not find():
+        return PrHead(False)
+    try:
+        done = _gh(repo, "pr", "view", branch, "--json",
+                   "mergeable,mergeStateStatus,headRefOid,baseRefName,"
+                   "statusCheckRollup,commits,updatedAt")
+    except (OSError, subprocess.SubprocessError):
+        return PrHead(False)
+    if done.returncode != 0:
+        return PrHead(False)
+    try:
+        data = json.loads(done.stdout or "{}")
+    except ValueError:
+        return PrHead(False)
+    if not isinstance(data, dict):
+        return PrHead(False)
+    rollup = data.get("statusCheckRollup") or []
+    runs = tuple(c for c in rollup if isinstance(c, dict)) if isinstance(rollup, list) else ()
+    head = str(data.get("headRefOid") or "")
+    return PrHead(
+        True,
+        mergeable=str(data.get("mergeable") or "").upper(),
+        status=str(data.get("mergeStateStatus") or "").upper(),
+        head=head,
+        base=str(data.get("baseRefName") or "").strip(),
+        runs=runs,
+        pushed_at=_head_pushed_at(data.get("commits"), head),
+        updated_at=_commit_epoch(str(data.get("updatedAt") or "")),
+    )
+
+
+def pr_conflicts(pr: PrHead) -> bool:
+    """Whether GitHub reports the PR conflicted with its base (GRPH-2591).
+
+    `DIRTY` is `mergeStateStatus`; `CONFLICTING` is `mergeable`. Either one means
+    `pull_request` CI does not run. An unreadable PR is not conflicted.
+    """
+    if not pr.readable:
+        return False
+    return pr.mergeable == "CONFLICTING" or pr.status == "DIRTY"
+
+
+def review_conflict_reason(branch: str, base: str, files: list[str]) -> str:
+    """The sentence a builder is bounced with, plus the files when git can name them.
+
+    Same words as the trunk-merge note: behind `origin/<base>` with conflicts; the
+    child resolves them first.
+    """
+    ref = f"origin/{base}" if base else "origin/main"
+    lead = f"{branch} is behind {ref} with conflicts; the child resolves them first"
+    named = [f for f in files if f]
+    if named:
+        return f"{lead} ({', '.join(named)})"
+    return lead
+
+
+def no_ci_clock(pr: PrHead) -> tuple[float | None, str]:
+    """`(start, source)` for the no-run window.
+
+    `commit` is the head's committedDate. It is not a push time: an old commit
+    pushed late is already past the window if that is the only clock. `updated`
+    is the PR's updatedAt when that is later — a push moves it — and the window
+    starts at the later of the two. No timestamp is `(None, "")`.
+    """
+    commit_at = pr.pushed_at
+    updated = pr.updated_at
+    if updated is not None and (commit_at is None or updated >= commit_at):
+        return updated, "updated"
+    if commit_at is not None:
+        return commit_at, "commit"
+    return None, ""
+
+
+def no_ci_reason(head: str, at: float, *, source: str = "commit") -> str:
+    """Why a review row went back: no check run on this head since `at`.
+
+    `source="commit"` names that the time is the head's commit time, not the
+    push. A builder reading an old commit date is not told it was the push.
+    """
+    when = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    short = (head or "its head")[:12]
+    if source == "commit":
+        return f"no CI ran for {short} since {when} (commit time, not push time)"
+    return f"no CI ran for {short} since {when}"
+
+
+def no_ci_expired(pr: PrHead, *, now: float, window: float, run_open: bool) -> bool:
+    """Whether no check run is registered and the clock is older than `window`.
+
+    A queued, running, or finished run counts (`pr.runs`). `run_open` is the
+    rollup already read as still in progress. Either one is not "no run".
+    The clock is `no_ci_clock`: the later of the head's commit time and the
+    PR's updatedAt. An unknown time is not expired.
+    """
+    if run_open or not pr.readable or pr.runs:
+        return False
+    started, _source = no_ci_clock(pr)
+    if started is None:
+        return False
+    return now - started >= window
 
 
 def existing_any(repo: Path, branch: str) -> dict:
@@ -488,6 +838,24 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
 def open_prs(repo: Path) -> list[dict]:
     """Every open PR with what is needed to tell whose it is, or [] when it cannot be read."""
     return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body")
+
+
+def open_prs_for_item(repo: Path, item_id: str) -> list[str]:
+    """URLs of open PRs that declare `item_id`, or [] when the list cannot be read.
+
+    `pr_receipts` is only what the ledger wrote down. A conflict rework opens a second PR
+    and leaves `item.pr` on the first; the second is still open on the forge, and a merge
+    that never asks the forge keeps retrying the conflicted one (GRPH-2593). Unreadable is
+    [] — the receipts already in hand — not "the item has no other PR".
+    """
+    urls: list[str] = []
+    for pr in open_prs(repo):
+        if not _carries_item(pr, item_id):
+            continue
+        url = str(pr.get("url") or "").strip()
+        if url and url not in urls:
+            urls.append(url)
+    return urls
 
 
 def merged_prs(repo: Path) -> list[dict]:
@@ -774,11 +1142,24 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                 return Proposed(
                     branch=branch,
                     reason="gh pr create rate limited; REST create reported success without a URL")
-            tail = (rest.stderr or rest.stdout or "").strip().splitlines()
+            rest_text = _gh_text(rest)
+            if _rest_also_limited(rest_text):
+                # Both quotas spent. Keep the whole answer: the reset is often
+                # the line under the sentence, and a last-line slice drops one
+                # of them (GRPH-2636).
+                return Proposed(
+                    branch=branch,
+                    reason=rate_limit_reason("pr create", _gh_text(done) + "\n" + rest_text),
+                )
+            tail = rest_text.strip().splitlines()
             detail = tail[-1][:200] if tail else rest.returncode
             return Proposed(
                 branch=branch,
                 reason=f"gh pr create rate limited; REST create failed: {detail}")
+        if gh_unauthenticated(_gh_text(done)):
+            # GRPH-2588: a host fact, not a refusal of this branch.
+            return Proposed(branch=branch,
+                            reason=_unauthenticated_reason(f"a PR for {branch}", done))
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return Proposed(branch=branch,
                         reason=f"gh pr create failed: {tail[-1][:200] if tail else done.returncode}")
@@ -1016,7 +1397,8 @@ SCANS_PREDICATE = "scans_clean"
 #: <branch>` returns whichever PR has that head, and on a shared branch that is
 #: another item's merge (GRPH-1023). The head name is the lookup, not proof.
 _PR_FIELDS = ("number,url,title,body,state,isDraft,mergeable,mergeStateStatus,"
-              "headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit")
+              "headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit,"
+              "statusCheckRollup")
 
 #: `gh` output that says GitHub failed, not that it refused (GRPH-1920). A `gh pr ready`
 #: that fails with one of these is retried next tick; anything else — `HTTP 403`,
@@ -1034,6 +1416,58 @@ _FORGE_TRANSIENT = re.compile(
 def forge_transient(text: str) -> bool:
     """True when `gh`'s output names a GitHub-side failure worth retrying, not a refusal."""
     return bool(text) and _FORGE_TRANSIENT.search(text) is not None
+
+
+#: `gh` output that says this machine holds no usable GitHub credential (GRPH-2588): not
+#: logged in, no `GH_TOKEN`, or a token GitHub rejects. A fact about the HOST, never about
+#: the PR — reading it as "no PR for …" is how a drain reopened four signed-off items whose
+#: open PRs were recorded on them, and rebuilt finished work.
+_GH_UNAUTHENTICATED = re.compile(
+    r"gh auth login"
+    r"|populate the GH_TOKEN"
+    r"|not logged in(?:to)? (?:to )?any (?:GitHub )?hosts?"
+    r"|\bBad credentials\b"
+    r"|\bHTTP 401\b"
+    r"|authentication required",
+    re.IGNORECASE,
+)
+
+#: How every reason for an unauthenticated `gh` starts, so a caller can tell it from "no PR".
+GH_UNAUTHENTICATED = "gh is not authenticated"
+
+#: Why a host that measured no `gh` left the pull request unopened (GRPH-2599).
+#: The build outcome carries this sentence, and a host of the same record that
+#: declares `gh` opens the PR when it sees it. The marker is the first clause.
+NO_GH_HANDOFF = (
+    "this host has no gh; a host of this record that declares gh opens the PR"
+)
+
+
+def opens_prs(capabilities: list[str] | None) -> bool:
+    """Whether this host opens a pull request (GRPH-2599).
+
+    None is not a routed drain host: nobody measured a list, and opening stays
+    as it was. An explicit list opens only when it names ``gh``.
+    Stay singular: ``test_only_the_named_doors_make_requests`` matches the
+    library name as a whole word, including in prose.
+    """
+    if capabilities is None:
+        return True
+    return "gh" in capabilities
+
+#: What a person does about it, said once in the drain notice.
+GH_AUTH_FIX = "run `gh auth login` or set GH_TOKEN for the account that runs the drain"
+
+
+def gh_unauthenticated(text: str) -> bool:
+    """True when `gh`'s output says it holds no usable credential (GRPH-2588)."""
+    return bool(text) and _GH_UNAUTHENTICATED.search(text) is not None
+
+
+def _unauthenticated_reason(what: str, done: subprocess.CompletedProcess) -> str:
+    line = next((ln.strip() for ln in _gh_text(done).splitlines()
+                 if _GH_UNAUTHENTICATED.search(ln)), "")
+    return f"{GH_UNAUTHENTICATED}, so {what} could not be asked: {line[:200]}"
 
 
 @dataclass(frozen=True)
@@ -1278,6 +1712,23 @@ def _receipt_branch(detail: str) -> str:
     return tail.strip().strip("`")
 
 
+def _pr_field_url(pr) -> str:
+    """A pull-request URL stored on `item.pr`, or "".
+
+    The column is JSON. Fleet tests and some writers store a URL string; the server and
+    the UI also store a `{url}` dict (`recorded_pr_url`). A dict that is ignored is how a
+    recorded PR disappears and the merge step reads a different receipt as if the field
+    were empty.
+    """
+    if isinstance(pr, str) and pr.strip():
+        return pr.strip()
+    if isinstance(pr, dict):
+        url = str(pr.get("url") or "").strip()
+        if "/pull/" in url or "/merge_requests/" in url:
+            return url
+    return ""
+
+
 def pr_selector(item: dict) -> str:
     """What to hand `gh pr view`: the item's PR if it names one, else the PR receipt the
     supervisor wrote when it proposed the item's branch, else the LATEST PR receipt, else
@@ -1294,10 +1745,14 @@ def pr_selector(item: dict) -> str:
     One branch can also carry several receipts: a bounce reuses the branch and a fresh PR
     replaces the closed one. The LAST receipt for `branch` is the live PR; the first named
     a closed PR and held every dependent forever (GRPH-1687).
+
+    The field winning here is not the merge. A conflict rework leaves `pr` on the older,
+    conflicted PR while a newer draft carries the signed-off commit (GRPH-2593). `merge`
+    looks at every open PR of the item and merges the one at that commit.
     """
-    pr = item.get("pr")
-    if isinstance(pr, str) and pr.strip():
-        return pr.strip()
+    recorded = _pr_field_url(item.get("pr"))
+    if recorded:
+        return recorded
     branch = str(item.get("branch") or "").strip()
     latest = ""
     for_branch = ""
@@ -1318,9 +1773,9 @@ def pr_receipts(item: dict) -> list[str]:
     ledger order. What `merge` checks when the PR `pr_selector` chose is not at the reviewed
     commit, and what it closes as superseded once one of them lands (GRPH-1219)."""
     urls: list[str] = []
-    pr = item.get("pr")
-    if isinstance(pr, str) and pr.strip():
-        urls.append(pr.strip())
+    recorded = _pr_field_url(item.get("pr"))
+    if recorded:
+        urls.append(recorded)
     for e in item.get("evidence") or []:
         if not isinstance(e, dict) or e.get("kind") != "url":
             continue
@@ -1423,6 +1878,15 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
+        text = _gh_text(done)
+        if gh_unauthenticated(text):
+            # GRPH-2588: gh could not be asked. That is not "no PR", and every fallback
+            # lookup below needs the same credential, so none is tried.
+            return None, _unauthenticated_reason(f"the PR for {selector}", done)
+        if github_rate_limited(text):
+            # GRPH-2636. A spent limit is not "no PR". The listings below share it,
+            # and reading the miss as "no PR" is what blocked a signed-off item.
+            return None, rate_limit_reason("pr view", text)
         other = _url_for_ref(repo, selector)
         if other:
             return view(repo, other)
@@ -1569,6 +2033,56 @@ def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: 
                          "to attest the new head before merging")
 
 
+def _pushed_head(repo: Path, branch: str) -> str:
+    """Remote tip of `branch` after a renumber push, or "" when git cannot say.
+
+    The push updates the remote ref. The local branch can still name the commit the
+    rewrite was made on, and a rebase-conflict listing has to read the commit CI will
+    see, which is the one that was pushed.
+    """
+    if not branch or not Path(repo).is_dir():
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if done.returncode != 0:
+        return ""
+    parts = (done.stdout or "").split()
+    return parts[0] if parts else ""
+
+
+def _renumber_before_merge(repo: Path, item_id: str, selector: str, url: str, pr: dict,
+                           head: str, checked: list[str], branch: str) -> Merged | None:
+    """Rewrite a stale migration chain onto the base head, or None to keep going (GRPH-2608).
+
+    None means there was nothing to rewrite, or git could not say — the single-head
+    check still runs. A named refusal bounces, the way a rebase conflict does. A push
+    is the same wait as a rebase: CI on the old head is not reused. A push that did
+    not land is held and retried, not bounced.
+    """
+    from . import migration_renumber
+
+    base_name = str(pr.get("baseRefName") or "").strip()
+    base_rev = f"origin/{base_name}" if base_name else "origin/HEAD"
+    name = str(pr.get("headRefName") or branch or "").strip()
+    attempt = migration_renumber.renumber_for_merge(Path(repo), base_rev, head, name)
+    if attempt.action == "none":
+        return None
+    if attempt.action == "refused":
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      conflicts=(attempt.migration or "(migration)",), reason=attempt.reason)
+    if attempt.action == "pushed":
+        return Merged(item=item_id, selector=selector, url=url, pending=True,
+                      checked=tuple(checked) + ("migration-renumbered",),
+                      reason="migration renumbered onto the base head; waiting for CI "
+                             "to attest the new head before merging")
+    return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                  reason=attempt.reason)
+
+
 def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           green: set[str], paths: list[str] | tuple[str, ...] | None = None,
           release: str = "", method: str = "squash",
@@ -1603,8 +2117,12 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     `siblings` are the item's other PRs (`pr_receipts`). When the selected PR's head is not
     the reviewed commit, the one sibling at that commit (already MERGED first, else OPEN)
     is merged or recorded instead, also when the selected PR is closed; none or several is
-    a hold naming every PR checked and its head (GRPH-1219). After a merge, any other
-    sibling still open is closed as superseded — best effort, never a failed merge.
+    a hold naming every PR checked and its head (GRPH-1219). That lookup happens before
+    paths-unchanged: a conflicted PR whose copy of the item's files still matches the
+    signed-off commit is not merged in place of the PR at that commit (GRPH-2593). When
+    the files do match and no receipt is at the commit, open PRs of the item on the forge
+    are asked too — receipts are not every open PR. After a merge, any other sibling still
+    open is closed as superseded — best effort, never a failed merge.
 
     `covering` is the touchpoints of every OTHER item on this branch that is signed off at the
     reviewed commit (GRPH-1408). A PR's changed files must all sit inside `paths` plus
@@ -1707,6 +2225,17 @@ def _sibling_at(repo: Path, item_id: str, selector: str, url: str, head: str, re
                 f"no other open or merged PR of {item_id} is (checked {checked_prs}) — the branch "
                 "moved after sign-off or the reviewed PR is gone; it needs review again, "
                 "not a merge"), True
+
+
+def _no_pr_at_reviewed(got: Merged) -> bool:
+    """True when `got` is the hold that names every PR and says none is at the commit.
+
+    Any other hold — two PRs at the commit, a sibling that is not yet green — is an
+    answer. Treating it as "keep going with the selected PR" is how a conflicted PR
+    gets merged in place of the signed-off one.
+    """
+    return (not got.ok and not got.pending
+            and "no other open or merged PR" in (got.reason or ""))
 
 
 def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed: str,
@@ -1835,6 +2364,15 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # 404s does not: the item's `pr` field points at a PR that is gone while the branch
     # still has one. Look the branch up before giving up. The selector stays the URL when
     # the branch has nothing, so the reason still names what was asked.
+    if pr is None and err.startswith(GH_UNAUTHENTICATED):
+        # GRPH-2588: neither skipped nor terminal. The item is left as it is — `done`, with
+        # its PR recorded — and stays watched until gh holds a credential again.
+        return Merged(item=item_id, selector=selector, reason=err)
+    if pr is None and err.startswith(GH_RATE_LIMITED):
+        # GRPH-2636. Same shape as the unauthenticated hold: not skipped, so the merger
+        # keeps watching, and not a leave-done marker, so the item is not blocked.
+        # The reset, when GitHub named one, is in the reason.
+        return Merged(item=item_id, selector=selector, reason=err)
     if pr is None and branch and branch != selector:
         found = existing_any(repo, branch)
         url = str(found.get("url") or "")
@@ -1847,6 +2385,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     url = str(pr.get("url") or "")
     state = str(pr.get("state") or "").upper()
     from .worktree import paths_unchanged
+    from . import migration_renumber
+
+    base_name = str(pr.get("baseRefName") or "").strip()
+    base_rev = f"origin/{base_name}" if base_name else "origin/HEAD"
 
     if state == "MERGED":
         # Merged by somebody, or by the auto-merge this armed on an earlier tick.
@@ -1856,10 +2398,16 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # a merge receipt for a commit the review never saw.
         commit = _merge_commit(pr)
         head = str(pr.get("headRefOid") or "")
-        if same_commit(head, reviewed) or paths_unchanged(repo, reviewed, head, paths):
+        # A renumber is a new commit on the branch, the same shape as a rebase (GRPH-2608).
+        # The sign-off still covers it when the migration bodies are unchanged. Checked
+        # only when the paths themselves differ, so the common merge does not pay for it.
+        unchanged = paths_unchanged(repo, reviewed, head, paths)
+        renumbered = (not unchanged and not same_commit(head, reviewed)
+                      and migration_renumber.renumber_only(repo, reviewed, head, paths, base_rev))
+        if same_commit(head, reviewed) or unchanged or renumbered:
             checked_merged = ["state=MERGED"]
             if head and not same_commit(head, reviewed):
-                checked_merged.append("paths-unchanged")
+                checked_merged.append("paths-unchanged" if unchanged else "migration-renumbered")
             return Merged(item=item_id, selector=selector, url=url, commit=commit,
                           ok=bool(commit), checked=tuple(checked_merged),
                           reason="" if commit else "merged, but gh reported no merge commit")
@@ -1913,24 +2461,43 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # it. Refusing here is what left the PR open forever after the item was already done.
     head = str(pr.get("headRefOid") or "")
     if not same_commit(head, reviewed):
+        # GRPH-2593. The PR at the signed-off commit is the one to merge, before
+        # paths-unchanged and before publishing onto this branch. A conflict rework
+        # leaves `item.pr` open and DIRTY while the item's own files still match the
+        # new commit, so the paths-unchanged branch retried that conflicted PR and
+        # the newer draft — green, at the signed-off head — stayed a draft.
+        # GRPH-1219. The recursion gets no siblings, so it cannot loop. "no other …
+        # PR" is the hold that means none of them is at the commit.
+        kw = dict(reviewed=reviewed, green=green, paths=paths, release=release,
+                  scans=scans, method=method, covering=covering, checked=checked,
+                  local_full=local_full, red=red)
+        known = tuple(siblings)
+        sibling_hold = (_via_sibling(repo, item_id, selector, pr, siblings=known, **kw)
+                        if known else None)
+        if sibling_hold is not None and not _no_pr_at_reviewed(sibling_hold):
+            return sibling_hold
         if paths_unchanged(repo, reviewed, head, paths):
-            checked.append("paths-unchanged")
-        else:
-            # GRPH-1219 first. A sibling already at the reviewed commit is the PR the
-            # sign-off vouches for; publishing onto this branch would move a different ref.
-            # The recursion gets no siblings, so it cannot loop. "no other … PR" is the
-            # hold that means none of them is at the commit — the unpushed case.
-            sibling_hold = None
-            if siblings:
+            # Receipts are not every open PR. This is the only place a moved head
+            # would be merged anyway (GRPH-1032), and it is where a conflict rework
+            # hides: the item's files match, so the conflicted PR was retried and
+            # the draft at the signed-off commit was never asked (GRPH-2593).
+            # [] means the list could not be read; the receipts already tried stand.
+            extra = tuple(u for u in open_prs_for_item(repo, item_id)
+                          if u not in known and u not in (selector, url))
+            if extra:
                 sibling_hold = _via_sibling(
-                    repo, item_id, selector, pr, reviewed=reviewed, green=green,
-                    paths=paths, release=release, scans=scans, method=method,
-                    siblings=siblings, covering=covering, checked=checked,
-                    local_full=local_full, red=red)
-                unmatched = (not sibling_hold.ok and not sibling_hold.pending
-                             and "no other open or merged PR" in sibling_hold.reason)
-                if not unmatched:
+                    repo, item_id, selector, pr, siblings=known + extra, **kw)
+                if not _no_pr_at_reviewed(sibling_hold):
                     return sibling_hold
+            checked.append("paths-unchanged")
+        elif migration_renumber.renumber_only(repo, reviewed, head, paths, base_rev):
+            # The head moved because the merger renumbered migrations (GRPH-2608), the
+            # same exemption as a rebase: the bodies signed off are still the bodies here.
+            checked.append("migration-renumbered")
+        else:
+            # A sibling already at the reviewed commit was returned above. What is
+            # left is publishing the signed-off commit onto THIS branch when no
+            # other PR carries it (GRPH-1412), or the hold that names every PR.
             kind, stopped = _push_unpushed_descendant(
                 repo, item_id, selector, url, pr, head, reviewed)
             if kind == "pushed":
@@ -1954,7 +2521,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # commit, that is `reviewed`. When the head moved and this item's paths did not
     # (GRPH-1032), the suite that matters is the one on `head`: the reviewed commit can
     # stay red forever while the follow-up commit is the one CI attested.
-    vouched = head if "paths-unchanged" in checked else reviewed
+    vouched = (head if ("paths-unchanged" in checked or "migration-renumbered" in checked)
+               else reviewed)
     # Green first: CI reruns at the same commit (`attempts/N`), and one passing run there was
     # always enough to merge. A flaky red attempt a later green rerun overturned must not hold
     # the PR for ever — that was the regression this order fixes (GRPH-1415 bounce).
@@ -2041,8 +2609,34 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     status = str(pr.get("mergeStateStatus") or "").upper()
     base_ref = str(pr.get("baseRefName") or "").strip()
     if status == "BEHIND":
-        return _update_branch(repo, item_id, selector, url, base_ref, head, checked,
-                              method=method)
+        # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
+        # `pr update-branch`. Rebasing first replays the branch's file beside the
+        # base's, both declaring the same revision. Alembic refuses `head`, CI
+        # goes red, and the red check above returns before the rewrite. A refusal
+        # or a push that did not land is returned as itself: rebasing that tree
+        # does not fix it. A pushed rewrite is then rebased in this same pass.
+        # Waiting for CI on the rewrite alone would attest a head whose
+        # down_revision is not in the branch; the rebased head is the one that
+        # contains both the base migration and the rewritten chain.
+        renumbered = _renumber_before_merge(
+            repo, item_id, selector, url, pr, head, checked, branch)
+        if renumbered is not None and not (
+                renumbered.pending and "migration-renumbered" in renumbered.checked):
+            return renumbered
+        rebase_head = head
+        rebase_checked = checked
+        if renumbered is not None:
+            rebase_checked = list(renumbered.checked)
+            tip = _pushed_head(repo, str(pr.get("headRefName") or branch or "").strip())
+            if tip:
+                rebase_head = tip
+        got = _update_branch(repo, item_id, selector, url, base_ref, rebase_head,
+                             rebase_checked, method=method)
+        if renumbered is not None and got.pending:
+            got = replace(
+                got, reason="migration renumbered onto the base head and the PR was "
+                            "rebased; waiting for CI to attest the new head before merging")
+        return got
     if mergeable == "CONFLICTING" or status == "DIRTY":
         files = rebase_conflicts(repo, f"origin/{base_ref}" if base_ref else "origin/HEAD", head)
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
@@ -2051,8 +2645,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                                                               "files the forge did not name"))
     if mergeable != "MERGEABLE" or status != "CLEAN":
         if status == "BLOCKED":
-            # Branch protection wants something this process is not: an approval, a check
-            # it does not run. That is the backstop working, and it is reported as such.
+            # A required check still running is the CI job that just posted
+            # suite_green and has not exited. GitHub says BLOCKED for that and for
+            # a missing review with the same word. Only the second is the backstop.
+            if _checks_still_running(pr):
+                return Merged(item=item_id, selector=selector, url=url,
+                              checked=tuple(checked),
+                              reason="not mergeable yet: a required check is still "
+                                     "running (mergeStateStatus BLOCKED)")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
                           reason="branch protection blocks it (mergeStateStatus BLOCKED)")
@@ -2060,6 +2660,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                       reason=f"not mergeable yet: mergeable={mergeable or '?'}, "
                              f"mergeStateStatus={status or '?'}")
     checked.append("mergeable=CLEAN")
+
+    # GRPH-2608. A chain whose down_revision is no longer this base's head — or whose
+    # revision id or numbered filename collides with it — is rewritten onto the head and
+    # pushed. Merging waits for CI on that new commit. The single-head check below still
+    # refuses a tree this could not rewrite.
+    renumbered = _renumber_before_merge(repo, item_id, selector, url, pr, head, checked, branch)
+    if renumbered is not None:
+        return renumbered
 
     # Backstop: two migrations both merge cleanly and leave two heads, which git cannot see.
     heads = merged_alembic_heads(repo, f"origin/{base_ref}" if base_ref else "origin/HEAD", head)
@@ -2109,3 +2717,481 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                   checked=tuple(checked) + ("auto-merge-armed",),
                   reason="auto-merge enabled; the forge merges when its requirements are met"
                          + (f" ({err})" if err else ""))
+
+
+# --- backport onto stable (GRPH-2622) -----------------------------------------------------------
+
+#: The tag a person or a planner sets. Spelled here because fleet cannot import
+#: the server's models. The service refuses a worker setting the same string.
+BACKPORT_TAG = "backport: stable"
+#: The one long-lived line fixes are cherry-picked onto. GRPH-2621 creates it.
+STABLE_BRANCH = "stable"
+
+#: Receipt detail for a stable land. Must NOT start with `merged by gbfleet:` —
+#: that prefix is the main-branch receipt, and a second one would make the merger
+#: treat the stable land as another main merge.
+BACKPORT_MERGED_DETAIL = "backport merged to stable by gbfleet as"
+
+
+def marked_for_stable(item: dict) -> bool:
+    """True when a person or a planner asked for this fix on `stable`."""
+    tags = item.get("tags") or []
+    if any(isinstance(t, str) and t.strip() == BACKPORT_TAG for t in tags):
+        return True
+    column = item.get("backport")
+    return isinstance(column, dict) and bool(column)
+
+
+def backport_outstanding(item: dict) -> bool:
+    """True when the fix is marked for stable and is not recorded there yet.
+
+    A missing column is outstanding (`marked`), never on stable.
+    """
+    if not marked_for_stable(item):
+        return False
+    column = item.get("backport")
+    state = str(column.get("state") or "marked") if isinstance(column, dict) else "marked"
+    return state != "on_stable"
+
+
+def main_squash(item: dict) -> str:
+    """The squash commit the main merge receipt names, or ""."""
+    found = ""
+    for entry in item.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "url":
+            continue
+        if not str(entry.get("detail") or "").startswith(MERGE_RECEIPT_PREFIX):
+            continue
+        commit = str(entry.get("commit") or "").strip()
+        if commit:
+            found = commit
+    return found
+
+
+def backport_branch(item_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._/-]", "-", (item_id or "").strip()) or "item"
+    return f"backport/{safe}"
+
+
+@dataclass
+class Backport:
+    """What one attempt to land a fix on `stable` decided.
+
+    `write` false is a hold: say nothing on the item, and ask again later.
+    `reopen` sends the same item back to a builder (`status=next`). It is not
+    a bounce — a done item whose main merge has landed cannot be bounced.
+    """
+
+    state: str = "marked"
+    pr: str = ""
+    branch: str = ""
+    main_commit: str = ""
+    stable_commit: str = ""
+    needs_signoff: bool = False
+    reopen: bool = False
+    reason: str = ""
+    write: bool = True
+
+    def column(self) -> dict:
+        return {
+            "target": STABLE_BRANCH,
+            "state": self.state,
+            "pr": self.pr,
+            "main_commit": self.main_commit,
+            "stable_commit": self.stable_commit,
+            "branch": self.branch,
+            "needs_signoff": self.needs_signoff,
+        }
+
+
+def stable_rev(repo: Path) -> str:
+    """The commit `stable` points at, preferring the remote-tracking ref. "" if absent."""
+    for ref in ("origin/stable", "refs/remotes/origin/stable", "stable", "refs/heads/stable"):
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        sha = (done.stdout or "").strip()
+        if done.returncode == 0 and sha:
+            return sha
+    return ""
+
+
+def _git_text(done: subprocess.CompletedProcess) -> str:
+    return f"{done.stderr or ''}\n{done.stdout or ''}"
+
+
+def cherry_pick_onto(repo: Path, commit: str, onto: str) -> tuple[str, str]:
+    """Cherry-pick `commit` onto `onto` in a detached worktree.
+
+    Returns `(sha, how)`. `how` is "" when a new commit was made, "already"
+    when the change is already on `onto`, "conflict" when it did not apply,
+    or another short reason when the pick could not be attempted. The fleet
+    checkout is not moved.
+    """
+    parent = Path(tempfile.mkdtemp(prefix="gb-backport-"))
+    wt = parent / "wt"
+    try:
+        add = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), onto],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        if add.returncode != 0:
+            detail = (add.stderr or add.stdout or "").strip().splitlines()
+            return "", (f"could not check out stable: {detail[-1][:180]}"
+                        if detail else "could not check out stable")
+        pick = _run_cherry_pick(wt, commit, ())
+        text = _git_text(pick)
+        if pick.returncode != 0 and "is a merge but no -m option" in text:
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(wt),
+                           capture_output=True, text=True)
+            pick = _run_cherry_pick(wt, commit, ("-m", "1"))
+            text = _git_text(pick)
+        if pick.returncode != 0:
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(wt),
+                           capture_output=True, text=True)
+            low = text.lower()
+            if ("now empty" in low or "cherry-pick is empty" in low
+                    or "nothing to commit" in low):
+                return onto, "already"
+            if "conflict" in low or "could not apply" in low:
+                return "", "conflict"
+            detail = text.strip().splitlines()
+            return "", (detail[-1][:180] if detail else "cherry-pick failed")
+        sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(wt), capture_output=True, text=True)
+        got = (sha.stdout or "").strip()
+        if sha.returncode != 0 or not got:
+            return "", "cherry-pick left no commit"
+        return got, ""
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt)],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["git", "worktree", "prune"], cwd=str(repo), capture_output=True, text=True,
+        )
+        shutil.rmtree(parent, ignore_errors=True)
+
+
+def _run_cherry_pick(wt: Path, commit: str,
+                     extra: tuple[str, ...]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "cherry-pick", *extra, commit],
+        cwd=str(wt), capture_output=True, text=True,
+    )
+
+
+def patch_id(repo: Path, commit: str) -> str:
+    """Stable patch-id of `commit`, or "" when it cannot be read."""
+    if not (commit or "").strip():
+        return ""
+    show = subprocess.run(
+        ["git", "show", "--format=", "--find-renames", commit],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    if show.returncode != 0 or not (show.stdout or "").strip():
+        return ""
+    done = subprocess.run(
+        ["git", "patch-id", "--stable"],
+        cwd=str(repo), input=show.stdout, capture_output=True, text=True,
+    )
+    parts = (done.stdout or "").split()
+    if done.returncode != 0 or not parts:
+        return ""
+    return parts[0]
+
+
+def patch_ids_match(repo: Path, left: str, right: str) -> bool | None:
+    """Whether two commits are the same change.
+
+    None when either diff cannot be read. That is not a mismatch: an unreadable
+    diff must not auto-merge and must not be sent back as a conflict.
+    """
+    a, b = patch_id(repo, left), patch_id(repo, right)
+    if not a or not b:
+        return None
+    return a == b
+
+
+def _is_green(green: set[str], head: str) -> bool:
+    return any(same_commit(head, commit) for commit in green)
+
+
+def _point_branch(repo: Path, branch: str, sha: str) -> None:
+    """Point a local branch at `sha` and publish it when this clone has a remote."""
+    subprocess.run(
+        ["git", "branch", "-f", branch, sha],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    from . import worktree as wt_mod
+    wt_mod.push_commit(repo, sha, branch)
+
+
+def _backport_body(item_id: str, main: str) -> str:
+    return (
+        f"Items: {item_id}\n\n"
+        f"Cherry-pick of {main} onto stable.\n"
+        "The sign-off on main covers this change when the diff matches.\n"
+    )
+
+
+def _column(item: dict) -> dict:
+    raw = item.get("backport")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _load_pr(repo: Path, selector: str) -> tuple[dict | None, str]:
+    if not selector:
+        return None, ""
+    return view(repo, selector)
+
+
+def _open_stable_pr(repo: Path, item_id: str, branch: str) -> dict | None:
+    """An open PR into `stable` that names this item, or None."""
+    try:
+        done = _gh(
+            repo, "pr", "list", "--state", "open", "--base", STABLE_BRANCH,
+            "--limit", "100", "--json",
+            "number,url,headRefName,headRefOid,baseRefName,title,body,state,isDraft",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    for pr in rows:
+        if not isinstance(pr, dict):
+            continue
+        if str(pr.get("baseRefName") or "") not in ("", STABLE_BRANCH):
+            continue
+        title = str(pr.get("title") or "")
+        body = str(pr.get("body") or "")
+        head = str(pr.get("headRefName") or "")
+        if item_id and (item_id in title or item_id in body or head == branch):
+            return pr
+    return None
+
+
+def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str) -> Backport:
+    """Mark the stable PR ready and squash-merge it. No new sign-off.
+
+    The caller has already checked that the diff matches and CI is green.
+    A forge that has not landed yet is a hold, not a conflict.
+    """
+    try:
+        _gh(repo, "pr", "ready", selector)
+        done = _gh(
+            repo, "pr", "merge", selector, "--squash", "--auto",
+            "--match-head-commit", head,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Backport(
+            state=state_fields.state, pr=state_fields.pr, branch=state_fields.branch,
+            main_commit=state_fields.main_commit, stable_commit=head,
+            needs_signoff=state_fields.needs_signoff, write=False,
+            reason=f"stable merge waiting: {exc}",
+        )
+    if done.returncode != 0:
+        detail = _git_text(done).strip().splitlines()
+        return Backport(
+            state=state_fields.state, pr=state_fields.pr, branch=state_fields.branch,
+            main_commit=state_fields.main_commit, stable_commit=head,
+            needs_signoff=state_fields.needs_signoff, write=False,
+            reason="stable merge waiting: "
+                   + (detail[-1][:160] if detail else str(done.returncode)),
+        )
+    pr, err = view(repo, selector)
+    if pr is not None and str(pr.get("state") or "").upper() == "MERGED":
+        commit = _merge_commit(pr) or head
+        return Backport(
+            state="on_stable", pr=str(pr.get("url") or state_fields.pr),
+            branch=str(pr.get("headRefName") or state_fields.branch),
+            main_commit=state_fields.main_commit, stable_commit=commit,
+            needs_signoff=False, write=True,
+            reason="cherry-pick merged to stable",
+        )
+    return Backport(
+        state=state_fields.state, pr=state_fields.pr, branch=state_fields.branch,
+        main_commit=state_fields.main_commit, stable_commit=head,
+        needs_signoff=state_fields.needs_signoff, write=False,
+        reason="auto-merge armed on the stable PR" + (f" ({err})" if err else ""),
+    )
+
+
+def _finish_signed(repo: Path, item: dict, green: set[str], main: str,
+                   branch: str, pr_url: str) -> Backport:
+    """A conflict (or a diff that did not match) waits on an independent sign-off.
+
+    When the latest sign-off names the stable PR's head and that head is green,
+    merge it. Until then, hold — do not send the item back on every tick.
+    """
+    item_id = str(item.get("id") or "")
+    pr, err = _load_pr(repo, pr_url)
+    if pr is None:
+        pr = _open_stable_pr(repo, item_id, branch)
+        err = err or "backport conflict waits on a stable PR and a sign-off"
+    if pr is None:
+        return Backport(
+            state="conflict", pr=pr_url, branch=branch, main_commit=main,
+            needs_signoff=True, write=False, reason=err,
+        )
+    head = str(pr.get("headRefOid") or "")
+    url = str(pr.get("url") or pr_url)
+    name = str(pr.get("headRefName") or branch)
+    reviewed = reviewed_commit(item)
+    waiting = Backport(
+        state="conflict", pr=url, branch=name, main_commit=main, stable_commit=head,
+        needs_signoff=True, write=False,
+        reason="backport conflict waits on an independent sign-off and green CI",
+    )
+    if not head or not reviewed or not same_commit(reviewed, head) or not _is_green(green, head):
+        return waiting
+    if str(pr.get("state") or "").upper() == "MERGED":
+        return Backport(
+            state="on_stable", pr=url, branch=name, main_commit=main,
+            stable_commit=_merge_commit(pr) or head, needs_signoff=False, write=True,
+            reason="signed-off backport is on stable",
+        )
+    return _land_clean(
+        repo, state_fields=waiting, selector=url or pr_url or name, head=head,
+    )
+
+
+def _open_cherry_pick(repo: Path, item: dict, main: str, branch: str) -> Backport:
+    onto = stable_rev(repo)
+    if not onto:
+        return Backport(
+            state="marked", main_commit=main, branch=branch, write=False,
+            reason="stable is not in this clone",
+        )
+    if not main:
+        return Backport(
+            state="marked", branch=branch, write=False,
+            reason="no main squash commit to cherry-pick",
+        )
+    sha, how = cherry_pick_onto(repo, main, onto)
+    if how == "conflict":
+        # The builder's seat is this branch, cut from stable. Leaving it
+        # uncreated is how the next spawn checked out main and opened a PR
+        # there, which the merger will not land while the main receipt stands.
+        _point_branch(repo, branch, onto)
+        return Backport(
+            state="conflict", main_commit=main, branch=branch, needs_signoff=True,
+            reopen=True,
+            reason="cherry-pick onto stable conflicted; a builder resolves it",
+        )
+    if how == "already":
+        return Backport(
+            state="on_stable", main_commit=main, stable_commit=sha or onto,
+            branch=branch, reason="the change is already on stable",
+        )
+    if how:
+        return Backport(
+            state="marked", main_commit=main, branch=branch, write=False, reason=how,
+        )
+    matched = patch_ids_match(repo, main, sha)
+    if matched is None:
+        return Backport(
+            state="marked", main_commit=main, stable_commit=sha, branch=branch,
+            write=False,
+            reason="could not compare the cherry-pick diff to the merged change",
+        )
+    item_id = str(item.get("id") or "")
+    _point_branch(repo, branch, sha)
+    opened = propose(
+        repo, branch, STABLE_BRANCH,
+        title=f"{item_id}: backport to stable",
+        body=_backport_body(item_id, main),
+        head=sha,
+    )
+    if matched is False:
+        return Backport(
+            state="conflict", pr=opened.url, branch=branch, main_commit=main,
+            stable_commit=sha, needs_signoff=True, reopen=True,
+            reason="cherry-pick applied but its diff does not match the merged change; "
+                   "it needs an independent sign-off",
+        )
+    if not opened.url:
+        return Backport(
+            state="marked", main_commit=main, stable_commit=sha, branch=branch,
+            write=False, reason=opened.reason or "could not open the stable PR",
+        )
+    return Backport(
+        state="pending", pr=opened.url, branch=branch, main_commit=main,
+        stable_commit=sha, reason="cherry-pick applied cleanly; waiting on CI",
+    )
+
+
+def _advance_pending(repo: Path, item: dict, green: set[str], main: str,
+                     branch: str, pr_url: str) -> Backport:
+    pr, err = _load_pr(repo, pr_url)
+    if pr is None:
+        return Backport(
+            state="pending", pr=pr_url, branch=branch, main_commit=main, write=False,
+            reason=err or "stable PR not readable",
+        )
+    head = str(pr.get("headRefOid") or "")
+    url = str(pr.get("url") or pr_url)
+    name = str(pr.get("headRefName") or branch)
+    state = str(pr.get("state") or "").upper()
+    matched = patch_ids_match(repo, main, head) if head else None
+    if matched is None:
+        return Backport(
+            state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
+            write=False, reason="could not compare the stable diff to the merged change",
+        )
+    if matched is False:
+        return Backport(
+            state="conflict", pr=url, branch=name, main_commit=main, stable_commit=head,
+            needs_signoff=True, reopen=True,
+            reason="stable PR diff does not match the merged change",
+        )
+    if state == "MERGED":
+        return Backport(
+            state="on_stable", pr=url, branch=name, main_commit=main,
+            stable_commit=_merge_commit(pr) or head,
+            reason="stable PR merged",
+        )
+    if not _is_green(green, head):
+        return Backport(
+            state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
+            write=False, reason="waiting on CI",
+        )
+    current = Backport(
+        state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
+    )
+    return _land_clean(repo, state_fields=current, selector=url or name, head=head)
+
+
+def advance_backport(repo: Path, item: dict, *, green: set[str],
+                     main_commit: str = "") -> Backport | None:
+    """Move one marked item toward `stable`. None when it is not a backport.
+
+    A clean cherry-pick whose patch-id matches the squash is opened against
+    `stable` and merged once `green` contains that head — the sign-off on main
+    covers the content. A conflict, or a diff that does not match, sets
+    `reopen` so the same item goes back to a builder and that PR needs its own
+    sign-off. `stable` missing from this clone is a hold, not a success.
+    """
+    if not marked_for_stable(item):
+        return None
+    column = _column(item)
+    state = str(column.get("state") or "marked")
+    if state == "on_stable":
+        return None
+    item_id = str(item.get("id") or "")
+    main = (main_commit or str(column.get("main_commit") or "") or main_squash(item)).strip()
+    branch = str(column.get("branch") or "") or backport_branch(item_id)
+    pr_url = str(column.get("pr") or "")
+    if state == "conflict":
+        return _finish_signed(repo, item, green, main, branch, pr_url)
+    if state == "pending" and pr_url:
+        return _advance_pending(repo, item, green, main, branch, pr_url)
+    return _open_cherry_pick(repo, item, main, branch)

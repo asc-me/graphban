@@ -70,7 +70,9 @@ def rounds(monkeypatch):
     from app.services import prds as prd_svc
 
     queue: list[str] = []
-    monkeypatch.setattr(prd_svc, "grill_questions", lambda _db, _pid: (queue.pop(0), False))
+    # grill_prd passes project_id= after it has already resolved the row (GRPH-2674).
+    monkeypatch.setattr(
+        prd_svc, "grill_questions", lambda _db, _pid, **_kw: (queue.pop(0), False))
     return queue
 
 

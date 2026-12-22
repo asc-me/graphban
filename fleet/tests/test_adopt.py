@@ -617,7 +617,7 @@ def test_mcp_ticks_the_leftover_pid(
         monkeypatch.chdir(git_repo)
         code = cli.main([
             "mcp", "--repo", str(git_repo), "--server", "http://gb.invalid",
-            "--workspace", str(workspace),
+            "--project", "test", "--workspace", str(workspace),
         ])
         assert code == 0, seen
         attached = [c for c in seen.get("children") or [] if c.attached and c.pid == sleeper.pid]
@@ -1545,7 +1545,7 @@ def test_mcp_sweeps_the_repositories_it_does_not_own(
     monkeypatch.chdir(git_repo)
     code = cli.main([
         "mcp", "--repo", str(git_repo), "--server", "http://gb.invalid",
-        "--workspace", str(workspace),
+        "--project", "test", "--workspace", str(workspace),
     ])
 
     assert code == 0

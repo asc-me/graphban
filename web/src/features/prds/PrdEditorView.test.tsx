@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   prd: vi.fn(),
   prdCoverage: vi.fn(),
   items: vi.fn(),
+  prdRenumbers: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -35,6 +36,7 @@ vi.mock("@/lib/api", () => ({
     prdRequests: vi.fn(async () => []),
     prdCoverage: mocks.prdCoverage,
     items: mocks.items,
+    prdRenumbers: mocks.prdRenumbers,
   },
 }));
 
@@ -98,6 +100,7 @@ async function openTab(name: string) {
 
 beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
+  mocks.prdRenumbers.mockResolvedValue([]);
 });
 
 describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
@@ -133,6 +136,26 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     const save = screen.getByTestId("prd-save");
     expect(save).toBeDisabled();
     expect(save).not.toHaveTextContent("Saved");
+  });
+
+  it("lists each citation the rename changed on the PRD page", async () => {
+    mocks.prdRenumbers.mockResolvedValue([
+      {
+        id: 4,
+        project_id: "core",
+        prd_id: "GRPH-P103",
+        old_id: "PRD-1",
+        new_id: "PRD-4",
+        console_spec: "absent",
+        citations: [{ where: "prds.body", id: "PRD-4", owner: "prd" }],
+        message:
+          "Renamed PRD-1 to PRD-4. The console holds no spec under PRD-1; local citations of PRD-1 point at nothing.",
+      },
+    ]);
+    await show("draft");
+    const list = await screen.findByTestId("prd-renumber-citations");
+    expect(list).toHaveTextContent("prds.body (PRD-4)");
+    expect(screen.getByTestId("prd-renumber-notice")).toHaveTextContent("Renamed PRD-1 to PRD-4");
   });
 
   it("leaves an open PRD editable", async () => {

@@ -6,6 +6,10 @@ stored id (``items.id`` and friends) is frozen at issue time and never rewritten
 so retagging a project is one UPDATE on one row and touches nothing else — no
 foreign keys move, no audit rows are falsified, no alias chains form.
 
+A linked box may rewrite a PRD's stored id when the console renumbers that spec
+(GRPH-2537). That is a stated exception to the freeze: the id moves, on purpose,
+and an unlinked box never does it. Retagging still does not.
+
 That matters because twelve columns across ten tables hold an entity id and only
 three of them are enforced foreign keys; a design that rewrote ids would be
 correcting nine columns by hand, forever, with the database checking none of them.

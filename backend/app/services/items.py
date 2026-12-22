@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-import re
+import re  # nosec B404 — argv lists only, never shell=True
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -12,7 +12,10 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.errors import Refused
-from app.models import Agent, Enrolment, Item, Link, Prd, Project, utcnow
+from app.models import (
+    BACKPORT_STATES, BACKPORT_TAG, LINK_WITHDRAWN_TAG, Agent, Enrolment, Item,
+    Link, Prd, Project, utcnow,
+)
 from app.services import keys
 from app.services import routing as routing_svc
 
@@ -24,6 +27,14 @@ FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype 
 #: answer and not a synonym for any of these: an old row must not read as "not a feature".
 KINDS = ["feature", "fix", "chore"]
 
+#: Who may not add or remove `backport: stable` (GRPH-2622). A person, a planner,
+#: and an all-in-one caller may. The progress column is a different write: the
+#: merger records it, and the merger may be a worker.
+_BACKPORT_BUILDERS = frozenset({"worker", "unidentified", "expired"})
+BACKPORT_MARK_REFUSAL = (
+    "backport: stable is set by a person or a planner, never a builder"
+)
+
 
 def _check_kind(kind: str) -> None:
     if kind not in KINDS and kind != "":
@@ -31,16 +42,134 @@ def _check_kind(kind: str) -> None:
             f"invalid kind: {kind!r} — one of {', '.join(KINDS)}, or empty for not recorded")
 
 
-def check_line(line_id: str | None, prd_id: str | None, kind: str | None) -> None:
-    """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix."""
+def _tags_carry_backport(tags) -> bool:
+    return any(isinstance(t, str) and t.strip() == BACKPORT_TAG for t in (tags or []))
+
+
+def _backport_role(db: Session, submitted_by: str | None,
+                   actor_role: str | None) -> str | None:
+    """The role that may not mark a backport, or None when this caller may.
+
+    An explicit role wins. Otherwise a registered agent is read from
+    `submitted_by`, so a handler that forgets `actor_role` still refuses a
+    worker. No agent — a person, a bare key, an internal call — may mark.
+    """
+    if actor_role is not None and str(actor_role).strip():
+        role = str(actor_role).strip()
+        if role in ("*", "all-in-one", "person"):
+            return None
+        return role
+    who = (submitted_by or "").strip()
+    if not who or who.startswith("key:"):
+        return None
+    agent = db.get(Agent, who)
+    if agent is None:
+        return None
+    role = agent.active_role or "worker"
+    if role in ("*", "all-in-one"):
+        return None
+    return role
+
+
+def _refuse_backport_mark(db: Session, submitted_by: str | None,
+                          actor_role: str | None) -> None:
+    if _backport_role(db, submitted_by, actor_role) in _BACKPORT_BUILDERS:
+        raise ValueError(BACKPORT_MARK_REFUSAL)
+
+
+def marked_backport_column() -> dict:
+    return {
+        "target": "stable",
+        "state": "marked",
+        "pr": "",
+        "main_commit": "",
+        "stable_commit": "",
+        "branch": "",
+        "needs_signoff": False,
+    }
+
+
+def normalize_backport(value) -> dict:
+    """The progress object the merger writes. A worker may write this; it is
+    not the tag."""
+    if not isinstance(value, dict):
+        raise ValueError("backport must be an object")
+    state = str(value.get("state") or "marked")
+    if state not in BACKPORT_STATES:
+        raise ValueError(f"invalid backport state: {state}")
+
+    def _text(key: str) -> str:
+        raw = value.get(key)
+        return "" if raw is None else str(raw)
+
+    stable_commit = _text("stable_commit").strip()
+    # A worker may record on_stable (the merger is a worker). The commit is
+    # what makes that claim checkable; an empty one reads as landed.
+    if state == "on_stable" and not stable_commit:
+        raise ValueError("on_stable requires the stable commit")
+
+    return {
+        "target": "stable",
+        "state": state,
+        "pr": _text("pr"),
+        "main_commit": _text("main_commit"),
+        "stable_commit": stable_commit,
+        "branch": _text("branch"),
+        "needs_signoff": bool(value.get("needs_signoff")),
+    }
+
+
+def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
+               allow_chore: bool = False) -> None:
+    """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
+
+    `allow_chore` is the project-link filing path only (GRPH-2577): a chore filed
+    through a link lands on the linked project's maintenance line. It does not
+    relax the rule for an ordinary create.
+    """
     if not line_id:
         return
     if prd_id:
         raise ValueError("an item cannot have both prd_id and line_id")
-    if kind != "fix":
-        raise ValueError(
-            f"only a fix can carry line_id (kind is {kind or 'empty'!r}); "
-            "a feature or chore belongs to a PRD")
+    if kind == "fix" or (allow_chore and kind == "chore"):
+        return
+    raise ValueError(
+        f"only a fix can carry line_id (kind is {kind or 'empty'!r}); "
+        "a feature or chore belongs to a PRD")
+
+
+def _place_through_link(db: Session, *, project_id: str, kind: str | None,
+                        prd_id: str | None, line_id: str | None,
+                        ) -> tuple[str | None, str | None, bool]:
+    """Where an item filed through a project link lands (GRPH-2577).
+
+    An open approved PRD of this project wins. A fix or a chore with no PRD lands
+    on this project's maintenance line. A feature with no PRD is refused. Both a
+    PRD and a line is refused. A PRD that is missing, in another project, or not
+    `approved` is refused by name — it does not fall through onto the line.
+    """
+    if prd_id and line_id:
+        raise ValueError("an item filed through a link cannot have both prd_id and line_id")
+    if prd_id:
+        stored = _stored_prd_id(db, prd_id, project_id)
+        prd = db.get(Prd, stored) if stored else None
+        if prd is None or prd.project_id != project_id or prd.status != "approved":
+            if prd is not None and prd.project_id == project_id:
+                raise ValueError(
+                    f"{prd_id} is {prd.status!r}, not an open approved PRD of {project_id}")
+            raise ValueError(f"{prd_id} is not an open approved PRD of {project_id}")
+        return stored, None, False
+    if kind in ("fix", "chore"):
+        from app.services import lines as lines_svc
+        if line_id:
+            return None, lines_svc.resolve_for_item(db, line_id, project_id), False
+        line = lines_svc.get_line(db, project_id)
+        if line is None:
+            raise ValueError(lines_svc.NO_LINE)
+        return None, line.id, True
+    raise ValueError(
+        "a feature filed through a link names an open, approved PRD; "
+        "a fix or chore lands on the maintenance line")
 
 #: What `severity` may hold (GRPH-1683). Empty = not recorded.
 SEVERITIES = ["security"]
@@ -327,13 +456,24 @@ def batched_row_lookups(db: Session, items: list[Item]):
     Yields the referenced PRDs, and holding them IS the fix rather than a formality: the
     identity map keeps objects weakly, so a PRD nothing else references is collected the
     moment its key is rendered and the next row queries it again.
+
+    The select takes EVERY row holding these ids, across all projects, and registers that
+    completeness on the session: a stored PRD id can be shared by two projects (GRPH-2537),
+    so `LedgerSession.get` answers a string id from the identity map only while this
+    registration says the map holds the whole set — one row is the row, two are the
+    ambiguity it must refuse. Without it the get queries per rendered row and the page is
+    N+1 again.
     """
     from app.services import waits as waits_svc
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
     held = list(db.scalars(select(Prd).where(Prd.id.in_(prd_ids)))) if prd_ids else []
-    with waits_svc.batched(db, items):
-        yield held
+    db.info.setdefault("gb_complete_ids", {})[Prd] = prd_ids
+    try:
+        with waits_svc.batched(db, items):
+            yield held
+    finally:
+        db.info.get("gb_complete_ids", {}).pop(Prd, None)
 
 
 def get_item(db: Session, item_id: str) -> Item | None:
@@ -359,6 +499,45 @@ def default_maintenance_line(db: Session, *, kind: str | None, explicit_kind: bo
     if line is None:
         return line_id, False
     return line.id, True
+
+
+def normalize_item_repo(raw: str | None) -> str | None:
+    """The repository an item names, in `Project.repo_url`'s spelling (GRPH-2690).
+
+    None or blank is "the project's first repository" and stores NULL. Anything else must
+    look like `host/owner/name`; a malformed value raises ValueError naming it.
+    """
+    from app.services.projects import normalize_repo_url
+
+    return normalize_repo_url(raw)
+
+
+def item_repo(db: Session, item: Item) -> str | None:
+    """The repository `item` builds in: its own, else its project's first (GRPH-2690).
+
+    None when neither says: the item names none and the project never set `repo_url`.
+    That is "unknown", not "no repository" — `builds_in` lets every drain take it.
+    """
+    if item.repo:
+        return item.repo
+    from app.models import Project
+
+    project = db.get(Project, item.project_id)
+    return (project.repo_url or None) if project is not None else None
+
+
+def builds_in(db: Session, item: Item, repo: str | None) -> bool:
+    """Is `item` for the repository `repo`? The rule a drain pinned to `repo` claims by.
+
+    No `repo` (an unpinned drain) takes every item, as before GRPH-2690. An item whose
+    repository cannot be told (`item_repo` is None) is taken too: "cannot tell" must not
+    strand work that only one repository ever existed for.
+    """
+    if not repo:
+        return True
+    want = normalize_item_repo(repo)
+    have = item_repo(db, item)
+    return have is None or have == want
 
 
 def create_item(
@@ -387,8 +566,15 @@ def create_item(
     distinct_from: list | None = None,
     found_during: str | None = None,
     held: list[Item] | None = None,
+    through_link: dict | None = None,
+    waiting_item_id: str | None = None,
+    actor_role: str | None = None,
+    submitted_by: str | None = None,
+    repo: str | None = None,
 ) -> Item:
     """Create a tracked item.
+
+    `repo` is the repository it builds in (GRPH-2690); None or blank is the project's first.
 
     `kind` unset (None) takes `_default_kind(tags)`; an explicit `""` records "not recorded".
 
@@ -420,20 +606,37 @@ def create_item(
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
         raise ValueError(f"unknown project: {project_id!r}")
-    line_id, line_defaulted = default_maintenance_line(
-        db, kind=kind, explicit_kind=explicit_kind, agent_create=agent_create,
-        prd_id=prd_id, line_id=line_id, project_id=project_id)
-    check_line(line_id, prd_id, kind)
+    if through_link is not None:
+        prd_id, line_id, line_defaulted = _place_through_link(
+            db, project_id=project_id, kind=kind, prd_id=prd_id, line_id=line_id)
+    else:
+        line_id, line_defaulted = default_maintenance_line(
+            db, kind=kind, explicit_kind=explicit_kind, agent_create=agent_create,
+            prd_id=prd_id, line_id=line_id, project_id=project_id)
+    check_line(line_id, prd_id, kind, allow_chore=through_link is not None)
+    home = (through_link or {}).get("project_id")
+    waiter: Item | None = None
+    if waiting_item_id:
+        if through_link is None:
+            raise ValueError(
+                "waiting_item_id is only for an item filed through a project link")
+        waiter = db.get(Item, keys.resolve_item(db, waiting_item_id) or waiting_item_id)
+        if waiter is None or waiter.project_id != home:
+            raise ValueError(
+                f"{waiting_item_id} is not an item of the linking project {home}")
     blocked = None
     distinct: list[tuple[Item, str]] = []
     origin: Item | None = None
     # An explicit `fix`, or any `fix` an agent files (a bug tag defaults it there too), is a
     # filed fix (GRPH-1683). Only a non-agent caller's bug-tagged default predates the rules.
+    # A fix filed through a link onto an approved PRD is that PRD's work, not a blocking fix:
+    # it does not need `blocks` and it may name a section (GRPH-2577).
     if kind == "fix" and (explicit_kind or agent_create):
-        check_fix_scope(kind=kind, line_id=line_id, prd_id=prd_id, prd_section=prd_section)
+        if through_link is None:
+            check_fix_scope(kind=kind, line_id=line_id, prd_id=prd_id, prd_section=prd_section)
         if agent_create:
             check_fix_shape(description=description, touchpoints=touchpoints)
-        if prd_id and not line_id:
+        if through_link is None and prd_id and not line_id:
             blocked = _blocked_item(db, blocks, _stored_prd_id(db, prd_id, project_id))
         if agent_create:
             origin = resolve_found_during(db, found_during=found_during, held=held or [])
@@ -448,6 +651,8 @@ def create_item(
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
         line_id = lines_svc_resolve(db, line_id, project_id)
+    if _tags_carry_backport(tags):
+        _refuse_backport_mark(db, submitted_by, actor_role)
     effort_val = int(effort or 0)
     if effort_val < 0:
         raise ValueError(f"negative effort: {effort_val}")
@@ -474,18 +679,29 @@ def create_item(
         fidelity=fidelity,
         kind=kind,
         severity=severity,
+        repo=normalize_item_repo(repo),
+        filed_from_project_id=home if through_link is not None else None,
+        filed_by_agent_id=(through_link or {}).get("agent_id") if through_link else None,
+        filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
+        filed_waiting_item_id=waiter.id if waiter is not None else None,
     )
+    if _tags_carry_backport(item.tags):
+        item.backport = marked_backport_column()
     if question or options:
         from app.services.waits import set_decision
         set_decision(item, question, options)
     db.add(item)
-    if blocked is not None:
+    if blocked is not None or waiter is not None:
         from app.models import Link
         db.flush()
         # In the same transaction as the fix: a blocking fix with nothing waiting on it is
         # the state this refuses.
-        db.add(Link(project_id=blocked.project_id, a=blocked.id, b=item.id, type="dependency",
-                    reason=BLOCKING_FIX_REASON, confidence=1.0))
+        if blocked is not None:
+            db.add(Link(project_id=blocked.project_id, a=blocked.id, b=item.id, type="dependency",
+                        reason=BLOCKING_FIX_REASON, confidence=1.0))
+        if waiter is not None:
+            db.add(Link(project_id=waiter.project_id, a=waiter.id, b=item.id, type="dependency",
+                        reason="filed through a project link", confidence=1.0))
     if distinct or origin is not None:
         from app.models import Link
         db.flush()
@@ -495,6 +711,11 @@ def create_item(
         if origin is not None:
             db.add(Link(project_id=item.project_id, a=item.id, b=origin.id,
                         type="found_during", reason="found during", confidence=1.0))
+    if through_link is not None:
+        # The filed item starts against the contract on this link, if there is
+        # one. A later version holds it. No contract leaves the stamp null.
+        from app.services import project_links as project_links_svc
+        project_links_svc.stamp_started(db, item)
     if commit:
         db.commit()
         db.refresh(item)
@@ -1259,6 +1480,147 @@ def committed_by(evidence, agent_id: str) -> bool:
     return False
 
 
+def newest_pushed_head(item) -> str:
+    """The last supervisor-observed push that is not the branch's cut-from base (GRPH-2637).
+
+    A lease writes `COMMITTED_MARKER` and a reap writes `HEAD_MARKER`. Neither is the
+    column CI last stored. The newest of those shas, skipping a cut-from base, is the
+    commit the builder actually pushed.
+    """
+    evidence = getattr(item, "evidence", None)
+    bases = cut_from_commits(evidence)
+    found = ""
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        sha = _detail_push_sha(str(e.get("detail") or ""))
+        if sha and not any(same_commit(sha, base) for base in bases):
+            found = sha
+    return found
+
+
+def _detail_push_sha(detail: str) -> str:
+    """The last commit marker in one note, or "" when the note names none."""
+    found = ""
+    for marker in (COMMITTED_MARKER, HEAD_MARKER):
+        start = 0
+        while True:
+            idx = detail.find(marker, start)
+            if idx < 0:
+                break
+            m = _SHA.search(detail[idx + len(marker):])
+            if m:
+                found = m.group(1)
+            start = idx + len(marker)
+    return found
+
+
+def suite_reported(evidence, commit: str) -> bool:
+    """Whether any `suite_green` predicate, passed or failed, is bound to `commit`.
+
+    Exact commit equality, the same match `attested_predicates` uses. A run-start
+    marker is not a verdict. A failure counts as reported: CI has answered, and a
+    new child may rebuild. Absence is the wait.
+    """
+    if not commit:
+        return False
+    for a in attestation_receipts(evidence):
+        if a.get("commit") != commit:
+            continue
+        for q in a.get("predicates") or []:
+            if isinstance(q, dict) and q.get("name") == CI_PREDICATE:
+                return True
+    return False
+
+
+def review_commit(item, declared: str | None = None) -> str:
+    """The commit `build.engine_evidence` binds `suite_green` to (GRPH-2637).
+
+    A declared head the boundary already checked wins. Otherwise the column is the
+    adapter's last observation, and a later supervisor push replaces it when that
+    column is not already a passing `suite_green`. A passing column is kept when the
+    push note is older than that attestation, so a stale note cannot point the gate
+    at a commit CI has moved past. A note written after that green attestation is a
+    newer push: the gate waits on that head, and the old green one does not open it.
+    """
+    named = declared.strip() if isinstance(declared, str) else ""
+    if named:
+        return named
+    recorded = (getattr(item, "head_commit", None) or "").strip()
+    pushed = newest_pushed_head(item)
+    if not pushed or same_commit(pushed, recorded):
+        return recorded
+    evidence = getattr(item, "evidence", None)
+    if recorded and CI_PREDICATE in attested_predicates(evidence, commit=recorded):
+        if not _pushed_after_green(evidence, pushed, recorded):
+            return recorded
+    return pushed
+
+
+def _pushed_after_green(evidence, pushed: str, recorded: str) -> bool:
+    """Whether the newest note naming `pushed` sits after a passing `suite_green` at `recorded`."""
+    last_push = -1
+    last_green = -1
+    for i, e in enumerate(evidence or []):
+        if not isinstance(e, dict):
+            continue
+        sha = _detail_push_sha(str(e.get("detail") or ""))
+        if sha and same_commit(sha, pushed):
+            last_push = i
+        if (e.get("kind") == "attestation" and e.get("commit") == recorded
+                and any(isinstance(q, dict) and q.get("name") == CI_PREDICATE
+                        and q.get("passed") is True
+                        for q in (e.get("predicates") or []))):
+            last_green = i
+    return last_push > last_green
+
+
+def awaiting_own_ci(item) -> bool:
+    """Whether a builder's own push is still waiting on CI (GRPH-2637).
+
+    True only when the newest push has no `suite_green` verdict yet and some other
+    commit already has one (or the recorded column does, and it is not that push).
+    A first push with no CI history anywhere is not this wait: a repo with no CI
+    must not hold the item forever. A pass or a fail at the pushed head has been
+    reported, so the hold ends.
+    """
+    pushed = newest_pushed_head(item)
+    evidence = getattr(item, "evidence", None)
+    if not pushed or suite_reported(evidence, pushed):
+        return False
+    for a in attestation_receipts(evidence):
+        commit = str(a.get("commit") or "")
+        if not commit or same_commit(commit, pushed):
+            continue
+        for q in a.get("predicates") or []:
+            if isinstance(q, dict) and q.get("name") == CI_PREDICATE:
+                return True
+    recorded = (getattr(item, "head_commit", None) or "").strip()
+    if (recorded and not same_commit(recorded, pushed)
+            and suite_reported(evidence, recorded)):
+        return True
+    return False
+
+
+def declared_head_on_branch(item, sha: str) -> bool:
+    """Whether `sha` is the newest push the supervisor already observed on this item.
+
+    A fact, not an authority. The boundary decides who may ask. The server does not
+    read the agent's worktree: that path is on the agent's machine, so a server on
+    another host cannot see it, and on a shared host the agent can point it at a
+    repo it built for the purpose. A `gbfleet: committed` or `gbfleet: head is`
+    note is the observation. The declared sha has to be the newest of those, and
+    not the cut-from base. Anything else is not on the branch.
+    """
+    declared = (sha or "").strip()
+    if not _COMMIT.fullmatch(declared) or item is None:
+        return False
+    if any(same_commit(declared, base) for base in cut_from_commits(getattr(item, "evidence", None))):
+        return False
+    pushed = newest_pushed_head(item)
+    return bool(pushed) and same_commit(pushed, declared)
+
+
 def same_commit(a: str | None, b: str | None) -> bool:
     """Do two revisions name the same commit, allowing for abbreviation?
 
@@ -1603,19 +1965,30 @@ def require_engine_evidence(db: Session, item: Item, incoming, head: str | None 
     if _full_engine_run(merged, engine):
         return
     waiting = ""
+    at = ""
     if rule_toggles.test_scope_mode(db, item.project_id) == "agent_targeted":
-        at = (head or item.head_commit or "").strip()
+        # GRPH-2637. The head under review is the pushed commit, not a stale column.
+        # `review_commit` is the call: returning the column here refuses a green push.
+        at = review_commit(item, declared=head)
         if at and CI_PREDICATE in attested_predicates(merged, commit=at):
             return
-        waiting = (f" The project's test scope is agent_targeted, so this item is waiting for "
-                   f"CI's {engine} run: {CI_PREDICATE} must be attested at its current head "
-                   + (f"{at[:12]}" if at else "(none is recorded; push and let CI report)")
-                   + ", and an attestation at another commit or a failing one does not count.")
+        where = f"{at[:12]}" if at else "(none is recorded; push and let CI report)"
+        keep = ""
+        if at:
+            keep = (
+                " Keep the claim; do not exit. The drain must not start another child "
+                f"while CI has not reported {CI_PREDICATE} at this head."
+            )
+        waiting = (
+            f" The project's test scope is agent_targeted, so this item is waiting for "
+            f"CI's {engine} run: {CI_PREDICATE} must be attested at its current head "
+            f"{where}.{keep} An attestation at another commit or a failing one does not count."
+        )
     if state.get("state") == "observing":
         # GRPH-1777: observing records what it would have refused, and lets the item through.
         from app.services import rule_observations
         rule_observations.record(db, item.project_id, ENGINE_EVIDENCE_RULE, "would_refuse",
-                                 item_id=item.id, commit=(head or item.head_commit),
+                                 item_id=item.id, commit=(at or head or item.head_commit),
                                  detail={"path": path, "engine": engine})
         return
     raise EvidenceRequired(
@@ -2254,6 +2627,29 @@ def set_reach(db: Session, item: Item, value: str) -> Item:
 RESOLUTION_KINDS = ("duplicate", "superseded", "moved", "framing")
 #: The rule a refused resolution cites (services/rules.py).
 RESOLUTION_RULE = "close.resolution_points_at_the_work"
+# A bare "2596" is this project's item 2596, and a bare "P75" is this project's PRD 75
+# (GRPH-2694). Neither falls through to key resolution: the identity rung would read the
+# digits as a stored id and could name another project's row.
+_BARE_ITEM_NUMBER = re.compile(r"^\d+$")
+_BARE_PRD_NUMBER = re.compile(r"^P(\d+)$", re.IGNORECASE)
+# Item.number and Prd.number are 32-bit. A longer digit string matches no row; querying
+# it raises on Postgres instead of coming back as target_missing.
+_NUMBER_MAX = 2_147_483_647
+
+
+def _close_number(text: str) -> int | None:
+    number = int(text)
+    if number > _NUMBER_MAX:
+        return None
+    return number
+
+
+def _item_numbered(db: Session, project_id: str, number: int) -> Item | None:
+    return db.scalar(select(Item).where(Item.project_id == project_id, Item.number == number))
+
+
+def _prd_numbered(db: Session, project_id: str, number: int) -> Prd | None:
+    return db.scalar(select(Prd).where(Prd.project_id == project_id, Prd.number == number))
 
 
 class ResolutionRefused(ValueError):
@@ -2348,13 +2744,23 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     ref = (of or "").strip()
     target_item = None
     target_prd = None
-    tid = keys.resolve_item(db, ref) if ref else None
-    if tid:
-        target_item = db.get(Item, tid)
-    elif ref and kind == "superseded":
-        from app.models import Prd
-        pid = keys.resolve_prd(db, ref)
-        target_prd = db.get(Prd, pid) if pid else None
+    item_digits = _BARE_ITEM_NUMBER.fullmatch(ref)
+    prd_digits = _BARE_PRD_NUMBER.fullmatch(ref)
+    if item_digits:
+        number = _close_number(item_digits.group(0))
+        if number is not None:
+            target_item = _item_numbered(db, item.project_id, number)
+    elif prd_digits and kind == "superseded":
+        number = _close_number(prd_digits.group(1))
+        if number is not None:
+            target_prd = _prd_numbered(db, item.project_id, number)
+    elif ref:
+        tid = keys.resolve_item(db, ref)
+        if tid:
+            target_item = db.get(Item, tid)
+        elif kind == "superseded":
+            pid = keys.resolve_prd(db, ref)
+            target_prd = db.get(Prd, pid) if pid else None
     if target_item is None and target_prd is None:
         raise ResolutionRefused(
             "target_missing",
@@ -2496,6 +2902,28 @@ def is_owner_close_merge(attestation: dict) -> bool:
         for q in attestation.get("predicates") or [])
 
 
+def _refuse_unless_merge_is_unrecorded(item: Item, verified: bool) -> None:
+    """A `done` item takes an owner close only to record a merge nothing recorded (GRPH-2574).
+
+    `sign_off` writes `done` while the pull request is open. A PR the Merger never lands
+    (merged by hand, or in a project that does not run it) would otherwise have no way to
+    get an `on_base` receipt, and every blocker naming the item would wait forever.
+    """
+    from app.services import fleet as fleet_svc
+    if not item.delivered:
+        raise ValueError(f"{item.key} is already done")
+    if fleet_svc.merge_landed(item):
+        raise ValueError(f"{item.key} is already done and its merge is recorded")
+    if not fleet_svc.pr_recorded(item):
+        raise ValueError(
+            f"{item.key} is already done and records no pull request, so nothing is "
+            "waiting on a merge")
+    if verified:
+        raise ValueError(
+            f"{item.key} is already done; only a merged close can record that its pull "
+            "request landed")
+
+
 def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
                 pr_url: str | None = None, defer=None, kind: str | None = None,
                 note: str | None = None, url: str | None = None) -> Item | None:
@@ -2514,6 +2942,11 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     work somewhere other than the base: it needs a one-line `note` naming where, takes an
     optional `url` (a walk log or artifact, never a PR url), and writes `walk_verified`
     in place of `on_base`.
+
+    A `done` item is refused, with one exception (GRPH-2574): a merged close on an item
+    that was signed off while its pull request was open and has no merge receipt. That
+    records `on_base` on the done item and changes nothing else. It is how a PR merged
+    by hand releases the dependents `fleet.work_on_base` is holding.
     """
     kind = (kind or "merged").strip().lower()
     if kind not in OWNER_CLOSE_KINDS:
@@ -2532,8 +2965,9 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     item = get_item(db, item_id)
     if item is None:
         return None
-    if item.status == "done":
-        raise ValueError(f"{item.key} is already done")
+    recording = item.status == "done"
+    if recording:
+        _refuse_unless_merge_is_unrecorded(item, verified)
     sha = (commit or "").strip().lower()
     if not _COMMIT.fullmatch(sha):
         raise ValueError(
@@ -2564,9 +2998,13 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     if verified:
         first = {"name": "walk_verified", "passed": True,
                  "detail": f"verified by {handle}: {note_text}"}
+    elif recording:
+        first = {"name": "on_base", "passed": True,
+                 "detail": f"owner {handle} recorded the merge at {sha[:12]}; PR {pr_detail}"}
     else:
         first = {"name": "on_base", "passed": True,
                  "detail": f"owner {handle} closed as merged at {sha[:12]}; PR {pr_detail}"}
+    who = handle + (f" ({uid})" if uid else "")
     receipt = {
         "kind": "attestation",
         "adapter": OWNER_CLOSE_ADAPTER,
@@ -2574,9 +3012,8 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
         "predicates": [
             first,
             {"name": "owner_close", "passed": True,
-             "detail": (f"closed by {handle}"
-                        + (f" ({uid})" if uid else "")
-                        + ", not a model sign-off")},
+             "detail": (f"merge recorded by {who} on an item that was already done"
+                        if recording else f"closed by {who}, not a model sign-off")},
         ],
     }
     incoming: list[dict] = [receipt]
@@ -2589,6 +3026,15 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     item.evidence = append_evidence(item.evidence, incoming)
     if url and not verified and not (item.github_url or "").strip():
         item.github_url = url
+    if recording:
+        # The sign-off stands: status, `reviewed_by`, claims and the delegation outcome
+        # are not touched. The receipt is what `merge_landed` reads, so a blocker that
+        # names this item can clear now.
+        db.commit()
+        db.refresh(item)
+        release_when_named_blockers_done(db, item)
+        db.refresh(item)
+        return item
     db.flush()
     out = update_item(db, item.id, defer=defer, status="done", closed_by_owner=True)
     if out is None:
@@ -2641,8 +3087,36 @@ def _check_fix_transition(db: Session, item: Item, fields: dict) -> None:
                 f"link_items(a=<an item on that PRD>, b={item.key}, type=dependency). {FIX_EXITS}")
 
 
+def withdraw_filed_item(db: Session, item: Item) -> bool:
+    """Take back an item filed through a link, without changing its status.
+
+    The linking project never sets status (GRPH-2578). The tag is what claim
+    reads, and the blocker is the sentence a person sees on the item. A second
+    call finds the tag and writes nothing: withdrawing twice is the same act.
+    Does not record the audit event — the boundary does, on both ledgers.
+    """
+    if LINK_WITHDRAWN_TAG in (item.tags or []):
+        return False
+    item.tags = [*(item.tags or []), LINK_WITHDRAWN_TAG]
+    if not (item.blocker or "").strip():
+        item.blocker = (
+            "withdrawn by the linking project before the linked project claimed it"
+        )
+    item.evidence = append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": (
+            f"withdrawn through the link from {item.filed_from_project_id} "
+            "before the linked project claimed it"
+        ),
+    }])
+    db.commit()
+    db.refresh(item)
+    return True
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
-                *, closed_by_owner: bool = False, **fields) -> Item | None:
+                *, closed_by_owner: bool = False, actor_role: str | None = None,
+                **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
@@ -2665,6 +3139,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             raise ValueError(f"negative effort: {effort_update}")
     prev_status = item.status
     prev_prd_id = item.prd_id
+    # GRPH-2622. Adding or removing the mark is a person's or a planner's act.
+    # Raised before any write, so a refused call leaves the row as it was. The
+    # progress object is not this check: the merger writes that as a worker.
+    if "tags" in fields and fields["tags"] is not None:
+        if _tags_carry_backport(item.tags) != _tags_carry_backport(fields["tags"]):
+            _refuse_backport_mark(db, submitted_by, actor_role)
     # GRPH-1961. Before anything is written: a refusal here leaves the row as it was.
     fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
     if fields.get("status") == "blocked" and prev_status != "blocked":
@@ -2896,12 +3376,25 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # alone — a metric that rises when you work is one people learn to ignore.
         if fields["prd_id"] != item.prd_id:
             item.prd_linked_at = utcnow()
+    if fields.get("repo") is not None:
+        # GRPH-2690. Blank clears it: the item builds in its project's first repository again.
+        item.repo = normalize_item_repo(fields["repo"])
     for key in ("title", "description", "status", "tags", "effort", "blocker", "pr", "date",
                 "head_commit",
                 "github_url", "assignee", "prd_id", "prd_section", "fidelity", "kind",
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
+    if "tags" in fields and fields["tags"] is not None:
+        # Removing the mark clears the progress. Adding it starts at `marked`
+        # and does not knock a later state back to marked when the tag is re-saved.
+        if not _tags_carry_backport(item.tags):
+            item.backport = None
+        elif item.backport is None:
+            item.backport = marked_backport_column()
+    if "backport" in fields and fields["backport"] is not None:
+        # After the tag init, so the merger's object wins over a fresh `marked`.
+        item.backport = normalize_backport(fields["backport"])
     if cleared_blocker:
         item.evidence = append_evidence(item.evidence, [{
             "kind": "note",
@@ -3045,9 +3538,17 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         from app.services import prds as prd_svc
 
         prd = db.get(Prd, item.prd_id) if item.prd_id else None
-        if prd is None or not item.prd_section:
+        has_section = prd is not None and bool(item.prd_section)
+        has_contract = bool(item.contract_at_start)
+        if not has_section and not has_contract:
             raise ValueError("ack_section_drift needs an item linked to a PRD section")
-        item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+        if has_section:
+            item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+        if has_contract:
+            # The same flag acknowledges the contract the item started against.
+            # A later version is a new hash and flags again. Nothing is closed.
+            from app.services import project_links as project_links_svc
+            project_links_svc.acknowledge_contracts(db, item)
     if item.status != prev_status:
         # GRPH-2427: the link checks again whenever either end moves.
         flag_dependency_deadlocks(db, item)
@@ -3138,6 +3639,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # catching a caller that quietly skips extraction is the reason they exist.
         run = defer or (lambda fn: fn())
         run(lambda: enrich_completed_item(item.id))
+    elif item.status == "done" and fields.get("evidence"):
+        # GRPH-2574. sign_off already wrote `done` while the PR was open, so the
+        # transition above does not run again when the Merger records the landing,
+        # or when an owner-close `on_base` attestation arrives on a done item.
+        release_when_named_blockers_done(db, item)
     if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)
@@ -3274,18 +3780,39 @@ def search_items(
     project_id: str | None = None,
     tags: list[str] | None = None,
     prd_id: str | None = None,
+    line_id: str | None = None,
+    scopes_union: tuple[list[str], list[str]] | None = None,
+    statuses: tuple[str, ...] | None = None,
 ) -> list[Item]:
-    # Status/project/PRD are simple column filters (SQL); the free-text query and tag
-    # matching run in Python so `query` can match a tag too and stay dialect-agnostic
-    # (tags is a JSON column). `prd_id` is the stored id (`_prd_ref` resolved the
-    # caller's key). Filtering it in Python would still load every item in the
+    # Status/project/PRD/line are simple column filters (SQL); the free-text query and
+    # tag matching run in Python so `query` can match a tag too and stay dialect-agnostic
+    # (tags is a JSON column). `prd_id` and `line_id` are stored ids (the handler resolved
+    # the caller's key). Filtering them in Python would still load every item in the
     # project, which is the idle-drain scan GRPH-1645 removes.
+    #
+    # `scopes_union` is a drain record's scopes: `(prd stored ids, line stored ids)`,
+    # OR'd. An empty pair matches nothing — not the project (GRPH-2614). An item cannot
+    # carry both columns, so the OR is the record, not a contradiction.
     stmt = select(Item)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
-    if status:
+    if statuses:
+        stmt = stmt.where(Item.status.in_(tuple(statuses)))
+    elif status:
         stmt = stmt.where(Item.status == status)
-    if prd_id:
+    if scopes_union is not None:
+        prds, lines = scopes_union
+        clauses = []
+        if prds:
+            clauses.append(Item.prd_id.in_(list(prds)))
+        if lines:
+            clauses.append(Item.line_id.in_(list(lines)))
+        if not clauses:
+            return []
+        stmt = stmt.where(or_(*clauses))
+    elif line_id:
+        stmt = stmt.where(Item.line_id == line_id)
+    elif prd_id:
         stmt = stmt.where(Item.prd_id == prd_id)
     rows = list(db.scalars(stmt.order_by(Item.sort_order.asc())).all())
 
@@ -3438,6 +3965,9 @@ def item_dict(item: Item) -> dict:
         "title": item.title,
         "status": item.status,
         "tags": item.tags,
+        # Present only when this item is a backport (GRPH-2622). Null is "not a
+        # backport", and that must not ride along as on_stable.
+        **({"backport": item.backport_public} if item.backport_public else {}),
         "touchpoints": item.touchpoints or [],
         "effort": item.effort,
         "assignee": item.assignee,
@@ -3528,6 +4058,10 @@ def item_dict(item: Item) -> dict:
         # `"reach": "repo"` on every row would spend the manifest's remaining headroom saying
         # "ordinary" a thousand times.
         out["reach"] = item.reach
+    if item.repo:
+        # GRPH-2690. Present only when set, like `reach`: NULL builds in the project's
+        # first repository, and saying so on every row would spend the manifest headroom.
+        out["repo"] = item.repo
     out.update(bounce_fields(item))
     # In-flight invalidation (GRPH-242/312). Present only when this item's PRD rebaselined
     # after work on it started — so it costs nothing on the overwhelming majority of reads
@@ -3544,6 +4078,11 @@ def item_dict(item: Item) -> dict:
     hold = prd_svc.intent_hold(session, item) if session is not None else None
     if hold:
         out["intent_hold"] = hold
+    # Present only when the item was filed through a project link (GRPH-2577).
+    # An ordinary item omits it: null on every row would read as "we looked".
+    filed = item.filed_from
+    if filed is not None:
+        out["filed_from"] = filed
     return out
 
 
@@ -3670,10 +4209,20 @@ def _is_claimable(it: Item, cutoff) -> bool:
         return False
     if it.blocker:
         return False
+    # GRPH-2578. The linking project took this filing back. The tag is the
+    # fact; clearing the blocker sentence must not make the row claimable again.
+    if LINK_WITHDRAWN_TAG in (it.tags or []):
+        return False
     # GRPH-1650. A decision wait is a question for a person, never build work, whatever
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
     from app.services.waits import is_decision_wait
     if is_decision_wait(it):
+        return False
+    # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
+    # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and
+    # keeping the item unclaimable then is how a head CI never reports stays stuck.
+    if (awaiting_own_ci(it) and it.claimed_by and it.claimed_at is not None
+            and _aware(it.claimed_at) >= cutoff):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:
@@ -4478,21 +5027,36 @@ def _delivered(dep: Item) -> bool:
     return dep.delivered
 
 
+def _on_base(dep: Item) -> bool:
+    """Delivered, and the work is on the base (GRPH-2574).
+
+    `_delivered` is done with no resolution. That is not enough when an open PR has
+    no merge receipt: `sign_off` writes `done` while the PR is still open, and a
+    drain would cut the dependent from a base that lacks the work.
+    """
+    from app.services.fleet import work_on_base
+    return work_on_base(dep)
+
+
 def _wait_label(dep: Item) -> str:
     """How an unmet dependency is named in a refusal: a closure says what it was."""
     if dep.status == "done" and not dep.delivered:
         kind = (dep.resolution or {}).get("kind") or "resolved"
         return (f"{dep.key} (closed {kind} without delivering: re-point the blocker "
                 "at the replacement work)")
+    if dep.delivered and not _on_base(dep):
+        return (f"{dep.key} (done, no merge recorded for its pull request: the Merger "
+                "records it, or a project owner does with an owner close naming the merge "
+                "commit)")
     return dep.key
 
 
 def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
-    """Keys this blocker waits on, when every one of them is `done`.
+    """Keys this blocker waits on, when every one of them is on the base.
 
     None means leave the blocker alone: it names a person or a decision, it is a
-    typed wait or a blocking-fix filing, a named token is not a done item, or it
-    names nothing this rule can see.
+    typed wait or a blocking-fix filing, a named token is not a done item, an open
+    PR has not landed, or it names nothing this rule can see.
     """
     text = (item.blocker or "").strip()
     # GRPH-1958. `backlog` too: a planner parks a blocked item there once its
@@ -4521,7 +5085,7 @@ def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
         if dep is None:
             return None
         targets.setdefault(dep.id, dep)
-    if not targets or not all(_delivered(dep) for dep in targets.values()):
+    if not targets or not all(_on_base(dep) for dep in targets.values()):
         return None
     return [dep.key for dep in targets.values()]
 
@@ -4573,7 +5137,7 @@ def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
         if other is None or other.id == item.id or other.id in seen:
             continue
         seen.add(other.id)
-        if not _delivered(other):
+        if not _on_base(other):
             waits.append(_wait_label(other))
     link_ids = db.scalars(select(Link.b).where(
         Link.type == "dependency", Link.a == item.id,
@@ -4582,14 +5146,14 @@ def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
         if dep_id in seen:
             continue
         dep = db.get(Item, dep_id)
-        if dep is not None and not _delivered(dep):
+        if dep is not None and not _on_base(dep):
             seen.add(dep.id)
             waits.append(_wait_label(dep))
     return waits
 
 
 def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
-    """True when `text` names items and every one is `done`: GRPH-1530 clears it."""
+    """True when `text` names items and every one is on the base: GRPH-1530 clears it."""
     text = (text or "").strip()
     if (not text or blocker_names_person_or_decision(text)
             or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX)):
@@ -4603,7 +5167,7 @@ def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
     for token in tokens:
         stored = keys.resolve_item(db, token)
         other = db.get(Item, stored) if stored else None
-        if other is None or not _delivered(other):
+        if other is None or not _on_base(other):
             return False
     return True
 
@@ -4881,16 +5445,27 @@ def stamp_baseline_at_start(db: Session, item: Item) -> None:
     work began", and restamping on a later claim would erase exactly the mismatch the
     in-flight hold is derived from. An item with no PRD, or on a PRD with no baseline, has
     no agreed intent to have started against and stays NULL.
-    """
-    if item is None or item.baseline_at_claim or not item.prd_id:
-        return
-    from app.services import prds as prd_svc  # local: prds imports this module
 
-    base = prd_svc.baseline_of(db, item.prd_id)
-    if base is None:
+    The same call stamps the contracts the item is starting against (GRPH-2580),
+    once, and commits when either stamp was written. An item with no PRD still
+    commits a contract stamp; one with neither writes nothing.
+    """
+    if item is None:
         return
-    item.baseline_at_claim = base.version
-    db.commit()
+    wrote = False
+    if not item.baseline_at_claim and item.prd_id:
+        from app.services import prds as prd_svc  # local: prds imports this module
+
+        base = prd_svc.baseline_of(db, item.prd_id)
+        if base is not None:
+            item.baseline_at_claim = base.version
+            wrote = True
+    if item.contract_at_start is None:
+        from app.services import project_links as project_links_svc
+        if project_links_svc.stamp_started(db, item):
+            wrote = True
+    if wrote:
+        db.commit()
 
 
 def pinned_elsewhere(item: Item, agent_id: str) -> bool:
@@ -5110,7 +5685,8 @@ def release_refusal(db: Session, item_id: str) -> tuple[str, str]:
     if fleet_svc.sweep_offline(db, agent):
         hint = (
             f"{holder} is offline. fleet_status runs the offline sweep "
-            f"(requeue_offline_items), which releases items that agent holds"
+            f"(requeue_offline_items), which releases what that agent holds once the "
+            f"item lease has lapsed; a lease still inside its window is kept"
         )
         if bound:
             hint += ". A planner force-releases that bound seat with retire_wave"

@@ -6,6 +6,7 @@ verdict on its head, red-run reopen and bounce, external checks, and a branch th
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import json
@@ -588,12 +589,123 @@ def _ref_readable(repo: Path, ref: str) -> bool:
     return done.returncode == 0 and bool((done.stdout or "").strip())
 
 
+#: Where a supervisor note names the branch head (GRPH-2429). The build-outcome
+#: receipt is `gbfleet: build outcome: committed — …; gbfleet: head is <sha>` and
+#: carries no `commit` field, so `_work_receipt` does not see it. The same spelling
+#: as `items.HEAD_MARKER`. Fleet does not import the backend, so the marker is repeated.
+_HEAD_IS = re.compile(r"gbfleet: head is ([0-9a-f]{7,40})\b")
+
+
+def _noted_heads(row: dict) -> list[str]:
+    """Shas a `gbfleet: head is` note names, in the order the evidence lists them."""
+    found: list[str] = []
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        detail = str(entry.get("detail") or "").lower()
+        found.extend(_HEAD_IS.findall(detail))
+    return found
+
+
+def _same_tip(a: str, b: str) -> bool:
+    """True when two sha spellings name one commit. A short form is a prefix."""
+    left, right = (a or "").lower(), (b or "").lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    return len(short) >= 7 and long.startswith(short)
+
+
+def _commits_beyond(repo: Path, sha: str, base: str) -> int | None:
+    """Commits `sha` has that `base` does not, or None when git cannot say.
+
+    `commits_beyond_base` turns a failed rev-list into 0. That 0 is a bounce, so a
+    failure here stays None.
+    """
+    done = subprocess.run(
+        ["git", "rev-list", "--count", f"{base}..{sha}"],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    if done.returncode != 0:
+        return None
+    text = (done.stdout or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def _fetch_remote_branch(repo: Path, remote: str, branch: str) -> bool:
+    """Bring `remote`'s `branch` into the object store. No local ref is moved.
+
+    The refspec has a source and no destination, so git writes FETCH_HEAD only.
+    A timeout or a refusal leaves the objects absent; the caller reads that as
+    unknown, not as zero commits.
+    """
+    if not remote or not branch:
+        return False
+    proc = wt_mod._bounded_git(
+        ["git", "fetch", "--no-tags", remote, f"refs/heads/{branch}"], repo,
+    )
+    return proc.returncode == 0
+
+
+def _head_note_disagrees(row: dict, repo: Path, branch: str) -> bool:
+    """The newest `gbfleet: head is` sha is not this clone's tip of `branch`.
+
+    The local ref is then not the branch the supervisor recorded. An empty count
+    of it does not say the item's branch is empty (GRPH-2566).
+    """
+    heads = _noted_heads(row)
+    if not heads:
+        return False
+    local = _tip(repo, f"refs/heads/{branch}")
+    if not local:
+        return True
+    return not _same_tip(heads[-1], local)
+
+
+def _remote_is_ahead(repo: Path, branch: str, base: str) -> bool | None:
+    """Whether the remote's `branch` is a different commit ahead of `base`.
+
+    False when that is known not to be so: no remote, the name is absent, the
+    remote head is this clone's tip, or the commit is here and counts 0 beyond
+    `base`. None when the remote did not answer, or it named a commit this clone
+    cannot measure. None is not empty (GRPH-2566).
+    """
+    answer = wt_mod.remote_name(repo, branch)
+    if not answer.known:
+        return None
+    if not answer.exists:
+        return False
+    remote_sha = (answer.sha or "").strip().lower()
+    if not remote_sha:
+        return None
+    local = _tip(repo, f"refs/heads/{branch}")
+    if local and _same_tip(remote_sha, local):
+        return False
+    if not _ref_readable(repo, remote_sha):
+        if not _fetch_remote_branch(repo, answer.remote, branch):
+            return None
+        if not _ref_readable(repo, remote_sha):
+            return None
+    count = _commits_beyond(repo, remote_sha, base)
+    if count is None:
+        return None
+    return count > 0
+
+
 def _empty_branch_reason(row: dict, repo: Path, base: str) -> str:
     """Why this review row's branch has nothing ahead of `base`, or "".
 
     A ref this checkout cannot see is not empty. `commits_beyond_base` returns 0
     when the rev-list fails, and that 0 would bounce work the supervisor has not
     fetched yet.
+
+    A local branch of this name with nothing beyond the base is not the item's
+    branch when the remote head is a different commit ahead of the base, or when
+    a `gbfleet: head is` note names a different tip (GRPH-2566). `gb/<wave>-<n>`
+    is cut again by each clone. Counting `base..branch` on the local ref bounces
+    the remote's work. A remote that cannot be asked is not empty either.
     """
     branch = str(row.get("branch") or "").strip()
     item = str(row.get("id") or "")
@@ -610,6 +722,11 @@ def _empty_branch_reason(row: dict, repo: Path, base: str) -> str:
     # GRPH-1408 puts a git-merged, unsigned item in review on purpose. Ancestry is
     # necessary, not sufficient: a receipt that work existed on this branch keeps it.
     if _work_receipt(row, repo, branch):
+        return ""
+    if _head_note_disagrees(row, repo, branch):
+        return ""
+    ahead = _remote_is_ahead(repo, branch, trunk)
+    if ahead is None or ahead:
         return ""
     return f"{item}: {branch} has no commits beyond {trunk}"
 
@@ -766,12 +883,33 @@ def _gone_branches(planner, rows: list[dict], repo: Path, base: str, seen: dict,
     return kept, waits
 
 
-def _note_pr_wait(logged: set, item: str, reason: str) -> None:
-    key = ("review_waits_on_pr", item, (reason or "")[:200])
+def gh_merge_failure(reason: str) -> bool:
+    """A merge that failed because `gh` could not run or is not logged in.
+
+    This host, not the item (GRPH-2598): not "no PR", and not a reason to leave
+    `done`. A `gh` failure is never read as a fault in the work. The caller is
+    `Merger._attempt`; a test that only calls this function does not pin that.
+    """
+    text = reason or ""
+    if wt_mod.gh_not_authenticated(text):
+        return True
+    low = text.lower()
+    return "gh could not run" in low or "gh is not installed" in low
+
+
+def _note_pr_wait(logged: set, item: str, reason: str, *, head: str = "") -> None:
+    # GRPH-2559. `gh` with no credential ends its refusal on its own GH_TOKEN setup line,
+    # which says nothing about why a box whose deploy key just pushed cannot open a PR.
+    if wt_mod.gh_not_authenticated(reason):
+        reason = wt_mod.GH_NOT_LOGGED_IN
+    key = ("review_waits_on_pr", item, head or (reason or "")[:200])
     if key in logged:
         return
     logged.add(key)
-    observe.emit("review_waits_on_pr", item=item, detail=f"{item}: {reason}")
+    fields: dict = {"item": item, "detail": f"{item}: {reason}"}
+    if head:
+        fields["commit"] = head
+    observe.emit("review_waits_on_pr", **fields)
 
 
 def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
@@ -1124,8 +1262,70 @@ def review_ci_branch(repo: Path, row: dict, logged: set | None = None) -> tuple[
 _LEDGER_JOBS = re.compile(r"failing jobs: ([^;]+)")
 
 
+def _forge_remote(repo: Path) -> bool:
+    """Whether `repo` has an origin URL a PR could be opened against."""
+    try:
+        done = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool((done.stdout or "").strip())
+
+
+def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
+                                base: str, planner, logged: set) -> bool:
+    """Open a PR for `branch` so CI can run on `head`. False when this box cannot.
+
+    A missing `gh`, a missing login, or a repo with no origin cannot open one.
+    That wait is `review_waits_on_pr`, not a reopen onto an older red head
+    (GRPH-2581). True once a URL comes back, including a PR that was already open.
+    """
+    from . import propose
+    from .supervisor import _branch_head
+    if not branch or not _forge_remote(repo) or not propose.find():
+        return False
+    try:
+        auth = propose._gh(repo, "auth", "status")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if auth.returncode != 0:
+        return False
+    base = (base or "").strip()
+    if not base:
+        for ref in ("origin/HEAD", "origin/main", "main"):
+            if _ref_readable(repo, ref):
+                base = ref
+                break
+    if not base:
+        return False
+    item = str(row.get("id") or "")
+    try:
+        subject = propose.title_subject(repo, branch, base)
+        title, body = propose.describe(branch, [item] if item else [], subject)
+        got = propose.propose(
+            repo, branch, base, title=title, body=body,
+            head=head or _branch_head(repo, branch),
+            items=[item] if item else ())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not got.url:
+        return False
+    # Once per head for the life of this process. propose returns the same URL
+    # on every later poll, and an unguarded post would append one note per cycle.
+    key = ("pr_for_uncovered", item, head)
+    if key not in logged and _record_pr(planner, item, branch, got.url):
+        logged.add(key)
+        _stamp_link(row, branch, got.url)
+    return True
+
+
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
-                 logged: set) -> tuple[str, str, str]:
+                 logged: set, *, repo: Path | None = None, branch: str = "",
+                 planner: Graphban | None = None,
+                 base: str = "",
+                 agent_id: str = "") -> tuple[str, str, str]:
     """Narrow a `green` / `unknown` rollup by the ledger's `suite_green` (GRPH-2486).
 
     Returns the `(state, head, job)` `_ci_attested` acts on:
@@ -1133,19 +1333,55 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     - a failing one and no passing one: `red`, naming the jobs it names, so the item goes
       back to its builder and no reviewer starts;
     - nothing yet on the head: `pending`, so the row waits on CI, logged once per head as
-      `review_waits_on_ci` naming what GitHub read.
+      `review_waits_on_ci` naming what GitHub read;
+    - `needs_pr`: GitHub named no head, the branch tip (or the newest build-outcome
+      note) is a commit no attestation covers, and this box cannot open a PR for it.
+      Logged once per head as `review_waits_on_pr`. The item is not reopened.
+    - `bounced`: the PR now exists and CI will not run on this head. The bounce is
+      already recorded. The caller does not log a CI wait.
 
-    The wait has no release. `sign_off` is refused without `suite_green` on the head, so a
-    reviewer started on a count of reads or a timer can only say NOT YET and exit, and it
-    would be started while the run is still going. The row is reviewable when CI answers.
+    GitHub naming no head is not the newest attested commit (GRPH-2581). The head
+    asked about is the branch tip, else the newest build-outcome note, else
+    `head_commit`. A failed `suite_green` on a head the branch has moved past is
+    not `red`.
+
+    The CI wait has no release until a PR exists for the head: `sign_off` is refused
+    without `suite_green` on it. On a box that can open one, the PR is opened before
+    the row is waited on. The row is reviewable when CI answers.
     """
-    ledger, detail = ledger_ci(row, head)
-    head = head or watcher_mod.current_head(row)
+    github_head = (head or "").strip()
+    ledger, detail = ledger_ci(row, github_head, repo=repo, branch=branch)
+    tip = _tip(repo, branch) if repo is not None and branch else ""
+    if not github_head:
+        head = watcher_mod.review_head(row, tip=tip)
     if ledger == "red":
         m = _LEDGER_JOBS.search(detail)
         return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
     if ledger != "waiting":
         return state, head, job
+    # A head_commit with no tip is the row's own head (a push GitHub has not named
+    # yet). Only a tip, or a build-outcome note standing in for one, is a head no
+    # PR carries (GRPH-2581).
+    noted = watcher_mod.review_head(row)
+    from_tip = bool(tip) and _same_tip(tip, head)
+    from_note = (not from_tip and bool(noted) and _same_tip(noted, head)
+                 and not _same_tip(str(row.get("head_commit") or ""), head))
+    if ((from_tip or from_note) and head and not head_seen_by_ci(row, head)
+            and repo is not None):
+        if not _open_pr_for_uncovered_head(
+                repo, row, branch, head, base, planner, logged):
+            _note_pr_wait(
+                logged, item,
+                f"no pull request for {head[:12]}; this box cannot open one",
+                head=head)
+            return "needs_pr", head, job
+        # The PR exists now. Read it before the wait. A `gh pr view` before this
+        # open names a pull request that was not there yet (GRPH-2591).
+        if _release_if_ci_will_not_run(
+                repo, row, branch=branch, head=head, logged=logged,
+                planner=planner, agent_id=agent_id,
+                allow_no_run=True, run_open=False):
+            return "bounced", head, job
     key = ("review_waits_on_ci", item, head)
     if key not in logged:
         logged.add(key)
@@ -1155,9 +1391,107 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     return "pending", head, job
 
 
+#: How long a review head may have no check run before it is bounced (GRPH-2591).
+#: Waiting is only right while a run is queued or in progress. Override with
+#: `GBFLEET_CI_NEVER_RAN_AFTER` (seconds). A non-positive or unreadable value
+#: keeps the default: a bad setting must not bounce every row on the first pass.
+CI_NEVER_RAN_AFTER = 15 * 60
+CI_NEVER_RAN_AFTER_ENV = "GBFLEET_CI_NEVER_RAN_AFTER"
+
+
+def ci_never_ran_after() -> float:
+    """Seconds after the push with no registered run before a review row bounces."""
+    raw = os.environ.get(CI_NEVER_RAN_AFTER_ENV, "").strip()
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        value = 0.0
+    return value if value > 0 else float(CI_NEVER_RAN_AFTER)
+
+
+def _bounce_review(planner, item: str, head: str, reason: str, agent_id: str,
+                   logged: set, *, event: str) -> bool:
+    """Bounce `item` to its builder. False when the write did not land.
+
+    The event is logged once per head after a bounce that landed. A refused
+    write is not logged as done, so the next pass tries again.
+    """
+    if planner is None or not item:
+        return False
+    # Absent kind is stored as NULL and left out of the review gate rows (GRPH-2369).
+    args: dict = {"id": item, "reason": reason, "kind": "defect"}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("bounce", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit(f"{event}_unrecorded", item=item, commit=head, detail=str(exc))
+        return False
+    key = (event, item, head)
+    if key not in logged:
+        logged.add(key)
+        observe.emit(event, item=item, commit=head, detail=reason)
+    return True
+
+
+def _release_if_ci_will_not_run(
+    repo: Path, row: dict, *, branch: str, head: str, logged: set,
+    planner, agent_id: str = "", allow_no_run: bool = False, run_open: bool = False,
+) -> bool:
+    """Bounce a review row whose CI will not attest this head (GRPH-2591).
+
+    True when the bounce landed. The caller then does not wait on the row.
+
+    A conflict (`DIRTY` or `CONFLICTING`) bounces on this pass, through the
+    same sentence the trunk merge uses: behind the base with conflicts; the
+    child resolves them first, naming the files when git can. A clean PR with
+    no check run registered, past `ci_never_ran_after`, bounces with its own
+    event (`review_ci_never_ran`), saying no CI ran for the head and since when.
+
+    A live review claim is left to that reviewer. An unreadable PR stays a
+    wait: not seeing the merge state is not a conflict, and not seeing the
+    runs is not "no run". `allow_no_run` is false when this row is not waiting
+    on CI (a repo with no CI must stay reviewable). `run_open` is a rollup
+    already read as queued or running.
+    """
+    from .until_review import review_held
+    if review_held(row):
+        return False
+    item = str(row.get("id") or "")
+    if not item or not branch:
+        return False
+    from . import propose
+    try:
+        pr = propose.pr_head_state(repo, branch)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not pr.readable:
+        return False
+    at = pr.head or head
+    if propose.pr_conflicts(pr):
+        base_ref = f"origin/{pr.base}" if pr.base else "origin/HEAD"
+        try:
+            files = propose.rebase_conflicts(repo, base_ref, at)
+        except (OSError, subprocess.SubprocessError):
+            files = []
+        reason = propose.review_conflict_reason(branch, pr.base, files)
+        return _bounce_review(
+            planner, item, at, reason, agent_id, logged, event="review_pr_conflict")
+    if not allow_no_run:
+        return False
+    if not propose.no_ci_expired(
+            pr, now=time.time(), window=ci_never_ran_after(), run_open=run_open):
+        return False
+    started, source = propose.no_ci_clock(pr)
+    reason = propose.no_ci_reason(at, float(started or 0), source=source)
+    return _bounce_review(
+        planner, item, at, reason, agent_id, logged, event="review_ci_never_ran")
+
+
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
-                 agent_id: str = "") -> tuple[list[dict], list[dict], list[dict]]:
+                 agent_id: str = "",
+                 base: str = "") -> tuple[list[dict], list[dict], list[dict]]:
     """Split unheld review rows into (spawnable, waiting on CI, blocked on red CI) (GRPH-1392).
 
     A reviewer cannot `sign_off` until CI has attested the head, so a spawn against pending
@@ -1180,6 +1514,13 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
     person moves it. If either write is refused the row stays spawnable, so a reviewer is
     still the fallback, never a wedged row. A returned or reopened row has left `review`,
     so the loop drops it rather than reading it as unsigned work.
+
+    Before a row is treated as waiting on CI (GRPH-2591), the PR is read. A head
+    GitHub already named is a PR, so that read is first. An empty head has no PR
+    yet: the open path runs, and the read is after the PR exists. A conflicted
+    head never gets a run and is bounced on this pass. A clean head the ledger is waiting
+    on, with no run registered past `ci_never_ran_after`, is bounced as its own event.
+    A queued or running rollup still waits. Green does not read the merge state.
     """
     ready: list[dict] = []
     waiting: list[dict] = []
@@ -1191,11 +1532,41 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
         # is named; it is not skipped in silence.
         branch, _pr_head = review_ci_branch(repo, row, logged)
         state, head, job = ci_verdict(repo, branch)
+        # A rollup already queued or running. The ledger can also turn `unknown`
+        # into `pending` when nothing has attested this head; that is not a run.
+        github_pending = state == "pending"
+        # GRPH-2591. A head GitHub named is a PR: read it before `_ledger_gate`
+        # logs `review_waits_on_ci`. An empty head is not a PR yet — `gh pr view`
+        # here would run before the open, on a branch with nothing to view.
+        # A conflict bounces whether or not the ledger is waiting. A clean PR
+        # with no run bounces only when the ledger would wait (a repo with no
+        # CI stays reviewable) and GitHub has not already opened a run.
+        if state in ("pending", "unknown") and (github_pending or (head or "").strip()):
+            ledger_state, _detail = ledger_ci(row, head, repo=repo, branch=branch)
+            if _release_if_ci_will_not_run(
+                    repo, row, branch=branch, head=head, logged=logged,
+                    planner=planner, agent_id=agent_id,
+                    allow_no_run=ledger_state == "waiting" and not github_pending,
+                    run_open=github_pending):
+                blocked.append(row)
+                continue
         if state in ("green", "unknown"):
             # GRPH-2486. GitHub's rollup is not the gate a reviewer meets: `sign_off`
             # needs a passing `suite_green` in the ledger on the head. Spawning before
             # it lands is a reviewer that says NOT YET and exits.
-            state, head, job = _ledger_gate(row, item, state, head, job, logged)
+            # GRPH-2581. An empty GitHub head is the branch tip, not the newest
+            # attested commit. A tip no PR carries is opened here when this box can,
+            # and waited on by name when it cannot — never reopened off the old red.
+            state, head, job = _ledger_gate(
+                row, item, state, head, job, logged,
+                repo=repo, branch=branch, planner=planner, base=base,
+                agent_id=agent_id)
+        if state == "bounced":
+            blocked.append(row)
+            continue
+        if state == "needs_pr":
+            waiting.append(row)
+            continue
         if state == "pending":
             key = ("review_waits_on_ci", item, head)
             if key not in logged:
@@ -1241,6 +1612,33 @@ _TRANSPORT_ERROR = re.compile(
     r"|\b50[234]\b.{0,40}(?:Server Error|Gateway|Unavailable)", re.I)
 
 
+#: The first gh whose `api` takes `--allow-escape-sequences` (GHSA-3m3g-3wcr-px46, v2.97.0).
+#: From that release on, `gh api` refuses a body carrying terminal escapes without it.
+GH_ESCAPE_FLAG_VERSION = (2, 97, 0)
+
+
+def _flag_unknown(stderr: str) -> bool:
+    text = stderr or ""
+    return "unknown flag" in text and "--allow-escape-sequences" in text
+
+
+def read_job_log(repo: Path, job_id: str) -> subprocess.CompletedProcess:
+    """`gh api .../actions/jobs/<id>/logs`, raw, on any gh (GRPH-1758, GRPH-2606).
+
+    A gh from v2.97.0 on refuses an Actions log with pytest colour unless
+    `--allow-escape-sequences` is passed. An older gh (Ubuntu packages 2.46) does not know
+    the flag and refuses the call, so red CI named no tests on that host. When the flag is
+    what was refused, the log is read again without it: an older gh prints the escapes as
+    they are, and every caller strips them with `_ANSI` before parsing.
+    """
+    from . import propose
+    path = f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"
+    got = propose._gh(repo, "api", path, "--allow-escape-sequences")
+    if got.returncode != 0 and _flag_unknown(got.stderr):
+        got = propose._gh(repo, "api", path)
+    return got
+
+
 def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
@@ -1267,9 +1665,7 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
         try:
             # Actions logs carry pytest colour. `gh api` refuses that body unless
             # this flag is set, and the CI-red note then names no tests (GRPH-1758).
-            got = propose._gh(repo, "api",
-                              f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
-                              "--allow-escape-sequences")
+            got = read_job_log(repo, m.group(1))
         except (OSError, subprocess.SubprocessError):
             return []
         if got.returncode != 0:
@@ -1426,6 +1822,107 @@ def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048)
     return "\n".join(out).encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
 
 
+#: Where an Actions job log opens a step: `##[group]Run <command or action>`.
+_STEP_START = re.compile(r"^##\[group\]Run\s+(.*\S)\s*$")
+#: Where the runner's own post-job phase begins; nothing after it is the failed step's output.
+_JOB_EPILOGUE = re.compile(r"^(?:Post job cleanup\.|Cleaning up orphan processes)\s*$")
+#: Lines of the failed step's output the note carries, and the width of each.
+_STEP_TAIL_LINES = 30
+_STEP_LINE_WIDTH = 240
+#: Later steps that reported an `##[error]` of their own, and the output lines kept from each.
+_LATER_STEPS = 3
+_LATER_STEP_LINES = 12
+
+
+def _step_errors_and_output(body: list[str], named: bool) -> tuple[list[str], list[str]]:
+    """One step's `##[error]` messages and its output lines. A `named` step opens on its
+    `##[group]Run` line; that header, up to its `##[endgroup]`, is the command and not output."""
+    errors: list[str] = []
+    output: list[str] = []
+    in_header = named
+    for ln in body[1:] if named else body:
+        text = ln.strip()
+        if in_header:
+            if text.startswith("##[endgroup]"):
+                in_header = False
+            continue
+        if text.startswith("##[error]"):
+            msg = text[len("##[error]"):].strip()[:_STEP_LINE_WIDTH]
+            if msg and msg not in errors:
+                errors.append(msg)
+            continue
+        if text.startswith(("##[group]", "##[endgroup]")) or not text:
+            continue
+        output.append(ln.rstrip()[:_STEP_LINE_WIDTH])
+    return errors, output
+
+
+def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
+                          max_bytes: int = 3072) -> str:
+    """What a red job's log says when it names no failing test (GRPH-2483).
+
+    A step can end non-zero with no pytest/vitest/tsc line — an install step, a collection
+    crash, an `INTERNALERROR`, a killed interpreter. A fleet child has no `gh`, so this note
+    is the only copy of the log it will see: the failed step's `Run` line, its `##[error]`
+    lines, and the last `tail` lines of its output. The failed step is the one holding the
+    first `##[error]`; with none, the last step that ran. "" when the log is empty.
+
+    A step that ran AFTER the failed one and reported an `##[error]` of its own is carried
+    too, with its last lines: that is where a workflow's `if: failure()` step says what the
+    failed step could not (the Windows fleet leg names the exit code and the tests still
+    running when pytest was ended from outside, GRPH-2484). A later step with no `##[error]`
+    is an upload or a cleanup and is left out.
+    """
+    lines = [_LOG_STAMP.sub("", ln) for ln in _ANSI.sub("", log or "").replace("\r", "")
+             .splitlines()]
+    epilogue = next((i for i, ln in enumerate(lines) if _JOB_EPILOGUE.match(ln.strip())),
+                    len(lines))
+    starts = [(i, m.group(1)) for i, ln in enumerate(lines[:epilogue])
+              if (m := _STEP_START.match(ln.strip()))]
+    first_error = next((i for i, ln in enumerate(lines[:epilogue])
+                        if ln.lstrip().startswith("##[error]")), None)
+    if first_error is None:
+        first_error = next((i for i, ln in enumerate(lines)
+                            if ln.lstrip().startswith("##[error]")), None)
+    anchor = first_error if first_error is not None else epilogue - 1
+    begin, step = 0, ""
+    for i, name in starts:
+        if i <= anchor:
+            begin, step = i, name
+    end = next((i for i, _ in starts if i > begin), epilogue)
+    if first_error is not None and first_error >= end:
+        end = first_error + 1
+    errors, output = _step_errors_and_output(lines[begin:end], bool(step))
+    later: list[str] = []
+    carried = 0
+    after = [(i, name) for i, name in starts if i >= end]
+    for n, (i, name) in enumerate(after):
+        stop = after[n + 1][0] if n + 1 < len(after) else epilogue
+        said, printed = _step_errors_and_output(lines[i:stop], True)
+        if not said or carried >= _LATER_STEPS:
+            continue
+        carried += 1
+        later.append(f"a later step also reported an error: Run {name[:_STEP_LINE_WIDTH]}")
+        later += [f"##[error]{e}" for e in said[:5]]
+        later += [f"  {ln}" for ln in printed[-_LATER_STEP_LINES:]]
+    if not (step or errors or output):
+        return ""
+    head = [f"failed step: Run {step[:_STEP_LINE_WIDTH]}" if step else
+            "failed step: not named in the log (no `##[group]Run` line before the error)"]
+    head += [f"##[error]{e}" for e in errors[:10]]
+    kept = [f"  {ln}" for ln in output[-tail:]]
+
+    def _render() -> str:
+        lines_out = head + ([f"last {len(kept)} line(s) of the step's output:"] + kept
+                            if kept else []) + later
+        return "\n".join(lines_out)
+
+    # Over the byte cap, drop the OLDEST tail lines first: the end is where the cause is.
+    while kept and len(_render().encode("utf-8")) > max_bytes:
+        kept.pop(0)
+    return _render().encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+
+
 def failed_test_summary(repo: Path, branch: str) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
@@ -1454,9 +1951,7 @@ def failed_test_summary(repo: Path, branch: str) -> str:
             parts.append(f"{name}: log could not be read (no job id in the check URL)")
             continue
         try:
-            got = propose._gh(repo, "api",
-                              f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
-                              "--allow-escape-sequences")
+            got = read_job_log(repo, m.group(1))
         except (OSError, subprocess.SubprocessError) as exc:
             parts.append(f"{name}: log could not be read ({exc})")
             continue
@@ -1471,8 +1966,11 @@ def failed_test_summary(repo: Path, branch: str) -> str:
         elif killed:
             parts.append(f"{name}: {killed}")
         else:
+            # GRPH-2483: the step failed for a reason the log states but no test line names;
+            # carry what the log says, since the builder cannot read it.
+            step = _failed_step_from_log(got.stdout or "")
             parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found "
-                         f"(looked for {_FORMATS_LOOKED_FOR})")
+                         f"(looked for {_FORMATS_LOOKED_FOR})" + (f"\n{step}" if step else ""))
     return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
 
 
@@ -1749,8 +2247,14 @@ def _apply_builder_ci_blockers(
     return waits, pending, reopened
 
 
+def advance_stable_backport(repo, item, *, green, main_commit: str = ""):
+    """Cherry-pick a merged fix onto `stable` (GRPH-2622). See `propose.advance_backport`."""
+    from .propose import advance_backport
+    return advance_backport(repo, item, green=green, main_commit=main_commit)
+
+
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
 from .until_notices import Report
 from .until_review import _hand_exited_to_review, _release_empty_review, review_held
-from .until_review import ledger_ci
+from .until_review import ledger_ci, head_seen_by_ci

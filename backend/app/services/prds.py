@@ -77,8 +77,30 @@ def list_prds(db: Session, project_id: str | None = None) -> list[Prd]:
     return list(db.scalars(stmt.order_by(Prd.updated_at.desc())).all())
 
 
-def get_prd(db: Session, prd_id: str) -> Prd | None:
-    return db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+def get_prd(db: Session, prd_id: str, *, project_ids=None) -> Prd | None:
+    # ``find`` returns the grammar's row. Re-getting by the stored id drops it when
+    # another project holds the same id (seeded ``PRD-1`` plus a console id).
+    row = keys.find(db, prd_id, "prd")
+    if row is None and project_ids:
+        # A console-allocated stored id (``PRD-2``) is unique per PROJECT, not per box
+        # (GRPH-2537), so the bare id can name two rows and ``find`` refuses the guess.
+        # The caller's own project scope is not a guess: within it, exactly one row is
+        # that row, and two still mean nobody can say which (GRPH-2674).
+        ids = list(project_ids)
+        if ids:
+            found = list(db.scalars(
+                select(Prd).where(Prd.id == prd_id, Prd.project_id.in_(ids)).limit(2)))
+            if len(found) == 1:
+                row = found[0]
+    return row
+
+
+def _prd_row(db: Session, prd_id: str, project_id: str | None = None) -> Prd | None:
+    """The PRD a grill-state call means. With the project, the composite key is exact;
+    without it, the old box-wide resolution stands for callers that hold no project."""
+    if project_id:
+        return db.get(Prd, (project_id, prd_id))
+    return get_prd(db, prd_id)
 
 
 def create_prd(
@@ -98,13 +120,18 @@ def create_prd(
     else:
         content = TEMPLATES.get(template, TEMPLATES["blank"]).format(title=title)
         note = "Initial draft."
-    # See items.create_item: the id is frozen identity, `number` renders the key.
-    prd_id, number = keys.mint(db, project_id, "prd")
+    # A linked box takes the id from the console allocator. Unlinked, the id is minted
+    # and never rewritten (GRPH-2537). `number` still renders the key.
+    from app.services import spec_ids
+
+    prd_id, number, provisional = spec_ids.allocate_for_create(db, project_id)
     prd = Prd(id=prd_id, number=number, project_id=project_id, title=title, status="draft",
-              version="v0.1", body=content, linked=[], created_by=created_by)
+              version="v0.1", body=content, linked=[], created_by=created_by,
+              spec_id_provisional=provisional)
     db.add(prd)
     db.flush()
-    db.add(PrdVersion(prd_id=prd.id, version="v0.1", date="just now", note=note, body=content))
+    db.add(PrdVersion(prd_id=prd.id, project_id=project_id, version="v0.1", date="just now",
+                      note=note, body=content))
     db.commit()
     db.refresh(prd)
     return prd
@@ -202,8 +229,8 @@ def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
     return prd
 
 
-def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) -> Prd | None:
+    prd = row if row is not None else get_prd(db, prd_id)
     if prd is None:
         return None
     if fields.get("status") is not None and fields["status"] not in STATUSES:
@@ -226,7 +253,7 @@ def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
     # unchanged status is not trying to approve anything, and 422-ing that would break
     # every "save the whole object" caller for no safety gain.
     if fields.get("status") == "approved" and prd.status != "approved":
-        done = completion(db, prd.id)
+        done = completion(db, prd.id, project_id=prd.project_id)
         raise ApprovalNotEarned(
             "approved is reached by finishing the grill, not set directly. "
             + (f"Still unanswered: {', '.join(done['outstanding'])}. "
@@ -298,21 +325,21 @@ def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
     return prd
 
 
-def create_version(db: Session, prd_id: str, note: str = "") -> Prd | None:
+def create_version(db: Session, prd_id: str, note: str = "", *, row: Prd | None = None) -> Prd | None:
     """Snapshot the current body as a new version and bump the version number."""
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = row if row is not None else get_prd(db, prd_id)
     if prd is None:
         return None
     prd.version = _bump(prd.version)
-    db.add(PrdVersion(prd_id=prd.id, version=prd.version, date="just now",
-                      note=note or "Version snapshot.", body=prd.body))
+    db.add(PrdVersion(prd_id=prd.id, project_id=prd.project_id, version=prd.version,
+                      date="just now", note=note or "Version snapshot.", body=prd.body))
     db.commit()
     db.refresh(prd)
     return prd
 
 
 def link_item(db: Session, prd_id: str, item_id: str, add: bool = True) -> Prd | None:
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = get_prd(db, prd_id)
     if prd is None:
         return None
     linked = list(prd.linked or [])
@@ -345,9 +372,9 @@ def link_request(db: Session, prd: Prd, request_id: str, add: bool = True) -> Pr
     if prd.close_record is not None:
         raise PrdClosed("this PRD is closed; requests can no longer be linked or unlinked")
     req = _request_for(db, prd, request_id)
-    row = db.get(PrdRequestLink, (prd.id, req.id))
+    row = db.get(PrdRequestLink, (prd.project_id, prd.id, req.id))
     if add and row is None:
-        db.add(PrdRequestLink(prd_id=prd.id, request_id=req.id))
+        db.add(PrdRequestLink(project_id=prd.project_id, prd_id=prd.id, request_id=req.id))
     elif not add and row is not None:
         db.delete(row)
     db.commit()
@@ -565,7 +592,7 @@ def ai_command_detail(db: Session, prd_id: str, command: str) -> tuple[str, bool
     string and only the MCP surface reports the retry. A caller seeing `retried` knows its
     slow call was contention rather than a hung server.
     """
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = get_prd(db, prd_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
     if command not in _COMMANDS:
@@ -679,7 +706,7 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     dimensions, and a stop line when nothing is left. A fresh PRD still gets one
     bullet per dimension, which is what the questions eval counts.
     """
-    done = completion(db, prd.id)
+    done = completion(db, prd.id, project_id=prd.project_id)
     outstanding = set(done["outstanding"])
     if not outstanding and not done["outstanding_questions"]:
         return _GRILL_STOP
@@ -812,24 +839,31 @@ def push_grill(db: Session, prd: Prd, *, base_hash: str, parent_hash: str | None
     return result
 
 
-def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, bool]:
+def grill_questions(db: Session, prd_id: str, *, transport=None,
+                    project_id: str | None = None) -> tuple[str, bool]:
     """The next grill questions. This is the call `grill_prd` makes.
 
     It reads the current interrogation the stream already uses — `grill_history`
     since `grill_window`, `grill_context`, `GRILL_CHAT_SYSTEM` — and writes
     nothing. Recording an answer is `answer_grill`. The editor's one-shot
     `grill` command stays on `ai_command_detail`, whose context is only the body.
+
+    `project_id` is the row the caller already resolved. A console stored id such as
+    ``PRD-2`` is shared with the seeded core PRD, and fetching again by the bare id
+    is the guess ``LedgerSession.get`` refuses (GRPH-2674).
     """
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
     # A finished grill is told so, not asked a fresh round (GRPH-2357).
-    if completion(db, prd.id)["complete"]:
+    if completion(db, prd.id, project_id=prd.project_id)["complete"]:
         release_grill_hold(db, prd, transport=transport)
         return _GRILL_STOP, False
     # A synced PRD is grilled by one box at a time; GrillHeld says who has it (GRPH-P129).
     take_grill_hold(db, prd, transport=transport)
-    history = grill_history(db, prd.id, since=grill_window(db, prd.id))
+    history = grill_history(
+        db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+        project_id=prd.project_id)
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
         return _stub_grill(db, prd), False
@@ -841,10 +875,12 @@ def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, b
         context=grill_context(prd, history, _grill_direction(db, prd)),
         question=_grill_question(history),
     )
-    # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
-    acceptance = acceptance_outstanding(db, prd)
-    if acceptance and ACCEPTANCE_QUESTION not in (text or ""):
-        text = f"{(text or '').rstrip()}\n\n- {acceptance}\n"
+    # The model reads the body and may not notice what decompose cannot read (GRPH-2219),
+    # nor that a per-cycle drain pass never said what it costs (GRPH-2616).
+    for held, question in ((acceptance_outstanding(db, prd), ACCEPTANCE_QUESTION),
+                           (missing_drain_cost(prd.body), DRAIN_COST_QUESTION)):
+        if held and question not in (text or ""):
+            text = f"{(text or '').rstrip()}\n\n- {held}\n"
     return text, retried
 
 
@@ -853,29 +889,37 @@ def grill_questions(db: Session, prd_id: str, *, transport=None) -> tuple[str, b
 # the conversation rather than receive it. These functions are the whole of that
 # ownership; the completion standard (AL-297) reads them and adds nothing to the store.
 
-def grill_turns(db: Session, prd_id: str, *, since: int = 0) -> list[GrillTurn]:
+def grill_turns(db: Session, prd_id: str, *, since: int = 0,
+                project_id: str | None = None) -> list[GrillTurn]:
     """The persisted conversation, oldest first.
 
     `since` is the evidence window (GRPH-322), not a pagination offset. The full
     transcript is history and is never truncated; what narrows is which turns a
     *judgement* may rest on. Default 0 is the whole thing.
+
+    `project_id` scopes the transcript to one project's PRD: a console stored id can be
+    held by two projects, and their turns must not read as one conversation (GRPH-2674).
     """
     stmt = select(GrillTurn).where(GrillTurn.prd_id == prd_id)
+    if project_id:
+        stmt = stmt.where(GrillTurn.project_id == project_id)
     if since:
         stmt = stmt.where(GrillTurn.seq >= since)
     return list(db.scalars(stmt.order_by(GrillTurn.seq)).all())
 
 
-def grill_window(db: Session, prd_id: str) -> int:
+def grill_window(db: Session, prd_id: str, *, project_id: str | None = None) -> int:
     """The seq the current interrogation starts at — 0 until a rebaseline moves it."""
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     return int(getattr(prd, "grill_from_seq", 0) or 0) if prd is not None else 0
 
 
-def grill_history(db: Session, prd_id: str, *, since: int = 0) -> list[dict]:
+def grill_history(db: Session, prd_id: str, *, since: int = 0,
+                  project_id: str | None = None) -> list[dict]:
     """The conversation in the `{role, text}` shape the prompts and `_transcript` use,
     so a caller can drop the client-supplied transcript entirely."""
-    return [{"role": t.role, "text": t.text} for t in grill_turns(db, prd_id, since=since)]
+    return [{"role": t.role, "text": t.text}
+            for t in grill_turns(db, prd_id, since=since, project_id=project_id)]
 
 
 def _already_stored(existing: list[GrillTurn], history: list[dict], window: int) -> int:
@@ -916,7 +960,7 @@ def _already_stored(existing: list[GrillTurn], history: list[dict], window: int)
 
 def record_grill_turns(
     db: Session, prd_id: str, history: list[dict],
-    *, via: str = "", actor: str = "",
+    *, via: str = "", actor: str = "", project_id: str | None = None,
 ) -> int:
     """Append whatever part of `history` isn't recorded yet. Returns how many landed.
 
@@ -928,10 +972,13 @@ def record_grill_turns(
     is appended. Rewriting history to match the most recent caller would let a client
     silently erase answers that approval is derived from, which is a worse failure than
     a transcript that lags a confused client.
+
+    `project_id` is the PRD's project: the turn rows are keyed by (project, prd), and a
+    shared console id leaves the before-insert fill unable to guess which (GRPH-2674).
     """
-    existing = grill_turns(db, prd_id)
+    existing = grill_turns(db, prd_id, project_id=project_id)
     total = len(existing)
-    stored = _already_stored(existing, history, grill_window(db, prd_id))
+    stored = _already_stored(existing, history, grill_window(db, prd_id, project_id=project_id))
     added = 0
     for offset, message in enumerate(history[stored:]):
         text = (message.get("text") or "").strip()
@@ -940,6 +987,7 @@ def record_grill_turns(
         role = "user" if message.get("role") == "user" else "agent"
         db.add(GrillTurn(
             prd_id=prd_id,
+            project_id=project_id,
             seq=total + offset,
             role=role,
             text=text,
@@ -955,6 +1003,7 @@ def record_grill_turns(
 
 def append_grill_turn(
     db: Session, prd_id: str, *, role: str, text: str, via: str = "", actor: str = "",
+    project_id: str | None = None,
 ) -> GrillTurn:
     """Append exactly ONE turn, server-authored. Returns the stored row.
 
@@ -971,7 +1020,8 @@ def append_grill_turn(
     """
     turn = GrillTurn(
         prd_id=prd_id,
-        seq=len(grill_turns(db, prd_id)),
+        project_id=project_id,
+        seq=len(grill_turns(db, prd_id, project_id=project_id)),
         role="user" if role == "user" else "agent",
         text=(text or "").strip(),
         via=via,
@@ -1007,27 +1057,33 @@ _BLOCKING = "unanswered"
 def set_dimension(
     db: Session, prd_id: str, dimension: str, outcome: str,
     *, note: str = "", turn_seq: int | None = None, graded_by: str = "",
+    project_id: str | None = None,
 ) -> GrillDimension:
     """Record one dimension's outcome. Idempotent per (prd, dimension) — a later round
-    revises the verdict rather than stacking a second one."""
+    revises the verdict rather than stacking a second one.
+
+    `project_id` scopes the verdict to one project's PRD when the stored id is shared
+    (GRPH-2674); the row is keyed by (project, prd) like the turns it cites."""
     if dimension not in DIMENSIONS:
         raise ValueError(f"unknown grill dimension: {dimension!r} (expected {sorted(DIMENSIONS)})")
     if outcome not in OUTCOMES:
         raise ValueError(f"unknown grill outcome: {outcome!r} (expected {list(OUTCOMES)})")
-    row = db.scalar(
-        select(GrillDimension).where(
-            GrillDimension.prd_id == prd_id, GrillDimension.dimension == dimension
-        )
+    stmt = select(GrillDimension).where(
+        GrillDimension.prd_id == prd_id, GrillDimension.dimension == dimension
     )
+    if project_id:
+        stmt = stmt.where(GrillDimension.project_id == project_id)
+    row = db.scalar(stmt)
     # Absence IS `unanswered`, so writing an unanswered verdict onto a dimension that had
     # no row is not progress — it is the same standing still, now with a row. Only a real
     # change of outcome moves the mark.
     before = row.outcome if row is not None else _BLOCKING
     if row is None:
-        row = GrillDimension(prd_id=prd_id, dimension=dimension, outcome=outcome)
+        row = GrillDimension(prd_id=prd_id, project_id=project_id,
+                             dimension=dimension, outcome=outcome)
         db.add(row)
     if before != outcome:
-        _mark_progress(db, prd_id)
+        _mark_progress(db, prd_id, project_id=project_id)
     row.outcome = outcome
     row.note = note
     row.turn_seq = turn_seq
@@ -1044,21 +1100,24 @@ def set_dimension(
 STALL_AFTER_ANSWERS = 3
 
 
-def _mark_progress(db: Session, prd_id: str) -> None:
+def _mark_progress(db: Session, prd_id: str, *, project_id: str | None = None) -> None:
     """Record that the grill just moved: nothing up to here counts as a stalled answer.
 
     Stored as the seq of the NEXT turn, so the default 0 means "counting from the start"
     rather than "moved at turn 0" — seq 0 is a real turn, and a mark that cannot tell
     those apart is one more absence reading as a result.
     """
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return
-    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    stmt = select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id)
+    if project_id:
+        stmt = stmt.where(GrillTurn.project_id == project_id)
+    last = db.scalar(stmt)
     prd.grill_progress_seq = 0 if last is None else last + 1
 
 
-def stall(db: Session, prd_id: str) -> dict:
+def stall(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:
     """Answers given since anything last moved, and whether that has become a pattern.
 
     The loop this names: the grill keeps asking, the author keeps answering, no dimension
@@ -1070,24 +1129,25 @@ def stall(db: Session, prd_id: str) -> dict:
     operator's (fix the grader), and a signal that quietly made either of them would be
     the escalation-to-approved this deliberately is not.
     """
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return {"answers_since_progress": 0, "stalled": False, "since_seq": 0}
     # A rebaseline moves the evidence window past old progress; answers are counted
     # inside the current interrogation only, exactly as `completion` grades it.
-    window = grill_window(db, prd_id)
+    window = grill_window(db, prd_id, project_id=project_id)
     since = max(prd.grill_progress_seq, window)
     # An answer that retires a question the latest round asked moved the grill, even when
     # no dimension changed (GRPH-2233): with every dimension resolved, nothing else can.
-    _open, last_retiring = _round_state(db, prd_id)
+    _open, last_retiring = _round_state(db, prd_id, project_id=project_id)
     if last_retiring is not None:
         since = max(since, last_retiring + 1)
-    answers = db.scalar(
-        select(func.count()).select_from(GrillTurn).where(
-            GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
-            GrillTurn.seq >= since,
-        )
-    ) or 0
+    turn_stmt = select(func.count()).select_from(GrillTurn).where(
+        GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
+        GrillTurn.seq >= since,
+    )
+    if project_id:
+        turn_stmt = turn_stmt.where(GrillTurn.project_id == project_id)
+    answers = db.scalar(turn_stmt) or 0
     stalled = answers >= STALL_AFTER_ANSWERS
     # Which dimension is going nowhere, and what it last asked (GRPH-2131). "stalled: true"
     # alone left the planner nothing to show the owner but a count; the questions are the
@@ -1095,10 +1155,11 @@ def stall(db: Session, prd_id: str) -> dict:
     dimension = None
     questions: list[str] = []
     if stalled:
-        done = completion(db, prd_id)
+        done = completion(db, prd_id, project_id=project_id)
         if done["outstanding"]:
             dimension = done["outstanding"][0]
-            questions = _last_questions(db, prd_id, window, done["dimensions"][dimension])
+            questions = _last_questions(db, prd_id, window, done["dimensions"][dimension],
+                                        project_id=project_id)
     return {
         "answers_since_progress": answers,
         "stalled": stalled,
@@ -1122,15 +1183,16 @@ def _questions_in(text: str | None) -> list[str]:
     return out
 
 
-def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3) -> list[str]:
+def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3,
+                    *, project_id: str | None = None) -> list[str]:
     """The last `n` questions this interrogation asked about a stalled dimension.
 
     The conversation's own questions (agent turns in the window) come first; a grill run
     through `grill_prd` records none, so the grader's note on the dimension — where it
     says what is still open — is next, and the dimension's standing question last.
     """
-    asked = [q for t in grill_turns(db, prd_id, since=window) if t.role == "agent"
-             for q in _questions_in(t.text)]
+    asked = [q for t in grill_turns(db, prd_id, since=window, project_id=project_id)
+             if t.role == "agent" for q in _questions_in(t.text)]
     if not asked:
         asked = _questions_in(dim.get("note"))
     if not asked:
@@ -1337,7 +1399,7 @@ def _is_acceptance_question(q: str) -> bool:
 
     Contained, not leading: a list item is stored whole (GRPH-2244), so a model's
     "**Acceptance:** What is …?" or a lead-in sentence before it still holds it."""
-    return ACCEPTANCE_QUESTION in q
+    return ACCEPTANCE_QUESTION in q or DRAIN_COST_QUESTION in q
 
 
 # The unit a stored round's questions are counted in. A round recorded before GRPH-2233
@@ -1347,16 +1409,17 @@ def _is_acceptance_question(q: str) -> bool:
 _ROUND_SHAPE = "question"
 
 
-def _dimensions_resolved(db: Session, prd_id: str) -> bool:
+def _dimensions_resolved(db: Session, prd_id: str, *, project_id: str | None = None) -> bool:
     """Every grill dimension graded something other than unanswered."""
-    outcomes = {
-        d.dimension: d.outcome
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
-    }
+    stmt = select(GrillDimension).where(GrillDimension.prd_id == prd_id)
+    if project_id:
+        stmt = stmt.where(GrillDimension.project_id == project_id)
+    outcomes = {d.dimension: d.outcome for d in db.scalars(stmt).all()}
     return all(outcomes.get(name, _BLOCKING) != _BLOCKING for name in DIMENSIONS)
 
 
-def _repaired_round(db: Session, prd_id: str, round_: dict | None) -> dict:
+def _repaired_round(db: Session, prd_id: str, round_: dict | None,
+                    *, project_id: str | None = None) -> dict:
     """The stored round in the current shape, repairing a pre-GRPH-2233 one (GRPH-2235).
 
     A round in the current shape is returned as stored. A legacy round's sentences cannot
@@ -1378,12 +1441,13 @@ def _repaired_round(db: Session, prd_id: str, round_: dict | None) -> dict:
         return round_
     sentences = [q for q in (round_.get("questions") or [])
                  if q and not _is_acceptance_question(q)]
-    if not sentences or _dimensions_resolved(db, prd_id):
+    if not sentences or _dimensions_resolved(db, prd_id, project_id=project_id):
         return {}
     return {**round_, "shape": _ROUND_SHAPE, "questions": [" ".join(sentences)]}
 
 
-def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
+def _round_state(db: Session, prd_id: str, *,
+                 project_id: str | None = None) -> tuple[list[str], int | None]:
     """The latest round's unanswered questions, and the seq of the last answer that
     retired one (None when no answer has).
 
@@ -1392,18 +1456,20 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     none (GRPH-2237). Answers arriving in a different order from the questions retire the
     questions they answer, not the longest-open ones.
     """
-    prd = db.get(Prd, prd_id)
-    round_ = _repaired_round(db, prd_id, getattr(prd, "grill_round", None) if prd else None)
+    prd = _prd_row(db, prd_id, project_id)
+    round_ = _repaired_round(
+        db, prd_id, getattr(prd, "grill_round", None) if prd else None,
+        project_id=project_id)
     questions = [q for q in (round_.get("questions") or [])
                  if q and not _is_acceptance_question(q)]
     if not questions:
         return [], None
     since = int(round_.get("from_seq") or 0)
-    if since < grill_window(db, prd_id):
+    if since < grill_window(db, prd_id, project_id=project_id):
         return [], None
     open_ = list(questions)
     last_retiring = None
-    for t in grill_turns(db, prd_id, since=since):
+    for t in grill_turns(db, prd_id, since=since, project_id=project_id):
         if t.role != "user" or not (t.text or "").strip():
             continue
         if open_:
@@ -1424,7 +1490,8 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     return open_, last_retiring
 
 
-def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
+def remember_grill_round(db: Session, prd_id: str, text: str, *,
+                         project_id: str | None = None) -> list[str]:
     """Record the questions a `grill_prd` round just asked. Returns them.
 
     Not a turn: `turns_recorded` stays the transcript (GRPH-513). Questions the previous
@@ -1432,16 +1499,17 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
     later round that forgets to ask again — or says stop — does not answer them. A new
     question the carried list already holds is not added twice.
     """
-    prd = db.get(Prd, prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return []
+    pid = prd.project_id
     # A finished grill opens no new round (GRPH-2357): every dimension resolved, no round
     # question open, answers recorded. Storing the grader's further questions would hold
     # `complete` false again, and each `grill_prd` would add three more.
     # The finished round is left as it is: its retiring answers still count for `stall`.
-    if completion(db, prd_id)["complete"]:
+    if completion(db, prd_id, project_id=pid)["complete"]:
         return []
-    carried, last_retiring = _round_state(db, prd_id)
+    carried, last_retiring = _round_state(db, prd_id, project_id=pid)
     # The round being replaced took its retiring answers with it; the progress they made
     # is kept on the PRD so `stall` does not re-count them (GRPH-2233).
     if last_retiring is not None:
@@ -1451,7 +1519,8 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
         if _is_acceptance_question(q) or any(_same_question(q, c) for c in questions):
             continue
         questions.append(q)
-    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    last = db.scalar(select(func.max(GrillTurn.seq)).where(
+        GrillTurn.prd_id == prd_id, GrillTurn.project_id == pid))
     prd.grill_round = (
         {"from_seq": 0 if last is None else last + 1, "questions": questions,
          "shape": _ROUND_SHAPE}
@@ -1461,16 +1530,18 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
     return questions
 
 
-def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
+def unanswered_round_questions(db: Session, prd_id: str, *,
+                               project_id: str | None = None) -> list[str]:
     """The latest `grill_prd` round's questions no answer has reached yet, in order.
 
     A round asked before the current evidence window (a rebaseline moved it) holds
     nothing: that interrogation is over.
     """
-    return _round_state(db, prd_id)[0]
+    return _round_state(db, prd_id, project_id=project_id)[0]
 
 
-def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
+def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "",
+               project_id: str | None = None) -> dict:
     """Is this PRD's grill finished, and if not, what is outstanding?
 
     Two rules, both deliberate:
@@ -1487,10 +1558,10 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     response: an author answered three times against a chat model whose name did not exist
     on the host, was told `outstanding` each time, and nothing moved for an hour.
     """
-    rows = {
-        d.dimension: d
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
-    }
+    dim_stmt = select(GrillDimension).where(GrillDimension.prd_id == prd_id)
+    if project_id:
+        dim_stmt = dim_stmt.where(GrillDimension.project_id == project_id)
+    rows = {d.dimension: d for d in db.scalars(dim_stmt).all()}
     dimensions = {
         name: {
             "outcome": rows[name].outcome if name in rows else _BLOCKING,
@@ -1505,19 +1576,26 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     # Windowed (GRPH-322). The floor asks "has this interrogation been answered at all",
     # so a rebaseline with nothing new must read as zero — counting the previous grill's
     # answers is what let a rebaseline complete on history.
-    answered = db.scalar(
-        select(func.count()).select_from(GrillTurn).where(
-            GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
-            GrillTurn.seq >= grill_window(db, prd_id),
-        )
-    ) or 0
-    open_questions = unanswered_round_questions(db, prd_id)
-    acceptance = acceptance_outstanding(db, db.get(Prd, prd_id))
+    turn_stmt = select(func.count()).select_from(GrillTurn).where(
+        GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
+        GrillTurn.seq >= grill_window(db, prd_id, project_id=project_id),
+    )
+    if project_id:
+        turn_stmt = turn_stmt.where(GrillTurn.project_id == project_id)
+    answered = db.scalar(turn_stmt) or 0
+    open_questions = unanswered_round_questions(db, prd_id, project_id=project_id)
+    prd = _prd_row(db, prd_id, project_id)
+    acceptance = acceptance_outstanding(db, prd)
     if acceptance:
         # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
         # with an acceptance list does. A round's copy of it is never a round question
         # (`_round_state` drops it), so it is not listed twice and does not outlive the fix.
         open_questions = open_questions + [acceptance]
+    drain_cost = missing_drain_cost(prd.body if prd is not None else "")
+    if drain_cost:
+        # Structural the same way (GRPH-2616): only the section stating its per-run scope
+        # and call cost retires it, not an answer in the transcript.
+        open_questions = open_questions + [drain_cost]
     complete = bool(answered) and not outstanding and not open_questions
     # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
     # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
@@ -1611,6 +1689,65 @@ def acceptance_outstanding(db: Session, prd: Prd | None) -> str:
     if prd is None or baseline_of(db, prd.id) is not None:
         return ""
     return missing_acceptance(prd.body)
+
+
+# ---- per-cycle drain cost (GRPH-2616) ---------------------------------------------------
+# Found on GRPH-P130: "Cross-project waits" said what a wait does but never which items a
+# drain checks or what that costs. The grill asked about contracts, failure modes and scope
+# edges, never cost, and nobody noticed that `--line` and `--drain` runs have no single
+# PRD — so the builder walked every open item in the project on every cycle (GRPH-2614).
+# Every acceptance clause was met and the line drains died. A section that adds work the
+# fleet does on every drain cycle holds the grill until it states, for each run mode, which
+# items it reads and how many calls that costs. Like the acceptance list, it is the body
+# that answers it: a reply in the transcript is not where the builder will look.
+
+#: The one question. Fixed text, so a round that asked it is recognised as having asked it.
+DRAIN_COST_QUESTION = (
+    "Which items does this per-cycle drain work read on a `--prd`, a `--line` and a "
+    "`--drain` run, and how many calls does each cost per cycle?"
+)
+#: What marks a section as adding work done on every drain cycle: the drain loop's own
+#: files, or prose naming a pass the fleet repeats.
+_DRAIN_CYCLE = re.compile(
+    r"gbfleet/until\w*\.py|\buntil\w*\.py\b|\bsupervisor\.py\b|\bdrain[- ]loop\b"
+    r"|\b(?:each|every|per)[- ](?:drain[- ])?(?:pass|cycle)\b",
+    re.IGNORECASE,
+)
+_RUN_MODES = ("--prd", "--line", "--drain")
+_CALL_COST = re.compile(r"\b(?:calls?|quer(?:y|ies)|requests?|round[- ]trips?)\b", re.IGNORECASE)
+
+
+def per_cycle_sections(body: str) -> list[str]:
+    """Implementable sections that add work the fleet does on every drain cycle."""
+    return [
+        title for title, text in section_bodies(body or "").items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and is_implementable_section(title, text) and not section_is_empty(text)
+        and _DRAIN_CYCLE.search(f"{title}\n{text}")
+    ]
+
+
+def _states_drain_cost(text: str) -> bool:
+    """The section names every run mode and what a cycle costs in calls."""
+    lowered = (text or "").lower()
+    return all(mode in lowered for mode in _RUN_MODES) and bool(_CALL_COST.search(text or ""))
+
+
+def missing_drain_cost(body: str) -> str:
+    """The outstanding drain-cost question for this body, or "" when nothing is missing.
+
+    Missing means a section adds per-cycle drain work (`per_cycle_sections`) and does not
+    itself say, for `--prd`, `--line` and `--drain` runs, which items it reads and what
+    that costs in calls. A body with no per-cycle drain work is never asked.
+    """
+    body = body or ""
+    texts = section_bodies(body)
+    unstated = [t for t in per_cycle_sections(body) if not _states_drain_cost(texts.get(t, ""))]
+    if not unstated:
+        return ""
+    named = ", ".join(f"**{t.replace('?', '')}**" for t in unstated)
+    return (f"{DRAIN_COST_QUESTION} State it in {named}: a `--line` or `--drain` run has no "
+            "single PRD, so say what bounds the items read there.")
 
 
 # ---- concluding the grill (AL-298 / PRD-15 D2) ---------------------------------------
@@ -1960,7 +2097,9 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # Only this interrogation's turns are admissible evidence (GRPH-322). The transcript
     # before the window is still history and still readable; it just cannot grade a spec
     # it was never shown.
-    history = grill_history(db, prd.id, since=grill_window(db, prd.id))
+    history = grill_history(
+        db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+        project_id=prd.project_id)
     answers = sum(1 for t in history if t["role"] == "user")
     decided = _decider_grill_verdicts(db, prd, _numbered_answers(history)) \
         if _numbered_answers(history) else None
@@ -1994,21 +2133,24 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             # dimensions and, without this, nothing to say a grader ever failed against
             # them. That silence is the loop: answer, no movement, answer again.
             _set_ungraded(db, prd, reason)
-            return completion(db, prd.id, graded=False, ungraded_reason=reason)
+            return completion(db, prd.id, graded=False, ungraded_reason=reason,
+                              project_id=prd.project_id)
         graded, grader = _stub_classification(answers), "stub"
     else:
         graded, grader = verdicts, (decided[1] if decided else _grader_id(db, prd))
     # A round that graded clears the flag: the outcomes below are this answer's.
     _set_ungraded(db, prd, "")
 
-    stored_rows = db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
+    stored_rows = db.scalars(select(GrillDimension).where(
+        GrillDimension.prd_id == prd.id, GrillDimension.project_id == prd.project_id)).all()
     existing = {d.dimension: d.outcome for d in stored_rows}
     # The answers a citation indexes into, as TURNS — so `answered_by` can be resolved to
     # a real `GrillTurn.seq` rather than left as prose in a note (GRPH-323). Filtered the
     # same way `_numbered_answers` filters the prompt's list; if the two ever disagree the
     # mapping below refuses rather than pointing at the wrong turn.
     answer_turns = [
-        t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
+        t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+                               project_id=prd.project_id)
         if t.role == "user" and (t.text or "").strip()
     ]
     # A grader that called a dimension settled but left out the answer number made a
@@ -2034,11 +2176,11 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             note = f"{note} — from answer {cited}"
         set_dimension(db, prd.id, name, verdict["outcome"],
                       note=note, turn_seq=_cited_turn_seq(answer_turns, cited),
-                      graded_by=grader)
+                      graded_by=grader, project_id=prd.project_id)
     # Approval is a consequence of the grill, so it lands here rather than waiting for
     # someone to notice the standard is met (AL-300).
     sync_status(db, prd)
-    return completion(db, prd.id)
+    return completion(db, prd.id, project_id=prd.project_id)
 
 
 # ---- a deferral is something the author said (GRPH-2181) ------------------------------
@@ -3298,7 +3440,7 @@ def close_prd(
         recorded.append({"section": section, "disposition": "promoted",
                          "target": target, "reason": str(d.get("reason") or "").strip()})
 
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     prd.close_record = {
         "closed_at": utcnow().isoformat(),
         "closed_by": closed_by,
@@ -3520,7 +3662,7 @@ def close_readiness(db: Session, prd: Prd, *, judge_reachable: bool = True) -> d
     other way.
     """
     status = judge_status(db, prd.project_id, reachable=judge_reachable)
-    governed = baseline_of(db, prd.id) is not None
+    governed = baseline_of(db, prd.id, project_id=prd.project_id) is not None
     if not governed:
         return {"can_close": False, "mode": None, "judge": status,
                 "blocked_on": "no baseline — there is no agreed intent to close against"}
@@ -3565,9 +3707,35 @@ def intent_hold(db: Session, item: Item) -> dict | None:
     None once the item is `done`: the hold is about work in flight. The completion path
     stamps the mismatch onto the item's evidence instead, so the record outlives it.
     """
-    if item is None or item.status == "done" or not item.prd_id:
+    if item is None or item.status == "done":
         return None
-    if not item.baseline_at_claim:
+    from app.services import project_links as project_links_svc
+
+    # A contract hold stands on an item with no PRD. Returning here used to drop
+    # it, so a filed item and a home item both read as if the contract had not moved.
+    contracts = project_links_svc.contract_holds(db, item)
+    prd_hold = _prd_intent_hold(db, item)
+    if prd_hold is None and not contracts:
+        return None
+    if prd_hold is None:
+        first = contracts[0]
+        return {
+            "started_against": first["started_against"],
+            "baseline_version": first["version"],
+            "reason_type": "contract",
+            "reason": first["reason"],
+            "sections_changed": [],
+            "section_affected": False,
+            "contracts": contracts,
+        }
+    if contracts:
+        return {**prd_hold, "contracts": contracts}
+    return prd_hold
+
+
+def _prd_intent_hold(db: Session, item: Item) -> dict | None:
+    """The PRD half of `intent_hold`. None when this item has no moved baseline."""
+    if not item.prd_id or not item.baseline_at_claim:
         # Work that started before this was recorded. Saying nothing is the honest answer;
         # assuming it targeted the current baseline would invent the very fact in doubt.
         return None
@@ -3832,14 +4000,17 @@ def scope_drift(db: Session, prd: Prd) -> dict:
     }
 
 
-def baseline_of(db: Session, prd_id: str) -> PrdVersion | None:
+def baseline_of(db: Session, prd_id: str, *, project_id: str | None = None) -> PrdVersion | None:
     """The agreed spec for this PRD, or None if it has never been approved. The latest
-    baseline wins — a re-approval supersedes, and the earlier ones stay as history."""
-    return db.scalars(
-        select(PrdVersion)
-        .where(PrdVersion.prd_id == prd_id, PrdVersion.is_baseline.is_(True))
-        .order_by(PrdVersion.created_at.desc(), PrdVersion.id.desc())
-    ).first()
+    baseline wins — a re-approval supersedes, and the earlier ones stay as history.
+
+    `project_id` keeps a shared console id on the PRD the caller resolved (GRPH-2674).
+    """
+    stmt = (select(PrdVersion)
+            .where(PrdVersion.prd_id == prd_id, PrdVersion.is_baseline.is_(True)))
+    if project_id:
+        stmt = stmt.where(PrdVersion.project_id == project_id)
+    return db.scalars(stmt.order_by(PrdVersion.created_at.desc(), PrdVersion.id.desc())).first()
 
 
 def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
@@ -3853,7 +4024,7 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
     rather than stacking duplicates, so a status recomputation can never quietly mint a
     second "original intent".
     """
-    existing = baseline_of(db, prd.id)
+    existing = baseline_of(db, prd.id, project_id=prd.project_id)
     pending = prd.pending_rebaseline or {}
     # An unchanged body re-approving is a no-op — EXCEPT when a rebaseline was requested,
     # where the point may be that the intent was reaffirmed after being questioned. Even
@@ -3864,10 +4035,11 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
             db.commit()
         return existing
 
-    done = completion(db, prd.id)
+    done = completion(db, prd.id, project_id=prd.project_id)
     prd.version = _promote(prd.version)
     row = PrdVersion(
         prd_id=prd.id,
+        project_id=prd.project_id,
         version=prd.version,
         date="just now",
         note=("Rebaseline — new intent, superseding the previous baseline."
@@ -4011,7 +4183,7 @@ def request_rebaseline(
         raise ValueError("a rebaseline needs a stated reason in the requester's own words")
     if prd.status == "closed" or prd.close_record is not None:
         raise PrdClosed("a closed PRD can never be rebaselined; open a successor PRD instead")
-    if baseline_of(db, prd.id) is None:
+    if baseline_of(db, prd.id, project_id=prd.project_id) is None:
         raise ValueError("this PRD has no baseline to supersede; it has never been approved")
     # A rebaseline re-opens a frozen PRD's grill, so a synced PRD takes the console's
     # grill hold first; `GrillHeld` names the box that has it and nothing is changed
@@ -4023,7 +4195,8 @@ def request_rebaseline(
         "reason": reason.strip(),
         "requested_by": requested_by,
     }
-    for row in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all():
+    for row in db.scalars(select(GrillDimension).where(
+            GrillDimension.prd_id == prd.id, GrillDimension.project_id == prd.project_id)).all():
         db.delete(row)
     # Open a fresh evidence window (GRPH-322). Clearing the verdicts alone was not enough:
     # classification re-read the whole transcript and re-resolved every dimension from the
@@ -4031,7 +4204,8 @@ def request_rebaseline(
     # The transcript is untouched — it stays as history — but nothing before this point may
     # grade the spec that replaces it.
     prd.grill_from_seq = db.scalar(
-        select(func.count()).select_from(GrillTurn).where(GrillTurn.prd_id == prd.id)
+        select(func.count()).select_from(GrillTurn).where(
+            GrillTurn.prd_id == prd.id, GrillTurn.project_id == prd.project_id)
     ) or 0
     prd.status = "review"
     db.commit()
@@ -4073,7 +4247,7 @@ def sync_status(db: Session, prd: Prd) -> Prd:
     # would silently reopen it the moment a linked item changed (GRPH-244).
     if prd.status in ("approved", "closed"):
         return prd
-    done = completion(db, prd.id)
+    done = completion(db, prd.id, project_id=prd.project_id)
     target = "approved" if done["complete"] else ("review" if done["answers"] else "draft")
     # A PRD that has ever been approved can never read as `draft` again. Once the evidence
     # window moved (GRPH-322) a freshly requested rebaseline has zero answers *in this
@@ -4081,7 +4255,7 @@ def sync_status(db: Session, prd: Prd) -> Prd:
     # governing baseline sitting right there, and calling it a draft would tell a reader
     # this spec was never agreed. `review` is the honest floor: agreed once, being
     # re-interrogated now.
-    if target == "draft" and baseline_of(db, prd.id) is not None:
+    if target == "draft" and baseline_of(db, prd.id, project_id=prd.project_id) is not None:
         target = "review"
     # A rebaseline that expands scope cannot earn approval, however well it was grilled
     # (GRPH-318). Checked BEFORE the status moves, so the PRD is never left approved with
@@ -4181,7 +4355,7 @@ def answer_in_body(answer: str | None, body_words: str) -> bool:
     return all(f" {p} " in body_words for p in (parts or [whole]))
 
 
-def grill_absorption(db: Session, prd_id: str) -> dict:
+def grill_absorption(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:
     """Has the BODY been edited since the grill last said something?
 
     GRPH-424 closed *repo copy vs ledger*. This is the same absence one level in — *ledger
@@ -4203,11 +4377,12 @@ def grill_absorption(db: Session, prd_id: str) -> dict:
     absorb, and reporting it as stale would make the signal meaningless on the majority of
     rows.
     """
-    prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
+    prd = _prd_row(db, prd_id, project_id)
     if prd is None:
         return {}
-    window = grill_window(db, prd.id)
-    answers = [t for t in grill_turns(db, prd.id) if t.role == "user" and t.seq >= window]
+    window = grill_window(db, prd.id, project_id=prd.project_id)
+    answers = [t for t in grill_turns(db, prd.id, project_id=prd.project_id)
+               if t.role == "user" and t.seq >= window]
     # `body_updated_at` is nullable for rows that predate 0082. Falling back to `updated_at`
     # keeps those optimistic rather than flagging the whole backlog on the day this ships.
     edited = prd.body_updated_at or prd.updated_at
@@ -4900,6 +5075,150 @@ def _rebaselined_clauses(prd: Prd, bodies: dict[str, str], sections: list[str],
                 missing.append(c)
         if missing:
             out[s] = missing
+    return out
+
+
+def _section_acceptance(body: str, sections: list[str], bodies: dict[str, str]
+                        ) -> dict[str, list[str]]:
+    """Acceptance each of `sections` states in `body`, de-duplicated, in body order.
+
+    The same two sources `_rebaselined_clauses` reads: the `## Acceptance` list routed
+    onto the heading, and an `Acceptance:` list the section carries itself.
+    """
+    if not sections:
+        return {}
+    owners = [t for t in bodies if _section_key(t) not in _ACCEPTANCE_SECTION_KEYS]
+    combined, *_rest = claim_subheading_clauses(body, sections, bodies, owners)
+    from app.services.fleet import parse_acceptance
+
+    out: dict[str, list[str]] = {}
+    for s in sections:
+        seen: set[str] = set()
+        clauses: list[str] = []
+        for c in [*combined.get(s, []), *parse_acceptance(bodies.get(s, ""))[0]]:
+            n = _norm_clause(c)
+            if n and n not in seen:
+                seen.add(n)
+                clauses.append(c)
+        out[s] = clauses
+    return out
+
+
+def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list[dict]:
+    """Clauses a rebaseline added under a section an in-flight item still holds (GRPH-2573).
+
+    An open item covers its section, so decompose proposes nothing for it (GRPH-2036)
+    and the description keeps the acceptance the item was filed with. A rebaseline that
+    adds a clause then returns empty `proposals`, `unassigned_clauses`,
+    `unfiled_section_clauses` and `superseded`. The new clause is on no item, and that
+    empty result reads as "nothing to file": a planner leaves it unbuilt, and the drain
+    rebuilds the held item against the old text.
+
+    Reported when at least one open item on the section is on an intent hold —
+    started against an older baseline — and none was stamped against the governing
+    baseline. A clause that older baseline already stated belongs to the held item,
+    even when the description does not repeat it. A clause some standing item's
+    description carries is on an item. Anything else is unfiled. `items` names the
+    hold whose own section changed, so the planner can supersede or extend that
+    item; when the hold is on the baseline but the section itself did not move, it
+    names the held items anyway, because a clause with no item to extend is the same
+    hole.
+
+    An item stamped against the current baseline still covers the section: it
+    started on this text and can be re-read (GRPH-2036). An item with no stamp does
+    not. Nothing recorded which baseline it targets, and reading that silence as
+    coverage hid every clause a rebaseline added (GRPH-2605): the build item was
+    `blocked` on the older baseline, and a decision item on the same section had
+    never been claimed, so the dry run came back empty. Done items are GRPH-2036's
+    follow-up proposal, not this list. A start baseline this process cannot read
+    covers the section — which clauses were added is then unknowable, and reporting
+    every current clause would invent unfiled work.
+    """
+    rows = list(db.scalars(select(Item).where(Item.prd_id == prd.id)).all())
+    _fixes, rows = _split_blocking_fixes(db, rows)
+    by_section: dict[str, list] = {}
+    for it in rows:
+        if it.prd_section and not _is_resolved(it):
+            by_section.setdefault(it.prd_section, []).append(it)
+
+    held: dict[str, list[tuple]] = {}
+    for section, its in by_section.items():
+        if section not in bodies:
+            continue
+        open_items = [it for it in its if it.status != "done"]
+        if not open_items:
+            continue
+        holds: list[tuple] = []
+        # A stamp with no hold means this item started on the governing baseline.
+        # No stamp means nothing was recorded: a decision item filed and never
+        # claimed (GRPH-2605). Only the first of those covers the section.
+        covers_current = False
+        for it in open_items:
+            hold = intent_hold(db, it)
+            if hold is not None and it.baseline_at_claim:
+                holds.append((it, hold))
+                continue
+            if it.baseline_at_claim:
+                covers_current = True
+                break
+        if covers_current or not holds:
+            continue
+        held[section] = holds
+    if not held:
+        return []
+
+    chain = {v.version: v for v in baseline_chain(db, prd.id)}
+    order = {s: i for i, s in enumerate(bodies)}
+    current = _section_acceptance(prd.body or "", list(held), bodies)
+    # Per baseline body, so two items that started together share one read.
+    started_cache: dict[tuple[str, str], set[str] | None] = {}
+
+    def started_norms(version: str, section: str) -> set[str] | None:
+        key = (version, section)
+        if key in started_cache:
+            return started_cache[key]
+        prior = chain.get(version)
+        if prior is None:
+            started_cache[key] = None
+            return None
+        old_bodies = section_bodies(prior.body or "")
+        norms = {
+            _norm_clause(c)
+            for c in _section_acceptance(prior.body or "", [section], old_bodies).get(section, [])
+            if _norm_clause(c)
+        }
+        started_cache[key] = norms
+        return norms
+
+    out: list[dict] = []
+    for section in sorted(held, key=lambda s: order.get(s, 10**9)):
+        holds = held[section]
+        # Union: a clause any held item was already filed against is that item's.
+        started: set[str] = set()
+        named: list[str] = []
+        affected: list[str] = []
+        unreadable = False
+        for it, hold in holds:
+            norms = started_norms(it.baseline_at_claim or "", section)
+            if norms is None:
+                unreadable = True
+                break
+            started |= norms
+            named.append(it.key)
+            if hold.get("section_affected"):
+                affected.append(it.key)
+        if unreadable:
+            continue
+        blob = _norm_clause("\n".join(
+            (it.description or "") for it in by_section.get(section, [])))
+        items = sorted(affected or named)
+        seen: set[str] = set()
+        for c in current.get(section, []):
+            n = _norm_clause(c)
+            if not n or n in seen or n in started or n in blob:
+                continue
+            seen.add(n)
+            out.append({"clause": c, "sections": [section], "items": items})
     return out
 
 
@@ -6669,6 +6988,28 @@ def _names_home_of(text: str, path: str, word: str) -> bool:
     return any(_word_in(s, text) for s in segments - _GENERIC_DIRS - {word})
 
 
+def _word_tied_to_home(text: str, path: str, word: str) -> bool:
+    """Whether `text` names `path`'s home directory beside the backticked `word` (GRPH-2671).
+
+    "The services `heartbeat`" ties the word to the file that defines it. A home named
+    elsewhere in the section — "The `gbfleet` entry" beside "the `graphban` entry" — names
+    another thing, and a plain word stays English before it is a name (GRPH-2028).
+    """
+    homes = {s.lower() for s in _dir_of(path).split("/") if s} - _GENERIC_DIRS - {word}
+    for home in homes:
+        forms = [home]
+        if home.endswith("s") and len(home) > 3:
+            forms.append(home[:-1])
+        elif len(home) >= 4:
+            forms.append(home + "s")
+        said = "|".join(re.escape(f) for f in forms)
+        if re.search(rf"\b(?:{said})\s+`{re.escape(word)}`", text, re.IGNORECASE) \
+                or re.search(rf"`{re.escape(word)}`\s+(?:(?:in|of|from|inside|under|within)\s+)?"
+                             rf"(?:the\s+|a\s+|an\s+)?(?:{said})\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def _module_file(stems: dict[str, list[str]], module: str) -> str:
     """The file a `module.name` reference means: `<services>/<module>.py` first (GRPH-1980).
 
@@ -6905,7 +7246,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
     before it is a name: it places only a symbol, or a single file of that name whose
     directory or package the section also names (GRPH-2028), never a
     file reached through a test or consumer that happens to use the word, and never one
-    of two same-named files in different trees (`heartbeat`).
+    of two same-named files in different trees (`heartbeat`). A name the producer's
+    `owns` edges list places the file itself, never a `file::name` end, and a plain word
+    among them places only when the section names its home beside the word (GRPH-2671).
     """
     symbols: dict[str, list[str]] = {}
     members: dict[str, list[str]] = {}
@@ -6955,14 +7298,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
         A plain word is English before it is a name (GRPH-2028): "an item whose `status`
         is review" asks for no change to any of the files that define a `status`, and "the
         agent's `heartbeat`" none to the one file that defines `heartbeat`. It places a
-        file only when one source file defines it and the section also names that file's
-        home. `resolve_project` is not a word, so its definer is where the work goes.
+        file only when one source file defines it and the section names that file's home
+        BESIDE the word (GRPH-2671): "The services `heartbeat`" ties it, while a home named
+        elsewhere — "The `gbfleet` entry" beside "the `graphban` entry" — names another
+        thing. `resolve_project` is not a word, so its definer is where the work goes.
         """
         files = defined.get(low, [])
         if not plain:
             return files
         source = [p for p in files if not _definition_rank(p)]
-        if len(source) == 1 and _names_home_of(text, source[0], low):
+        if len(source) == 1 and _word_tied_to_home(text, source[0], low):
             return source
         return []
 
@@ -7096,10 +7441,16 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if tier == 1 and "." in token and _passing_mention(text, token):
                 # GRPH-2105: a file name in a noun phrase says which thing, not a change.
                 continue
-            why = {
-                0: f"the section names `{token}`, a symbol this file defines",
-                1: f"the section names `{token}`, which is this file",
-            }[tier]
+            if tier == 0 and best(hits) not in symbols.get(low, []):
+                # GRPH-2671. The producer's `owns` edges list every public name, not a
+                # symbol an agent described: the placement is the FILE, and its evidence
+                # must not read as the symbol-node tier that proposes `file::name`.
+                why = f"the section names `{token}`, a name in this file's symbol list"
+            else:
+                why = {
+                    0: f"the section names `{token}`, a symbol this file defines",
+                    1: f"the section names `{token}`, which is this file",
+                }[tier]
             out.append((tier, best(hits), why, False))
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
@@ -7270,7 +7621,7 @@ _VIEW_PHRASE = re.compile(
 _UI_HOMES = ("features", "pages", "views", "screens")
 
 
-def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
+def _view_homes(nodes, text: str, gone=frozenset()) -> list[tuple[str, str, bool]]:
     """`(path, evidence, create)` for the UI a section that describes a view needs (GRPH-1980).
 
     P104's S5 opens "An org-level view lists every pending link request and every open
@@ -7280,6 +7631,12 @@ def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
     under `features/` (or `pages/`, `views/`, `screens/`). A feature directory named by the
     view's own qualifier (`org` for "org-level") is that view's home; otherwise the view is
     a create under the screens' directory.
+
+    GRPH-2700. A view the graph already holds a file for is that file, never a fabricated
+    sibling: "The project page shows …" is `projecthome/ProjectHome.tsx`, not a new
+    `project/ProjectView.tsx`. And a create is never proposed at a path the repository no
+    longer has (`gone`) — that would re-propose the deleted file (GRPH-2012); the section
+    then reports no touchpoint rather than a path nobody can edit.
     """
     clean = _FENCED_BLOCK.sub(" ", text or "")
     match = _VIEW_PHRASE.search(clean)
@@ -7315,10 +7672,79 @@ def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
     if held and held[1] == "module":
         # GRPH-2247: a `<feature>/` directory beside an existing `<feature>` file clashes.
         return [(held[0], f"{why}; `{held[0]}` is that view's module", False)]
+    # GRPH-2700. An existing view file whose name carries the view's words is that view;
+    # fabricating a create beside it is the path origin/main does not have.
+    existing = _existing_view_file(nodes, home, words)
+    if existing:
+        return [(existing, f"{why}; `{existing}` is the existing view the section describes",
+                 False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
+    if path in gone:
+        # GRPH-2700. The view's file is one the repository no longer has; a create would
+        # re-propose the deleted path (GRPH-2012). Propose nothing instead.
+        return []
     return [(path, f"create: {why}; a new screen under `{home}/`, which holds the web "
                    "screens", True)]
+
+
+def _existing_view_file(nodes, home: str, words: list[str]) -> str:
+    """The live web view file under `home` whose name carries the view's words (GRPH-2700).
+
+    "The project page shows …" is the page the graph already holds
+    (`projecthome/ProjectHome.tsx`), not a new `project/ProjectView.tsx`. The screen itself
+    (a `…View`/`…Page`/`…Home` file) wins over a sub-component sharing the name.
+    """
+    want = {_name_word(w) for w in words if w}
+    if not want:
+        return ""
+    best = ""
+    best_rank: tuple | None = None
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or not path.startswith(f"{home}/") or not _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path) or "::" in (getattr(n, "path", "") or "")):
+            continue
+        pw = {_name_word(w) for w in _view_path_words(path)}
+        if not want <= pw:
+            continue
+        screen = bool(re.search(r"(?:View|Page|Home|Screen|Dashboard)$", _node_stem(path)))
+        rank = (not screen, len(path), path)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, path
+    return best
+
+
+#: "Settings → Machines": a named settings destination and the screen it opens (GRPH-2700).
+_SETTINGS_DEST = re.compile(r"\bSettings\s*(?:→|->|>|/)\s*([A-Z][A-Za-z0-9_-]*)")
+
+
+def _settings_destination_files(nodes, text: str) -> list[tuple[str, str]]:
+    """`(path, evidence)` for the API files a named settings destination refers to (GRPH-2700).
+
+    P127's "Each report (Settings → Machines) carries the repository path and remote" names
+    the Machines screen and the API report behind it. The graph's router and service named
+    for the destination are that report; the view phrase alone never placed them.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in _SETTINGS_DEST.finditer(clean):
+        word = match.group(1).lower()
+        stems = {_name_word(word), word}
+        for n in nodes:
+            path = _node_file(n)
+            if (not path or path in seen or _is_web_touchpoint(path)
+                    or _TESTISH_PATH.search(path) or _MIGRATION_PATH.search(path)):
+                continue
+            if _node_stem(path).lower() not in stems:
+                continue
+            if _dir_of(path).rsplit("/", 1)[-1] not in {"routers", "routes", "services"}:
+                continue
+            seen.add(path)
+            out.append((path, f"the section names Settings → {match.group(1)}; this file is "
+                              "that destination's API report"))
+    return out
 
 
 #: "**The oversight view.**": the bold label a view's sentence sits under names the view.
@@ -7340,6 +7766,79 @@ def _view_name_words(text: str, match: re.Match) -> list[str]:
         if words:
             return words
     return []
+
+
+#: "the hosts view (GRPH-2600)": a surface the section points at an existing item for.
+_SURFACE_CITE = re.compile(
+    r"\b((?:[A-Za-z][\w-]*\s+){0,3}?)(view|page|screen|dashboard|panel)\s*"
+    r"\(\s*([A-Za-z][A-Za-z0-9]{1,3}-[A-Za-z]?\d+)\s*\)",
+    re.IGNORECASE)
+_SURFACE_WORD_STOP = _VIEW_NAME_STOP | {"the", "a", "an", "its", "their"}
+
+
+def _surface_words(qualifier: str) -> list[str]:
+    """The words that name a cited surface, without the determiner or the UI noun."""
+    return [w for w in re.split(r"[^a-z0-9]+", (qualifier or "").lower())
+            if w and w not in _SURFACE_WORD_STOP]
+
+
+def _view_path_words(path: str) -> set[str]:
+    """Words of a view path: `web/src/features/hosts/HostsView.tsx` → {hosts}."""
+    words: set[str] = set()
+    skip = {"view", "tsx", "ts", "jsx", "js", "vue", "src", "web", "features", "pages",
+            "screens", "components", "index"}
+    for seg in re.split(r"[/_.-]+", path or ""):
+        for part in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+|\d+", seg):
+            word = part.lower()
+            if word and word not in skip:
+                words.add(word)
+    return words
+
+
+def cited_open_surfaces(db: Session, text: str) -> list[dict]:
+    """Open items a section cites as the owner of a surface (GRPH-2634).
+
+    "the hosts view (GRPH-2600)" names an item that builds that view. A done item, a
+    PRD key, and a key that resolves to nothing are not that: the surface is not
+    somebody else's open work. Each entry is `{item, item_id, words, why}`.
+    """
+    from app import tagging
+
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    for match in _SURFACE_CITE.finditer(clean):
+        words = _surface_words(match.group(1))
+        if not words:
+            continue
+        key = match.group(3)
+        parsed = tagging.parse(key)
+        if parsed is None or parsed[1] != "item":
+            continue
+        item_id = keys.resolve_item(db, key)
+        if not item_id:
+            continue
+        item = db.get(Item, item_id)
+        if item is None or item.status == "done":
+            continue
+        sig = (tuple(words), item.id)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        surface = " ".join([*words, match.group(2).lower()])
+        out.append({
+            "item": item.key,
+            "item_id": item.id,
+            "words": words,
+            "why": f"the section cites {item.key} for the {surface}",
+        })
+    return out
+
+
+def _cited_view_create(path: str, cited: list[dict]) -> bool:
+    """Whether `path` is a new file for a surface `cited` already assigns to an item."""
+    have = _view_path_words(path)
+    return any(c["words"] and all(w in have for w in c["words"]) for c in cited)
 
 
 def _web_extension(nodes, home: str) -> str:
@@ -7733,6 +8232,167 @@ def unplaced_names(db: Session, prd: Prd, section: str, body: str) -> list[str]:
     return out[:_UNRESOLVED_MAX]
 
 
+# GRPH-2634. A backticked name the section is introducing ("records one `github_rate_limited`
+# event") is the work, so the graph cannot place it. One the section uses as already there
+# ("calls `missing_hook`") still cannot, and that one stays unresolved.
+_INTRODUCE_OBJECT = frozenset({
+    "record", "records", "recording",
+    "add", "adds", "adding",
+    "create", "creates", "creating",
+    "introduce", "introduces", "introducing",
+    "new",
+})
+_EXISTING_OBJECT = frozenset({
+    "call", "calls", "calling",
+    "read", "reads", "reading",
+    "extend", "extends", "extending",
+})
+_NAME_OBJECT = re.compile(
+    r"\b(records?|recording|adds?|adding|creates?|creating|introduces?|introducing|"
+    r"calls?|calling|reads?|reading|extends?|extending|new)\b",
+    re.IGNORECASE)
+#: Only determiners and a count may sit between the verb and the name it governs.
+#: "reads the reset time … and records one `event`" is governed by records, not reads.
+_OBJECT_GAP = re.compile(
+    r"(?:\s+(?:a|an|the|one|its|their|this|that|new|single|each|every|\d+))*\s*",
+    re.IGNORECASE)
+#: The word after a backtick that names the thing, not a verb the name is the subject of.
+_AFTER_NOUNS = frozenset({
+    "event", "events", "field", "fields", "name", "names", "column", "columns",
+    "setting", "settings", "flag", "flags", "table", "tables", "file", "files",
+    "limit", "limits", "time", "identity", "record", "records", "value", "values",
+    "list", "entry", "entries", "token", "tokens", "key", "keys", "path", "paths",
+    "view", "page", "screen", "notice", "notices", "host", "hosts",
+})
+_SUBJECT_WORD = frozenset({
+    "is", "are", "was", "were", "be", "has", "have", "does", "do",
+    "can", "will", "must", "should", "may",
+})
+
+
+def _object_role(before: str) -> str:
+    """`introduce` or `existing` when the nearest verb before a name governs it, else ""."""
+    cues = list(_NAME_OBJECT.finditer(before or ""))
+    if not cues:
+        return ""
+    cue = cues[-1]
+    if _OBJECT_GAP.fullmatch(before[cue.end():]) is None:
+        return ""
+    word = cue.group(1).lower()
+    if word in _EXISTING_OBJECT:
+        return "existing"
+    if word in _INTRODUCE_OBJECT:
+        return "introduce"
+    return ""
+
+
+def _subject_verb(word: str) -> bool:
+    """Whether `word` is a verb a backticked name can be the subject of.
+
+    "`resolve_project` matches a checkout" uses an existing function. The ending test is
+    the shape of that verb; a noun that follows a name ("event", "field") is not one.
+    """
+    w = (word or "").lower()
+    if not w or w in _AFTER_NOUNS or w in _NOUN_LEAD_STOP:
+        return False
+    if w in _SUBJECT_WORD:
+        return True
+    if len(w) > 4 and (w.endswith("ed") or w.endswith("ing") or w.endswith("es")):
+        return True
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return True
+    return False
+
+
+def _follows_as_subject(after: str) -> bool:
+    match = re.match(r"[\s,;:]*([A-Za-z][\w-]*)", after or "")
+    return bool(match) and _subject_verb(match.group(1))
+
+
+def _mention_spans(text: str, name: str) -> list[tuple[str, str]]:
+    """`(before, after)` inside the sentence of each backticked `name`."""
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    low = name.lower()
+    out: list[tuple[str, str]] = []
+    for span in _BACKTICK_SPAN.finditer(body):
+        if span.group(1).strip().lower() != low:
+            continue
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
+        start = ends[-1] if ends else 0
+        nxt = _PHRASE_SENTENCE_END.search(body, span.end())
+        end = nxt.start() if nxt else len(body)
+        out.append((body[start:span.start()], body[span.end():end]))
+    return out
+
+
+def _graph_mentions(nodes, edges, name: str) -> bool:
+    """Whether the code graph already says `name`, as a whole token or a symbol edge."""
+    low = name.lower()
+    for node in nodes or []:
+        blob = " ".join(
+            getattr(node, attr, "") or "" for attr in ("summary", "name", "path")).lower()
+        if _whole_token(blob, low):
+            return True
+    for _file, symbol in _edge_symbols(edges):
+        if symbol.lower() == low or symbol.rsplit(".", 1)[-1].lower() == low:
+            return True
+    return False
+
+
+def _backticked_in_other_prds(db: Session, prd: Prd, symbols: list[str]) -> set[str]:
+    """Lowercased symbols another PRD of this project backticks. This PRD's own body is not
+    evidence the name already exists: the section is where it is being introduced."""
+    want = {s.lower() for s in symbols}
+    if not want:
+        return set()
+    found: set[str] = set()
+    rows = db.scalars(select(Prd.body).where(
+        Prd.project_id == prd.project_id, Prd.id != prd.id)).all()
+    for body in rows:
+        if not body or found == want:
+            continue
+        for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", body)):
+            token = span.group(1).strip().lower()
+            if token in want:
+                found.add(token)
+    return found
+
+
+def separate_introduced(db: Session, prd: Prd, text: str,
+                        nouns: list[str]) -> tuple[list[str], list[str]]:
+    """`(still unresolved, introduced)` for the names in `nouns` (GRPH-2634).
+
+    A symbol is introduced when a sentence makes it the object of records/adds/creates/
+    introduces/new, or when it occurs only in this PRD and nowhere in the code graph or
+    another PRD. A sentence that calls, reads or extends it, or that makes it the subject
+    of a verb ("`resolve_project` matches"), keeps it unresolved: that name is one the
+    section expects to find. An existing-use mention wins over either introducing signal.
+    Anything that is not a function, class or field name stays where it was, including a
+    path reported as not in this repository.
+    """
+    symbols = [n for n in nouns if _is_symbol_name(n)]
+    if not symbols:
+        return list(nouns), []
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    elsewhere = _backticked_in_other_prds(db, prd, symbols)
+    introduced: list[str] = []
+    for name in symbols:
+        spans = _mention_spans(text, name)
+        roles = {_object_role(before) for before, _after in spans}
+        roles.discard("")
+        if "existing" in roles:
+            continue
+        if "introduce" not in roles and any(
+                _follows_as_subject(after) for _before, after in spans):
+            continue
+        only_here = (name.lower() not in elsewhere
+                     and not _graph_mentions(all_nodes, edges, name))
+        if "introduce" in roles or only_here:
+            introduced.append(name)
+    drop = {n.lower() for n in introduced}
+    return [n for n in nouns if n.lower() not in drop], introduced
+
+
 #: What makes a path the section names one it has to make (GRPH-2529).
 _CREATE_PATH_CUE = re.compile(
     r"\b(?:new|creates?|creating|introduces?|introducing|adds?|adding)\b", re.IGNORECASE)
@@ -7885,6 +8545,370 @@ def absent_named_paths(db: Session, prd: Prd, section: str, body: str) -> list[s
     return _outright_paths(f"{section}\n{body}", all_nodes, nodes, gone, edges)[2]
 
 
+# GRPH-2680. "read through `get_prd`, with no new storage" names a tool that already
+# returns the body. The sentence says the path does not change, so the file that defines
+# the tool is not a touchpoint. A change verb before the name ("Change `get_prd`") still is.
+_NO_NEW_STORAGE = re.compile(
+    r"\b(?:no new(?:\s+[a-z]+)?|does not change|do not change|without changing|"
+    r"unchanged|not changed|no change)\b",
+    re.IGNORECASE,
+)
+_CHANGES_THE_NAME = re.compile(
+    r"\b(?:creates?|creating|writes?|writing|edits?|editing|changes?|changing|"
+    r"updates?|updating|modif(?:y|ies|ying)|adds?|adding|implements?|implementing|"
+    r"replaces?|replacing|deletes?|deleting|extends?|extending|renames?|renaming|"
+    r"removes?|removing|fix(?:es)?|rewrites?|moves?|wires?|introduces?)\b",
+    re.IGNORECASE,
+)
+
+
+def _unchanged_read_path(raw: str, token: str) -> bool:
+    """Whether every backticked mention of `token` is an existing read that does not change.
+
+    GRPH-P2's Diagram blocks says diagrams are "read by agents through `get_prd` and
+    `get_document` with no new storage". Both tools are how the body is already read.
+    The acceptance shape is "read through `get_prd`, with no new storage". One mention
+    the section changes keeps the file: the name is not ONLY an unchanged path.
+    """
+    spans = _mention_spans(raw, token)
+    if not spans:
+        return False
+    for before, after in spans:
+        lead = before[-180:]
+        tail = after[:120]
+        if not _NO_NEW_STORAGE.search(f"{lead} {tail}"):
+            return False
+        if not re.search(r"\b(?:reads?|reading|through)\b", lead, re.IGNORECASE):
+            return False
+        if _CHANGES_THE_NAME.search(lead):
+            return False
+    return True
+
+
+#: A component phrase: "the PRD editor", "shared Markdown component", "in-app assistant".
+_UI_PHRASE = re.compile(
+    r"\b((?:[A-Za-z][\w'-]*\s+){0,4}?)(components?|editors?|renderers?|assistants?|"
+    r"canvases|canvas|panels?|views?|pages?|screens?|dialogs?|boards?|dashboards?|"
+    r"readers?)\b"
+)
+_UI_CUE = re.compile(
+    r"\b(?:diagrams?|sketches?|render(?:s|ed|ing)?|editors?|components?|canvases|"
+    r"canvas|panels?|assistants?|views?|screens?|pages?|readers?)\b",
+    re.IGNORECASE,
+)
+_PHRASE_DETERMINER = frozenset({
+    "the", "a", "an", "its", "their", "this", "that", "any", "every", "each", "one",
+    "our", "your",
+})
+_UI_NOUN_WORDS = frozenset({
+    "component", "components", "editor", "editors", "renderer", "renderers",
+    "assistant", "assistants", "canvas", "canvases", "panel", "panels", "view",
+    "views", "page", "pages", "screen", "screens", "dialog", "dialogs", "board",
+    "boards", "dashboard", "dashboards", "reader", "readers",
+})
+_WEB_BACKTICK = re.compile(r"`(web/[A-Za-z0-9_./-]+)`")
+
+
+def _phrase_words(text: str) -> list[str]:
+    """Lowercased words of a phrase, determiners dropped. `in-app` stays one word."""
+    return [w for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", (text or "").lower())
+            if w not in _PHRASE_DETERMINER]
+
+
+def _ui_phrases(text: str) -> list[str]:
+    """Component phrases in `text`. A bare "the editor" names no component."""
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _UI_PHRASE.finditer(clean):
+        phrase = " ".join(f"{match.group(1)}{match.group(2)}".split())
+        key = phrase.lower()
+        if key in seen:
+            continue
+        if not [w for w in _phrase_words(phrase) if w not in _UI_NOUN_WORDS]:
+            continue
+        seen.add(key)
+        out.append(phrase)
+    return out
+
+
+def _text_has_phrase(text: str, phrase: str) -> bool:
+    """Whether `phrase` occurs in `text` as those words, fences ignored."""
+    want = " ".join(phrase.split()).lower()
+    if len(_phrase_words(want)) < 2:
+        return False
+    norm = " ".join(_FENCED_BLOCK.sub(" ", text or "").split()).lower()
+    return want in norm
+
+
+# "the Rules page" is a surface. The view-home tier already places its directory, and a
+# file whose summary restates the phrase would shadow that directory (GRPH-1930).
+_SURFACE_LABEL = re.compile(
+    r"\b[A-Za-z][\w-]*\s+(?:pages?|views?|screens?|panels?|boards?|dialogs?)\b",
+    re.IGNORECASE,
+)
+
+
+def _component_labels(name: str, summary: str) -> list[str]:
+    """How a web file describes itself: its human name, and component phrases in the summary.
+
+    A filename (`AssistantPanel.tsx`) is not a name a PRD uses. The summary's "in-app
+    assistant" is. A surface phrase ("the Rules page") is not: that home is a directory.
+    """
+    labels: list[str] = []
+    human = (name or "").strip()
+    if (human and "." not in human and "/" not in human and len(_phrase_words(human)) >= 2
+            and not _SURFACE_LABEL.search(human)):
+        labels.append(human)
+    labels.extend(phrase for phrase in _ui_phrases(summary) if not _SURFACE_LABEL.search(phrase))
+    return labels
+
+
+def _described_web_components(nodes, text: str) -> list[tuple[str, str]]:
+    """Web files whose name or summary is a component the section describes (GRPH-2680).
+
+    GRPH-P2's sections say "the PRD editor" and "the in-app assistant" and name no path.
+    The graph already calls `PrdEditorView.tsx` "PRD editor" and describes
+    `AssistantPanel.tsx` as "the in-app assistant, scoped to one item or PRD".
+    """
+    norm = " ".join(_FENCED_BLOCK.sub(" ", text or "").split()).lower()
+    if not norm:
+        return []
+    by_file: dict[str, str] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or not _is_web_touchpoint(path) or _TESTISH_PATH.search(path)
+                or "::" in (getattr(n, "path", "") or "")):
+            continue
+        name = (getattr(n, "name", "") or "").strip()
+        summary = (getattr(n, "summary", "") or "").strip()
+        for label in _component_labels(name, summary):
+            if not _text_has_phrase(norm, label):
+                continue
+            where = "name" if label == name else "summary"
+            by_file.setdefault(
+                path,
+                f"the section describes `{label}`, which this file's {where} is")
+            break
+    return list(by_file.items())
+
+
+def _alias_before(text: str, end: int) -> str:
+    """The noun phrase immediately before a backticked path ("the shared renderer")."""
+    window = re.sub(r"[\s(]+$", "", (text or "")[max(0, end - 80):end])
+    match = re.search(
+        r"(?:^|[.!?]\s+|\n)((?:[A-Za-z][\w-]*\s+){0,5}[A-Za-z][\w-]*)\s*$", window)
+    if not match:
+        return ""
+    words = [w for w in match.group(1).split() if w.lower() not in _PHRASE_DETERMINER]
+    return " ".join(words)
+
+
+def _framing_web_anchors(body: str) -> list[tuple[str, str]]:
+    """`(path, alias)` for `web/` files a framing section names (GRPH-2680).
+
+    Problem says "The shared renderer (`web/src/lib/markdown.tsx`)". Implementable
+    sections are the work; they refer to that renderer without writing the path again.
+    """
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for title, text in section_bodies(body or "").items():
+        if is_implementable_section(title, text):
+            continue
+        for match in _WEB_BACKTICK.finditer(text):
+            path = match.group(1).rstrip(".,)")
+            if path in seen or not _is_web_touchpoint(path):
+                continue
+            seen.add(path)
+            out.append((path, _alias_before(text, match.start())))
+    return out
+
+
+def _anchored_web_files(nodes, text: str,
+                        anchors: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Framing `web/` files a section refers to by the alias or the file's graph name.
+
+    "the shared Markdown component" shares `shared` with the alias "shared renderer"
+    and `markdown` with the file the graph names "markdown renderer".
+    """
+    phrases = _ui_phrases(text)
+    if not phrases or not anchors:
+        return []
+    names: dict[str, str] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if "::" in (getattr(n, "path", "") or ""):
+            continue
+        label = (getattr(n, "name", "") or "").strip()
+        if label and "." not in label and "/" not in label:
+            names.setdefault(path, label)
+    out: list[tuple[str, str]] = []
+    for path, alias in anchors:
+        keys = set(_phrase_words(alias)) | set(_phrase_words(names.get(path, "")))
+        keys = {w for w in keys if w not in _UI_NOUN_WORDS and len(w) >= 4}
+        if not keys:
+            continue
+        for phrase in phrases:
+            shared = keys & set(_phrase_words(phrase))
+            if not shared:
+                continue
+            said = alias or names.get(path, "")
+            why = f"the section describes `{phrase}`, which the framing names `{path}`"
+            if said:
+                why += f" as the {said}"
+            out.append((path, why))
+            break
+    return out
+
+
+def _section_describes_ui(text: str) -> bool:
+    """Whether the section is about a screen, a diagram or a component."""
+    return _UI_CUE.search(_FENCED_BLOCK.sub(" ", text or "")) is not None
+
+
+# Tier-0 evidence from `_resolve_named_things`: the section named a symbol the file defines.
+# The resolver still returns the FILE (its tests pin that). The proposal is where the
+# touchpoint becomes `file::name`, and only when the section did not also name the file
+# (a named file is the whole file, and the symbol beside it changes nothing). GRPH-2609.
+# Only a symbol NODE's placement reads this way: a name the producer's `owns` edges list
+# places the file, evidence and all — a touchpoint is a file or glob (GRPH-2671).
+_SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file defines")
+# Any "the section names `token`" placement, so an unchanged read drops the file whatever
+# tier resolved it (symbol node, owns-edge, or "the entry says it defines it").
+_NAMES_BACKTICK = re.compile(r"the section names `([^`]+)`")
+
+# "add the mermaid library", "new dependency", "install a package". "dependency link"
+# is a tracker edge, not a package (the lookahead).
+_NEW_LIBRARY = re.compile(
+    r"\b(?:new|add(?:s|ing)?(?:\s+a|\s+the)?|introduc(?:e|es|ing)|install(?:s|ing)?)\s+"
+    r"(?:[\w.-]+\s+){0,4}?(?:librar(?:y|ies)|package|dependenc(?:y|ies)(?!\s+link))\b",
+    re.IGNORECASE,
+)
+# "resolved in one batched request", "the box serves the route". The verb comes
+# first, in the same sentence. "decline a link request, answer" is a person
+# acting on a request, not the box resolving one.
+_BOX_REQUEST = re.compile(
+    r"\b(?:answers?|resolv(?:e|es|ed|ing)|serv(?:e|es|ed|ing))\b"
+    r"[^.]{0,80}?\b(?:requests?|routes?)\b",
+    re.IGNORECASE,
+)
+_AREA_MANIFESTS = {
+    "web": ("web/package.json", "web/pnpm-lock.yaml"),
+    "backend": ("backend/pyproject.toml", "backend/uv.lock"),
+    "fleet": ("fleet/pyproject.toml", "fleet/uv.lock"),
+    "cli": ("cli/pyproject.toml", "cli/uv.lock"),
+}
+
+
+def _graph_files(nodes) -> set[str]:
+    """File paths the project's live code graph names.
+
+    A symbol node counts as its file. This is the existence signal placement already
+    uses: the server holds no checkout (a deployed image's workdir makes a path off
+    `__file__` into `/`), and another project's tree is not this process's source.
+    """
+    return {p for n in nodes if (p := _node_file(n))}
+
+
+def _under_prefix(paths: list[str], prefix: str) -> bool:
+    root = prefix.rstrip("/")
+    for path in paths:
+        base = path.split("::", 1)[0].rstrip("/")
+        if base == root or base.startswith(root + "/"):
+            return True
+    return False
+
+
+def _sibling_tests(path: str, files: set[str] | None = None) -> list[str]:
+    """Test files the project's code graph has beside `path`.
+
+    `x.tsx` → `x.test.tsx` when that path is a node. `services/y.py` → every
+    `backend/tests/test_y*.py` node. `files` is the live graph; nothing on this
+    server's disk counts, so an empty graph proposes no sibling.
+    """
+    known = files or set()
+    norm = (path or "").split("::", 1)[0].replace("\\", "/").lstrip("./")
+    name = norm.rsplit("/", 1)[-1]
+    if (not norm or norm.endswith("/") or ".test." in name
+            or norm.startswith("backend/tests/") or name.startswith("test_")):
+        return []
+    out: list[str] = []
+    ui = re.match(r"^(.+)\.(tsx|ts|jsx|js)$", norm)
+    if ui:
+        sib = f"{ui.group(1)}.test.{ui.group(2)}"
+        if sib in known:
+            out.append(sib)
+    svc = re.match(r"^backend/app/services/([^/]+)\.py$", norm)
+    if svc:
+        pattern = f"backend/tests/test_{svc.group(1)}*.py"
+        for rel in sorted(known):
+            if fnmatch.fnmatch(rel, pattern) and rel not in out:
+                out.append(rel)
+    return out
+
+
+def _web_clients(files: set[str]) -> list[str]:
+    """`api.ts` and `queries.ts` under `web/`, only the paths the graph has.
+
+    Prefer `web/src/lib/` when the project describes that pair; otherwise the
+    web file of that name the graph actually holds. A project with neither is
+    not given Graphban's paths.
+    """
+    found: list[str] = []
+    for name in ("api.ts", "queries.ts"):
+        hits = sorted(
+            p for p in files
+            if _is_web_touchpoint(p) and p.rsplit("/", 1)[-1] == name)
+        preferred = [p for p in hits if p.startswith("web/src/lib/")]
+        choose = preferred or hits
+        if choose:
+            found.append(choose[0])
+    return found
+
+
+def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
+    """Manifest, router and sibling-test paths a placed file implies (GRPH-2712).
+
+    Run after `_TP_MAX`. These follow a path the section already placed, so the cap
+    on weak search hits must not be what drops the lockfile. Each added path is a
+    live code-graph node for this project (a router directory is one the graph's
+    own layout has). The server's checkout is not consulted.
+    """
+    out = list(entries)
+    have = {e["path"] for e in out}
+    files = _graph_files(nodes)
+
+    def add(path: str, evidence: str) -> None:
+        if path and path not in have:
+            have.add(path)
+            out.append({"path": path, "evidence": evidence, "create": False})
+
+    paths = [e["path"] for e in out]
+    if _NEW_LIBRARY.search(text or ""):
+        areas = {touchpoint_area(p) for p in paths}
+        for area, manifests in _AREA_MANIFESTS.items():
+            if area not in areas:
+                continue
+            for manifest in manifests:
+                if manifest in files:
+                    add(manifest, f"the section names a new library, so `{manifest}` changes")
+    if _BOX_REQUEST.search(text or ""):
+        router = _home_dir(nodes, ("routers", "routes"))
+        if router and not _under_prefix(paths, router):
+            add(f"{router}/",
+                "the section says the box resolves a request, so a router changes")
+        if any(_is_web_touchpoint(p) for p in paths):
+            for client in _web_clients(files):
+                base = client.rsplit("/", 1)[-1]
+                add(client,
+                    "the section resolves a request and changes a web file, so the client "
+                    f"calls it through {base}")
+    for path in paths:
+        for sib in _sibling_tests(path, files):
+            add(sib, f"sibling test of `{path}`")
+    return out
+
+
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                         absent: list[str] | None = None) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
@@ -7904,6 +8928,19 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     (GRPH-1937). A `module.name` places its module, a bare name the PRD qualifies
     elsewhere places the same module, a plain English word never places a file through a
     test that uses it, and a section describing a view gets its web home (GRPH-1980).
+    A component the section describes in prose ("the PRD editor", "the in-app assistant")
+    places the web file the graph names that way. A `web/` path a framing section names
+    places onto a section that refers to it ("the shared renderer" beside "the shared
+    Markdown component"), and onto a UI section the graph left with no `web/` file, so a
+    web-only PRD is not blocked for no touchpoints (GRPH-2680). A tool named only as an
+    existing read path that does not change ("read through `get_prd`, with no new
+    storage") is not a touchpoint. A section that names a new library also gets that
+    area's manifest and lockfile when the project's graph has them; one that says the
+    box answers, resolves or serves a request gets the router directory the graph's
+    own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
+    when it already changes a web file. A source file whose sibling test is a node
+    (`x.test.tsx`, or `backend/tests/test_y*.py`) gets that test too (GRPH-2712).
+    None of these are read off the server's disk.
 
     What the section named is collected before search runs and keeps its order, so
     `_TP_MAX` truncation cuts search hits first and the named files last.
@@ -7969,13 +9006,64 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         if not _shadowed_directory(path, text, matched):
             add(path, evidence, create=path in outright_creates, outright=path in outright)
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
+    command_creates: set[str] = set()
+    surface_paths: set[str] = set()
+    unchanged_files: set[str] = set()
+    described_web: set[str] = set()
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers):
-        add(path, evidence, create)
+        named_here = _NAMES_BACKTICK.search(evidence or "")
+        if not create and named_here and _unchanged_read_path(raw, named_here.group(1)):
+            # GRPH-2680. The section named the tool as a path that already exists and
+            # does not change. The file that defines it is not work.
+            unchanged_files.add(path.split("::", 1)[0])
+            continue
+        target = path
+        if not create:
+            named_symbol = _SYMBOL_DEFINED.search(evidence or "")
+            token = named_symbol.group(1) if named_symbol else ""
+            if token and "/" not in token:
+                symbol = f"{path}::{token}"
+                if path in found:
+                    # The section also named the file. The file touchpoint stays (the whole
+                    # file wins) and the symbol is recorded beside it.
+                    add(symbol, evidence, create)
+                    continue
+                target = symbol
+        if _order == 4:
+            command_creates.add(target)
+        if _order == 5:
+            surface_paths.add(target)
+        add(target, evidence, create)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
-    for path, evidence, create in _view_homes(nodes, raw):
+    # GRPH-2634. "the hosts view (GRPH-2600)" names an open item that builds that view.
+    # The whole PRD is read so a piece that only says "the hosts view shows …" still sees
+    # the citation in the section's other paragraph. A create for that surface is skipped;
+    # a file the graph already has is not.
+    cited_surfaces = cited_open_surfaces(
+        db, f"{getattr(prd, 'body', '') or ''}\n{raw}")
+    view_paths: set[str] = set()
+    for path, evidence, create in _view_homes(nodes, raw, gone):
+        if create and _cited_view_create(path, cited_surfaces):
+            continue
+        view_paths.add(path)
         add(path, evidence, create)
+    # GRPH-2700. A named settings destination ("Settings → Machines") places the existing
+    # router and service behind it, which the view phrase alone never proposed.
+    for path, evidence in _settings_destination_files(nodes, raw):
+        surface_paths.add(path)
+        add(path, evidence)
+    # GRPH-2680. Prose that names a component the graph already describes ("the PRD
+    # editor", "the in-app assistant"), and a framing `web/` path the section refers to
+    # ("the shared Markdown component" after Problem named the shared renderer).
+    anchors = _framing_web_anchors(getattr(prd, "body", "") or "")
+    for path, evidence in _described_web_components(nodes, raw):
+        described_web.add(path)
+        add(path, evidence)
+    for path, evidence in _anchored_web_files(nodes, raw, anchors):
+        described_web.add(path)
+        add(path, evidence)
     for path, evidence, create in _mcp_home(nodes, raw):
         add(path, evidence, create)
     owned_records = new_record_owners(getattr(prd, "body", "") or "").get(section, [])
@@ -7995,6 +9083,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         # on a score, which would put the crowding GRPH-1910 was filed for back.
         if path in named:
             continue
+        if path in unchanged_files and path not in found:
+            # The only reason this file is near the section is a tool the section
+            # said it does not change (GRPH-2680). Search must not put it back.
+            continue
         if score >= _TP_SCORE_FLOOR:
             add(path, f"code search matched the section (score {score:.2f})")
         elif path.lower() in text or (
@@ -8002,12 +9094,46 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                 and not _passing_mention(raw, path.rsplit("/", 1)[-1])):
             add(path, (f"code search matched the section (score {score:.2f}); "
                        "kept because the section also names the path"))
+    # GRPH-2680. A UI section the graph could not place under `web/` still changes the
+    # file the framing named — GRPH-P2's Citations and Visual editor name no component
+    # the graph has a label for, and blocking them left a web-only PRD unbuildable.
+    if (_section_describes_ui(raw)
+            and not any(_is_web_touchpoint(p.split("::", 1)[0]) for p in found)):
+        for path, alias in anchors:
+            if path in gone:
+                continue
+            why = (f"the section describes UI and the code graph proposed no web file; "
+                   f"the framing names `{path}`")
+            if alias:
+                why += f" as the {alias}"
+            add(path, why)
+            described_web.add(path)
     paths = list(found)
     kept = [entry for path, entry in found.items() if not _shadowed_directory(path, text, paths)]
-    # A path the section names outright is never truncated: they come first, and `_TP_MAX`
-    # bounds only what the graph inferred (GRPH-2024).
-    said = sum(1 for entry in kept if entry["path"] in outright)
-    return kept[:max(_TP_MAX, said)]
+    # A path the section names outright is never truncated, and neither is the command it
+    # says to create or a surface/view it describes: `_TP_MAX` bounds only the weakly
+    # inferred, so symbol placements arriving cannot push the section's own command create
+    # or view home past the cut (GRPH-2024, GRPH-2671). Record-home creates stay in the
+    # weak budget: they are many per section, and exempting them crowded out the named
+    # file whose `records` note carries a dependency (P104's S4 on S1). Strong entries keep
+    # their order and their slot wherever they sit; the budget fills the rest.
+    def strong(entry: dict) -> bool:
+        return (entry["path"] in outright or entry["path"] in command_creates
+                or entry["path"] in surface_paths or entry["path"] in view_paths
+                or entry["path"] in described_web)
+
+    budget = max(_TP_MAX - sum(1 for entry in kept if strong(entry)), 0)
+    out: list[dict] = []
+    for entry in kept:
+        if strong(entry):
+            out.append(entry)
+        elif budget:
+            out.append(entry)
+            budget -= 1
+    # After the cap. These are consequences of a path already placed; a weak hit
+    # must not be what crowds the lockfile or the sibling test off the item.
+    # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
+    return _augment_touchpoints(out, raw, nodes)
 
 
 # GRPH-1691. One section became one item, including sections that are more than
@@ -8576,6 +9702,32 @@ def _piece_override(overrides: dict | None, section: str, heading: str) -> list[
         if _section_key(str(key)) == want:
             return [t for t in (value or []) if isinstance(t, str) and t.strip()]
     return None
+
+
+def _placed_not_guess(evidence: str) -> bool:
+    """A placement the caller's extras must keep (GRPH-2712).
+
+    A view guess ("the page shows" → `web/src/features/`) and a search hit are not
+    it: an override still replaces those (GRPH-2654). A file the section named, or
+    a component it described, is.
+    """
+    text = evidence or ""
+    if "describes a view" in text or "code search matched" in text:
+        return False
+    return True
+
+
+def _piece_named_the_path(evidence: str) -> bool:
+    """Whether `evidence` says the piece's text named this path (GRPH-2654).
+
+    A section-level `touchpoints` override is the planner saying where that section's
+    work lives. A graph guess — "the page shows" landing on `web/src/features/` — must
+    not outrank it: the piece is filed with the override, and the guess is not a
+    touchpoint. A path, file, symbol or command the piece itself names still belongs
+    to that piece (GRPH-2510); those evidence lines say "named" or "names".
+    """
+    text = evidence or ""
+    return " named " in text or " names " in text
 
 
 def _piece_given(piece_text: str, given: list[str]) -> list[str]:
@@ -9203,6 +10355,133 @@ def propose_creation_links(
     return edges
 
 
+#: A copular definition that introduces a named thing (GRPH-2681): "A Mermaid diagram is a
+#: fenced block", "A freeform sketch is a fenced block holding a text scene". The subject is
+#: two to four words; a single ordinary word ("An item is a record") is not a name
+#: (GRPH-1895). The predicate opens with a letter, so a bold or backticked predicate
+#: ("is a **PRD link**", "is a `widget`") is not this shape.
+_INTRODUCED_DEF = re.compile(
+    r"\b(?:A|An|The)\s+((?:[A-Za-z][\w-]*\s+){1,3}[A-Za-z][\w-]*)\s+is\s+(?:a|an)\s+[A-Za-z]",
+    re.IGNORECASE)
+
+#: The first word of "The <word> <noun> is a ..." when that word does not name a thing.
+#: "The default value is a string" matches a later "default value" as a full phrase, and
+#: "The main goal is a faster loop" matches a later "goal" as a head noun; neither is a
+#: dependency (GRPH-2681 bounce). A denoting modifier ("Mermaid", "sketch", "retry") is
+#: not in this set, so it still introduces a name. Closed on purpose — the heading gate
+#: is what keeps "Diagram blocks" linking a later "diagram".
+_GENERIC_MODIFIERS = frozenset({
+    "actual", "certain", "current", "default", "entire", "existing", "given", "main",
+    "mere", "normal", "old", "only", "original", "other", "plain", "real", "same",
+    "typical", "usual", "various", "whole",
+})
+
+
+def _heading_carries_noun(heading: str, noun: str) -> bool:
+    """True when `heading` uses `noun`, singular or plural.
+
+    "Diagram blocks" carries "diagram" and "block". "Sync" carries neither "limit" nor
+    "value". A one-character plural ("blocks" / "block") is the same word; "ss" is not a
+    plural ("class").
+    """
+    stem = noun.lower()
+    if len(stem) > 3 and stem.endswith("s") and not stem.endswith("ss"):
+        stem = stem[:-1]
+    if len(stem) < 3:
+        return False
+    for word in re.split(r"[^A-Za-z0-9]+", heading or ""):
+        word = word.lower()
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        if word == stem:
+            return True
+    return False
+
+
+def propose_introduced_links(
+    order: list[str], bodies: dict[str, str], proposed: set[str],
+    existing: list[dict], no_acceptance=frozenset(),
+) -> list[dict]:
+    """Edges to the section that INTRODUCES a named thing a later section acts on (GRPH-2681).
+
+    A copular definition ("A Mermaid diagram is a fenced block") introduces the thing its
+    subject names. A later section whose body uses that name — the full phrase, or its head
+    noun when the definer's heading carries that noun — builds on the definer. GRPH-P2's
+    Diagram blocks introduces the diagram block and the sketch scene; Citations, Rendering
+    and failure states, Editing as text, Visual editor, Chat editing and Approved specs each
+    act on "a diagram", and "Diagram blocks" carries "diagram", so each depends on Diagram
+    blocks instead of racing the block renderer they all build on.
+
+    The head noun is not matched on its own unless the heading carries it. "The retry limit
+    is a constant" under Sync does not make a later "limit" depend on Sync, and "The main
+    goal is a faster loop" does not make a later "goal" depend on a section whose heading
+    does not carry "goal". A generic modifier ("default", "main") is not a name at all:
+    the full phrase "default value" is the same false edge as the bare noun.
+
+    Only a multi-word subject is a name: a single ordinary word ("An item is a record") is
+    not (GRPH-1895), and a definition `_defined_names` already owns (a record, component or
+    route) is left to `propose_section_links`. A clause-less section is never a target, and
+    a pair already in `existing` is not repeated. Edges point from the later section to the
+    earlier definer, so a first section every later one builds on yields no cycle.
+    """
+    rank = {s: i for i, s in enumerate(order)}
+    seen = {(e["section"], e["depends_on"]) for e in existing}
+    introduced: dict[str, list[str]] = {}
+    for section in order:
+        body = bodies.get(section, "")
+        if not body:
+            continue
+        owned = {name.lower() for name, _kind in _defined_names(body)}
+        names: list[str] = []
+        for match in _INTRODUCED_DEF.finditer(body):
+            subject = " ".join(match.group(1).split())
+            if subject.lower() in owned:
+                continue
+            words = subject.split()
+            head = words[-1]
+            if len(head) < 3 or head.lower() in _PRONOUNS:
+                continue
+            # "The default value is a string" is prose, not a name, including as a full
+            # phrase. A denoting modifier ("retry", "Mermaid") still introduces one.
+            if words[0].lower() in _GENERIC_MODIFIERS:
+                continue
+            if subject.lower() not in {n.lower() for n in names}:
+                names.append(subject)
+        if names:
+            introduced[section] = names
+    edges: list[dict] = []
+    for dep in order:
+        if dep not in proposed:
+            continue
+        text = bodies.get(dep, "")
+        if not text:
+            continue
+        for target in order:
+            if target == dep or rank[target] >= rank[dep] or target in no_acceptance:
+                continue
+            if (dep, target) in seen:
+                continue
+            for subject in introduced.get(target, []):
+                head = subject.split()[-1]
+                # The full phrase is the name. The bare head ("diagram" from "Mermaid
+                # diagram") counts only when the heading already uses it, so "limit"
+                # from "retry limit" under Sync is not a dependency.
+                found = _name_pattern(subject).search(text)
+                if not found and _heading_carries_noun(target, head):
+                    found = _name_pattern(head).search(text)
+                if found:
+                    seen.add((dep, target))
+                    edge = {"section": dep, "depends_on": target,
+                            "why": f'body uses "{found.group(0)}", which "{target}" '
+                                   f'introduces as "{subject}"',
+                            "matched": found.group(0), "inferred": True}
+                    if target not in proposed:
+                        edge["existing"] = True
+                    edges.append(edge)
+                    break
+    return edges
+
+
 def _find_cycle(edges: list[dict]) -> list[str] | None:
     """One cycle as a closed path of section names (`[a, b, a]`), or None."""
     adj: dict[str, list[str]] = {}
@@ -9702,7 +10981,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     the same way; an oversized section is never filed as one unblocked item (GRPH-2329).
     A piece of a split gets only the ``touchpoints`` its own text names, not the section's
     whole list; a key of ``"<section> — <piece heading>"`` gives one piece a list of its
-    own, and that list wins. ``unassigned_touchpoints`` names the section's given paths no
+    own, and that list wins. A caller list that names nothing in the section, and that
+    leaves out a path the section actually placed, is added to that placement instead of
+    replacing it, and every piece of the split carries the added paths (GRPH-2712).
+    ``unassigned_touchpoints`` names the section's given paths no
     piece claimed, and is null when the section was not split — nothing was distributed
     then, which is not the same answer as an empty list.
     A partial list also files one remainder carrying every other suggested piece's body
@@ -9744,6 +11026,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     ]
     combined, section_level, per_heading, unassigned, unfiled_clauses = (
         claim_subheading_clauses(prd.body or "", wanted, bodies, owners))
+    # GRPH-2573. A section an in-flight item covers is not in `wanted`, so a clause a
+    # rebaseline added to it is owned quietly and every list stays empty. That empty
+    # result is "nothing to file". Name the clause and the held item.
+    _seen_unfiled = {_norm_clause(u.get("clause", "")) for u in unfiled_clauses}
+    for _held in _held_section_clauses(db, prd, bodies):
+        _n = _norm_clause(_held["clause"])
+        if _n and _n not in _seen_unfiled:
+            _seen_unfiled.add(_n)
+            unfiled_clauses.append(_held)
     clock = _lap("clauses", clock)
     no_acceptance: list[str] = []
     no_touchpoints: list[str] = []
@@ -9818,6 +11109,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         {s: ev for s, ev in section_evidence.items()
          if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]},
         creation_texts, edges, clauseless, unowned_creates)]
+    # GRPH-2681. A first section that introduces a named thing every later section acts on
+    # ("A Mermaid diagram is a fenced block") is what those sections depend on, even when
+    # none names its heading or a record it defines.
+    edges = [*edges, *propose_introduced_links(
+        universe, bodies, set(wanted), edges, clauseless)]
     # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
     # past the check.
     edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)
@@ -9880,9 +11176,30 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if tp_evidence is None:
             tp_evidence = propose_touchpoints(db, prd, p["section"], body)
         given = [t for t in (overrides.get(p["section"]) or []) if isinstance(t, str) and t.strip()]
-        tps = given or [e["path"] for e in tp_evidence]
-        if given:
+        # GRPH-2712. A list the section's text names is still the distribution
+        # (GRPH-1910): it replaces the proposal. A list that names nothing in the
+        # text, and that omits a path the section placed (not a view guess, not a
+        # search hit — GRPH-2654), is extras. Extras add. Replacing would drop the
+        # placed file, which is the bug.
+        kept = [e for e in tp_evidence if _placed_not_guess(e.get("evidence") or "")]
+        kept_paths = [e["path"] for e in kept]
+        names_a_given = any(
+            _text_names_path(f"{p['section']}\n{body}", t) for t in given)
+        add_mode = (bool(given) and bool(kept_paths)
+                    and not set(kept_paths) <= set(given) and not names_a_given)
+        if given and not add_mode:
+            tps = given
             tp_evidence = [{"path": t, "evidence": "given by the caller"} for t in given]
+        elif add_mode:
+            have = {e["path"] for e in kept}
+            tps = list(dict.fromkeys([*kept_paths, *given]))
+            tp_evidence = [
+                *kept,
+                *({"path": t, "evidence": "given by the caller"}
+                  for t in given if t not in have),
+            ]
+        else:
+            tps = [e["path"] for e in tp_evidence]
         web_tps = [t for t in tps if _is_web_touchpoint(t)]
         other_tps = [t for t in tps if not _is_web_touchpoint(t)]
         # Named pages plus behaviour work: a second item does the UI and depends on this
@@ -9906,6 +11223,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 *(n for n in unplaced_nouns if n not in absent_paths
                   and n.rstrip("/") not in {a.rstrip("/") for a in absent_paths}),
             ][:_UNRESOLVED_MAX]
+        # GRPH-2634. This call is what takes an introduced name out of the blocker. A
+        # name the section uses as existing stays in `unplaced_nouns` and still blocks.
+        section_text = f"{p['section']}\n{body}"
+        unplaced_nouns, introduced = separate_introduced(
+            db, prd, section_text, unplaced_nouns)
+        surface_deps = cited_open_surfaces(db, section_text)
         blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
         if unplaced_nouns:
             blocker = (f"{blocker}\nthe code graph placed none of: "
@@ -9975,9 +11298,17 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # only cli/ paths), so the piece's own text is proposed on too. Its
                     # own text only, not the preamble every piece shares, which would hand
                     # all of them the same paths again (GRPH-1910).
+                    # GRPH-2654. A guess is not the piece naming a file. "the page shows"
+                    # places `web/src/features/`, and counting that as the piece's own
+                    # used to drop the override: the piece kept the guess and was filed
+                    # unblocked, while siblings the graph placed nothing for inherited
+                    # the caller's paths. Only a path the text names is its own.
                     with _phase("touchpoints"):
-                        own_found = [e["path"] for e in propose_touchpoints(
-                            db, prd, f"{p['section']} {heading}", _without_touches(gbody))]
+                        own_found = [
+                            e["path"] for e in propose_touchpoints(
+                                db, prd, f"{p['section']} {heading}",
+                                _without_touches(gbody))
+                            if _piece_named_the_path(e.get("evidence") or "")]
                     sub_tps = list(dict.fromkeys([*sub_tps, *own_found]))
                     # GRPH-2123. A piece whose text names none of the caller's paths and
                     # places nothing of its own inherits the section's list, as it would
@@ -10164,6 +11495,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 sub["blocker"] = (f"{sub['blocker']}\n"
                                   f"{_inherited_blocker(sub['touchpoints_inherited_paths'])}"
                                   ).strip()
+        # GRPH-2712. Extras reach every piece, including one that already placed its
+        # own file and so did not inherit the section list. Not marked borrowed: the
+        # caller added them, and the piece stays claimable on the files it resolved.
+        if add_mode and sub_items:
+            for sub in sub_items:
+                sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *given]))
+            claimed_by_pieces = [
+                list(dict.fromkeys([*c, *given])) for c in claimed_by_pieces]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own
@@ -10231,6 +11570,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # planner can pass `touchpoints`. A section with touchpoints lists only the
             # function, class and field names nothing placed (GRPH-2514).
             "unresolved_nouns": unplaced_nouns,
+            # GRPH-2634. Names the section introduces, moved out of unresolved_nouns.
+            # Empty means the section's unplaced names were all read as existing.
+            "introduced_names": introduced,
+            # Open items this section cites for a surface ("the hosts view (GRPH-2600)").
+            # Empty means it cites none. Not `depends_on`, which is other sections.
+            "depends_on_items": [
+                {"item": d["item"], "why": d["why"]} for d in surface_deps],
             # A split refused for having no pieces blocks: nobody can do a wall of text as
             # one child. One refused because its pieces partition nothing is offered whole
             # (GRPH-1938) — the section's item carries every clause and path already.
@@ -10455,6 +11801,31 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 )
                 links.append({"a": src[1], "b": dst[1], "section": edge["section"],
                               "depends_on": edge["depends_on"], "why": edge["why"]})
+        # GRPH-2634. A section that cites an open item for a surface depends on that item.
+        # Each piece filed for the section carries the edge. A done or missing target is
+        # not that work, so nothing is written.
+        for pr in proposals:
+            for dep in pr.get("depends_on_items") or []:
+                target_id = keys.resolve_item(db, dep["item"])
+                srcs = filed.get(pr["section"]) or []
+                target = db.get(Item, target_id) if target_id else None
+                if not srcs or target is None or target.status == "done":
+                    links_skipped.append({
+                        "section": pr["section"], "depends_on": dep["item"],
+                        "why": dep["why"], "matched": dep["item"],
+                        "reason": "an end of this link was not an open filed item",
+                    })
+                    continue
+                for src in srcs:
+                    if src[0] == target_id:
+                        continue
+                    links_svc.create_link(
+                        db, a=src[0], b=target_id, type_="dependency",
+                        reason=f"decompose_prd: {pr['section']} — {dep['why']}",
+                        project_id=prd.project_id,
+                    )
+                    links.append({"a": src[1], "b": dep["item"], "section": pr["section"],
+                                  "depends_on": dep["item"], "why": dep["why"]})
         if ui_items:
             from app.services import links as links_svc
             for ui in ui_items:
@@ -10491,6 +11862,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # are returned and not declared on decompose_prd's outputSchema: the manifest is at its
     # ceiling, and the ratchet checks that declared keys are emitted, not that emitted keys
     # are declared. An empty list means looked and found none.
+    # `unfiled_section_clauses` is two answers in one list (GRPH-2004, GRPH-2573). A clause
+    # led by a section no call will file is `{clause, sections}`. A clause a rebaseline
+    # added to a section an in-flight item still covers also carries `items`: the held
+    # item whose section changed, or the held items when the section itself did not move.
+    # Empty still means every current clause is on an item.
     _strip_split_scratch(proposals)
     return {"prd_id": prd.key, "proposals": proposals, "created": created,
             "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,

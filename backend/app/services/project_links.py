@@ -1,0 +1,726 @@
+"""One-way links between projects on this deployment (GRPH-P130).
+
+The row records the two projects, who created the link and when. Audit is written
+at the MCP and REST boundaries, not here: `record` commits, so the caller commits
+this row first and then writes one event on each project's ledger. Who may call
+those boundaries is decided there too — this module stays principal-free.
+
+Removal sets `removed_at`. That row is still the link: reach ignores it, and a
+list returns it with `filing` saying it is gone. No row is a different fact
+(`filing_block` says there is no link). A live link's `filing` is `open`.
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.errors import NotFound, Validation
+from app.models import Project, ProjectLink
+
+
+def _iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def _gone(from_project_id: str, to_project_id: str) -> str:
+    return f"the link from {from_project_id} to {to_project_id} is gone"
+
+
+def _absent(from_project_id: str, to_project_id: str) -> str:
+    return f"no link from {from_project_id} to {to_project_id}"
+
+
+def filing_state(link: ProjectLink) -> str:
+    """`open` while the link can be filed through, or the gone sentence.
+
+    Never empty. A missing row is not this function's answer — there is no link
+    to ask, and `filing_block` is what says so.
+    """
+    if link.removed_at is not None:
+        return _gone(link.from_project_id, link.to_project_id)
+    return "open"
+
+
+def as_dict(link: ProjectLink) -> dict:
+    """Every field the MCP output declares, including null creators and empty lists."""
+    return {
+        "id": link.id,
+        "from_project_id": link.from_project_id,
+        "to_project_id": link.to_project_id,
+        "created_by_agent_id": link.created_by_agent_id,
+        "created_by_key_id": link.created_by_key_id,
+        "created_by_user_id": link.created_by_user_id,
+        "created_at": _iso(link.created_at),
+        "removed_at": _iso(link.removed_at),
+        "removed_by_agent_id": link.removed_by_agent_id,
+        "removed_by_key_id": link.removed_by_key_id,
+        "removed_by_user_id": link.removed_by_user_id,
+        "rule_spec_ids": list(link.rule_spec_ids or []),
+        "contract_spec_ids": list(link.contract_spec_ids or []),
+        "filing": filing_state(link),
+    }
+
+
+def find(db: Session, from_project_id: str, to_project_id: str) -> ProjectLink | None:
+    """The row for this direction, removed or not. None means there is no row."""
+    return _existing(db, from_project_id, (to_project_id or "").strip())
+
+
+def _existing(db: Session, from_project_id: str, to_project_id: str) -> ProjectLink | None:
+    return db.scalar(
+        select(ProjectLink).where(
+            ProjectLink.from_project_id == from_project_id,
+            ProjectLink.to_project_id == to_project_id,
+        )
+    )
+
+
+def assert_ends(db: Session, from_project_id: str, to_project_id: str) -> str:
+    """The target id, after the checks that are not about who is calling.
+
+    A self-link and a missing project are refused before a membership check, so
+    a caller who cannot write the target still hears `itself` or `not_found`
+    rather than a membership they were never going to be asked about.
+    """
+    to_project_id = (to_project_id or "").strip()
+    if not to_project_id:
+        raise Validation("to_project_id is required")
+    if from_project_id == to_project_id:
+        raise Validation("a project cannot link to itself")
+    if db.get(Project, from_project_id) is None:
+        raise NotFound(f"project {from_project_id!r} not found")
+    if db.get(Project, to_project_id) is None:
+        raise NotFound(f"project {to_project_id!r} not found")
+    return to_project_id
+
+
+def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id) -> ProjectLink:
+    """A removed direction can be opened again. The new creator is who opened it."""
+    link.removed_at = None
+    link.removed_by_agent_id = None
+    link.removed_by_key_id = None
+    link.removed_by_user_id = None
+    link.created_by_agent_id = agent_id
+    link.created_by_key_id = key_id
+    link.created_by_user_id = user_id
+    link.created_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def create(
+    db: Session,
+    *,
+    from_project_id: str,
+    to_project_id: str,
+    agent_id: str | None = None,
+    key_id: str | None = None,
+    user_id: str | None = None,
+) -> tuple[ProjectLink, bool]:
+    """Insert the direction, or return the live row that already has it.
+
+    The bool is whether this call inserted or reopened a removed row. A repeat
+    of a live link returns the original creator and does not count as a new
+    link, so the caller writes no second audit. Reopening a removed row does:
+    the link was gone, and this call is what makes it live again.
+    """
+    if not (agent_id or key_id or user_id):
+        raise Validation("a link records who created it")
+    to_project_id = assert_ends(db, from_project_id, to_project_id)
+    found = _existing(db, from_project_id, to_project_id)
+    if found is not None and found.removed_at is None:
+        return found, False
+    if found is not None:
+        return _revive(db, found, agent_id=agent_id, key_id=key_id, user_id=user_id), True
+    link = ProjectLink(
+        id="pjl_" + uuid.uuid4().hex[:12],
+        from_project_id=from_project_id,
+        to_project_id=to_project_id,
+        created_by_agent_id=agent_id,
+        created_by_key_id=key_id,
+        created_by_user_id=user_id,
+        rule_spec_ids=[],
+        contract_spec_ids=[],
+    )
+    db.add(link)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        again = _existing(db, from_project_id, to_project_id)
+        if again is None:
+            raise
+        if again.removed_at is None:
+            return again, False
+        return _revive(db, again, agent_id=agent_id, key_id=key_id, user_id=user_id), True
+    db.refresh(link)
+    return link, True
+
+
+def _require_remover(*, agent_id, key_id, user_id) -> None:
+    if not (agent_id or key_id or user_id):
+        raise Validation("a link records who removed it")
+
+
+def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id) -> bool:
+    """True when this call set `removed_at`. A repeat changes nothing."""
+    if link.removed_at is not None:
+        return False
+    link.removed_at = datetime.now(timezone.utc)
+    link.removed_by_agent_id = agent_id
+    link.removed_by_key_id = key_id
+    link.removed_by_user_id = user_id
+    return True
+
+
+def remove(
+    db: Session,
+    *,
+    from_project_id: str,
+    to_project_id: str,
+    agent_id: str | None = None,
+    key_id: str | None = None,
+    user_id: str | None = None,
+) -> tuple[ProjectLink, bool]:
+    """Mark this direction removed. The bool is whether this call did it.
+
+    No row raises `not_found` naming the direction. That is not the gone
+    sentence: gone means the row is still there with `removed_at` set. A second
+    call returns that row and writes nothing further.
+    """
+    _require_remover(agent_id=agent_id, key_id=key_id, user_id=user_id)
+    to_project_id = (to_project_id or "").strip()
+    if not to_project_id:
+        raise Validation("to_project_id is required")
+    if from_project_id == to_project_id:
+        raise Validation("a project cannot link to itself")
+    found = _existing(db, from_project_id, to_project_id)
+    if found is None:
+        raise NotFound(_absent(from_project_id, to_project_id))
+    changed = _mark_removed(found, agent_id=agent_id, key_id=key_id, user_id=user_id)
+    if changed:
+        db.commit()
+        db.refresh(found)
+    return found, changed
+
+
+def filing_block(db: Session, from_project_id: str, to_project_id: str) -> str | None:
+    """Why a new filing through this direction is refused, or None when it is live.
+
+    Two absences stay distinct. No row is `no link from A to B`. A row with
+    `removed_at` set is `the link from A to B is gone`. A live link returns
+    None — filing is open, which an empty string would not say.
+    """
+    row = _existing(db, from_project_id, to_project_id)
+    if row is None:
+        return _absent(from_project_id, to_project_id)
+    if row.removed_at is not None:
+        return _gone(from_project_id, to_project_id)
+    return None
+
+
+def reaches(db: Session, from_project_id: str) -> list[str]:
+    """Project ids this one links to directly, ordered. Not what those link to.
+
+    A removed direction is absent here. That is "not linked", not "the link is
+    gone" — the row is still listed, and its `filing` says which.
+    """
+    return list(db.scalars(
+        select(ProjectLink.to_project_id)
+        .where(
+            ProjectLink.from_project_id == from_project_id,
+            ProjectLink.removed_at.is_(None),
+        )
+        .order_by(ProjectLink.to_project_id)
+    ).all())
+
+
+def list_touching(db: Session, project_id: str) -> list[dict]:
+    """Links this project is an end of, including ones that were removed.
+
+    `direction` is `out` when it is the source. `filing` is `open` or the gone
+    sentence — never omitted, so a removed link cannot be read as a live one
+    and an empty list cannot be read as "we removed one". An empty list means
+    this project has no link rows; the caller has already found the project.
+    """
+    rows = db.scalars(
+        select(ProjectLink)
+        .where(or_(
+            ProjectLink.from_project_id == project_id,
+            ProjectLink.to_project_id == project_id,
+        ))
+        .order_by(ProjectLink.id)
+    ).all()
+    out = []
+    for row in rows:
+        item = as_dict(row)
+        item["direction"] = "out" if row.from_project_id == project_id else "in"
+        out.append(item)
+    return out
+
+
+# ---- contracts and link rules (GRPH-2580) ------------------------------------
+# A contract is a document owned by the link's `to` project. The linking side
+# can read it and can file a change; it cannot write the row. A link rule on
+# the linking project narrows the default acts and never widens them.
+
+DEFAULT_ACTS = ("read", "file", "dependency", "edit", "withdraw", "note")
+_DEFAULT = frozenset(DEFAULT_ACTS)
+
+_CONTRACT_TOUCH = "backend/app/services/project_links.py"
+
+
+def _documents():
+    from app.services import documents as documents_svc
+    return documents_svc
+
+
+def _contract_payload(doc, link, *, attached: bool, reason: str) -> dict:
+    """Every key, including the nulls. A missing contract is `attached: false`
+    and a reason, never a body that was not looked up."""
+    body = None
+    if doc is not None:
+        body = _documents().body_text(doc)
+    return {
+        "attached": attached,
+        "reason": reason,
+        "id": doc.id if doc is not None else None,
+        "version": doc.version if doc is not None else None,
+        "content_hash": doc.content_hash if doc is not None else None,
+        "body": body,
+        "project_id": link.to_project_id if link is not None else None,
+        "link_id": link.id if link is not None else None,
+    }
+
+
+def _empty_contract(reason: str, link=None) -> dict:
+    return _contract_payload(None, link, attached=False, reason=reason)
+
+
+def load_contract(db: Session, link: ProjectLink, *, missing: str = "raise"):
+    """The governing contract document, or None when the link carries none.
+
+    `contract_spec_ids` naming a document that is not there is not "no contract".
+    `missing="raise"` says which document is gone. `missing="soft"` returns None
+    so a hold on every item read does not raise.
+    """
+    ids = [i for i in (link.contract_spec_ids or []) if isinstance(i, str) and i]
+    if not ids:
+        return None
+    from app.models import Document
+
+    doc = db.get(Document, ids[-1])
+    if doc is None or doc.kind != "contract" or not doc.governing:
+        if missing == "raise":
+            raise NotFound(
+                f"contract document {ids[-1]} is not on the link {link.id}")
+        return None
+    return doc
+
+
+def resolve_live(db: Session, home: str, other: str, link_id: str | None = None) -> ProjectLink:
+    """The one live link between these projects.
+
+    Both directions live is ambiguous until `link_id` names one. A removed row
+    is the gone sentence, not a missing link and not an empty contract.
+    """
+    other = (other or "").strip()
+    if not other:
+        raise Validation("counterparty_project_id is required")
+    if home == other:
+        raise Validation("a project cannot contract with itself")
+    forward = find(db, home, other)
+    backward = find(db, other, home)
+    live = [r for r in (forward, backward) if r is not None and r.removed_at is None]
+    if link_id:
+        match = next((r for r in live if r.id == link_id), None)
+        if match is None:
+            gone = next((r for r in (forward, backward)
+                         if r is not None and r.id == link_id), None)
+            if gone is not None:
+                raise NotFound(_gone(gone.from_project_id, gone.to_project_id))
+            raise NotFound(f"no live link {link_id} between {home} and {other}")
+        return match
+    if len(live) > 1:
+        raise Validation(
+            f"both directions between {home} and {other} are live; pass link_id",
+            hint="name the link whose contract you mean",
+        )
+    if len(live) == 1:
+        return live[0]
+    for row in (forward, backward):
+        if row is not None and row.removed_at is not None:
+            raise NotFound(_gone(row.from_project_id, row.to_project_id))
+    raise NotFound(_absent(home, other))
+
+
+def contract_between(db: Session, home: str, other: str, link_id: str | None = None) -> dict:
+    """The contract either end reads. Same body from both sides.
+
+    The linking side is a read through the link. An adopted rule that drops
+    `read` refuses that call and names itself. The owning side is not that read.
+    """
+    link = resolve_live(db, home, other, link_id)
+    if home == link.from_project_id:
+        from app.security.authz import refuse_if_narrowed
+
+        refuse_if_narrowed(db, link, "read")
+    doc = load_contract(db, link, missing="raise")
+    if doc is None:
+        return _empty_contract("the link carries no contract", link)
+    return _contract_payload(
+        doc, link, attached=True,
+        reason=f"the contract on the link from {link.from_project_id} to {link.to_project_id}",
+    )
+
+
+def contract_for_filed_item(db: Session, item) -> dict:
+    """The contract on the link this item was filed through.
+
+    Always a dict. An ordinary item is not this function's answer — the brief
+    omits the key when `filed_from_project_id` is null. A filed item with no
+    contract says so; it does not omit the field.
+    """
+    home = item.filed_from_project_id
+    if not home:
+        return _empty_contract("no link")
+    link = find(db, home, item.project_id)
+    if link is None:
+        return _empty_contract("no link")
+    if link.removed_at is not None:
+        return _empty_contract("the link is gone", link)
+    doc = load_contract(db, link, missing="soft")
+    ids = [i for i in (link.contract_spec_ids or []) if isinstance(i, str) and i]
+    if doc is None and ids:
+        return _empty_contract(
+            f"contract document {ids[-1]} is not on the link {link.id}", link)
+    if doc is None:
+        return _empty_contract("the link carries no contract", link)
+    return _contract_payload(
+        doc, link, attached=True,
+        reason=f"the contract on the link from {link.from_project_id} to {link.to_project_id}",
+    )
+
+
+def _point_at(link: ProjectLink, doc_id: str) -> None:
+    ids = [i for i in (link.contract_spec_ids or []) if isinstance(i, str)]
+    if ids == [doc_id]:
+        return
+    link.contract_spec_ids = [doc_id]
+
+
+def put_contract(
+    db: Session, *, home_project_id: str, counterparty_project_id: str, body: str,
+    link_id: str | None = None, agent_id: str | None = None, key_id: str | None = None,
+) -> dict:
+    """Write the contract, or file the change on the project that owns it.
+
+    The `to` side of the link owns the document and stores a new version. The
+    `from` side does not write it: the call files a fix there carrying the
+    proposed text, unless an adopted rule drops `file`. The same body is not a
+    new version and files nothing; that reply is a read, so a rule that drops
+    `read` refuses it. An empty body is refused on both sides.
+    """
+    link = resolve_live(db, home_project_id, counterparty_project_id, link_id)
+    if not (body or "").strip():
+        raise Validation("body is empty", hint="a contract needs text")
+    owner = home_project_id == link.to_project_id
+    if owner:
+        doc, wrote = _documents().write_contract_version(
+            db, project_id=link.to_project_id, set_id=link.id, body=body,
+            created_by=(f"agent:{agent_id}" if agent_id else f"key:{key_id or ''}"),
+        )
+        _point_at(link, doc.id)
+        db.commit()
+        db.refresh(doc)
+        db.refresh(link)
+        reason = (
+            f"wrote contract version {doc.version}" if wrote else "the contract is unchanged")
+        return {
+            "edited": wrote,
+            "reason": reason,
+            "contract": _contract_payload(doc, link, attached=True, reason=reason),
+            "filed": None,
+            "audit": wrote,
+            "audit_action": "put_contract",
+            "audit_from": link.from_project_id,
+            "audit_to": link.to_project_id,
+        }
+    from app.hashing import content_hash
+    from app.security.authz import refuse_if_narrowed
+
+    current = load_contract(db, link, missing="soft")
+    if current is not None and current.content_hash == content_hash(body or ""):
+        # Nothing is filed. The reply carries the body, so this is a read.
+        refuse_if_narrowed(db, link, "read")
+        reason = "the contract is unchanged"
+        return {
+            "edited": False,
+            "reason": reason,
+            "contract": _contract_payload(current, link, attached=True, reason=reason),
+            "filed": None,
+            "audit": False,
+            "audit_action": "propose_contract",
+            "audit_from": link.from_project_id,
+            "audit_to": link.to_project_id,
+        }
+    refuse_if_narrowed(db, link, "file")
+    from app.services import items as items_svc
+
+    proposed = (body or "").strip()
+    description = (
+        f"Proposed contract for the link from {link.from_project_id} "
+        f"to {link.to_project_id}.\n\n{proposed}\n\n"
+        "## Acceptance\n"
+        "- the linked project adopts this contract text, or records why it does not\n"
+    )
+    item = items_svc.create_item(
+        db, title="Proposed contract change", description=description, kind="fix",
+        project_id=link.to_project_id, touchpoints=[_CONTRACT_TOUCH],
+        agent_create=True, status="backlog",
+        through_link={"project_id": link.from_project_id, "agent_id": agent_id, "key_id": key_id},
+        reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
+    )
+    reason = (
+        f"an agent on {link.from_project_id} cannot edit the contract; "
+        f"the change was filed on {link.to_project_id}")
+    contract = (
+        _contract_payload(
+            current, link, attached=True,
+            reason=f"the contract on the link from {link.from_project_id} "
+                   f"to {link.to_project_id}")
+        if current is not None else _empty_contract("the link carries no contract", link)
+    )
+    return {
+        "edited": False,
+        "reason": reason,
+        "contract": contract,
+        "filed": {"id": item.key, "project_id": item.project_id, "title": item.title},
+        "audit": True,
+        "audit_action": "propose_contract",
+        "audit_from": link.from_project_id,
+        "audit_to": link.to_project_id,
+    }
+
+
+def _live_outbound(db: Session, project_id: str) -> list[ProjectLink]:
+    return list(db.scalars(select(ProjectLink).where(
+        ProjectLink.from_project_id == project_id,
+        ProjectLink.removed_at.is_(None),
+    )))
+
+
+def _stamp_map(db: Session, links: list[ProjectLink]) -> dict:
+    out = {}
+    for link in links:
+        doc = load_contract(db, link, missing="soft")
+        if doc is None:
+            continue
+        out[link.id] = {
+            "spec_id": doc.id,
+            "version": str(doc.version),
+            "content_hash": doc.content_hash,
+        }
+    return out
+
+
+def stamp_started(db: Session, item) -> bool:
+    """Record the contracts this item is starting against. Once, and not committed.
+
+    A filed item stamps the inbound link it was filed through. Any other item
+    stamps the governing contracts of its project's live outbound links. No
+    governing contract leaves the column null: a later first version is not a
+    hold. Returns whether it wrote.
+    """
+    if item is None or item.contract_at_start is not None:
+        return False
+    if item.filed_from_project_id:
+        link = find(db, item.filed_from_project_id, item.project_id)
+        links = [link] if link is not None and link.removed_at is None else []
+    else:
+        links = _live_outbound(db, item.project_id)
+    stamped = _stamp_map(db, links)
+    if not stamped:
+        return False
+    item.contract_at_start = stamped
+    return True
+
+
+def acknowledge_contracts(db: Session, item) -> None:
+    """Mark each stamped live link's current hash as read. Does not commit.
+
+    A contract that is no longer on the link is acknowledged as "" so a missing
+    document does not flag again until a new body appears. A removed link is
+    skipped: it is not a version change.
+    """
+    if not item.contract_at_start:
+        return
+    ack = {}
+    for link_id in item.contract_at_start:
+        link = db.get(ProjectLink, link_id)
+        if link is None or link.removed_at is not None:
+            continue
+        doc = load_contract(db, link, missing="soft")
+        ack[link_id] = doc.content_hash if doc is not None else ""
+    item.contract_ack = ack
+
+
+def contract_holds(db: Session, item) -> list[dict]:
+    """Contract versions this in-flight item started against that have since moved.
+
+    Empty when there is no stamp, the item is done, the link was removed, the
+    hash is still the one it started against, or the holder has acknowledged
+    the current hash. A governing contract that disappeared is a hold until
+    acknowledged, and the reason says it is no longer on the link.
+    """
+    if item is None or item.status == "done" or not item.contract_at_start:
+        return []
+    ack = item.contract_ack or {}
+    out = []
+    for link_id, stamp in item.contract_at_start.items():
+        if not isinstance(stamp, dict):
+            continue
+        link = db.get(ProjectLink, link_id)
+        if link is None or link.removed_at is not None:
+            continue
+        doc = load_contract(db, link, missing="soft")
+        started = str(stamp.get("version") or "")
+        ack_hash = ack.get(link_id)
+        if doc is None:
+            if ack_hash == "":
+                continue
+            out.append({
+                "link_id": link_id,
+                "from_project_id": link.from_project_id,
+                "to_project_id": link.to_project_id,
+                "started_against": started,
+                "version": "",
+                "spec_id": stamp.get("spec_id"),
+                "content_hash": "",
+                "reason": (
+                    f"the contract on the link from {link.from_project_id} "
+                    f"to {link.to_project_id} is no longer on the link"),
+            })
+            continue
+        if ack_hash == doc.content_hash or stamp.get("content_hash") == doc.content_hash:
+            continue
+        out.append({
+            "link_id": link_id,
+            "from_project_id": link.from_project_id,
+            "to_project_id": link.to_project_id,
+            "started_against": started,
+            "version": str(doc.version),
+            "spec_id": doc.id,
+            "content_hash": doc.content_hash,
+            "reason": (
+                f"the contract on the link from {link.from_project_id} "
+                f"to {link.to_project_id} moved from version {started} to {doc.version}"),
+        })
+    return out
+
+
+def validate_link_rule(db: Session, project_id: str, params: dict) -> ProjectLink:
+    """A link rule narrows the default acts and names a live outbound link.
+
+    An act outside the default is a widen, refused for a person and an agent.
+    An allow list of every default act changes nothing, so it is refused too.
+    An empty list is a real narrowing: the link allows nothing.
+    """
+    if not isinstance(params, dict):
+        raise Validation("link_reach params must be an object")
+    allow = params.get("allow")
+    if not isinstance(allow, list) or any(not isinstance(a, str) or not a for a in allow):
+        raise Validation(
+            "link_reach allow must be a list of acts",
+            hint="name acts from " + ", ".join(DEFAULT_ACTS),
+        )
+    outside = [a for a in allow if a not in _DEFAULT]
+    if outside:
+        raise Validation(
+            f"a link rule cannot widen reach with {', '.join(outside)}; "
+            f"it only narrows {', '.join(DEFAULT_ACTS)}",
+            hint="drop the act that is not one of the default link acts",
+        )
+    if set(allow) >= _DEFAULT:
+        raise Validation(
+            "a link rule narrows; naming every default act leaves the link unchanged",
+            hint="omit at least one of " + ", ".join(DEFAULT_ACTS),
+        )
+    to = params.get("to_project_id")
+    if not isinstance(to, str) or not to.strip():
+        raise Validation("link_reach needs to_project_id")
+    target = to.strip()
+    link = find(db, project_id, target)
+    if link is None or link.removed_at is not None:
+        raise Validation(
+            f"no live link from {project_id} to {target}",
+            hint="adopt the link rule on the linking project, against a live link",
+        )
+    return link
+
+
+def attach_rule(db: Session, link: ProjectLink, rule_id: str) -> None:
+    """Record the rule on the link. A second attach of the same id changes nothing."""
+    ids = [i for i in (link.rule_spec_ids or []) if isinstance(i, str)]
+    if rule_id in ids:
+        return
+    link.rule_spec_ids = [*ids, rule_id]
+
+
+def _active_link_rules(db: Session, link: ProjectLink) -> list[tuple[str, frozenset]]:
+    """Active attached `link_reach` rules for this direction, each as (rule id, allow).
+
+    An observing rule does not narrow. A rule that is not on `rule_spec_ids`
+    does not narrow. An allow entry outside the default is ignored, so a stored
+    list cannot widen what the link already allows.
+    """
+    ids = {i for i in (link.rule_spec_ids or []) if isinstance(i, str)}
+    if not ids:
+        return []
+    from app.services import custom_rules
+
+    out = []
+    for row in custom_rules.rows_for_project(db, link.from_project_id):
+        if row.rule_id not in ids or row.primitive != "link_reach" or row.state != "active":
+            continue
+        params = row.params or {}
+        if params.get("to_project_id") != link.to_project_id:
+            continue
+        allow = params.get("allow")
+        if not isinstance(allow, list):
+            continue
+        out.append((row.rule_id, frozenset(a for a in allow if a in _DEFAULT)))
+    return out
+
+
+def narrowed(db: Session, link: ProjectLink, act: str) -> tuple[str, str] | None:
+    """`(rule_id, hint)` when an adopted link rule excludes `act`, else None.
+
+    No attached active rule means the default reach stands. The rule id is the
+    first rule whose allow list does not contain the act. The hint names that
+    rule and the acts the intersection still allows.
+    """
+    rules = _active_link_rules(db, link)
+    if not rules:
+        return None
+    effective = set(_DEFAULT)
+    for _, allow in rules:
+        effective &= allow
+    if act in effective:
+        return None
+    remaining = ", ".join(a for a in DEFAULT_ACTS if a in effective) or "nothing"
+    for rule_id, allow in rules:
+        if act not in allow:
+            return rule_id, (
+                f"{rule_id} narrows the link to {remaining}; {act} is outside that allow list")
+    rule_id = rules[0][0]
+    return rule_id, f"{rule_id} narrows the link to {remaining}; {act} is outside that allow list"

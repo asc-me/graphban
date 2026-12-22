@@ -195,6 +195,34 @@ class NeverRegistered(LaunchFailed):
         self.said = said
 
 
+class VendorRefused(NeverRegistered):
+    """The vendor's API refused the model before the child could register (GRPH-2629).
+
+    Still a `NeverRegistered`: a drain that sees three of these still marks the adapter
+    dead. A subclass so a bench run can name it `vendor_refused` instead of plumbing.
+    qwen-code exits 0, prints `[API Error: 403 ...]` on stdout, and always warns about
+    `--yolo` on stderr — the warning is not this failure.
+    """
+
+
+class ModelLimited(LaunchFailed):
+    """One model's usage limit, not a dead adapter and not the whole account (GRPH-2665).
+
+    Not a `NeverRegistered`: three of those mark the adapter dead, and a Fable limit is
+    not Opus being broken. `reset_at` is the parsed instant the model can be offered
+    again; None means the vendor's clock could not be read and the hold lasts this process.
+    """
+
+    def __init__(self, message: str, adapter: str = "", said: str = "", model: str = "",
+                 reset_text: str = "", reset_at=None) -> None:
+        super().__init__(message)
+        self.adapter = adapter
+        self.said = said
+        self.model = model
+        self.reset_text = reset_text
+        self.reset_at = reset_at
+
+
 class VendorLimit(LaunchFailed):
     """The VENDOR ACCOUNT is out of quota — not a broken adapter (GRPH-829).
 
@@ -531,6 +559,19 @@ def _resolved(path: str) -> str:
         return path
 
 
+def _model_limit(line: str):
+    """A named-model usage limit in the child's last line, or None (GRPH-2665).
+
+    Imported here: `drain_outcome` does not import `spawn`, and a module-level import
+    the other way would close that loop the first time both load.
+    """
+    if not line:
+        return None
+    from .drain_outcome import parse_model_limit
+
+    return parse_model_limit(line)
+
+
 def _account_limit(child: Child) -> str:
     """What the child's adapter makes of its output, or "" when the adapter is unknown here.
 
@@ -555,6 +596,8 @@ _VENDOR_QUOTA_MARKS = ("insufficient_quota", "rate_limit")
 _VENDOR_AUTH_MARKS = ("Not logged in",)
 VENDOR_QUOTA = "vendor_quota"
 VENDOR_AUTH = "vendor_auth"
+#: GRPH-2629. The vendor API refused the model. Not plumbing, and not a quota clock.
+VENDOR_REFUSED = "vendor_refused"
 
 
 def _vendor_said(record: dict) -> str:
@@ -598,17 +641,40 @@ def readable_stdout(stdout: str) -> str:
 def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
 
-    `reason` is `vendor_quota`, `vendor_auth` or `never_registered`; `line` is the vendor's
-    own line that decided it, or "". Quota outranks auth: an exhausted plan is the clock an
-    operator waits on, and a login prompt printed beside it is not the cause.
+    `reason` is `vendor_quota`, `vendor_auth`, `vendor_refused` or `never_registered`;
+    `line` is the vendor's own line that decided it, or "". Quota outranks auth: an
+    exhausted plan is the clock an operator waits on, and a login prompt printed beside
+    it is not the cause. A vendor API error (`[API Error:`) outranks a plain
+    never-registered exit (GRPH-2629): qwen-code prints it on stdout and a yolo warning
+    on stderr, and the warning is not the cause.
     """
-    stdout = readable_stdout(stdout)
+    raw = stdout or ""
+    stdout = readable_stdout(raw)
     for reason, marks in ((VENDOR_QUOTA, _VENDOR_QUOTA_MARKS), (VENDOR_AUTH, _VENDOR_AUTH_MARKS)):
         for stream in (stdout or "", stderr or ""):
             for line in stream.splitlines():
                 if any(mark in line for mark in marks):
                     return reason, line.strip()
+    from .adapters import vendor_api_error  # lazy: adapters import this module
+
+    said = vendor_api_error(raw)
+    if said:
+        return VENDOR_REFUSED, said
     return Reason.NEVER_REGISTERED.value, ""
+
+
+def _ahead_of_stderr(message: str, refusal: str) -> str:
+    """Quote `refusal` before the stderr tail. Empty `refusal` leaves `message` unchanged.
+
+    Bench keeps 200 characters of this message. The stderr tail used to come first, so
+    a qwen-code yolo warning filled the cut and the 403 on stdout was never shown.
+    """
+    if not refusal:
+        return message
+    head, sep, tail = message.partition("stderr tail:")
+    if not sep:
+        return f"{message}\nvendor_refused: {refusal}"
+    return f"{head}vendor_refused: {refusal}\nstderr tail:{tail}"
 
 
 def last_output_line(stdout: str, stderr: str) -> str:
@@ -714,8 +780,14 @@ def await_registration(
     window: float = REGISTRATION_WINDOW,
     poll: float = 1.0,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
     """Block until the child appears on the roster, or kill it and say which adapter.
+
+    `clock` is read for the deadline check only, on the same scale as `child.started_at`
+    (monotonic). Injected so a test can advance time by its polls rather than by the wall
+    clock (GRPH-2586): a loaded runner descheduled for longer than a short window used to
+    give up before the first poll.
 
     **Matched on the worktree, then on which row can be this child.** The worktree is
     what the child reports and what this supervisor created. It is not unique across
@@ -806,30 +878,50 @@ def await_registration(
                     f"child can start until it resets. It said: {said}",
                     adapter=child.adapter, said=said,
                 )
-            raise NeverRegistered(
+            # GRPH-2665. A named model's usage limit (Fable, not the session) is that model
+            # only. Checked after the account limit so "session limit" stays VendorLimit.
+            limited = _model_limit(last)
+            if limited is not None:
+                raise ModelLimited(
+                    f"adapter {child.adapter!r}: model {limited.model!r} is at its usage "
+                    f"limit until {limited.reset_text}. It said: {last[:240]}",
+                    adapter=child.adapter, said=last[:240], model=limited.model,
+                    reset_text=limited.reset_text, reset_at=limited.reset_at,
+                )
+            # Both streams named, and both PRINTED. An empty stderr used to be rendered as
+            # an empty tail with no hint that the other stream existed, which is how a
+            # message sitting in stdout.log stayed unread through a whole wave.
+            # A vendor API error is quoted AHEAD of the stderr tail (GRPH-2629): qwen-code's
+            # stderr is the yolo warning, and a 200-character cut kept only that warning.
+            refusal = line if why == VENDOR_REFUSED else ""
+            message = _ahead_of_stderr(
                 f"adapter {child.adapter!r}: child exited {code} before registering.\n"
-                # Both streams named, and both PRINTED. An empty stderr used to be rendered as
-                # an empty tail with no hint that the other stream existed, which is how a
-                # message sitting in stdout.log stayed unread through a whole wave.
                 f"stderr tail:\n{child.tail()}\n"
                 f"stdout tail:\n{child.tail(_STDOUT)}",
-                adapter=child.adapter, said=last[:240],
+                refusal,
             )
+            kind = VendorRefused if refusal else NeverRegistered
+            raise kind(message, adapter=child.adapter, said=last[:240])
 
         if (agent := matched()) is not None:
             return agent
 
-        if time.monotonic() >= deadline:
+        if clock() >= deadline:
             stop(child, Reason.NEVER_REGISTERED)
-            raise NeverRegistered(
+            out, err = child.stdout_text(), child.tail(_STDERR, 200)
+            why, line = unregistered_exit_reason(out, err)
+            refusal = line if why == VENDOR_REFUSED else ""
+            said = refusal or last_output_line(out, err)
+            message = _ahead_of_stderr(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "
                 "the silent drop — it burns money and produces nothing while the roster "
                 f"just shows one agent fewer.\nstderr tail:\n{child.tail()}\n"
                 f"stdout tail:\n{child.tail(_STDOUT)}",
-                adapter=child.adapter,
-                said=last_output_line(child.stdout_text(), child.tail(_STDERR, 200))[:240],
+                refusal,
             )
+            kind = VendorRefused if refusal else NeverRegistered
+            raise kind(message, adapter=child.adapter, said=said[:240])
         sleep(poll)
 
 

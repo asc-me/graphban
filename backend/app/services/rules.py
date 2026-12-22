@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +35,37 @@ CHANNELS = ("context", "skill", "doc")
 #: never derives or overrides it.
 RISKS = ("high", "standard")
 GITOPS_ALL_MODELS = gitops.GITOPS_MODELS
+
+def matches_shared(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """True when `path` is a shared file: exact, a `/` or `/**` prefix, or a glob.
+
+    `**/name` matches `name` at the repo root as well as any directory. `docs/**` matches
+    `docs` and everything under it. The fleet's `worktree.path_matches` is the same rule
+    for the merge-time regeneration; keep them together.
+    """
+    path = (path or "").strip().replace("\\", "/")
+    if not path:
+        return False
+    for raw in patterns or ():
+        pat = (raw or "").strip().replace("\\", "/")
+        if not pat:
+            continue
+        if path == pat or (pat.endswith("/") and path.startswith(pat)):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if prefix and (path == prefix or path.startswith(prefix + "/")):
+                return True
+            continue
+        if pat.startswith("**/"):
+            rest = pat[3:]
+            if rest and (path == rest or path.endswith("/" + rest)
+                         or fnmatch.fnmatchcase(path, rest)):
+                return True
+        if any(c in pat for c in "*?[") and fnmatch.fnmatchcase(path, pat):
+            return True
+    return False
+
 
 REPO_URL = "https://github.com/asc-me/graphban"
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -162,6 +194,30 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "and cannot change it; the org never turns publishing on for a machine.",
          "enforced", _src("app/routers/platform.py", "_refuse_unless_box_admin"), "code",
          scope="org", risk="standard"),
+    Rule("release.hosted_channel", "build", "A hosted box's channel is the operator's",
+         "The release channel is instance-wide, and fleet and the CLI install from it. On a "
+         "hosted box the operator sets it; a signed-in tenant, platform admin included, is "
+         "refused and the stored channel does not change.",
+         "enforced", _src("app/routers/platform.py", "_refuse_channel_change"), "code",
+         scope="org", risk="standard"),
+    Rule("release.channel_needs_box_admin", "build", "The release channel needs a box admin",
+         "On a self-hosted box the release channel is the box's choice. A signed-in member who "
+         "is not a box admin is refused; the operator, or an owner or admin of one of their "
+         "projects, sets it.",
+         "enforced", _src("app/routers/platform.py", "_refuse_channel_change"), "code",
+         scope="org", risk="standard"),
+    Rule("github_app.hosted_operator", "build", "A hosted box's GitHub App is the operator's",
+         "The App belongs to the box's org and its private key is a box secret. On a hosted "
+         "box the operator connects it; the callback that receives the App's id and key is "
+         "refused for a signed-in tenant, platform admin included.",
+         "enforced", _src("app/routers/settings.py", "github_app_callback"), "code",
+         scope="org", risk="standard"),
+    Rule("github_app.reach_needs_app", "build", "Reach is asked only for a connected App",
+         "Checking whether the App's installation reaches each project's repository needs an "
+         "App to ask with. With none connected the check is refused and says to create one "
+         "first; a repository GitHub could not be asked about is `unknown`, not this refusal.",
+         "enforced", _src("app/routers/settings.py", "check_github_app_reach"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
@@ -201,6 +257,28 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "and its custom and adopted rules stop holding and recording. Its history stays "
          "readable.",
          "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code",
+         risk="standard"),
+    Rule("project_links.write_membership", "plan",
+         "A project link needs write membership on the target",
+         "Creating or removing a link is refused, naming the project, when the person who "
+         "minted the calling key cannot write the target. A missing project stays not-found "
+         "(GRPH-2576).",
+         "enforced", _src("app/security/authz.py", "require_write_membership"), "code",
+         risk="standard"),
+    Rule("project_links.reach", "plan",
+         "A project link lets the linking side read and file, not build",
+         "Through a live link, an agent holding the linking project may read the linked "
+         "project's items, PRDs and specs, file an item there, and add a dependency from "
+         "one of its own items. Until the linked project claims an item this project filed, "
+         "the linking project may edit its description, acceptance and touchpoints, withdraw "
+         "it, or add a note. Once that project claims it, or the item leaves backlog and next, "
+         "only a note. It never sets status, and an item it did not file stays refused. A "
+         "claim, review, sign-off or PRD edit is refused, naming the link and the tool. A "
+         "removed link refuses a read or a filing with the gone sentence; an update after "
+         "removal stays the scope sentence. An adopted link rule on the linking project "
+         "narrows that reach and never widens it; an act outside the adopted allow list "
+         "is refused naming that rule (GRPH-2577, GRPH-2578, GRPH-2580).",
+         "enforced", _src("app/security/authz.py", "through_link"), "code",
          risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
          "Whether this box's secrets and signup are safe to expose is read only by its operator "
@@ -459,7 +537,7 @@ LIBRARY_RISK: dict[str, str] = {
     "merge.done_predicates": "high",          # done without the predicates (suite_green, ...)
     "review.sign_off_before_done": "high",    # done without review
     "build.undeclared_files": "high",         # a change outside declared files
-    "plan.exclusive_areas": "high",           # colliding migrations: two heads, broken upgrade
+    "plan.exclusive_areas": "high",           # two items on one single-writer path
     # standard: the record was incomplete, or the rule shapes process.
     "review.evidence_attached": "standard",   # missing evidence
     "review.distinct_vendor": "standard",
@@ -467,6 +545,7 @@ LIBRARY_RISK: dict[str, str] = {
     "build.found_bug": "standard",
     "build.test_scope": "standard",
     "build.generated_files": "standard",
+    "plan.shared_files": "standard",      # docs, generated files and lockfiles do not chain
     "plan.path_classes": "standard",
 }
 

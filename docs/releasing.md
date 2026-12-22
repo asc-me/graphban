@@ -5,19 +5,63 @@ nothing; `graphban-fleet` runs waves and brings httpx. One shared version number
 `gban` release every time an adapter changed.
 
 ```bash
-git tag cli-v0.2.0   && git push origin cli-v0.2.0     # publishes graphban-cli
-git tag fleet-v0.3.1 && git push origin fleet-v0.3.1   # publishes graphban-fleet
+git tag cli-v0.2.0rc1   && git push origin cli-v0.2.0rc1    # publishes graphban-cli 0.2.0rc1
+git tag cli-v0.2.0      && git push origin cli-v0.2.0       # same commit: publishes 0.2.0
+git tag fleet-v0.3.1rc1 <bump-head> && git push origin fleet-v0.3.1rc1  # publishes graphban-fleet 0.3.1rc1
+git tag fleet-v0.3.1    <bump-head> && git push origin fleet-v0.3.1     # same commit: publishes 0.3.1
 ```
+
+A Beta cut is the tag `cli-vX.Y.ZrcN` or `fleet-vX.Y.ZrcN`, and pyproject carries that
+rc version. Bump to the rc with the script, never by hand (GRPH-2663):
+
+```bash
+python3 scripts/graphban_release.py fleet-bump 0.3.1rc1   # fleet: pyproject, uv.lock, gbagent row, RELEASED_WITH
+python3 scripts/graphban_release.py cli-bump 0.2.0rc1     # cli: cli/pyproject.toml and cli/uv.lock
+```
+
+Merge that change, then push the rc tag **on the reviewed bump head — the PR head commit
+(`<bump-head>` above) — not the squash-merge commit** (GRPH-2667). `fleet-bump` prints this
+step. With drains merging continuously, the merge commit almost always carries backend
+changes newer than the published CalVer, and `check-fleet-tag` refuses a fleet tag on it;
+the bump head was cut from main right after the CalVer published, so it passes. When the
+refusal knows the bump PR head (`check-fleet-tag <tag> --pr <number-or-branch>`), it names
+that head and suggests tagging it instead of cutting another CalVer. An rc sorts before its
+final, so `fleet-bump 0.3.1rc1` is refused once the tree says `0.3.1`, and a later `rc2` or
+the final is accepted.
+
+A fleet and CLI bump can share one PR after the box stamp (GRPH-2699). The CLI bump
+writes the `"version"` field of `backend/scripts/gban_skills.json`, which the image pack
+reads, and that field is not a backend change: `check-fleet-tag` does not refuse the fleet
+tag for it, and it does not move `RELEASED_WITH`. A change to that file beyond `"version"`,
+or any other file under `backend/`, is still a backend change and is still refused until a
+CalVer carries it.
+
+Do not tag the final first to let `beta-pypi` upload `rc1`: that spends the final tag's name,
+and the release can never be promoted. The workflow publishes the rc tag. `check-major-bump` accepts the rc tag. The rc
+and the final of the same `X.Y.Z` are not a major bump: the notes were required when
+the rc was tagged, and the promotion is not compared with the older line again.
+
+Promotion is the final tag on **that same commit** — the reviewed bump head the rc tag sits
+on, not a later merge. pyproject still says `X.Y.ZrcN`.
+`check-tag-version` accepts that, and `beta-pypi` sets the built version from the tag
+(`X.Y.Z`) before `uv build`. The wheel is the final. The commit is the pre-release's
+commit. A second commit that only bumps the version is a different commit and is refused.
+
+A final tag with no Beta pre-release is not a promotion. The workflow still rewrites it
+to `X.Y.Zrc1` (`beta-pypi`) and does not upload the final, so pip's default install stays
+on the last final version. The tag and the committed pyproject still have to agree
+before that rewrite.
 
 `.github/workflows/release-cli.yml` and `release-fleet.yml` each build one package, **refuse
 when the tag and the pyproject version disagree**, run `twine check`, and upload through PyPI
-trusted publishing. Bump the version in `cli/pyproject.toml` or `fleet/pyproject.toml` first —
-the tag does not set it, it asserts it.
+trusted publishing. Bump the version first — `cli-bump` for `cli/pyproject.toml` and
+`cli/uv.lock`, `fleet-bump` for fleet — the tag does not set it, it asserts it.
 
 **For fleet, bump with the script, not by hand** (GRPH-2526):
 
 ```bash
-python3 scripts/graphban_release.py fleet-bump 0.3.1
+python3 scripts/graphban_release.py fleet-bump 0.3.1rc1   # a Beta cut
+python3 scripts/graphban_release.py fleet-bump 0.3.1      # a final with no Beta
 ```
 
 One change writes `fleet/pyproject.toml`, `fleet/uv.lock`, gbagent's row in
@@ -43,6 +87,31 @@ release is not approving the other.
 The refusal is not fussiness. A version number on PyPI **can never be reused**: a wrong one
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
+
+## Roll out a new gbfleet: one canary host first
+
+Publishing is not the end of a fleet release. After the PyPI check — `pip index versions
+graphban-fleet` (or the project page) shows the new version — roll it out to **one drain
+host first**, never to every host at once (GRPH-2618). `fleet-bump` prints this step as its
+last line.
+
+1. **Upgrade the canary.** Pick one drain host — the canary — and upgrade gbfleet there
+   only. Every other host stays on the previous version.
+2. **Watch one full `--line` cycle.** Run, or wait for the service to run, one complete cycle
+   of a `--line` drain on the canary: the run kind with no single PRD, which reads every
+   scope a line holds (cross-project waits included). A `--prd` wave does not exercise those
+   passes and does not count. A cycle takes about two minutes.
+3. **Read its exit.** It passes on `idle`, `idle-with-waits`, or a cycle that seated a child
+   on work. It fails on `stall` (the watchdog's `no progress … last action: …`), `stalled`,
+   `server_error`, `config`, or a traceback.
+4. **Only then upgrade the other hosts.** They wait until the canary passes. A failed canary
+   is one host to pin back to the previous version (`pip install graphban-fleet==<previous>`)
+   and a fix to tag, not a fleet to recover.
+
+Why: gbfleet 0.18.75 was tagged and installed on every drain host on both machines in one
+step. Its new cross-project wait pass killed every `--line` and `--drain` run for hours
+(GRPH-2614). One `--line` cycle on one host would have shown `stall … last action: start`
+in two minutes, before the rest were upgraded.
 
 ## Major versions and their release notes
 
@@ -137,3 +206,9 @@ generates.
 Neither formula can be written until the packages are on PyPI: a formula's `url` is a release
 artifact, and there is nothing to point at yet. That ordering is the reason this file has the
 sections in this order.
+
+`release-cli.yml` does not bump the formula. Its `homebrew-channel` step only prints
+`homebrew_follows=true` for a Stable `cli-vX.Y.Z` tag, and `homebrew_follows=false` for a
+Beta tag. The bump is a commit of `Formula/gban.rb` in
+[`asc-me/homebrew-tap`](https://github.com/asc-me/homebrew-tap), after that Stable publish.
+A Beta publish leaves the tap where it is.

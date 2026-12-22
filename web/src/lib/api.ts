@@ -1,5 +1,5 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
-import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
+import type { Machine, ConnectedRepos, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -228,6 +228,32 @@ export interface HttpsStatus {
   https_port?: number; https_url?: string | null;
 }
 
+/** The org's GitHub App (GRPH-2631). `unknown` is "GitHub could not be asked", which is a
+ *  different answer from `not_installed` — GitHub saying the App is not on that repository. */
+export type GitHubAppReach =
+  | "reachable" | "not_installed" | "unknown" | "no_repository" | "not_github";
+export interface GitHubAppProject {
+  project_id: string; name: string; tag: string; repository: string;
+  state: GitHubAppReach; installation_id: string; detail: string;
+}
+export interface GitHubAppSummary {
+  app_id: string; slug: string; name: string; owner: string; html_url: string;
+  key_set: boolean; key_fingerprint: string; key_updated_at: string | null; install_url: string;
+}
+export interface GitHubAppView {
+  state: "not_connected" | "pending" | "connected";
+  permissions: Record<string, string>;
+  app: GitHubAppSummary | null;
+  manifest: { org: string; expires_at: string } | null;
+  projects: GitHubAppProject[];
+  reach_checked_at: string | null;
+  reach_problem: string;
+}
+export interface GitHubAppManifest {
+  url: string; manifest: Record<string, unknown>; state: string;
+  redirect_url: string; expires_at: string;
+}
+
 class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -344,6 +370,31 @@ export interface OwnerCloseBody {
   kind?: "merged" | "verified";
   note?: string;
   url?: string;
+}
+
+/** A project-link row (GRPH-2575/2576). Null creator fields are unused identities, not "unknown". */
+export interface ProjectLink {
+  id: string;
+  from_project_id: string;
+  to_project_id: string;
+  created_by_agent_id: string | null;
+  created_by_key_id: string | null;
+  created_by_user_id: string | null;
+  created_at: string | null;
+  removed_at: string | null;
+  removed_by_agent_id: string | null;
+  removed_by_key_id: string | null;
+  removed_by_user_id: string | null;
+  rule_spec_ids: string[];
+  contract_spec_ids: string[];
+  /** `open` while filing works, or the sentence that the link is gone. */
+  filing: string;
+}
+
+/** GET /projects/{id}/links adds which end this project is. */
+export interface ProjectLinkView extends ProjectLink {
+  /** `out` when this project is the source; `in` when it is the target. */
+  direction: "out" | "in";
 }
 
 export const api = {
@@ -653,6 +704,9 @@ export const api = {
       body: JSON.stringify(body),
     }),
   machines: () => request<Machine[]>("/machines"),
+  /** GRPH-2692: per repository on the project's list, the machines that connected it. */
+  connectedRepos: (projectId: string) =>
+    request<ConnectedRepos>(`/machines/repos?project_id=${encodeURIComponent(projectId)}`),
   /** GRPH-P106 Detection: what AI settings may offer — per harness, its best same-host state. */
   machineHarnesses: () => request<HarnessOffer[]>("/machines/harnesses"),
   /** GRPH-2084: point a project's chat at a harness through the bridge token the server holds.
@@ -721,6 +775,12 @@ export const api = {
   // `refresh` bypasses the server's one-minute cache (the Check button).
   updateCheck: (refresh = false) =>
     request<UpdateCheck>(`/platform/update-check${refresh ? "?refresh=true" : ""}`),
+  /** Stable or Beta. Check, Install and the nightly pass follow it. */
+  setUpdateChannel: (channel: "stable" | "beta") =>
+    request<{ channel: string }>("/platform/update-channel", {
+      method: "PATCH",
+      body: JSON.stringify({ channel }),
+    }),
   // The current Install's steps, from its log. Bounded per call: the API is recreated near
   // the end of an install, and a request held by that must not hold the poll.
   updateProgress: async (timeoutMs: number): Promise<UpdateProgress> => {
@@ -792,6 +852,23 @@ export const api = {
     const qs = q.toString();
     return request<LogExportSampleResponse>(`/settings/log-export/sample${qs ? `?${qs}` : ""}`);
   },
+  // The org's own GitHub App (GRPH-2631). One App for the whole box, so none of these takes a
+  // project id. The private key is write-only: no method here reads one back.
+  githubApp: () => request<GitHubAppView>("/settings/github-app"),
+  githubAppManifest: (body: { org: string; name: string }) =>
+    request<GitHubAppManifest>("/settings/github-app/manifest", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  githubAppRotateKey: (privateKey: string) =>
+    request<GitHubAppView>("/settings/github-app/key", {
+      method: "POST",
+      body: JSON.stringify({ private_key: privateKey }),
+    }),
+  githubAppCheckReach: () =>
+    request<GitHubAppView>("/settings/github-app/reach", { method: "POST" }),
+  githubAppDisconnect: () =>
+    request<GitHubAppView>("/settings/github-app", { method: "DELETE" }),
   usage: (rangeDays = 30) =>
     request<UsageAggregate>(`/usage?range_days=${rangeDays}`),
   usageCsv: (rangeDays = 30) =>
@@ -1214,6 +1291,13 @@ export const api = {
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
   prd: (id: string) => request<Prd>(`/prds/${id}`),
+  prdRenumbers: (id: string) =>
+    request<PrdRenumberNotice[]>(`/prds/${encodeURIComponent(id)}/renumbers`),
+  dismissPrdRenumber: (id: string, noticeId: number) =>
+    request<{ dismissed: boolean }>(
+      `/prds/${encodeURIComponent(id)}/renumbers/${noticeId}/dismiss`,
+      { method: "POST" },
+    ),
   /** GRPH-2307: the PRD's watcher opt-in, and whether this person may switch it. */
   prdWatcherOptIn: (id: string) =>
     request<WatcherOptIn>(`/prds/${encodeURIComponent(id)}/watcher-opt-in`),
@@ -1738,6 +1822,21 @@ export const api = {
 
   updateProject: (id: string, body: Partial<Project>) =>
     request<Project>(`/projects/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  /** Links this project is an end of, removed rows included (GRPH-2658). */
+  projectLinks: (id: string) =>
+    request<{ results: ProjectLinkView[] }>(`/projects/${encodeURIComponent(id)}/links`),
+  /** Outgoing link. 403 detail names a missing write membership on the target. */
+  createProjectLink: (id: string, toProjectId: string) =>
+    request<ProjectLink>(`/projects/${encodeURIComponent(id)}/links`, {
+      method: "POST",
+      body: JSON.stringify({ to_project_id: toProjectId }),
+    }),
+  /** Either end may remove. Items already filed in the target stay. */
+  removeProjectLink: (id: string, linkId: string) =>
+    request<ProjectLink>(
+      `/projects/${encodeURIComponent(id)}/links/${encodeURIComponent(linkId)}`,
+      { method: "DELETE" },
+    ),
   setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean }) =>
     request<Project>(`/projects/${id}/publish-to-org`, { method: "PUT", body: JSON.stringify(body) }),
   /** GRPH-2406: new approvals start opted in to the standing watcher. Owner or admin; changes no existing PRD. */

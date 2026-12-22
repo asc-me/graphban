@@ -72,6 +72,14 @@ class Drain(Base):
     # the agent presence timeout (150s by default); a drain whose hosts sit on slow links may
     # set a longer window here.
     lease_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # GRPH-2612. Null is "not measured", not zero waits. Hosts post their own slice
+    # under `by_host` so one declaration does not erase another's.
+    reservation_waits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # GRPH-2633 (P134 "Seeing the GitHub budget"). Null is "no host has reported a
+    # GitHub rate limit", not "no limit was hit". Hosts post their own slice under
+    # `by_host` so one declaration does not erase another's; the payload aggregates
+    # the last event per identity across hosts.
+    github_rate_limits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow,
                                                  onupdate=_utcnow)
@@ -82,6 +90,8 @@ class Drain(Base):
         cascade="all, delete-orphan", order_by="DrainLease.granted_at")
     hosts: Mapped[list["DrainHost"]] = relationship(
         cascade="all, delete-orphan", order_by="DrainHost.host")
+    cycles: Mapped[list["DrainCycle"]] = relationship(
+        cascade="all, delete-orphan", order_by="DrainCycle.finished_at")
 
 
 class DrainScope(Base):
@@ -123,7 +133,8 @@ class DrainLease(Base):
     UNIQUE, so no item is ever leased to two hosts at once — the schema is the arbiter, not a
     read-then-write. A row whose `expires_at` has passed is lapsed: another host may take it,
     after checking that `branch` did not move past `head` (the last commit the holder
-    reported), or it is held for a person instead of being built twice.
+    reported). When it moved with work that has not landed, the items whose lease names
+    that branch are held for a person instead of being built twice (GRPH-2677).
     """
 
     __tablename__ = "drain_leases"
@@ -145,24 +156,76 @@ class DrainLease(Base):
 
 
 class DrainHost(Base):
-    """What one host attached to a drain declared on its latest cycle (GRPH-2411).
+    """What one host attached to a drain declared on its latest cycle (GRPH-2411, GRPH-2596).
 
-    One row per (drain, host): a host that restarts registers a new supervisor agent and
-    overwrites its own row. `seen_at` older than the drain's lease window is a host that has
-    stopped declaring, and is reported as not live, never dropped silently.
+    One row per (drain, host id) once the host declares an id. Two machines may report the
+    same hostname; the id is what distinguishes them, and it is unique per drain when set.
+    A row with no id is an older client, still one per hostname. `seen_at` older than the
+    drain's lease window is a host that has stopped declaring, and is reported as not live,
+    never dropped silently.
     """
 
     __tablename__ = "drain_hosts"
-    __table_args__ = (UniqueConstraint("drain_id", "host", name="uq_drain_host"),)
+    __table_args__ = (UniqueConstraint("drain_id", "host_id", name="uq_drain_host_id"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
                                           index=True)
     host: Mapped[str] = mapped_column(String)
+    # The random id the host saved. NULL means this declaration carried none — an older
+    # client, not a collision, and not "nobody looked".
+    host_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The secret the last accepted declaration of `host_id` returned (GRPH-2596). A
+    # restart sends it and keeps the id; it is not part of the hosts list, because a
+    # reader of that list could otherwise declare as this machine. NULL: none issued.
+    host_proof: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The agent a copied proof displaced, the proof that agent still holds, and that
+    # row's seen_at at the displacement. The agent can take the id back until
+    # prior_seen_at plus the lease window, which is as long as it could still be live.
+    # A renewal by the new holder does not clear it. NULL: nobody to reclaim.
+    prior_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    prior_proof: Mapped[str | None] = mapped_column(String, nullable=True)
+    prior_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     agent_id: Mapped[str] = mapped_column(String)
     # How many MORE seats the host offered this cycle; NULL is "could not measure".
     capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)
     adapters: Mapped[list] = mapped_column(JSON, default=list)
     # Seats (live children) the host runs for this drain now.
     seats: Mapped[int] = mapped_column(Integer, default=0)
+    # GRPH-2594. Public scope keys this host may seat. Empty or NULL seats the whole record.
+    # Replaced on every declaration, so a host that stops naming a limit seats everything again.
+    scopes: Mapped[list] = mapped_column(JSON, nullable=True, default=list)
+    # GRPH-2598. What this declaration measured: usable adapter names plus "gh"
+    # and/or "push". NULL is not a list — a row from before the column, or a post
+    # that omitted the field — and the merger lease reads it as lacking gh. An
+    # empty list is a declaration that measured none. Unread is not "has gh".
+    capabilities: Mapped[list | None] = mapped_column(JSON, nullable=True, default=None)
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class DrainCycle(Base):
+    """One finished drain cycle on one host (GRPH-2627).
+
+    A row is a cycle that ended, not a declaration still in progress. `stalled` is
+    always set: a missing stall is not a clean cycle, so the column is not nullable.
+    `channel` is `beta`, `stable`, or empty. Empty means the host did not say which
+    channel its box is on, and that is not Beta. Versions are the exact strings the
+    host ran (`0.18.76rc1`, `2026.12.49`); empty means that package was not reported
+    and does not match a cut.
+    """
+
+    __tablename__ = "drain_cycles"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
+                                          index=True)
+    host: Mapped[str] = mapped_column(String)
+    host_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    fleet_version: Mapped[str] = mapped_column(String, default="")
+    box_version: Mapped[str] = mapped_column(String, default="")
+    cli_version: Mapped[str] = mapped_column(String, default="")
+    stalled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    channel: Mapped[str] = mapped_column(String, default="")
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    drain: Mapped[Drain] = relationship(back_populates="cycles")

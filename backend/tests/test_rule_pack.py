@@ -494,7 +494,7 @@ def test_update_check_reports_pack_compat(client, trusted, monkeypatch):
     h = _login(client)
     payload = {"state": "available", "latest": {"tag": "2099.1.1"}}
     asked = []
-    monkeypatch.setattr(U, "check_cached", lambda refresh=False: dict(payload))
+    monkeypatch.setattr(U, "check_cached", lambda refresh=False, **_kw: dict(payload))
     monkeypatch.setattr(U, "fetch_contract_api", lambda tag: asked.append(tag) or "1.5.0")
     assert client.get("/api/platform/update-check", headers=h).json()["pack_compat"] is None
     art, sig = build(FIX / "api1")

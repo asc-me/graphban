@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "box_version": "2026.12.52",
+  "generated_at": "2026-12-20T09:30:00Z",
+  "snapshot_date": "2026-12-20",
+  "floor": 5,
+  "rows": [
+    {
+      "id": "bnb_5a7e3d3397e9",
+      "vendor": "anthropic",
+      "model": "opus",
+      "adapter": "claude",
+      "harness_version": "2.1.37",
+      "gbfleet_version": "2026.12.3",
+      "suite_id": "repo:asc-me/graphban",
+      "suite_version": "7",
+      "run_date": "2026-12-19",
+      "mode": "full",
+      "capabilities": {
+        "B3": { "n": 2, "green": 1, "excluded": 0, "rate": null, "shown": "not enough data" }
+      },
+      "label": null,
+      "manifest_version": 7,
+      "tasks": [
+        {
+          "task_id": "fix-parser",
+          "suite_id": "repo:asc-me/graphban",
+          "suite_version": "7",
+          "base_sha": "3f9c2a1e5b7d40c8a6f2e9b1d3c5a7e9f0b2d4c6",
+          "title": "Parse an empty header",
+          "brief": "Parse an empty header as no header."
+        },
+        {
+          "task_id": "removed-task",
+          "suite_id": "repo:asc-me/graphban",
+          "suite_version": "7",
+          "base_sha": null,
+          "title": null,
+          "brief": null
+        }
+      ]
+    },
+    {
+      "id": "bnb_68c7e55bad70",
+      "vendor": "anthropic",
+      "model": "opus",
+      "adapter": "claude",
+      "harness_version": "2.1.37",
+      "gbfleet_version": "2026.12.3",
+      "suite_id": "template",
+      "suite_version": "1.0.4",
+      "run_date": "2026-12-19",
+      "mode": "full",
+      "capabilities": {
+        "B3": { "n": 6, "green": 5, "excluded": 1, "rate": 0.833, "shown": "83%" },
+        "C1": { "n": 2, "green": 2, "excluded": 0, "rate": null, "shown": "not enough data" }
+      },
+      "label": null,
+      "manifest_version": null,
+      "tasks": [
+        { "task_id": "build-slugify", "suite_id": "template", "suite_version": "1.0.4",
+          "base_sha": null, "title": null, "brief": null },
+        { "task_id": "build-retry", "suite_id": "template", "suite_version": "1.0.4",
+          "base_sha": null, "title": null, "brief": null },
+        { "task_id": "review-off-by-one", "suite_id": "template", "suite_version": "1.0.4",
+          "base_sha": null, "title": null, "brief": null }
+      ]
+    },
+    {
+      "id": "bnb_22b13eb55e98",
+      "vendor": "anthropic",
+      "model": "sonnet",
+      "adapter": "claude",
+      "harness_version": "2.1.37",
+      "gbfleet_version": null,
+      "suite_id": "template",
+      "suite_version": "1.0.3",
+      "run_date": "2026-12-11",
+      "mode": "full",
+      "capabilities": {
+        "B3": { "n": 6, "green": 4, "excluded": 0, "rate": 0.667, "shown": "67%" }
+      },
+      "label": "older suite version",
+      "manifest_version": null,
+      "tasks": [
+        { "task_id": "build-slugify", "suite_id": "template", "suite_version": "1.0.3",
+          "base_sha": null, "title": null, "brief": null },
+        { "task_id": "build-retry", "suite_id": "template", "suite_version": "1.0.3",
+          "base_sha": null, "title": null, "brief": null }
+      ]
+    },
+    {
+      "id": "bnb_a36dc146f7d2",
+      "vendor": "anthropic",
+      "model": "sonnet",
+      "adapter": "claude",
+      "harness_version": "2.1.37",
+      "gbfleet_version": "2026.12.3",
+      "suite_id": "template",
+      "suite_version": "1.0.4",
+      "run_date": "2026-12-19",
+      "mode": "quick",
+      "capabilities": {
+        "B3": { "n": 3, "green": 2, "excluded": 0, "rate": null, "shown": "not enough data" }
+      },
+      "label": null,
+      "manifest_version": null,
+      "tasks": [
+        { "task_id": "build-slugify", "suite_id": "template", "suite_version": "1.0.4",
+          "base_sha": null, "title": null, "brief": null }
+      ]
+    }
+  ],
+  "suites": [
+    { "suite_id": "repo:asc-me/graphban", "mode": "full", "rows": ["bnb_5a7e3d3397e9"] },
+    { "suite_id": "template", "mode": "full",
+      "rows": ["bnb_68c7e55bad70", "bnb_22b13eb55e98"] },
+    { "suite_id": "template", "mode": "quick", "rows": ["bnb_a36dc146f7d2"] }
+  ],
+  "missing": ["bnb_0d1e2f3a4b5c"],
+  "invalid": [
+    {
+      "suite_id": "template",
+      "task_id": "build-paginate",
+      "reason": "its held-out tests check a rule its brief never states",
+      "rows": ["bnb_68c7e55bad70", "bnb_22b13eb55e98"]
+    }
+  ],
+  "flagged": [
+    { "suite_id": "repo:asc-me/graphban", "task_id": "removed-task",
+      "runs": ["bnb_5a7e3d3397e9"] }
+  ],
+  "withheld": [
+    { "vendor": "qwen", "rows": ["bnb_f0fc551514a6"] }
+  ],
+  "vendor_terms": [
+    { "vendor": "anthropic", "terms_url": "https://www.anthropic.com/legal/commercial-terms" }
+  ],
+  "redacted": [
+    { "row": "bnb_22b13eb55e98", "field": "gbfleet_version" }
+  ]
+}

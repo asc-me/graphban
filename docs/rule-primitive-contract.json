@@ -1,5 +1,5 @@
 {
-  "api_version": "1.12.0",
+  "api_version": "1.14.0",
   "primitives": [
     {
       "id": "done_predicates",
@@ -106,6 +106,26 @@
       "stage": "Spec"
     },
     {
+      "id": "link_reach",
+      "level": "enforced",
+      "on_direction": "tighten",
+      "params": [
+        {
+          "comparator": "superset_loosens",
+          "name": "allow",
+          "required": true,
+          "type": "list"
+        },
+        {
+          "comparator": null,
+          "name": "to_project_id",
+          "required": true,
+          "type": "str"
+        }
+      ],
+      "stage": "Plan"
+    },
+    {
       "id": "memory_write_mode",
       "level": "enforced",
       "on_direction": "tighten",
@@ -191,6 +211,26 @@
         }
       ],
       "stage": "Review"
+    },
+    {
+      "id": "shared_files",
+      "level": "checked",
+      "on_direction": "loosen",
+      "params": [
+        {
+          "comparator": null,
+          "name": "generator",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "comparator": "superset_loosens",
+          "name": "paths",
+          "required": false,
+          "type": "list"
+        }
+      ],
+      "stage": "Plan"
     },
     {
       "id": "sign_off_before_done",

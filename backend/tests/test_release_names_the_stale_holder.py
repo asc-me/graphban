@@ -127,13 +127,22 @@ def _holdings(client, key, agent_id: str) -> list:
 # ---- the sweep, through fleet_status, and the refusal that points at it -------------------
 
 
+def _age_lease(db, item_key) -> None:
+    """Push `claimed_at` past the lease. Presence is a different clock (GRPH-2675)."""
+    from app.services.items import DEFAULT_LEASE_SECONDS
+
+    row = _row(db, item_key)
+    row.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=DEFAULT_LEASE_SECONDS + 2)
+    db.commit()
+
+
 def test_an_offline_bound_seat_is_requeued_and_named(client, key, db):
     """The death the ticket names: a bound child gone quiet, and an unbound one beside it.
 
-    Presence is aged, the item lease is not. `claim_next` would still see the lease as live,
-    so a green result here is the sweep and not the lease timeout. The refusal is taken
-    BEFORE `fleet_status`, and the item must still be held afterwards — the hint points at
-    the sweep, it does not perform it.
+    Presence aged with the lease still live is the grace (GRPH-2675): `fleet_status`
+    leaves both claims. Age the lease too and the sweep — not a claimant — moves them
+    to `next`. The refusal is taken BEFORE either sweep, and the item must still be
+    held afterwards: the hint points at the sweep, it does not perform it.
     """
     planner = _agent(client, key, "planner")
     other = _agent(client, key, "other")
@@ -159,6 +168,14 @@ def test_an_offline_bound_seat_is_requeued_and_named(client, key, db):
     assert held.claimed_by == dead and held.status == "in_progress", (
         "the refusal released the item; only the sweep or the holder may")
 
+    _ok(_mcp(client, key, "fleet_status", {}))
+    spared = _row(db, dead_item)
+    assert spared.claimed_by == dead and spared.status == "in_progress", (
+        "presence alone cleared a live lease")
+    assert _row(db, unbound_item).claimed_by == unbound_holder
+
+    _age_lease(db, dead_item)
+    _age_lease(db, unbound_item)
     _ok(_mcp(client, key, "fleet_status", {}))
 
     cleared = _row(db, dead_item)

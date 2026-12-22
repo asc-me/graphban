@@ -7,7 +7,9 @@ commits `.grok/config.toml` refuses at worktree creation; a rejected api key arr
 mid-wave looking like a partition; an adapter that cannot honour `--debug` says so after
 it has already spawned.
 
-None of those needs a child running to be answerable.
+None of those needs a child running to be answerable, except one. `gbfleet doctor
+--adapter qwen-code --model <m>` runs a single minimal prompt and reads the model
+Qwen Code recorded for it (GRPH-2662). Every other check still spawns nothing.
 
 **Three outcomes, not two.** A check that could not run reports `UNKNOWN` with the
 reason, and `UNKNOWN` is neither counted as success nor left out of the summary. Two
@@ -23,17 +25,22 @@ quietly acquired one would be the authority model leaking out through the back.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, headroom, hostos
+from . import __version__, headroom, hostos, server_compat
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
+from .adapters.qwen_code import FREE_SIGN_IN_CAUSE, probe_served_model
 from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
 from .seat import codes_from_text, parse_seat_line
@@ -296,6 +303,50 @@ def check_repository(report: Report, repo: Path) -> Path | None:
     return root
 
 
+_PUSH_TIMEOUT = 30
+
+
+def classify_push(returncode: int, text: str) -> tuple[str, str]:
+    """(status, detail) for a `git push --dry-run`. Fixed sentences only: git's own text can
+    carry a remote URL with a credential in it, so none of it is echoed."""
+    if returncode == 0:
+        return PASS, "git push --dry-run succeeded"
+    low = text.lower()
+    if "permission denied" in low or "publickey" in low or "could not read from remote" in low \
+            or "authentication failed" in low or "403" in low:
+        return FAIL, "the remote rejected the key (permission denied)"
+    if "fetch first" in low or "non-fast-forward" in low or "[rejected]" in low:
+        return FAIL, "the remote is ahead of this clone (fetch first); authentication succeeded"
+    return UNKNOWN, "git push --dry-run failed for a reason doctor does not classify"
+
+
+def check_push(report: Report, root: Path | None) -> None:
+    if root is None:
+        return
+    name = "git push --dry-run"
+    try:
+        remotes = subprocess.run(
+            ["git", "remote"], cwd=root, capture_output=True, text=True, timeout=_PUSH_TIMEOUT
+        )
+        if remotes.returncode != 0 or not remotes.stdout.strip():
+            return
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        proc = subprocess.run(
+            ["git", "push", "--dry-run"], cwd=root, capture_output=True, text=True,
+            timeout=_PUSH_TIMEOUT, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        report.add(name, UNKNOWN, type(exc).__name__)
+        return
+    status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
+    remedy = ""
+    if status == FAIL and "key" in detail:
+        remedy = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
+    elif status == FAIL:
+        remedy = "git pull --rebase in the clone, then run doctor again"
+    report.add(name, status, detail, remedy)
+
+
 def check_state_and_lock(report: Report, repo: Path | None) -> None:
     try:
         root = state_root()
@@ -359,7 +410,45 @@ def check_adapter(report: Report, name: str) -> None:
     except AdapterError as exc:
         report.add(f"adapter {name}", FAIL, str(exc))
         return
-    report.add(f"adapter {name}", PASS, f"{found.binary} — {found.version}")
+    detail = f"{found.binary} — {found.version}"
+    compared = getattr(found, "compared", "")  # GRPH-2613: which banner token was compared
+    report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
+
+
+def check_qwen_model(report: Report, model: str, *, probe=None) -> None:
+    """One minimal prompt. PASS only when the usage record names `model`.
+
+    An unreadable record is UNKNOWN. PASS would say the sign-in serves what was asked,
+    and that is the reading a free sign-in earns by writing nothing this check can see.
+    """
+    name = "qwen-code served model"
+
+    def _real(asked: str) -> str | None:
+        try:
+            found = resolve("qwen-code")
+        except AdapterError as exc:
+            raise OSError(str(exc)) from exc
+        return probe_served_model(str(found.binary), asked)
+
+    runner = probe if probe is not None else _real
+    try:
+        served = runner(model)
+    except Exception as exc:  # noqa: BLE001 — a probe that could not run is not a pass
+        report.add(name, UNKNOWN, f"the probe could not be read: {exc}",
+                   "an unreadable record is not a pass")
+        return
+    if not isinstance(served, str) or not served.strip():
+        report.add(
+            name, UNKNOWN,
+            f"no usage record named a model after asking for {model}",
+            "an unreadable record is not a pass",
+        )
+        return
+    served = served.strip()
+    if served == model:
+        report.add(name, PASS, f"recorded {served}")
+        return
+    report.add(name, FAIL, f"asked for {model}, {served} served", FREE_SIGN_IN_CAUSE)
 
 
 def check_claude_login(report: Report) -> None:
@@ -413,6 +502,77 @@ def check_project(report: Report, server: str, api_key: str | None, project: str
                    f"pass --project <id> (one of: {', '.join(readable)})")
     else:
         report.add("project", PASS, f"{default} (the key's only project)")
+
+
+def _reinstall_remedy(box_channel: str = "") -> str:
+    """The byte-drift remedy. Stable (and an unread channel) keep the `@latest` command.
+
+    Beta names `--prerelease if-necessary-or-explicit` (GRPH-2672 — `allow` let
+    dependencies resolve to pre-releases and killed the install). The stable spelling
+    is what `tests/test_installed_matches_checkout.py` and `docs/upgrading.md` pin;
+    the beta spelling still contains `graphban-fleet@latest`.
+    """
+    if box_channel == server_compat.CHANNEL_BETA:
+        cmd = server_compat.install_command(server_compat.CHANNEL_BETA)
+    else:
+        cmd = "uv tool install graphban-fleet@latest"
+    return (
+        f"{cmd}  (`uv tool upgrade` is a no-op on a pinned "
+        "install and says 'Nothing to upgrade', which reads as confirmation)"
+    )
+
+
+def check_release_channel(report: Report, server: str, api_key: str | None) -> str:
+    """GRPH-2625. Name the install command for the box's channel, and say when this
+    gbfleet is on a different one.
+
+    Advice, never a FAIL: FAIL would make `gban doctor`'s local half fail and would
+    read as a refusal to run. The command goes in the detail because a PASS hides
+    its remedy. Returns the box channel when it was read (`stable` or `beta`), else
+    "" so a caller does not treat "not read" as Stable.
+    """
+    name = "release channel"
+    if not server:
+        report.add(name, UNKNOWN, "no --server given")
+        return ""
+    if not api_key:
+        report.add(name, UNKNOWN, "no key to ask the box its channel with")
+        return ""
+    # A short deadline: this is one more handshake beside `check_server`, and a hung
+    # name must not turn `gbfleet doctor` into a 90s wait. The drain's own check uses
+    # the run's client and its longer deadline.
+    client = Graphban(base_url=server, api_key=api_key, timeout=2.0, deadline=2.0)
+    try:
+        verdict = server_compat.check(client)
+    finally:
+        client.close()
+    box = verdict.box_channel
+    fleet = verdict.fleet_channel
+    known = (server_compat.CHANNEL_STABLE, server_compat.CHANNEL_BETA)
+    if box in known and fleet in known:
+        command = server_compat.install_command(box)
+        if fleet == box:
+            detail = (f"this gbfleet is on {fleet} and this box is on {box}. "
+                      f"To follow the box: `{command}`")
+        else:
+            detail = (f"this gbfleet is on {fleet} and this box is on {box}. "
+                      "Channel alignment is advice; this drain still runs. "
+                      f"To follow the box: `{command}`")
+        report.add(name, PASS, detail)
+        return box
+    if box in known:
+        command = server_compat.install_command(box)
+        report.add(name, UNKNOWN,
+                   f"this gbfleet's version is not Stable or Beta, and this box is on {box}. "
+                   f"To follow the box: `{command}`")
+        return box
+    if fleet in known:
+        report.add(name, UNKNOWN,
+                   f"the box did not say which channel it is on; this gbfleet is on {fleet}")
+    else:
+        report.add(name, UNKNOWN,
+                   "neither this gbfleet's channel nor the box's channel was read")
+    return ""
 
 
 def check_server(report: Report, server: str, api_key: str | None) -> None:
@@ -512,6 +672,137 @@ def check_surface(
     report.add("harness surface", PASS, detail + f"; posted from {host_name()}")
 
 
+def check_setup_executables(report: Report, repo: Path | None) -> None:
+    """GRPH-2557. `.gbagent.toml` `[setup]` names an executable this host does not have.
+
+    The first child on a fresh host failed at `pnpm`, which was not on PATH, and the
+    supervisor left it. Reads the commands and looks each first word up on PATH; it never
+    runs them. A repo with no `.gbagent.toml` or no `[setup]` adds no line.
+    """
+    if repo is None:
+        return
+    path = Path(repo) / ".gbagent.toml"
+    if not path.is_file():
+        return
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return  # the adapter's own load names a parse error
+    setup = data.get("setup")
+    raw = setup.get("commands") if isinstance(setup, dict) else None
+    if not isinstance(raw, list):
+        return
+    from gbagent.config import ConfigRefused, _argv_of
+
+    missing: list[str] = []
+    for entry in raw:
+        try:
+            argv = _argv_of(entry)
+        except (ConfigRefused, ValueError):
+            continue
+        if argv and shutil.which(argv[0]) is None and argv[0] not in missing:
+            missing.append(argv[0])
+    name = "setup executables"
+    if missing:
+        report.add(name, FAIL,
+                   f".gbagent.toml [setup] names {', '.join(missing)}, not on PATH",
+                   "install it for the user the supervisor runs as, or fix [setup]")
+    else:
+        report.add(name, PASS, "every [setup] executable is on PATH")
+
+
+def check_required_servers(report: Report, repo: Path | None) -> None:
+    """GRPH-2557. A required `.gbfleet/servers` name absent from `~/.claude.json`.
+
+    That file is what the grant reads; a vendor's own status list is not. A trailing `?`
+    marks a server that may be absent. Names only — no config value is read into the report.
+    """
+    if repo is None:
+        return
+    from .mcpshare import ShareRefused, project_entries, split_optional
+
+    try:
+        required, _optional = split_optional(project_entries(repo))
+    except ShareRefused as exc:
+        report.add("required mcp servers", FAIL, str(exc))
+        return
+    if not required:
+        return
+    source = Path(os.path.expanduser("~/.claude.json"))
+    try:
+        blob = json.loads(source.read_text(encoding="utf-8"))
+        have = set((blob.get("mcpServers") or {}) if isinstance(blob, dict) else {})
+    except (OSError, ValueError, AttributeError):
+        have = set()
+    absent = [n for n in required if n not in have]
+    name = "required mcp servers"
+    if absent:
+        report.add(name, FAIL,
+                   f"{', '.join(absent)} named in .gbfleet/servers, absent from "
+                   "~/.claude.json mcpServers",
+                   "add the server to ~/.claude.json; a vendor's own MCP list is not read")
+    else:
+        report.add(name, PASS, "every required server is in ~/.claude.json")
+
+
+def check_gh_login(report: Report) -> None:
+    """GRPH-2557. `gh` installed but not logged in, on its own line.
+
+    `git push --dry-run` over a deploy key succeeds without `gh`, so it says nothing here;
+    the PR listing `branch_prune` needs does. Not installed adds no line.
+    """
+    if shutil.which("gh") is None:
+        return
+    name = "gh login"
+    try:
+        proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True,
+                              timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        report.add(name, UNKNOWN, "could not run `gh auth status`")
+        return
+    if proc.returncode == 0:
+        report.add(name, PASS, "gh is logged in")
+    else:
+        report.add(name, FAIL, "gh is installed and not logged in; PR listing will fail",
+                   "run `gh auth login`; a working git push does not stand in for it")
+
+
+_GH_VERSION = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
+
+
+def check_gh_version(report: Report) -> None:
+    """GRPH-2606. A gh older than the one the drain's CI-log read is written for.
+
+    The drain reads Actions logs with `gh api --allow-escape-sequences`, a flag gh gained in
+    v2.97.0. An older gh (Ubuntu packages 2.46) refuses it; the drain falls back to a read
+    without it, but this names both versions so the host owner can upgrade rather than learn
+    it from a bounce note. Not installed adds no line, as for `gh login`.
+    """
+    if shutil.which("gh") is None:
+        return
+    from .until_merge import GH_ESCAPE_FLAG_VERSION
+    need = ".".join(map(str, GH_ESCAPE_FLAG_VERSION))
+    name = "gh version"
+    try:
+        proc = subprocess.run(["gh", "--version"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        report.add(name, UNKNOWN, "could not run `gh --version`")
+        return
+    m = _GH_VERSION.search(proc.stdout or "")
+    if proc.returncode != 0 or not m:
+        report.add(name, UNKNOWN, f"could not read a version from `gh --version`; need {need}+")
+        return
+    have = tuple(int(g) for g in m.groups())
+    shown = ".".join(m.groups())
+    if have >= GH_ESCAPE_FLAG_VERSION:
+        report.add(name, PASS, f"gh {shown} (need {need}+)")
+    else:
+        report.add(name, FAIL,
+                   f"gh {shown} is older than {need}, which the drain's CI-log read needs "
+                   "(`gh api --allow-escape-sequences`)",
+                   f"upgrade gh to {need} or later (cli.github.com); distro packages lag")
+
+
 def run(
     *,
     repo: Path,
@@ -525,8 +816,14 @@ def run(
     matrix_path: str | None = None,
     surface: bool = False,
     surface_scan=None,
+    model: str = "",
+    qwen_probe=None,
 ) -> Report:
     """Every check that can be made without spawning anything.
+
+    Except `model` with `adapter="qwen-code"`, which runs one prompt and reads the
+    usage record. Without `model`, nothing is spawned. `qwen_probe` replaces that
+    prompt in tests; production leaves it unset and uses `probe_served_model`.
 
     `out` resolves at CALL time, not as a default. `out=sys.stdout` in the signature
     binds whatever stdout was when this module was imported, so anything that redirects
@@ -547,6 +844,7 @@ def run(
     check_credential_protection(report)
     root = check_repository(report, repo)
     check_state_and_lock(report, root)
+    check_push(report, root)
     check_workspace(
         report,
         Path(workspace) if workspace
@@ -556,19 +854,26 @@ def run(
         check_adapter(report, adapter)
         if adapter == "claude":
             check_claude_login(report)
+        if adapter == "qwen-code" and str(model or "").strip():
+            check_qwen_model(report, str(model).strip(), probe=qwen_probe)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")
     if server:
         check_server(report, server, api_key)
+    box_channel = check_release_channel(report, server, api_key)
     if server:
         check_project(report, server, api_key, project)
     else:
         report.add("server reachable", UNKNOWN, "no --server given")
     check_seats(report, seats_file)
+    check_setup_executables(report, root)
+    check_required_servers(report, root)
+    check_gh_login(report)
+    check_gh_version(report)
     check_supervision_mode(report)
     check_service(report)
-    check_installed_matches_checkout(report, root)
+    check_installed_matches_checkout(report, root, box_channel)
     check_matrix(report, matrix_path, server=server, api_key=api_key, project=project)
     if surface:
         check_surface(
@@ -610,7 +915,32 @@ def _package_digest(root: Path) -> str | None:
     return h.hexdigest()
 
 
-def check_installed_matches_checkout(report: Report, repo: Path | str | None) -> None:
+def _checkout_version(repo: Path) -> str | None:
+    """`[project].version` of `<repo>/fleet/pyproject.toml`, or None if it cannot be read.
+
+    None is "could not say", and the caller treats it as a version that does not match.
+    """
+    import tomllib
+
+    try:
+        with open(repo / "fleet" / "pyproject.toml", "rb") as fh:
+            version = tomllib.load(fh).get("project", {}).get("version")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return version if isinstance(version, str) and version else None
+
+
+def _installed_is_wheel_copy(installed: Path) -> bool:
+    """Is the running package a copy inside site-packages, i.e. NOT an editable install?
+
+    An editable install runs from the source tree it points at, which is never under a
+    `site-packages`/`dist-packages` directory; a wheel install always is.
+    """
+    return any(part in ("site-packages", "dist-packages") for part in installed.parts)
+
+
+def check_installed_matches_checkout(report: Report, repo: Path | str | None,
+                                     box_channel: str = "") -> None:
     """Is the gbfleet RUNNING here the gbfleet in the checkout it supervises? (GRPH-984)
 
     `--version` cannot answer this and reads as though it can. GRPH-974's commit instruction
@@ -632,6 +962,10 @@ def check_installed_matches_checkout(report: Report, repo: Path | str | None) ->
     The remedy names `uv tool install graphban-fleet@latest`, not `uv tool upgrade`: upgrade is
     a NO-OP on a pinned install and exits saying "Nothing to upgrade", which reads as
     confirmation that you are current.
+
+    One difference is UNKNOWN, not FAIL (GRPH-2550): a wheel in site-packages that says the
+    same version as this tree. That is a product clone between releases, which no published
+    wheel can equal, so `@latest` is not a remedy there.
     """
     # This module lives inside the package that is RUNNING, whatever installed it.
     installed = Path(__file__).resolve().parent
@@ -656,6 +990,28 @@ def check_installed_matches_checkout(report: Report, repo: Path | str | None) ->
         report.add("installed matches checkout", PASS,
                    f"{__version__} installed at {installed} matches the checkout")
         return
+    # GRPH-2550. A wheel copied into site-packages, saying the same version as this tree, and
+    # differing in bytes: on a product clone that is every day between releases, because `main`
+    # moves without a version bump and a published wheel cannot equal it. `@latest` cannot
+    # repair it, so FAIL there was a remedy that could not succeed and a red exit that hid any
+    # real failure beside it. It is still NOT agreement (GRPH-984) — the trees were compared
+    # and differ — so it is UNKNOWN, and it says that, not PASS.
+    #
+    # Only that exact shape. An editable install of a DIFFERENT tree is code the operator can
+    # point here, and a version string that differs (or cannot be read) is a reinstall that can
+    # succeed: both stay FAIL.
+    checkout_version = _checkout_version(Path(repo).resolve())
+    if (_installed_is_wheel_copy(installed) and checkout_version is not None
+            and checkout_version == __version__):
+        report.add(
+            "installed matches checkout", UNKNOWN,
+            f"the published wheel ({__version__} at {installed}) and this tree ({checkout}) "
+            f"differ in bytes; both say {__version__}, so this tree carries changes that were "
+            "never released and no published wheel can be the same code",
+            "to run this tree's code, install it editable: "
+            f"uv tool install --editable {Path(repo).resolve() / 'fleet'}",
+        )
+        return
     # Which side is AHEAD cannot be answered: the version strings are equal in the case this
     # exists for, and file contents carry no order. Saying so is the honest answer — inventing
     # a direction would send an operator to reinstall when the checkout was the stale one.
@@ -663,8 +1019,7 @@ def check_installed_matches_checkout(report: Report, repo: Path | str | None) ->
         "installed matches checkout", FAIL,
         f"the installed gbfleet ({__version__} at {installed}) DIFFERS from {checkout}; "
         f"both report {__version__}, so the version strings cannot say which is ahead",
-        "uv tool install graphban-fleet@latest  (`uv tool upgrade` is a no-op on a pinned "
-        "install and says 'Nothing to upgrade', which reads as confirmation)",
+        _reinstall_remedy(box_channel),
     )
 
 

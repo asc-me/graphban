@@ -60,6 +60,7 @@ INVARIANTS = {
 #: rule id -> primitive, for rules registered without a pack template (the built-in constants).
 _PRIMITIVE_OF = {
     T.EXCLUSIVE_AREAS_RULE: "exclusive_areas", T.GENERATED_FILES_RULE: "generated_files",
+    T.SHARED_FILES_RULE: "shared_files",
     T.DONE_PREDICATES_RULE: "done_predicates", T.PATH_CLASSES_RULE: "path_classes",
     T.TEST_SCOPE_RULE: "test_scope", T.FOUND_BUG_RULE: "found_bug",
     T.UNDECLARED_FILES_RULE: "undeclared_files", T.MEMORY_WRITE_MODE_RULE: "memory_write_mode",
@@ -261,6 +262,12 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
                 _refuse(f"{rule_id!r} has a changed param with no comparator, so its "
                               "direction cannot be computed; a person sets it")
         draft = {"params": new_params}
+    if primitive == "link_reach":
+        # Before direction is refused: an act outside the default is a widen,
+        # including for a person, and it must not read as a direction problem.
+        from app.services import project_links as project_links_svc
+        project_links_svc.validate_link_rule(
+            db, project_id, params if kind == "new_rule" else new_params)
     if direction == "not_proposable":
         _refuse(f"the change to {rule_id!r} has no computable direction")
     loosens = direction == "loosen"
@@ -444,12 +451,19 @@ def _stage_adoption(db: Session, user, p: RuleProposal, reason: str, batch: bool
             raise Validation(f"{p.rule_id} already exists in this project")
         custom_rules.refuse_if_locked(db, p.rule_id, pid)
         claimed_slugs.add(p.rule_id)
+        # P91 D5: a new rule starts observing. A link rule does not — it narrows
+        # reach on adopt, and an observing rule would leave the acceptance
+        # (an act outside it is refused) unenforced.
+        state = "active" if p.primitive == "link_reach" else "observing"
         db.add(CustomRule(rule_id=p.rule_id, project_id=pid, primitive=p.primitive,
                           primitive_api=rule_pack.PRIMITIVE_API, stage=d["stage"],
                           params=copy.deepcopy(p.params or {}), title=d["title"],
-                          why=d["summary"], claims=d["claims"], state="observing",
+                          why=d["summary"], claims=d["claims"], state=state,
                           author_id=user.id, reason=reason))
-        state = "observing"
+        if p.primitive == "link_reach":
+            from app.services import project_links as project_links_svc
+            link = project_links_svc.validate_link_rule(db, pid, p.params or {})
+            project_links_svc.attach_rule(db, link, p.rule_id)
     elif custom_rules.is_custom(p.rule_id):
         custom_rules.refuse_if_locked(db, p.rule_id, pid)
         row = custom_rules.get(db, p.rule_id, pid)
@@ -463,6 +477,12 @@ def _stage_adoption(db: Session, user, p: RuleProposal, reason: str, batch: bool
         row.params = copy.deepcopy(p.params or {})
         if p.kind == "turn_on":
             row.state = "observing"
+        if row.primitive == "link_reach":
+            from app.services import project_links as project_links_svc
+            link = project_links_svc.validate_link_rule(db, pid, row.params or {})
+            project_links_svc.attach_rule(db, link, row.rule_id)
+            if p.kind == "turn_on":
+                row.state = "active"
         state = row.state
     else:
         changes: dict = {"params": copy.deepcopy(p.params or {})}

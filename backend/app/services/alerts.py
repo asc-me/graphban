@@ -176,6 +176,133 @@ def post_stuck_alert(db: Session, project_id: str, key: str, *, title: str, body
     return {"posted": bool(ids), "alerts": ids, "push": list(ids)}
 
 
+#: One notice per drain and missing capability (GRPH-2599). Not a stall: a stall
+#: is one live alert per PRD, and this names a capability the record is waiting on.
+CAPABILITY_KIND = "drain_capability"
+
+
+def capability_alert_key(drain: str, capability: str) -> str:
+    return f"capability:{drain}:{capability}"
+
+
+def _capability_text(drain: str, capability: str, open_items: list[str]) -> tuple[str, str]:
+    title = f"drain {drain} waits on {capability}"
+    body = (f"No host of drain {drain} declares {capability}. "
+            f"Waiting: {', '.join(open_items)}. "
+            f"Items stay where they are until a host that declares {capability} "
+            f"serves this record.")
+    return title, body
+
+
+def post_capability_notice(db: Session, project_id: str, *, drain: str, capability: str,
+                           open_items: list[str], prd_id: str | None = None) -> dict:
+    """One drain notice naming a missing capability and the items waiting on it.
+
+    Empty `open_items` clears it. A second post of the same text writes nothing.
+    A changed list updates the live row. No item status is written here.
+    Commits. Returns posted, cleared, alerts and the sentence.
+    """
+    from app.services.question_recipients import question_recipients
+
+    key = capability_alert_key(drain, capability)
+    names = []
+    for item in open_items:
+        text = str(item or "").strip()
+        if text and text not in names:
+            names.append(text)
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == CAPABILITY_KIND, Alert.item_id == key,
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))
+    now = utcnow()
+    if not names:
+        for row in live:
+            row.cleared_at = now
+        if live:
+            db.commit()
+        return {"posted": False, "cleared": len(live), "alerts": [], "text": ""}
+    title, body = _capability_text(drain, capability, names)
+    if live and all(row.title == title and row.body == body for row in live):
+        return {"posted": False, "cleared": 0, "alerts": [r.id for r in live], "text": body}
+    users = question_recipients(
+        db, SimpleNamespace(project_id=project_id, prd_id=prd_id))["users"]
+    by_user = {row.user_id: row for row in live}
+    ids = []
+    for row in live:
+        if row.user_id not in users:
+            row.cleared_at = now
+    for uid in dict.fromkeys(users):
+        row = by_user.get(uid)
+        if row is not None and row.cleared_at is None:
+            row.title, row.body = title, body
+            ids.append(row.id)
+            continue
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=CAPABILITY_KIND, item_id=key, prd_id=prd_id or None, title=title,
+                    body=body, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"posted": bool(ids), "cleared": 0, "alerts": ids, "text": body}
+
+
+#: One notice per drain held by a GitHub rate limit (GRPH-2633, P134 "Seeing the GitHub
+#: budget"). Not a stall: the build continues; only GitHub calls wait for the reset. The
+#: notice is raised the first time a run is held and clears when the reset passes.
+RATE_LIMIT_KIND = "drain_rate_limited"
+
+
+def rate_limit_alert_key(drain: str) -> str:
+    return f"ratelimit:{drain}"
+
+
+def post_rate_limit_notice(db: Session, project_id: str, *, drain: str, text: str,
+                           prd_id: str | None = None) -> dict:
+    """One drain notice naming the GitHub rate-limit wait, once per run. Commits.
+
+    `text` is the sentence the drain composes from its active holds (identity, limit,
+    reset). Empty `text` clears the notice — the reset passed. A second post of the same
+    text writes nothing; a changed text updates the live row. No item status is written.
+    Returns posted, cleared, alerts and the sentence.
+    """
+    from app.services.question_recipients import question_recipients
+
+    key = rate_limit_alert_key(drain)
+    body = " ".join(str(text or "").split())
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == RATE_LIMIT_KIND, Alert.item_id == key,
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))
+    now = utcnow()
+    if not body:
+        for row in live:
+            row.cleared_at = now
+        if live:
+            db.commit()
+        return {"posted": False, "cleared": len(live), "alerts": [], "text": ""}
+    title = f"drain {drain} waits on GitHub's rate limit"
+    if live and all(row.title == title and row.body == body for row in live):
+        return {"posted": False, "cleared": 0, "alerts": [r.id for r in live], "text": body}
+    users = question_recipients(
+        db, SimpleNamespace(project_id=project_id, prd_id=prd_id))["users"]
+    by_user = {row.user_id: row for row in live}
+    ids = []
+    for row in live:
+        if row.user_id not in users:
+            row.cleared_at = now
+    for uid in dict.fromkeys(users):
+        row = by_user.get(uid)
+        if row is not None and row.cleared_at is None:
+            row.title, row.body = title, body
+            ids.append(row.id)
+            continue
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=RATE_LIMIT_KIND, item_id=key, prd_id=prd_id or None, title=title,
+                    body=body, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"posted": bool(ids), "cleared": 0, "alerts": ids, "text": body}
+
+
 def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
     """Clear the live alert for this drain and reason: the reason is gone. Commits."""
     live = _live_stuck(db, project_id, key)
@@ -619,15 +746,17 @@ def list_for_user(db: Session, user_id: str) -> dict:
     # D6: access is checked at read time, so an alert for a project the user lost is hidden.
     # Checked ONCE for the list, in the query, never again per alert (GRPH-1535, GRPH-1897).
     readable = readable_project_ids(db, user_id)
-    # GRPH-P104 S5: a PRD-link stale alert falls back to the org's owners when nobody on the
+    # GRPH-P104 S5: a PRD-link alert falls back to the org's owners when nobody on the
     # receiving project can be found, so an org owner sees it for any project of their org.
+    # Both the stale reminder and the request-time notice (GRPH-2668) use that fallback.
     owned_org_projects = select(Project.id).where(Project.org_id.in_(
         select(OrgMembership.org_id).where(OrgMembership.user_id == user_id,
                                            OrgMembership.role == "owner")))
     rows = db.scalars(select(Alert).where(
         Alert.user_id == user_id, Alert.cleared_at.is_(None), Alert.kind != PAUSE_KIND,
         or_(Alert.project_id.in_(readable),
-            and_(Alert.kind == "link_stale", Alert.project_id.in_(owned_org_projects))))
+            and_(Alert.kind.in_(("link_stale", "link_request")),
+                 Alert.project_id.in_(owned_org_projects))))
                       .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
     lookup = _Lookup(db, rows)
     return {"unread": sum(r.read_at is None for r in rows),
