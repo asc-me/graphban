@@ -19,8 +19,14 @@ from app.services import runs as runs_svc
 
 KIND = "response_needed"
 #: Drain notice outcomes (GRPH-1913, P99) -> the alert kind each writes.
-DRAIN_KINDS = {"drained": "drain_drained", "stalled": "drain_stalled"}
+#: `reach_refused` (GRPH-2727): the drain's only remaining build items are reach-refused. It
+#: is finished for the watcher — a planner's acknowledgement or a person, not a retry, clears
+#: it — so the next queued PRD may start. The refused items stay listed in the notice.
+DRAIN_KINDS = {"drained": "drain_drained", "stalled": "drain_stalled",
+               "reach_refused": "drain_reach_refused"}
 DRAIN_OUTCOMES = (*DRAIN_KINDS, "working")
+#: The alert kind -> the outcome it records, for reading a PRD's last drain outcome back.
+DRAIN_OUTCOME_BY_KIND = {kind: outcome for outcome, kind in DRAIN_KINDS.items()}
 #: Web Push for a drain fires on a change of outcome kind, else at most this often per PRD.
 DRAIN_PUSH_GAP = timedelta(minutes=30)
 
