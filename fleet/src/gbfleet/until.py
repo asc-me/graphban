@@ -435,6 +435,7 @@ def run(
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     merge: bool = False,
+    merge_prds: "frozenset[str] | None" = None,
     base_branch: str | None = None,
     entitlements: dict[str, list[str]] | None = None,
     records: "list[ent_mod.Entitlement] | None" = None,
@@ -454,6 +455,9 @@ def run(
 
     `merge` (GRPH-846, default OFF) makes the loop finish the merge of each item it sees
     reach `done` — see `supervisor.Merger` for the preconditions, every one of them checked.
+    `merge_prds` (GRPH-2729) narrows a `--drain` run's merger to those PRD keys: a standing
+    watcher drains every opted-in PRD on one record but lands only the PRDs that chose merge.
+    None merges every PRD scope the record holds.
 
     `request` is what every delegation this loop writes will REQUEST (PRD-35 D5). None means
     follow the brief's suggestion — a stated policy of this program, not a server default.
@@ -827,6 +831,7 @@ def run(
                 matrix=matrix,
                 adapter=adapter,
                 merge=merge,
+                merge_prds=merge_prds,
                 wave_base=chosen_base,
                 acknowledge_reach=acknowledge_reach,
                 verified_merges=verified_merges_path(repo, state),
@@ -1398,6 +1403,7 @@ def _loop(
     matrix: "matrix_mod.Matrix | None" = None,
     adapter: str = "",
     merge: bool = False,
+    merge_prds: "frozenset[str] | None" = None,
     wave_base: "WaveBase | None" = None,
     acknowledge_reach: set[str] | None = None,
     verified_merges: Path | None = None,
@@ -1703,7 +1709,7 @@ def _loop(
                                 merging=merging, on_notice=on_notice, force=force,
                                 agent_id=agent_id)
         if left:
-            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            merger.scopes = drain.merge_scopes(merge_prds)
             # The cycle's owner map (GRPH-2410) was made for the scopes the record had when
             # this cycle read it. One that just left is seated no more, in this cycle too: a
             # map still naming its items would hand one to `_delegate_next` as a member of
@@ -1712,7 +1718,7 @@ def _loop(
         return left
 
     if drain is not None:
-        merger.scopes = (drain.keys("prd"), drain.keys("line"))
+        merger.scopes = drain.merge_scopes(merge_prds)
     # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
     # its record: it leases each cluster from the server before it seats it, and declares its
     # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
@@ -2064,7 +2070,7 @@ def _loop(
                 return gone
             if changed:
                 observe.emit("drain", detail=drain.sentence())
-            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            merger.scopes = drain.merge_scopes(merge_prds)
             # GRPH-2410. Never carried from the last cycle: a moved item or an added scope
             # is read afresh here, once.
             cycle_owner = sched.CycleOwners(drain.scopes)
