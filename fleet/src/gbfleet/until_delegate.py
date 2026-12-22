@@ -1265,6 +1265,7 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     clusters = _clusters(planner, prd, line or None, holds=True)
     free, blocked = _free_and_blocked(clusters)
     would = [c for c in free[:max_workers]]
+    outside_rows, no_file_rows = _scope_rows(planner, free, repo, base)
     return {
         "prd": prd or None,
         "line": line or None,
@@ -1302,7 +1303,10 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
         "dependency_holds": _dependency_holds(planner, free, repo, base, prd=prd),
         # GRPH-2254: ready members the loop would skip because none of their touchpoints is
         # in the base tree — another repo's work filed on this scope. Empty without a base.
-        "outside_repo": _outside_repo_rows(planner, free, repo, base),
+        "outside_repo": outside_rows,
+        # GRPH-2701: the same absence, except the top-level directory is one this repo has.
+        # Not another repo. Empty means none, including when the tree could not be read.
+        "touchpoints_missing": no_file_rows,
         "capped_by_max_workers": len(free) > max_workers,
         # GRPH-1311. Absent when the flag was not passed, so a dry run without it
         # prints the same plan it printed before. Present, it is the operator's list
@@ -1314,13 +1318,19 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     }
 
 
-def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
-                       base: str) -> list[dict]:
-    """The GRPH-2254 skips a wave would make now. READS ONLY; emits nothing."""
+def _scope_rows(planner: Graphban, free: list[dict], repo: Path | None,
+                base: str) -> tuple[list[dict], list[dict]]:
+    """Ready members this wave would skip, split by why. READS ONLY; emits nothing.
+
+    First list is another repo (GRPH-2254): `{item, missing}`. Second is a path whose
+    top-level directory is in this repo and that names no file (GRPH-2701): `{item, paths}`.
+    Both empty without a base the tree can be read from.
+    """
     tree = _base_tree(repo, base)
     if tree is None:
-        return []
-    out: list[dict] = []
+        return [], []
+    outside: list[dict] = []
+    no_file: list[dict] = []
     seen: set[str] = set()
     for cluster in free:
         for item_id in cluster.get("items") or []:
@@ -1333,10 +1343,18 @@ def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
                 continue
             if not isinstance(details, dict) or not _seed_ready(details):
                 continue
-            missing = _outside_repo(details, tree)
-            if missing:
-                out.append({"item": item_id, "missing": missing})
-    return out
+            kind, paths = _classify_touchpoints(details, tree)
+            if kind == "outside":
+                outside.append({"item": item_id, "missing": paths})
+            elif kind == "no_file":
+                no_file.append({"item": item_id, "paths": paths})
+    return outside, no_file
+
+
+def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
+                       base: str) -> list[dict]:
+    """The GRPH-2254 skips a wave would make now. READS ONLY; emits nothing."""
+    return _scope_rows(planner, free, repo, base)[0]
 
 
 def _dependency_holds(planner: Graphban, free: list[dict], repo: Path | None,
@@ -1704,6 +1722,8 @@ def _touchpoints_of(details: dict) -> list[str]:
 #: GRPH-2254. One `_Repeats` per item: the same item outside this repo, with the same missing
 #: paths, is said once and then on the heartbeat, not on every tick of a drain that runs all day.
 _outside: dict[str, "_Repeats"] = {}
+#: GRPH-2701. Same rule for a path that names no file in THIS repo.
+_no_file: dict[str, "_Repeats"] = {}
 #: Sentinel: the base tree has not been read on this pass yet.
 _UNREAD = object()
 
@@ -1732,12 +1752,16 @@ def _base_tree(repo: Path | None, base: str) -> tuple[set[str], set[str]] | None
     return files, dirs
 
 
-def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
-    """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
-    path = tp.strip()
+def _normalise_touchpoint(tp: str) -> str:
+    path = str(tp).strip()
     while path.startswith("./"):
         path = path[2:]
-    path = path.lstrip("/").rstrip("/")
+    return path.lstrip("/").rstrip("/")
+
+
+def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
+    """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
+    path = _normalise_touchpoint(tp)
     if path in ("", "."):
         return True
     if path in files or path in dirs:
@@ -1763,21 +1787,56 @@ def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
     return parent in dirs
 
 
-def _outside_repo(details: dict, tree: tuple[set[str], set[str]] | None) -> list[str]:
-    """The item's touchpoints when not one of them belongs to `tree`, else [] (GRPH-2254).
+def _top_level_here(path: str, dirs: set[str]) -> bool:
+    """Does this path's top-level directory exist in this repo?
 
-    An item with no touchpoints, or a tree git could not read, is never outside: "cannot
-    tell" must not stop a drain, and the item would be delegated exactly as before.
+    A name with no slash sits in the root, which every tree has. A glob in the first
+    component names a directory here when some top-level directory matches it.
+    """
+    path = _normalise_touchpoint(path)
+    if path in ("", ".") or "/" not in path:
+        return True
+    top = path.split("/", 1)[0]
+    if any(ch in top for ch in "*?["):
+        tops = {d.split("/", 1)[0] for d in dirs if d}
+        return any(fnmatch.fnmatchcase(name, top) for name in tops)
+    return top in dirs
+
+
+def _classify_touchpoints(details: dict,
+                          tree: tuple[set[str], set[str]] | None) -> tuple[str, list[str]]:
+    """`'here'`, `'outside'`, or `'no_file'`, and the paths for the last two.
+
+    `'here'`: at least one touchpoint belongs to the tree, or there is nothing to judge
+    (no touchpoints, or git could not be read). Delegated as before.
+    `'outside'`: every touchpoint sits under a top-level directory this repo does not
+    have (GRPH-2254). Left for the other repo's drain.
+    `'no_file'`: none of the paths is in the tree, but a top-level directory they name
+    does exist here (GRPH-2701). The path names nothing in this repo; it is not another one.
     """
     if tree is None:
-        return []
+        return "here", []
     tps = _touchpoints_of(details)
     if not tps:
-        return []
+        return "here", []
     files, dirs = tree
     if any(_touchpoint_present(tp, files, dirs) for tp in tps):
-        return []
-    return tps
+        return "here", []
+    if all(not _top_level_here(tp, dirs) for tp in tps):
+        return "outside", tps
+    return "no_file", tps
+
+
+def _outside_repo(details: dict, tree: tuple[set[str], set[str]] | None) -> list[str]:
+    """The item's touchpoints when every one sits in another repo, else [] (GRPH-2254).
+
+    An item with no touchpoints, or a tree git could not read, is never outside: "cannot
+    tell" must not stop a drain, and the item would be delegated exactly as before. A path
+    whose top-level directory is in this repo is not outside either (GRPH-2701): that is
+    `'no_file'`, and calling it another repo is how a wrong path was left for hours.
+    """
+    kind, paths = _classify_touchpoints(details, tree)
+    return paths if kind == "outside" else []
 
 
 def _note_outside(item_id: str, missing: list[str], base: str) -> None:
@@ -1793,6 +1852,26 @@ def _note_outside(item_id: str, missing: list[str], base: str) -> None:
 def _settle_outside(item_id: str) -> None:
     """The item is in this repo now: its next skip reports at once."""
     rep = _outside.pop(item_id, None)
+    if rep is not None:
+        rep.clear()
+
+
+def _note_no_file(item_id: str, paths: list[str]) -> None:
+    """One `touchpoints_missing` event per change (the `_Repeats` rule).
+
+    The detail is the sentence the drain notice and the pass summary also carry, so a
+    log line and a notice cannot disagree about which paths.
+    """
+    key = "\n".join(sorted(paths))
+    if _no_file.setdefault(item_id, _Repeats()).changed(key):
+        observe.emit(
+            "touchpoints_missing", item=item_id,
+            detail=(f"{item_id}: {outcome_mod.touchpoints_name_no_file(paths)}; "
+                    "not delegated"))
+
+
+def _settle_no_file(item_id: str) -> None:
+    rep = _no_file.pop(item_id, None)
     if rep is not None:
         rep.clear()
 
@@ -2189,6 +2268,8 @@ def _delegate_next(
     prepared: list[dict] = []
     # GRPH-2254: the base tree, read once per pass and only when a seed reaches the check.
     tree: object = _UNREAD
+    # GRPH-2701. Paths that name no file in this repo, collected for the whole pass.
+    no_file_rows: list[dict] = []
     for cluster in clusters.get("clusters") or []:
         if not isinstance(cluster, dict) or cluster.get("held_by"):
             continue
@@ -2294,9 +2375,9 @@ def _delegate_next(
             # unwritten and unmarked, so a drain on the right repo can still take it.
             if tree is _UNREAD:
                 tree = _base_tree(repo, base)
-            missing = _outside_repo(details, tree)
-            if missing:
-                _note_outside(candidate, missing, base)
+            kind, paths = _classify_touchpoints(details, tree if tree is not _UNREAD else None)
+            if kind == "outside":
+                _note_outside(candidate, paths, base)
                 # GRPH-2589. The event is the log line; the loop also has to hear the
                 # skip. An outside-repo item stays ready, so `_wanted_workers` keeps
                 # counting its cluster, and nothing else (cooled, refused, stopped)
@@ -2307,7 +2388,17 @@ def _delegate_next(
                     if candidate not in skipped:
                         skipped.append(candidate)
                 continue
+            if kind == "no_file":
+                # GRPH-2701. The top-level directory is in this repo, so this is not
+                # another repo's item. Not delegated: there is no file to build, and a
+                # child would burn a branch on a path that names nothing. The loop hears
+                # the skip the same way it hears outside_repo, or the cluster stays
+                # wanted and a review row never gets a seat.
+                _note_no_file(candidate, paths)
+                no_file_rows.append({"item": candidate, "paths": list(paths)})
+                continue
             _settle_outside(candidate)
+            _settle_no_file(candidate)
             # GRPH-1414. Not marked delegated: when that child exits the item is offered again.
             if (builder := _live_builder(candidate, details, live, owners)) is not None:
                 observe.emit("redelegate_skipped_live_child", item=candidate,
@@ -2349,6 +2440,10 @@ def _delegate_next(
                          "seat_scope": str(cluster.get("seat_scope") or ""),
                          "items": list(items),
                          "predicted": _grouped_on_a_guess(cluster)})
+    # Set even when empty, so a pass that found none clears last pass's list. Absent
+    # only when this call returned before it could read the clusters.
+    if bound_out is not None:
+        bound_out["touchpoints_missing"] = no_file_rows
     old_first: str | None = None
     old_details: dict | None = None
     for row in prepared:

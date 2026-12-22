@@ -11,6 +11,7 @@ return []). `test_the_gbc_402_shape_is_not_delegated` fails: the item is delegat
 from __future__ import annotations
 
 import copy
+import io
 import subprocess
 from pathlib import Path
 
@@ -18,7 +19,10 @@ import pytest
 
 from gbfleet import until
 from gbfleet import until_delegate
+from gbfleet.service import _stall_phrase
+from gbfleet.supervisor import Limits
 from gbfleet.until import _delegate_next, plan
+from tests.test_until import KEY, _capture_emit, _clients, _factory, _repo_with_remote
 
 
 GBC_402 = [
@@ -83,6 +87,7 @@ def events(monkeypatch):
     got: list[tuple[str, dict]] = []
     monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: got.append((ev, kw)))
     monkeypatch.setattr(until_delegate, "_outside", {})
+    monkeypatch.setattr(until_delegate, "_no_file", {})
     return got
 
 
@@ -180,6 +185,178 @@ def test_without_a_base_nothing_is_skipped(tmp_path, events):
     seed, _code, _ = _delegate_next(planner, "GRPH-A1", "w", set(), None, repo=repo, base="")
     assert seed == "GBC-402"
     assert _outside_events(events) == []
+
+
+def _with_web(repo: Path) -> Path:
+    """Commit a `web/` directory into `repo`. The file is not the missing touchpoint."""
+    g = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+    (repo / "web").mkdir()
+    (repo / "web" / "index.html").write_text("<p>hi</p>\n")
+    g("add", "-A")
+    g("commit", "-qm", "web")
+    return repo
+
+
+_MISSING = "web/src/features/project/ProjectView.tsx"
+
+
+def test_a_missing_path_under_a_directory_this_repo_has_is_not_another_repo(tmp_path, events):
+    """GRPH-2701. `web/` is in the tree. `web/src/features/project/ProjectView.tsx` is not.
+
+    The drain does not call that another repo, does not delegate it, and says the path
+    names no file here. Sabotage: treat every absent path as outside_repo again — drop
+    the top-level split in `_classify_touchpoints`, so `'no_file'` is never returned.
+    This test fails: the item is `outside_repo` and nothing says the path names no file.
+    """
+    repo = _with_web(_repo(tmp_path))
+    planner = _Planner(
+        [{"items": ["GRPH-2692"]}],
+        {"GRPH-2692": _item("GRPH-2692", [_MISSING], status="backlog")},
+    )
+    flags: dict = {}
+    seed, code, _ = _delegate_next(
+        planner, "GRPH-A1", "w", set(), None, repo=repo, base="main", bound_out=flags)
+
+    assert seed is None and code is None
+    assert planner.delegated == []
+    assert _outside_events(events) == []
+    said = [kw for ev, kw in events if ev == "touchpoints_missing"]
+    assert len(said) == 1
+    assert said[0]["item"] == "GRPH-2692"
+    assert "touchpoints name no file in this repo" in said[0]["detail"]
+    assert _MISSING in said[0]["detail"]
+    assert "another repo" not in said[0]["detail"]
+    assert flags.get("outside_repo", []) == []
+    assert flags["touchpoints_missing"] == [{"item": "GRPH-2692", "paths": [_MISSING]}]
+    got = plan(planner, None, 4, repo=repo, base="main")
+    assert got["outside_repo"] == []
+    assert got["touchpoints_missing"] == [{"item": "GRPH-2692", "paths": [_MISSING]}]
+
+
+def test_a_foreign_top_level_stays_another_repo_when_this_repo_has_directories(tmp_path, events):
+    """`web/` exists. Every touchpoint still sits under `src/` or `tests/`, which do not.
+
+    Left for the other repo's drain, as before. Sabotage: treat any directory of this
+    repo as owning every absent path. This item stops being outside_repo.
+    """
+    repo = _with_web(_repo(tmp_path))
+    planner = _Planner([{"items": ["GBC-402"]}], {"GBC-402": _item("GBC-402", GBC_402)})
+    seed, code, _ = _next(planner, repo)
+    assert seed is None and code is None
+    assert planner.delegated == []
+    outside = _outside_events(events)
+    assert len(outside) == 1
+    assert "another repo" in outside[0]["detail"]
+    for path in GBC_402:
+        assert path in outside[0]["detail"]
+    assert [ev for ev, _ in events if ev == "touchpoints_missing"] == []
+
+
+def test_one_path_under_a_directory_here_is_not_saved_by_a_foreign_path(tmp_path, events):
+    """Not every touchpoint sits under a top-level directory this repo lacks, so the item
+    is not another repo. Both absent paths are named."""
+    repo = _with_web(_repo(tmp_path))
+    paths = [_MISSING, "src/pages/index.astro"]
+    planner = _Planner([{"items": ["GRPH-2692"]}],
+                       {"GRPH-2692": _item("GRPH-2692", paths)})
+    seed, _, _ = _next(planner, repo)
+    assert seed is None
+    assert _outside_events(events) == []
+    said = [kw for ev, kw in events if ev == "touchpoints_missing"]
+    assert len(said) == 1
+    for path in paths:
+        assert path in said[0]["detail"]
+
+
+def test_a_prd_drain_names_the_missing_path_on_the_notice_and_the_summary(
+    tmp_path, scripts, state, monkeypatch,
+):
+    """GRPH-2701. `web/` is in origin/main. The touchpoint under it names no file.
+
+    The pass exits stuck. The drain notice and the pass summary both say the path
+    names no file in this repo. Nothing is delegated, and nothing calls it another repo.
+
+    Sabotage: stop copying `flags["touchpoints_missing"]` onto the wave, or stop passing
+    `wave.touchpoints_missing` into `unfinished` and `classify`. The observe event can
+    still fire. This test fails: the notice and the summary go back to
+    `not ready: status backlog`.
+    """
+    repo = _with_web(_repo_with_remote(tmp_path))
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=repo, check=True)
+    workspace = tmp_path / "ws"
+    monkeypatch.setattr(until_delegate, "_outside", {})
+    monkeypatch.setattr(until_delegate, "_no_file", {})
+    events = _capture_emit(monkeypatch)
+    phrase = "touchpoints name no file in this repo"
+    row = {
+        "id": "GRPH-2692", "status": "backlog", "blocker": "", "tags": [],
+        "prd_id": "GRPH-P127", "touchpoints": [_MISSING],
+        "description": "The project view.\n\n## Acceptance\n- it renders\n",
+    }
+    details = {
+        **row,
+        "brief": {"lane": {"value": "frontend"}, "tier": {"value": "cheap"},
+                  "blocked_by": [], "text": "project view"},
+    }
+    delegations: list[dict] = []
+    notices: list[dict] = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-2692"]], sticky_clusters=True,
+        item_details={"GRPH-2692": details}, item_rows=[dict(row)],
+        delegations=delegations,
+    )
+    real_call = planner.call
+
+    def call(tool, /, **kw):
+        # The scope probe asks for a PRD that cannot exist. The shared mock answers
+        # with this fixture's cluster either way, which the probe reads as "the server
+        # ignores prd_id".
+        if tool == "collision_clusters" and kw.get("prd_id") == until.PROBE_PRD:
+            return {"clusters": [], "total": 0}
+        return real_call(tool, **kw)
+
+    planner.call = call
+    planner.post_drain_notice = lambda **payload: notices.append(payload) or {"changed": True}
+
+    result = until.run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=Limits(max_workers=1, max_children=1),
+        prd="GRPH-P127", base_branch="main",
+    )
+
+    assert delegations == []
+    assert result.spawned == 0
+    assert [ev for ev, _ in events if ev == "outside_repo"] == []
+    said = [kw for ev, kw in events if ev == "touchpoints_missing"]
+    assert len(said) == 1
+    assert phrase in said[0]["detail"] and _MISSING in said[0]["detail"]
+    assert "another repo" not in said[0]["detail"]
+
+    assert result.reason == "stuck", result.as_json()
+    by_item = {r["item"]: r["reason"] for r in result.stuck}
+    assert by_item["GRPH-2692"].startswith(phrase)
+    assert _MISSING in by_item["GRPH-2692"]
+    assert "not ready: status backlog" not in by_item["GRPH-2692"]
+    assert "another repo" not in by_item["GRPH-2692"]
+
+    stalled = [n for n in notices if n.get("outcome") == "stalled"]
+    assert len(stalled) == 1, notices
+    notice_why = {r["item"]: r["reason"] for r in stalled[0]["open_items"]}
+    assert notice_why["GRPH-2692"] == by_item["GRPH-2692"]
+    assert stalled[0]["prd"] == "GRPH-P127"
+
+    body = result.as_json()
+    assert body["touchpoints_missing"] == [{"item": "GRPH-2692", "paths": [_MISSING]}]
+    assert phrase in _stall_phrase(body["stuck"])
+    assert _MISSING in _stall_phrase(body["stuck"])
+
+    out = io.StringIO()
+    until.emit(result, out=out)
+    summary = out.getvalue()
+    assert f"GRPH-2692: {phrase} ({_MISSING})" in summary
+    assert "another repo" not in summary.split("GRPH-2692:", 1)[1].splitlines()[0]
 
 
 def test_the_dry_run_lists_the_same_skip(tmp_path, events):

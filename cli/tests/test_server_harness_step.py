@@ -166,7 +166,7 @@ def test_setup_runs_the_step_before_it_reports(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_mod, "harness_step",
                         lambda url, install=True: order.append(("step", url)) or [])
     monkeypatch.setattr(machine_mod, "send",
-                        lambda url, project, lines: order.append(("send", url)) or [])
+                        lambda url, project, lines, **kw: order.append(("send", url)) or [])
 
     assert cli_mod.main(["--server", LOCAL, "--project", "core", "setup"]) == 0
     assert order == [("step", LOCAL), ("send", LOCAL)]

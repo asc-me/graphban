@@ -23,6 +23,7 @@ from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, 
 from . import doctor
 from . import server_compat
 from . import drain as drain_mod
+from .drain_outcome import touchpoints_name_no_file
 from . import service as service_mod
 from . import surface as surface_mod
 from . import teardown as teardown_mod
@@ -950,6 +951,12 @@ def report(wave: Wave, out=None) -> None:
     print(f"HELD IN BASE {len(wave.in_base)}", file=out)
     for item_id, why in sorted(wave.in_base.items()):
         print(f"  {item_id}: {why}", file=out)
+    # GRPH-2701. A path under a directory this repo has, that names no file. Printed
+    # here because the observe log already said "another repo" for hours and nobody
+    # running the pass saw it.
+    for row in wave.touchpoints_missing:
+        print(f"{row.get('item')}: {touchpoints_name_no_file(row.get('paths') or [])}",
+              file=out)
     for child in wave.spawned:
         latency = (
             f"{child.registration_latency:.1f}s"
@@ -1494,6 +1501,9 @@ def _until(args) -> int:
         for row in got.get("outside_repo") or []:
             print(f"{row['item']} skipped: none of its touchpoints is in {dry_base} "
                   f"({', '.join(row['missing'])})", file=sys.stderr)
+        for row in got.get("touchpoints_missing") or []:
+            print(f"{row['item']}: {touchpoints_name_no_file(row.get('paths') or [])}",
+                  file=sys.stderr)
         if got["capped_by_max_workers"]:
             print(f"capped at --max-workers {args.max_workers}; "
                   f"{got['clusters_free']} clusters are free", file=sys.stderr)

@@ -159,10 +159,24 @@ def _harnesses() -> list[dict]:
     return out
 
 
-def payload(project: str, lines: list[dict]) -> dict:
+def repo_info(repo) -> dict:
+    """`{path, remote}` of the checkout a setup or adopt wired (GRPH-2692): its absolute path
+    and its first remote normalized (`origin` first; "" for a checkout with no remote)."""
+    from pathlib import Path
+
+    from gban.playbooks import checkout
+    from gban.setup import git_remotes  # setup imports this module; only this needs it
+
+    path = (checkout(Path(repo)) or Path(repo)).resolve()
+    remotes = git_remotes(path)
+    return {"path": str(path), "remote": remotes[0] if remotes else ""}
+
+
+def payload(project: str, lines: list[dict], repo=None) -> dict:
     """The report. It carries the bridge token when `harness.json` has one (GRPH-2084), so a
     person can use a local harness in one click: the server keeps it only from a report made on
-    its own host, encrypted, and never shows it back."""
+    its own host, encrypted, and never shows it back. `repo` is the checkout `gban setup` /
+    `gban adopt` wired (GRPH-2692); `gban doctor` sends none."""
     out = {
         "machine_id": machine_id(), "label": socket.gethostname().split(".")[0],
         "os": f"{platform.system()} {platform.release()}".strip(),
@@ -171,26 +185,37 @@ def payload(project: str, lines: list[dict]) -> dict:
         "lines": [{"status": l["status"], "name": l["name"], "detail": l.get("detail", "")}
                   for l in lines],
     }
+    if repo is not None:
+        out["repo"] = repo_info(repo)
     token = _bridge()["token"]
     if token:
         out["bridge_token"] = token
     return out
 
 
-def send(url: str, project: str, lines: list[dict]) -> list[dict]:
+#: Fields a newer report carries that an older server's `extra="forbid"` refuses: dropped one
+#: at a time on that 422, so a current gban still reports to an older server.
+_OPTIONAL_FIELDS = ("bridge_token", "repo")
+
+
+def send(url: str, project: str, lines: list[dict], repo=None) -> list[dict]:
     """Deliver the report. Returns the line to append when it could not be delivered, else []."""
     try:
         # The session first: without one there is nothing to send, so nothing is probed.
         client = authenticated(url, act="report")
-        body = payload(project, lines)
-        try:
-            client.call("POST", "/api/machines/report", body)
-        except Refused as exc:
-            # A server older than GRPH-2084 forbids the unknown field: report without it.
-            if exc.status != 422 or "bridge_token" not in body or "bridge_token" not in str(exc.detail):
-                raise
-            body.pop("bridge_token")
-            client.call("POST", "/api/machines/report", body)
+        body = payload(project, lines, repo)
+        while True:
+            try:
+                client.call("POST", "/api/machines/report", body)
+                break
+            except Refused as exc:
+                # A server older than GRPH-2084 / GRPH-2692 forbids the unknown field: report
+                # without it.
+                drop = next((f for f in _OPTIONAL_FIELDS
+                             if exc.status == 422 and f in body and f in str(exc.detail)), None)
+                if drop is None:
+                    raise
+                body.pop(drop)
     except NoSession as exc:
         return [_unreported(url, exc.why)]
     except Refused as exc:

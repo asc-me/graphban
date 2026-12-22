@@ -698,7 +698,7 @@ def cmd_setup(args) -> int:
     if any(l["status"] == doctor_mod.FAIL for l in bridge):
         code = 1
     if not args.no_report:
-        lines += machine_mod.send(url, project, lines)
+        lines += machine_mod.send(url, project, lines, repo=Path.cwd())
     human = [doctor_mod.render(lines)]
     if how != "named":
         human.insert(0, f"{PROG}: {project} — {how}")
@@ -740,7 +740,7 @@ def _setup_auto(args, url: str, client) -> int:
                                         tiers=list(args.tier or []))
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
-            lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
+            lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got, repo=repo)]
         done[pid], worst = {"repo": str(repo), "ok": code == 0, **made}, max(worst, code)
     human = [doctor_mod.render(lines),
              f"\n     {sum(1 for d in done.values() if d['ok'])} of {len(done)} enabled. "
@@ -1199,7 +1199,7 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
         manifest.finish()
     lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
     if not args.no_report:
-        lines += machine_mod.send(url, project, lines)
+        lines += machine_mod.send(url, project, lines, repo=repo)
     unarchived = target.get("action") == "unarchive"
     joined = target.get("repo_url") if target.get("action") == "add_repo" else None
     human = [f"{PROG}: server {url}",
