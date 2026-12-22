@@ -45,11 +45,7 @@ def _origin(repo: Path, tmp_path: Path, *, denied: bool) -> Path:
     if denied:
         script = tmp_path / "denied-receive-pack.sh"
         # LF, not the platform default. Path.write_text turns `\n` into `\r\n` on
-        # Windows, and that `\r` stays on the shebang. Git never runs the script
-        # (`/bin/sh^M: bad interpreter`, or `exit 128\r` once its own parser has
-        # stripped the shebang) and reports only "Could not read from remote
-        # repository", which classify_push calls no_credential — the three Windows
-        # failures.
+        # Windows, and a CR on the shebang is `/bin/sh^M`, so the script never runs.
         script.write_text(
             f"#!/bin/sh\necho '{DENIED}' >&2\nexit 128\n",
             encoding="utf-8", newline="\n",
@@ -57,7 +53,20 @@ def _origin(repo: Path, tmp_path: Path, *, denied: bool) -> Path:
         script.chmod(0o755)
         if b"\r" in script.read_bytes():
             raise AssertionError("denied receive-pack must be LF so git runs it")
-        _git(repo, "config", "remote.origin.receivepack", str(script))
+        # git_connect() runs `sh -c "<receivepack> '<repo>'"` and does not quote
+        # receivepack (connect.c). In that word a backslash escapes the next
+        # character, so `C:\Users\...\Temp\...` becomes `C:Users...Temp...` and
+        # sh never runs the script. classify_push then sees only "Could not
+        # read from remote repository" and says no_credential. Writing LF,
+        # above, does not change this — CI stayed red after that fix. Forward
+        # slashes are not escapes. Git single-quotes the repo path, so that
+        # half is left as the platform wrote it.
+        receivepack = script.as_posix()
+        if "\\" in receivepack:
+            raise AssertionError(
+                "receivepack is unquoted in sh -c; a backslash is eaten and "
+                "Windows classifies the refusal as no_credential")
+        _git(repo, "config", "remote.origin.receivepack", receivepack)
     return bare
 
 
