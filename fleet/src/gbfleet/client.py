@@ -96,7 +96,7 @@ DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
 #: A drain host's ask for a GitHub installation token (GRPH-2632): the supervisor's
 #: coordination with the box on the drain credential, like DRAIN_HOST_PATH — not an
 #: agent's act, so a REST route and not a tool.
-GITHUB_TOKEN_PATH = "/api/fleet/github-token"
+GITHUB_TOKEN_PATH = "/api/fleet/github-token"  # nosec B105 — a REST path, not a credential
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
