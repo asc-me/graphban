@@ -589,6 +589,23 @@ def _readonly_refusal(fleet: Fleet, exc: RepoLocked) -> str:
     )
 
 
+# `divert_branch` names a salvage `<cut>--<item>--late` or `<cut>--<item>--late-<sha>`.
+# The last `-` segment of that name is `late` or the sha, so two items in one wave
+# both check out `<wave>-late-resume` and the second finds the path already there
+# (GRPH-2736). The slot is the last `-` segment of the branch the divert was cut
+# from. A branch that is not a divert keeps its own last segment.
+_LATE_DIVERT_TAIL = re.compile(
+    rf"{re.escape(wt_mod.ITEM_BRANCH_SEP)}[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+    rf"{re.escape(wt_mod.ITEM_BRANCH_SEP)}late(?:-[0-9a-fA-F]{{8}})?\Z"
+)
+
+
+def _resume_slot(branch: str) -> str:
+    """The worktree slot for a salvage branch, with a `--late` divert stripped."""
+    cut = _LATE_DIVERT_TAIL.sub("", branch or "")
+    return cut.rsplit("-", 1)[-1]
+
+
 def _claim_for_write(fleet: Fleet) -> None:
     """Take the repository lock if this process only attached read-only.
 
@@ -672,7 +689,7 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
         # one child's work was started under a different item (GRPH-1053).
         orphan = wt_mod.take_resume(resumes, item or None)
         if orphan is not None:
-            slot = orphan.branch.rsplit("-", 1)[-1] or slot
+            slot = _resume_slot(orphan.branch) or slot
             try:
                 tree = wt_mod.resume(
                     fleet.repo, fleet.workspace / f"{wave}-{slot}-resume", orphan,
