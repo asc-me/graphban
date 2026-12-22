@@ -48,6 +48,7 @@ import time
 import xml.etree.ElementTree as ET  # nosec B405
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .hostos import WINDOWS, is_owner_only, restrict_to_owner, user_tag
 from .state import repo_root
@@ -1381,7 +1382,36 @@ def _load_existing(name: str, kind: str, path: Path) -> str:
     return out
 
 
-def install(plan: Plan, api_key: str) -> Installed:
+def _print_err(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def push_check(repo: Path) -> tuple[bool | None, str]:
+    """GRPH-2640. Can `repo` create a branch on its remote? `(answer, line to print)`.
+
+    The same probe `until` runs at start (`doctor.probe_push`): a dry-run push of a new
+    ref. None when there is no remote to ask. The line is a fixed sentence plus the remedy;
+    none of git's text, which can carry a credential.
+    """
+    # Imported here: doctor imports this module.
+    from . import doctor as doctor_mod
+    from .worktree import remote_for
+
+    try:
+        remote = remote_for(repo)
+    except Exception:  # noqa: BLE001 - a check that cannot run is said, never raised
+        remote = ""
+    if not remote:
+        return None, f"push check: {repo} has no remote to push to; not checked"
+    probe = doctor_mod.probe_push(repo, remote)
+    if probe.ok:
+        return True, f"push check: {remote} accepts a new branch from {repo}"
+    return False, (f"push check FAILED ({probe.cause}): {probe.detail}. A drain here spawns "
+                   f"no builder until it can push. {probe.remedy}")
+
+
+def install(plan: Plan, api_key: str, *,
+            report: Callable[[str], None] | None = None) -> Installed:
     """Write, load, and then ask the supervisor whether it is actually running.
 
     **Accepted is not running**, on both platforms. `launchctl bootstrap` returning 0 means
@@ -1423,9 +1453,16 @@ def install(plan: Plan, api_key: str) -> Installed:
             "refusing to write a unit that would carry a credential: "
             + "; ".join(leaked)
             + ". A unit file is world-readable; the key belongs in the environment file")
+    # GRPH-2640. Before anything is written: a drain whose push credential is read-only
+    # fails every new-branch spawn, and nothing said so. Reported, not refused — a
+    # review-only drain needs no push — and printed now, then again as a warning.
+    pushable, push_line = push_check(plan.repo)
+    (report or _print_err)(push_line)
     # A borrowed credential is never written: the file belongs to the service that owns it,
     # and a second copy of the same key is what `--credential` exists to avoid (GRPH-2293).
     warnings = [] if plan.credential else write_env(plan, api_key)
+    if pushable is False:
+        warnings.append(push_line)
     plan.log_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.write_bytes(unit)
