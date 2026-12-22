@@ -30,6 +30,54 @@ const INTENTS = {
   ],
 } as const;
 
+function fence(lang: string, source: string): string {
+  return "```" + lang + "\n" + source + "\n```";
+}
+
+/** A diagram proposal is an approve/reject card with the drawing before, the drawing after,
+ *  and the text diff. A missing field is said, not drawn as a blank diagram. */
+function isDiagramProposal(a: ProposedAction): boolean {
+  return a.tool === "edit_diagram" || a.before !== undefined || a.after !== undefined || a.diff !== undefined;
+}
+
+function DiagramSide({ which, lang, source }: { which: "before" | "after"; lang?: string; source?: string }) {
+  if (source === undefined || lang === undefined) {
+    const missing = which === "before"
+      ? "The proposal did not include the diagram before the change."
+      : "The proposal did not include the diagram after the change.";
+    return <p data-testid={`diagram-${which}-missing`} className="text-[12px] text-muted">{missing}</p>;
+  }
+  if (source === "") {
+    const empty = which === "before" ? "No diagram in the body yet." : "The proposal's diagram is empty.";
+    return <p data-testid={`diagram-${which}-empty`} className="text-[12px] text-muted">{empty}</p>;
+  }
+  return <Markdown source={fence(lang, source)} />;
+}
+
+function DiagramProposal({ action }: { action: ProposedAction }) {
+  return (
+    <div data-testid="diagram-proposal" className="mt-2 space-y-2">
+      <div data-testid="diagram-before">
+        <div className="font-mono text-[9px] uppercase tracking-wide text-faint">Before</div>
+        <DiagramSide which="before" lang={action.before_lang} source={action.before} />
+      </div>
+      <div data-testid="diagram-after">
+        <div className="font-mono text-[9px] uppercase tracking-wide text-faint">After</div>
+        <DiagramSide which="after" lang={action.after_lang} source={action.after} />
+      </div>
+      <div>
+        <div className="font-mono text-[9px] uppercase tracking-wide text-faint">Diff</div>
+        <pre
+          data-testid="diagram-diff"
+          className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-line-2 bg-surface-2 p-2 font-mono text-[11px] text-fg-2"
+        >
+          {action.diff ? action.diff : "The proposal did not include a text diff."}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
 export function AssistantPanel({
   entityType,
   entityId,
@@ -181,14 +229,15 @@ export function AssistantPanel({
                   <div className="mb-1 flex items-center gap-1.5">
                     <span className="font-mono text-[9px] uppercase tracking-wide text-[#e0b34a]">proposed · {a.tool}</span>
                   </div>
+                  {false && isDiagramProposal(a) && <DiagramProposal action={a} />}
                   <p className="text-[12px] text-fg-2">{a.summary}</p>
                   {a.status === "pending" ? (
                     <div className="mt-2 flex items-center gap-2">
-                      <button onClick={() => decide(mi, pi, true)}
+                      <button onClick={() => decide(mi, pi, true)} data-testid="proposal-approve"
                         className="inline-flex items-center gap-1 rounded-lg border border-[#1c2620] bg-[rgba(95,208,122,0.1)] px-2 py-1 text-[11.5px] text-st-done hover:bg-[rgba(95,208,122,0.16)]">
                         <Check size={12} /> Approve
                       </button>
-                      <button onClick={() => decide(mi, pi, false)}
+                      <button onClick={() => decide(mi, pi, false)} data-testid="proposal-reject"
                         className="inline-flex items-center gap-1 rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:text-ink">
                         <X size={12} /> Reject
                       </button>
