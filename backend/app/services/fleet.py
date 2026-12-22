@@ -2244,13 +2244,16 @@ def quarantine(db: Session, agent_id: str) -> dict:
         return {"quarantined": False}
 
     released = []
+    cleared: list[tuple[Item, str]] = []
     for it in db.scalars(select(Item).where(Item.claimed_by == agent.id)).all():
+        holder = it.claimed_by
         it.claimed_by = None
         it.claimed_at = None
         it.assignee = ""
         if it.status == "in_progress":
             _release_to_open(db, it)
         released.append(it.id)
+        cleared.append((it, holder))
     reservations = db.scalars(
         select(AreaReservation).where(AreaReservation.agent_id == agent.id)).all()
     for row in reservations:
@@ -2258,6 +2261,7 @@ def quarantine(db: Session, agent_id: str) -> dict:
 
     agent.state = "quarantined"
     db.commit()
+    _record_claim_release_events(db, cleared, "quarantine")
     # Derived, not written (GRPH-396). A quarantined agent that declared a branch left it
     # behind — and so does a dead one, which is what writing it here could never say.
     return {"quarantined": True, "released_items": released,
@@ -5946,6 +5950,29 @@ def _record_requeue_event(db: Session, item: Item, holder: str) -> None:
     )
 
 
+def _record_claim_release_events(db: Session, cleared: list[tuple[Item, str]],
+                                 path: str) -> None:
+    """GRPH-2685: a sweep that clears a holder's claim is an event, not silence.
+
+    `quarantine`, `end_wave` and `retire_wave` write `claimed_by=None` directly and never
+    reached the audit the presence sweep (`_record_requeue_event`) and `release_item` carry,
+    so a real claim-clear left no item event to read — the silent path a wiped builder could
+    not distinguish from a misread. Names the item, the holder and the path.
+
+    `cleared` is `(item, holder)` captured BEFORE the claim was cleared. Emitted AFTER the
+    sweep's own commit: `events.record` commits/rolls back its own transaction, so a
+    best-effort audit must not be able to roll back the sweep's work mid-loop.
+    """
+    from app.services import events as events_svc
+
+    for item, holder in cleared:
+        events_svc.record(
+            db, actor_type="system", surface="fleet", action="claim_released_by_sweep",
+            target_type="item", target_id=item.id, project_id=item.project_id,
+            meta={"item": item.key, "holder": holder, "path": path},
+        )
+
+
 def active_reservations(db: Session, project_id: str | None = None, *,
                         now: datetime | None = None) -> list[AreaReservation]:
     """Reservations that have not expired.
@@ -7339,14 +7366,17 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
                 agents.append(a)
 
     released, reservations = [], 0
+    cleared: list[tuple[Item, str]] = []
     for a in agents:
         for it in db.scalars(select(Item).where(Item.claimed_by == a.id)).all():
+            holder = it.claimed_by
             it.claimed_by = None
             it.claimed_at = None
             it.assignee = ""
             if it.status == "in_progress":
                 _release_to_open(db, it)
             released.append(it.id)
+            cleared.append((it, holder))
         reservations += len(db.scalars(
             select(AreaReservation).where(AreaReservation.agent_id == a.id)).all())
         for row in db.scalars(
@@ -7361,6 +7391,7 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
     for s in seats:
         s.revoked = True
     db.commit()
+    _record_claim_release_events(db, cleared, "end_wave")
     return {"keys_revoked": len(keys), "seats_revoked": len(seats), "agents": len(agents),
             "leases_released": len(released), "reservations_released": reservations}
 
@@ -7412,14 +7443,17 @@ def retire_wave(db: Session, *, minter_id: str, project_id: str | None,
         agents = list(db.scalars(select(Agent).where(Agent.enrolment_id.in_(seat_ids))).all())
 
     released, reservations = [], 0
+    cleared: list[tuple[Item, str]] = []
     for a in agents:
         for it in db.scalars(select(Item).where(Item.claimed_by == a.id)).all():
+            holder = it.claimed_by
             it.claimed_by = None
             it.claimed_at = None
             it.assignee = ""
             if it.status == "in_progress":
                 _release_to_open(db, it)
             released.append(it.id)
+            cleared.append((it, holder))
         for row in db.scalars(
                 select(AreaReservation).where(AreaReservation.agent_id == a.id)).all():
             db.delete(row)
@@ -7434,6 +7468,7 @@ def retire_wave(db: Session, *, minter_id: str, project_id: str | None,
     for seat in seats:
         seat.revoked = True
     db.commit()
+    _record_claim_release_events(db, cleared, "retire_wave")
 
     return {
         "seats_revoked": len(seats),

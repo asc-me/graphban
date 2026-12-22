@@ -15,7 +15,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from gbfleet.client import ALLOWED_TOOLS
+import pytest
+
+from gbfleet import heartbeat
+from gbfleet.client import ALLOWED_TOOLS, ObservationRefused
 from gbfleet.heartbeat import FALLBACK_INTERVAL, branch_commit, keep
 from gbfleet.spawn import Child
 from gbfleet.supervisor import Limits, Wave, watch_tick
@@ -227,3 +230,83 @@ def test_a_refused_extension_after_the_item_left_in_progress_is_not_a_lapse(tmp_
         wave = Wave()
         keep(wave, [_child(tmp_path)], _HandedOff(), now=10)
         assert wave.lease_lapsed_live == [], status
+
+
+class _Gateway:
+    """Refuse the first `fail` lease posts with `status`, then extend. Records backoffs."""
+
+    def __init__(self, fail: int = 1, status: int = 502) -> None:
+        self.posts: list[dict] = []
+        self.fail = fail
+        self.status = status
+
+    def post_observation(self, **payload):
+        self.posts.append(payload)
+        if len(self.posts) <= self.fail:
+            raise ObservationRefused(
+                f"/api/fleet/observations: HTTP {self.status}", status=self.status)
+        return {"item_id": payload["item_id"], "kind": "lease",
+                "recorded": True, "extended": True}
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_gateway_error_on_the_lease_is_retried_and_lands(tmp_path: Path, monkeypatch, status):
+    """GRPH-2685. A bad gateway / unavailable / gateway timeout is the box failing to
+    answer, not a refusal. The extension retries and lands; the beat is not a failure and
+    the lease is never read as lapsed.
+
+    Sabotage: call `client.post_observation` directly in `keep` (drop `_post_lease`). One
+    post, a `lease not extended` failure, and the count assertion fails.
+    """
+    backoffs: list[float] = []
+    monkeypatch.setattr(heartbeat, "_lease_backoff", backoffs.append)
+    client = _Gateway(fail=1, status=status)
+    child = _child(tmp_path)
+    wave = Wave()
+
+    keep(wave, [child], client, now=10)
+
+    assert len(client.posts) == 2  # the gateway error, then the retry that lands
+    assert wave.failures == []
+    assert heartbeat.lapsed_under_live(child) == []
+    assert backoffs == [heartbeat.LEASE_BACKOFF]
+
+
+@pytest.mark.parametrize("status", [403, 404, 422, 500])
+def test_a_non_gateway_refusal_is_not_retried(tmp_path: Path, monkeypatch, status):
+    """Only 502/503/504 retry — not every 5xx and not a 4xx (the GRPH-2676 decision).
+    A 500 is a server error but not a gateway one; a 403/404/422 will not clear by waiting."""
+    backoffs: list[float] = []
+    monkeypatch.setattr(heartbeat, "_lease_backoff", backoffs.append)
+    client = _Gateway(fail=99, status=status)
+    child = _child(tmp_path)
+    wave = Wave()
+
+    keep(wave, [child], client, now=10)
+
+    assert len(client.posts) == 1
+    assert backoffs == []
+    # A refusal was noted (the exact line differs: 403/404 are RECEIPTS_BLOCKED), but it
+    # was not retried and the lease was not read as lapsed.
+    assert wave.observations_refused == 1
+    assert wave.failures
+    assert heartbeat.lapsed_under_live(child) == []
+
+
+def test_an_exhausted_gateway_retry_is_a_missed_beat_not_a_lapse(tmp_path: Path, monkeypatch):
+    """A standing outage exhausts the retries and is recorded as a missed beat — the claim
+    is UNKNOWN, never read as released or lapsed. Only the server's own clock releases a
+    lease; a failed extension must not manufacture a wipe (GRPH-2685 cause (b))."""
+    backoffs: list[float] = []
+    monkeypatch.setattr(heartbeat, "_lease_backoff", backoffs.append)
+    client = _Gateway(fail=99, status=502)
+    child = _child(tmp_path)
+    wave = Wave()
+
+    keep(wave, [child], client, now=10)
+
+    assert len(client.posts) == heartbeat.LEASE_RETRIES + 1
+    assert len(backoffs) == heartbeat.LEASE_RETRIES
+    assert any("GRPH-1: lease not extended" in line for line in wave.failures)
+    assert heartbeat.lapsed_under_live(child) == []  # unknown, not released
+    assert child.running

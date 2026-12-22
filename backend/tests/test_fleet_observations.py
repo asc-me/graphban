@@ -96,6 +96,27 @@ class _Bridge(httpx.BaseTransport):
         )
 
 
+class _FlakyBridge(_Bridge):
+    """Answer a gateway error to the first `fail` lease posts, then forward to the app.
+
+    GRPH-2685: the box answered 502 for minutes while a child built. The lease extension
+    has to retry that and land, not let the lease lapse under a live process.
+    """
+
+    def __init__(self, app, paths, *, fail: int = 1, status: int = 502):
+        super().__init__(app, paths)
+        self._fail = fail
+        self._status = status
+        self.seen = 0
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/observations":
+            self.seen += 1
+            if self.seen <= self._fail:
+                return httpx.Response(self._status, text="Bad Gateway")
+        return super().handle_request(request)
+
+
 @pytest.fixture()
 def db(_clean_database):
     from app.db import SessionLocal
@@ -621,6 +642,58 @@ def test_a_live_process_keeps_both_clocks_and_stopping_the_posts_lets_the_lease_
     lapsed = _row(db, item)
     assert lapsed.claimed_by is None
     assert lapsed.status == "next"
+
+
+def test_a_502_on_the_lease_is_retried_and_the_live_claim_survives(client, auth, db, monkeypatch):
+    """GRPH-2685 — the cause, end to end. The gateway answers 502 to the first lease post;
+    the retry lands the extension, `claimed_at` moves forward, and the offline sweep does
+    not release the claim. Without the retry the extension is lost, the lease lapses and
+    the item is released while the child builds — the release this item exists to prevent.
+
+    Sabotage: call `client.post_observation` directly in `keep` (drop `_post_lease`). The
+    first post 502s, `wave.failures` names it, `claimed_at` stays aged, and the sweep
+    releases the item.
+    """
+    from gbfleet import heartbeat as hb
+    monkeypatch.setattr(hb, "_lease_backoff", lambda seconds: None)
+
+    proj, hand, planner, worker, item = _hold(client, auth, db, title="gateway-502")
+    who = worker["agent_id"]
+    _age(db, item, who)
+    aged = _row(db, item).claimed_at
+    assert claimable(_row(db, item)) is True
+
+    paths: list[str] = []
+    bridge = _FlakyBridge(client, paths, fail=1, status=502)
+    gb = Graphban(base_url="http://testserver", api_key=planner, transport=bridge)
+    wave = Wave()
+    child = SimpleNamespace(
+        running=True, agent_id=who, held_items=[item], branch="gb/obs",
+        lease_kept_at=0.0, worktree=None,
+    )
+    keep(wave, [child], gb, now=1_000.0)
+
+    assert wave.failures == [], wave.failures
+    assert bridge.seen == 2  # the 502, then the retry that lands
+    row = _row(db, item)
+    assert row.claimed_by == who
+    assert _aware(row.claimed_at) > _aware(aged)  # claimed_at moved forward
+    assert claimable(row) is False
+
+    # Presence lapses but the delivered extension keeps the lease inside its window:
+    # the GRPH-2675 grace holds the live claim rather than releasing it.
+    agent = db.get(Agent, who)
+    agent.last_seen_at = datetime.now(timezone.utc) - timedelta(
+        seconds=fleet_svc.presence_ttl_seconds() + 60)
+    db.commit()
+    assert fleet_svc.requeue_offline_items(db, project_id=proj) == []
+    assert _row(db, item).claimed_by == who
+
+    # A lease that really has lapsed is still released (GRPH-2675 preserved).
+    _age(db, item, who)
+    released = fleet_svc.requeue_offline_items(db, project_id=proj)
+    assert item in released
+    assert _row(db, item).claimed_by is None
 
 
 def test_a_lease_does_not_extend_a_hold_that_has_moved(client, auth, db):
