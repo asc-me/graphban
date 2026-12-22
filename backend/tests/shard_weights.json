@@ -138,6 +138,7 @@
 "tests/test_decompose_split_touchpoints_paragraphs.py": 1.43,
 "tests/test_decompose_superseded.py": 1.17,
 "tests/test_decompose_touchpoints.py": 2.02,
+"tests/test_decompose_touchpoints_existing_view.py": 4.03,
 "tests/test_decompose_view_existence.py": 0.88,
 "tests/test_decompose_walk_clauses.py": 0.79,
 "tests/test_decoy_guard.py": 1.92,
