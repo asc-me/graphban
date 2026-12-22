@@ -19,7 +19,8 @@ from collections import Counter
 from datetime import timezone
 
 from app.models import (
-    CodeNode, Event, GrillDimension, GrillTurn, Item, Prd, PrdRequestLink, PrdVersion, Request,
+    AppTopology, CodeNode, Event, GrillDimension, GrillTurn, Item, Prd, PrdRequestLink,
+    PrdVersion, Request,
     Verdict,
     WorkClassification, utcnow,
 )
@@ -12771,3 +12772,140 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
             "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
             "walk_clauses": walks, "walk_item": walk_item, "superseded": superseded}
+
+
+# Diagram citations (GRPH-P2 Citations, GRPH-2705).
+#
+# A rendered document asks once, with every token it found. There is no per-page
+# budget and no per-diagram call: the caller sends the whole list and every token
+# comes back. A token that does not name a real thing is `unresolved` with a reason.
+# That is a successful check. A request that fails never reaches this function, and
+# this function never returns a status a caller could read as "we did not look".
+
+# Boxes `stack.topology` always draws, even when nothing has posted an app record.
+_STACK_INSTANCE = frozenset({"api", "web", "db", "fleet", "gbagent", "cli", "email"})
+
+_CITATION_KINDS = frozenset({"code", "item", "prd", "stack"})
+
+
+def parse_diagram_citation(token: str) -> tuple[str, str, str] | None:
+    """`(kind, ref, heading)` for one citation token, or None when it is not one.
+
+    `heading` is empty except for `@prd:<id>#<section heading>`. The heading may
+    contain spaces; the id may not. A miss is None, never a guess at a kind.
+    """
+    text = (token or "").strip()
+    if not text.startswith("@"):
+        return None
+    kind, sep, rest = text[1:].partition(":")
+    if sep != ":" or kind not in _CITATION_KINDS or not rest:
+        return None
+    if kind != "prd":
+        if any(ch.isspace() for ch in rest):
+            return None
+        return kind, rest, ""
+    prd_id, hash_sep, heading = rest.partition("#")
+    heading = heading.strip()
+    if hash_sep != "#" or not prd_id or any(ch.isspace() for ch in prd_id) or not heading:
+        return None
+    return "prd", prd_id, heading
+
+
+def _citation(token: str, status: str, reason: str) -> dict:
+    return {"token": token, "status": status, "reason": reason}
+
+
+def _resolve_code(db: Session, project_id: str, path: str) -> tuple[str, str]:
+    node = db.scalars(
+        select(CodeNode).where(CodeNode.project_id == project_id, CodeNode.path == path)
+    ).first()
+    if node is None:
+        return "unresolved", "not in the code graph"
+    if not node.fresh:
+        return "unresolved", "moved file"
+    return "resolved", ""
+
+
+def _resolve_item(db: Session, project_id: str, item_id: str) -> tuple[str, str]:
+    item = items_svc.get_item(db, item_id)
+    if item is None or item.project_id != project_id:
+        return "unresolved", "no such item"
+    return "resolved", ""
+
+
+def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tuple[str, str]:
+    prd = keys.prd_for_ref(db, prd_id, [project_id])
+    if prd is None:
+        return "unresolved", "no such PRD"
+    want = _section_key(heading)
+    hits = [title for title in parse_sections(prd.body or "") if _section_key(title) == want]
+    if not hits:
+        return "unresolved", "renamed section"
+    if len(hits) > 1:
+        return "unresolved", "ambiguous section"
+    return "resolved", ""
+
+
+def _stack_names(record) -> set[str]:
+    names: set[str] = set()
+    groups = (
+        list(record.components or []),
+        list(record.infrastructure or []),
+        list(record.external_services or []),
+    )
+    for group in groups:
+        for entry in group:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("id", "label"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    names.add(value.strip().casefold())
+    return names
+
+
+def _resolve_stack(db: Session, project_id: str, name: str) -> tuple[str, str]:
+    folded = name.casefold()
+    if folded in _STACK_INSTANCE:
+        return "resolved", ""
+    record = db.get(AppTopology, project_id)
+    if record is None:
+        return "unresolved", "no such component"
+    if folded in _stack_names(record):
+        return "resolved", ""
+    return "unresolved", "removed component"
+
+
+def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -> dict:
+    """Resolve every diagram citation token in one call.
+
+    One row per input token, in the order given, including duplicates. A token
+    that does not parse or does not name anything in this project is
+    `unresolved` with a reason — never dropped, and never reported as resolved.
+    An item or a code path that exists only in another project is `no such item`
+    / `not in the code graph`, the same as one that does not exist.
+    """
+    cache: dict[str, tuple[str, str]] = {}
+    rows: list[dict] = []
+    for raw in tokens:
+        token = raw.strip() if isinstance(raw, str) else ""
+        if token in cache:
+            status, reason = cache[token]
+            rows.append(_citation(token, status, reason))
+            continue
+        parsed = parse_diagram_citation(token)
+        if parsed is None:
+            status, reason = "unresolved", "not a citation"
+        else:
+            kind, ref, heading = parsed
+            if kind == "code":
+                status, reason = _resolve_code(db, project_id, ref)
+            elif kind == "item":
+                status, reason = _resolve_item(db, project_id, ref)
+            elif kind == "prd":
+                status, reason = _resolve_prd(db, project_id, ref, heading)
+            else:
+                status, reason = _resolve_stack(db, project_id, ref)
+        cache[token] = (status, reason)
+        rows.append(_citation(token, status, reason))
+    return {"citations": rows}

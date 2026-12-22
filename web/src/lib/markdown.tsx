@@ -1,7 +1,10 @@
 import * as React from "react";
+import { useLocation } from "react-router-dom";
 
+import type { DiagramCitationBatch } from "@/lib/api";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
-import { projectPath, tagFromPath } from "@/lib/routes";
+import { useDiagramCitations, useProjects } from "@/lib/queries";
+import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
 
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
  *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
@@ -15,7 +18,11 @@ import { projectPath, tagFromPath } from "@/lib/routes";
  *  shows its source. A node label in either kind may carry `@code:`, `@item:`,
  *  `@prd:<id>#<section>` and `@stack:` citations. Each one links to that thing.
  *  A verdict of unresolved is drawn as unresolved, with its reason, and listed
- *  above the diagram — never as a resolved link. React escapes text. */
+ *  above the diagram — never as a resolved link. A document resolves every
+ *  diagram citation in one request. While that request has not answered, each
+ *  citation reads as checking, and the diagram is already drawn. A failed
+ *  request reads as could not check, which is neither resolved nor unresolved.
+ *  React escapes text. */
 
 const ORDERED = /^\s*\d+[.)]\s+/;
 const BULLET = /^[-*]\s+/;
@@ -214,6 +221,13 @@ const UNRESOLVED_REASON: Record<CitationKind, string> = {
 const CITATION_RE =
   /@(?:code|item|stack):[^\s"'[\](){}|]+|@prd:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*#(?:(?!\s+@(?:code|item|stack|prd):)[^"'[\]|\n])+/g;
 
+/** Drop a trailing sentence mark the regex consumed. A path's own dot stays. */
+function matchedRaw(re: RegExp, m: RegExpExecArray): string {
+  const raw = m[0].replace(/\s+$/u, "").replace(/[.,;:]+$/u, "");
+  if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
+  return raw;
+}
+
 function tokenFromRaw(raw: string): CitationToken | null {
   const simple = /^@(code|item|stack):(\S+)$/.exec(raw);
   if (simple) {
@@ -235,8 +249,7 @@ export function citationsIn(text: string): CitationToken[] {
   const re = new RegExp(CITATION_RE.source, "g");
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
-    let raw = m[0].replace(/\s+$/g, "");
-    if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
+    const raw = matchedRaw(re, m);
     const token = tokenFromRaw(raw);
     if (!token || seen.has(token.raw)) continue;
     seen.add(token.raw);
@@ -254,8 +267,7 @@ export function splitLabel(text: string): LabelPart[] {
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
-    let raw = m[0].replace(/\s+$/g, "");
-    if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
+    const raw = matchedRaw(re, m);
     const token = tokenFromRaw(raw);
     if (!token) continue;
     if (m.index > last) parts.push({ text: text.slice(last, m.index), token: null });
@@ -315,6 +327,88 @@ function mermaidProse(source: string): string {
     .split("\n")
     .filter((line) => !line.trim().startsWith("%%"))
     .join("\n");
+}
+
+export type CitationState = "checking" | "could-not-check" | "resolved" | "unresolved";
+
+export interface CitationView {
+  token: string;
+  state: CitationState;
+  reason: string;
+}
+
+const CITATION_PHRASE: Record<CitationState, string> = {
+  checking: "checking",
+  "could-not-check": "could not check",
+  resolved: "resolved",
+  unresolved: "unresolved",
+};
+
+/** Citation tokens in `text`, as written. Same reader as the links in a label. */
+export function extractCitationTokens(text: string): string[] {
+  return citationsIn(text).map((token) => token.raw);
+}
+
+function uniqueTokens(tokens: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of tokens) {
+    if (seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+  }
+  return out;
+}
+
+function fenceCitationTokens(lang: string, body: string): string[] {
+  if (lang === "mermaid") return uniqueTokens(extractCitationTokens(mermaidProse(body)));
+  if (lang === "sketch") {
+    const parsed = parseSketch(body);
+    if (!parsed.ok) return [];
+    return uniqueTokens(parsed.scene.shapes.flatMap((shape) => extractCitationTokens(shape.label)));
+  }
+  return [];
+}
+
+/** Every citation in the document's diagrams, once, in first-seen order. */
+export function diagramCitationTokens(source: string): string[] {
+  const lines = stripComments(source).split("\n");
+  const found: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!lines[i].startsWith("```")) {
+      i++;
+      continue;
+    }
+    const lang = fenceLang(lines[i]);
+    const buf: string[] = [];
+    i++;
+    while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
+    i++;
+    found.push(...fenceCitationTokens(lang, buf.join("\n")));
+  }
+  return uniqueTokens(found);
+}
+
+function viewsFor(tokens: string[], byToken: ReadonlyMap<string, CitationView>): CitationView[] {
+  return tokens.map((token) => byToken.get(token) ?? { token, state: "checking", reason: "" });
+}
+
+function CitationList({ citations }: { citations: CitationView[] }) {
+  if (citations.length === 0) return null;
+  return (
+    <ul data-testid="diagram-citations" className="mb-1 list-none space-y-0.5 pl-0 text-[12px] text-muted">
+      {citations.map((citation) => (
+        <li key={citation.token} data-testid="diagram-citation" data-citation-state={citation.state}>
+          <span className="font-mono text-fg-2">{citation.token}</span>{" "}
+          <span data-testid="citation-state">{CITATION_PHRASE[citation.state]}</span>
+          {citation.state === "unresolved" && citation.reason ? (
+            <span data-testid="citation-reason"> {citation.reason}</span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function UnresolvedCitations({
@@ -525,9 +619,11 @@ function ShapeGlyph({
 function SketchDrawing({
   scene,
   citationVerdicts,
+  citations,
 }: {
   scene: SketchScene;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
 }) {
   const pad = 16;
   let minX = 0;
@@ -555,6 +651,8 @@ function SketchDrawing({
   const caption = scene.shapes.map((s) => s.label || s.kind).join(", ") || "empty sketch";
 
   return (
+    <div data-testid="diagram-block">
+    <CitationList citations={citations ?? []} />
     <figure data-testid="sketch-drawing" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
       <UnresolvedCitations
         labels={scene.shapes.map((s) => s.label)}
@@ -612,6 +710,7 @@ function SketchDrawing({
         })}
       </svg>
     </figure>
+    </div>
   );
 }
 
@@ -736,9 +835,11 @@ function annotateCitationSvg(
 function MermaidDiagram({
   source,
   citationVerdicts,
+  citations,
 }: {
   source: string;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
 }) {
   const reactId = React.useId();
   const seq = React.useRef(0);
@@ -773,33 +874,44 @@ function MermaidDiagram({
     };
   }, [prepared.source, reactId]);
 
-  if (failed) return <CodeFence text={source} />;
-  if (!svg) {
-    return (
+  let body: React.ReactNode;
+  if (failed) body = <CodeFence text={source} />;
+  else if (!svg) {
+    body = (
       <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
         Drawing diagram…
       </p>
     );
+  } else {
+    body = (
+      <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
+        <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
+        <div
+          // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
+          // Citation links are written into that SVG afterwards, from the label text mermaid kept.
+          dangerouslySetInnerHTML={{ __html: annotateCitationSvg(svg, prepared.markers, citationVerdicts) }}
+        />
+      </div>
+    );
   }
   return (
-    <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
-      <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
-      <div
-        // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
-        // Citation links are written into that SVG afterwards, from the label text mermaid kept.
-        dangerouslySetInnerHTML={{ __html: annotateCitationSvg(svg, prepared.markers, citationVerdicts) }}
-      />
+    <div data-testid="diagram-block">
+      <CitationList citations={citations ?? []} />
+      {body}
     </div>
   );
 }
 
-export function Markdown({
+function MarkdownBody({
   source,
   citationVerdicts,
+  byToken,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  /** Per-token check from the one document request. Absent means the caller supplied verdicts. */
+  byToken?: ReadonlyMap<string, CitationView>;
 }) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
@@ -817,14 +929,26 @@ export function Markdown({
       i++; // closing fence
       const body = buf.join("\n");
       if (lang === "mermaid") {
-        blocks.push(<MermaidDiagram key={key++} source={body} citationVerdicts={citationVerdicts} />);
+        blocks.push(
+          <MermaidDiagram
+            key={key++}
+            source={body}
+            citationVerdicts={citationVerdicts}
+            citations={byToken ? viewsFor(fenceCitationTokens(lang, body), byToken) : undefined}
+          />,
+        );
         continue;
       }
       if (lang === "sketch") {
         const parsed = parseSketch(body);
         blocks.push(
           parsed.ok ? (
-            <SketchDrawing key={key++} scene={parsed.scene} citationVerdicts={citationVerdicts} />
+            <SketchDrawing
+              key={key++}
+              scene={parsed.scene}
+              citationVerdicts={citationVerdicts}
+              citations={byToken ? viewsFor(fenceCitationTokens(lang, body), byToken) : undefined}
+            />
           ) : (
             <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
           ),
@@ -918,4 +1042,76 @@ export function Markdown({
   }
 
   return <div>{blocks}</div>;
+}
+
+function useCitationProjectId(): { projectId: string; pending: boolean } {
+  const { pathname } = useLocation();
+  const projects = useProjects();
+  if (projects.isPending) return { projectId: "", pending: true };
+  const list = projects.data ?? [];
+  const tag = tagFromPath(pathname);
+  if (tag) {
+    const match = list.find((project) => project.tag?.toLowerCase() === tag.toLowerCase());
+    return { projectId: match?.id ?? "", pending: false };
+  }
+  const last = lastProjectTag();
+  const fallback = list.find((project) => project.tag === last) ?? list[0];
+  return { projectId: fallback?.id ?? "", pending: false };
+}
+
+function stateFor(
+  token: string,
+  projectId: string,
+  projectsPending: boolean,
+  query: { isError: boolean; data: DiagramCitationBatch | undefined },
+): CitationView {
+  // Still finding the project, or the one request has not answered: checking.
+  // A failed request is could-not-check, which is neither resolved nor unresolved.
+  if (projectsPending) return { token, state: "checking", reason: "" };
+  if (!projectId || query.isError) return { token, state: "could-not-check", reason: "" };
+  if (!query.data) return { token, state: "checking", reason: "" };
+  const row = query.data.citations.find((citation) => citation.token === token);
+  if (!row || (row.status !== "resolved" && row.status !== "unresolved")) {
+    return { token, state: "could-not-check", reason: "" };
+  }
+  if (row.status === "resolved") return { token, state: "resolved", reason: "" };
+  return { token, state: "unresolved", reason: row.reason };
+}
+
+function verdictsFromViews(byToken: ReadonlyMap<string, CitationView>): Record<string, CitationVerdict> | undefined {
+  const out: Record<string, CitationVerdict> = {};
+  for (const view of byToken.values()) {
+    if (view.state === "resolved") out[view.token] = { resolved: true };
+    else if (view.state === "unresolved") out[view.token] = { resolved: false, reason: view.reason };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function MarkdownResolving({ source, tokens }: { source: string; tokens: readonly string[] }) {
+  const { projectId, pending } = useCitationProjectId();
+  const query = useDiagramCitations(projectId, tokens);
+  const byToken = new Map<string, CitationView>();
+  for (const token of tokens) {
+    byToken.set(token, stateFor(token, projectId, pending, query));
+  }
+  return (
+    <MarkdownBody source={source} citationVerdicts={verdictsFromViews(byToken)} byToken={byToken} />
+  );
+}
+
+export function Markdown({
+  source,
+  citationVerdicts,
+}: {
+  source: string;
+  /** Keyed by the token as written. When set, the caller already checked; no request is made. */
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const tokens = React.useMemo(() => diagramCitationTokens(source), [source]);
+  // A caller that already holds verdicts, or a document with nothing to check, draws
+  // without a request and without looking up the project.
+  if (citationVerdicts || tokens.length === 0) {
+    return <MarkdownBody source={source} citationVerdicts={citationVerdicts} />;
+  }
+  return <MarkdownResolving source={source} tokens={tokens} />;
 }
