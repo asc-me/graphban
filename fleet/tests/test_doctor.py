@@ -907,6 +907,106 @@ def test_required_server_absent_fails_optional_does_not(tmp_path, monkeypatch):
     assert "tok" not in r.findings[0].line()
 
 
+def _grant_home(tmp_path: Path, monkeypatch, *, claude: dict, grok: str = "") -> None:
+    home = tmp_path / "home"
+    (home / ".grok").mkdir(parents=True)
+    if grok:
+        (home / ".grok" / "config.toml").write_text(grok, encoding="utf-8")
+    (home / ".claude.json").write_text(json.dumps(claude), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+
+def _require_servers(repo: Path, text: str) -> None:
+    (repo / ".gbfleet").mkdir(exist_ok=True)
+    (repo / ".gbfleet" / "servers").write_text(text, encoding="utf-8")
+
+
+def _assert_no_stanza_values(finding) -> None:
+    """The line and the remedy name a server. They do not carry its credential."""
+    text = finding.line() + "\n" + finding.remedy
+    for leaked in ("header-secret", "env-secret", "tok-secret"):
+        assert leaked not in text, text
+
+
+def test_required_server_only_under_a_project_is_not_a_fail(tmp_path, monkeypatch):
+    """GRPH-2570. `claude mcp add` writes `projects.<path>.mcpServers`. The grant
+    finds the name there; doctor must not FAIL it, and must not print the stanza."""
+    _grant_home(tmp_path, monkeypatch, claude={
+        "mcpServers": {"other": {"env": {"TOKEN": "tok-secret"}}},
+        "projects": {
+            "/any/checkout": {
+                "mcpServers": {
+                    "context7": {
+                        "headers": {"Authorization": "Bearer header-secret"},
+                        "env": {"TOKEN": "env-secret"},
+                    }
+                }
+            }
+        },
+    })
+    _require_servers(tmp_path, "context7\n")
+    r = _host_report(doctor.check_required_servers, tmp_path)
+    assert [f.status for f in r.findings] == [PASS]
+    _assert_no_stanza_values(r.findings[0])
+
+
+def test_required_name_absent_from_every_grant_source_names_it(tmp_path, monkeypatch):
+    """A name in none of the files the grant reads is still a FAIL that names it."""
+    _grant_home(
+        tmp_path, monkeypatch,
+        grok='[mcp_servers.other]\ncommand = "x"\nenv = { TOKEN = "env-secret" }\n',
+        claude={
+            "mcpServers": {"other": {"headers": {"Authorization": "Bearer header-secret"}}},
+            "projects": {
+                "/any": {"mcpServers": {"also": {"env": {"TOKEN": "tok-secret"}}}},
+            },
+        },
+    )
+    _require_servers(tmp_path, "context7\nnice?\n")
+    for adapter in ("", "grok"):
+        r = _host_report(doctor.check_required_servers, tmp_path, adapter)
+        assert r.findings[0].status == FAIL, adapter
+        assert "context7" in r.findings[0].detail
+        assert "nice" not in r.findings[0].detail
+        _assert_no_stanza_values(r.findings[0])
+
+
+def test_grok_source_list_counts_only_for_the_grok_adapter(tmp_path, monkeypatch):
+    """`source_for('grok')` puts `~/.grok/config.toml` first. Doctor agrees with
+    that grant, and a claude grant (the default) still does not see the toml."""
+    _grant_home(
+        tmp_path, monkeypatch,
+        grok=(
+            '[mcp_servers.context7]\nurl = "https://example.test"\n'
+            'headers = { Authorization = "Bearer header-secret" }\n'
+            'env = { TOKEN = "env-secret" }\n'
+        ),
+        claude={"mcpServers": {}},
+    )
+    _require_servers(tmp_path, "context7\n")
+    grok = _host_report(doctor.check_required_servers, tmp_path, "grok")
+    assert grok.findings[0].status == PASS
+    _assert_no_stanza_values(grok.findings[0])
+    plain = _host_report(doctor.check_required_servers, tmp_path)
+    assert plain.findings[0].status == FAIL
+    assert "context7" in plain.findings[0].detail
+    _assert_no_stanza_values(plain.findings[0])
+
+
+def test_unreadable_grant_source_fails_naming_the_server(tmp_path, monkeypatch):
+    """A missing source is not a clean pass and not a traceback. The FAIL names
+    the server the grant could not resolve."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _require_servers(tmp_path, "context7\n")
+    r = _host_report(doctor.check_required_servers, tmp_path)
+    assert r.findings[0].status == FAIL
+    assert "context7" in r.findings[0].detail
+
+
 def test_gh_not_logged_in_is_its_own_fail(monkeypatch):
     monkeypatch.setattr(doctor.shutil, "which", lambda n: "/bin/gh")
     monkeypatch.setattr(
@@ -985,3 +1085,40 @@ def test_run_reports_the_three_host_gaps(git_repo, monkeypatch, tmp_path):
     assert servers.status == FAIL and "context7" in servers.detail and "nice" not in servers.detail
     assert "tok" not in servers.line()
     assert gh.status == FAIL
+
+
+def test_run_passes_a_server_only_the_grant_reader_finds(git_repo, monkeypatch, tmp_path):
+    """`doctor.run` is what prints the line. Calling `check_required_servers`
+    only from a unit test stays green if `run` keeps the old top-level read, or
+    if it stops passing the adapter into the grant's source list."""
+    home = tmp_path / "home"
+    (home / ".grok").mkdir(parents=True)
+    (home / ".claude.json").write_text(json.dumps({
+        "projects": {
+            "/any/checkout": {
+                "mcpServers": {
+                    "context7": {
+                        "headers": {"Authorization": "Bearer header-secret"},
+                        "env": {"TOKEN": "env-secret"},
+                    }
+                }
+            }
+        }
+    }), encoding="utf-8")
+    (home / ".grok" / "config.toml").write_text(
+        '[mcp_servers.docsbox]\ncommand = "docs"\nenv = { TOKEN = "tok-secret" }\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _require_servers(git_repo, "context7\ndocsbox\n")
+
+    project_only = _run(git_repo)
+    found = next(f for f in project_only.findings if f.name == "required mcp servers")
+    assert found.status == FAIL and "docsbox" in found.detail and "context7" not in found.detail
+    _assert_no_stanza_values(found)
+
+    both = _run(git_repo, adapter="grok")
+    found = next(f for f in both.findings if f.name == "required mcp servers")
+    assert found.status == PASS
+    _assert_no_stanza_values(found)

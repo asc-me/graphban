@@ -13,8 +13,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { AlertsBell } from "@/components/shell/AlertsBell";
 import { useAuth } from "@/features/auth/AuthContext";
+import { useOptionalProjectId } from "@/features/ProjectContext";
 import { ReportIssueDialog } from "@/features/reports/ReportIssueDialog";
 import { useApiKeys, useMcpTools } from "@/lib/queries";
+import { countWorkingKeys } from "@/lib/workingKeys";
 
 export const TOP_BAR_JUMP_PLACEHOLDER = "Jump to a page, item, or PRD…";
 
@@ -31,7 +33,11 @@ export function TopBar({
   setupChip?: { done: number; total: number; onOpen: () => void };
 }) {
   const { user, logout } = useAuth();
-  const { data: keys } = useApiKeys();
+  const projectId = useOptionalProjectId();
+  // No number until the list has loaded and a project is known. A 0 before that
+  // would be the loading state wearing a count (GRPH-2698).
+  const { data: keys, isSuccess: keysLoaded } = useApiKeys();
+  const working = keysLoaded && projectId ? countWorkingKeys(keys ?? [], projectId) : null;
   const { data: mcp, isError: mcpError, error: mcpErr } = useMcpTools();
   const navigate = useNavigate();
   const liveTools = mcp?.live ?? 0;
@@ -102,7 +108,15 @@ export function TopBar({
         <div data-testid="mcp-chip" data-state="live" className="flex items-center gap-1.5 rounded-lg border border-[#1c2620] bg-[rgba(95,208,122,0.05)] px-2.5 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-st-done">
           <span className="blink h-1.5 w-1.5 rounded-full bg-st-done shadow-[0_0_8px_#5fd07a]" />
           MCP · {liveTools} tools live
-          {keys && keys.length > 0 && <span className="text-muted-2">· {keys.length} keys</span>}
+          {working !== null && (
+            <span
+              className="text-muted-2"
+              data-testid="working-keys-count"
+              title="Working keys for this project and All projects"
+            >
+              · {working} working keys
+            </span>
+          )}
         </div>
       )}
 

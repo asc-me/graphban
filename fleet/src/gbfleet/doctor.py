@@ -25,7 +25,6 @@ quietly acquired one would be the authority model leaking out through the back.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import platform
 import re
@@ -711,38 +710,48 @@ def check_setup_executables(report: Report, repo: Path | None) -> None:
         report.add(name, PASS, "every [setup] executable is on PATH")
 
 
-def check_required_servers(report: Report, repo: Path | None) -> None:
-    """GRPH-2557. A required `.gbfleet/servers` name absent from `~/.claude.json`.
+def check_required_servers(report: Report, repo: Path | None, adapter: str = "") -> None:
+    """A required `.gbfleet/servers` name the grant would not find (GRPH-2557, GRPH-2570).
 
-    That file is what the grant reads; a vendor's own status list is not. A trailing `?`
-    marks a server that may be absent. Names only — no config value is read into the report.
+    The names are whatever `mcpshare.available` returns for `source_for(adapter)` —
+    the same `source_paths` plus `_read` / `_json_servers` the grant uses. A server
+    that lives only under `projects.<path>.mcpServers` (where `claude mcp add` writes
+    by default), or only in `~/.grok/config.toml` when the adapter is grok, is present
+    here exactly when the child would receive it. A trailing `?` may be absent. The
+    report is names only: a token, header or env value from the stanza is not copied
+    onto the line. A vendor's own MCP status list is not read.
     """
     if repo is None:
         return
-    from .mcpshare import ShareRefused, project_entries, split_optional
+    from .mcpshare import (
+        ShareRefused, available, describe, project_entries, source_for, split_optional,
+    )
 
+    name = "required mcp servers"
     try:
         required, _optional = split_optional(project_entries(repo))
     except ShareRefused as exc:
-        report.add("required mcp servers", FAIL, str(exc))
+        report.add(name, FAIL, str(exc))
         return
     if not required:
         return
-    source = Path(os.path.expanduser("~/.claude.json"))
+    source = source_for(adapter)
+    where = describe(source)
     try:
-        blob = json.loads(source.read_text(encoding="utf-8"))
-        have = set((blob.get("mcpServers") or {}) if isinstance(blob, dict) else {})
-    except (OSError, ValueError, AttributeError):
-        have = set()
+        # Keys only. `available` returns the stanza, and a stanza holds the credential.
+        have = set(available(source))
+    except ShareRefused as exc:
+        report.add(name, FAIL,
+                   f"{', '.join(required)} named in .gbfleet/servers; {exc}",
+                   "add the server to a file the grant reads; a vendor's own MCP list is not read")
+        return
     absent = [n for n in required if n not in have]
-    name = "required mcp servers"
     if absent:
         report.add(name, FAIL,
-                   f"{', '.join(absent)} named in .gbfleet/servers, absent from "
-                   "~/.claude.json mcpServers",
-                   "add the server to ~/.claude.json; a vendor's own MCP list is not read")
+                   f"{', '.join(absent)} named in .gbfleet/servers, absent from {where}",
+                   "add the server to a file the grant reads; a vendor's own MCP list is not read")
     else:
-        report.add(name, PASS, "every required server is in ~/.claude.json")
+        report.add(name, PASS, f"every required server is in {where}")
 
 
 def check_gh_login(report: Report) -> None:
@@ -868,7 +877,7 @@ def run(
         report.add("server reachable", UNKNOWN, "no --server given")
     check_seats(report, seats_file)
     check_setup_executables(report, root)
-    check_required_servers(report, root)
+    check_required_servers(report, root, adapter)
     check_gh_login(report)
     check_gh_version(report)
     check_supervision_mode(report)

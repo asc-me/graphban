@@ -85,6 +85,12 @@ On 2026-12-22 `tests/test_machine_repos.py` was the file that put the unweighted
 count at 26. Three serial Postgres passes beside 34 reference files in the
 1.2-3.0 band nearest 1.88s (committed sum 63.26). Each pass divided by that
 pass's ratio (0.990/0.948/0.960) is 1.314/1.397/1.545, median 1.40.
+
+On 2026-12-22 `tests/test_completeness_resolved.py` was the file that put the
+unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.26), 268 passed each pass: 2.857/2.691/2.770s.
+The references ran at 0.9895x, 0.9472x and 0.9695x, so each pass divided by
+that pass's ratio is 2.888/2.842/2.857, median 2.86.
 """
 from __future__ import annotations
 

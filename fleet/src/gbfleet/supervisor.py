@@ -5098,6 +5098,7 @@ _LEAVE_DONE_MARKERS = (
     "no PR for",
     "names no PR",
     "done without a PR",
+    "could not be viewed",
     "gh pr ready failed",
     "branch protection blocks",
     "not an ancestor of",
@@ -5179,6 +5180,64 @@ def _should_leave_done(got: "propose_mod.Merged") -> bool:
     if propose_mod.is_rate_limit_hold(reason):
         return False
     return any(marker in reason for marker in _LEAVE_DONE_MARKERS)
+
+
+def _lookup_tail(reason: str) -> str:
+    """The part of a `no PR for <sel>: <tail>` reason after the selector.
+
+    The prefix is a leave-done marker. A hold that quotes the whole reason would
+    reopen the item for the marker it was trying not to match."""
+    text = (reason or "").strip()
+    low = text.lower()
+    key = "no pr for "
+    at = low.find(key)
+    if at < 0:
+        return text
+    rest = text[at + len(key):]
+    colon = rest.find(": ")
+    if colon < 0:
+        return text
+    return rest[colon + 2:].strip()
+
+
+def _lookup_is_a_plain_miss(reason: str) -> bool:
+    """True when the lookup said there is no PR, not that gh could not answer.
+
+    A plain miss with a PR already on the item is reopened as "could not be
+    viewed" (GRPH-2561). gh with no credential, a spent limit, or a transport
+    error is a hold (GRPH-2588): that failure says nothing about the recorded PR.
+    """
+    text = reason or ""
+    if (propose_mod.gh_unauthenticated(text)
+            or text.startswith(propose_mod.GH_UNAUTHENTICATED)
+            or propose_mod.is_rate_limit_hold(text)
+            or propose_mod.github_rate_limited(text)):
+        return False
+    low = text.lower()
+    if any(sign in low for sign in (
+            "dial tcp", "lookup ", "could not resolve host",
+            "connection refused", "connection reset", "connection timed out",
+            "network is unreachable", "temporary failure in name resolution",
+            "gh could not run", "gh is not installed")):
+        return False
+    return ("no pull request" in low or ": could not resolve" in low or ": none" in low)
+
+
+def _branch_pr_receipt(item: dict, branch: str) -> str:
+    """The PR the item's evidence records for `branch` (its `pr` field, or a `pr_opened`
+    receipt naming the branch), or "" when it records none (GRPH-2561)."""
+    pr = item.get("pr")
+    if isinstance(pr, str) and pr.strip():
+        return pr.strip()
+    found = ""
+    for e in item.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") != "url":
+            continue
+        url = str(e.get("url") or "").strip()
+        if ("/pull/" in url and branch
+                and propose_mod._receipt_branch(str(e.get("detail") or "")) == branch):
+            found = url
+    return found
 
 
 #: The words of the server's refusal when a `done` item carries no pending-PR receipt
@@ -5899,19 +5958,50 @@ class Merger:
             return propose_mod.Merged(item=item_id, selector=got.selector,
                                       reason=f"done without a PR; {why}")
 
+        recorded = _branch_pr_receipt(item, branch)
+        if recorded:
+            # A PR is already on the ledger. Do not open a second one.
+            if not _lookup_is_a_plain_miss(got.reason or ""):
+                # GRPH-2588: gh could not be asked. Held, and the reason does not
+                # carry a leave-done marker, so the item stays `done`.
+                tail = _lookup_tail(got.reason or "") or "no reason given"
+                return propose_mod.Merged(
+                    item=item_id, selector=got.selector,
+                    reason=f"held: {item_id} records {recorded} for "
+                           f"{branch or 'the item'}, but gh could not view it or "
+                           f"open one ({tail})")
+            # GRPH-2561: a failed lookup is not "done without a PR". The reason
+            # names the PR that could not be viewed, and the item leaves `done`.
+            why = f"the PR on record for {branch or 'the item'} ({recorded}) could not be " \
+                  f"viewed: {got.reason}"
+            observe.emit("wait", item=item_id, branch=branch, kind="pr_not_viewable",
+                         detail=f"{item_id}: {why}")
+            return propose_mod.Merged(item=item_id, selector=got.selector, reason=why)
         if not branch:
             return stuck("the item names no branch to propose")
         base = self.base or "main"
         try:
-            ahead = wt_mod.commits_beyond_base(self.repo, branch, base)
+            # GRPH-2561: the strict count, at the ref this repository can read the branch
+            # by. `commits_beyond_base` reads a failed rev-list as 0, which turned a branch
+            # only the remote holds into "no commits beyond".
+            ref = wt_mod.branch_ref(self.repo, branch)
+            ahead = wt_mod.count_beyond_base(self.repo, ref, base)
+        except wt_mod.RemoteNotAsked as exc:
+            # The remote did not answer. That says nothing about the item, so it is not
+            # taken out of `done`: a wait names it and the next tick asks again.
+            why = f"could not compare {branch} with {base}: {exc}"
+            observe.emit("wait", item=item_id, branch=branch, kind="branch_not_compared",
+                         detail=f"{item_id} is done with no PR found, and {why}")
+            return propose_mod.Merged(item=item_id, selector=got.selector,
+                                      reason=f"{why}; asked again next tick")
         except Exception as exc:  # noqa: BLE001 - unreadable is a wait, not a skip
             return stuck(f"could not compare {branch} with {base}: {exc}")
         if ahead <= 0:
             return stuck(f"{branch} has no commits beyond {base} to propose")
         title, body = propose_mod.describe(
-            branch, [item_id], propose_mod.title_subject(self.repo, branch, base) or "")
+            branch, [item_id], propose_mod.title_subject(self.repo, ref, base) or "")
         prop = propose_mod.propose(self.repo, branch, base, title=title, body=body,
-                                   head=_branch_head(self.repo, branch) or "",
+                                   head=_branch_head(self.repo, ref) or "",
                                    items=[item_id])
         if not prop.url:
             if (prop.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):

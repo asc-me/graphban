@@ -1,6 +1,7 @@
 import { BadgeCheck, ExternalLink, FlaskConical, GitPullRequest, Radio } from "lucide-react";
 
 import { Avatar } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TargetActivity } from "@/features/activity/TargetActivity";
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
@@ -13,6 +14,7 @@ import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/que
 import type { Fidelity, FiledFrom, Item, Reach, Status } from "@/lib/types";
 
 import { lineNeeds, SecurityChip } from "./LineBadges";
+import { needsMergeRecord } from "./OwnerCloseDialog";
 import { StatusMenu } from "./StatusMenu";
 
 /** The three facts a filed item always shows, plus the take-back when it happened.
@@ -32,11 +34,14 @@ export function ItemDetailPanel({
   open,
   onClose,
   onStatus,
+  onRecordMerge,
 }: {
   item: Item;
   open: boolean;
   onClose: () => void;
   onStatus: (s: Status) => void;
+  /** Open owner-close to record a merge on a done item (GRPH-2582). */
+  onRecordMerge?: () => void;
 }) {
   const { activeId } = useProjectCtx();
   const { data: shards = [] } = useShards(activeId);
@@ -62,6 +67,10 @@ export function ItemDetailPanel({
   const dependents = links.filter((l) => l.type === "dependency" && l.b === item.id).map((l) => l.a);
   const blockedBy = depLinks.filter((l) => statusOf(l) !== "done").map((l) => l.b);
   const foundDuring = detail?.found_during ?? null;
+  // The list row has no evidence (GRPH-1228). Offer the action only once the detail read
+  // has arrived: an unread receipt must not look like "no merge recorded" (GRPH-2582).
+  const canRecordMerge =
+    !!onRecordMerge && !!detail && needsMergeRecord({ ...item, ...detail }, detail.evidence);
   // Readiness is read only once the description is here: before that, acceptance is unknown.
   const needs = detail ? lineNeeds(item, detail.description) : [];
 
@@ -71,8 +80,14 @@ export function ItemDetailPanel({
         className="gb-sheet fixed inset-y-0 right-0 left-auto top-0 flex h-full w-[440px] max-w-full translate-x-0 translate-y-0 flex-col rounded-none border-l border-line-hover bg-surface-3 p-0 shadow-[-24px_0_60px_rgba(0,0,0,0.4)]"
         aria-describedby={undefined}
       >
-        <div className="flex flex-none items-center justify-between border-b border-line px-5 py-3.5">
+        {/* pr-12 clears the sheet's absolute close control (dialog.tsx, right-4 top-4). */}
+        <div className="flex flex-none items-center justify-between gap-3 border-b border-line py-3.5 pl-5 pr-12">
           <DialogTitle className="font-mono text-small font-normal text-faint">{item.id}</DialogTitle>
+          {canRecordMerge && (
+            <Button type="button" variant="outline" size="sm" onClick={onRecordMerge}>
+              Record merge
+            </Button>
+          )}
         </div>
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
