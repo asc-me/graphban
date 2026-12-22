@@ -1605,7 +1605,7 @@ def _lift(planner: Graphban, item_id: str) -> None:
 
 
 def _release_delegated(delegated: set[str], owners: dict[str, object], finished: list,
-                       held: dict[str, list[str]]) -> None:
+                       held: dict[str, list[str]], keep: set[str] = frozenset()) -> None:
     """GRPH-1315. Let the server decide again about items whose child has exited.
 
     Released: an item handed to a child in `finished`, and an item marked without a child
@@ -1614,9 +1614,16 @@ def _release_delegated(delegated: set[str], owners: dict[str, object], finished:
     has, and a held item, which a merge lifts instead. A released item that is in review or
     done is not delegable; `_delegate_next` reads it and counts it as an occupier, which is
     what it is.
+
+    `keep` (GRPH-2727) names items refused for REACH this run: a child's exit changes
+    nothing about the prose the heuristic read, so re-offering them only re-refuses them
+    every cycle. An acknowledgement or a text edit clears the run's notice and the next
+    run reads the item again.
     """
     gone = {id(c) for c in finished}
     for item_id in list(delegated):
+        if item_id in keep:
+            continue
         owner = owners.get(item_id)
         if owner is not None and id(owner) not in gone:
             continue

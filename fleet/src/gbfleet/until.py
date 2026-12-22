@@ -169,6 +169,26 @@ from .until_delegate import (
 _LEASE_S = 600
 
 
+def _notice_reach_refusal(wave, item: str, why: str) -> None:
+    """GRPH-2727. One notice per item per run for a reach refusal, naming the two ways
+    forward. The item is skipped for the rest of the run (`delegated` marks it, and
+    `_release_delegated` keeps it marked): a retry re-reads the same prose and gets the
+    same refusal, which is how one heuristic match logged `bound_seat_refused` every
+    cycle for hours. The PRD-level notice is the run's exit outcome (`reach_refused`),
+    which the watcher reads as finished for the PRD.
+    """
+    if item in wave.reach_noticed:
+        return
+    if not _refusal_label(why, "bound_seat_refused").endswith("(reach)"):
+        return
+    wave.reach_noticed.add(item)
+    observe.emit("reach_refused", item=item, detail=(
+        f"{item}: delegation refused for reach; skipped for the rest of this run. "
+        "Two ways forward: a planner records an acknowledgement on the item "
+        "(update_item ack_reach with a reason), or a person sets the item's reach to "
+        "deploy in the UI and does the work themselves."))
+
+
 def _claim_is_live(row: dict) -> bool:
     """Whether `row` still has a holder inside the lease.
 
@@ -2157,7 +2177,8 @@ def _loop(
             _report_exits(finished, supervisor, wave, ledger=planner)
             _reap_all(wave, finished, client=planner, base_branch=base)
             _track_exits(exited, finished)
-            _release_delegated(delegated, owners, finished, held)
+            _release_delegated(delegated, owners, finished, held,
+                               keep=outcome_mod.reach_refused_ids(wave.delegate_refused))
             children[:] = [c for c in children if c.running]
             persist()
             if any("handoff-failed" in f for f in wave.failures):
@@ -2461,6 +2482,7 @@ def _loop(
             for refused_item, why in flags.get("refused", ()):
                 _note_refused(wave, refused_item, why)
                 _remember_refused(wave, refused_item, why, "bound_seat_refused")
+                _notice_reach_refusal(wave, refused_item, why)
             for pin_line in flags.get("pin_waits") or []:
                 if pin_line not in wave.pin_waits:
                     wave.pin_waits.append(pin_line)
@@ -3088,6 +3110,20 @@ def _finish(
             elif unfinished:
                 reason = outcome_mod.STUCK
                 exit_code = 1
+                stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
+    # GRPH-2727. A --prd run whose only remaining build items are reach-refused is
+    # finished for the watcher, not stalled: a planner's acknowledgement on the item or a
+    # person moves them, and a retry never will. Exit 0 with the items named; the
+    # `reach_refused` notice tells the watcher the next queued PRD may start, and an
+    # ack_reach or a description edit clears it so this PRD is offered again.
+    if prd and not line and reason == "stalled" and wave.delegate_refused:
+        got = _prd_stuck(planner, prd, wave, list(waits))
+        if got is not None:
+            unfinished, items, holds = got
+            read = (items, holds)
+            if outcome_mod.only_reach_refused(unfinished, wave.delegate_refused):
+                reason = outcome_mod.REACH_REFUSED_EXIT
+                exit_code = 0
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
     wave.reason = reason
     if review is None:

@@ -19,8 +19,14 @@ from app.services import runs as runs_svc
 
 KIND = "response_needed"
 #: Drain notice outcomes (GRPH-1913, P99) -> the alert kind each writes.
-DRAIN_KINDS = {"drained": "drain_drained", "stalled": "drain_stalled"}
+#: `reach_refused` (GRPH-2727): the drain's only remaining build items are reach-refused. It
+#: is finished for the watcher — a planner's acknowledgement or a person, not a retry, clears
+#: it — so the next queued PRD may start. The refused items stay listed in the notice.
+DRAIN_KINDS = {"drained": "drain_drained", "stalled": "drain_stalled",
+               "reach_refused": "drain_reach_refused"}
 DRAIN_OUTCOMES = (*DRAIN_KINDS, "working")
+#: The alert kind -> the outcome it records, for reading a PRD's last drain outcome back.
+DRAIN_OUTCOME_BY_KIND = {kind: outcome for outcome, kind in DRAIN_KINDS.items()}
 #: Web Push for a drain fires on a change of outcome kind, else at most this often per PRD.
 DRAIN_PUSH_GAP = timedelta(minutes=30)
 
@@ -66,6 +72,16 @@ def _drain_text(prd_key: str, outcome: str, open_items: list[dict],
     lines = [f"{o['item']}: {o['reason']}" if o.get("reason") else str(o["item"]) for o in open_items]
     if drain:
         lines.insert(0, f"In drain '{drain}':")
+    if outcome == "reach_refused":
+        # GRPH-2727. Finished for the watcher, not drained: the items below are refused for
+        # reach and no retry moves them. The two ways forward are named, so the notice is an
+        # act someone can take, not a stall to wait out.
+        lines.append(
+            "Only reach-refused items remain; the drain will not retry them. Two ways "
+            "forward: a planner records an acknowledgement on the item (update_item with "
+            "ack_reach and a reason), or a person sets the item's reach to deploy in the UI "
+            "and does the work themselves.")
+        return f"{prd_key} waits on a reach acknowledgement", "\n".join(lines)
     return f"{prd_key} stalled", "\n".join(lines)
 
 
@@ -131,6 +147,39 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
                               text=body)  # GRPH-2214: the alert closes its run
     db.commit()
     return {"alerts": ids, "push": push, "changed": changed}
+
+
+def clear_reach_refused_notice(db: Session, prd_id: str) -> int:
+    """Clear the PRD's live `reach_refused` drain notice (GRPH-2727). Caller commits.
+
+    The notice says the drain's remaining work is only reach-refused items, and the watcher
+    starts no drain while it stands. An acknowledgement recorded on an item, a description
+    edit, or an item leaving the open build set can make that statement false, and no drain
+    is left to re-post it — so the server clears it here and the next run re-establishes the
+    truth. If another item is still reach-refused, that run re-posts the notice; clearing
+    here only costs that run. Returns the number of alerts cleared.
+    """
+    now = utcnow()
+    n = 0
+    for row in db.scalars(select(Alert).where(
+            Alert.prd_id == prd_id, Alert.kind == DRAIN_KINDS["reach_refused"],
+            Alert.cleared_at.is_(None))):
+        row.cleared_at = now
+        n += 1
+    return n
+
+
+def prd_drain_outcome(db: Session, prd_id: str) -> str | None:
+    """The outcome of the PRD's live drain notice, or None when none stands (GRPH-2727).
+
+    The watcher reads this on `get_prd` to tell a PRD whose only remaining work is
+    reach-refused (finished for the watcher) from one a drain should still start for.
+    None is a real answer — the server looked and no live notice stands — not "unknown".
+    """
+    row = db.scalars(select(Alert).where(
+        Alert.prd_id == prd_id, Alert.kind.in_(tuple(DRAIN_KINDS.values())),
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at.desc(), Alert.id.desc())).first()
+    return DRAIN_OUTCOME_BY_KIND.get(row.kind) if row is not None else None
 
 
 #: A stuck drain's Response Needed (GRPH-2286, P115 D1). `item_id` carries the drain and

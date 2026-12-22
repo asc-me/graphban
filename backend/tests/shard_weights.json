@@ -459,6 +459,7 @@
 "tests/test_quotas.py": 0.58,
 "tests/test_reach_acceptance_lines.py": 0.97,
 "tests/test_reach_carried_context.py": 0.76,
+"tests/test_reach_item_acknowledgement.py": 1.37,
 "tests/test_rebaselining.py": 5.13,
 "tests/test_refusals.py": 41.16,
 "tests/test_registration.py": 4.45,

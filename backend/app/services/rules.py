@@ -330,6 +330,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("reach.acknowledge_signals", "plan", "Reach signals need an acknowledgement",
          "Work whose text suggests a running system needs acknowledge_reach=true to delegate.",
          "enforced", _src("app/services/delegation.py", "Refused"), "code", risk="high"),
+    Rule("reach.item_ack_planner_only", "plan", "Only a planner records an item reach acknowledgement",
+         "ack_reach is a planner's judgement that the item's prose reads like deployment work "
+         "but the work stays in the worktree, kept on the item for later delegations; a "
+         "worker cannot acknowledge its own item (GRPH-2727).",
+         "enforced", _src("app/mcp_server.py", "Refused"), "code", risk="high"),
     Rule("close.resolution_points_at_the_work", "review", "A duplicate points at finished work",
          "An item closed as a duplicate or superseded skips the attestation only because it "
          "names the work that replaced it: a duplicate's target must be done, in the same "

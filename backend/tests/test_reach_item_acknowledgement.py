@@ -1,0 +1,282 @@
+"""A planner's reach acknowledgement lives on the item (GRPH-2727).
+
+The drain-wide `acknowledge_reach` flag waives every item, and a per-delegation flag
+dies with that one delegation, so `until --on prd-approved` re-refused the same prose
+every cycle. The acknowledgement is recorded on the item, attributed, and honoured by
+every later delegation. Editing the description clears it, because the judgement was
+about the text as it stood. `reach=deploy` stays a person's declaration and no
+acknowledgement gets past it.
+
+Sabotage: in `_refuse_by_reach`, ignore `item.reach_ack` (return None / raise whenever
+signals fire, as if the item carried no acknowledgement).
+`test_a_recorded_acknowledgement_lets_a_later_delegation_through` goes red: the
+delegation is refused and `reach_ack_by` is absent. Dropping `drain_outcome` from the
+`get_prd` reply turns `test_get_prd_reports_the_live_drain_notice` red — a notice the
+server posted and the watcher cannot see is the absence that reads as "start another
+drain".
+"""
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+
+from app.models import Alert, Delegation
+
+
+SIGNAL = "Run `railway variables set X=1`."
+SIGNAL_AGAIN = (
+    "Set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET on Vercel production and redeploy."
+)
+ORDINARY = (
+    "get_item_details dropped shared fields. Build it on items_svc.item_dict and add a "
+    "ratchet test that fails when a field is added to one and not the other."
+)
+REASON = "The prose quotes an incident. The work is a repository change."
+
+
+def _mcp(client, key, name, args=None):
+    r = client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": name, "arguments": args or {}}},
+        headers={"X-API-Key": key},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["result"]
+
+
+def _ok(res) -> dict:
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def _err(res) -> dict:
+    assert res.get("isError"), res
+    return res["structuredContent"]["error"]
+
+
+@pytest.fixture()
+def proj(client, auth):
+    return client.post("/api/projects", json={"name": "Reach ack"}, headers=auth).json()["id"]
+
+
+@pytest.fixture()
+def key(client, auth, proj):
+    return client.post("/api/api-keys", json={"name": "shared", "project_id": proj,
+                                              "scopes": ["read", "write", "gate"]},
+                       headers=auth).json()["plaintext"]
+
+
+@pytest.fixture()
+def db(_clean_database):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+@pytest.fixture()
+def planner(client, auth, key, proj):
+    code = client.post("/api/fleet/seats",
+                       json={"project_id": proj, "roles": ["planner"], "wave": "w"},
+                       headers=auth).json()["seats"][0]["code"]
+    return _ok(_mcp(client, key, "register_agent",
+                    {"label": "planner", "enrolment_code": code}))["agent_id"]
+
+
+def _worker(client, auth, key, proj) -> str:
+    code = client.post("/api/fleet/seats",
+                       json={"project_id": proj, "roles": ["worker"], "wave": "w"},
+                       headers=auth).json()["seats"][0]["code"]
+    return _ok(_mcp(client, key, "register_agent",
+                    {"label": "worker", "enrolment_code": code}))["agent_id"]
+
+
+def _item(client, key, title, description, **extra) -> str:
+    return _ok(_mcp(client, key, "create_item", {
+        "title": title, "status": "next", "description": description,
+        "touchpoints": ["backend/app/services/x.py"], **extra}))["id"]
+
+
+def _ack(client, key, planner, item, reason=REASON):
+    return _ok(_mcp(client, key, "update_item",
+                    {"id": item, "ack_reach": reason, "agent_id": planner}))
+
+
+def _delegate(client, key, planner, item, **extra):
+    return _mcp(client, key, "delegate", {
+        "id": item, "lane": "backend", "tier": "cheap", "agent_id": planner,
+        "seat": True, **extra})
+
+
+def _prd(client, auth, proj) -> str:
+    r = client.post("/api/prds", json={"title": "Queued", "body": "# Q\n", "project_id": proj},
+                    headers=auth)
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _notice(client, key, prd, outcome, items=(("GRPH-1", "bound_seat_refused (reach)"),)):
+    r = client.post("/api/fleet/drain-notices", headers={"X-API-Key": key},
+                    json={"prd": prd, "outcome": outcome,
+                          "open_items": [{"item": i, "reason": why} for i, why in items]})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _live(db, kind="drain_reach_refused"):
+    db.expire_all()
+    return db.query(Alert).filter(Alert.kind == kind, Alert.cleared_at.is_(None)).all()
+
+
+def test_a_recorded_acknowledgement_lets_a_later_delegation_through(
+        client, auth, key, db, proj, planner):
+    """The drain types neither acknowledge_reach nor a drain-wide flag. The delegation
+    records whose item acknowledgement it used.
+
+    Sabotage: ignore item.reach_ack inside _refuse_by_reach. This delegation is refused
+    and the reply has no reach_ack_by.
+    """
+    item = _item(client, key, "quote a platform command", SIGNAL)
+    _ack(client, key, planner, item)
+
+    shown = _ok(_mcp(client, key, "get_item_details", {"id": item}))
+    assert shown["reach_ack"]["by"] == planner
+    assert shown["reach_ack"]["reason"] == REASON
+    assert shown["reach_ack"]["at"]
+
+    reply = _ok(_delegate(client, key, planner, item))
+    assert reply["reach_ack_by"] == planner
+    assert "acknowledge_reach" not in reply
+
+    db.expire_all()
+    row = db.scalars(select(Delegation)).one()
+    assert row.reach_ack_by == planner
+    assert row.reach_acknowledged is not True
+
+
+def test_an_acknowledgement_on_prose_that_does_not_trip_is_not_what_let_it_through(
+        client, auth, key, db, proj, planner):
+    """A leftover ack on ordinary text must not be recorded as the reason the
+    delegation passed. The ack did not let anything through."""
+    item = _item(client, key, "ordinary", ORDINARY)
+    _ack(client, key, planner, item)
+
+    reply = _ok(_delegate(client, key, planner, item))
+    assert "reach_ack_by" not in reply
+    db.expire_all()
+    row = db.scalars(select(Delegation)).one()
+    assert not row.reach_ack_by
+
+
+def test_editing_the_description_clears_the_acknowledgement(
+        client, auth, key, db, proj, planner):
+    """Changed text is judged again. The next delegation, with no acknowledge_reach,
+    is refused."""
+    item = _item(client, key, "quote a platform command", SIGNAL)
+    _ack(client, key, planner, item)
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "description": SIGNAL_AGAIN, "agent_id": planner}))
+
+    shown = _ok(_mcp(client, key, "get_item_details", {"id": item}))
+    assert "reach_ack" not in shown
+
+    e = _err(_delegate(client, key, planner, item))
+    assert "acknowledge_reach=true" in e["message"]
+    assert "TWITCH_CLIENT_ID" in e["message"]
+    db.expire_all()
+    assert db.scalars(select(Delegation)).all() == []
+
+
+def test_deploy_is_still_refused_with_an_acknowledgement(
+        client, auth, key, db, proj, planner):
+    """A person's reach=deploy is not overridden by an item ack or by acknowledge_reach."""
+    item = _item(client, key, "rotate the prod key", SIGNAL)
+    _ack(client, key, planner, item)
+    r = client.patch(f"/api/items/{item}", json={"reach": "deploy"}, headers=auth)
+    assert r.status_code == 200, r.text
+
+    for extra in ({}, {"acknowledge_reach": True}):
+        e = _err(_delegate(client, key, planner, item, **extra))
+        assert "reach=deploy" in e["message"]
+    db.expire_all()
+    assert db.scalars(select(Delegation)).all() == []
+
+
+def test_a_worker_cannot_acknowledge_its_own_item(client, auth, key, db, proj, planner):
+    item = _item(client, key, "quote a platform command", SIGNAL)
+    worker = _worker(client, auth, key, proj)
+
+    e = _err(_mcp(client, key, "update_item",
+                  {"id": item, "ack_reach": REASON, "agent_id": worker}))
+    assert e["code"] == "unauthorized"
+    assert e["rule_id"] == "reach.item_ack_planner_only"
+
+    shown = _ok(_mcp(client, key, "get_item_details", {"id": item}))
+    assert "reach_ack" not in shown
+
+
+def test_an_acknowledgement_without_a_reason_is_validation(
+        client, auth, key, proj, planner):
+    item = _item(client, key, "quote a platform command", SIGNAL)
+    e = _err(_mcp(client, key, "update_item",
+                  {"id": item, "ack_reach": "   ", "agent_id": planner}))
+    assert e["code"] == "validation"
+    assert "reason" in e["message"]
+    shown = _ok(_mcp(client, key, "get_item_details", {"id": item}))
+    assert "reach_ack" not in shown
+
+
+def test_get_prd_reports_the_live_drain_notice(client, auth, key, db, proj, planner):
+    """The watcher reads get_prd.drain_outcome. Posting the notice and omitting the
+    field would leave the key absent, which an older server uses to mean "did not say"
+    and a current one must not: null is "looked, nothing stands".
+
+    Sabotage: drop drain_outcome from the get_prd return. The key assertion fails.
+    """
+    prd = _prd(client, auth, proj)
+    quiet = _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))
+    assert "drain_outcome" in quiet and quiet["drain_outcome"] is None
+
+    item = _item(client, key, "quote a platform command", SIGNAL, prd_id=prd)
+    posted = _notice(client, key, prd, "reach_refused", [(item, "bound_seat_refused (reach)")])
+    assert posted["changed"] is True
+    [row] = _live(db)
+    assert row.kind == "drain_reach_refused"
+    assert item in row.body
+    assert "ack_reach" in row.body and "deploy" in row.body
+
+    seen = _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))
+    assert seen["drain_outcome"] == "reach_refused"
+
+    _notice(client, key, prd, "working", [])
+    cleared = _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))
+    assert cleared["drain_outcome"] is None
+    assert _live(db) == []
+
+
+def test_an_acknowledgement_clears_the_prds_reach_notice(
+        client, auth, key, db, proj, planner):
+    prd = _prd(client, auth, proj)
+    item = _item(client, key, "quote a platform command", SIGNAL, prd_id=prd)
+    _notice(client, key, prd, "reach_refused", [(item, "bound_seat_refused (reach)")])
+
+    _ack(client, key, planner, item)
+    assert _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))["drain_outcome"] is None
+
+
+def test_editing_the_description_clears_the_prds_reach_notice(
+        client, auth, key, db, proj, planner):
+    """No acknowledgement yet: the planner edits the text the drain refused. The
+    notice was about that text, and the watcher will not start a drain while it
+    stands, so the edit clears it. The next run re-posts if the new text still trips."""
+    prd = _prd(client, auth, proj)
+    item = _item(client, key, "quote a platform command", SIGNAL, prd_id=prd)
+    _notice(client, key, prd, "reach_refused", [(item, "bound_seat_refused (reach)")])
+
+    _ok(_mcp(client, key, "update_item",
+             {"id": item, "description": ORDINARY, "agent_id": planner}))
+    assert _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))["drain_outcome"] is None

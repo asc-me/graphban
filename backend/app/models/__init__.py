@@ -759,6 +759,14 @@ class Item(Base):
     #: which is enforced by which ROUTE carries the field rather than by a check: the REST
     #: patch takes a bearer JWT and no agent credential reaches it.
     reach: Mapped[str] = mapped_column(String, default="repo", server_default="repo")
+    #: A planner's recorded acknowledgement that this item's prose reads like deployment work
+    #: but the work is confined to the worktree (GRPH-2727). `{by, reason, at}` — attributed,
+    #: so a later delegation can say WHOSE acknowledgement it used. NULL means nobody has
+    #: acknowledged it. Unlike `Delegation.reach_acknowledged`, which lasts for one delegation,
+    #: this lives on the item and `_refuse_by_reach` honours it for every later delegation.
+    #: Editing the item's description clears it, so changed text is judged again. It never
+    #: overrides a `reach=deploy` declaration: that refusal comes first and is a person's.
+    reach_ack: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     #: WHICH repository this item builds in (GRPH-2690, P127 "Several repositories per
     #: project"), normalized like `Project.repo_url` (`github.com/acme/api`). NULL builds in
     #: the project's first repository (`items.item_repo`), so every row that predates the
@@ -3517,6 +3525,13 @@ class Delegation(Base):
     #: checked: an acknowledgement nobody can look up afterwards is a dialog box, not a record.
     reach_acknowledged: Mapped[bool] = mapped_column(Boolean, default=False,
                                                      server_default=false())
+    #: WHOSE item-level reach acknowledgement let this delegation through (GRPH-2727). The
+    #: author recorded on `Item.reach_ack` when that acknowledgement — rather than the
+    #: delegator's own `acknowledge_reach` argument — is what `_refuse_by_reach` honoured.
+    #: NULL when no item acknowledgement was used (the delegator acknowledged it themselves,
+    #: or the item's prose read clean). Recorded so a drain that never typed the argument can
+    #: still say whose judgement it relied on.
+    reach_ack_by: Mapped[str | None] = mapped_column(String, nullable=True)
     #: PRD-41 D5 / S2: the item's capabilities from touchpoints at `delegate` time. Copied
     #: onto `AttemptTelemetry.capabilities_at_delegate` at derive so the exit-time set can
     #: grow without losing what the resolver read.
