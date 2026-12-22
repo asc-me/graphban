@@ -1,4 +1,9 @@
 import * as React from "react";
+import { useLocation } from "react-router-dom";
+
+import type { DiagramCitationBatch } from "@/lib/api";
+import { useDiagramCitations, useProjects } from "@/lib/queries";
+import { lastProjectTag, tagFromPath } from "@/lib/routes";
 
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
  *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
@@ -286,7 +291,141 @@ function ShapeGlyph({ shape }: { shape: SketchShape }) {
   );
 }
 
-function SketchDrawing({ scene }: { scene: SketchScene }) {
+const CITATION_KINDS = ["code", "item", "stack", "prd"] as const;
+
+export type CitationState = "checking" | "could-not-check" | "resolved" | "unresolved";
+
+export interface CitationView {
+  token: string;
+  state: CitationState;
+  reason: string;
+}
+
+const CITATION_PHRASE: Record<CitationState, string> = {
+  checking: "checking",
+  "could-not-check": "could not check",
+  resolved: "resolved",
+  unresolved: "unresolved",
+};
+
+/** Tokens in a label or a mermaid fence. The heading of `@prd:` runs to the next token. */
+export function extractCitationTokens(text: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const at = text.indexOf("@", i);
+    if (at < 0) break;
+    const rest = text.slice(at + 1);
+    const kind = CITATION_KINDS.find((k) => rest.startsWith(`${k}:`));
+    if (!kind) {
+      i = at + 1;
+      continue;
+    }
+    const body = rest.slice(kind.length + 1);
+    if (kind === "prd") {
+      const hash = body.indexOf("#");
+      const id = hash > 0 ? body.slice(0, hash) : "";
+      if (!id || /\s/.test(id)) {
+        i = at + 1;
+        continue;
+      }
+      let heading = body.slice(hash + 1);
+      const next = heading.search(/\s@/);
+      if (next >= 0) heading = heading.slice(0, next);
+      heading = heading.replace(/[\s.,;:"')\]}>]+$/u, "");
+      if (!heading) {
+        i = at + 1;
+        continue;
+      }
+      const token = `@prd:${id}#${heading}`;
+      out.push(token);
+      i = at + token.length;
+      continue;
+    }
+    let ref = "";
+    for (const ch of body) {
+      if (/\s/.test(ch) || "\"')]}>".includes(ch)) break;
+      ref += ch;
+    }
+    ref = ref.replace(/[.,;:]+$/u, "");
+    if (!ref) {
+      i = at + 1;
+      continue;
+    }
+    const token = `@${kind}:${ref}`;
+    out.push(token);
+    i = at + token.length;
+  }
+  return out;
+}
+
+function uniqueTokens(tokens: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of tokens) {
+    if (seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+  }
+  return out;
+}
+
+function sketchLabelTokens(body: string): string[] {
+  const parsed = parseSketch(body);
+  if (!parsed.ok) return [];
+  return uniqueTokens(parsed.scene.shapes.flatMap((shape) => extractCitationTokens(shape.label)));
+}
+
+function fenceCitationTokens(lang: string, body: string): string[] {
+  if (lang === "mermaid") return uniqueTokens(extractCitationTokens(body));
+  if (lang === "sketch") return sketchLabelTokens(body);
+  return [];
+}
+
+/** Every citation in the document's diagrams, once, in first-seen order. */
+export function diagramCitationTokens(source: string): string[] {
+  const lines = stripComments(source).split("\n");
+  const found: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!lines[i].startsWith("```")) {
+      i++;
+      continue;
+    }
+    const lang = fenceLang(lines[i]);
+    const buf: string[] = [];
+    i++;
+    while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
+    i++;
+    found.push(...fenceCitationTokens(lang, buf.join("\n")));
+  }
+  return uniqueTokens(found);
+}
+
+function CitationList({ citations }: { citations: CitationView[] }) {
+  if (citations.length === 0) return null;
+  return (
+    <ul data-testid="diagram-citations" className="mb-1 list-none space-y-0.5 pl-0 text-[12px] text-muted">
+      {citations.map((citation) => (
+        <li key={citation.token} data-testid="diagram-citation" data-citation-state={citation.state}>
+          <span className="font-mono text-fg-2">{citation.token}</span>{" "}
+          <span data-testid="citation-state">{CITATION_PHRASE[citation.state]}</span>
+          {citation.state === "unresolved" && citation.reason ? (
+            <span data-testid="citation-reason"> {citation.reason}</span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function viewsFor(tokens: string[], byToken: ReadonlyMap<string, CitationView>): CitationView[] {
+  return tokens.map(
+    (token) => byToken.get(token) ?? { token, state: "checking", reason: "" },
+  );
+}
+
+function SketchDrawing({ scene, citations }: { scene: SketchScene; citations: CitationView[] }) {
   const pad = 16;
   let minX = 0;
   let minY = 0;
@@ -313,6 +452,8 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
   const caption = scene.shapes.map((s) => s.label || s.kind).join(", ") || "empty sketch";
 
   return (
+    <div data-testid="diagram-block">
+    <CitationList citations={citations} />
     <figure data-testid="sketch-drawing" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
       <svg
         data-testid="sketch-diagram"
@@ -366,6 +507,7 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
         })}
       </svg>
     </figure>
+    </div>
   );
 }
 
@@ -390,7 +532,7 @@ function CodeFence({ text }: { text: string }) {
   return <pre className={CODE_FENCE}>{text}</pre>;
 }
 
-function MermaidDiagram({ source }: { source: string }) {
+function MermaidDiagram({ source, citations }: { source: string; citations: CitationView[] }) {
   const reactId = React.useId();
   const seq = React.useRef(0);
   const [svg, setSvg] = React.useState<string | null>(null);
@@ -423,25 +565,41 @@ function MermaidDiagram({ source }: { source: string }) {
     };
   }, [source, reactId]);
 
-  if (failed) return <CodeFence text={source} />;
-  if (!svg) {
-    return (
+  let body: React.ReactNode;
+  if (failed) body = <CodeFence text={source} />;
+  else if (!svg) {
+    body = (
       <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
         Drawing diagram…
       </p>
     );
+  } else {
+    body = (
+      <div
+        data-testid="mermaid-diagram"
+        className="my-3 overflow-x-auto"
+        // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
+        dangerouslySetInnerHTML={{ __html: svg }}
+      />
+    );
   }
   return (
-    <div
-      data-testid="mermaid-diagram"
-      className="my-3 overflow-x-auto"
-      // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
-      dangerouslySetInnerHTML={{ __html: svg }}
-    />
+    <div data-testid="diagram-block">
+      <CitationList citations={citations} />
+      {body}
+    </div>
   );
 }
 
-export function Markdown({ source }: { source: string }) {
+const EMPTY_CITATIONS: ReadonlyMap<string, CitationView> = new Map();
+
+function MarkdownBody({
+  source,
+  byToken,
+}: {
+  source: string;
+  byToken: ReadonlyMap<string, CitationView>;
+}) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -458,14 +616,24 @@ export function Markdown({ source }: { source: string }) {
       i++; // closing fence
       const body = buf.join("\n");
       if (lang === "mermaid") {
-        blocks.push(<MermaidDiagram key={key++} source={body} />);
+        blocks.push(
+          <MermaidDiagram
+            key={key++}
+            source={body}
+            citations={viewsFor(fenceCitationTokens(lang, body), byToken)}
+          />,
+        );
         continue;
       }
       if (lang === "sketch") {
         const parsed = parseSketch(body);
         blocks.push(
           parsed.ok ? (
-            <SketchDrawing key={key++} scene={parsed.scene} />
+            <SketchDrawing
+              key={key++}
+              scene={parsed.scene}
+              citations={viewsFor(fenceCitationTokens(lang, body), byToken)}
+            />
           ) : (
             <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
           ),
@@ -557,4 +725,55 @@ export function Markdown({ source }: { source: string }) {
   }
 
   return <div>{blocks}</div>;
+}
+
+function useCitationProjectId(): { projectId: string; pending: boolean } {
+  const { pathname } = useLocation();
+  const projects = useProjects();
+  if (projects.isPending) return { projectId: "", pending: true };
+  const list = projects.data ?? [];
+  const tag = tagFromPath(pathname);
+  if (tag) {
+    const match = list.find((project) => project.tag?.toLowerCase() === tag.toLowerCase());
+    return { projectId: match?.id ?? "", pending: false };
+  }
+  const last = lastProjectTag();
+  const fallback = list.find((project) => project.tag === last) ?? list[0];
+  return { projectId: fallback?.id ?? "", pending: false };
+}
+
+function stateFor(
+  token: string,
+  projectId: string,
+  projectsPending: boolean,
+  query: { isError: boolean; data: DiagramCitationBatch | undefined },
+): CitationView {
+  // Still finding the project, or the one request has not answered: checking.
+  // A failed request is could-not-check, which is neither resolved nor unresolved.
+  if (projectsPending) return { token, state: "checking", reason: "" };
+  if (!projectId || query.isError) return { token, state: "could-not-check", reason: "" };
+  if (!query.data) return { token, state: "checking", reason: "" };
+  const row = query.data.citations.find((citation) => citation.token === token);
+  if (!row || (row.status !== "resolved" && row.status !== "unresolved")) {
+    return { token, state: "could-not-check", reason: "" };
+  }
+  if (row.status === "resolved") return { token, state: "resolved", reason: "" };
+  return { token, state: "unresolved", reason: row.reason };
+}
+
+function MarkdownResolving({ source, tokens }: { source: string; tokens: readonly string[] }) {
+  const { projectId, pending } = useCitationProjectId();
+  const query = useDiagramCitations(projectId, tokens);
+  const byToken = new Map<string, CitationView>();
+  for (const token of tokens) {
+    byToken.set(token, stateFor(token, projectId, pending, query));
+  }
+  return <MarkdownBody source={source} byToken={byToken} />;
+}
+
+export function Markdown({ source }: { source: string }) {
+  const tokens = React.useMemo(() => diagramCitationTokens(source), [source]);
+  // No tokens: no request, and no project lookup. A diagram with nothing to check draws as before.
+  if (tokens.length === 0) return <MarkdownBody source={source} byToken={EMPTY_CITATIONS} />;
+  return <MarkdownResolving source={source} tokens={tokens} />;
 }

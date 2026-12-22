@@ -967,6 +967,7 @@ Pushing and the portable bundle are a JWT on this box.
 | GET | `/api/sync/export` | JWT | A portable bundle of summaries and structure, without vectors |
 | POST | `/api/sync/import` | JWT (write) | Import a bundle. This instance re-embeds on arrival |
 | GET | `/api/documents/{doc_id}/bytes` | JWT (read) | The stored bytes of a document blob by id; 409 `blob_pending` while the backend write is pending, 404 with no row |
+| POST | `/api/documents/citations/resolve` | JWT (read) | Resolve every diagram citation in one document (GRPH-2705). Body `{project_id, citations: ["@code:<path>", "@item:<id>", "@prd:<id>#<section>", "@stack:<component>"]}`. One row per token, same order: `{token, status: resolved\|unresolved, reason}`. A miss is `unresolved` with a reason (not in the code graph, moved file, no such item, no such PRD, renamed section, no such component, removed component, not a citation) — a 200, never a clean resolved. 404 when the caller cannot read the project. There is no per-page cap |
 
 **Team-triage people and decisions (GRPH-1722), outbound.** Every sync, before it pulls the
 team-triage decisions, the box sends the console `POST /api/sync/assignable-people` once per named
