@@ -327,6 +327,7 @@
 "tests/test_logexport.py": 13.87,
 "tests/test_loggers_survive_boot.py": 0.61,
 "tests/test_machine_bridge_token.py": 2.16,
+"tests/test_machine_repos.py": 1.4,
 "tests/test_machines.py": 5.57,
 "tests/test_maintenance_line.py": 2.17,
 "tests/test_mcp_annotations.py": 3.27,
