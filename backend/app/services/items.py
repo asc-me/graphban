@@ -3636,6 +3636,13 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # post about clears once that PRD has no open build item.
         from app.services.alerts import clear_settled_stall
         clear_settled_stall(db, prev_prd_id)
+        # GRPH-2727. The reach_refused notice said "only reach-refused work remains", and
+        # the watcher starts no drain while it stands. An item leaving the open build set
+        # can make that false with no drain left to re-post it, so clear it here; the next
+        # run re-establishes the truth (and re-posts if another item is still refused).
+        from app.services import alerts as alerts_svc
+        if alerts_svc.clear_reach_refused_notice(db, prev_prd_id):
+            db.commit()
 
     if item.status == "done" and prev_status != "done":
         from app.services.waits import (

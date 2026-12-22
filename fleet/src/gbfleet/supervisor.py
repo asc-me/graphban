@@ -560,6 +560,10 @@ class Wave:
     #: the item is still ready. Empty means none were refused. A missing list would
     #: read the same way, which is how a drain exited idle for hours.
     delegate_refused: list[dict] = field(default_factory=list)
+    #: GRPH-2727. Items whose reach refusal this run has already noticed. One notice per
+    #: item per run: the refusal is recorded once, and the item is skipped for the rest of
+    #: the run instead of re-refused every cycle. Empty means none were refused for reach.
+    reach_noticed: set[str] = field(default_factory=set)
     #: GRPH-2701. `{item, paths}` for a ready item whose touchpoints name no file in
     #: this repo, though a top-level directory they name does. Empty means this pass
     #: found none. A missing list would read as "another repo", which is how a wrong

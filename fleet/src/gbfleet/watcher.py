@@ -177,6 +177,13 @@ class ServerView:
                 "watcher_merge": bool(got.get("watcher_merge")),
                 "task_count": count,
             }
+            # GRPH-2727. The PRD's live drain notice outcome. `reach_refused` means the
+            # drain's only remaining work is reach-refused items: finished for this
+            # watcher until a planner's ack_reach or a person clears the notice. Only a
+            # key the reply actually carried is copied across — an older server that
+            # never heard of it must not read as "no notice".
+            if "drain_outcome" in got:
+                row["drain_outcome"] = got.get("drain_outcome")
             # A missing key is not "nobody set it". `get` would turn that into ""
             # and `--include-unopted` would treat a server that never answered as
             # not-a-person (GRPH-2585). Null and "" are an answer: nobody recorded
@@ -1081,6 +1088,15 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
             continue
         if drain_running(directory, pid):
             log(f"watcher: {pid} skipped: a drain is already running")
+            continue
+        if prd.get("drain_outcome") == "reach_refused":
+            # GRPH-2727. Finished for this watcher: the drain's only remaining items are
+            # reach-refused, and a retry re-reads the same prose to the same refusal —
+            # which is how one heuristic match held every PRD queued behind it. The
+            # notice names the items and the two ways forward; an ack_reach recorded on
+            # an item, or a description edit, clears it and this PRD is offered again.
+            log(f"watcher: {pid} skipped: only reach-refused items remain; a planner's "
+                "ack_reach on an item or a person clears it")
             continue
         if not checked:
             held, checked = busy(), True

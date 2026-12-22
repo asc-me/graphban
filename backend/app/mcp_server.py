@@ -46,6 +46,7 @@ from app.models import (Agent, ApiKey, ArtifactRecommendation, Item, Link, Memor
                         Prd, Project, User)
 from app.security import authz
 from app.security.deps import get_agent_key
+from app.services import alerts as alerts_svc
 from app.services import clustering as cluster_svc
 from app.services import code_graph as code_svc
 from app.services import design_sets as design_sets_svc
@@ -2664,6 +2665,16 @@ _FLEET_ONLY_ARGS = {
                            "be done. kind=framing (no `of`): a clause-less section item with "
                            "no code whose dependencies are all done.",
         },
+        # GRPH-2727. Planner-only, so fleet-only for the reason every entry here is: the
+        # drain that needs it reads the planner manifest, and the core manifest has no
+        # headroom. The dispatcher accepts it whether or not it was advertised.
+        "ack_reach": {
+            "type": "string",
+            "description": "Planner: record on the ITEM that its prose reads like deployment "
+                           "work but the work is confined to the worktree; the reason is "
+                           "required. Attributed, honoured for every later delegation, and "
+                           "cleared by a description edit. Never overrides reach=deploy.",
+        },
     },
     # GRPH-1061. A tests scan's counts. Fleet-only for the reason every entry here is: the
     # ceiling had no room for it, and `record_scan` is a worker tool (fleet.py gates it to
@@ -4069,6 +4080,25 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "reach is not an agent's to set: it says whether this item's work acts on a "
                 "running system, and only a signed-in person can declare or clear it.",
                 hint="a human sets it on the item in the UI")
+        if args.get("ack_reach") is not None:
+            # GRPH-2727. The acknowledgement is a planner's judgement on the item's text,
+            # kept on the item for every later delegation — so the gate is the planner
+            # role, here at the boundary as `resolution`'s is; the service stays
+            # principal-free. A worker acknowledging its own item would be the heuristic
+            # asking the one caller it exists to stop.
+            if not _caller_is_planner(db, key, args.get("agent_id")):
+                raise errors.Refused(
+                    403,
+                    "ack_reach is a planner's recorded judgement that this item's prose "
+                    "reads like deployment work but the work is confined to the worktree; "
+                    "a worker cannot acknowledge its own item",
+                    rule_id="reach.item_ack_planner_only",
+                    hint="a planner records it with update_item ack_reach and a reason")
+            if not str(args["ack_reach"]).strip():
+                raise errors.Validation(
+                    "ack_reach needs a reason: an acknowledgement without one is a "
+                    "judgement nobody can read back",
+                    hint="say why the work is confined to the worktree")
         if args.get("blocker") is not None:
             # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
             items_svc.refuse_unnamed_blocker(
@@ -4128,6 +4158,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # Only when sent: a None here would read as "clear the line".
             **({"line_id": args["line_id"]} if "line_id" in args else {}),
             **({"backport": args["backport"]} if "backport" in args else {}),
+            # GRPH-2727. The planner's reach acknowledgement, recorded on the item.
+            ack_reach=args.get("ack_reach"),
         )
         if item is None:
             raise errors.NotFound(f"item not found: {args['id']}")
@@ -4629,6 +4661,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.Conflict(msg, hint=e.hint)
         return {"delegation_id": row.id, "state": delegation_svc.state(row),
                 "withdrew": withdrew, "enrolment_code": code,
+                # GRPH-2727. Whose item-level reach acknowledgement let this delegation
+                # through, when that — not the caller's own acknowledge_reach — is what the
+                # check honoured. Present only when one was used, like `reach` on an item.
+                **({"reach_ack_by": row.reach_ack_by} if row.reach_ack_by else {}),
                 # GRPH-1089. Always present, like review_only on a seat: a caller can tell
                 # "flag false" from "this server never heard of it". True only when the call
                 # asked for it — a true value with seat omitted is refused before this return.
@@ -5268,6 +5304,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # it off" (GRPH-2585). Omitting it makes a missing answer look like the
             # first, and `--include-unopted` then starts a drain a person refused.
             "watcher_opt_in_source": prd.watcher_opt_in_source,
+            # GRPH-2727. The outcome of the PRD's live drain notice, or None when none
+            # stands. The watcher reads `reach_refused` as finished for the PRD — only
+            # reach-refused items remain, and a planner's ack_reach or a person clears it —
+            # so the next queued PRD may start. Always present: None is "no live notice",
+            # not "the server did not say".
+            "drain_outcome": alerts_svc.prd_drain_outcome(db, prd.id),
             "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
         }
 
