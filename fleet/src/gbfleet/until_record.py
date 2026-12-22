@@ -167,6 +167,20 @@ class DrainView:
     def keys(self, kind: str) -> set[str]:
         return {s.key for s in self.scopes if s.kind == kind}
 
+    def merge_scopes(self, merge_prds: "frozenset[str] | None" = None
+                     ) -> tuple[set[str], set[str]]:
+        """The `(PRD keys, line keys)` a merger for this record may land (GRPH-2729).
+
+        `merge_prds`, when given, narrows the PRDs to that set: a standing watcher puts every
+        opted-in PRD on one record but only the PRDs whose own `watcher_merge` says merge are
+        landed — the rest open PRs and stop. None merges every PRD scope, as a plain `--drain
+        --merge` run does. Lines are unaffected: the watcher records PRDs, and a line a person
+        added keeps the merge choice the run was started with."""
+        prds = self.keys("prd")
+        if merge_prds is not None:
+            prds = prds & set(merge_prds)
+        return prds, self.keys("line")
+
     def sentence(self) -> str:
         named = ", ".join(s.key for s in self.scopes) or "no scopes"
         return f"drain {self.name or self.ref!r}: {named}"
