@@ -127,6 +127,11 @@ class Board:
         self.items = dict(items or {})  # id -> {"prd_id": ...} or {"line_id": ...}
         self.taken: list[str] = []
         self.on_delegate = None
+        #: GRPH-2729. Items the server refuses to delegate (id -> (error code, text)): a reach
+        #: refusal a person must clear (GRPH-2727), or a reservation conflict (PRD-36 D13).
+        #: Each attempt is recorded.
+        self.refuse: dict[str, tuple[str, str]] = {}
+        self.refused_attempts: list[str] = []
         #: `fleet_status` calls the PLANNER client made (the drain's read is the planner's).
         self.planner_reads = 0
         #: Fail the planner's `fleet_status` from this read on (1-based). None: never.
@@ -237,6 +242,10 @@ def _drain_clients(workspace: Path, board: Board, **kw):
                                                                               "in_progress")):
                 return _mcp({"results": board.rows(args["status"])}, rid)
             if tool == "delegate":
+                if str(args.get("id")) in board.refuse:
+                    board.refused_attempts.append(str(args.get("id")))
+                    code, text = board.refuse[str(args.get("id"))]
+                    return _error(code, text, rid)
                 board.taken.append(str(args.get("id")))
                 if board.on_delegate is not None:
                     board.on_delegate(dict(args))
@@ -253,7 +262,7 @@ def _drain_clients(workspace: Path, board: Board, **kw):
 def _go(git_repo, tmp_path, scripts, state, board, *, max_workers=1, drain="main",
         empty_ticks=3, **kw):
     workspace = tmp_path / "ws"
-    run_kw = {k: kw.pop(k) for k in ("prd", "line", "seats") if k in kw}
+    run_kw = {k: kw.pop(k) for k in ("prd", "line", "seats", "merge", "merge_prds") if k in kw}
     planner, supervisor = _drain_clients(workspace, board, **kw)
     return run(
         git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
@@ -370,6 +379,49 @@ def test_an_item_of_a_prd_the_record_does_not_name_is_never_seated(
     result = _go(git_repo, tmp_path, scripts, state, board, delegations=delegations)
     assert [d["id"] for d in delegations] == ["GRPH-1"]
     assert result.reason == "idle" and result.spawned == 1
+
+
+def test_a_prd_looping_on_a_refused_item_does_not_stop_another_prd_seating(
+        git_repo, tmp_path, scripts, state):
+    """GRPH-2729 acceptance: P1's only ready item is refused on delegate and loops (the reach
+    refusal GRPH-2727 looped on), while P2's item is delegated in the SAME cycle and built.
+    The refused PRD does not hold the record's other PRDs back.
+
+    Sabotage: stop the seating pass at the first refused delegate; GRPH-2 is never delegated.
+    """
+    ledger = Ledger([_scope(P1), _scope(P2)])
+    board = Board(ledger, {"GRPH-1": {"prd_id": P1}, "GRPH-2": {"prd_id": P2}})
+    board.refuse = {"GRPH-1": ("refused", "GRPH-1 reach is deploy: a person must run it")}
+    delegations: list[dict] = []
+    refused_before: list[int] = []
+    board.on_delegate = lambda args: refused_before.append(len(board.refused_attempts))
+    result = _go(git_repo, tmp_path, scripts, state, board, max_workers=2,
+                 delegations=delegations)
+    assert [d["id"] for d in delegations] == ["GRPH-2"]
+    assert refused_before and refused_before[0] >= 1, \
+        "GRPH-2 was not seated in the same cycle as GRPH-1's refusal"
+    assert set(board.refused_attempts) == {"GRPH-1"} and len(board.refused_attempts) >= 2, \
+        "the refused item did not loop while the other PRD drained"
+    # A refused delegation is a stall, not a wait: the run says so (the incident's P134),
+    # but P2's item was built regardless — the stall of one PRD did not gate the other.
+    assert result.spawned == 1 and result.reason == "stalled"
+    assert "GRPH-1" not in board.taken
+
+
+def test_a_colliding_item_waits_on_the_reservation_without_holding_its_prd_back(
+        git_repo, tmp_path, scripts, state):
+    """GRPH-2729 acceptance, item by item: P2's GRPH-2 collides with another PRD's held area
+    and the server refuses its bound seat (the reservation, PRD-36 D13), while P2's GRPH-3
+    is seated regardless. One colliding item does not hold the whole PRD back."""
+    ledger = Ledger([_scope(P1), _scope(P2)])
+    board = Board(ledger, {"GRPH-2": {"prd_id": P2}, "GRPH-3": {"prd_id": P2}})
+    board.refuse = {"GRPH-2": ("conflict", "areas are reserved by GRPH-A9")}
+    delegations: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, max_workers=2,
+                 delegations=delegations)
+    assert [d["id"] for d in delegations] == ["GRPH-3"]
+    assert set(board.refused_attempts) == {"GRPH-2"}
+    assert result.spawned == 1
 
 
 def test_a_scope_removed_from_the_record_is_not_seated_again(
@@ -672,6 +724,47 @@ def test_an_empty_record_merges_nothing_rather_than_everything(monkeypatch):
     merger.scopes = (set(), set())
     merger.tick(Wave())
     assert asked == []
+
+
+# ---- per-PRD merge opt-in inside a shared drain (GRPH-2729) ------------------------------------
+
+def test_merge_scopes_narrows_the_prds_and_keeps_the_lines():
+    view = DrainView(ref="main", scopes=[sched.Scope(P1), sched.Scope(P2),
+                                         sched.Scope(LINE, "line")])
+    assert view.merge_scopes(None) == ({P1, P2}, {LINE})
+    assert view.merge_scopes(frozenset({P1})) == ({P1}, {LINE})
+    assert view.merge_scopes(frozenset()) == (set(), {LINE})
+    assert view.merge_scopes(frozenset({"GRPH-P9"})) == (set(), {LINE})
+
+
+def test_a_shared_drain_lands_only_the_prds_that_chose_merge(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """GRPH-2729: the watcher's record holds P1, P2 and a line; only P1 opted into merge.
+    The run's merger is scoped to P1 (and the line) every cycle — P2's items open PRs and
+    stop. Sabotage: drop `merge_prds` on the way to `_loop`; the merger takes every PRD scope.
+    """
+    seen: list[tuple[set[str], set[str]]] = []
+    orig = Merger.tick
+    monkeypatch.setattr(Merger, "tick",
+                        lambda self, wave: (seen.append(self.scopes), orig(self, wave))[1])
+    board = Board(Ledger([_scope(P1), _scope(P2), _scope(LINE, "line")]),
+                  {"GRPH-1": {"prd_id": P2}})
+    _go(git_repo, tmp_path, scripts, state, board, merge=True, merge_prds=frozenset({P1}))
+    assert seen and all(s == ({P1}, {LINE}) for s in seen), seen
+
+
+def test_a_shared_drain_with_no_merge_prds_choice_lands_every_prd_scope(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """The control: a plain `--drain --merge` run (no `--prd-merge`) merges every PRD scope,
+    as it did before the watcher's per-PRD opt-in existed."""
+    seen: list[tuple[set[str], set[str]]] = []
+    orig = Merger.tick
+    monkeypatch.setattr(Merger, "tick",
+                        lambda self, wave: (seen.append(self.scopes), orig(self, wave))[1])
+    board = Board(Ledger([_scope(P1), _scope(P2), _scope(LINE, "line")]),
+                  {"GRPH-1": {"prd_id": P2}})
+    _go(git_repo, tmp_path, scripts, state, board, merge=True)
+    assert seen and all(s == ({P1, P2}, {LINE}) for s in seen), seen
 
 
 # ---- --prd / --line: a one-scope record, best effort -------------------------------------------
