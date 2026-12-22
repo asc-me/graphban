@@ -538,7 +538,13 @@ def _sum_session(directory: Path, session_id: str) -> dict:
                 tokens_out += tout or 0
     if rows == 0:
         return {"reason": "ledger: no rows"}
-    out: dict = {"tokens_in": tokens_in, "tokens_out": tokens_out, "token_source": "ledger"}
+    # bandit B105: the key `token_source` matches its password-name list. The value
+    # names where the count was read.
+    out: dict = {
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "token_source": "ledger",  # nosec B105 — a measurement label, not a password
+    }
     if best_model:
         out["model"] = best_model
     return out
@@ -673,7 +679,7 @@ def backfill_qwen_attempts(attempts: list[dict], *, runtime: Path | None, post,
             "adapter": "qwen-code",
             "tokens_in": found["tokens_in"],
             "tokens_out": found["tokens_out"],
-            "token_source": "ledger",
+            "token_source": "ledger",  # nosec B105 — a measurement label, not a password
         }
         model = found.get("model") or ""
         if model:

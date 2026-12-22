@@ -6348,7 +6348,11 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             # from the usage ledger only when exactly one chat session was written for
             # this worktree during the attempt. Any other count stays null.
             if "tokens_in" in facts or "tokens_out" in facts:
-                facts = {**facts, "token_source": "stream"}
+                # bandit B105: the key `token_source` matches its password-name list.
+                facts = {
+                    **facts,
+                    "token_source": "stream",  # nosec B105 — a measurement label, not a password
+                }
             else:
                 start, end = _attempt_window(child)
                 usage = ledger_usage(str(child.worktree), start, end)
@@ -6356,7 +6360,7 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
                     extra = {
                         "tokens_in": usage["tokens_in"],
                         "tokens_out": usage["tokens_out"],
-                        "token_source": "ledger",
+                        "token_source": "ledger",  # nosec B105 — a measurement label, not a password
                     }
                     if "model" not in facts and usage.get("model"):
                         extra["model"] = usage["model"]
