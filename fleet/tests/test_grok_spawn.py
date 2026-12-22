@@ -182,3 +182,95 @@ def test_stopping_a_real_vendor_process_works_and_reap_takes_the_credential_away
         f"the seat outlived the worktree ({reaped.disposition.value}) — a live api key "
         "left on disk after the child that held it is gone"
     )
+
+
+# --- headless approval (GRPH-2732) --------------------------------------------------
+
+#: The same banners `test_grok_version.py` compares. The unified one launches (public
+#: 1.0.112 is inside the range) and is the binary that refused the MCP call.
+UNIFIED = "grok 2.0.21 (87734434fd21, public 1.0.112) [unified]"
+ONE_X = "grok 1.0.25 (f7e67d6988e2) [stable]"
+
+_RULES = (
+    "Read", "Edit", "Grep", "Bash",
+    "MCPTool(graphban__*)", "MCPTool(context7__*)",
+)
+
+
+def _approval_argv(git_repo: Path, tmp_path: Path, reported: str, *, shared=None) -> list[str]:
+    tree = create(git_repo, tmp_path / "wt", "probe", "appr")
+    seat = Seat(
+        code="PROBE-NOT-REAL", server_url=NOWHERE, api_key="gb_sk_NOT_REAL",
+        shared=shared or {},
+    )
+    instruction = tmp_path / "prompt.txt"
+    instruction.write_text("build it", encoding="utf-8")
+    return ADAPTERS["grok"].launch(
+        seat, tree, instruction, Path("/usr/bin/true"), reported=reported,
+    ).argv
+
+
+def _allows(argv: list[str]) -> list[str]:
+    return [argv[i + 1] for i, flag in enumerate(argv) if flag == "--allow"]
+
+
+def test_a_2_x_child_is_launched_with_allow_rules_and_not_always_approve(
+        git_repo: Path, tmp_path: Path):
+    """The refusal was `graphban__register_agent`. `--allow MCPTool(graphban__*)`
+    covers it, and the seat's other servers, plus the file and shell tools a worker
+    needs. `--always-approve` would also approve every other tool; grok can say
+    the narrower thing, so that is what is passed.
+
+    Sabotage: drop `approval_argv(...)` from `launch` and this fails. A 1.x test
+    staying green is the hole that drop would hide if this assertion were not here.
+    """
+    argv = _approval_argv(
+        git_repo, tmp_path, UNIFIED, shared={"context7": {"command": "docs"}},
+    )
+    assert _allows(argv) == list(_RULES)
+    assert "--always-approve" not in argv
+    assert "--permission-mode" not in argv
+    assert argv.index("--allow") < argv.index("--prompt-file")
+    assert argv.index("--trust") < argv.index("--allow")
+
+
+def test_a_1_x_child_is_not_handed_allow(git_repo: Path, tmp_path: Path):
+    """1.0 help, the version this adapter was verified against, does not list
+    `--allow`. An unknown flag fails the launch before the child can register."""
+    argv = _approval_argv(git_repo, tmp_path, ONE_X)
+    assert "--allow" not in argv
+    assert "--always-approve" not in argv
+    assert "--permission-mode" not in argv
+
+
+def test_a_unified_2_x_build_gets_allow_even_though_its_public_version_is_1_x(
+        git_repo: Path, tmp_path: Path):
+    """The support range compares public 1.0.112 and launches this banner. The
+    approval flag follows the build number, which is the grok that refused."""
+    argv = _approval_argv(git_repo, tmp_path, UNIFIED)
+    assert "MCPTool(graphban__*)" in _allows(argv)
+
+
+def test_a_server_name_that_would_break_the_rule_is_not_emitted(
+        git_repo: Path, tmp_path: Path):
+    """A `)` in an `--allow` rule stops the launch. Omitting that server keeps
+    the rules grok can parse. graphban is always bare and stays."""
+    argv = _approval_argv(
+        git_repo, tmp_path, UNIFIED, shared={"bad)name": {"command": "x"}},
+    )
+    rules = _allows(argv)
+    assert "MCPTool(graphban__*)" in rules
+    assert all("bad)name" not in rule for rule in rules)
+
+
+def test_an_unversioned_binary_is_not_handed_allow(git_repo: Path, tmp_path: Path):
+    """No banner was passed, and `/usr/bin/true --version` is not grok 2.x.
+    The flag stays off rather than being guessed."""
+    tree = create(git_repo, tmp_path / "wt", "probe", "plain")
+    seat = Seat(code="PROBE-NOT-REAL", server_url=NOWHERE, api_key="gb_sk_NOT_REAL")
+    instruction = tmp_path / "prompt.txt"
+    instruction.write_text("build it", encoding="utf-8")
+    argv = ADAPTERS["grok"].launch(
+        seat, tree, instruction, Path("/usr/bin/true"),
+    ).argv
+    assert "--allow" not in argv
