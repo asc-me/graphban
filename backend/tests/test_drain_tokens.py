@@ -303,9 +303,15 @@ def test_revoking_the_credential_revokes_its_outstanding_tokens_on_github(
 def test_rotating_the_credential_revokes_the_old_keys_tokens(
         client, auth, db, proj, key, planner, app_row, repo_drain, monkeypatch):
     gh = FakeGitHub(monkeypatch)
-    assert _grant(client, key, planner).status_code == 200
-    key_id = _key_row(db, proj).id
-    r = client.post(f"/api/api-keys/{key_id}/rotate", json={}, headers=auth)
+    # The fixture's supervisor key was minted by `gban setup`, which the rotate rule
+    # refuses to rotate (rerun the command instead). A key minted through the API is
+    # the rotatable kind, so the grant is made on one of those.
+    minted = client.post("/api/api-keys", json={"name": "drain", "project_id": proj},
+                         headers=auth).json()
+    agent = _ok(_mcp(client, minted["plaintext"], "register_agent",
+                     {"label": "drain host", "role_hint": "planner"}))["agent_id"]
+    assert _grant(client, minted["plaintext"], agent).status_code == 200
+    r = client.post(f"/api/api-keys/{minted['id']}/rotate", json={}, headers=auth)
     assert r.status_code == 201, r.text
     assert gh.revoke_auth() == [f"token {TOKEN}"]
     db.expire_all()
