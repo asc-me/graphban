@@ -393,6 +393,14 @@ that reports no token usage, because a cap that can never be reached only looks 
 An adapter reports tokens exactly when it has a `result_facts` reader — the list is derived from
 the code, not declared beside it — and a reader is added only after a real record was measured.
 
+A child that finishes with no token report is spend **unknown**, not zero. By default a standing
+watcher warns once per attempt (a notice naming the attempt and item), counts it as 0 toward the
+cap, reports the count of unknown-spend children in each pass as a log line (not a hook-firing
+notice), and keeps starting work;
+`--strict-spend` on `install`/`until --on` opts into blocking new starts on an unreported attempt
+until a person runs `gbfleet service clear-spend` (GRPH-2713). The measured cap blocks at `--cap`
+either way. See [the standing watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
+
 | adapter | reports tokens | read from |
 |---|---|---|
 | `agy` | yes | `--output-format json` |

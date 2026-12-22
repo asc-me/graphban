@@ -845,6 +845,12 @@ def make_plan(
             _value_of(until_args, "--adapter") or "")
         if problem:
             raise Refused(problem)
+    if "--strict-spend" in until_args and not ons:
+        # `until` refuses the flag without --on at every start; a unit carrying it would be
+        # a service that fails on every restart (GRPH-2713).
+        raise Refused(
+            "--strict-spend needs --on: it changes a standing watcher's spend hold, and a "
+            "unit without --on drains one scope and has none")
     if _value_of(until_args, "--drain") and (
             _value_of(until_args, "--prd") is not None or "--line" in until_args
             or any(a.startswith("--line=") for a in until_args)):

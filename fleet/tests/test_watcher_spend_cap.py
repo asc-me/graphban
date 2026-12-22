@@ -49,11 +49,17 @@ class Server:
                 "started_since": any(t > at for t in self.starts)}
 
 
-def _gate(rows, tmp_path, notes, cap=300, server=None):
+def _gate(rows, tmp_path, notes, cap=300, server=None, strict=False, logs=None):
     server = server if server is not None else Server()
     return spend.gate(lambda since: [r for r in rows if spend._when(r) >= since], cap, tmp_path,
                       latest=server.latest, post=server.post, notice=notes.append,
-                      clock=lambda: NOW)
+                      log=(logs.append if logs is not None else lambda text: None),
+                      clock=lambda: NOW, strict=strict)
+
+
+def _unreported(i="x", item="GRPH-9", hours_ago=1):
+    return {"id": i, "item_id": item, "tokens_in": None, "tokens_out": None,
+            "reported_at": (NOW - timedelta(hours=hours_ago)).isoformat()}
 
 
 def test_cap_reached_starts_nothing_and_posts_one_notice(tmp_path):
@@ -109,16 +115,117 @@ def test_older_spend_leaving_the_window_lets_the_next_cycle_start(tmp_path):
     assert started[0] == "GRPH-P1"
 
 
-def test_unreported_child_blocks_until_cleared(tmp_path):
-    rows = [{"id": "x", "item_id": "GRPH-9", "tokens_in": None, "tokens_out": None,
-             "reported_at": (NOW - timedelta(hours=1)).isoformat()}]
+def test_unreported_child_blocks_until_cleared_under_strict_spend(tmp_path):
+    """--strict-spend is the owner's opt-in to the hold (GRPH-2713): today's behaviour."""
+    rows = [_unreported()]
     notes, server = [], Server()
-    gate = _gate(rows, tmp_path, notes, server=server)
+    gate = _gate(rows, tmp_path, notes, server=server, strict=True)
     assert "GRPH-9" in gate() and gate() != ""
     assert len(notes) == 1 and "GRPH-9" in notes[0]
     assert [c for c, _t, _a in server.posted] == ["unreported:x"]
     spend.clear_unreported(tmp_path, "x")
     assert gate() == ""
+
+
+def test_strict_spend_blocks_where_the_default_warns(tmp_path):
+    """GRPH-2713 acceptance: the block with the flag, no block without it, same rows."""
+    rows = [_unreported()]
+    assert _gate(rows, tmp_path / "default", [], strict=False)() == ""
+    assert _gate(rows, tmp_path / "strict", [], strict=True)() != ""
+
+
+def test_the_gates_own_default_is_warn_not_hold(tmp_path):
+    """A caller that passes no `strict` gets the default: warn, not hold. Without this the
+    gate's default is untested — every other gate here names it (GRPH-2713)."""
+    rows, notes, server = [_unreported()], [], Server()
+    gate = spend.gate(lambda since: rows, 300, tmp_path, latest=server.latest,
+                      post=server.post, notice=notes.append, clock=lambda: NOW)
+    assert gate() == ""
+    assert [c for c, _t, _a in server.posted] == ["unreported:x"]
+
+
+def test_unreported_child_warns_once_and_work_starts_by_default(tmp_path):
+    """GRPH-2713: one silent child must not stop every PRD on the watcher. Under the cap,
+    work starts, one notice names the attempt and item, and the pass LOG says how many
+    children spent unknown — the count is not a notice (it would fire the hook every check).
+    Sabotage: make the default strict again — this test goes red."""
+    rows = [_row("a", 1), _unreported()]  # 150 measured, under the 300 cap
+    notes, logs, started, server = [], [], [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server, logs=logs)
+    got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
+                        gate=gate)
+    assert got and started, "an unreported attempt stopped new work by default"
+    assert gate() == ""
+    named = [t for t in notes if "attempt x" in t]
+    assert len(named) == 1 and "GRPH-9" in named[0]
+    assert "spend unknown for one child" in named[0]
+    assert "counted as 0 toward the cap" in named[0]
+    assert [c for c, _t, _a in server.posted] == ["unreported:x"]
+    assert any("1 child(ren)" in t for t in logs), "the pass did not report the unknown count"
+    assert not any("child(ren) in the last 24 hours" in t for t in notes), \
+        "the per-pass count went through the hook-firing notice"
+
+
+def test_repeated_checks_do_not_re_notice_a_warned_attempt(tmp_path):
+    """The GRPH-2713 bounce: gate() runs before every start, so a count sent through `notice`
+    fired the --on-notify hook on every check for the whole 24h window. Once an attempt has
+    been warned about, repeated check() calls add no notice — only the per-pass log line."""
+    rows, notes, logs, server = [_unreported()], [], [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server, logs=logs)
+    for _ in range(5):
+        assert gate() == ""
+    assert len(notes) == 1 and "attempt x" in notes[0], \
+        "a repeated check re-noticed an already-warned attempt"
+    assert [c for c, _t, _a in server.posted] == ["unreported:x"]
+    assert len(logs) == 5 and all("1 child(ren)" in t for t in logs), \
+        "the pass count belongs in the log, once per check"
+
+
+def test_the_unknown_spend_notice_is_not_repeated_while_work_starts(tmp_path):
+    """One notice per attempt, not one per cycle: a start makes the server's latest notice
+    `started_since`, so the disk record is what keeps the warning once across cycles and
+    restarts (a second gate on the same directory is the same watcher restarted)."""
+    rows, notes, server = [_unreported()], [], Server()
+    assert _gate(rows, tmp_path, notes, server=server)() == ""
+    server.start()
+    assert _gate(rows, tmp_path, notes, server=server)() == ""
+    assert [c for c, _t, _a in server.posted] == ["unreported:x"]
+    assert len([t for t in notes if "attempt x" in t]) == 1
+
+
+def test_the_measured_cap_still_blocks_with_an_unreported_child(tmp_path):
+    """The cap is a separate matter: reported spend at the cap blocks either way, and the
+    unknown child is still warned about."""
+    rows = [_row("a", 1), _row("b", 2), _unreported()]
+    notes, server = [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server)
+    assert "spend cap" in gate()
+    assert [c for c, _t, _a in server.posted] == ["unreported:x", "cap:300"]
+
+
+def test_clear_spend_silences_the_default_warning_too(tmp_path):
+    rows, notes, server = [_unreported()], [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server)
+    spend.clear_unreported(tmp_path, "x")
+    assert gate() == ""
+    assert server.posted == []
+    assert not any("attempt x" in t for t in notes)
+
+
+def test_an_unknown_notice_that_did_not_land_is_retried_next_cycle(tmp_path):
+    rows, notes, fails, server = [_unreported()], [], [1], Server()
+
+    def post(condition, text):
+        if fails:
+            fails.pop()
+            raise RuntimeError("503")
+        server.post(condition, text)
+    gate = spend.gate(lambda since: rows, 300, tmp_path, latest=server.latest, post=post,
+                      notice=notes.append, clock=lambda: NOW)
+    gate()
+    assert server.posted == [] and any("did not land" in t for t in notes)
+    gate()
+    assert [c for c, _t, _a in server.posted] == ["unreported:x"]
 
 
 def test_unreadable_spend_refuses_the_start(tmp_path):
@@ -189,7 +296,8 @@ def _owe(directory, key, stdout: str, *, seat_id="seat-1", adapter="claude"):
 
 def test_a_child_with_no_token_record_posts_null_tokens_and_blocks_with_one_notice(tmp_path):
     """D2: no token record is not zero. The attempt is posted with no tokens (the server keeps
-    them null), and the next cycles are blocked with ONE notice naming that attempt."""
+    them null), and under --strict-spend the next cycles are blocked with ONE notice naming
+    that attempt (the default warns instead — GRPH-2713, tested above)."""
     _owe(tmp_path, "GRPH-9", "I could not decide.\n")
     posts, logs = [], []
     assert watcher.report_attempts(tmp_path, lambda **kw: posts.append(kw) or {"id": "at_9"},
@@ -202,7 +310,7 @@ def test_a_child_with_no_token_record_posts_null_tokens_and_blocks_with_one_noti
     rows = [{"id": "at_9", "item_id": None, "tokens_in": None, "tokens_out": None,
              "reported_at": (NOW - timedelta(minutes=5)).isoformat()}]
     notes, server = [], Server()
-    gate = _gate(rows, tmp_path, notes, server=server)
+    gate = _gate(rows, tmp_path, notes, server=server, strict=True)
     first, second = gate(), gate()
     assert "at_9" in first and first == second
     assert len(notes) == 1 and "at_9" in notes[0]
@@ -267,9 +375,8 @@ def test_clear_spend_command_unblocks_the_named_watcher(tmp_path, monkeypatch, c
     monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
     monkeypatch.setattr(service, "until_args_of", lambda name, kind: (
         ["--on", "prd-approved", "--cap", "300"] if name == "watch" else None))
-    rows, notes = [{"id": "x", "item_id": "GRPH-9", "tokens_in": None, "tokens_out": None,
-                    "reported_at": (NOW - timedelta(hours=1)).isoformat()}], []
-    gate = _gate(rows, tmp_path / "prd-approved", notes)
+    rows, notes = [_unreported()], []
+    gate = _gate(rows, tmp_path / "prd-approved", notes, strict=True)
     assert gate() != ""
     assert cli.main(["service", "clear-spend", "--name", "watch", "x"]) == 0
     assert gate() == ""
@@ -280,6 +387,101 @@ def test_clear_spend_command_unblocks_the_named_watcher(tmp_path, monkeypatch, c
 def test_child_argv_drops_the_cap():
     out = watcher.child_argv(["--on", "prd-approved", "--cap", "5", "--repo", "/r"], "P")
     assert "--cap" not in out and "5" not in out
+
+
+def test_child_argv_drops_strict_spend():
+    """The hold is the watcher's; the drain it starts has no watcher gate (GRPH-2713)."""
+    out = watcher.child_argv(["--on", "prd-approved", "--cap", "5", "--strict-spend",
+                              "--repo", "/r"], "P")
+    assert "--strict-spend" not in out
+
+
+def test_install_refuses_strict_spend_without_on(tmp_path):
+    with pytest.raises(Refused, match="--strict-spend"):
+        service.make_plan(["--strict-spend", "--repo", str(tmp_path), "--server", "http://x",
+                           "--adapter", "gbagent"], kind="systemd")
+
+
+def test_install_carries_strict_spend_for_a_watcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "repo_root", lambda root: root)
+    plan = service.make_plan(["--on", "prd-approved", "--cap", "9", "--strict-spend",
+                              "--repo", str(tmp_path), "--server", "http://x",
+                              "--adapter", "gbagent"], name="watch", kind="systemd")
+    assert "--strict-spend" in plan.until_args
+
+
+def test_until_refuses_strict_spend_without_on(monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    assert cli.main(["until", "--strict-spend", "--server", "http://x",
+                     "--adapter", "gbagent", "--repo", "/r"]) == 2
+    assert "--strict-spend needs --on" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag,expected", [(["--strict-spend"], True), ([], False)])
+def test_watch_wires_strict_spend_into_the_gate(tmp_path, monkeypatch, flag, expected):
+    """The CALL, not only the callee: a `strict` parameter `_watch` drops is the old hold
+    silently back for every installed watcher (GRPH-2713)."""
+    from gbfleet import cli
+
+    captured = {}
+
+    def fake_gate(fetch, cap, directory, **kw):
+        captured.update(kw)
+        return lambda: ""
+
+    class C:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(spend, "gate", fake_gate)
+    monkeypatch.setattr(cli, "Graphban", C)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "watch", lambda *a, **kw: None)
+    args = cli.build_parser().parse_args(
+        ["until", "--on", "prd-approved", "--cap", "5", *flag,
+         "--server", "http://x", "--adapter", "claude", "--repo", str(tmp_path)])
+    args.on, args._argv = "prd-approved", []
+    assert cli._watch(args, "k") == 0
+    assert captured["strict"] is expected
+
+
+def test_watch_wires_the_pass_count_to_a_log_that_does_not_fire_the_hook(tmp_path, monkeypatch):
+    """The CALL, not only the callee (GRPH-2713 bounce): `_watch` must hand the gate a `log`
+    that prints without pushing --on-notify, while `notice` still fires it. Sabotage: wire
+    `log` to the same hook-firing callback as `notice` and this test goes red."""
+    from gbfleet import cli
+
+    captured, fired = {}, []
+    monkeypatch.setattr(service, "hook_for", lambda command: fired.append)
+
+    def fake_gate(fetch, cap, directory, **kw):
+        captured.update(kw)
+        return lambda: ""
+
+    class C:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(spend, "gate", fake_gate)
+    monkeypatch.setattr(cli, "Graphban", C)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "watch", lambda *a, **kw: None)
+    args = cli.build_parser().parse_args(
+        ["until", "--on", "prd-approved", "--cap", "5", "--on-notify", "echo",
+         "--server", "http://x", "--adapter", "claude", "--repo", str(tmp_path)])
+    args.on, args._argv = "prd-approved", []
+    assert cli._watch(args, "k") == 0
+    assert "log" in captured and "notice" in captured
+    captured["log"]("spend unknown for 1 child(ren)")
+    assert fired == [], "the per-pass count fired the --on-notify hook"
+    captured["notice"]("spend unknown for one child")
+    assert len(fired) == 1 and fired[0]["event"] == "watcher_spend_cap"
 
 
 def test_cap_notice_rounds_the_reopen_time_up_to_the_next_minute(tmp_path):
