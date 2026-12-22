@@ -37,6 +37,7 @@ from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
 from . import github_rate
+from . import github_token
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -697,6 +698,18 @@ def run(
             identity = _identify(planner, repo, adapter, wave, prd, line,
                                  drain_record=view.ref if view is not None else None)
             wave.planner_agent_id = str(identity.get("agent_id") or identity.get("id") or "")
+            # GRPH-2632. Bind the App token before the first GitHub or push call:
+            # push_preflight, propose._gh and worktree.git_env all consult it. The start
+            # line names which identity this run uses and why — an unasked fallback
+            # must not read as a box that said no.
+            github_token.bind(
+                planner,
+                agent_id=wave.planner_agent_id,
+                drain=str(drain or (view.ref if view is not None else "") or ""),
+                scope=str(prd or (line if line is not None else "") or ""),
+                host=str(registration_capabilities(None).get("host") or ""),
+            )
+            observe.emit("github_identity", detail=github_token.start_line())
             _refresh_entitlement_registry(planner, wave)
             _preflight_observations(supervisor)
             # GRPH-1648. The seats file's seats were minted by somebody else's planner; a

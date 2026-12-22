@@ -132,8 +132,15 @@ class GithubToken:
         if self._next_ask_at is not None and now < self._next_ask_at:
             return self.grant if self._alive(now) else None
         self.asked = True
+        ask = getattr(self.client, "post_github_token", None)
+        if not callable(ask):
+            # A client that cannot ask is not a box that said no: the person's login
+            # stays in use, and the start line names the missing ask.
+            self.refusal = "this client cannot ask the box for an App token"
+            self._next_ask_at = now + RETRY_AFTER
+            return self.grant if self._alive(now) else None
         try:
-            got = self.client.post_github_token(
+            got = ask(
                 agent_id=self.agent_id, drain=self.drain, scope=self.scope,
                 host=self.host, host_id=self.host_id)
         except ObservationRefused as exc:
