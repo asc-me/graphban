@@ -577,6 +577,7 @@
 "tests/test_shared_rate_limit_bucket.py": 6.91,
 "tests/test_shell_badges.py": 3.25,
 "tests/test_shell_counts.py": 8.63,
+"tests/test_sign_off_hand_pushed_head.py": 1.64,
 "tests/test_sign_off_heads_after_merge.py": 2.68,
 "tests/test_sign_off_known_head.py": 2.31,
 "tests/test_sign_off_open_dependency.py": 1.37,
