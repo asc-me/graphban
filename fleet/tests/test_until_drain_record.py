@@ -772,11 +772,14 @@ def test_a_candidate_already_watched_is_not_landed_after_merge_is_turned_off(mon
     assert asked == ["G-1", "G-1"]
 
 
-def test_a_hold_outside_the_merge_set_is_still_landed(monkeypatch):
-    """A dependency named by note_hold is the merge that clears a hold. It is landed
-    even when its PRD is not in the merge set, including on the tick after the set shrinks.
+def test_a_hold_outside_the_merge_set_is_not_landed(monkeypatch):
+    """A dependency hold is a merge. When scopes are a per-PRD merge choice, the
+    hold is landed only while its PRD or line is in that set. G-2 is in P2 and the
+    set is {P1}, so it is not asked. A hold that was inside the set is dropped on
+    the tick that turns the set off.
 
-    Sabotage: drop holds along with every other out-of-scope candidate. G-2 is not asked.
+    Sabotage: keep a hold in `_drop_outside_merge_set`, or accept a hold whose PRD
+    is outside the set. G-2 is asked, or G-1 is asked again after the set is empty.
     """
     asked = _merge_lookups(monkeypatch)
     ledger = _Ledger({"G-1": _done("G-1", prd_id=P1), "G-2": _done("G-2", prd_id=P2)})
@@ -784,11 +787,14 @@ def test_a_hold_outside_the_merge_set_is_still_landed(monkeypatch):
     merger.scopes = ({P1}, set())
     merger.note_hold([{"id": "G-2"}])
     merger.tick(Wave(), now=lambda: 0.0)
-    assert sorted(asked) == ["G-1", "G-2"]
+    assert asked == ["G-1"]
+    assert "G-2" not in merger.watching and "G-2" not in merger.holds
+    merger.note_hold([{"id": "G-1"}])
+    assert "G-1" in merger.holds
     merger.scopes = (set(), set())
     merger.tick(Wave(), now=lambda: 1000.0)
-    assert asked.count("G-2") == 2
-    assert asked.count("G-1") == 1
+    assert asked == ["G-1"]
+    assert "G-1" not in merger.watching and "G-1" not in merger.holds
 
 
 # ---- per-PRD merge opt-in inside a shared drain (GRPH-2729) ------------------------------------
@@ -908,6 +914,116 @@ def test_an_unread_merge_choice_is_not_landed(
     seen = _record_scopes(monkeypatch)
     _go(git_repo, tmp_path, scripts, state, board, merge=True, follow_watcher_merge=True)
     assert seen and all(scopes == ({P2}, set()) for scopes in seen), seen
+
+
+def test_a_candidate_outside_the_merge_set_does_not_name_its_dependency(
+        git_repo, monkeypatch):
+    """The call. P2 opted in; P1 did not. GRPH-1 is in P1 and depends on G-DEP,
+    whose own PRD is P2, so the merger would accept the hold. The candidate's
+    PRD is what the call checks, and the hold is not named.
+
+    Sabotage: call `note_hold` for every candidate. G-DEP is in `watching`.
+    """
+    from gbfleet import until_delegate
+
+    monkeypatch.setattr(
+        until_delegate.deps, "check",
+        lambda *a, **k: ([{
+            "id": "G-DEP", "prd_id": P2, "title": "dep",
+            "commits": ["a" * 40], "pr": "#9",
+        }], []))
+    brief = {"lane": {"value": "backend"}, "tier": {"value": "cheap"}, "blocked_by": []}
+
+    class Server:
+        def call(self, tool, **kw):
+            if tool == "collision_clusters":
+                return {"clusters": [{"items": ["GRPH-1"]}]}
+            if tool == "get_item_details":
+                return {"id": kw["id"], "status": "next", "prd_id": P1,
+                        "brief": brief, "blocker": ""}
+            if tool == "update_item":
+                return {}
+            if tool == "delegate":
+                return {"enrolment_code": "WORKER-X"}
+            raise AssertionError(tool)
+
+    merger = Merger(git_repo, Server(), enabled=True)
+    merger.scopes = ({P2}, set())
+    held: dict[str, list[str]] = {}
+    until._delegate_next(Server(), "GRPH-A1", "w", set(), None,
+                         repo=git_repo, base="main", held=held, merger=merger)
+    assert held.get("GRPH-1") == ["G-DEP"]
+    assert "G-DEP" not in merger.watching and "G-DEP" not in merger.holds
+
+
+def test_a_shared_drain_whose_prds_opted_out_holds_and_merges_nothing(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """GRPH-2729 clause 6. The watcher enables the merger on every shared drain.
+    P1 and P2 both have watcher_merge off, so the merge set is empty. GRPH-1
+    depends on done, unmerged G-DEP in P1. The item is held. Nothing is merged.
+
+    Sabotage: accept every hold in `note_hold`. G-DEP is asked.
+    """
+    from gbfleet import propose as propose_mod
+
+    asked: list[str] = []
+
+    def attempt(self, wave, item_id, release=""):
+        asked.append(item_id)
+        return None
+
+    monkeypatch.setattr(Merger, "_attempt", attempt)
+    monkeypatch.setattr(Merger, "_release", lambda self: "")
+    monkeypatch.setattr(propose_mod, "opens_prs", lambda caps: True)
+    monkeypatch.setattr(
+        "gbfleet.deps.propose_mod.view",
+        lambda *a, **k: ({"state": "OPEN", "number": 9}, ""))
+    # A hold left in `watching` stops the idle counter. The assertion is `asked`;
+    # this lets a regression finish and fail instead of spinning.
+    monkeypatch.setattr(until, "_merge_pending", lambda merger, wave: [])
+
+    ledger = Ledger([_scope(P1), _scope(P2)])
+    board = Board(ledger, {"GRPH-1": {"prd_id": P1}})
+    board.merge_opt_in = {P1: False, P2: False}
+    workspace = tmp_path / "ws"
+    planner, supervisor = _drain_clients(workspace, board)
+    real = planner.call
+    updates: list[dict] = []
+
+    def call(tool, /, **kw):
+        if tool == "get_item_details":
+            got = real(tool, **kw)
+            if isinstance(got, dict):
+                got = {**got, **(board.items.get(str(kw.get("id"))) or {})}
+                if kw.get("id") == "G-DEP":
+                    got = {**got, "id": "G-DEP", "prd_id": P1, "status": "done"}
+            return got
+        if tool == "related_work" and kw.get("id") == "GRPH-1":
+            return {"results": [{
+                "id": "G-DEP", "title": "finished dependency", "status": "done",
+                "prd_id": P1, "link_types": ["dependency"],
+                "evidence": [
+                    {"kind": "attestation", "commit": "ab" * 20},
+                    {"kind": "url", "url": "https://github.com/o/r/pull/9"},
+                ],
+            }]}
+        if tool == "update_item":
+            updates.append(dict(kw))
+            return {"id": kw.get("id")}
+        return real(tool, **kw)
+
+    planner.call = call
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=2,
+        limits=Limits(max_workers=1), drain="main", merge=True,
+        follow_watcher_merge=True)
+    assert result.reason == "idle", result.as_json()
+    assert "GRPH-1" not in board.taken
+    assert any(kw.get("id") == "GRPH-1" and "dependency hold" in str(kw.get("blocker") or "")
+               for kw in updates), updates
+    assert asked == []
 
 
 def test_a_shared_drain_with_no_merge_prds_choice_lands_every_prd_scope(
