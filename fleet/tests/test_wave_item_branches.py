@@ -20,7 +20,8 @@ Sabotage, each run against this file:
 - In `_reap_exited` (or `_reap_all`), drop the `_gate_reaped_mates` call: the gate test fails —
   B's own branch is never measured at reap (`wave.touched[nxt]` absent).
 - In `_note_touchpoints`, drop the `if i not in _batch_mates(child)` filter: the lead's gate
-  unions B's declaration, so a stray file only B declares lets the lead through.
+  unions B's declaration, so `only-b.py` (on the lead's branch, declared only by B) drops out
+  of `wave.undeclared` and the gate test's exact list fails.
 - In `_proposal_items`, drop the mate filter on `held`: a lead whose commits name no item
   proposes — and holds — B on the lead's branch.
 """
@@ -74,9 +75,12 @@ def _two_item_wave(git_repo: Path, tmp_path: Path, *, batch=True):
     _git(tree.path, "switch", "-q", tree.branch)
     _commit(tree.path, "lead.py", "GRPH-1: the first item")
     _commit(tree.path, "stray-lead.py", "GRPH-1: a file nobody declared")
+    # On the lead's branch, declared only by B. The lead's gate must not union B's declaration,
+    # or this file reads as covered and the lead is proposed with a file it does not own.
+    _commit(tree.path, "only-b.py", "a file only the later item declared")
     child = _wave_child(tree, tmp_path, batch=batch)
     ledger = _ReviewLedger(["GRPH-1", "GRPH-2"],
-                           {"GRPH-1": ["a.txt", "lead.py"], "GRPH-2": ["mate.py"]})
+                           {"GRPH-1": ["a.txt", "lead.py"], "GRPH-2": ["mate.py", "only-b.py"]})
     return tree, nxt, child, ledger
 
 
@@ -104,9 +108,10 @@ def test_a_wave_item_on_its_own_branch_is_recorded_and_gated_there(
             if p["kind"] in ("undeclared_held", "withheld")]
     assert ("GRPH-2", tree.branch) not in held, held
     assert not any(item == "GRPH-2" for item, _branch in held), held
-    # The lead is still held for its own stray file, on its own branch.
+    # The lead is still held for its own stray file, on its own branch — and for only-b.py,
+    # which B declares and the lead does not. Unioning B's declaration would hide only-b.py.
     assert ("GRPH-1", tree.branch) in held
-    assert wave.undeclared[tree.branch] == ["stray-lead.py"]
+    assert wave.undeclared[tree.branch] == ["only-b.py", "stray-lead.py"]
     # B's build outcome names its own branch and its own head.
     outcomes = {p["item_id"]: (p["branch"], p["outcome"], p["commit"])
                 for p in ledger.posts if p["kind"] == "build_outcome"}
