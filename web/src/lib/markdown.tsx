@@ -1,16 +1,20 @@
 import * as React from "react";
 
-/** Minimal, dependency-free markdown renderer for PRD bodies and item descriptions.
- *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences, `inline code`,
- *  **bold**, *italic*, --- rules, and paragraphs. HTML comments (`<!-- framing -->`) outside
- *  code fences are dropped, as a markdown renderer would.
+/** Markdown renderer for PRD bodies, spec documents and item descriptions.
+ *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
+ *  ```mermaid diagrams, ```sketch scenes, `inline code`, **bold**, *italic*, --- rules,
+ *  and paragraphs. HTML comments (`<!-- framing -->`) outside code fences are dropped,
+ *  as a markdown renderer would.
  *  A ```sketch fence is a freeform scene — shapes and arrows — drawn as SVG this module
  *  generates. The scene text is what is stored; raw SVG is not editable by those fields and
  *  is not safe to render as-is. A scene that does not parse is the source plus the reason,
- *  never a blank drawing. Other fences, including ```mermaid, stay source. React escapes text. */
+ *  never a blank drawing. A ```mermaid fence is drawn by mermaid; one that cannot be drawn
+ *  shows its source. React escapes text. */
 
 const ORDERED = /^\s*\d+[.)]\s+/;
 const BULLET = /^[-*]\s+/;
+const CODE_FENCE =
+  "my-3 overflow-x-auto rounded-lg border border-line-2 bg-surface-2 p-3 font-mono text-[12px] text-fg-2";
 
 /** Drop `<!-- … -->` comments (single- or multi-line) everywhere except inside ``` fences.
  *  A line left empty by the removal becomes blank, so it separates blocks like any blank line. */
@@ -311,6 +315,7 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
   return (
     <figure data-testid="sketch-drawing" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
       <svg
+        data-testid="sketch-diagram"
         role="img"
         aria-label={`Sketch: ${caption}`}
         viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
@@ -377,6 +382,65 @@ function SketchUnrendered({ source, reason }: { source: string; reason: string }
   );
 }
 
+function fenceLang(open: string): string {
+  return (open.slice(3).trim().split(/\s+/)[0] ?? "").toLowerCase();
+}
+
+function CodeFence({ text }: { text: string }) {
+  return <pre className={CODE_FENCE}>{text}</pre>;
+}
+
+function MermaidDiagram({ source }: { source: string }) {
+  const reactId = React.useId();
+  const seq = React.useRef(0);
+  const [svg, setSvg] = React.useState<string | null>(null);
+  const [failed, setFailed] = React.useState(false);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const n = ++seq.current;
+    const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
+    setSvg(null);
+    setFailed(false);
+    (async () => {
+      try {
+        // A dynamic import keeps mermaid out of the main bundle until a fence is on the page.
+        const { default: mermaid } = await import("mermaid");
+        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
+        const { svg: out } = await mermaid.render(id, source);
+        if (cancelled) return;
+        if (!out.includes("<svg")) {
+          setFailed(true);
+          return;
+        }
+        setSvg(out);
+      } catch {
+        if (!cancelled) setFailed(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [source, reactId]);
+
+  if (failed) return <CodeFence text={source} />;
+  if (!svg) {
+    return (
+      <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
+        Drawing diagram…
+      </p>
+    );
+  }
+  return (
+    <div
+      data-testid="mermaid-diagram"
+      className="my-3 overflow-x-auto"
+      // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
+      dangerouslySetInnerHTML={{ __html: svg }}
+    />
+  );
+}
+
 export function Markdown({ source }: { source: string }) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
@@ -387,12 +451,16 @@ export function Markdown({ source }: { source: string }) {
     const line = lines[i];
 
     if (line.startsWith("```")) {
-      const lang = line.slice(3).trim().split(/\s+/)[0] ?? "";
+      const lang = fenceLang(line);
       const buf: string[] = [];
       i++;
       while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
       i++; // closing fence
       const body = buf.join("\n");
+      if (lang === "mermaid") {
+        blocks.push(<MermaidDiagram key={key++} source={body} />);
+        continue;
+      }
       if (lang === "sketch") {
         const parsed = parseSketch(body);
         blocks.push(
@@ -404,11 +472,7 @@ export function Markdown({ source }: { source: string }) {
         );
         continue;
       }
-      blocks.push(
-        <pre key={key++} className="my-3 overflow-x-auto rounded-lg border border-line-2 bg-surface-2 p-3 font-mono text-[12px] text-fg-2">
-          {body}
-        </pre>,
-      );
+      blocks.push(<CodeFence key={key++} text={body} />);
       continue;
     }
 
