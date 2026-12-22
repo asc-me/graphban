@@ -2446,6 +2446,15 @@ def _loop(
             for pin_line in flags.get("pin_waits") or []:
                 if pin_line not in wave.pin_waits:
                     wave.pin_waits.append(pin_line)
+            # GRPH-2701. Present even when empty: this pass looked, and an empty list
+            # clears a path that has since appeared. Absent means the pass returned
+            # before it could read the clusters, so the previous finding stays.
+            if "touchpoints_missing" in flags:
+                wave.touchpoints_missing = [
+                    {"item": str(row.get("item") or ""),
+                     "paths": [str(p) for p in (row.get("paths") or [])]}
+                    for row in flags["touchpoints_missing"]
+                    if isinstance(row, dict) and row.get("item") and row.get("paths")]
             if seed is not None:
                 # The server accepted this item. Its pin, if any, is over.
                 prefix = f"{seed}: "
@@ -2457,7 +2466,8 @@ def _loop(
                     s_fallback_said = True
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused") or stopped
-                                  or flags.get("outside_repo"))
+                                  or flags.get("outside_repo")
+                                  or flags.get("touchpoints_missing"))
                     and not flags.get("pinned_until")
                     and _unreviewed_rows(rows, live, reviewing_seen)
                     and not _review_busy(live, review_spawned)):
@@ -2481,6 +2491,10 @@ def _loop(
                 # the loop hears it. Counting that cluster toward `need` left a line
                 # drain exiting `review-unsigned` every cycle over review rows it
                 # never spawned a reviewer for.
+                #
+                # GRPH-2701. A path that names no file in this repo is the same shape:
+                # the item stays ready, the cluster stays free, and nothing else names
+                # the skip. `touchpoints_missing` is how the loop hears it.
                 need = 0
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
