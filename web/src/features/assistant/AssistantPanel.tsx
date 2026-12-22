@@ -69,7 +69,7 @@ function DiagramProposal({ action }: { action: ProposedAction }) {
         <div className="font-mono text-[9px] uppercase tracking-wide text-faint">Diff</div>
         <pre
           data-testid="diagram-diff"
-          className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-line-2 bg-surface-2 p-2 font-mono text-[11px] text-fg-2"
+          className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-line-2 bg-surface-2 p-2 font-mono text-small text-fg-2"
         >
           {action.diff ? action.diff : "The proposal did not include a text diff."}
         </pre>
