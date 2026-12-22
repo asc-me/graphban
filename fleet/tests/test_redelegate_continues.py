@@ -76,3 +76,244 @@ def test_missing_branch_or_row_is_a_fresh_cut(tmp_path):
     assert wt.prior_branch_of(repo, None, "main") == ""
     assert wt.prior_branch_of(repo, _row("gb/gone-9"), "main") == ""
     assert wt.prior_branch_of(repo, _row(""), "main") == ""
+
+
+def _diverted_salvage(repo: Path) -> tuple[str, str]:
+    """Salvage, then a real commit, then a salvage `divert_branch` publishes on `--late`.
+
+    Returns `(attested sha, late branch)`. `gb/w-4` is moved back to the attested sha.
+    `divert_branch` does not move it; the published item ref is that sha, and the later
+    salvage exists only on the divert. A resume of `gb/w-4` does not contain `later.txt`.
+    """
+    _git(repo, "checkout", "-q", "-b", "gb/w-4")
+    (repo / "salvage.txt").write_text("first\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "WIP: salvaged by gbfleet items=GRPH-2632")
+    (repo / "built.txt").write_text("the build\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "GRPH-2632: the build")
+    attested = _git(repo, "rev-parse", "HEAD")
+    (repo / "later.txt").write_text("the salvage\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "WIP: salvaged by gbfleet items=GRPH-2632")
+    target, reason = wt.salvage_push_target(
+        repo, "gb/w-4", "main", [], item="GRPH-2632")
+    assert "earlier work" in reason, reason
+    assert "--GRPH-2632--late" in target, target
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "branch", "-f", "gb/w-4", attested)
+    return attested, target
+
+
+def test_a_diverted_salvage_is_resumed_from_late(tmp_path):
+    """GRPH-2735. The next child takes the divert, which still has later.txt.
+
+    Sabotage: make prior_branch_of return the recorded branch. later.txt is absent
+    on that tip, so this fails.
+    """
+    repo = _repo(tmp_path)
+    attested, late = _diverted_salvage(repo)
+    row = _row("gb/w-4", id="GRPH-2632")
+    branch = wt.prior_branch_of(repo, row, "main", item="GRPH-2632")
+    assert branch == late
+    # The row's id is the same name when the caller does not pass item.
+    assert wt.prior_branch_of(repo, row, "main") == late
+    choice = wt.prior_resume(repo, row, "main", item="GRPH-2632")
+    assert late in choice.why
+    assert "not dropped" in choice.why
+    assert _git(repo, "rev-parse", "gb/w-4") == attested
+    tree = wt.resume_bounced(repo, tmp_path / "wt", branch, base="main")
+    assert tree.branch == late
+    assert (tree.path / "later.txt").read_text() == "the salvage\n"
+    assert (tree.path / "built.txt").read_text() == "the build\n"
+    assert (tree.path / "salvage.txt").read_text() == "first\n"
+    assert not (tmp_path / "wt-recorded").exists()
+
+
+def test_a_divert_at_the_recorded_tip_is_the_branch_resumed(tmp_path):
+    """Equal tips descend. The name still changes: the remote item ref can sit behind
+    the divert the salvage was published on."""
+    repo = _repo(tmp_path)
+    _committed_attempt(repo, "gb/w-4")
+    late = wt.divert_branch(repo, "gb/w-4", "GRPH-1")
+    choice = wt.prior_resume(repo, _row("gb/w-4", id="GRPH-1"), "main")
+    assert choice.branch == late == "gb/w-4--GRPH-1--late"
+    assert "same tip" in choice.why
+
+
+def test_a_divert_that_does_not_descend_is_not_resumed(tmp_path):
+    """A `--late` cut from main is not this item's salvage. Both tips are named."""
+    repo = _repo(tmp_path)
+    attested = _committed_attempt(repo, "gb/w-4")
+    late = "gb/w-4--GRPH-1--late"
+    _git(repo, "branch", late, "main")
+    row = _row("gb/w-4", id="GRPH-1")
+    choice = wt.prior_resume(repo, row, "main", item="GRPH-1")
+    assert choice.branch == "gb/w-4"
+    assert choice.why == ""
+    assert len(choice.refused) == 1
+    name, tip, recorded, detail = choice.refused[0]
+    assert name == late
+    assert tip == _git(repo, "rev-parse", "main")
+    assert recorded == attested
+    assert tip in detail and recorded in detail
+    assert "does not descend" in detail
+
+
+def test_a_sha_suffixed_divert_is_resumed_and_the_older_late_is_named(tmp_path):
+    """`divert_branch` grows `-<sha>` when `--late` already points elsewhere.
+
+    The suffixed ref is the salvage. The older `--late`, which does not descend,
+    is refused by name and both tips.
+    """
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "gb/w-4")
+    (repo / "built.txt").write_text("the build\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "GRPH-2632: the build")
+    attested = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "branch", "gb/w-4--GRPH-2632--late", "main")
+    (repo / "later.txt").write_text("the salvage\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "WIP: salvaged by gbfleet items=GRPH-2632")
+    target, reason = wt.salvage_push_target(
+        repo, "gb/w-4", "main", [], item="GRPH-2632")
+    assert "earlier work" in reason, reason
+    assert target.startswith("gb/w-4--GRPH-2632--late-"), target
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "branch", "-f", "gb/w-4", attested)
+    choice = wt.prior_resume(repo, _row("gb/w-4", id="GRPH-2632"), "main")
+    assert choice.branch == target
+    tree = wt.resume_bounced(repo, tmp_path / "wt", choice.branch, base="main")
+    assert (tree.path / "later.txt").read_text() == "the salvage\n"
+    older = [r for r in choice.refused if r[0] == "gb/w-4--GRPH-2632--late"]
+    assert len(older) == 1
+    assert older[0][1] in older[0][3] and older[0][2] == attested
+
+
+def test_two_diverts_that_contain_neither_are_left(tmp_path):
+    """Picking either descendant would drop the other. The recorded branch continues."""
+    repo = _repo(tmp_path)
+    attested = _committed_attempt(repo, "gb/w-4")
+    _git(repo, "checkout", "-q", "-b", "gb/w-4--GRPH-1--late", "gb/w-4")
+    (repo / "one.txt").write_text("a\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "one")
+    _git(repo, "checkout", "-q", "-b", "gb/w-4--GRPH-1--late-aaaaaaa1", "gb/w-4")
+    (repo / "two.txt").write_text("b\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", "two")
+    _git(repo, "checkout", "-q", "main")
+    choice = wt.prior_resume(repo, _row("gb/w-4", id="GRPH-1"), "main")
+    assert choice.branch == "gb/w-4"
+    assert choice.why == ""
+    assert {r[0] for r in choice.refused} == {
+        "gb/w-4--GRPH-1--late", "gb/w-4--GRPH-1--late-aaaaaaa1",
+    }
+    assert all(r[2] == attested and "neither contains" in r[3] for r in choice.refused)
+
+
+def test_an_already_fetched_remote_divert_is_resumed(tmp_path):
+    """The divert can exist only as a remote-tracking ref. No extra fetch is made to
+    discover it; the name is enough for resume to fetch that one branch."""
+    repo = _repo(tmp_path)
+    _attested, late = _diverted_salvage(repo)
+    bare = tmp_path / "bare.git"
+    _git(repo, "init", "--bare", "-q", str(bare))
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "gb/w-4", late)
+    _git(repo, "branch", "-D", late)
+    assert wt.prior_branch_of(repo, _row("gb/w-4", id="GRPH-2632"), "main") == late
+    tree = wt.resume_bounced(repo, tmp_path / "wt", late, base="main")
+    assert (tree.path / "later.txt").read_text() == "the salvage\n"
+
+
+def _capture_emit(monkeypatch):
+    from gbfleet import observe
+
+    events: list[tuple[str, dict]] = []
+    real = observe.emit
+
+    def capture(event, **fields):
+        events.append((event, dict(fields)))
+        return real(event, **fields)
+
+    monkeypatch.setattr(observe, "emit", capture)
+    return events
+
+
+def test_up_resumes_the_late_divert_and_records_that_branch(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """The caller in `_start`. Sabotage: when `choice.why` is set, resume
+    `row["branch"]` anyway. The child starts on the attested ref, later.txt is
+    absent, and `continue_prior_branch` does not name the divert.
+    """
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Limits, WaveBase, up
+    from test_supervisor import KEY, _factory, _server
+
+    _attested, late = _diverted_salvage(git_repo)
+    row = {"status": "next", "claimed_by": "", "branch": "gb/w-4",
+           "bounce_reason": "", "id": "GRPH-2632"}
+    events = _capture_emit(monkeypatch)
+    workspace = tmp_path / "ws"
+    bound = Seat(code="WORKER-7F3K-0", server_url="http://gb.invalid", api_key=KEY,
+                 item="GRPH-2632")
+    wave = up(
+        git_repo, [bound], _factory(scripts, "works_then_exits"),
+        _server(workspace), limits=Limits(max_workers=1),
+        state=state, workspace=workspace,
+        items={"GRPH-2632": row},
+        wave_base=WaveBase(ref="main", source="flag", note="test base"),
+    )
+    assert wave.resumed == [late], wave.resume_misses
+    assert wave.spawned[0].branch == late
+    assert row["branch"] == late
+    continued = [f for event, f in events if event == "continue_prior_branch"]
+    assert any(
+        f.get("branch") == late and late in str(f.get("detail") or "")
+        and "not dropped" in str(f.get("detail") or "")
+        for f in continued
+    ), continued
+    shown = _git(git_repo, "show", f"{late}:later.txt")
+    assert shown == "the salvage"
+
+
+def test_up_names_both_tips_when_the_divert_does_not_descend(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """A non-descendant is not checked out. The event carries both full tips."""
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Limits, WaveBase, up
+    from test_supervisor import KEY, _factory, _server
+
+    attested = _committed_attempt(git_repo, "gb/w-4")
+    late = "gb/w-4--GRPH-1--late"
+    _git(git_repo, "branch", late, "main")
+    main = _git(git_repo, "rev-parse", "main")
+    row = {"status": "next", "claimed_by": "", "branch": "gb/w-4",
+           "bounce_reason": "", "id": "GRPH-1"}
+    events = _capture_emit(monkeypatch)
+    workspace = tmp_path / "ws"
+    bound = Seat(code="WORKER-7F3K-0", server_url="http://gb.invalid", api_key=KEY,
+                 item="GRPH-1")
+    wave = up(
+        git_repo, [bound], _factory(scripts, "works_then_exits"),
+        _server(workspace), limits=Limits(max_workers=1),
+        state=state, workspace=workspace,
+        items={"GRPH-1": row},
+        wave_base=WaveBase(ref="main", source="flag", note="test base"),
+    )
+    assert wave.resumed == ["gb/w-4"], wave.resume_misses
+    assert wave.spawned[0].branch == "gb/w-4"
+    assert row["branch"] == "gb/w-4"
+    named = [
+        f for event, f in events
+        if event == "continue_prior_branch" and f.get("divert") == late
+    ]
+    assert len(named) == 1, [f for event, f in events if event == "continue_prior_branch"]
+    assert named[0]["divert_tip"] == main
+    assert named[0]["recorded_tip"] == attested
+    assert named[0]["branch"] == "gb/w-4"
+    assert _git(git_repo, "merge-base", "--is-ancestor", attested, "gb/w-4") == ""
