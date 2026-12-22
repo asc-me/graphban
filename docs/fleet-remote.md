@@ -170,9 +170,10 @@ gbfleet service install --name grph-prd --every 300 -- \
   refuse.
 - **A child that finishes with no token report is a warning, not a hold (GRPH-2713).** Its
   spend is unknown: the watcher counts it as 0 toward the cap, posts one notice naming the
-  attempt and item ("spend unknown for one child … counted as 0 toward the cap"), says how
-  many children spent unknown in each pass, and keeps starting work. One silent child does
-  not stop every PRD on the watcher. Pass `--strict-spend` (beside `--cap`, after `--`) to
+  attempt and item ("spend unknown for one child … counted as 0 toward the cap"), and keeps
+  starting work. The count of unknown-spend children is a log line in each pass, not a
+  notice — it repeats every check, so it never fires the `--on-notify` hook. One silent child
+  does not stop every PRD on the watcher. Pass `--strict-spend` (beside `--cap`, after `--`) to
   opt into the hold: an unreported attempt then blocks new starts until a person runs
   `gbfleet service clear-spend --name <unit> <attempt>`, which is the behaviour before
   GRPH-2713. The measured cap blocks at `--cap` either way.

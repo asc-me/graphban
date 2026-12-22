@@ -1155,6 +1155,9 @@ def _watch(args, api_key: str) -> int:
             **({"project_id": args.project} if args.project else {})),
         notice=lambda text: (print(f"watcher: {text}"), hook and hook(
             {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0],
+        # The per-pass unknown-spend count repeats every check; it is a log line, never a
+        # hook push (GRPH-2713 bounce: `notice` fires --on-notify on every start check).
+        log=lambda text: print(f"watcher: {text}"),
         strict=args.strict_spend)
     def paused() -> bool:
         return tag in gate_client.get_paused_watchers()

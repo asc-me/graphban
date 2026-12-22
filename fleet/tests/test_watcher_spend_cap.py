@@ -49,10 +49,11 @@ class Server:
                 "started_since": any(t > at for t in self.starts)}
 
 
-def _gate(rows, tmp_path, notes, cap=300, server=None, strict=False):
+def _gate(rows, tmp_path, notes, cap=300, server=None, strict=False, logs=None):
     server = server if server is not None else Server()
     return spend.gate(lambda since: [r for r in rows if spend._when(r) >= since], cap, tmp_path,
                       latest=server.latest, post=server.post, notice=notes.append,
+                      log=(logs.append if logs is not None else lambda text: None),
                       clock=lambda: NOW, strict=strict)
 
 
@@ -145,11 +146,12 @@ def test_the_gates_own_default_is_warn_not_hold(tmp_path):
 
 def test_unreported_child_warns_once_and_work_starts_by_default(tmp_path):
     """GRPH-2713: one silent child must not stop every PRD on the watcher. Under the cap,
-    work starts, one notice names the attempt and item, and the pass says how many children
-    spent unknown. Sabotage: make the default strict again — this test goes red."""
+    work starts, one notice names the attempt and item, and the pass LOG says how many
+    children spent unknown — the count is not a notice (it would fire the hook every check).
+    Sabotage: make the default strict again — this test goes red."""
     rows = [_row("a", 1), _unreported()]  # 150 measured, under the 300 cap
-    notes, started, server = [], [], Server()
-    gate = _gate(rows, tmp_path, notes, server=server)
+    notes, logs, started, server = [], [], [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server, logs=logs)
     got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
                         gate=gate)
     assert got and started, "an unreported attempt stopped new work by default"
@@ -159,7 +161,24 @@ def test_unreported_child_warns_once_and_work_starts_by_default(tmp_path):
     assert "spend unknown for one child" in named[0]
     assert "counted as 0 toward the cap" in named[0]
     assert [c for c, _t, _a in server.posted] == ["unreported:x"]
-    assert any("1 child(ren)" in t for t in notes), "the pass did not report the unknown count"
+    assert any("1 child(ren)" in t for t in logs), "the pass did not report the unknown count"
+    assert not any("child(ren) in the last 24 hours" in t for t in notes), \
+        "the per-pass count went through the hook-firing notice"
+
+
+def test_repeated_checks_do_not_re_notice_a_warned_attempt(tmp_path):
+    """The GRPH-2713 bounce: gate() runs before every start, so a count sent through `notice`
+    fired the --on-notify hook on every check for the whole 24h window. Once an attempt has
+    been warned about, repeated check() calls add no notice — only the per-pass log line."""
+    rows, notes, logs, server = [_unreported()], [], [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server, logs=logs)
+    for _ in range(5):
+        assert gate() == ""
+    assert len(notes) == 1 and "attempt x" in notes[0], \
+        "a repeated check re-noticed an already-warned attempt"
+    assert [c for c, _t, _a in server.posted] == ["unreported:x"]
+    assert len(logs) == 5 and all("1 child(ren)" in t for t in logs), \
+        "the pass count belongs in the log, once per check"
 
 
 def test_the_unknown_spend_notice_is_not_repeated_while_work_starts(tmp_path):
@@ -428,6 +447,41 @@ def test_watch_wires_strict_spend_into_the_gate(tmp_path, monkeypatch, flag, exp
     args.on, args._argv = "prd-approved", []
     assert cli._watch(args, "k") == 0
     assert captured["strict"] is expected
+
+
+def test_watch_wires_the_pass_count_to_a_log_that_does_not_fire_the_hook(tmp_path, monkeypatch):
+    """The CALL, not only the callee (GRPH-2713 bounce): `_watch` must hand the gate a `log`
+    that prints without pushing --on-notify, while `notice` still fires it. Sabotage: wire
+    `log` to the same hook-firing callback as `notice` and this test goes red."""
+    from gbfleet import cli
+
+    captured, fired = {}, []
+    monkeypatch.setattr(service, "hook_for", lambda command: fired.append)
+
+    def fake_gate(fetch, cap, directory, **kw):
+        captured.update(kw)
+        return lambda: ""
+
+    class C:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(spend, "gate", fake_gate)
+    monkeypatch.setattr(cli, "Graphban", C)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "watch", lambda *a, **kw: None)
+    args = cli.build_parser().parse_args(
+        ["until", "--on", "prd-approved", "--cap", "5", "--on-notify", "echo",
+         "--server", "http://x", "--adapter", "claude", "--repo", str(tmp_path)])
+    args.on, args._argv = "prd-approved", []
+    assert cli._watch(args, "k") == 0
+    assert "log" in captured and "notice" in captured
+    captured["log"]("spend unknown for 1 child(ren)")
+    assert fired == [], "the per-pass count fired the --on-notify hook"
+    captured["notice"]("spend unknown for one child")
+    assert len(fired) == 1 and fired[0]["event"] == "watcher_spend_cap"
 
 
 def test_cap_notice_rounds_the_reopen_time_up_to_the_next_minute(tmp_path):

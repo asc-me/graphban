@@ -199,13 +199,19 @@ def due(latest: dict | None, condition: str) -> bool:
 
 def _warn_unknown(unknown: list[dict], directory: Path,
                   post: Callable[[str, str], None],
-                  notice: Callable[[str], None]) -> None:
+                  notice: Callable[[str], None],
+                  log: Callable[[str], None]) -> None:
     """One notice per unreported attempt, once, and the pass's count of them (GRPH-2713).
 
     The server keeps only the watcher's LATEST notice, so it cannot say which attempts were
     already warned about while work keeps starting; the disk record does, and survives a
     restart like `cap-cleared.json`. A notice that did not land is not recorded, so the next
-    cycle retries it. Attempts that left the window (or were cleared) leave the record too."""
+    cycle retries it. Attempts that left the window (or were cleared) leave the record too.
+
+    The per-pass count goes to `log`, never `notice`: `notice` fires the `--on-notify` hook,
+    and the gate runs before every start, so a count sent through it would push a hook event
+    on every check for the whole 24h window (the GRPH-2713 bounce). The count is pass
+    telemetry, not a notice that was due."""
     if not unknown:
         return
     said = notified(directory)
@@ -226,14 +232,15 @@ def _warn_unknown(unknown: list[dict], directory: Path,
     keep = (said & {u["attempt"] for u in unknown}) | landed
     if keep != said:
         _record_notified(directory, keep)
-    notice(f"spend unknown for {len(unknown)} child(ren) in the last 24 hours; "
-           "counted as 0 toward the cap")
+    log(f"spend unknown for {len(unknown)} child(ren) in the last 24 hours; "
+        "counted as 0 toward the cap")
 
 
 def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
          latest: Callable[[], dict | None],
          post: Callable[[str, str], None],
          notice: Callable[[str], None] = lambda text: None,
+         log: Callable[[str], None] = lambda text: None,
          clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
          strict: bool = False,
          ) -> Callable[[], str]:
@@ -242,9 +249,11 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
     Posts one drain notice per stretch over the cap through `post(condition, text)`, deciding
     from `latest()` — the watcher's last notice on the server and whether it has started
     anything since — so a restart or a pause loses nothing and repeats nothing. `notice` is
-    the local echo (log line, `--on-notify` hook) of a notice that was due. A server that
-    cannot be read refuses the start: an unreadable spend is not zero; an unreadable last
-    notice posts nothing rather than risk a repeat.
+    the local echo (log line, `--on-notify` hook) of a notice that was due. `log` is the
+    pass's own line (the unknown-spend count), printed but never hooked: it repeats every
+    check by design, so it must not reach `notice`. A server that cannot be read refuses the
+    start: an unreadable spend is not zero; an unreadable last notice posts nothing rather
+    than risk a repeat.
 
     An attempt that reported no tokens is spend unknown: by default it warns once per attempt
     and counts as 0 toward the cap, and work starts (GRPH-2713). `strict` (`--strict-spend`)
@@ -259,7 +268,7 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
             return f"spend cap could not be checked ({exc}); not starting new work"
         got = assess(rows, cap, now=now, skip=cleared(directory), strict=strict)
         if not strict:
-            _warn_unknown(got["unknown"], directory, post, notice)
+            _warn_unknown(got["unknown"], directory, post, notice, log)
         if not got["blocked"]:
             return ""
         try:
