@@ -8,7 +8,14 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
-import { Markdown, stripComments } from "@/lib/markdown";
+import {
+  Markdown,
+  SHAPE_KINDS,
+  parseSketch,
+  serialiseSketch,
+  stripComments,
+  type SketchScene,
+} from "@/lib/markdown";
 import type { Item } from "@/lib/types";
 
 const PLAIN = "**Entity fields:** invariant holds.\n\n- one\n- two";
@@ -156,5 +163,179 @@ describe("GRPH-2142 item drawer description", () => {
     expect(desc.querySelector("strong")!.textContent).toBe("Entity fields:");
     expect(desc.textContent).not.toContain("**");
     expect(desc.querySelectorAll("ul li")).toHaveLength(2);
+  });
+});
+
+/** The scene text below is JSON.stringify of SCENE with a 2-space indent — the format
+ *  serialiseSketch writes, so a round-trip that only echoes its input cannot satisfy both. */
+const SCENE: SketchScene = {
+  shapes: [
+    { id: "box", kind: "rectangle", x: 20, y: 20, w: 120, h: 60, label: "Rect", style: {} },
+    { id: "disc", kind: "ellipse", x: 200, y: 20, w: 100, h: 60, label: "Disc", style: {} },
+    { id: "gem", kind: "diamond", x: 20, y: 140, w: 120, h: 80, label: "Gem", style: {} },
+    { id: "note", kind: "text", x: 200, y: 150, w: 100, h: 40, label: "Note <i>", style: {} },
+    { id: "scrib", kind: "freehand", x: 360, y: 40, w: 80, h: 140, label: "Mark", style: {} },
+  ],
+  arrows: [
+    { from: "box", to: "disc", label: "across" },
+    { from: "gem", to: "note", label: "down" },
+  ],
+};
+
+const SCENE_TEXT = `{
+  "shapes": [
+    {
+      "id": "box",
+      "kind": "rectangle",
+      "x": 20,
+      "y": 20,
+      "w": 120,
+      "h": 60,
+      "label": "Rect",
+      "style": {}
+    },
+    {
+      "id": "disc",
+      "kind": "ellipse",
+      "x": 200,
+      "y": 20,
+      "w": 100,
+      "h": 60,
+      "label": "Disc",
+      "style": {}
+    },
+    {
+      "id": "gem",
+      "kind": "diamond",
+      "x": 20,
+      "y": 140,
+      "w": 120,
+      "h": 80,
+      "label": "Gem",
+      "style": {}
+    },
+    {
+      "id": "note",
+      "kind": "text",
+      "x": 200,
+      "y": 150,
+      "w": 100,
+      "h": 40,
+      "label": "Note <i>",
+      "style": {}
+    },
+    {
+      "id": "scrib",
+      "kind": "freehand",
+      "x": 360,
+      "y": 40,
+      "w": 80,
+      "h": 140,
+      "label": "Mark",
+      "style": {}
+    }
+  ],
+  "arrows": [
+    {
+      "from": "box",
+      "to": "disc",
+      "label": "across"
+    },
+    {
+      "from": "gem",
+      "to": "note",
+      "label": "down"
+    }
+  ]
+}`;
+
+function renderSketch(body: string) {
+  return render(<Markdown source={"```sketch\n" + body + "\n```\n\nAfter the sketch."} />);
+}
+
+function expectUnrendered(container: HTMLElement, body: string, reason: string) {
+  expect(container.querySelector("[data-testid=sketch-drawing]")).toBeNull();
+  expect(container.querySelector("svg")).toBeNull();
+  expect(container.querySelector("[data-testid=sketch-reason]")!.textContent).toBe(reason);
+  expect(container.querySelector("[data-testid=sketch-source]")!.textContent).toBe(body);
+  expect(container.textContent).toContain("After the sketch.");
+}
+
+describe("GRPH-2702 sketch fences", () => {
+  it("round-trips every shape and labelled arrows: parse, render, serialise to the same text", () => {
+    expect(serialiseSketch(SCENE)).toBe(SCENE_TEXT);
+    const parsed = parseSketch(SCENE_TEXT);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.scene).toEqual(SCENE);
+    expect(serialiseSketch(parsed.scene)).toBe(SCENE_TEXT);
+
+    const { container } = renderSketch(SCENE_TEXT);
+    const drawing = container.querySelector("[data-testid=sketch-drawing]");
+    expect(drawing).not.toBeNull();
+    expect(container.querySelector("[data-testid=sketch-unrendered]")).toBeNull();
+    for (const kind of SHAPE_KINDS) {
+      expect(drawing!.querySelector(`[data-kind="${kind}"]`)).not.toBeNull();
+    }
+    expect(drawing!.querySelectorAll("[data-testid=sketch-arrow]")).toHaveLength(2);
+    expect(drawing!.textContent).toContain("across");
+    expect(drawing!.textContent).toContain("down");
+    expect(drawing!.textContent).toContain("Note <i>");
+    expect(drawing!.querySelector("script")).toBeNull();
+    expect(drawing!.querySelector("i")).toBeNull();
+    expect(serialiseSketch(parsed.scene)).toBe(SCENE_TEXT);
+    expect(container.textContent).toContain("After the sketch.");
+  });
+
+  it("renders a sketch that is missing shapes as its source and the reason", () => {
+    const body = '{"arrows":[]}';
+    const { container } = renderSketch(body);
+    expectUnrendered(container, body, "did not render: missing shapes");
+  });
+
+  it("renders a sketch that names an unknown kind as its source and the reason", () => {
+    const body =
+      '{"shapes":[{"id":"a","kind":"blob","x":0,"y":0,"w":10,"h":10,"label":"A","style":{}}],"arrows":[]}';
+    const { container } = renderSketch(body);
+    expectUnrendered(container, body, 'did not render: shape "a" has unknown kind "blob"');
+  });
+
+  it("renders a sketch whose arrow from is not a shape id as its source and the reason", () => {
+    const body =
+      '{"shapes":[{"id":"a","kind":"rectangle","x":0,"y":0,"w":10,"h":10,"label":"A","style":{}}],"arrows":[{"from":"ghost","to":"a"}]}';
+    const { container } = renderSketch(body);
+    expectUnrendered(container, body, 'did not render: arrow from "ghost" is not a shape id');
+  });
+
+  it("renders a sketch whose arrow to is not a shape id as its source and the reason", () => {
+    const body =
+      '{"shapes":[{"id":"a","kind":"rectangle","x":0,"y":0,"w":10,"h":10,"label":"A","style":{}}],"arrows":[{"from":"a","to":"missing","label":"nope"}]}';
+    const { container } = renderSketch(body);
+    expectUnrendered(container, body, 'did not render: arrow to "missing" is not a shape id');
+  });
+
+  it("renders a sketch that is not JSON as its source and the reason", () => {
+    const body = "{not json";
+    const { container } = renderSketch(body);
+    expectUnrendered(container, body, "did not render: the sketch is not valid JSON");
+  });
+
+  it("renders an empty sketch fence as empty, not a blank drawing", () => {
+    const { container } = renderSketch("  ");
+    expectUnrendered(container, "  ", "did not render: the sketch is empty");
+  });
+
+  it("omits an arrow label that the scene did not carry", () => {
+    const scene: SketchScene = {
+      shapes: [{ id: "a", kind: "rectangle", x: 0, y: 0, w: 10, h: 10, label: "A", style: {} }],
+      arrows: [{ from: "a", to: "a" }],
+    };
+    const text = serialiseSketch(scene);
+    expect(JSON.parse(text).arrows[0]).toEqual({ from: "a", to: "a" });
+    const parsed = parseSketch(text);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.scene.arrows[0].label).toBeUndefined();
+    expect(serialiseSketch(parsed.scene)).toBe(text);
   });
 });
