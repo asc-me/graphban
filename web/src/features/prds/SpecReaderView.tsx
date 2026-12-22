@@ -10,6 +10,8 @@ import { cn } from "@/lib/cn";
 import { Markdown } from "@/lib/markdown";
 import { keys, useItems, useSpecDesignSet, useSpecPreamble } from "@/lib/queries";
 
+import { DiagramTextSlot } from "./DiagramTextEditor";
+
 /**
  * The Spec reader (GRPH-1319 / GRPH-P66). One reader, three documents: a PRD (the editor in
  * `PrdEditorView`, which keeps its grill / coverage / acceptance / assistant views), the
@@ -204,13 +206,15 @@ export function PreambleReaderView() {
             {pre.body_state !== "stored" && (
               <p className="text-small text-muted">Starting from the sections the ledger holds; the stored text did not read back to its hash.</p>
             )}
-            <textarea
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              spellCheck={false}
-              data-testid="preamble-editor"
-              className="h-[60vh] w-full resize-none rounded-lg border border-control bg-surface/40 p-3 font-mono text-body text-fg-2 outline-none"
-            />
+            <DiagramTextSlot body={draft} onBody={setDraft} inset>
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                spellCheck={false}
+                data-testid="preamble-editor"
+                className="h-[60vh] w-full resize-none rounded-lg border border-control bg-surface/40 p-3 font-mono text-body text-fg-2 outline-none"
+              />
+            </DiagramTextSlot>
           </div>
         ) : tab === "preview" ? (
           <BodyView state={pre.body_state} body={pre.body} absent="No preamble text has been written." />

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -255,6 +255,30 @@ describe("Preamble document", () => {
     await waitFor(() => expect(mocks.putPreamble).toHaveBeenCalledWith("core", "Be bold.", "GRPH-P1"));
     expect(await screen.findByTestId("preamble-version")).toHaveTextContent("v2");
     expect(screen.getByTestId("preamble-stale-sets")).toHaveTextContent("DS-1 · GRPH-P9 · pinned v1 · stale (preamble)");
+  });
+
+  it("opens a diagram block beside a preview and keeps the body save", async () => {
+    const scene = JSON.stringify({
+      shapes: [{ id: "a", kind: "rectangle", x: 0, y: 0, w: 10, h: 10, label: "Start", style: null }],
+      arrows: [],
+    });
+    const body = ["Intro.", "", "```sketch", scene, "```"].join("\n");
+    mocks.specPreamble.mockResolvedValue(preamble({ body }));
+    mocks.putPreamble.mockResolvedValue(preamble({ version: 2, body }));
+    show("/prds/preamble");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Open sketch" }));
+    const editor = screen.getByTestId("diagram-text-editor");
+    expect(within(editor).getByTestId("diagram-preview")).toHaveTextContent("Start");
+    fireEvent.change(within(editor).getByTestId("diagram-source"), { target: { value: "{" } });
+    expect(within(editor).getByTestId("diagram-parse-error")).toHaveTextContent(
+      "did not render: the sketch is not valid JSON",
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mocks.putPreamble).toHaveBeenCalled());
+    const sent = mocks.putPreamble.mock.calls[0][1] as string;
+    expect(sent).toBe(["Intro.", "", "```sketch", "{", "```"].join("\n"));
   });
 });
 
