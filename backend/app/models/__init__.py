@@ -208,13 +208,12 @@ class Project(Base):
     # machine, more than 20 items, an independent sign-off. Set once and never cleared, so a
     # later lapse does not bring the onboarding Home back. NULL = never established.
     established_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # PRDs approved from now on start opted in to the standing watcher (GRPH-2406). Off by
-    # default; a project owner/admin turns it on from the box UI. It acts only at the moment a
-    # PRD reaches `approved`, so turning it on or off changes no PRD that already exists, and
-    # it never grants `watcher_merge` — merge stays each PRD's person choice.
-    watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=false(), nullable=False
-    )
+    # PRDs approved from now on start opted in to the standing watcher (GRPH-2406, GRPH-2726).
+    # NULL inherits the org default, which is on unless an org owner/admin turns it off; a
+    # project with no org inherits that same on. True is this project's explicit on, false its
+    # explicit off. It acts only when a PRD reaches `approved`, so changing it touches no PRD
+    # that already exists, and it never grants `watcher_merge`.
+    watcher_opt_in_on_approval: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Spec sync protocol 2 (GRPH-2532): a digest of the last held-versions report the console
     # acknowledged for this project (`POST /api/sync/specs/held`). The box reports again when
     # what it holds hashes differently. Empty = never reported, which the console reads as
@@ -224,6 +223,27 @@ class Project(Base):
     @property
     def publish_to_org(self) -> dict:
         return {"specs": bool(self.publish_specs), "item_digests": bool(self.publish_item_digests)}
+
+    def watcher_opt_in_view(self) -> tuple[bool, str]:
+        """`(resolved, source)` for the standing-watcher opt-in at approval (GRPH-2726).
+
+        `source` is `project` when this row sets an override, otherwise `org` — including a
+        project with no org, which inherits the same default a new org has (on)."""
+        if self.watcher_opt_in_on_approval is not None:
+            return bool(self.watcher_opt_in_on_approval), "project"
+        session = object_session(self)
+        org = session.get(Organization, self.org_id) if session is not None and self.org_id else None
+        if org is None:
+            return True, "org"
+        return bool(org.watcher_opt_in_on_approval), "org"
+
+    @property
+    def watcher_opt_in_resolved(self) -> bool:
+        return self.watcher_opt_in_view()[0]
+
+    @property
+    def watcher_opt_in_on_approval_source(self) -> str:
+        return self.watcher_opt_in_view()[1]
 
     # The credential this project uses for chat, overriding the deployment default (PRD-25).
     # S1 creates the column and never writes it: the resolver honours it so the ordering is
@@ -422,6 +442,11 @@ class Organization(Base):
     # suggested_item may sit before the oversight view flags it and the alert path raises it.
     prd_link_stale_hours: Mapped[int] = mapped_column(
         Integer, default=72, server_default="72", nullable=False
+    )
+    # GRPH-2726: approved PRDs start opted in to the standing watcher unless an org
+    # owner/admin turns this off. A project inherits it until it sets its own override.
+    watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False
     )
 
 
@@ -1728,10 +1753,11 @@ class Prd(Base):
     watcher_merge: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
-    # Who set `watcher_opt_in` last (GRPH-2406): NULL never set, `person` switched on the PRD's
-    # page, `project_setting` turned on at approval by the project's
-    # `watcher_opt_in_on_approval`. A person's choice is never overridden by the setting, so
-    # an explicit opt-out survives a rebaseline's re-approval.
+    # Who set `watcher_opt_in` last (GRPH-2406, GRPH-2726): NULL never set, `person` switched
+    # on the PRD's page, `project_setting` turned on at approval by the project's own override,
+    # `org_setting` turned on at approval because the project inherits the org default. A
+    # person's choice is never overridden, so an explicit opt-out survives a rebaseline's
+    # re-approval.
     watcher_opt_in_source: Mapped[str | None] = mapped_column(String, nullable=True)
     # Where the CURRENT interrogation starts in the transcript (GRPH-322). A rebaseline is
     # a new statement of intent and has to earn approval on its own answers; without this
