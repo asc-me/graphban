@@ -30,6 +30,13 @@ class HarnessIn(BaseModel):
     detail: str = ""
 
 
+class RepoIn(BaseModel):
+    """The checkout `gban setup` / `gban adopt` wired (GRPH-2692): absolute path and remote."""
+    model_config = ConfigDict(extra="forbid")
+    path: str = ""
+    remote: str = ""
+
+
 class ReportIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     machine_id: str
@@ -40,6 +47,7 @@ class ReportIn(BaseModel):
     harnesses: list[HarnessIn | str] = Field(default_factory=list)
     project: str = ""
     lines: list[LineIn]
+    repo: RepoIn | None = None
     # The bridge token from `harness.json` (GRPH-2084). Kept, encrypted, only from a same-host
     # report; never echoed back.
     bridge_token: str = ""
@@ -63,6 +71,19 @@ def post_report(body: ReportIn, request: Request, db: Session = Depends(get_db),
 @router.get("")
 def list_machines(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return svc.list_for(db, user)
+
+
+@router.get("/repos")
+def project_repos(project_id: str, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """The project page's connected repositories (GRPH-2692): per repository on the project's
+    list, the machines whose `gban setup` / `gban adopt` reported it and when; a listed one no
+    machine reported reads `connected: false` with the command that connects it."""
+    authz.require_readable(db, user.id, project_id)
+    try:
+        return svc.project_repos(db, project_id)
+    except LookupError:
+        raise HTTPException(404, "no such project") from None
 
 
 @router.get("/harnesses")
