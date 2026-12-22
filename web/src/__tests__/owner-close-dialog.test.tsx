@@ -56,3 +56,49 @@ describe("OwnerCloseDialog Verified mode", () => {
     expect(await screen.findByRole("alert")).toBeTruthy();
   });
 });
+
+describe("OwnerCloseDialog on a done item (GRPH-2582)", () => {
+  const done = { id: "GRPH-9", title: "t", status: "done", github_url: "https://github.com/acme/graphban/pull/9" } as unknown as Item;
+
+  function mount() {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}>
+        <OwnerCloseDialog item={done} open onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(api, "item").mockResolvedValue({ ...done, evidence: [] } as never);
+  });
+
+  it("offers only the merged mode and says it records a merge, not a close", async () => {
+    mount();
+    expect(await screen.findByRole("heading", { name: "Record the merge" })).toBeTruthy();
+    expect(screen.getByText(/Records the merge on this done item. This is not a close/)).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Merged" })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "Verified" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Duplicate" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Superseded" })).toBeNull();
+  });
+
+  it("sends the merge commit and shows the server's 422", async () => {
+    const user = userEvent.setup();
+    const spy = vi.spyOn(api, "ownerClose").mockRejectedValue(
+      new Error(JSON.stringify({ detail: "GRPH-9 is already done" })),
+    );
+    mount();
+    await screen.findByRole("heading", { name: "Record the merge" });
+    await user.type(screen.getByPlaceholderText("sha that landed on the base"), "abc1234");
+    await user.click(screen.getByRole("button", { name: "Record the merge" }));
+    await waitFor(() =>
+      expect(spy).toHaveBeenCalledWith("GRPH-9", {
+        commit: "abc1234",
+        pr_url: "https://github.com/acme/graphban/pull/9",
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("GRPH-9 is already done");
+  });
+});
