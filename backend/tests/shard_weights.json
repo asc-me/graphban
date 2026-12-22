@@ -89,6 +89,7 @@
 "tests/test_collision_decisions.py": 1.45,
 "tests/test_collision_shared_files.py": 2.75,
 "tests/test_completeness.py": 3.86,
+"tests/test_completeness_resolved.py": 2.86,
 "tests/test_completion_does_not_block.py": 6.24,
 "tests/test_completion_standard.py": 2.61,
 "tests/test_compose_host.py": 4.12,
