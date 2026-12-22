@@ -772,6 +772,59 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
     return out
 
 
+def unreported_qwen_attempts(db: Session, api_key, since: datetime) -> list[dict]:
+    """qwen-code attempts on `api_key`'s project with both token counts still null
+    (GRPH-2715), reported at or after `since`.
+
+    A key with no project returns nothing: listing every project's gaps would be a
+    read this credential was not scoped to. An attempt with no enrolment is skipped,
+    because a back-fill posts by enrolment. Two agents on the same enrolment with
+    different worktrees yield `worktree: ""` — naming one would be a guess. The
+    window is `reported_at - wall_seconds` through `reported_at`; a row with no
+    wall time has no start, and the caller says so instead of searching a point.
+    """
+    key_project = getattr(api_key, "project_id", None)
+    if not key_project:
+        return []
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = (
+        select(AttemptTelemetry, Agent.worktree)
+        .outerjoin(Agent, Agent.enrolment_id == AttemptTelemetry.enrolment_id)
+        .where(AttemptTelemetry.adapter_launched == "qwen-code",
+               AttemptTelemetry.tokens_in.is_(None),
+               AttemptTelemetry.tokens_out.is_(None),
+               AttemptTelemetry.reported_at.is_not(None),
+               AttemptTelemetry.reported_at >= since,
+               AttemptTelemetry.enrolment_id.is_not(None),
+               AttemptTelemetry.project_id == key_project)
+    )
+    grouped: dict[str, list[tuple[AttemptTelemetry, str]]] = {}
+    for row, worktree in db.execute(stmt).all():
+        grouped.setdefault(row.id, []).append((row, worktree or ""))
+    out: list[dict] = []
+    for pairs in grouped.values():
+        row = pairs[0][0]
+        trees = {tree for _row, tree in pairs if tree}
+        worktree = trees.pop() if len(trees) == 1 else ""
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        wall = row.wall_seconds if isinstance(row.wall_seconds, int) and row.wall_seconds >= 0 \
+            else None
+        started = reported - timedelta(seconds=wall) if wall is not None else None
+        out.append({
+            "id": row.id,
+            "enrolment_id": row.enrolment_id,
+            "worktree": worktree,
+            "adapter": "qwen-code",
+            "started": started.isoformat() if started is not None else None,
+            "ended": reported.isoformat(),
+        })
+    out.sort(key=lambda item: item["ended"] or "")
+    return out
+
+
 def record_launch(db: Session, *, target: Target, winner: str | None,
                   runner_up: str | None = None, source: str | None = None,
                   adapter: str | None = None,
@@ -1001,6 +1054,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "wall_seconds": row.wall_seconds,
         "tokens_in": row.tokens_in,
         "tokens_out": row.tokens_out,
+        "token_source": row.token_source,
         "exit_meaning": row.exit_meaning,
         "session_id": row.session_id,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()

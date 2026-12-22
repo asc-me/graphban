@@ -3631,6 +3631,10 @@ class AttemptTelemetry(Base):
     wall_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_out: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: GRPH-2715. Where those counts came from: `ledger` (Qwen's usage file, because the
+    #: stream had none) or `stream` (the vendor result record). NULL is unreported, or a
+    #: row from before this column. Not the launch `chosen_source`.
+    token_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 256: the gbagent budget-exhaust sentence is 76 chars and the handoff
     # refusal is longer; VARCHAR(64) truncated them on Postgres (GRPH-819).
     exit_meaning: Mapped[str | None] = mapped_column(String(256), nullable=True)

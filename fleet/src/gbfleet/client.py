@@ -95,6 +95,8 @@ DRAIN_HOST_PATH = "/api/fleet/drain-host"
 DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
+#: GRPH-2715. qwen-code attempts whose token counts are still null. One fixed path.
+QWEN_UNREPORTED_PATH = "/api/fleet/qwen-unreported"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -365,6 +367,29 @@ class Graphban:
         rows = parsed.get("attempts") if isinstance(parsed, dict) else None
         if not isinstance(rows, list):
             raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
+        return rows
+
+    def get_unreported_qwen_attempts(self, since, *, timeout: float = 20.0) -> list[dict]:
+        """qwen-code attempts on this project whose tokens are still null, reported at or
+        after `since` (GRPH-2715). A GET of one fixed path. Raises ObservationRefused on
+        any failure: an unreadable list is not an empty ledger."""
+        url = self.base_url.rstrip("/") + QWEN_UNREPORTED_PATH
+        stamp = since.isoformat() if hasattr(since, "isoformat") else str(since)
+        try:
+            reply = self._client().get(url, params={"since": stamp}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{QWEN_UNREPORTED_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{QWEN_UNREPORTED_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{QWEN_UNREPORTED_PATH}: reply was not JSON")
+        rows = parsed.get("attempts") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            raise ObservationRefused(f"{QWEN_UNREPORTED_PATH}: reply had no attempts list")
         return rows
 
     def get_cap_notice(self, watcher: str, *, timeout: float = 10.0) -> dict:
