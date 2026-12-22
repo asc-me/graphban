@@ -8702,6 +8702,137 @@ _SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file d
 # tier resolved it (symbol node, owns-edge, or "the entry says it defines it").
 _NAMES_BACKTICK = re.compile(r"the section names `([^`]+)`")
 
+# "add the mermaid library", "new dependency", "install a package". "dependency link"
+# is a tracker edge, not a package (the lookahead).
+_NEW_LIBRARY = re.compile(
+    r"\b(?:new|add(?:s|ing)?(?:\s+a|\s+the)?|introduc(?:e|es|ing)|install(?:s|ing)?)\s+"
+    r"(?:[\w.-]+\s+){0,4}?(?:librar(?:y|ies)|package|dependenc(?:y|ies)(?!\s+link))\b",
+    re.IGNORECASE,
+)
+# "resolved in one batched request", "the box serves the route". The verb comes
+# first, in the same sentence. "decline a link request, answer" is a person
+# acting on a request, not the box resolving one.
+_BOX_REQUEST = re.compile(
+    r"\b(?:answers?|resolv(?:e|es|ed|ing)|serv(?:e|es|ed|ing))\b"
+    r"[^.]{0,80}?\b(?:requests?|routes?)\b",
+    re.IGNORECASE,
+)
+_AREA_MANIFESTS = {
+    "web": ("web/package.json", "web/pnpm-lock.yaml"),
+    "backend": ("backend/pyproject.toml", "backend/uv.lock"),
+    "fleet": ("fleet/pyproject.toml", "fleet/uv.lock"),
+    "cli": ("cli/pyproject.toml", "cli/uv.lock"),
+}
+
+
+def _graph_files(nodes) -> set[str]:
+    """File paths the project's live code graph names.
+
+    A symbol node counts as its file. This is the existence signal placement already
+    uses: the server holds no checkout (a deployed image's workdir makes a path off
+    `__file__` into `/`), and another project's tree is not this process's source.
+    """
+    return {p for n in nodes if (p := _node_file(n))}
+
+
+def _under_prefix(paths: list[str], prefix: str) -> bool:
+    root = prefix.rstrip("/")
+    for path in paths:
+        base = path.split("::", 1)[0].rstrip("/")
+        if base == root or base.startswith(root + "/"):
+            return True
+    return False
+
+
+def _sibling_tests(path: str, files: set[str] | None = None) -> list[str]:
+    """Test files the project's code graph has beside `path`.
+
+    `x.tsx` → `x.test.tsx` when that path is a node. `services/y.py` → every
+    `backend/tests/test_y*.py` node. `files` is the live graph; nothing on this
+    server's disk counts, so an empty graph proposes no sibling.
+    """
+    known = files or set()
+    norm = (path or "").split("::", 1)[0].replace("\\", "/").lstrip("./")
+    name = norm.rsplit("/", 1)[-1]
+    if (not norm or norm.endswith("/") or ".test." in name
+            or norm.startswith("backend/tests/") or name.startswith("test_")):
+        return []
+    out: list[str] = []
+    ui = re.match(r"^(.+)\.(tsx|ts|jsx|js)$", norm)
+    if ui:
+        sib = f"{ui.group(1)}.test.{ui.group(2)}"
+        if sib in known:
+            out.append(sib)
+    svc = re.match(r"^backend/app/services/([^/]+)\.py$", norm)
+    if svc:
+        pattern = f"backend/tests/test_{svc.group(1)}*.py"
+        for rel in sorted(known):
+            if fnmatch.fnmatch(rel, pattern) and rel not in out:
+                out.append(rel)
+    return out
+
+
+def _web_clients(files: set[str]) -> list[str]:
+    """`api.ts` and `queries.ts` under `web/`, only the paths the graph has.
+
+    Prefer `web/src/lib/` when the project describes that pair; otherwise the
+    web file of that name the graph actually holds. A project with neither is
+    not given Graphban's paths.
+    """
+    found: list[str] = []
+    for name in ("api.ts", "queries.ts"):
+        hits = sorted(
+            p for p in files
+            if _is_web_touchpoint(p) and p.rsplit("/", 1)[-1] == name)
+        preferred = [p for p in hits if p.startswith("web/src/lib/")]
+        choose = preferred or hits
+        if choose:
+            found.append(choose[0])
+    return found
+
+
+def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
+    """Manifest, router and sibling-test paths a placed file implies (GRPH-2712).
+
+    Run after `_TP_MAX`. These follow a path the section already placed, so the cap
+    on weak search hits must not be what drops the lockfile. Each added path is a
+    live code-graph node for this project (a router directory is one the graph's
+    own layout has). The server's checkout is not consulted.
+    """
+    out = list(entries)
+    have = {e["path"] for e in out}
+    files = _graph_files(nodes)
+
+    def add(path: str, evidence: str) -> None:
+        if path and path not in have:
+            have.add(path)
+            out.append({"path": path, "evidence": evidence, "create": False})
+
+    paths = [e["path"] for e in out]
+    if _NEW_LIBRARY.search(text or ""):
+        areas = {touchpoint_area(p) for p in paths}
+        for area, manifests in _AREA_MANIFESTS.items():
+            if area not in areas:
+                continue
+            for manifest in manifests:
+                if manifest in files:
+                    add(manifest, f"the section names a new library, so `{manifest}` changes")
+    if _BOX_REQUEST.search(text or ""):
+        router = _home_dir(nodes, ("routers", "routes"))
+        if router and not _under_prefix(paths, router):
+            add(f"{router}/",
+                "the section says the box resolves a request, so a router changes")
+        if any(_is_web_touchpoint(p) for p in paths):
+            for client in _web_clients(files):
+                base = client.rsplit("/", 1)[-1]
+                add(client,
+                    "the section resolves a request and changes a web file, so the client "
+                    f"calls it through {base}")
+    for path in paths:
+        for sib in _sibling_tests(path, files):
+            add(sib, f"sibling test of `{path}`")
+    return out
+
 
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                         absent: list[str] | None = None) -> list[dict]:
@@ -8728,7 +8859,13 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     Markdown component"), and onto a UI section the graph left with no `web/` file, so a
     web-only PRD is not blocked for no touchpoints (GRPH-2680). A tool named only as an
     existing read path that does not change ("read through `get_prd`, with no new
-    storage") is not a touchpoint.
+    storage") is not a touchpoint. A section that names a new library also gets that
+    area's manifest and lockfile when the project's graph has them; one that says the
+    box answers, resolves or serves a request gets the router directory the graph's
+    own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
+    when it already changes a web file. A source file whose sibling test is a node
+    (`x.test.tsx`, or `backend/tests/test_y*.py`) gets that test too (GRPH-2712).
+    None of these are read off the server's disk.
 
     What the section named is collected before search runs and keeps its order, so
     `_TP_MAX` truncation cuts search hits first and the named files last.
@@ -8913,7 +9050,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         elif budget:
             out.append(entry)
             budget -= 1
-    return out
+    # After the cap. These are consequences of a path already placed; a weak hit
+    # must not be what crowds the lockfile or the sibling test off the item.
+    # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
+    return _augment_touchpoints(out, raw, nodes)
 
 
 # GRPH-1691. One section became one item, including sections that are more than
@@ -9482,6 +9622,19 @@ def _piece_override(overrides: dict | None, section: str, heading: str) -> list[
         if _section_key(str(key)) == want:
             return [t for t in (value or []) if isinstance(t, str) and t.strip()]
     return None
+
+
+def _placed_not_guess(evidence: str) -> bool:
+    """A placement the caller's extras must keep (GRPH-2712).
+
+    A view guess ("the page shows" → `web/src/features/`) and a search hit are not
+    it: an override still replaces those (GRPH-2654). A file the section named, or
+    a component it described, is.
+    """
+    text = evidence or ""
+    if "describes a view" in text or "code search matched" in text:
+        return False
+    return True
 
 
 def _piece_named_the_path(evidence: str) -> bool:
@@ -10748,7 +10901,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     the same way; an oversized section is never filed as one unblocked item (GRPH-2329).
     A piece of a split gets only the ``touchpoints`` its own text names, not the section's
     whole list; a key of ``"<section> — <piece heading>"`` gives one piece a list of its
-    own, and that list wins. ``unassigned_touchpoints`` names the section's given paths no
+    own, and that list wins. A caller list that names nothing in the section, and that
+    leaves out a path the section actually placed, is added to that placement instead of
+    replacing it, and every piece of the split carries the added paths (GRPH-2712).
+    ``unassigned_touchpoints`` names the section's given paths no
     piece claimed, and is null when the section was not split — nothing was distributed
     then, which is not the same answer as an empty list.
     A partial list also files one remainder carrying every other suggested piece's body
@@ -10940,9 +11096,30 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if tp_evidence is None:
             tp_evidence = propose_touchpoints(db, prd, p["section"], body)
         given = [t for t in (overrides.get(p["section"]) or []) if isinstance(t, str) and t.strip()]
-        tps = given or [e["path"] for e in tp_evidence]
-        if given:
+        # GRPH-2712. A list the section's text names is still the distribution
+        # (GRPH-1910): it replaces the proposal. A list that names nothing in the
+        # text, and that omits a path the section placed (not a view guess, not a
+        # search hit — GRPH-2654), is extras. Extras add. Replacing would drop the
+        # placed file, which is the bug.
+        kept = [e for e in tp_evidence if _placed_not_guess(e.get("evidence") or "")]
+        kept_paths = [e["path"] for e in kept]
+        names_a_given = any(
+            _text_names_path(f"{p['section']}\n{body}", t) for t in given)
+        add_mode = (bool(given) and bool(kept_paths)
+                    and not set(kept_paths) <= set(given) and not names_a_given)
+        if given and not add_mode:
+            tps = given
             tp_evidence = [{"path": t, "evidence": "given by the caller"} for t in given]
+        elif add_mode:
+            have = {e["path"] for e in kept}
+            tps = list(dict.fromkeys([*kept_paths, *given]))
+            tp_evidence = [
+                *kept,
+                *({"path": t, "evidence": "given by the caller"}
+                  for t in given if t not in have),
+            ]
+        else:
+            tps = [e["path"] for e in tp_evidence]
         web_tps = [t for t in tps if _is_web_touchpoint(t)]
         other_tps = [t for t in tps if not _is_web_touchpoint(t)]
         # Named pages plus behaviour work: a second item does the UI and depends on this
@@ -11238,6 +11415,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 sub["blocker"] = (f"{sub['blocker']}\n"
                                   f"{_inherited_blocker(sub['touchpoints_inherited_paths'])}"
                                   ).strip()
+        # GRPH-2712. Extras reach every piece, including one that already placed its
+        # own file and so did not inherit the section list. Not marked borrowed: the
+        # caller added them, and the piece stays claimable on the files it resolved.
+        if add_mode and sub_items:
+            for sub in sub_items:
+                sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *given]))
+            claimed_by_pieces = [
+                list(dict.fromkeys([*c, *given])) for c in claimed_by_pieces]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own

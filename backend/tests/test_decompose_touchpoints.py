@@ -903,3 +903,218 @@ def test_grph_p2_body_proposes_a_web_touchpoint_for_every_section(
     diagram = by["Diagram blocks"]
     assert _MD in diagram["touchpoints"], diagram["touchpoint_evidence"]
     _assert_not_a_read_path(diagram)
+
+
+# ── GRPH-2712: a library, a request the box resolves, and a sibling test are
+# touchpoints; a caller list that omits a placed file adds to it, on every piece.
+
+
+_MANIFESTS = [
+    {"path": "web/package.json", "kind": "config", "name": "package.json",
+     "summary": "The web package manifest."},
+    {"path": "web/pnpm-lock.yaml", "kind": "config", "name": "pnpm-lock.yaml",
+     "summary": "The web lockfile."},
+]
+_MD_TEST = {
+    "path": "web/src/lib/markdown.test.tsx", "kind": "file", "name": "markdown tests",
+    "summary": "Tests the shared markdown renderer.",
+}
+_CLIENTS = [
+    {"path": "web/src/lib/api.ts", "kind": "file", "name": "api",
+     "summary": "The web client calls the box through this module."},
+    {"path": "web/src/lib/queries.ts", "kind": "file", "name": "queries",
+     "summary": "The web client's query hooks."},
+]
+
+
+def _decompose_body(client, auth, monkeypatch, body, title, extra_nodes=None):
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": title, "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph() + list(extra_nodes or []))
+    return client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+
+
+def test_a_web_section_that_adds_a_library_gets_the_manifest_and_lockfile(
+        client, auth, monkeypatch):
+    """Add the mermaid library: the web manifest and lockfile are touchpoints.
+
+    Sabotage: skip the `_NEW_LIBRARY` branch in `_augment_touchpoints`. The
+    section still places markdown.tsx and this test goes red.
+    """
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws a mermaid fence. Add the mermaid "
+        "library so the fence renders as a diagram.\n\n"
+        "## Acceptance\n- a mermaid fence renders\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "Library", _MANIFESTS)
+    diagram = _by_section(dry)["Diagram blocks"]
+    assert "web/package.json" in diagram["touchpoints"], diagram["touchpoint_evidence"]
+    assert "web/pnpm-lock.yaml" in diagram["touchpoints"], diagram["touchpoint_evidence"]
+    assert _MD in diagram["touchpoints"]
+
+
+def test_citations_get_a_router_and_the_web_client(client, auth, monkeypatch):
+    """GRPH-P2 Citations: one batched request is a router, and api.ts beside the web file.
+
+    Sabotage: skip the `_BOX_REQUEST` branch. The section keeps markdown.tsx and
+    this test goes red.
+    """
+    citations = next(text for title, text in prd_svc.section_bodies(_P2_BODY).items()
+                     if title == "Citations")
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        f"## Citations\n\n{citations}\n\n"
+        "## Acceptance\n"
+        "- all of a document's citations resolve in one request\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "Citations", _CLIENTS)
+    proposal = _by_section(dry)["Citations"]
+    routers = [t for t in proposal["touchpoints"] if t.startswith("backend/app/routers")]
+    assert routers, proposal["touchpoint_evidence"]
+    assert "web/src/lib/api.ts" in proposal["touchpoints"], proposal["touchpoints"]
+    assert "web/src/lib/queries.ts" in proposal["touchpoints"], proposal["touchpoints"]
+
+
+def test_a_placed_source_file_keeps_its_sibling_test(client, auth, monkeypatch):
+    """The graph describes markdown.test.tsx beside markdown.tsx, so the test is a touchpoint.
+
+    Sabotage: skip the sibling loop in `_augment_touchpoints`. The source file
+    stays and this test goes red.
+    """
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws both kinds.\n\n"
+        "## Acceptance\n- a diagram renders\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "Sibling", [_MD_TEST])
+    diagram = _by_section(dry)["Diagram blocks"]
+    assert _MD in diagram["touchpoints"]
+    assert "web/src/lib/markdown.test.tsx" in diagram["touchpoints"], diagram["touchpoint_evidence"]
+
+
+def test_an_extra_path_is_added_on_the_parent_and_every_piece(client, auth, monkeypatch):
+    """One extra path for a split section adds to the placed file, on every piece.
+
+    Sabotage: revert the override to replace (`tps = given`, `add_mode` false).
+    The parent loses markdown.tsx and this test goes red.
+    """
+    from app.db import SessionLocal
+
+    extra = "web/src/vendor/mermaid.ts"
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws a mermaid fence.\n\n"
+        "The shared Markdown component draws a sketch fence too.\n\n"
+        "## Acceptance\n"
+        "### Diagram blocks\n"
+        "- a mermaid fence renders\n"
+        "- a sketch fence renders\n"
+        "- a bad fence shows its source\n"
+    )
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "Extra", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph())
+    db = SessionLocal()
+    try:
+        dry = prd_svc.decompose(
+            db, prd_svc.get_prd(db, prd["id"]),
+            touchpoints={"Diagram blocks": [extra]})
+    finally:
+        db.close()
+    proposal = _by_section(dry)["Diagram blocks"]
+    assert proposal["sub_items"], proposal.get("split_refused")
+    assert _MD in proposal["touchpoints"], proposal["touchpoint_evidence"]
+    assert extra in proposal["touchpoints"], proposal["touchpoints"]
+    for sub in proposal["sub_items"]:
+        assert _MD in sub["touchpoints"], (sub["heading"], sub["touchpoints"])
+        assert extra in sub["touchpoints"], (sub["heading"], sub["touchpoints"])
+
+
+def test_manifest_and_sibling_test_come_from_code_nodes_when_the_disk_is_empty(
+        client, auth, monkeypatch, tmp_path):
+    """A deployed image has no checkout. `_REPO_ROOT` points at an empty directory.
+
+    The manifest, `markdown.test.tsx` and `backend/tests/test_widgets*.py` are
+    described nodes, and those are the touchpoints. `test_other.py` is a node
+    that is not a sibling. A disk read (`_on_disk`) is a failure: the box this
+    bug was found on has no `web/` and no `backend/tests`.
+
+    Sabotage: pass `[]` as the nodes of `_augment_touchpoints` from
+    `propose_touchpoints`. The described files disappear and this test goes red.
+    """
+    monkeypatch.setattr(prd_svc, "_REPO_ROOT", tmp_path, raising=False)
+
+    def _refuse_disk(rel: str) -> bool:
+        raise AssertionError(f"placement read the disk for {rel}")
+
+    monkeypatch.setattr(prd_svc, "_on_disk", _refuse_disk, raising=False)
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws a mermaid fence. Add the mermaid "
+        "library so the fence renders. Widgets are saved by "
+        "`backend/app/services/widgets.py`.\n\n"
+        "## Acceptance\n- a mermaid fence renders\n"
+    )
+    extra = [
+        *_MANIFESTS,
+        _MD_TEST,
+        {"path": "backend/app/services/widgets.py", "kind": "file", "name": "widgets",
+         "summary": "Saves a diagram widget."},
+        {"path": "backend/tests/test_widgets_draw.py", "kind": "file",
+         "name": "test_widgets_draw", "summary": "Tests the widget service."},
+        {"path": "backend/tests/test_other.py", "kind": "file", "name": "test_other",
+         "summary": "An unrelated test."},
+    ]
+    dry = _decompose_body(client, auth, monkeypatch, body, "No checkout", extra)
+    diagram = _by_section(dry)["Diagram blocks"]
+    touch = diagram["touchpoints"]
+    assert "web/package.json" in touch, diagram["touchpoint_evidence"]
+    assert "web/pnpm-lock.yaml" in touch, diagram["touchpoint_evidence"]
+    assert "web/src/lib/markdown.test.tsx" in touch, diagram["touchpoint_evidence"]
+    assert "backend/tests/test_widgets_draw.py" in touch, diagram["touchpoint_evidence"]
+    assert "backend/tests/test_other.py" not in touch, touch
+    assert _MD in touch
+
+
+def test_a_request_does_not_invent_client_files_the_graph_lacks(
+        client, auth, monkeypatch, tmp_path):
+    """The router is the directory the graph has. api.ts is not invented.
+
+    `_REPO_ROOT` is empty, so the server's own `web/src/lib/api.ts` cannot be
+    the reason the path appears. The graph describes `get_prd` under
+    `backend/app/routers` and no client module.
+    """
+    monkeypatch.setattr(prd_svc, "_REPO_ROOT", tmp_path, raising=False)
+    citations = next(text for title, text in prd_svc.section_bodies(_P2_BODY).items()
+                     if title == "Citations")
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        f"## Citations\n\n{citations}\n\n"
+        "## Acceptance\n"
+        "- all of a document's citations resolve in one request\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "No client")
+    proposal = _by_section(dry)["Citations"]
+    routers = [t for t in proposal["touchpoints"] if t.startswith("backend/app/routers")]
+    assert routers, proposal["touchpoint_evidence"]
+    assert "web/src/lib/api.ts" not in proposal["touchpoints"], proposal["touchpoints"]
+    assert "web/src/lib/queries.ts" not in proposal["touchpoints"], proposal["touchpoints"]
