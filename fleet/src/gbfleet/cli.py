@@ -599,6 +599,17 @@ def build_parser() -> argparse.ArgumentParser:
              "(`gbfleet service install --on-notify` sets this)")
     until.add_argument("--merge", action="store_true", default=False, help=_MERGE_HELP)
     until.add_argument(
+        "--prd-merge", dest="merge_prds", default="", metavar="PRD[,PRD...]",
+        help="with --drain --merge, land only these PRDs' items for the whole process; the "
+             "record's other PRDs open PRs and stop. Frozen at spawn. Named so it does not "
+             "share a prefix with --merge: --merg stays --merge")
+    until.add_argument(
+        "--follow-watcher-merge", action="store_true", default=False,
+        help="with --drain --merge, re-read each PRD scope's watcher_merge every cycle and "
+             "land only the ones that are on. A PRD added or turned off while this process "
+             "runs is picked up on the next cycle. A standing watcher passes this instead of "
+             "a frozen --prd-merge list (GRPH-2729)")
+    until.add_argument(
         "--base", default=None, metavar="BRANCH",
         help="cut children from origin/BRANCH instead of the remote's default ref, and "
              "target PRs at that branch. For PRDs whose slices are sequential (S1→S2→S3): "
@@ -1180,6 +1191,7 @@ def _watch(args, api_key: str) -> int:
     raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     template = [a for a in (args.argv or []) if a != "--"]
+    record = None  # the prd-approved watcher's one drain record (GRPH-2729); others keep none
     if args.on == watcher_mod.STUCK:
         if not args.project:
             client.close()
@@ -1227,8 +1239,13 @@ def _watch(args, api_key: str) -> int:
             return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
                                             seat_id=seat_id, adapter=args.adapter)
     else:
-        start = lambda prd, merge=False: watcher_mod.spawn_drain(  # noqa: E731
-            argv, directory, prd, args.on, merge)  # noqa: E731
+        # GRPH-2729. One drain record the watcher owns, and one `until --drain` child for every
+        # eligible PRD on it. The child re-reads each PRD's watcher_merge every cycle.
+        record = watcher_mod.ServerRecord(
+            client, watcher_mod.drain_record_name(args.on),
+            label=f"gbfleet until --on {args.on} ({args.adapter})")
+        start = lambda rec: watcher_mod.spawn_drain(  # noqa: E731
+            argv, directory, rec, args.on)
     if args.on != watcher_mod.STUCK:
         view = watcher_mod.ServerView(client)
     try:
@@ -1242,7 +1259,8 @@ def _watch(args, api_key: str) -> int:
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
-            unopted=bool(getattr(args, "include_unopted", False)))
+            unopted=bool(getattr(args, "include_unopted", False)),
+            record=record if args.on == watcher_mod.PRD_APPROVED else None)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1379,6 +1397,27 @@ def _until(args) -> int:
     if args.drain and args.seats_file:
         print("gbfleet until: --drain cannot be combined with --seats: a pre-minted seat "
               "carries no scope, so its child could claim past every scope in the record",
+              file=sys.stderr)
+        return 2
+    if args.merge_prds and not args.drain:
+        print("gbfleet until: --prd-merge names the PRDs of a shared drain record to land; "
+              "it needs --drain (a --prd run already has one scope)", file=sys.stderr)
+        return 2
+    if args.merge_prds and not args.merge:
+        print("gbfleet until: --prd-merge needs --merge: it narrows which PRDs a merging "
+              "drain lands, and without --merge nothing is merged", file=sys.stderr)
+        return 2
+    if args.follow_watcher_merge and not args.drain:
+        print("gbfleet until: --follow-watcher-merge re-reads each PRD on a shared drain "
+              "record; it needs --drain", file=sys.stderr)
+        return 2
+    if args.follow_watcher_merge and not args.merge:
+        print("gbfleet until: --follow-watcher-merge needs --merge: it chooses which PRDs "
+              "a merging drain lands, and without --merge nothing is merged", file=sys.stderr)
+        return 2
+    if args.follow_watcher_merge and args.merge_prds:
+        print("gbfleet until: --follow-watcher-merge re-reads each PRD's watcher_merge "
+              "every cycle; it cannot be combined with a frozen --prd-merge list",
               file=sys.stderr)
         return 2
     if args.subagents is not None and args.subagents < 0:
@@ -1552,6 +1591,9 @@ def _until(args) -> int:
                 name, None, model, tuning, entitlement=entitlement),
             matrix=matrix_mod.load(Path(args.matrix)) if args.matrix else matrix_mod.load(),
             merge=bool(args.merge),
+            merge_prds=(frozenset(p.strip() for p in args.merge_prds.split(",") if p.strip())
+                        if args.merge_prds else None),
+            follow_watcher_merge=bool(args.follow_watcher_merge),
             base_branch=args.base,
             entitlements=entitlements,
             stall_after=args.stall_after,

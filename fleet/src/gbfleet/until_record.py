@@ -167,6 +167,44 @@ class DrainView:
     def keys(self, kind: str) -> set[str]:
         return {s.key for s in self.scopes if s.kind == kind}
 
+    def merge_scopes(self, merge_prds: "frozenset[str] | None" = None
+                     ) -> tuple[set[str], set[str]]:
+        """The `(PRD keys, line keys)` a merger for this record may land (GRPH-2729).
+
+        `merge_prds`, when given, narrows the PRDs to that set: a standing watcher puts every
+        opted-in PRD on one record but only the PRDs whose own `watcher_merge` says merge are
+        landed — the rest open PRs and stop. None merges every PRD scope, as a plain `--drain
+        --merge` run does. Lines are unaffected: the watcher records PRDs, and a line a person
+        added keeps the merge choice the run was started with."""
+        prds = self.keys("prd")
+        if merge_prds is not None:
+            prds = prds & set(merge_prds)
+        return prds, self.keys("line")
+
+    def watcher_merge_choice(self, planner: Graphban) -> tuple[frozenset[str], tuple[str, ...]]:
+        """PRD scopes whose `watcher_merge` is on right now, and the ones this read missed.
+
+        A standing watcher's drain lives as long as the record has work (GRPH-2729), so
+        the set named at spawn is not the choice an owner makes later. Each cycle asks
+        `get_prd` for every PRD scope. A PRD this read did not answer for is the second
+        value, not a member of the first: unread is not an opt-in, and it is not a
+        withdrawal. The caller says so and asks again next cycle.
+        """
+        chosen: set[str] = set()
+        unread: list[str] = []
+        for key in sorted(self.keys("prd")):
+            try:
+                got = planner.call("get_prd", prd_id=key) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                unread.append(key)
+                continue
+            if not isinstance(got, dict):
+                unread.append(key)
+                continue
+            if got.get("watcher_merge"):
+                chosen.add(key)
+        return frozenset(chosen), tuple(unread)
+
     def sentence(self) -> str:
         named = ", ".join(s.key for s in self.scopes) or "no scopes"
         return f"drain {self.name or self.ref!r}: {named}"

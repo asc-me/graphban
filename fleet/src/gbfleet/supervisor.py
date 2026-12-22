@@ -5344,9 +5344,12 @@ class Merger:
                 AND the item names a PR (or the propose url receipt does)
 
     `scope` is the PRD this wave was asked about (if any), else the project this key writes
-    to. Hold deps stay a second source so a finished-but-not-on-base dependency outside the
-    PRD can still land and clear the hold. A bounce (status != done) is never a candidate:
-    leaving `review` for `next` does not enqueue a merge.
+    to. On a `--prd` or `--line` wave, hold deps stay a second source so a
+    finished-but-not-on-base dependency outside that one scope can still land and clear
+    the hold. A drain's `scopes` are a merge set: a hold is accepted only while its PRD
+    or line is in that set, and a later cycle drops it when the scope leaves (GRPH-2729).
+    A bounce (status != done) is never a candidate: leaving `review` for `next` does not
+    enqueue a merge.
 
     WHAT IT DOES. `propose.merge`, with the commit the sign-off attestation names and the
     commits CI attested, both read from the item — never derived from a branch. A merge
@@ -5380,7 +5383,8 @@ class Merger:
     #: GRPH-2395. A `--drain` run's scopes, `(PRD keys, line keys)`, set by `until` from the
     #: drain record at the start of every cycle. None on every other run. With it, only an
     #: item of one of those scopes is a candidate — a drain does not land another PRD's PRs —
-    #: and an empty record merges nothing rather than everything.
+    #: and an empty record merges nothing rather than everything. A candidate already in
+    #: `watching`, including a hold, is dropped when its scope leaves this set (GRPH-2729).
     scopes: "tuple[set[str], set[str]] | None" = None
     #: The planner this wave registered. `bounce` on a fleet credential refuses an
     #: unidentified caller, which is what left a conflicted `done` item unbounced.
@@ -5388,6 +5392,10 @@ class Merger:
     #: Candidates: item id -> the branch it was last seen on (a selector hint; the item's
     #: own PR and receipts are preferred once it is read).
     watching: dict[str, str] = field(default_factory=dict)
+    #: GRPH-2729. Ids `note_hold` accepted. When `scopes` is set, that is only a dependency
+    #: whose PRD or line is in the merge set this cycle. When `scopes` is None, a hold still
+    #: names a dependency outside the one PRD or line.
+    holds: set[str] = field(default_factory=set)
     #: When each candidate was last asked, for `MERGE_RECHECK_S`.
     asked_at: dict[str, float] = field(default_factory=dict)
     #: The last reason reported per item, so a wave's log says a thing once, not per tick.
@@ -5434,14 +5442,46 @@ class Merger:
         # `in_review`, so it was invisible. The attestation is the handoff now.
 
     def note_hold(self, absent: list[dict]) -> None:
-        """Dependencies the GRPH-798 check found finished-but-not-on-the-base. Each is a
-        merge that would clear a hold, which is the merge most worth finishing."""
+        """Dependencies the GRPH-798 check found finished-but-not-on-the-base.
+
+        Each is a merge that would clear a hold. A `--prd` or `--line` wave (`scopes`
+        is None) still accepts one outside that scope. A drain's `scopes` are the merge
+        set for this cycle: a dependency is accepted only when its PRD or line is in
+        that set. A row that names neither is read. An unread row is not accepted —
+        accepting it would land a PRD that never opted in (GRPH-2729).
+        """
         if not self.enabled:
             return
         for row in absent:
+            if not isinstance(row, dict):
+                continue
             item_id = str(row.get("id") or "")
-            if item_id:
+            if item_id and self._hold_in_merge_set(row):
+                self.holds.add(item_id)
                 self.watching.setdefault(item_id, "")
+
+    def _hold_in_merge_set(self, row: dict) -> bool:
+        """True when this dependency may be landed under the current merge set."""
+        if self.scopes is None:
+            return True
+        prd = str(row.get("prd_id") or "")
+        line = str(row.get("line_id") or "")
+        if not prd and not line:
+            item_id = str(row.get("id") or "")
+            if not item_id:
+                return False
+            try:
+                got = self.client.call("get_item_details", id=item_id) or {}
+            except (NotPermitted, ToolFailed, ServerUnreachable):
+                return False
+            except Exception:  # noqa: BLE001 — an unread item is not one this set opted in
+                return False
+            if not isinstance(got, dict):
+                return False
+            prd = str(got.get("prd_id") or "")
+            line = str(got.get("line_id") or "")
+        prds, lines = self.scopes
+        return (bool(prd) and prd in prds) or (bool(line) and line in lines)
 
     def tick(self, wave: Wave, *, now: Callable[[], float] = time.monotonic) -> bool:
         """Ask once per candidate that is due. Returns True when something MERGED this tick,
@@ -5510,9 +5550,10 @@ class Merger:
             return str(row.get("line_id") or "") == self.line_id or item_id in self.watching
         if self.scopes is not None:
             prds, lines = self.scopes
+            # A hold does not widen a drain's merge set (GRPH-2729). `watching` is not
+            # a scope: an item lands only while its PRD or line is in the set.
             return (str(row.get("prd_id") or "") in prds
-                    or str(row.get("line_id") or "") in lines
-                    or item_id in self.watching)
+                    or str(row.get("line_id") or "") in lines)
         return True
 
     def _drain_hosts(self) -> list | None:
@@ -5695,8 +5736,10 @@ class Merger:
 
         Scope: if `prd_id` is set, only items belonging to that PRD are candidates; else if
         `line_id` is set, only that line's items (GRPH-1719).
-        Hold deps (added via `note_hold`) bypass the scope filter — they are merges that
-        would clear a hold, which is the merge most worth finishing.
+        On those one-scope waves, hold deps (added via `note_hold`) bypass the filter —
+        they are merges that would clear a hold. A drain's `scopes` are a merge set and
+        a hold does not bypass them (GRPH-2729): a PRD that did not opt in is not landed
+        to clear someone else's dependency.
         """
         if not self.enabled or self.disabled_because:
             return
@@ -5740,9 +5783,10 @@ class Merger:
                     continue
             elif self.scopes is not None:
                 prds, lines = self.scopes
+                # No `watching` bypass. A hold outside this cycle's merge set is not a
+                # candidate, including one `note_hold` already named (GRPH-2729).
                 if (str(row.get("prd_id") or "") not in prds
-                        and str(row.get("line_id") or "") not in lines
-                        and item_id not in self.watching):
+                        and str(row.get("line_id") or "") not in lines):
                     continue
             # GRPH-1719: a merge this supervisor already recorded is read from the item, so
             # a restarted process does not look the PR up again.
@@ -5786,6 +5830,32 @@ class Merger:
                 continue
             self._seen.add(item_id)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
+        self._drop_outside_merge_set(
+            {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)})
+
+    def _drop_outside_merge_set(self, rows: dict[str, dict]) -> None:
+        """Stop landing an item whose scope left this cycle's merge set (GRPH-2729).
+
+        `tick` asks everything in `watching`, and a candidate stays there until the
+        attempt is final. `scopes` is replaced every cycle from a live `watcher_merge`
+        read, so without this an owner who turns the opt-in off is still merged.
+        A hold is re-checked here too: accepting it while its PRD was in the set does
+        not keep it once that PRD leaves (GRPH-2729). A row this read did not return
+        is left — unread is not a withdrawal.
+        """
+        if self.scopes is None:
+            return
+        prds, lines = self.scopes
+        for item_id in list(self.watching):
+            row = rows.get(item_id)
+            if not isinstance(row, dict):
+                continue
+            if (str(row.get("prd_id") or "") in prds
+                    or str(row.get("line_id") or "") in lines):
+                continue
+            self.watching.pop(item_id, None)
+            self.holds.discard(item_id)
+            self._seen.discard(item_id)
 
     def _recorded_skip(self, item_id: str, item: dict,
                        selector: str = "") -> "propose_mod.Merged":

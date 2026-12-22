@@ -23,6 +23,24 @@ class View:
                 {"id": "GRPH-P2", "status": "approved", "watcher_opt_in": True, "task_count": 2}]
 
 
+class Record:
+    """The watcher's one drain record (GRPH-2729), in memory."""
+
+    name = "watch-prd-approved"
+
+    def __init__(self):
+        self.scopes: list[str] = []
+
+    def prds(self):
+        return list(self.scopes)
+
+    def add(self, prd):
+        self.scopes.append(prd)
+
+    def remove(self, prd):
+        self.scopes.remove(prd)
+
+
 class Server:
     """The server's side of the cap notice (GRPH-2289): the drain notices it holds and the
     starts (seats) it has seen. The watcher keeps nothing; every gate built on the same Server
@@ -65,10 +83,12 @@ def _unreported(i="x", item="GRPH-9", hours_ago=1):
 def test_cap_reached_starts_nothing_and_posts_one_notice(tmp_path):
     rows, notes, started, server = [_row("a", 1), _row("b", 2)], [], [], Server()
     gate = _gate(rows, tmp_path, notes, server=server)
-    for _ in range(3):
+    record = Record()
+    for i in range(3):
         got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
-                            gate=gate)
-        assert got == []
+                            record=record, gate=gate)
+        # The record is kept in step even under the cap; only the START is held.
+        assert got == (["GRPH-P1", "GRPH-P2"] if i == 0 else [])
     assert started == []
     assert len(notes) == 1 and "300" in notes[0] and "Room opens at" in notes[0]
     # One drain notice on the server, posted as the `cap` condition — not a Response Needed.
@@ -109,10 +129,11 @@ def test_older_spend_leaving_the_window_lets_the_next_cycle_start(tmp_path):
     rows[1] = _row("b", 24.5)  # now outside the window
     gate = _gate(rows, tmp_path, notes)
     assert gate() == ""
-    got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
-                        gate=gate)
-    assert got == ["GRPH-P1", "GRPH-P2"] or got == ["GRPH-P1"]
-    assert started[0] == "GRPH-P1"
+    got = watcher.cycle(View(), directory=tmp_path,
+                        start=lambda rec, merge_prds=(): started.append(rec),
+                        log=lambda m: None, record=Record(), gate=gate)
+    assert got == ["GRPH-P1", "GRPH-P2"]
+    assert started == ["watch-prd-approved"]  # one shared drain for both PRDs
 
 
 def test_unreported_child_blocks_until_cleared_under_strict_spend(tmp_path):
@@ -152,8 +173,9 @@ def test_unreported_child_warns_once_and_work_starts_by_default(tmp_path):
     rows = [_row("a", 1), _unreported()]  # 150 measured, under the 300 cap
     notes, logs, started, server = [], [], [], Server()
     gate = _gate(rows, tmp_path, notes, server=server, logs=logs)
-    got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
-                        gate=gate)
+    got = watcher.cycle(View(), directory=tmp_path,
+                        start=lambda rec, merge_prds=(): started.append(rec),
+                        log=lambda m: None, record=Record(), gate=gate)
     assert got and started, "an unreported attempt stopped new work by default"
     assert gate() == ""
     named = [t for t in notes if "attempt x" in t]
@@ -354,8 +376,9 @@ def test_a_running_child_owes_nothing_yet(tmp_path, monkeypatch):
 def test_children_carry_this_watchers_wave_tag():
     """The server counts only seats whose wave starts with the watcher's tag, so a person's own
     drain on the same key (wave `wave`) and another event's watcher are not in this window."""
-    assert watcher.child_argv(["--on", "prd-approved", "--wave", "wave"], "P")[-2:] == [
-        "--wave", "watch-prd-approved-P"]
+    assert watcher.child_argv(["--on", "prd-approved", "--wave", "wave"],
+                              "watch-prd-approved")[-2:] == [
+        "--wave", "watch-prd-approved-shared"]
     calls = []
 
     class C:
