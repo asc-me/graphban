@@ -91,6 +91,18 @@ unweighted count at 26. Three serial Postgres passes beside the same 34
 reference files (committed sum 63.26), 268 passed each pass: 2.857/2.691/2.770s.
 The references ran at 0.9895x, 0.9472x and 0.9695x, so each pass divided by
 that pass's ratio is 2.888/2.842/2.857, median 2.86.
+
+On 2026-12-22 `tests/test_prd_ref_in_project.py` was the file that put the
+unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.26), 261 passed each pass: 0.678/0.838/0.571s.
+The references ran at 0.9617x, 0.9338x and 0.9399x, so each pass divided by
+that pass's ratio is 0.705/0.898/0.607, median 0.70.
+
+On 2026-12-22 `tests/test_decompose_split_dependencies.py` (GRPH-2730) was the
+file that put the unweighted count at 26. Three serial Postgres passes beside
+the same 34 reference files (committed sum 63.26), 264 passed each pass:
+1.154/1.408/1.368s. The references ran at 0.7951x, 0.7930x and 0.7732x, so each
+pass divided by that pass's ratio is 1.451/1.776/1.769, median 1.77.
 """
 from __future__ import annotations
 

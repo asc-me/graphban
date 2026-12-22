@@ -1066,6 +1066,130 @@ def notify_no_progress(planner: Graphban, stall: dict, prd: str | None, *,
     return notice
 
 
+# ---- GRPH-2619: a line or shared drain that keeps exiting without progress tells a person ----
+#
+# The no-progress backstop above counts PASSES that spawned children and moved nothing. A run
+# that exits `stall` (or `server_unreachable`, `config`, ...) before it seats anything never
+# counts a pass, and a `--line` / `--drain` run has no PRD for `notify_outcome` to post against
+# — so a service restarting a dead drain every 15 minutes said nothing for hours (GRPH-2614).
+# This counts the run EXITS themselves, one record per repository and scope, and raises one
+# notice through the channels a drain without a PRD has: the service record (`gbfleet service
+# status`) and the `--on-notify` hook, as `notify_adapter_dead` does.
+
+#: Exit reasons that count as a non-progress failure of a line or shared drain run. Limit
+#: exits (`cap`, `vendor_limit`, `spend_cap`, `budget`) are the operator's own stated stops,
+#: and `waiting` / `merge-pending` are waits, not failures: none of them counts.
+STALL_EXIT_REASONS = frozenset({
+    "stall", "stalled", "server_unreachable", "server_error", "config",
+    "handoff-failed", "roster_unreadable", "receipts",
+})
+
+#: Consecutive failing runs before the one notice. A single stall followed by a healthy run
+#: posts nothing: services restart through transient failures all the time.
+STALL_EXIT_AFTER = 2
+
+
+def stall_exits_path(repo: Path | str, state: Path | str | None = None, *,
+                     scope: str = "") -> Path:
+    """Where the consecutive stall-exit count for this repository and scope persists."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"stall-exits.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.stall-exits.{tag}.json"
+
+
+def stall_exits_record(path: Path) -> dict:
+    """The persisted record; `{}` for a missing or unreadable one."""
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _save_stall_exits(path: Path, record: dict) -> None:
+    """Persist the count. Best effort: an unwritable record costs the notice, never the run."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record))
+    except OSError as exc:
+        observe.emit("stall_exits_unrecorded", detail=str(exc))
+
+
+def note_stall_exit(report: Report, *, name: str, kind: str, scope: str,
+                    repo: Path | str, state: Path | str | None = None,
+                    on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """Count this run's exit for a `--line` or `--drain` drain; one notice after two in a row.
+
+    `name` is the line id or the drain record's name, `kind` is "line" or "drain", `scope`
+    keys the persisted count (the operator's flag, stable across runs). A run that seated
+    work (spawned or minted) or exited idle is progress: it resets the count, and a notice
+    already raised is cleared with a `working` record. A failing exit adds one; at
+    `STALL_EXIT_AFTER` one notice goes out naming the drain, the reason, the detail (the
+    stuck frame, once GRPH-2617 records it) and how long the streak has run. Later failing
+    runs of the same streak post nothing. Any other exit (a cap, a wait) leaves the count
+    as it is. Returns the stalled notice when one was posted, else None.
+
+    The record persists between processes because a service starts a new one every pass.
+    """
+    path = stall_exits_path(repo, state, scope=scope)
+    record = stall_exits_record(path)
+    if report.spawned or report.minted or report.reason in ("idle", "idle-with-waits"):
+        if not record:
+            return None
+        _save_stall_exits(path, {})
+        if not record.get("noticed"):
+            return None
+        cleared = {"prd": None, "drain": name, "kind": kind, "outcome": outcome_mod.WORKING,
+                   "open": [], "reason": f"{name} is moving again ({report.reason})",
+                   "sent_at": datetime.now(timezone.utc).isoformat()}
+        drain = service_drain()
+        if drain is not None:
+            from . import service as service_mod
+
+            service_mod.record_notice(drain["service"], cleared)  # supersedes the stall
+        observe.emit("stall_exits_cleared", detail=cleared["reason"])
+        return None
+    if report.reason not in STALL_EXIT_REASONS:
+        return None
+    now = datetime.now(timezone.utc)
+    count = int(record.get("count") or 0) + 1
+    first_at = str(record.get("first_at") or "") or now.isoformat()
+    try:
+        stalled_for = max(0, int((now - datetime.fromisoformat(first_at)).total_seconds()))
+    except ValueError:
+        stalled_for = 0
+    new = {"count": count, "reason": report.reason, "first_at": first_at,
+           "noticed": bool(record.get("noticed"))}
+    if count < STALL_EXIT_AFTER or new["noticed"]:
+        _save_stall_exits(path, new)
+        return None
+    why = f"{count} consecutive runs exited {report.reason}"
+    if stalled_for:
+        why += f" over {stalled_for}s"
+    if report.detail:
+        why += f": {report.detail}"
+    notice = {"prd": None, "drain": name, "kind": kind, "outcome": outcome_mod.STALLED,
+              "open": [{"item": name, "reason": why}],
+              "reason": report.reason, "detail": report.detail,
+              "since": first_at, "stalled_for": stalled_for, "count": count,
+              "sent_at": now.isoformat()}
+    new["noticed"] = True
+    _save_stall_exits(path, new)
+    drain = service_drain()
+    if drain is not None:
+        from . import service as service_mod
+
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    observe.emit("stall_exits_stalled", detail=why)
+    return notice
+
+
 #: An acceptance clause: a list item under an `Acceptance`/`Tests` heading, an `Acceptance:`
 #: label line, or a bold/underscore `Acceptance` label. The server's parser is the authority;
 #: this only NAMES what is missing for an item the server already left out of its claim pool.

@@ -78,21 +78,17 @@ def list_prds(db: Session, project_id: str | None = None) -> list[Prd]:
 
 
 def get_prd(db: Session, prd_id: str, *, project_ids=None) -> Prd | None:
-    # ``find`` returns the grammar's row. Re-getting by the stored id drops it when
-    # another project holds the same id (seeded ``PRD-1`` plus a console id).
-    row = keys.find(db, prd_id, "prd")
-    if row is None and project_ids:
-        # A console-allocated stored id (``PRD-2``) is unique per PROJECT, not per box
-        # (GRPH-2537), so the bare id can name two rows and ``find`` refuses the guess.
-        # The caller's own project scope is not a guess: within it, exactly one row is
-        # that row, and two still mean nobody can say which (GRPH-2674).
-        ids = list(project_ids)
-        if ids:
-            found = list(db.scalars(
-                select(Prd).where(Prd.id == prd_id, Prd.project_id.in_(ids)).limit(2)))
-            if len(found) == 1:
-                row = found[0]
-    return row
+    # A display key, a stored id, or a number, inside the caller's projects
+    # (GRPH-2718). ``find`` alone refuses a stored id two projects share, and a
+    # number is not a key. Two hits is still nobody can say which (GRPH-2674).
+    if project_ids:
+        row = keys.prd_for_ref(db, prd_id, list(project_ids))
+        if row is not None:
+            return row
+    # A display key outside that list is still returned: the caller 403s or
+    # admits it through a project link. Dropping it here would hide a PRD the
+    # key is allowed to read by link. ``find`` also keeps the unscoped path.
+    return keys.find(db, prd_id, "prd")
 
 
 def _prd_row(db: Session, prd_id: str, project_id: str | None = None) -> Prd | None:
@@ -9960,6 +9956,16 @@ def route_level_by_inline(
     return whole, {h: [t for t, _c in rows] for h, rows in split.items()}, duplicates, unassigned
 
 
+def _split_file_deps(touchpoints: list[list[str]]) -> list[tuple[int, int]]:
+    """`(later, earlier)` index pairs for consecutive pieces of a split that share a
+    touchpoint (GRPH-2730). Two pieces editing one file cannot be built at the same
+    time — the drain did exactly that on GRPH-P2's "Diagram blocks" and the later piece
+    came back for rework. The later piece depends on the piece before it, in piece
+    order; pieces that share nothing keep only the semantic split link."""
+    return [(i, i - 1) for i in range(1, len(touchpoints))
+            if set(touchpoints[i]) & set(touchpoints[i - 1])]
+
+
 def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
     """File accepted pieces blocked, link them, then move the ones with nothing else
     holding them to backlog. One commit, so a drain never sees a backlog row that
@@ -9992,6 +9998,18 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
                 project_id=prd.project_id, a=item.id, b=first.id, type="semantic",
                 reason=f"split of {section}", confidence=1.0,
             ))
+    # GRPH-2730. Consecutive pieces that share a file are ordered, not just related:
+    # a semantic link does not hold a piece out of the drain's ready set.
+    for later, earlier in _split_file_deps([s.get("touchpoints") or [] for s in subs]):
+        later_name = subs[later].get("heading") or _REMAINDER_HEADING
+        earlier_name = subs[earlier].get("heading") or _REMAINDER_HEADING
+        db.add(Link(
+            project_id=prd.project_id, a=made[later][0].id, b=made[earlier][0].id,
+            type="dependency",
+            reason=(f"decompose_prd: {section} — piece {later_name} shares files with "
+                    f"piece {earlier_name}, so it builds after it"),
+            confidence=1.0,
+        ))
     for item, blocker in made:
         if blocker:
             item.status = "blocked"
@@ -10118,16 +10136,21 @@ def _name_pattern(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _reference(text: str, target: str, matcher, defined) -> tuple[str, str] | None:
+def _reference(text: str, target: str, heading, defined, subject=None) -> tuple[str, str] | None:
     """`(why, matched)` for the strongest way `text` builds on `target`, else None.
 
-    Naming the heading beats consuming a record or route that target defines. A slice
-    label and a bare command are not ways of building on a section.
+    `heading` is the heading text already matched in `text` (longest-match-wins, resolved
+    by the caller), or None. Naming the heading beats naming the subject its heading is
+    built from ("chat" for "Chat editing"), which beats consuming a record or route that
+    target defines. A slice label and a bare command are not ways of building on a section.
     """
-    if matcher:
-        found = matcher.search(text)
+    if heading:
+        return f'body names the section heading "{target}"', heading
+    if subject is not None:
+        found = subject.search(text)
         if found:
-            return f'body names the section heading "{target}"', found.group(0)
+            return (f'body names "{found.group(0)}", the subject of section "{target}"',
+                    found.group(0))
     for name, kind, pattern in defined:
         found = pattern.search(text)
         if found:
@@ -10142,9 +10165,11 @@ def propose_section_links(
     """`(edges, skipped)` — dependency edges between a PRD's implementable sections.
 
     `order` is those sections in document order. An edge reads **`section` DEPENDS ON
-    `depends_on`**: the section whose body names the other's heading, or consumes a
-    record or route the other defines. "Draining the line" naming "The line" makes the
-    drain the dependent. D4 filing into the import run D3 defines makes D4 the dependent.
+    `depends_on`**: the section whose body names the other's heading, names the subject
+    an earlier gerund heading is built from ("chat" for "Chat editing", GRPH-2731), or
+    consumes a record or route the other defines. "Draining the line" naming "The line"
+    makes the drain the dependent. D4 filing into the import run D3 defines makes D4
+    the dependent.
 
     Mentioning a slice label or a command is not an edge. An edge whose far end is not
     being created, because that section already has tracked work, is still an edge and
@@ -10164,6 +10189,12 @@ def propose_section_links(
     for section in order:
         defined[section].sort(key=lambda triple: triple[0].lower())
     matchers = {s: _heading_matcher(s) for s in order}
+    rank = {s: i for i, s in enumerate(order)}
+    subjects: dict[str, re.Pattern[str]] = {}
+    for section in order:
+        subject = _heading_subject(section)
+        if subject:
+            subjects[section] = _name_pattern(subject)
 
     edges: list[dict] = []
     skipped: list[dict] = []
@@ -10172,10 +10203,37 @@ def propose_section_links(
         text = bodies.get(dep, "")
         if not text or dep not in proposed:
             continue
+        # Longest heading wins: a shorter heading matched inside a longer one names the
+        # longer section, not the shorter. "Issue Auth tokens to each caller" (Auth
+        # tokens' own clause) is not a reference to "Auth" or "Tokens" (GRPH-2731).
+        matches: dict[str, list[re.Match]] = {}
+        spans: list[tuple[int, int]] = []
+        for other in order:
+            matcher = matchers[other]
+            if matcher is None:
+                continue
+            found = list(matcher.finditer(text))
+            if found:
+                matches[other] = found
+                spans.extend((m.start(), m.end()) for m in found)
+        heading_hit: dict[str, str] = {}
+        for other, found in matches.items():
+            for m in found:
+                length = m.end() - m.start()
+                if any(s <= m.start() and m.end() <= e and (e - s) > length
+                       for s, e in spans):
+                    continue
+                heading_hit[other] = m.group(0)
+                break
         for target in order:
             if target == dep or (dep, target) in seen:
                 continue
-            hit = _reference(text, target, matchers[target], defined[target])
+            # The bare subject is weaker evidence than the full heading, so it only
+            # links a later section to an earlier one — the direction a PRD is written
+            # in. "text" in Diagram blocks' own scene description is not a dependency
+            # on the later Editing as text (GRPH-2731).
+            subject = subjects.get(target) if rank[target] < rank[dep] else None
+            hit = _reference(text, target, heading_hit.get(target), defined[target], subject)
             if hit is None:
                 continue
             seen.add((dep, target))
@@ -10408,6 +10466,46 @@ def _heading_carries_noun(heading: str, noun: str) -> bool:
         if word == stem:
             return True
     return False
+
+
+#: Words joining a heading's action to its subject: "Editing as text", "Rendering and
+#: failure states". Stripped with the gerund so what remains is the thing the section is
+#: about ("text", "failure states").
+_HEADING_STOPWORDS = frozenset({"a", "an", "and", "as", "at", "by", "for", "from", "in",
+                                "into", "of", "on", "or", "the", "to", "via", "with"})
+
+
+def _heading_subject(title: str) -> str | None:
+    """The noun a gerund heading is built from, or None ("chat" for "Chat editing").
+
+    "Chat editing" is about chat; "Editing as text" is about text. A later body naming
+    that noun ("an approved chat proposal", "the text editor") builds on the section
+    even when it never writes the heading (GRPH-2731). Only a heading carrying a
+    gerund yields one, in two shapes: "<subject> <gerund>" and "<gerund> <joiner>
+    <subject>". A plain noun heading's subject is the heading itself, which
+    `_heading_matcher` already matches; dropping its modifier would make every body
+    that says "specs" or "blocks" a dependency.
+    """
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+    if len(words) < 2:
+        return None
+
+    def gerund(word: str) -> bool:
+        return word.lower().endswith("ing") and len(word) > 4
+
+    if gerund(words[-1]):
+        rest = words[:-1]
+    elif gerund(words[0]) and words[1].lower() in _HEADING_STOPWORDS:
+        rest = words[2:]
+    else:
+        return None
+    kept = [w for w in rest if w.lower() not in _HEADING_STOPWORDS]
+    if not kept or len("".join(kept)) < _MIN_HEADING_CHARS:
+        return None
+    if any(w.lower() in _PRONOUNS or w.lower() in _GENERIC_MODIFIERS for w in kept):
+        return None
+    return " ".join(kept).lower()
 
 
 def propose_introduced_links(
@@ -11006,7 +11104,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     on it at create; a clause-less piece is never offered (GRPH-1946). ``unfiled_pieces`` lists
     any suggested piece whose clauses landed on no created item; it is null when
     ``create`` is false, because nothing was filed and an empty list would read as a
-    clean pass. A section dependency is written onto each filed piece."""
+    clean pass. A section dependency is written onto each filed piece. Consecutive
+    pieces of a split that share a touchpoint are ordered: the later piece depends on
+    the one before it, in piece order, so a drain never builds two pieces editing one
+    file at the same time (GRPH-2730). Each piece's ``depends_on_piece`` names that
+    heading in the dry run, and ``create=True`` writes it as a dependency link; pieces
+    that share no touchpoint keep only the semantic split link."""
     from app.services import design_sets as design_svc
     from app.services import links as links_svc
 
@@ -11061,7 +11164,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if (p["implementable"] or p["section"] in proposed)
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
-    edges, links_skipped = propose_section_links(universe, bodies, proposed)
+    # GRPH-2731. The clauses are part of what a section builds on: P2's Approved specs
+    # names "the text editor, the visual editor and an approved chat proposal" only in
+    # its acceptance, and its builder cannot run that clause without the three editors.
+    link_texts = {s: "\n".join([bodies.get(s, ""), *combined.get(s, [])]) for s in universe}
+    edges, links_skipped = propose_section_links(universe, link_texts, proposed)
     clock = _lap("links", clock)
     # GRPH-2045. A section no clause maps to is filed blocked and sign-off refuses it, so
     # it is never what another section waits on, and never owns a create. Read off the
@@ -11515,6 +11622,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *given]))
             claimed_by_pieces = [
                 list(dict.fromkeys([*c, *given])) for c in claimed_by_pieces]
+        # GRPH-2730. The same ordering the filing writes, shown before anything is
+        # created: the heading of the piece before this one it shares files with, or
+        # None. Always present on a piece — None means no shared-file dependency.
+        for sub in sub_items:
+            sub["depends_on_piece"] = None
+        for later, earlier in _split_file_deps([s["touchpoints"] for s in sub_items]):
+            sub_items[later]["depends_on_piece"] = sub_items[earlier]["heading"]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own

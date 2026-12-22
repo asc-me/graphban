@@ -311,6 +311,26 @@ def view(row) -> dict:
             "wall_seconds": row.wall_seconds, "posted_at": row.posted_at.isoformat()}
 
 
+SCRATCH_ARCHIVE_REASON = "bench run posted its baseline: scratch project retired (GRPH-2656)"
+
+
+def _archive_scratch(db: Session, run) -> None:
+    """Archive a posted run's scratch project so it leaves project lists (GRPH-2656).
+
+    Items and history stay readable; the posted baseline lives on the source project.
+    A run posts once, at the end of its invocation, and this same post has already
+    revoked the scratch keys. `planned` larger than this post's outcomes is the
+    per-task path (GRPH-2250): the baseline row stays partial and the next invocation
+    joins it with its own scratch project. This project is finished either way.
+    """
+    from app.models import Project
+
+    scratch = db.get(Project, run.project_id)
+    if scratch is not None and scratch.archived_at is None:
+        scratch.archived_at = datetime.now(timezone.utc)
+        scratch.archived_reason = SCRATCH_ARCHIVE_REASON
+
+
 def post_result(db: Session, *, project_id: str, body: dict) -> dict:
     """Store one baseline record. Writes `bench_baselines` and nothing else."""
     from app.models import BenchBaseline, BenchRun
@@ -369,6 +389,9 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         for k in db.scalars(select(ApiKey).where(
                 ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all():
             k.revoked = True
+        # A run posts once. Completeness is the baseline row later posts join, not
+        # this post's outcome count (GRPH-2656).
+        _archive_scratch(db, run)
     if planned is not None:
         # A row accumulates: outcomes posted for the same pair, suite and quick flag join the
         # unfinished one, a repeated task replacing its earlier outcome. Rollups are recomputed.

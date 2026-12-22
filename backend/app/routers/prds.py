@@ -47,9 +47,19 @@ def _sse(event: str, data: str) -> str:
     return f"event: {event}\ndata: {data}\n\n"
 
 
+def _visible_prd(db: Session, user: User, prd_id: str):
+    """The PRD this user can see under `prd_id`.
+
+    Readable projects include writers. A stored id two of those projects share
+    stays unresolved (GRPH-2718, GRPH-2674); a display key outside them is still
+    returned so `require_readable` can 403 instead of pretending it is absent.
+    """
+    return prd_svc.get_prd(db, prd_id, project_ids=authz.readable_project_ids(db, user.id))
+
+
 def _require_writable_prd(db: Session, user: User, prd_id: str) -> None:
     """Load-and-guard for PRD mutations: 404 unknown, 404/403 per membership."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_writable(db, user.id, prd.project_id, "prd")
@@ -57,7 +67,7 @@ def _require_writable_prd(db: Session, user: User, prd_id: str) -> None:
 
 def _require_readable_prd(db: Session, user: User, prd_id: str):
     """Load-and-read-guard for PRD reads (tenant isolation, AL-70)."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_readable(db, user.id, prd.project_id, "prd")
@@ -74,7 +84,7 @@ def list_prds(project_id: str | None = None, db: Session = Depends(get_db), user
 
 def _request_link(db: Session, user: User, prd_id: str, request_id: str, add: bool):
     _require_writable_prd(db, user, prd_id)
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     try:
         prd_svc.link_request(db, prd, request_id, add)
     except prd_svc.PrdClosed as e:
@@ -167,7 +177,7 @@ def prd_grill_defer(prd_id: str, body: GrillDeferIn, db: Session = Depends(get_d
     Deferring is the author's decision, not the model's inference, so it gets an explicit
     route — and on a stub instance, which cannot detect a deferral in prose, it is the
     ONLY way to record one. `classify_grill` never downgrades it afterwards."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_writable(db, user.id, prd.project_id, "prd")
@@ -186,7 +196,7 @@ def prd_grill_defer(prd_id: str, body: GrillDeferIn, db: Session = Depends(get_d
 def _load_writable_prd_and_item(db, user, prd_id: str, item_id: str):
     """Both halves of a handoff, guarded once. A foreign item 404s rather than 403s —
     the same existence-hiding the item routes use (AL-76)."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_writable(db, user.id, prd.project_id, "prd")
@@ -253,7 +263,7 @@ def request_rebaseline(prd_id: str, body: RebaselineIn, db: Session = Depends(ge
 
     The existing baseline stays governing until a new one is earned, so work in flight is
     still measured against something real while the spec is being re-interrogated."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_writable(db, user.id, prd.project_id, "prd")
@@ -329,7 +339,7 @@ def prd_close(prd_id: str, payload: CloseIn, db: Session = Depends(get_db),
     409 when intent is left undispositioned: the request is well-formed and permitted, the
     PRD simply is not accountable for yet. Close gates on disposition, never on delivery."""
     _require_writable_prd(db, user, prd_id)
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     try:
@@ -438,7 +448,7 @@ def prd_promote(prd_id: str, payload: PromoteIn, db: Session = Depends(get_db),
     lineage record that says something was dropped when it shipped would corrupt the one
     artifact this feature exists to make trustworthy."""
     _require_writable_prd(db, user, prd_id)
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "no such PRD")
     try:
@@ -481,7 +491,7 @@ def decompose_prd(prd_id: str, create: bool = False, include_prose: bool = False
         spec_pull_svc.refuse_if_remote(db, prd_id)
     except spec_pull_svc.RemoteSpecRefused as e:
         raise Refused(409, str(e), rule_id=spec_pull_svc.REMOTE_SPEC_RULE)
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     if create:  # proposing tasks is a read; creating them is a write
@@ -526,7 +536,7 @@ def dismiss_prd_renumber(prd_id: str, notice_id: int, db: Session = Depends(get_
 
     prd = _require_writable_prd(db, user, prd_id)
     # _require_writable_prd returns None; reload the row it already checked.
-    row_prd = prd_svc.get_prd(db, prd_id)
+    row_prd = _visible_prd(db, user, prd_id)
     if spec_ids.dismiss(db, row_prd.project_id, notice_id) is None:
         raise HTTPException(404, "renumber notice not found")
     return {"dismissed": True}
@@ -611,7 +621,7 @@ def ai(prd_id: str, body: PrdAiIn, db: Session = Depends(get_db), user: User = D
 def grill_stream(prd_id: str, body: GrillIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Interactive grill (AL-67): SSE `delta` events then `done`. Read-only — the
     proposed edits land via grill/apply → save. Light-context (PRD-grounded only)."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_readable(db, user.id, prd.project_id, "prd")
@@ -681,7 +691,7 @@ def grill_apply(prd_id: str, body: GrillApplyIn, db: Session = Depends(get_db), 
     each decision as a candidate memory shard (AL-69). Returns the body + how many
     decisions were captured; the author reviews the shards in Memory Review and
     reviews/saves the body separately. Mutates → writable."""
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     authz.require_writable(db, user.id, prd.project_id, "prd")

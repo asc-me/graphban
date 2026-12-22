@@ -93,7 +93,7 @@ from .until_notices import (
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
     notify_no_progress, stage_timings_path, reservation_waits_path, time_stages,
-    notify_rate_limit,
+    notify_rate_limit, note_stall_exit,
     _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
@@ -513,6 +513,17 @@ def run(
         # later recorder change does not rewrite a summary that already printed.
         if report.reservation_waits is None:
             report.reservation_waits = _reservation_waits.summary()
+        # GRPH-2619. A line or shared drain counts its exits here, where every exit of
+        # run() lands — a stall, a config refusal and a server error never reach _finish.
+        # Two failing runs in a row raise one notice; the next run that moves clears it.
+        # A PRD run (joined or not) keeps notify_outcome, which posts against the PRD.
+        if line is not None or drain is not None:
+            note_stall_exit(
+                report,
+                name=(view.name or view.ref) if drain is not None else (line or "maintenance line"),
+                kind="drain" if drain is not None else "line",
+                scope=drain or line or "",
+                repo=repo, state=state, on_notice=on_notice)
         return report
 
     from . import observe
@@ -693,6 +704,13 @@ def run(
             problems = seats_unrecordable(supervisor, pool)
             if problems:
                 raise ConfigError(seats_refusal(problems))
+            # GRPH-2640. A host that builds must be able to create a branch on origin, or
+            # every new-branch spawn fails and is retried every pass, silently. Asked once,
+            # here; on a refusal this run spawns no builder and still reviews and merges.
+            if limits.max_workers > 0 and push_preflight(
+                    repo, wave, planner, prd=None if line else prd,
+                    on_notice=on_notice) is not None:
+                limits = replace(limits, max_workers=0)
             # GRPH-2426. A run of passes whose children never claimed anything waits
             # before starting again, longer each time, instead of repeating at the
             # service's interval. Any claim resets it.
@@ -3079,7 +3097,11 @@ def _finish(
             outside = [str(r["id"]) for r in beyond]
         except (NotPermitted, ToolFailed, ServerUnreachable):
             review = []
-    if reason == outcome_mod.ADAPTER_DEAD:
+    if getattr(wave, "push_denied", None):
+        # GRPH-2640. `push_preflight` already posted the push notice. Posting the items'
+        # outcome over it would flip the server's last notice every cycle, and the hook with it.
+        pass
+    elif reason == outcome_mod.ADAPTER_DEAD:
         # GRPH-2118. The dead adapter is the notice, on a `--line` drain too: an outcome
         # classified from the items alone read `review-unsigned` for three hours. Only when
         # no lane was left: a run that fell back to a live adapter reports its real outcome.
@@ -3102,6 +3124,75 @@ def _finish(
     if waiting_detail:
         report.detail = waiting_detail
     return report
+
+
+def push_preflight(repo: Path, wave: Wave, planner: Graphban, *, prd: str | None,
+                   on_notice: Callable[[dict], None] | None = None,
+                   ) -> "doctor_mod.PushProbe | None":
+    """GRPH-2640. Ask origin whether this clone may create a branch. None when it may.
+
+    Measured: a drain whose ssh identity was the repository's read-only deploy key logged
+    15 `spawn_failed` lines in a day, one per pass per new-branch item, while items reusing a
+    branch went on and the drain looked alive. On a refusal this logs ONE `push_denied`
+    event naming the cause, marks the wave (`wave.push_denied`) and raises a `stalled`
+    notice. The caller stops spawning builders; review and merge need no push from here.
+
+    No remote is not a refusal: there is nothing to push to and nothing a probe can say.
+    """
+    from . import doctor as doctor_mod
+
+    remote = wt_mod.remote_for(repo)
+    if not remote:
+        return None
+    probe = doctor_mod.probe_push(repo, remote)
+    if probe.ok:
+        return None
+    wave.push_denied = {"cause": probe.cause, "detail": probe.detail, "remedy": probe.remedy}
+    reason = (f"push_denied ({probe.cause}): {probe.detail}; this host spawns no builder "
+              f"until it can push. {probe.remedy}")
+    observe.emit("push_denied", detail=reason)
+    notify_push_denied(planner, prd, reason, on_notice=on_notice)
+    return probe
+
+
+def notify_push_denied(planner: Graphban, prd: str | None, reason: str, *,
+                       on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """The `stalled` notice for a host that cannot push (GRPH-2640).
+
+    Deduped the way `notify_adapter_dead` is: by the server when the run has a PRD, by the
+    service's last recorded notice otherwise. A service restarts `until` every poll and a
+    still-read-only key must not fire the operator's hook every cycle.
+    """
+    open_items = [{"item": "push", "reason": reason}]
+    drain = service_drain(prd)
+    if prd:
+        try:
+            got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                            open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            # The person is still told through the hook and the service record below.
+            observe.emit("drain_notice_failed", detail=str(exc))
+        else:
+            if not got.get("changed"):
+                return None
+    elif drain is not None:
+        from . import service as service_mod
+
+        last = service_mod.last_notice(drain["service"]) or {}
+        if last.get("outcome") == outcome_mod.STALLED and last.get("open") == open_items:
+            return None
+    notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
+              "reason": reason, "sent_at": datetime.now(timezone.utc).isoformat()}
+    if drain is not None:
+        from . import service as service_mod
+
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
 
 
 #: A PRD id no deployment will ever hold, used to ask the server whether it filters at all.

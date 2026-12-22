@@ -1,7 +1,7 @@
 {
   "name": "graphban-web",
   "private": true,
-  "version": "2026.12.58",
+  "version": "2026.12.59",
   "license": "SEE LICENSE IN LICENSE.md",
   "type": "module",
   "packageManager": "pnpm@10.32.1",
@@ -27,6 +27,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.469.0",
+    "mermaid": "13.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.18.7",

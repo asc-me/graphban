@@ -871,3 +871,194 @@ describe("saved views, window and auto-hide (GRPH-1146)", () => {
     expect(await screen.findByText("Thing V-2")).toBeInTheDocument();
   });
 });
+
+describe("record a merge on a done item (GRPH-2582)", () => {
+  const pr = "https://github.com/acme/graphban/pull/9";
+
+  function doneItem(over: Partial<ItemDetail> = {}): ItemDetail {
+    return {
+      ...items[1],
+      id: "AL-D",
+      title: "Signed off, unmerged",
+      status: "done",
+      github_url: pr,
+      evidence: [],
+      done_at: "2026-12-16T12:00:00Z",
+      ...over,
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    served = items;
+    // The sheet mounts the assistant, which scrolls its thread; jsdom has no scrollTo.
+    Element.prototype.scrollTo = Element.prototype.scrollTo ?? (() => {});
+  });
+
+  afterEach(async () => {
+    served = items;
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.item).mockImplementation(async (id: string) => (served.find((i) => i.id === id) ?? items[0]) as ItemDetail);
+    vi.mocked(api.ownerClose).mockImplementation(async (id: string) => ({ ...items[0], id, status: "done" as const }));
+  });
+
+  async function openDone(user: ReturnType<typeof userEvent.setup>) {
+    renderTracker();
+    await user.click(await screen.findByRole("button", { name: /^All\s*\d+$/ }));
+    await user.click(screen.getByText("Signed off, unmerged"));
+    expect(await screen.findByText("No description.")).toBeInTheDocument();
+  }
+
+  it("records the merge, leaves the item done, and unblocks what named it without a reload", async () => {
+    const done = doneItem();
+    const waiting: ItemDetail = {
+      ...items[0],
+      id: "AL-W",
+      title: "Waiting on the merge",
+      status: "blocked",
+      blocker: "AL-D",
+      sort_order: 2,
+    };
+    served = [done, waiting];
+    const user = userEvent.setup();
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.ownerClose).mockImplementation(async (id: string) => {
+      const recorded: ItemDetail = {
+        ...done,
+        evidence: [{
+          kind: "attestation",
+          detail: "owner recorded the merge at abc1234",
+          url: "",
+          adapter: "owner.close",
+          commit: "abc1234",
+          predicates: [{ name: "on_base", passed: true }],
+        } as ItemDetail["evidence"][number]],
+      };
+      served = [recorded, { ...waiting, status: "next", blocker: "" }];
+      return { ...recorded, id };
+    });
+
+    await openDone(user);
+    await user.click(screen.getByRole("button", { name: "Record merge" }));
+    expect(screen.getByRole("heading", { name: "Record the merge" })).toBeInTheDocument();
+    expect(screen.getByText(/This is not a close/)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Merged" })).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Verified" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Duplicate" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Superseded" })).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText("sha that landed on the base"), "abc1234");
+    await user.click(screen.getByRole("button", { name: "Record the merge" }));
+
+    await waitFor(() =>
+      expect(api.ownerClose).toHaveBeenCalledWith("AL-D", { commit: "abc1234", pr_url: pr }),
+    );
+    expect(api.updateItem).not.toHaveBeenCalled();
+    // The item sheet stays open, so the board behind it is aria-hidden. The row still
+    // updated in place: the dependent left blocked, and the done item stayed done.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Status: Next", hidden: true })).toBeInTheDocument(),
+    );
+    expect(screen.getAllByRole("button", { name: "Status: Done", hidden: true }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Status: Blocked", hidden: true })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Record merge" })).not.toBeInTheDocument());
+  });
+
+  async function hiddenWhenDetailSays(evidence: ItemDetail["evidence"]) {
+    const done = doneItem();
+    served = [done];
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.item).mockImplementation(async (id: string) =>
+      id === "AL-D" ? { ...done, evidence } : ((served.find((i) => i.id === id) ?? items[0]) as ItemDetail),
+    );
+    const user = userEvent.setup();
+    await openDone(user);
+    expect(screen.queryByRole("button", { name: "Record merge" })).not.toBeInTheDocument();
+  }
+
+  it("does not offer the action once an owner.close on_base is on the detail", async () => {
+    await hiddenWhenDetailSays([{
+      kind: "attestation",
+      detail: "owner recorded the merge",
+      url: "",
+      adapter: "owner.close",
+      commit: "abc1234abcd",
+      predicates: [{ name: "on_base", passed: true }],
+    } as ItemDetail["evidence"][number]]);
+  });
+
+  it("does not offer the action once a merged-by-gbfleet url carries a commit", async () => {
+    await hiddenWhenDetailSays([{
+      kind: "url",
+      detail: "merged by gbfleet: squash landed as abc1234abcd",
+      url: pr,
+      commit: "abc1234abcd",
+    }]);
+  });
+
+  it("offers the action when the pull request lives only on an evidence url", async () => {
+    const done = doneItem({ github_url: "" });
+    served = [done];
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.item).mockImplementation(async () => ({
+      ...done,
+      evidence: [{
+        kind: "url",
+        detail: "draft PR opened by gbfleet for gb/line-442",
+        url: pr,
+        commit: "",
+      }],
+    }));
+    const user = userEvent.setup();
+    await openDone(user);
+    expect(screen.getByRole("button", { name: "Record merge" })).toBeInTheDocument();
+  });
+
+  it("offers the action when owner.close recorded a walk and not on_base", async () => {
+    const done = doneItem();
+    served = [done];
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.item).mockImplementation(async () => ({
+      ...done,
+      evidence: [{
+        kind: "attestation",
+        detail: "verified by alex: staging walk",
+        url: "",
+        adapter: "owner.close",
+        commit: "abc1234abcd",
+        predicates: [{ name: "walk_verified", passed: true }],
+      } as ItemDetail["evidence"][number]],
+    }));
+    const user = userEvent.setup();
+    await openDone(user);
+    expect(screen.getByRole("button", { name: "Record merge" })).toBeInTheDocument();
+  });
+
+  it("offers the action when a merged-by-gbfleet row has no commit", async () => {
+    const done = doneItem();
+    served = [done];
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.item).mockImplementation(async () => ({
+      ...done,
+      evidence: [{ kind: "url", detail: "merged by gbfleet", url: pr, commit: "" }],
+    }));
+    const user = userEvent.setup();
+    await openDone(user);
+    expect(screen.getByRole("button", { name: "Record merge" })).toBeInTheDocument();
+  });
+
+  it("does not offer the action on a done item with no pull request", async () => {
+    served = [doneItem({ github_url: "", pr: null })];
+    const user = userEvent.setup();
+    await openDone(user);
+    expect(screen.queryByRole("button", { name: "Record merge" })).not.toBeInTheDocument();
+  });
+
+  it("does not offer the action on a resolution, which delivered nothing", async () => {
+    served = [doneItem({
+      resolution: { kind: "duplicate", of: "AL-1", reason: "", by: "alex", at: "" },
+    })];
+    const user = userEvent.setup();
+    await openDone(user);
+    expect(screen.queryByRole("button", { name: "Record merge" })).not.toBeInTheDocument();
+  });
+});

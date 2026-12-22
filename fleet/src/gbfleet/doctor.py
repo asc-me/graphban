@@ -7,9 +7,11 @@ commits `.grok/config.toml` refuses at worktree creation; a rejected api key arr
 mid-wave looking like a partition; an adapter that cannot honour `--debug` says so after
 it has already spawned.
 
-None of those needs a child running to be answerable, except one. `gbfleet doctor
+None of those needs a child running to be answerable, except two. `gbfleet doctor
 --adapter qwen-code --model <m>` runs a single minimal prompt and reads the model
-Qwen Code recorded for it (GRPH-2662). Every other check still spawns nothing.
+Qwen Code recorded for it (GRPH-2662). `gbfleet doctor --adapter grok` makes one
+harmless MCP call (`ping`) and fails with grok's own permission sentence when the
+call is refused (GRPH-2732). Every other check still spawns nothing.
 
 **Three outcomes, not two.** A check that could not run reports `UNKNOWN` with the
 reason, and `UNKNOWN` is neither counted as success nor left out of the summary. Two
@@ -39,6 +41,7 @@ from pathlib import Path
 from . import __version__, headroom, hostos, server_compat
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
+from .adapters.grok import McpProbe, probe_grok_mcp_call
 from .adapters.qwen_code import FREE_SIGN_IN_CAUSE, probe_served_model
 from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
@@ -305,12 +308,37 @@ def check_repository(report: Report, repo: Path) -> Path | None:
 _PUSH_TIMEOUT = 30
 
 
+#: GRPH-2640. The fixed sentence for a push refused because the credential may only read.
+READ_ONLY_DETAIL = ("the remote accepted the key but it is read-only "
+                    "(a deploy key without write access)")
+READ_ONLY_REMEDY = ("allow write access on the deploy key (repository Settings > Deploy keys > "
+                    "Allow write access), or push over https with `gh auth setup-git` and an "
+                    "https remote URL; see docs/fleet-remote.md")
+KEY_REMEDY = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
+
+#: Causes `probe_push` names, in the words `until` logs on `push_denied`.
+PUSH_OK = "ok"
+PUSH_READ_ONLY = "read_only_deploy_key"
+PUSH_NO_CREDENTIAL = "no_credential"
+PUSH_OTHER = "other"
+
+
+def _read_only_answer(low: str) -> bool:
+    """GitHub's answers for a credential that authenticates and may not write."""
+    return ("denied to deploy key" in low or "marked as read only" in low
+            or "read-only deploy key" in low or "deploy key is read-only" in low)
+
+
 def classify_push(returncode: int, text: str) -> tuple[str, str]:
     """(status, detail) for a `git push --dry-run`. Fixed sentences only: git's own text can
     carry a remote URL with a credential in it, so none of it is echoed."""
     if returncode == 0:
         return PASS, "git push --dry-run succeeded"
     low = text.lower()
+    if _read_only_answer(low):
+        # GRPH-2640. Before the generic case: GitHub says "Permission to x denied to deploy
+        # key", which the generic case would read as a key that is not attached at all.
+        return FAIL, READ_ONLY_DETAIL
     if "permission denied" in low or "publickey" in low or "could not read from remote" in low \
             or "authentication failed" in low or "403" in low:
         return FAIL, "the remote rejected the key (permission denied)"
@@ -339,11 +367,62 @@ def check_push(report: Report, root: Path | None) -> None:
         return
     status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
     remedy = ""
-    if status == FAIL and "key" in detail:
-        remedy = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
+    if status == FAIL and detail == READ_ONLY_DETAIL:
+        remedy = READ_ONLY_REMEDY
+    elif status == FAIL and "key" in detail:
+        remedy = KEY_REMEDY
     elif status == FAIL:
         remedy = "git pull --rebase in the clone, then run doctor again"
     report.add(name, status, detail, remedy)
+
+
+@dataclass(frozen=True)
+class PushProbe:
+    """What `probe_push` found. `cause` is one of the PUSH_* names; `detail` and `remedy`
+    are fixed sentences — none of git's own text, which can carry a credential."""
+
+    cause: str
+    detail: str
+    remedy: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.cause == PUSH_OK
+
+
+#: The ref the probe dry-runs. Never created: `--dry-run` sends no objects and no update.
+PROBE_REF = "refs/heads/gbfleet/push-probe"
+
+
+def probe_push(root: Path, remote: str) -> PushProbe:
+    """GRPH-2640. Can this clone create a NEW branch on `remote`?
+
+    A dry-run push of HEAD to a ref that does not exist, which is what every new-branch
+    spawn needs. Pushing the current branch is not the same question: a clone whose branch
+    has no upstream answers "no upstream" without asking the remote anything, and an
+    up-to-date branch answers "Everything up-to-date". GitHub refuses a read-only deploy
+    key at the receive-pack handshake, so a dry run is enough to hear it.
+    """
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        proc = subprocess.run(
+            ["git", "push", "--dry-run", "--no-verify", remote, f"HEAD:{PROBE_REF}"],
+            cwd=root, capture_output=True, text=True, timeout=_PUSH_TIMEOUT, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return PushProbe(PUSH_OTHER,
+                         f"git push --dry-run could not run ({type(exc).__name__})",
+                         "run `gbfleet doctor` in the clone")
+    status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
+    if status == PASS:
+        return PushProbe(PUSH_OK, detail)
+    if detail == READ_ONLY_DETAIL:
+        return PushProbe(PUSH_READ_ONLY, detail, READ_ONLY_REMEDY)
+    if "rejected the key" in detail:
+        return PushProbe(PUSH_NO_CREDENTIAL,
+                         "the remote refused this host's credential (no key or login it accepts)",
+                         KEY_REMEDY + ", or push over https with `gh auth setup-git`")
+    return PushProbe(PUSH_OTHER, detail, "run `git push --dry-run` in the clone to see why")
 
 
 def check_state_and_lock(report: Report, repo: Path | None) -> None:
@@ -412,6 +491,54 @@ def check_adapter(report: Report, name: str) -> None:
     detail = f"{found.binary} — {found.version}"
     compared = getattr(found, "compared", "")  # GRPH-2613: which banner token was compared
     report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
+
+
+def check_grok_headless_mcp(report: Report, *, probe=None) -> None:
+    """One harmless MCP call. FAIL carries grok's permission sentence when refused.
+
+    `probe` replaces the grok process in tests. Production leaves it unset and
+    runs `probe_grok_mcp_call`. A binary `resolve` will not run is UNKNOWN: the
+    adapter line above is already the version refusal, and a second FAIL would
+    say the call was refused when it was never made.
+    """
+    name = "adapter grok headless mcp"
+    if probe is not None:
+        binary, reported, runner = Path("grok"), "", probe
+    else:
+        try:
+            found = resolve("grok")
+        except AdapterError as exc:
+            report.add(
+                name, UNKNOWN, f"not probed: {exc}",
+                "the adapter line above is the version refusal; this check needs a binary it can run",
+            )
+            return
+        binary, reported, runner = found.binary, found.version, probe_grok_mcp_call
+    try:
+        outcome = runner(binary, reported)
+    except Exception as exc:  # noqa: BLE001 — a probe that could not run is not a pass
+        report.add(name, UNKNOWN, f"the probe could not run: {exc}",
+                   "an unreadable probe is not a pass")
+        return
+    if not isinstance(outcome, McpProbe):
+        report.add(name, UNKNOWN, "the probe returned nothing this check can read",
+                   "an unreadable probe is not a pass")
+        return
+    if outcome.permission:
+        report.add(
+            name, FAIL, outcome.permission,
+            "headless grok refuses a tool call unless the launch passes --allow "
+            "for Read, Edit, Grep, Bash and MCPTool(<server>__*); a banner older "
+            "than 1.0.116 is not handed that flag",
+        )
+        return
+    if outcome.called:
+        report.add(name, PASS, "one harmless MCP tool call was not refused")
+        return
+    report.add(
+        name, UNKNOWN, outcome.detail or "the probe did not see a tool call",
+        "a missing call is not a pass",
+    )
 
 
 def check_qwen_model(report: Report, model: str, *, probe=None) -> None:
@@ -827,12 +954,14 @@ def run(
     surface_scan=None,
     model: str = "",
     qwen_probe=None,
+    grok_probe=None,
 ) -> Report:
     """Every check that can be made without spawning anything.
 
-    Except `model` with `adapter="qwen-code"`, which runs one prompt and reads the
-    usage record. Without `model`, nothing is spawned. `qwen_probe` replaces that
-    prompt in tests; production leaves it unset and uses `probe_served_model`.
+    Except two. `model` with `adapter="qwen-code"` runs one prompt and reads the
+    usage record. `adapter="grok"` makes one harmless MCP call.
+    `qwen_probe` and `grok_probe` replace those processes in tests; production
+    leaves them unset.
 
     `out` resolves at CALL time, not as a default. `out=sys.stdout` in the signature
     binds whatever stdout was when this module was imported, so anything that redirects
@@ -865,6 +994,8 @@ def run(
             check_claude_login(report)
         if adapter == "qwen-code" and str(model or "").strip():
             check_qwen_model(report, str(model).strip(), probe=qwen_probe)
+        if adapter == "grok":
+            check_grok_headless_mcp(report, probe=grok_probe)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")
