@@ -13,6 +13,7 @@ unscoped `collision_clusters`, and the per-status `search_items` sweep the sched
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -778,14 +779,18 @@ def test_a_hold_outside_the_merge_set_is_not_landed(monkeypatch):
     set is {P1}, so it is not asked. A hold that was inside the set is dropped on
     the tick that turns the set off.
 
-    Sabotage: keep a hold in `_drop_outside_merge_set`, or accept a hold whose PRD
-    is outside the set. G-2 is asked, or G-1 is asked again after the set is empty.
+    Sabotage: accept a hold whose PRD is outside the set. G-2 is in `holds`
+    before the tick. Or keep a hold in `_drop_outside_merge_set`: G-1 is asked
+    again after the set is empty.
     """
     asked = _merge_lookups(monkeypatch)
     ledger = _Ledger({"G-1": _done("G-1", prd_id=P1), "G-2": _done("G-2", prd_id=P2)})
     merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True)
     merger.scopes = ({P1}, set())
     merger.note_hold([{"id": "G-2"}])
+    # Before the tick. `_drop_outside_merge_set` would remove an accepted hold
+    # on the same tick, and that would hide a `note_hold` that accepted it.
+    assert "G-2" not in merger.watching and "G-2" not in merger.holds
     merger.tick(Wave(), now=lambda: 0.0)
     assert asked == ["G-1"]
     assert "G-2" not in merger.watching and "G-2" not in merger.holds
@@ -956,16 +961,30 @@ def test_a_candidate_outside_the_merge_set_does_not_name_its_dependency(
     assert "G-DEP" not in merger.watching and "G-DEP" not in merger.holds
 
 
+def _origin_main(repo: Path, bare: Path) -> None:
+    """A remote default, so the wave has a base and the dependency check runs.
+
+    A repository with no remote cuts children from HEAD and passes an empty base.
+    `deps.check` returns nothing on an empty base, and the item is delegated.
+    """
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-head", "origin", "main"], check=True)
+
+
 def test_a_shared_drain_whose_prds_opted_out_holds_and_merges_nothing(
         git_repo, tmp_path, scripts, state, monkeypatch):
     """GRPH-2729 clause 6. The watcher enables the merger on every shared drain.
     P1 and P2 both have watcher_merge off, so the merge set is empty. GRPH-1
     depends on done, unmerged G-DEP in P1. The item is held. Nothing is merged.
 
-    Sabotage: accept every hold in `note_hold`. G-DEP is asked.
+    Sabotage: call `note_hold` for a candidate outside the set and accept every
+    hold. G-DEP is asked.
     """
     from gbfleet import propose as propose_mod
 
+    _origin_main(git_repo, tmp_path / "origin.git")
     asked: list[str] = []
 
     def attempt(self, wave, item_id, release=""):
@@ -974,6 +993,10 @@ def test_a_shared_drain_whose_prds_opted_out_holds_and_merges_nothing(
 
     monkeypatch.setattr(Merger, "_attempt", attempt)
     monkeypatch.setattr(Merger, "_release", lambda self: "")
+    # The drain's merger lease is what lets a watched hold be asked. A refused
+    # lease leaves the hold in `watching` and `asked` empty, which would read
+    # as nothing merged.
+    monkeypatch.setattr(Merger, "_hold_merge_lease", lambda self: True)
     monkeypatch.setattr(propose_mod, "opens_prs", lambda caps: True)
     monkeypatch.setattr(
         "gbfleet.deps.propose_mod.view",
