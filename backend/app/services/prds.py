@@ -10114,16 +10114,21 @@ def _name_pattern(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _reference(text: str, target: str, matcher, defined) -> tuple[str, str] | None:
+def _reference(text: str, target: str, heading, defined, subject=None) -> tuple[str, str] | None:
     """`(why, matched)` for the strongest way `text` builds on `target`, else None.
 
-    Naming the heading beats consuming a record or route that target defines. A slice
-    label and a bare command are not ways of building on a section.
+    `heading` is the heading text already matched in `text` (longest-match-wins, resolved
+    by the caller), or None. Naming the heading beats naming the subject its heading is
+    built from ("chat" for "Chat editing"), which beats consuming a record or route that
+    target defines. A slice label and a bare command are not ways of building on a section.
     """
-    if matcher:
-        found = matcher.search(text)
+    if heading:
+        return f'body names the section heading "{target}"', heading
+    if subject is not None:
+        found = subject.search(text)
         if found:
-            return f'body names the section heading "{target}"', found.group(0)
+            return (f'body names "{found.group(0)}", the subject of section "{target}"',
+                    found.group(0))
     for name, kind, pattern in defined:
         found = pattern.search(text)
         if found:
@@ -10138,9 +10143,11 @@ def propose_section_links(
     """`(edges, skipped)` — dependency edges between a PRD's implementable sections.
 
     `order` is those sections in document order. An edge reads **`section` DEPENDS ON
-    `depends_on`**: the section whose body names the other's heading, or consumes a
-    record or route the other defines. "Draining the line" naming "The line" makes the
-    drain the dependent. D4 filing into the import run D3 defines makes D4 the dependent.
+    `depends_on`**: the section whose body names the other's heading, names the subject
+    an earlier gerund heading is built from ("chat" for "Chat editing", GRPH-2731), or
+    consumes a record or route the other defines. "Draining the line" naming "The line"
+    makes the drain the dependent. D4 filing into the import run D3 defines makes D4
+    the dependent.
 
     Mentioning a slice label or a command is not an edge. An edge whose far end is not
     being created, because that section already has tracked work, is still an edge and
@@ -10160,6 +10167,12 @@ def propose_section_links(
     for section in order:
         defined[section].sort(key=lambda triple: triple[0].lower())
     matchers = {s: _heading_matcher(s) for s in order}
+    rank = {s: i for i, s in enumerate(order)}
+    subjects: dict[str, re.Pattern[str]] = {}
+    for section in order:
+        subject = _heading_subject(section)
+        if subject:
+            subjects[section] = _name_pattern(subject)
 
     edges: list[dict] = []
     skipped: list[dict] = []
@@ -10168,10 +10181,37 @@ def propose_section_links(
         text = bodies.get(dep, "")
         if not text or dep not in proposed:
             continue
+        # Longest heading wins: a shorter heading matched inside a longer one names the
+        # longer section, not the shorter. "Issue Auth tokens to each caller" (Auth
+        # tokens' own clause) is not a reference to "Auth" or "Tokens" (GRPH-2731).
+        matches: dict[str, list[re.Match]] = {}
+        spans: list[tuple[int, int]] = []
+        for other in order:
+            matcher = matchers[other]
+            if matcher is None:
+                continue
+            found = list(matcher.finditer(text))
+            if found:
+                matches[other] = found
+                spans.extend((m.start(), m.end()) for m in found)
+        heading_hit: dict[str, str] = {}
+        for other, found in matches.items():
+            for m in found:
+                length = m.end() - m.start()
+                if any(s <= m.start() and m.end() <= e and (e - s) > length
+                       for s, e in spans):
+                    continue
+                heading_hit[other] = m.group(0)
+                break
         for target in order:
             if target == dep or (dep, target) in seen:
                 continue
-            hit = _reference(text, target, matchers[target], defined[target])
+            # The bare subject is weaker evidence than the full heading, so it only
+            # links a later section to an earlier one — the direction a PRD is written
+            # in. "text" in Diagram blocks' own scene description is not a dependency
+            # on the later Editing as text (GRPH-2731).
+            subject = subjects.get(target) if rank[target] < rank[dep] else None
+            hit = _reference(text, target, heading_hit.get(target), defined[target], subject)
             if hit is None:
                 continue
             seen.add((dep, target))
@@ -10404,6 +10444,46 @@ def _heading_carries_noun(heading: str, noun: str) -> bool:
         if word == stem:
             return True
     return False
+
+
+#: Words joining a heading's action to its subject: "Editing as text", "Rendering and
+#: failure states". Stripped with the gerund so what remains is the thing the section is
+#: about ("text", "failure states").
+_HEADING_STOPWORDS = frozenset({"a", "an", "and", "as", "at", "by", "for", "from", "in",
+                                "into", "of", "on", "or", "the", "to", "via", "with"})
+
+
+def _heading_subject(title: str) -> str | None:
+    """The noun a gerund heading is built from, or None ("chat" for "Chat editing").
+
+    "Chat editing" is about chat; "Editing as text" is about text. A later body naming
+    that noun ("an approved chat proposal", "the text editor") builds on the section
+    even when it never writes the heading (GRPH-2731). Only a heading carrying a
+    gerund yields one, in two shapes: "<subject> <gerund>" and "<gerund> <joiner>
+    <subject>". A plain noun heading's subject is the heading itself, which
+    `_heading_matcher` already matches; dropping its modifier would make every body
+    that says "specs" or "blocks" a dependency.
+    """
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+    if len(words) < 2:
+        return None
+
+    def gerund(word: str) -> bool:
+        return word.lower().endswith("ing") and len(word) > 4
+
+    if gerund(words[-1]):
+        rest = words[:-1]
+    elif gerund(words[0]) and words[1].lower() in _HEADING_STOPWORDS:
+        rest = words[2:]
+    else:
+        return None
+    kept = [w for w in rest if w.lower() not in _HEADING_STOPWORDS]
+    if not kept or len("".join(kept)) < _MIN_HEADING_CHARS:
+        return None
+    if any(w.lower() in _PRONOUNS or w.lower() in _GENERIC_MODIFIERS for w in kept):
+        return None
+    return " ".join(kept).lower()
 
 
 def propose_introduced_links(
@@ -11057,7 +11137,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if (p["implementable"] or p["section"] in proposed)
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
-    edges, links_skipped = propose_section_links(universe, bodies, proposed)
+    # GRPH-2731. The clauses are part of what a section builds on: P2's Approved specs
+    # names "the text editor, the visual editor and an approved chat proposal" only in
+    # its acceptance, and its builder cannot run that clause without the three editors.
+    link_texts = {s: "\n".join([bodies.get(s, ""), *combined.get(s, [])]) for s in universe}
+    edges, links_skipped = propose_section_links(universe, link_texts, proposed)
     clock = _lap("links", clock)
     # GRPH-2045. A section no clause maps to is filed blocked and sign-off refuses it, so
     # it is never what another section waits on, and never owns a create. Read off the
