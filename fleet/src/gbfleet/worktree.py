@@ -2434,6 +2434,36 @@ def _is_late_divert(name: str, prefix: str) -> bool:
     return _LATE_SHA.fullmatch(name[len(prefix) + 1:]) is not None
 
 
+# The tail `divert_branch` appends: `--<item>--late` or `--<item>--late-<sha>`.
+# The label is what `late_branch_prefix` keeps (alnum, single hyphens). The sha
+# is the eight-or-more hex `_LATE_SHA` accepts. `--` is `ITEM_BRANCH_SEP`, so a
+# wave branch (`gb/w-4`, `gb/<wave>-<host>-<slot>`) does not match.
+_LATE_DIVERT_TAIL = re.compile(
+    r"--[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*--late(?:-[0-9a-f]{8,40})?$"
+)
+
+
+def resume_slot(branch: str) -> str:
+    """The worktree slot of a branch being resumed.
+
+    The last `-` segment of the branch the divert was cut from. A
+    `<recorded>--<item>--late[-sha]` name ends in `late` or a sha, so every
+    divert in one wave shared `<wave>-late-bounce` and the second item was
+    ResumeBlocked (GRPH-2735). A name that is not a divert keeps its own last
+    segment, which is what `gb/w-4` and `gb/w-5` already resolved to. A divert
+    of a divert is stripped until the name is the branch it was cut from.
+    """
+    name = (branch or "").strip()
+    for _ in range(8):
+        stripped = _LATE_DIVERT_TAIL.sub("", name)
+        if not stripped or stripped == name:
+            break
+        name = stripped
+    if not name:
+        return ""
+    return name.rsplit("-", 1)[-1]
+
+
 def _ref_tip(repo: Path, name: str) -> str:
     """The commit `name` points at, locally or on the already-fetched remote."""
     tip = _commit_sha(repo, name)

@@ -1773,7 +1773,10 @@ def _start(
                 raise ResumeBlocked(seat.item or "", bounced,
                                     "" if holder is None else str(holder))
             if bounced:
-                slot = bounced.rsplit("-", 1)[-1] or slot
+                # The slot is the branch the divert was cut from. The divert's
+                # own last segment is `late` (or a sha) for every item, so two
+                # resumes in one wave shared `<wave>-late-bounce` (GRPH-2735).
+                slot = wt_mod.resume_slot(bounced) or slot
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
                 if holder is not None and _reclaim_idle_worktree(
@@ -1839,7 +1842,7 @@ def _start(
                     if orphan.branch in taken:
                         orphan = None
                 if orphan is not None:
-                    slot = orphan.branch.rsplit("-", 1)[-1] or slot
+                    slot = wt_mod.resume_slot(orphan.branch) or slot
                     agent_slot = f"{wave_name}-{slot}"
                     target = workspace / f"{wave_name}-{slot}-resume"
                     # GRPH-2048. An earlier resume's checkout at this path, or

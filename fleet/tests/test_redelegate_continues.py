@@ -317,3 +317,86 @@ def test_up_names_both_tips_when_the_divert_does_not_descend(
     assert named[0]["recorded_tip"] == attested
     assert named[0]["branch"] == "gb/w-4"
     assert _git(git_repo, "merge-base", "--is-ancestor", attested, "gb/w-4") == ""
+
+
+def test_resume_slot_is_the_branch_the_divert_was_cut_from():
+    """A `--late` name's last segment is `late` for every item. The slot is not."""
+    assert wt.resume_slot("gb/w-4") == "4"
+    assert wt.resume_slot("gb/w-5") == "5"
+    assert wt.resume_slot("gb/w-4--GRPH-1--late") == "4"
+    assert wt.resume_slot("gb/w-5--GRPH-2--late") == "5"
+    assert wt.resume_slot("gb/w-4--GRPH-2632--late-2b6cda0f") == "4"
+    assert wt.resume_slot("gb/line-81b7ab9d21fb6412-51--GRPH-2735--late") == "51"
+    # The ledger already records the divert, and a newer divert was cut from it.
+    assert wt.resume_slot("gb/w-4--GRPH-1--late--GRPH-1--late") == "4"
+    assert wt.resume_slot("gb/w-4--late--late") == "4"
+    # A backport is not a divert. Its slot stays the last segment.
+    assert wt.resume_slot("backport/GRPH-1") == "1"
+    assert wt.resume_slot("") == ""
+
+
+def _descending_divert(repo: Path, branch: str, item: str) -> str:
+    """A commit on `branch`, then a `--late` divert that still holds the salvage.
+
+    `branch` is moved back to the attested commit. The divert descends from it.
+    """
+    _git(repo, "checkout", "-q", "-b", branch, "main")
+    (repo / f"{item}.txt").write_text("the build\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", f"{item}: the build")
+    attested = _git(repo, "rev-parse", "HEAD")
+    (repo / f"{item}-later.txt").write_text("the salvage\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", f"WIP: salvaged by gbfleet items={item}")
+    late = wt.divert_branch(repo, branch, item)
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "branch", "-f", branch, attested)
+    return late
+
+
+def test_up_resumes_two_late_diverts_in_one_wave(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Two items, one wave. Each `--late` divert used to take the slot `late`.
+
+    Sabotage: in `_start`, set `slot = bounced.rsplit("-", 1)[-1]`. GRPH-2 is
+    ResumeBlocked: `wave-late-bounce` already exists, so it is not resumed.
+    """
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Limits, WaveBase, up
+    from test_supervisor import KEY, _factory, _server
+
+    late_1 = _descending_divert(git_repo, "gb/w-4", "GRPH-1")
+    late_2 = _descending_divert(git_repo, "gb/w-5", "GRPH-2")
+    assert late_1 == "gb/w-4--GRPH-1--late"
+    assert late_2 == "gb/w-5--GRPH-2--late"
+    rows = {
+        "GRPH-1": {"status": "next", "claimed_by": "", "branch": "gb/w-4",
+                   "bounce_reason": "", "id": "GRPH-1"},
+        "GRPH-2": {"status": "next", "claimed_by": "", "branch": "gb/w-5",
+                   "bounce_reason": "", "id": "GRPH-2"},
+    }
+    workspace = tmp_path / "ws"
+    seats = [
+        Seat(code=f"WORKER-7F3K-{i}", server_url="http://gb.invalid", api_key=KEY,
+             item=item)
+        for i, item in enumerate(("GRPH-1", "GRPH-2"))
+    ]
+    wave = up(
+        git_repo, seats, _factory(scripts, "works_then_exits"),
+        _server(workspace), limits=Limits(max_workers=2),
+        state=state, workspace=workspace,
+        items=rows,
+        wave_base=WaveBase(ref="main", source="flag", note="test base"),
+    )
+    assert wave.resume_blocked == [], wave.resume_blocked
+    assert wave.resume_misses == [], wave.resume_misses
+    assert set(wave.resumed) == {late_1, late_2}
+    assert {c.branch for c in wave.spawned} == {late_1, late_2}
+    assert {c.worktree.name for c in wave.spawned} == {
+        "wave-4-bounce", "wave-5-bounce",
+    }
+    assert rows["GRPH-1"]["branch"] == late_1
+    assert rows["GRPH-2"]["branch"] == late_2
+    assert _git(git_repo, "show", f"{late_1}:GRPH-1-later.txt") == "the salvage"
+    assert _git(git_repo, "show", f"{late_2}:GRPH-2-later.txt") == "the salvage"
