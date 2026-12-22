@@ -485,6 +485,12 @@ def build_parser() -> argparse.ArgumentParser:
              "hours, read from the server's attempt records. Required with --on; there is no "
              "default. At the cap the watcher starts nothing, posts a notice, and lets running "
              "children finish (GRPH-P115 D2)")
+    until.add_argument(
+        "--strict-spend", action="store_true",
+        help="with --on: a child that finishes with no token report blocks new starts until a "
+             "person runs `gbfleet service clear-spend`. Without it (the default) that spend "
+             "is unknown, counted as 0 toward the cap, and warned about once per attempt while "
+             "work continues (GRPH-2713)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1141,7 +1147,8 @@ def _watch(args, api_key: str) -> int:
             outcome="cap", watcher=tag, condition=condition, text=text,
             **({"project_id": args.project} if args.project else {})),
         notice=lambda text: (print(f"watcher: {text}"), hook and hook(
-            {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0])
+            {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0],
+        strict=args.strict_spend)
     def paused() -> bool:
         return tag in gate_client.get_paused_watchers()
 
@@ -1328,6 +1335,10 @@ def _until(args) -> int:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
 
+    if args.strict_spend and not args.on:
+        print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
+              "spend hold, and a plain drain has none", file=sys.stderr)
+        return 2
     if args.on:
         problem = service_mod.watcher_refusal(args.on, args.cap, args.adapter)
         if problem:
