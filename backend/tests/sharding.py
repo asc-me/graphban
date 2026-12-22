@@ -58,6 +58,11 @@ weights:
   weight, two past the budget of 25.
 - `tests/test_drains_merger_gh.py`: 3.393/3.451/3.498s (median 3.451), the 34 at 1.76x, so
   3.451/1.76 = 1.96. Adding the file put the unweighted count at 26, one past the budget.
+- `tests/test_decompose_view_existence.py`: 0.957/0.858/0.804s (median 0.858). Three
+  serial Postgres passes beside 34 reference files in the 1.2s–3.0s band (committed
+  sum 63.06). The references ran at 1.007x, 0.975x and 0.944x, so each pass divided
+  by that pass's ratio is 0.95/0.88/0.85, median 0.88. Adding the file had put the
+  unweighted count at 26, one past the budget of 25.
 
 On 2026-12-17 the 26 files that still had no weight were put on that same scale,
 not appended raw. One serial Postgres session held those 26 plus 34 reference
