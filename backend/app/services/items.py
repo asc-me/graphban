@@ -414,6 +414,16 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     and identity are per-project — so quietly dropping it would hide a caller's mistake
     instead of correcting it.
 
+    **The owner is the project of the row the key names, not of an arbitrary row holding
+    the stored id** (GRPH-2723). Stored ids are unique per project, not per box (GRPH-2537):
+    core's seeded `PRD-2` and a project's own console-allocated `PRD-2` are two rows, and an
+    unordered `select project_id where id == resolved` over them refused the caller's own
+    key whenever it happened to land on the other project's copy. `keys.find` returns the
+    row the grammar matched, so the check reads that row's owner. Only a legacy key whose
+    mapped id is shared or gone has no such row; there the caller's own project is asked
+    first, which is not a guess (the `get_prd` rule, GRPH-2674), and an id held only
+    elsewhere is still a cross-project reference.
+
     `resolve_prd` itself stays global on purpose. It also resolves the entity a call
     *addresses*, and `prd_coverage("GRPH-P22")` legitimately crosses projects because the
     caller may not hold that project as their key's default.
@@ -424,7 +434,15 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     if resolved is None:
         return prd_id
     if project_id:
-        owner = db.scalar(select(Prd.project_id).where(Prd.id == resolved))
+        row = keys.find(db, prd_id, "prd")
+        if row is not None:
+            owner = row.project_id
+        else:
+            owner = db.scalar(
+                select(Prd.project_id).where(
+                    Prd.id == resolved, Prd.project_id == project_id))
+            if owner is None:
+                owner = db.scalar(select(Prd.project_id).where(Prd.id == resolved))
         if owner and owner != project_id:
             raise ValueError(
                 f"{prd_id} belongs to project {owner!r}, not {project_id!r} — an item "
