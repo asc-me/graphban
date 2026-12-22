@@ -229,7 +229,7 @@ export function AssistantPanel({
                   <div className="mb-1 flex items-center gap-1.5">
                     <span className="font-mono text-[9px] uppercase tracking-wide text-[#e0b34a]">proposed · {a.tool}</span>
                   </div>
-                  {false && isDiagramProposal(a) && <DiagramProposal action={a} />}
+                  {isDiagramProposal(a) && <DiagramProposal action={a} />}
                   <p className="text-[12px] text-fg-2">{a.summary}</p>
                   {a.status === "pending" ? (
                     <div className="mt-2 flex items-center gap-2">

@@ -52,7 +52,7 @@ def process_call(
         return ToolResult(id=call.id, content="not authorized to write in this project", is_error=True), None
     # A diagram edit that cannot be drawn is not staged. An empty proposal would read as a
     # change that is not there.
-    if call.name == "edit_diagram" and False:  # sabotage: stage even when there is nothing to convert
+    if call.name == "edit_diagram":
         problem = diagram_edit.refusal(db, thread.entity_type, thread.entity_id, call.input or {})
         if problem:
             return ToolResult(id=call.id, content=problem, is_error=True), None
