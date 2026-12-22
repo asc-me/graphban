@@ -143,8 +143,28 @@ def _ci_wait(item: OpenItem, review_waits: list[str]) -> str:
     return ""
 
 
+def touchpoints_name_no_file(paths: list[str]) -> str:
+    """The sentence when a touchpoint's top-level directory is in this repo and the path
+    itself is not (GRPH-2701). The paths are in the sentence: a notice that only said a
+    path was missing would send a planner looking for which one."""
+    return f"touchpoints name no file in this repo ({', '.join(str(p) for p in paths)})"
+
+
+def _missing_touchpoint_ids(rows: list[dict] | None) -> set[str]:
+    return {str(r.get("item")) for r in rows or []
+            if isinstance(r, dict) and r.get("item") and r.get("paths")}
+
+
+def _no_file_reason(item_id: str, rows: list[dict] | None) -> str:
+    for row in rows or []:
+        if isinstance(row, dict) and str(row.get("item") or "") == item_id and row.get("paths"):
+            return touchpoints_name_no_file(list(row["paths"]))
+    return ""
+
+
 def _reason_for(item: OpenItem, held: list[dict], dependency_holds: list[dict],
-                review_waits: list[str], refused: list[dict]) -> str:
+                review_waits: list[str], refused: list[dict], *,
+                touchpoints_missing: list[dict] | None = None) -> str:
     for row in refused:
         if row.get("item") == item.id:
             return f"delegate refused: {row.get('reason') or 'refused'}"
@@ -167,6 +187,13 @@ def _reason_for(item: OpenItem, held: list[dict], dependency_holds: list[dict],
             return line.split(":", 1)[1].strip()
     if item.status == "review":
         return "in review, no live reviewer"
+    # GRPH-2701. A path under a directory this repo has, that names no file, is why this
+    # item is not moving. Said before the status fallback: "not ready: status backlog"
+    # and "ready, not claimed this cycle" both read as ordinary, and that is how the
+    # wrong path sat for hours.
+    named = _no_file_reason(item.id, touchpoints_missing)
+    if named:
+        return named
     blocker = _short_blocker(item.blocker)
     if blocker:
         return f"not ready: {item.status}: {blocker}"
@@ -182,7 +209,8 @@ def _reason_for(item: OpenItem, held: list[dict], dependency_holds: list[dict],
 def unfinished(items: list[OpenItem], *, held: list[dict] | None = None,
                dependency_holds: list[dict] | None = None,
                review_waits: list[str] | None = None,
-               delegate_refused: list[dict] | None = None) -> dict[str, str]:
+               delegate_refused: list[dict] | None = None,
+               touchpoints_missing: list[dict] | None = None) -> dict[str, str]:
     """Every build item of the PRD that is neither done nor parked, and why (GRPH-1962).
 
     Empty means `until --prd` may exit `idle`: each item is done or waits on a person.
@@ -193,7 +221,7 @@ def unfinished(items: list[OpenItem], *, held: list[dict] | None = None,
     # server then hands it a reviewer.
     return {
         i.id: _reason_for(i, held or [], dependency_holds or [], review_waits or [],
-                          delegate_refused or [])
+                          delegate_refused or [], touchpoints_missing=touchpoints_missing)
         for i in _build_open(items)
         if not i.parked and not _ci_wait(i, review_waits or [])}
 
@@ -202,7 +230,8 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
              held: list[dict] | None = None,
              dependency_holds: list[dict] | None = None,
              review_waits: list[str] | None = None,
-             delegate_refused: list[dict] | None = None) -> Outcome:
+             delegate_refused: list[dict] | None = None,
+             touchpoints_missing: list[dict] | None = None) -> Outcome:
     """Classify one cycle. `items` is every item of the PRD, done ones included."""
     open_items = _build_open(items)
     if reason in _DRAINED_REASONS or not open_items:
@@ -217,12 +246,16 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
     if on_ci and all(i.id in on_ci for i in open_items):
         return Outcome(WORKING, on_ci)
     if reason in _STALLED_REASONS or reason in _IDLE_REASONS:
-        if any(i.ready for i in open_items) and reason in _IDLE_REASONS \
-                and not delegate_refused:
+        # A ready item whose touchpoints name no file here is not work this cycle can
+        # claim. Counting it as working is the idle that never says why (GRPH-2701).
+        named = _missing_touchpoint_ids(touchpoints_missing)
+        if any(i.ready and i.id not in named for i in open_items) \
+                and reason in _IDLE_REASONS and not delegate_refused:
             return Outcome(WORKING)
         return Outcome(STALLED, {
             i.id: _reason_for(i, held or [], dependency_holds or [],
-                              review_waits or [], delegate_refused or [])
+                              review_waits or [], delegate_refused or [],
+                              touchpoints_missing=touchpoints_missing)
             for i in open_items})
     return Outcome(WORKING)
 
@@ -230,7 +263,8 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
 def scope_state(items: list[OpenItem], *, seated: bool = False, closed: bool = False,
                 dependency_holds: list[dict] | None = None,
                 review_waits: list[str] | None = None,
-                delegate_refused: list[dict] | None = None) -> Outcome:
+                delegate_refused: list[dict] | None = None,
+                touchpoints_missing: list[dict] | None = None) -> Outcome:
     """One scope of a multi-scope drain, read while the drain keeps running (GRPH-2399).
 
     `classify` reads a whole run's exit; a drain does not exit when one scope runs dry, so
@@ -245,13 +279,15 @@ def scope_state(items: list[OpenItem], *, seated: bool = False, closed: bool = F
         return Outcome(DRAINED)
     refused = {str(r.get("item")) for r in delegate_refused or []}
     held = {str(r.get("item")) for r in dependency_holds or []}
+    named = _missing_touchpoint_ids(touchpoints_missing)
     if seated or any(i.live or i.status == "review"
-                     or (i.ready and i.id not in refused and i.id not in held)
+                     or (i.ready and i.id not in refused and i.id not in held
+                         and i.id not in named)
                      for i in open_items):
         return Outcome(WORKING)
     return Outcome(STALLED, {
         i.id: _reason_for(i, [], dependency_holds or [], review_waits or [],
-                          delegate_refused or [])
+                          delegate_refused or [], touchpoints_missing=touchpoints_missing)
         for i in open_items})
 
 

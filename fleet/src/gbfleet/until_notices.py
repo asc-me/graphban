@@ -199,6 +199,11 @@ class Report:
             # `idle` for hours with the refusal only in the observe log.
             "refused": [dict(row) for row in (
                 self.wave.delegate_refused if self.wave else [])],
+            # GRPH-2701. Always present. Empty means this pass found no touchpoint that
+            # names a directory of this repo and no file in it. A missing key reads as
+            # "another repo", which is how a wrong path sat for hours with no notice.
+            "touchpoints_missing": [dict(row) for row in (
+                self.wave.touchpoints_missing if self.wave else [])],
             "headroom_bytes": self.wave.headroom_at_start if self.wave else None,
             # PRD-41 D21 / criterion 24: every stage of every resolution. Always present;
             # empty means this run resolved nothing, not that the record was not kept.
@@ -322,7 +327,8 @@ def _prd_stuck(planner: Graphban, prd: str, wave: Wave, waits: list[str],
     stuck = outcome_mod.unfinished(
         items, dependency_holds=holds,
         review_waits=list(wave.review_waits) + list(waits),
-        delegate_refused=list(wave.delegate_refused))
+        delegate_refused=list(wave.delegate_refused),
+        touchpoints_missing=list(wave.touchpoints_missing))
     return stuck, items, holds
 
 
@@ -347,7 +353,9 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
         found = outcome_mod.classify(
             reason, items, spawned=len(wave.spawned),
             dependency_holds=holds,
-            review_waits=list(wave.review_waits), delegate_refused=list(wave.delegate_refused))
+            review_waits=list(wave.review_waits),
+            delegate_refused=list(wave.delegate_refused),
+            touchpoints_missing=list(wave.touchpoints_missing))
         open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
         got = planner.post_drain_notice(prd=prd, outcome=found.state, open_items=open_items)
     except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
