@@ -598,6 +598,14 @@ VENDOR_QUOTA = "vendor_quota"
 VENDOR_AUTH = "vendor_auth"
 #: GRPH-2629. The vendor API refused the model. Not plumbing, and not a quota clock.
 VENDOR_REFUSED = "vendor_refused"
+#: GRPH-2716. A tool the child needed was blocked because a headless run cannot ask for
+#: approval. Measured on grok 2.0.21: the child exits 0 with an error result record whose
+#: `result` is its own opening prose ("I'll register on the bound seat, ..."), while stderr
+#: says `permission required: graphban__register_agent was not run, as a headless run cannot
+#: ask for approval`. The prose is not the failure — this line is. Matched as the stable
+#: phrase, never the bare word "permission": a crash that mentions permissions stays a crash.
+_VENDOR_PERMISSION_MARKS = ("headless run cannot ask for approval",)
+VENDOR_PERMISSION = "vendor_permission"
 
 
 def _vendor_said(record: dict) -> str:
@@ -641,12 +649,14 @@ def readable_stdout(stdout: str) -> str:
 def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
 
-    `reason` is `vendor_quota`, `vendor_auth`, `vendor_refused` or `never_registered`;
-    `line` is the vendor's own line that decided it, or "". Quota outranks auth: an
-    exhausted plan is the clock an operator waits on, and a login prompt printed beside
-    it is not the cause. A vendor API error (`[API Error:`) outranks a plain
+    `reason` is `vendor_quota`, `vendor_auth`, `vendor_refused`, `vendor_permission` or
+    `never_registered`; `line` is the vendor's own line that decided it, or "". Quota
+    outranks auth: an exhausted plan is the clock an operator waits on, and a login prompt
+    printed beside it is not the cause. A vendor API error (`[API Error:`) outranks a plain
     never-registered exit (GRPH-2629): qwen-code prints it on stdout and a yolo warning
-    on stderr, and the warning is not the cause.
+    on stderr, and the warning is not the cause. A headless permission refusal
+    (GRPH-2716) is read from either stream: grok prints it on stderr while its stdout
+    record carries only prose, and quoting that prose as the death reason is the bug.
     """
     raw = stdout or ""
     stdout = readable_stdout(raw)
@@ -655,6 +665,10 @@ def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
             for line in stream.splitlines():
                 if any(mark in line for mark in marks):
                     return reason, line.strip()
+    for stream in (stdout or "", stderr or ""):
+        for line in stream.splitlines():
+            if any(mark in line for mark in _VENDOR_PERMISSION_MARKS):
+                return VENDOR_PERMISSION, line.strip()
     from .adapters import vendor_api_error  # lazy: adapters import this module
 
     said = vendor_api_error(raw)
@@ -911,7 +925,9 @@ def await_registration(
             out, err = child.stdout_text(), child.tail(_STDERR, 200)
             why, line = unregistered_exit_reason(out, err)
             refusal = line if why == VENDOR_REFUSED else ""
-            said = refusal or last_output_line(out, err)
+            # A matched vendor line (quota/auth/permission) is the cause; quote it ahead of
+            # whatever the last output line happens to be (GRPH-2716).
+            said = refusal or line or last_output_line(out, err)
             message = _ahead_of_stderr(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "
