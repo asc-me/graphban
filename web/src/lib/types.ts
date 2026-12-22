@@ -1179,6 +1179,12 @@ export interface ProposedAction {
   tool: string;
   summary: string;
   status: "pending" | "applied" | "rejected" | "reverted";
+  /** Diagram proposal (GRPH-2710). Empty before means the body had no diagram. */
+  before?: string;
+  after?: string;
+  before_lang?: string;
+  after_lang?: string;
+  diff?: string;
 }
 
 export interface AssistantMessage {
