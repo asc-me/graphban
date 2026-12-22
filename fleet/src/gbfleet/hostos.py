@@ -659,6 +659,20 @@ def _wmic_value(text: str, key: str) -> str:
     return ""
 
 
+def who_holds_file_check(path: Path) -> str:
+    """The check a person runs when a lock file's pid is dead and the flock is not.
+
+    `gbfleet mcp` names this in the refusal (GRPH-2728). The pid in the file is
+    not the process that has the byte locked — a sweep, or anything else that
+    took the flock without writing its own record — and the reader has to be
+    told how to ask the kernel who does. POSIX has `lsof`. Windows does not;
+    naming `lsof` there would send them to a command the host does not have.
+    """
+    if WINDOWS:
+        return f"which process has {path} open"
+    return f"lsof {path}"
+
+
 def pid_has_path_open(pid: int, path: Path) -> bool | None:
     """Whether `pid` has `path` open. None means the question could not be asked.
 
