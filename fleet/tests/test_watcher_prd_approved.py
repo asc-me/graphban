@@ -1,4 +1,5 @@
-"""`gbfleet until --on prd-approved` (GRPH-P115 D1): one drain per approved, opted-in PRD."""
+"""`gbfleet until --on prd-approved`: every approved, opted-in PRD on ONE drain record the
+watcher owns, drained by one `until --drain` child (GRPH-2729, was one drain per PRD)."""
 from __future__ import annotations
 
 import os
@@ -9,6 +10,10 @@ import subprocess
 import sys
 
 from gbfleet import watcher
+from gbfleet.client import ProtocolError, ToolFailed
+
+#: The record a prd-approved watcher owns: deterministic per event, found again after a restart.
+REC = watcher.drain_record_name(watcher.PRD_APPROVED)
 
 
 class FakeView:
@@ -23,46 +28,236 @@ def _prd(pid="GRPH-P1", status="approved", opt=True, tasks=3) -> dict:
     return {"id": pid, "status": status, "watcher_opt_in": opt, "task_count": tasks}
 
 
-def _run(view, tmp_path, started, logs):
-    def start(prd):
-        started.append(prd)
-        (tmp_path / f"{prd}.pid").write_text(str(os.getpid()))  # a live pid
-    return watcher.cycle(view, directory=tmp_path, start=start, log=logs.append)
+class FakeRecord:
+    """The watcher's one drain record, in memory, with the server's refusals on demand."""
+
+    def __init__(self, *prds: str, name: str = REC) -> None:
+        self.name = name
+        self._prds = list(prds)
+        self.unreadable = False
+        self.refuse_add = ""
+        self.refuse_remove = ""
+        self.added: list[str] = []
+        self.removed: list[str] = []
+
+    def prds(self) -> list[str] | None:
+        return None if self.unreadable else list(self._prds)
+
+    def add(self, prd: str) -> None:
+        if self.refuse_add:
+            raise ToolFailed("add_to_drain", "validation", self.refuse_add)
+        self.added.append(prd)
+        if prd not in self._prds:
+            self._prds.append(prd)
+
+    def remove(self, prd: str) -> None:
+        if self.refuse_remove:
+            raise ToolFailed("remove_from_drain", "validation", self.refuse_remove)
+        self.removed.append(prd)
+        self._prds = [p for p in self._prds if p != prd]
 
 
-def test_one_cycle_starts_one_drain_and_a_second_starts_none(tmp_path):
+def _run(view, tmp_path, started, logs, record=None, **kw):
+    record = record if record is not None else FakeRecord()
+
+    def start(rec, merge_prds=()):
+        started.append(rec)
+        (tmp_path / f"{rec}.pid").write_text(str(os.getpid()))  # a live pid
+    return watcher.cycle(view, directory=tmp_path, start=start, record=record,
+                         log=logs.append, **kw)
+
+
+# ---- the acceptance: two approved PRDs drained together (GRPH-2729) ----------------------------
+
+def test_two_approved_prds_share_one_record_and_one_drain(tmp_path):
+    """Sabotage: go back to one `until --prd` per PRD — B waits on 'one until per clone'
+    while A drains, and this test goes red."""
     started, logs = [], []
-    view = FakeView(_prd())
-    assert _run(view, tmp_path, started, logs) == ["GRPH-P1"]
-    assert _run(view, tmp_path, started, logs) == []
-    assert started == ["GRPH-P1"]
-    assert any("already running" in line for line in logs)
+    record = FakeRecord()
+    view = FakeView(_prd("A"), _prd("B"))
+    assert _run(view, tmp_path, started, logs, record) == ["A", "B"]
+    assert record.prds() == ["A", "B"]
+    assert started == [REC]  # ONE child for both, under the record's name
+    assert any(f"started drain {REC} for A, B" in line for line in logs)
+    assert not any("one until per clone" in line for line in logs)
+
+
+def test_a_second_cycle_starts_nothing_while_the_shared_drain_runs(tmp_path):
+    started, logs = [], []
+    record = FakeRecord()
+    view = FakeView(_prd("A"), _prd("B"))
+    assert _run(view, tmp_path, started, logs, record) == ["A", "B"]
+    assert _run(view, tmp_path, started, logs, record) == []
+    assert started == [REC]
+    assert any("already running" in line and "re-reads its record" in line for line in logs)
+
+
+def test_a_prd_approved_later_joins_the_running_drains_record_without_a_second_child(tmp_path):
+    """The running child re-reads the record each cycle: the watcher only writes it."""
+    started, logs = [], []
+    record = FakeRecord()
+    assert _run(FakeView(_prd("A")), tmp_path, started, logs, record) == ["A"]
+    got = _run(FakeView(_prd("A"), _prd("B")), tmp_path, started, logs, record)
+    assert got == ["B"]
+    assert record.prds() == ["A", "B"]
+    assert started == [REC]  # no restart, no second `until`
+    assert any(f"B added to drain {REC}" in line for line in logs)
 
 
 def test_dead_drain_is_started_again(tmp_path):
-    (tmp_path / "GRPH-P1.pid").write_text("999999999")
+    (tmp_path / f"{REC}.pid").write_text("999999999")
     started: list[str] = []
     assert _run(FakeView(_prd()), tmp_path, started, []) == ["GRPH-P1"]
+    assert started == [REC]
 
 
 def test_not_opted_in_not_approved_or_no_tasks_start_nothing_and_say_why(tmp_path):
     started, logs = [], []
+    record = FakeRecord()
     view = FakeView(_prd("A", opt=False), _prd("B", status="draft"), _prd("C", tasks=0))
-    assert _run(view, tmp_path, started, logs) == []
-    assert started == []
+    assert _run(view, tmp_path, started, logs, record) == []
+    assert started == [] and record.prds() == []
     text = "\n".join(logs)
     assert "A skipped: not opted in" in text
     assert "B skipped: status is 'draft'" in text
     assert "C skipped: no tasks filed" in text
 
 
-def test_child_argv_swaps_on_for_prd():
+# ---- opt-out: taken off the record on the next cycle, children left to finish ------------------
+
+def test_a_prd_a_person_turned_off_is_taken_off_the_record_and_its_children_finish(tmp_path):
+    record = FakeRecord("A", "B")
+    (tmp_path / f"{REC}.pid").write_text(str(os.getpid()))  # the shared drain is running
+    started, logs = [], []
+    off = {**_prd("B", opt=False), "watcher_opt_in_source": watcher.OPT_IN_SOURCE_PERSON}
+    got = _run(FakeView(_prd("A"), off), tmp_path, started, logs, record)
+    assert got == []
+    assert record.prds() == ["A"] and record.removed == ["B"]
+    assert started == []  # the running child is not restarted...
+    assert (tmp_path / f"{REC}.pid").read_text() == str(os.getpid())  # ...nor killed
+    assert any(f"B taken off drain {REC}; its running children finish" in line for line in logs)
+
+
+def test_a_prd_no_longer_approved_is_taken_off_the_record(tmp_path):
+    record = FakeRecord("A", "B")
+    started, logs = [], []
+    got = _run(FakeView(_prd("A"), _prd("B", status="closed")), tmp_path, started, logs, record)
+    assert got == []
+    assert record.prds() == ["A"] and record.removed == ["B"]
+    assert started == [REC]  # A still drains
+
+
+def test_a_prd_with_no_tasks_is_left_to_the_drains_own_scope_pass(tmp_path):
+    record = FakeRecord("A")
+    started, logs = [], []
+    assert _run(FakeView(_prd("A", tasks=0)), tmp_path, started, logs, record) == []
+    assert record.prds() == ["A"] and record.removed == []
+    assert started == []
+    assert any("no tasks filed" in line for line in logs)
+
+
+def test_an_unreadable_record_takes_nothing_off_on_a_guess(tmp_path):
+    """An unread record is not an empty one: nothing is removed, and the cycle says so."""
+    record = FakeRecord("A", "B")
+    record.unreadable = True
+    started, logs = [], []
+    _run(FakeView(_prd("A")), tmp_path, started, logs, record)
+    assert record.removed == []
+    assert any(f"could not read its drain record {REC!r}" in line for line in logs)
+
+
+def test_a_refused_remove_is_logged_and_asked_again_next_cycle(tmp_path):
+    record = FakeRecord("A", "B")
+    record.refuse_remove = "remove_from_drain: internal: down"
+    logs = []
+    view = FakeView(_prd("A"), _prd("B", status="closed"))
+    _run(view, tmp_path, [], logs, record)
+    assert any("B could not be taken off drain" in line for line in logs)
+    record.refuse_remove = ""
+    logs.clear()
+    _run(view, tmp_path, [], logs, record)
+    assert record.prds() == ["A"]
+
+
+# ---- a refused add is never silent, and never starts an empty drain ----------------------------
+
+def test_a_refused_add_posts_a_notice_and_starts_nothing_when_no_eligible_prd_is_on_record(
+        tmp_path):
+    record = FakeRecord()
+    record.refuse_add = "A is already in drain 'other'; a prd can be in one drain only"
+    notices, started, logs = [], [], []
+    got = _run(FakeView(_prd("A")), tmp_path, started, logs, record,
+               notify=lambda p, why: notices.append((p, why)))
+    assert got == [] and started == []
+    assert notices == [("A", "add_to_drain: validation: " + record.refuse_add)]
+    assert any("A refused by the server" in line for line in logs)
+
+
+def test_a_refused_add_does_not_stop_the_prds_already_on_the_record(tmp_path):
+    record = FakeRecord("A")
+    record.refuse_add = "B is draft, not approved"
+    notices, started, logs = [], [], []
+    got = _run(FakeView(_prd("A"), _prd("B")), tmp_path, started, logs, record,
+               notify=lambda p, why: notices.append((p, why)))
+    assert got == []  # B's add refused; A was already on the record
+    assert [p for p, _ in notices] == ["B"]
+    assert started == [REC]  # A drains regardless
+
+
+# ---- one `until` per clone (lock.py holds the repository) --------------------------------------
+
+def test_a_clone_held_by_another_supervisor_starts_nothing_and_says_so(tmp_path, git_repo):
+    from gbfleet.lock import hold
+
+    started, logs = [], []
+    record = FakeRecord()
+    with hold(git_repo):
+        reason = watcher.clone_busy(git_repo, tmp_path)
+        assert reason and "another supervisor holds this clone" in reason
+        got = watcher.cycle(FakeView(_prd()), directory=tmp_path, start=started.append,
+                            record=record, log=logs.append,
+                            busy=lambda: watcher.clone_busy(git_repo, tmp_path))
+    # The record is kept in step even while the clone is busy; only the START waits.
+    assert got == ["GRPH-P1"] and record.prds() == ["GRPH-P1"]
+    assert started == []
+    assert any("waiting: one until per clone, and another supervisor holds this clone" in line
+               for line in logs)
+    assert watcher.clone_busy(git_repo, tmp_path) is None
+
+
+def test_clone_busy_names_this_watchers_running_drain(tmp_path):
+    (tmp_path / f"{REC}.pid").write_text(str(os.getpid()))
+    reason = watcher.clone_busy(tmp_path, tmp_path)
+    assert reason == f"this watcher's drain for {REC} is still running"
+
+
+def test_the_gate_holds_the_start_but_not_the_record(tmp_path):
+    record = FakeRecord()
+    started, logs = [], []
+    got = _run(FakeView(_prd()), tmp_path, started, logs, record,
+               gate=lambda: "spend cap reached")
+    assert got == ["GRPH-P1"] and record.prds() == ["GRPH-P1"]
+    assert started == []
+    assert any("waiting: spend cap reached" in line for line in logs)
+
+
+# ---- the child's argv: `--drain RECORD`, one shared wave, per-PRD merge ------------------------
+
+def test_child_argv_swaps_on_for_the_shared_drain():
     argv = ["--repo", "/r", "--on", "prd-approved", "--server", "http://s", "--adapter", "claude"]
-    assert watcher.child_argv(argv, "GRPH-P1") == [
-        "--repo", "/r", "--server", "http://s", "--adapter", "claude", "--prd", "GRPH-P1",
-        "--wave", "watch-prd-approved-GRPH-P1"]
-    assert watcher.child_argv(["--on=prd-approved", "--repo", "/r", "--wave=mine"], "P") == [
-        "--repo", "/r", "--prd", "P", "--wave", "watch-prd-approved-P"]
+    assert watcher.child_argv(argv, REC) == [
+        "--repo", "/r", "--server", "http://s", "--adapter", "claude",
+        "--merge", "--follow-watcher-merge",
+        "--drain", REC, "--wave", "watch-prd-approved-shared"]
+    assert watcher.child_argv(["--on=prd-approved", "--repo", "/r", "--wave=mine"], REC) == [
+        "--repo", "/r", "--merge", "--follow-watcher-merge",
+        "--drain", REC, "--wave", "watch-prd-approved-shared"]
+
+
+def test_the_record_name_is_the_wave_tag_without_the_dash():
+    assert REC == "watch-prd-approved"
+    assert watcher.drain_record_name(watcher.PRD_APPROVED) == watcher.wave_tag(
+        watcher.PRD_APPROVED).rstrip("-")
 
 
 def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
@@ -72,10 +267,11 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
         pid = os.getpid()
 
     monkeypatch.setattr(watcher, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
-    watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path, "GRPH-P1")
-    assert seen["cmd"][1:] == ["until", "--repo", "/r", "--prd", "GRPH-P1",
-                               "--wave", "watch-prd-approved-GRPH-P1"]
-    assert watcher.drain_running(tmp_path, "GRPH-P1")
+    watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path, REC)
+    assert seen["cmd"][1:] == ["until", "--repo", "/r",
+                               "--merge", "--follow-watcher-merge",
+                               "--drain", REC, "--wave", "watch-prd-approved-shared"]
+    assert watcher.drain_running(tmp_path, REC)
 
 
 def test_a_spawned_drain_does_not_inherit_the_watchers_service_name(tmp_path, monkeypatch):
@@ -126,34 +322,6 @@ def test_every_watcher_child_runs_without_the_service_env(tmp_path, monkeypatch)
     assert all("GBFLEET_SERVICE_NAME" not in env for env in envs)
 
 
-# ---- one `until` per clone (lock.py holds the repository) --------------------------------------
-
-def test_two_eligible_prds_start_one_drain_per_clone(tmp_path):
-    started, logs = [], []
-    view = FakeView(_prd("A"), _prd("B"))
-    assert _run(view, tmp_path, started, logs) == ["A"]
-    assert started == ["A"]
-    assert any("B waiting: one until per clone" in line for line in logs)
-    # Next cycle: A's drain is live, so B still waits rather than being refused by the lock.
-    started.clear()
-    assert watcher.cycle(view, directory=tmp_path, start=started.append, log=logs.append,
-                         busy=lambda: watcher.clone_busy(tmp_path, tmp_path)) == []
-
-
-def test_a_clone_held_by_another_supervisor_starts_nothing_and_says_so(tmp_path, git_repo):
-    from gbfleet.lock import hold
-
-    started, logs = [], []
-    with hold(git_repo):
-        reason = watcher.clone_busy(git_repo, tmp_path)
-        assert reason and "another supervisor holds this clone" in reason
-        got = watcher.cycle(FakeView(_prd()), directory=tmp_path, start=started.append,
-                            log=logs.append, busy=lambda: watcher.clone_busy(git_repo, tmp_path))
-    assert got == [] and started == []
-    assert any("GRPH-P1 waiting: one until per clone" in line for line in logs)
-    assert watcher.clone_busy(git_repo, tmp_path) is None
-
-
 # ---- the watcher outlives its drains (systemd KillMode=control-group) --------------------------
 
 class FakeProc:
@@ -175,25 +343,33 @@ def test_watch_does_not_return_while_a_started_drain_runs(tmp_path):
     sleeps: list[float] = []
     starts: list[str] = []
 
-    def start(prd):
-        starts.append(prd)
-        (tmp_path / f"{prd}.pid").write_text(str(os.getpid()))  # live: later cycles skip it
+    def start(rec, merge_prds=()):
+        starts.append(rec)
+        (tmp_path / f"{rec}.pid").write_text(str(os.getpid()))  # live: later cycles skip it
         return proc
 
     sleep = sleeps.append
 
     watcher.watch(FakeView(_prd()), directory=tmp_path, start=start, every=7,
-                  log=lambda _l: None, sleep=sleep)
+                  record=FakeRecord(), log=lambda _l: None, sleep=sleep)
     assert sleeps == [7, 7, 7]
     assert proc.left == 0
-    assert starts == ["GRPH-P1"]
+    assert starts == [REC]
 
 
 def test_watch_returns_at_once_when_it_started_nothing(tmp_path):
     sleeps: list[float] = []
-    watcher.watch(FakeView(_prd(opt=False)), directory=tmp_path, start=lambda p: FakeProc(5),
-                  every=7, log=lambda _l: None, sleep=sleeps.append)
+    watcher.watch(FakeView(_prd(opt=False)), directory=tmp_path,
+                  start=lambda rec, merge_prds=(): FakeProc(5), every=7,
+                  record=FakeRecord(), log=lambda _l: None, sleep=sleeps.append)
     assert sleeps == []
+
+
+def test_a_prd_approved_watch_without_a_record_is_refused_not_a_nameless_drain(tmp_path):
+    with pytest.raises(ValueError, match="record"):
+        watcher.watch(FakeView(_prd()), directory=tmp_path,
+                      start=lambda rec, merge_prds=(): FakeProc(0), every=1,
+                      log=lambda _l: None, sleep=lambda _s: None)
 
 
 def test_a_zombie_drain_is_not_running(tmp_path):
@@ -206,6 +382,198 @@ def test_a_zombie_drain_is_not_running(tmp_path):
     (tmp_path / "Z.pid").write_text(str(proc.pid))
     assert not watcher.drain_running(tmp_path, "Z")
     proc.wait()
+
+
+# ---- per-PRD merge opt-in inside the shared drain (GRPH-2729) ----------------------------------
+
+def test_cycle_starts_one_drain_without_freezing_the_merge_set(tmp_path):
+    """The spawn does not take the opt-in this cycle happens to see. A and C chose merge
+    and B did not; the child re-reads that, so start is handed the record alone."""
+    seen = []
+
+    def start(*args):
+        seen.append(args)
+
+    view = FakeView({**_prd("A"), "watcher_merge": True}, _prd("B"),
+                    {**_prd("C"), "watcher_merge": True})
+    watcher.cycle(view, directory=tmp_path, start=start, record=FakeRecord(),
+                  log=lambda _l: None)
+    assert seen == [(REC,)]
+
+
+def test_cycle_with_no_merge_prd_still_starts_the_drain(tmp_path):
+    """No PRD has watcher_merge yet. The child is still started, so one that opts in
+    later is landed — a drain with no --merge at all never would be."""
+    seen = []
+
+    def start(*args):
+        seen.append(args)
+
+    watcher.cycle(FakeView(_prd("A")), directory=tmp_path, start=start, record=FakeRecord(),
+                  log=lambda _l: None)
+    assert seen == [(REC,)]
+
+
+def test_watch_starts_the_shared_drain_once(tmp_path):
+    seen = []
+
+    def start(*args):
+        seen.append(args)
+        return FakeProc(polls_alive=0)
+
+    watcher.watch(FakeView({**_prd("A"), "watcher_merge": True}, _prd("B")),
+                  directory=tmp_path, start=start, every=1, record=FakeRecord(),
+                  log=lambda _l: None, sleep=lambda _s: None)
+    assert seen == [(REC,)]
+
+
+def test_watcher_drain_follows_watcher_merge_instead_of_a_frozen_list():
+    """The installer's --merge is dropped. The child always re-reads, even when this
+    cycle's eligible PRDs have not opted in: a frozen list would miss a later opt-in."""
+    argv = ["--on", "prd-approved", "--merge", "--repo", "/r"]
+    out = watcher.child_argv(argv, REC)
+    assert out[out.index("--merge"):out.index("--merge") + 2] == [
+        "--merge", "--follow-watcher-merge"]
+    assert "--prd-merge" not in out
+    assert watcher.child_argv(["--on", "prd-approved"], REC).count("--merge") == 1
+
+
+def test_watcher_drain_drops_an_abbreviated_merge_too():
+    """argparse allow_abbrev is on for `until`: `--merg` / `--me` are the installer's
+    --merge and are dropped. The child still carries the explicit live flags."""
+    from gbfleet.cli import build_parser
+    for flag in ("--merg", "--mer", "--me"):
+        argv = ["--on", "prd-approved", flag, "--server", "s", "--adapter", "claude", "--repo", "/r"]
+        child = watcher.child_argv(argv, REC)
+        assert flag not in child
+        parsed = build_parser().parse_args(["until", *child])
+        assert parsed.merge is True and parsed.follow_watcher_merge is True
+        assert parsed.merge_prds == ""
+    assert watcher.child_argv(["--on", "prd-approved", "--merg"], REC).count("--merge") == 1
+
+
+def test_watcher_drain_drops_the_installers_prd_merge():
+    """The installer's own `--prd-merge` is not the PRD owners' choice; it is dropped.
+    The child follows watcher_merge live instead of rebuilding that frozen list."""
+    argv = ["--on", "prd-approved", "--merge", "--prd-merge", "X", "--repo", "/r"]
+    child = watcher.child_argv(argv, REC)
+    assert "--prd-merge" not in child and "X" not in child
+    assert "--follow-watcher-merge" in child
+    assert child.count("--merge") == 1
+
+
+def test_child_argv_drops_abbreviated_on_cap_and_wave():
+    argv = ["--on", "prd-approved", "--ca", "5", "--wav", "mine", "--repo", "/r"]
+    assert watcher.child_argv(argv, REC) == [
+        "--repo", "/r", "--merge", "--follow-watcher-merge",
+        "--drain", REC, "--wave", "watch-prd-approved-shared"]
+
+
+@pytest.mark.parametrize("argv,needle", [
+    (["--prd", "P1", "--merge", "--prd-merge", "P1"], "--drain"),
+    (["--drain", "main", "--prd-merge", "P1"], "--merge"),
+    (["--prd", "P1", "--merge", "--follow-watcher-merge"], "--drain"),
+    (["--drain", "main", "--follow-watcher-merge"], "--merge"),
+    (["--drain", "main", "--merge", "--prd-merge", "P1", "--follow-watcher-merge"],
+     "frozen --prd-merge"),
+])
+def test_prd_merge_is_refused_without_drain_or_merge(argv, needle, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    code = cli.main(["until", *argv, "--server", "http://graphban.invalid",
+                     "--adapter", "claude", "--repo", "/r"])
+    assert code == 2
+    assert needle in capsys.readouterr().err
+
+
+def test_prd_merge_parses_and_merg_stays_an_abbreviation_of_merge():
+    from gbfleet.cli import build_parser
+
+    base = ["--server", "http://s", "--adapter", "claude"]
+    args = build_parser().parse_args(["until", "--drain", "main", "--merge",
+                                      "--prd-merge", "A,B", *base])
+    assert args.merge_prds == "A,B" and args.merge is True
+    assert args.follow_watcher_merge is False
+    live = build_parser().parse_args(["until", "--drain", "main", "--merge",
+                                      "--follow-watcher-merge", *base])
+    assert live.follow_watcher_merge is True and live.merge_prds == ""
+    assert build_parser().parse_args(["until", "--drain", "main", "--merg", *base]).merge is True
+    assert watcher.until_option("--merg") == "--merge"
+    assert watcher.until_option("--follow-watcher-merge") == "--follow-watcher-merge"
+
+
+# ---- ServerRecord: the record through the watcher's own credential -----------------------------
+
+class RecClient:
+    def __init__(self, drains=None, off=()):
+        self.calls: list[tuple[str, dict]] = []
+        self.drains = drains
+        self.off = list(off)
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, kw))
+        if tool == "fleet_status":
+            if self.drains is None:
+                raise ToolFailed("fleet_status", "internal", "down")
+            return {"agents": [], "drains": self.drains}
+        if tool == "register_agent":
+            return {"agent_id": "GRPH-AW", "tools_off_limits": self.off}
+        return {}
+
+
+def _record_row(*scopes, name=REC):
+    return {"id": f"drn_{name}", "name": name,
+            "scopes": [{"scope": s, "kind": "line" if s.startswith("GRPH-L") else "prd"}
+                       for s in scopes]}
+
+
+def test_server_record_reads_its_prd_scopes_by_name_or_id():
+    row = _record_row("A", "GRPH-L1", "B")
+    for ref in (REC, f"drn_{REC}"):
+        client = RecClient(drains=[row])
+        assert watcher.ServerRecord(client, ref, label="w").prds() == ["A", "B"]
+
+
+def test_server_record_an_unreadable_record_is_none_not_empty():
+    assert watcher.ServerRecord(RecClient(drains=None), REC, label="w").prds() is None
+
+    class Revoked:
+        def call(self, tool, **kw):
+            raise ProtocolError("http://s/api/mcp: HTTP 401: invalid api key")
+    assert watcher.ServerRecord(Revoked(), REC, label="w").prds() is None
+
+    class NoDrains:
+        def call(self, tool, **kw):
+            return {"agents": []}  # a server that keeps no drain records
+    assert watcher.ServerRecord(NoDrains(), REC, label="w").prds() is None
+
+
+def test_server_record_a_record_that_does_not_exist_yet_is_empty():
+    assert watcher.ServerRecord(RecClient(drains=[]), REC, label="w").prds() == []
+    assert watcher.ServerRecord(RecClient(drains=[_record_row("A", name="other")]),
+                                REC, label="w").prds() == []
+
+
+def test_server_record_registers_a_planner_once_and_writes_with_that_identity():
+    client = RecClient(drains=[])
+    record = watcher.ServerRecord(client, REC, label="w")
+    record.add("A")
+    record.add("B")
+    record.remove("B")
+    regs = [kw for t, kw in client.calls if t == "register_agent"]
+    assert len(regs) == 1 and regs[0]["role_hint"] == "planner"
+    writes = [(t, kw) for t, kw in client.calls if t in ("add_to_drain", "remove_from_drain")]
+    assert [(t, kw["drain"], kw["scope"], kw["agent_id"]) for t, kw in writes] == [
+        ("add_to_drain", REC, "A", "GRPH-AW"),
+        ("add_to_drain", REC, "B", "GRPH-AW"),
+        ("remove_from_drain", REC, "B", "GRPH-AW")]
+
+
+def test_server_record_a_key_that_cannot_plan_is_refused_with_the_way_out():
+    client = RecClient(drains=[], off=["add_to_drain"])
+    with pytest.raises(ToolFailed, match="planner credential"):
+        watcher.ServerRecord(client, REC, label="w").add("A")
 
 
 # ---- against the server's real reply shapes, through `main` ------------------------------------
@@ -227,8 +595,12 @@ def watcher_waits(sleeps: list[float]) -> list[float]:
 
 
 @pytest.mark.parametrize("lock_polls", [0, 3])
-def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, monkeypatch,
-                                                           lock_polls):
+def test_main_drains_two_approved_prds_on_one_record_each_reported_under_its_own_prd(
+        tmp_path, git_repo, monkeypatch, lock_polls, capsys):
+    """The acceptance through `main`: GRPH-P7 and GRPH-P8 are approved and opted in; ONE
+    `until --drain watch-prd-approved` child starts for both, the record holds both, and the
+    log names each PRD. P7 chose merge and P8 did not, but the child is not handed that
+    frozen list: it re-reads watcher_merge each cycle."""
     import json
 
     import httpx
@@ -240,6 +612,7 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
                 "structuredContent": payload}
 
     calls: list[tuple[str, dict]] = []
+    record_scopes: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/fleet/watcher-attempts":
@@ -247,20 +620,29 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
             assert request.url.params["wave_prefix"] == "watch-prd-approved-"
             return httpx.Response(200, json={"attempts": []})
         body = json.loads(request.content)
-        if body["method"] != "tools/call":
+        if body.get("method") != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
         name, args = body["params"]["name"], body["params"]["arguments"]
         calls.append((name, args))
         if name == "search_items":
             rows = {"next": [{"id": "GRPH-1", "prd_id": "GRPH-P7", "status": "next"},
-                             {"id": "GRPH-2", "prd_id": None, "status": "next"}],
-                    "backlog": [{"id": "GRPH-3", "prd_id": "GRPH-P8", "status": "backlog"}]}
+                             {"id": "GRPH-2", "prd_id": "GRPH-P8", "status": "next"},
+                             {"id": "GRPH-3", "prd_id": None, "status": "next"}]}
             page = rows.get(args["status"], [])
             payload = {"results": page, "total": len(page), "limit": args["limit"],
                        "offset": 0, "has_more": False}
         elif name == "get_prd":
-            payload = {"id": args["prd_id"], "status": "approved",
-                       "watcher_opt_in": args["prd_id"] == "GRPH-P7", "body": ""}
+            payload = {"id": args["prd_id"], "status": "approved", "watcher_opt_in": True,
+                       "watcher_merge": args["prd_id"] == "GRPH-P7", "body": ""}
+        elif name == "fleet_status":
+            payload = {"agents": [], "drains": [_record_row(*record_scopes)] if record_scopes
+                       else []}
+        elif name == "register_agent":
+            payload = {"agent_id": "GRPH-AW", "tools_off_limits": []}
+        elif name == "add_to_drain":
+            assert args["drain"] == REC and args["agent_id"] == "GRPH-AW"
+            record_scopes.append(args["scope"])
+            payload = {"scopes": list(record_scopes)}
         else:
             raise AssertionError(name)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
@@ -293,17 +675,28 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     assert [c[2:] for c in spawned] == [["--repo", str(git_repo), "--server",
                                          "http://graphban.invalid", "--project", "agentledger",
                                          "--adapter", "claude",
-                                         "--prd", "GRPH-P7",
-                                         "--wave", "watch-prd-approved-GRPH-P7"]]
+                                         "--merge", "--follow-watcher-merge",
+                                         "--drain", REC,
+                                         "--wave", "watch-prd-approved-shared"]]
     assert spawned[0][1] == "until"
+    assert record_scopes == ["GRPH-P7", "GRPH-P8"]
     # Held the process while the drain ran, at the service's interval — however many short
     # polls other modules made through the same patched `time.sleep` (GRPH-2382).
     assert watcher_waits(sleeps) == [11]
     # The simulated polls reached the same record — the filter above is what kept them out.
     assert sleeps.count(LOCK_POLL) == lock_polls
-    assert {n for n, _ in calls} == {"search_items", "get_prd"}
+    assert {n for n, _ in calls} == {"search_items", "get_prd", "fleet_status",
+                                     "register_agent", "add_to_drain"}
     assert all(a.get("project_id") == "agentledger" for _, a in calls)
-    assert sorted(a["prd_id"] for n, a in calls if n == "get_prd") == ["GRPH-P7", "GRPH-P7", "GRPH-P8", "GRPH-P8"]  # two cycles
+    # Two cycles: both PRDs read each cycle; the record written once, the planner registered once.
+    assert sorted(a["prd_id"] for n, a in calls if n == "get_prd") == [
+        "GRPH-P7", "GRPH-P7", "GRPH-P8", "GRPH-P8"]
+    assert len([1 for n, _ in calls if n == "register_agent"]) == 1
+    assert len([1 for n, _ in calls if n == "add_to_drain"]) == 2
+    out = capsys.readouterr().out
+    assert f"GRPH-P7 added to drain {REC}" in out
+    assert f"GRPH-P8 added to drain {REC}" in out
+    assert f"started drain {REC} for GRPH-P7, GRPH-P8" in out
 
 
 # ---- --on wait-decision ------------------------------------------------------------------------
@@ -510,9 +903,11 @@ def test_main_wait_decision_mints_one_seat_and_posts_the_childs_attempt(
 def test_refused_prd_posts_one_notice_and_is_tried_again_next_cycle(tmp_path):
     notices, started, logs = [], [], []
     refused = {"id": "GRPH-P9", "refused": "get_prd: forbidden: key revoked"}
+    record = FakeRecord()
     for _ in range(2):
         got = watcher.cycle(FakeView(refused, _prd("GRPH-P1")), directory=tmp_path,
-                            start=started.append, log=logs.append,
+                            start=lambda rec, merge_prds=(): started.append(rec),
+                            record=record, log=logs.append,
                             notify=lambda p, why: notices.append((p, why)))
         assert got == ["GRPH-P1"] or got == []
     assert notices == [("GRPH-P9", "get_prd: forbidden: key revoked")] * 2  # asked again each cycle
@@ -525,13 +920,12 @@ def test_notice_that_cannot_post_does_not_stop_the_cycle(tmp_path):
         raise RuntimeError("down")
     logs, started = [], []
     watcher.cycle(FakeView({"id": "X", "refused": "no"}, _prd()), directory=tmp_path,
-                  start=started.append, log=logs.append, notify=boom)
-    assert started == ["GRPH-P1"] and any("notice not posted" in l for l in logs)
+                  start=lambda rec, merge_prds=(): started.append(rec),
+                  record=FakeRecord(), log=logs.append, notify=boom)
+    assert started == [REC] and any("notice not posted" in l for l in logs)
 
 
 def test_server_view_reports_a_prd_outside_the_project_as_refused():
-    from gbfleet.client import ToolFailed
-
     class C:
         def call(self, tool, **kw):
             if tool == "search_items":
@@ -544,15 +938,14 @@ def test_server_view_reports_a_prd_outside_the_project_as_refused():
 
 def test_a_refused_listing_is_a_refusal_not_an_exit(tmp_path):
     """A revoked key fails `search_items` before any PRD is named (GRPH-2290 bounce)."""
-    from gbfleet.client import ProtocolError
-
     class Revoked:
         def prds(self):
             raise ProtocolError("http://s/api/mcp: HTTP 401: invalid api key")
 
     notices, logs = [], []
     assert watcher.cycle(Revoked(), directory=tmp_path, start=lambda p: pytest.fail("no start"),
-                         log=logs.append, notify=lambda p, why: notices.append((p, why))) == []
+                         record=FakeRecord(), log=logs.append,
+                         notify=lambda p, why: notices.append((p, why))) == []
     assert notices == [(watcher.ALL_PRDS, "http://s/api/mcp: HTTP 401: invalid api key")]
     assert any("the PRD listing refused by the server: " in line for line in logs)
 
@@ -591,13 +984,15 @@ def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle
         tmp_path, git_repo, monkeypatch):
     """GRPH-P9 is outside the key's project: `get_prd` refuses it. The watcher posts one
     watcher-scoped `refused` notice to its own project per cycle (the server keeps one live
-    row), starts the PRD it can read, and on its next cycle asks for GRPH-P9 again."""
+    row), drains the PRD it can read on the shared record, and on its next cycle asks for
+    GRPH-P9 again."""
     import json
 
     import httpx
 
     calls: list[tuple[str, dict]] = []
     notices: list[dict] = []
+    record_scopes: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/fleet/watcher-attempts":
@@ -608,7 +1003,7 @@ def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle
             notices.append(json.loads(request.content))
             return httpx.Response(200, json={"outcome": "refused", "changed": len(notices) == 1})
         body = json.loads(request.content)
-        if body["method"] != "tools/call":
+        if body.get("method") != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
         name, args = body["params"]["name"], body["params"]["arguments"]
         calls.append((name, args))
@@ -621,6 +1016,14 @@ def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle
         if name == "get_prd":
             return _mcp_reply(body, {"id": "GRPH-P7", "status": "approved",
                                      "watcher_opt_in": True, "body": ""})
+        if name == "fleet_status":
+            return _mcp_reply(body, {"agents": [], "drains": [_record_row(*record_scopes)]
+                                     if record_scopes else []})
+        if name == "register_agent":
+            return _mcp_reply(body, {"agent_id": "GRPH-AW", "tools_off_limits": []})
+        if name == "add_to_drain":
+            record_scopes.append(args["scope"])
+            return _mcp_reply(body, {"scopes": list(record_scopes)})
         raise AssertionError(name)
 
     cli = _wire(monkeypatch, tmp_path, handler)
@@ -637,6 +1040,7 @@ def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle
                      "--adapter", "claude"])
     assert code == 0
     assert [a["prd_id"] for n, a in calls if n == "get_prd"].count("GRPH-P9") == 2
+    assert record_scopes == ["GRPH-P7"]  # the refused PRD never lands on the record
     refused = [n for n in notices if n["outcome"] == "refused"]  # not the start/finish notices
     assert len(refused) == 2  # one per cycle; the server dedupes an unchanged refusal
     n = refused[0]
@@ -685,46 +1089,6 @@ def _adapters_report_tokens(monkeypatch):
     monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)
 
 
-def test_watcher_drain_drops_merge_unless_the_prd_chose_it():
-    argv = ["--on", "prd-approved", "--merge", "--repo", "/r"]
-    assert "--merge" not in watcher.child_argv(argv, "P")
-    assert "--merge" in watcher.child_argv(argv, "P", merge=True)
-    assert watcher.child_argv(["--on", "prd-approved"], "P", merge=True).count("--merge") == 1
-
-
-def test_watcher_drain_drops_an_abbreviated_merge_too():
-    """argparse allow_abbrev is on for `until`: `--merg` / `--me` reach the child as --merge."""
-    from gbfleet.cli import build_parser
-    for flag in ("--merg", "--mer", "--me"):
-        argv = ["--on", "prd-approved", flag, "--server", "s", "--adapter", "claude", "--repo", "/r"]
-        child = watcher.child_argv(argv, "P")
-        assert flag not in child
-        assert build_parser().parse_args(["until", *child]).merge is False
-    assert watcher.child_argv(["--on", "prd-approved", "--merg"], "P", merge=True).count(
-        "--merge") == 1
-
-
-def test_child_argv_drops_abbreviated_on_cap_and_wave():
-    argv = ["--on", "prd-approved", "--ca", "5", "--wav", "mine", "--repo", "/r"]
-    assert watcher.child_argv(argv, "P") == ["--repo", "/r", "--prd", "P",
-                                             "--wave", f"{watcher.wave_tag(watcher.PRD_APPROVED)}P"]
-
-
-def test_cycle_passes_the_prds_merge_choice_to_start(tmp_path):
-    seen = []
-
-    def start(prd, merge=False):
-        seen.append((prd, merge))
-
-    view = FakeView({**_prd("A"), "watcher_merge": True}, _prd("B"))
-    watcher.cycle(view, directory=tmp_path, start=start, log=lambda _l: None,
-                  busy=lambda: None)
-    assert seen == [("A", True)]  # one drain per cycle; A is first
-    seen.clear()
-    watcher.cycle(FakeView(_prd("B")), directory=tmp_path, start=start, log=lambda _l: None)
-    assert seen == [("B", False)]
-
-
 # ---- --include-unopted (GRPH-2585) --------------------------------------------------------------
 
 def _unopted(pid, source=""):
@@ -741,22 +1105,13 @@ def test_without_include_unopted_an_unopted_prd_is_still_skipped(tmp_path):
     assert not any("person" in line for line in logs)
 
 
-def test_include_unopted_takes_an_unopted_prd_one_per_clone_per_cycle(tmp_path):
+def test_include_unopted_takes_every_unopted_prd_onto_the_one_record(tmp_path):
     started, logs = [], []
-
-    def start(prd):
-        started.append(prd)
-        (tmp_path / f"{prd}.pid").write_text(str(os.getpid()))
-
+    record = FakeRecord()
     view = FakeView(_unopted("A"), _unopted("B", "project_setting"), _prd("C"))
-    run = lambda: watcher.cycle(view, directory=tmp_path, start=start,  # noqa: E731
-                                log=logs.append, unopted=True)
-    assert run() == ["A"]
-    assert any("B waiting: one until per clone" in line for line in logs)
-    logs.clear()
-    # A is running on this clone: skipped. The clone is free of other locks, so B starts.
-    assert run() == ["B"]
-    assert any("A skipped: a drain is already running" in line for line in logs)
+    assert _run(view, tmp_path, started, logs, record, unopted=True) == ["A", "B", "C"]
+    assert record.prds() == ["A", "B", "C"]
+    assert started == [REC]  # one shared drain, not one per clone per cycle
 
 
 def test_include_unopted_still_skips_a_prd_a_person_turned_off(tmp_path):
@@ -765,37 +1120,30 @@ def test_include_unopted_still_skips_a_prd_a_person_turned_off(tmp_path):
     for unopted in (False, True):
         logs.clear()
         assert watcher.cycle(view, directory=tmp_path, start=started.append,
-                             log=logs.append, unopted=unopted) == []
+                             record=FakeRecord(), log=logs.append, unopted=unopted) == []
         assert logs == ["watcher: A skipped: not opted in to a standing watcher; "
                         "a person turned it off"]
     assert started == []
 
 
-def test_include_unopted_does_not_turn_on_merge(tmp_path):
+def test_include_unopted_does_not_freeze_a_merge_list(tmp_path):
+    """`--include-unopted` does not decide merge. The spawn is the same whether or not
+    the PRD currently chose merge; the child re-reads watcher_merge."""
     seen = []
 
-    def start(prd, merge=False):
-        seen.append((prd, merge))
+    def start(*args):
+        seen.append(args)
 
     watcher.cycle(FakeView(_unopted("A")), directory=tmp_path, start=start,
-                  log=lambda _l: None, unopted=True)
-    assert seen == [("A", False)]
+                  record=FakeRecord(), log=lambda _l: None, unopted=True)
+    assert seen == [(REC,)]
     seen.clear()
     watcher.cycle(FakeView({**_unopted("B"), "watcher_merge": True}), directory=tmp_path,
-                  start=start, log=lambda _l: None, unopted=True)
-    assert seen == [("B", True)]  # the PRD's own merge choice, as for an opted-in one
-
-
-def test_watch_hands_the_prds_merge_choice_to_start(tmp_path):
-    seen = []
-
-    def start(prd, merge=False):
-        seen.append((prd, merge))
-        return FakeProc(polls_alive=0)
-
-    watcher.watch(FakeView({**_prd("A"), "watcher_merge": True}), directory=tmp_path,
-                  start=start, every=1, log=lambda _l: None, sleep=lambda _s: None)
-    assert seen == [("A", True)]
+                  start=start, record=FakeRecord(), log=lambda _l: None, unopted=True)
+    assert seen == [(REC,)]
+    child = watcher.child_argv(["--on", "prd-approved", "--include-unopted"], REC)
+    assert "--follow-watcher-merge" in child and "--prd-merge" not in child
+    assert "A" not in child and "B" not in child
 
 
 def test_child_argv_drops_include_unopted():
@@ -803,7 +1151,7 @@ def test_child_argv_drops_include_unopted():
 
     for flag in ("--include-unopted", "--include"):
         child = watcher.child_argv(["--on", "prd-approved", flag, "--server", "s",
-                                    "--adapter", "claude", "--repo", "/r"], "P")
+                                    "--adapter", "claude", "--repo", "/r"], REC)
         assert flag not in child
         assert build_parser().parse_args(["until", *child]).include_unopted is False
 
@@ -860,12 +1208,13 @@ def test_include_unopted_skips_when_the_server_did_not_say_who_set_it(tmp_path):
     started, logs = [], []
     # No source key at all: the reply the live get_prd used to return.
     view = FakeView(_prd("A", opt=False))
-    assert watcher.cycle(view, directory=tmp_path, start=started.append,
+    assert watcher.cycle(view, directory=tmp_path, start=started.append, record=FakeRecord(),
                          log=logs.append, unopted=True) == []
     assert started == []
     assert logs == ["watcher: A skipped: not opted in to a standing watcher; "
                     "the server did not say who set it"]
     # An empty source is an answer: nobody recorded one, so the flag may take it.
     logs.clear()
-    assert watcher.cycle(FakeView(_unopted("B")), directory=tmp_path, start=started.append,
-                         log=logs.append, unopted=True) == ["B"]
+    assert watcher.cycle(FakeView(_unopted("B")), directory=tmp_path,
+                         start=lambda rec, merge_prds=(): started.append(rec),
+                         record=FakeRecord(), log=logs.append, unopted=True) == ["B"]
