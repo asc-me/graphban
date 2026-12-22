@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
+import { diagramBlocks, DiagramTextSlot, replaceDiagramText } from "@/features/prds/DiagramTextEditor";
 
 /** GRPH-2707: opening a diagram block in the PRD editor shows its text beside a preview
  *  that redraws as the text changes and shows the parse error in place. */
@@ -133,5 +135,50 @@ describe("opening a diagram block as text (GRPH-2707)", () => {
     expect(error).toHaveTextContent(/did not render/i);
     expect(error).toHaveTextContent("nope");
     expect(within(editor).queryByTestId("mermaid-diagram")).toBeNull();
+  });
+});
+
+const EMPTY_FENCE = "a\n```mermaid\n```\nz";
+
+function EmptyFenceHost({ initial }: { initial: string }) {
+  const [body, setBody] = useState(initial);
+  return (
+    <div data-testid="held-body" data-body={body}>
+      <DiagramTextSlot body={body} onBody={setBody}>
+        <textarea data-testid="doc-source" value={body} readOnly />
+      </DiagramTextSlot>
+    </div>
+  );
+}
+
+describe("an empty diagram fence stays a fence on the first keystroke", () => {
+  it("splices a newline before the closer when the block is empty", () => {
+    expect(replaceDiagramText(EMPTY_FENCE, 0, "x")).toBe("a\n```mermaid\nx\n```\nz");
+    expect(diagramBlocks(replaceDiagramText(EMPTY_FENCE, 0, "x"))).toHaveLength(1);
+    expect(diagramBlocks(replaceDiagramText(EMPTY_FENCE, 0, "x"))[0]?.text).toBe("x");
+    // Clearing an empty fence, or editing one that already has a line, adds no extra newline.
+    expect(replaceDiagramText(EMPTY_FENCE, 0, "")).toBe(EMPTY_FENCE);
+    expect(replaceDiagramText("a\n```mermaid\nkeep\n```\nz", 0, "keep2")).toBe(
+      "a\n```mermaid\nkeep2\n```\nz",
+    );
+    // The broken splice the bounce named is not a block: the closer no longer starts a line.
+    expect(diagramBlocks("a\n```mermaid\nx```\nz")).toHaveLength(0);
+  });
+
+  it("keeps DiagramTextSlot open and leaves the rest of the document outside the fence", () => {
+    render(<EmptyFenceHost initial={EMPTY_FENCE} />);
+    fireEvent.click(screen.getByRole("button", { name: "Open mermaid" }));
+    expect(screen.getByTestId("diagram-source")).toHaveValue("");
+    expect(screen.queryByTestId("doc-source")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("diagram-source"), { target: { value: "x" } });
+
+    expect(screen.getByTestId("diagram-text-editor")).toBeInTheDocument();
+    expect(screen.getByTestId("diagram-source")).toHaveValue("x");
+    expect(screen.queryByTestId("doc-source")).toBeNull();
+    expect(screen.getByTestId("held-body")).toHaveAttribute("data-body", "a\n```mermaid\nx\n```\nz");
+
+    fireEvent.click(screen.getByTestId("diagram-close"));
+    expect(screen.getByTestId("doc-source")).toHaveValue("a\n```mermaid\nx\n```\nz");
   });
 });

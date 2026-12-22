@@ -65,11 +65,15 @@ export function diagramBlocks(body: string): DiagramBlock[] {
   return blocks;
 }
 
-/** Splice `text` into diagram `index`. An index that is not there returns `body`. */
+/** Splice `text` into diagram `index`. An index that is not there returns `body`.
+ *  An empty fence has innerEnd === innerStart, so the closer is the next character.
+ *  A non-empty splice then needs a trailing newline, or the closer no longer starts
+ *  a line, the fence is unclosed, and the editor drops the rest of the document. */
 export function replaceDiagramText(body: string, index: number, text: string): string {
   const block = diagramBlocks(body)[index];
   if (!block) return body;
-  return body.slice(0, block.innerStart) + text + body.slice(block.innerEnd);
+  const inserted = block.innerStart === block.innerEnd && text !== "" ? `${text}\n` : text;
+  return body.slice(0, block.innerStart) + inserted + body.slice(block.innerEnd);
 }
 
 function openLabel(block: DiagramBlock, blocks: DiagramBlock[]): string {
