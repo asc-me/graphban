@@ -441,11 +441,21 @@ def test_a_stream_that_carries_usage_wins_over_the_ledger(tmp_path, monkeypatch)
     assert "ledger:" not in (posted.get("exit_meaning") or "")
 
 
-def test_the_project_key_replaces_every_character_qwen_does():
-    """Measured off the installed binary: `.` becomes `-`, and only ASCII alphanumerics stay."""
-    from gbfleet.adapters.qwen_code import project_key
+def test_the_project_key_replaces_every_character_qwen_does(monkeypatch):
+    """Qwen's `sanitizeCwd`: every character outside ASCII `A-Z`, `a-z` and `0-9` becomes `-`.
 
-    assert project_key("/Users/alex/.grok/x") == "-Users-alex--grok-x"
+    Measured off the installed binary on macOS, where `/Users/alex/.grok/x` is
+    `-Users-alex--grok-x`. On Windows Qwen lowercases the cwd first
+    (QwenLM/qwen-code#1768) so `E:\\Work` and `e:\\work` share one projects
+    directory. Both branches are asserted here; the host's `os.name` is not
+    the contract.
+    """
+    from gbfleet.adapters import qwen_code
+
+    monkeypatch.setattr(qwen_code.os, "name", "posix")
+    assert qwen_code.project_key("/Users/alex/.grok/x") == "-Users-alex--grok-x"
+    monkeypatch.setattr(qwen_code.os, "name", "nt")
+    assert qwen_code.project_key("/Users/alex/.grok/x") == "-users-alex--grok-x"
 
 
 def _attempts_file(path: Path, rows: list[dict]) -> None:
