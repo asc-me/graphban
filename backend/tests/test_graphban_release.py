@@ -1516,18 +1516,31 @@ _FLEET_LOCK = ('version = 1\n\n[[package]]\nname = "anyio"\nversion = "4.0.0"\n\
                '[[package]]\nname = "graphban-fleet"\nversion = "{v}"\n')
 
 
-def _fg(repo, *a):
+# One second later than the previous commit, so `git log` matches ancestry. A shared
+# second makes `rev-list --max-count=1` name the first sha, which is the ancestor
+# (GRPH-2699). Pass `when` to pin two commits to one timestamp on purpose.
+_COMMIT_CLOCK = 1_735_689_600
+
+
+def _fg(repo, *a, env=None):
     return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
-                           *a], check=True, capture_output=True, text=True).stdout
+                           *a], check=True, capture_output=True, text=True,
+                          env=None if env is None else {**os.environ, **env}).stdout
 
 
-def _fcommit(repo, edits, msg):
+def _fcommit(repo, edits, msg, *, when=None):
+    global _COMMIT_CLOCK
     for path, text in edits.items():
         p = repo / path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
     _fg(repo, "add", "-A")
-    _fg(repo, "commit", "-q", "-m", msg)
+    if when is None:
+        when = _COMMIT_CLOCK
+        _COMMIT_CLOCK += 1
+    stamp = f"@{int(when)} +0000"
+    _fg(repo, "commit", "-q", "-m", msg,
+        env={"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
 
 
 _MATRIX = ("# Adapters\n\ngbfleet 0.18.1 was the first to ship gbagent.\n\n## The matrix\n\n"
@@ -1536,17 +1549,20 @@ _MATRIX = ("# Adapters\n\ngbfleet 0.18.1 was the first to ship gbagent.\n\n## Th
            "| `gbagent` | `gbagent 0.18.1` | **exactly `0.18.1`** — a pin, not a range |\n")
 
 
-def _fleet_repo(tmp_path, *, released_with="2026.12.1"):
+def _fleet_repo(tmp_path, *, released_with="2026.12.1", extra=None):
     repo = tmp_path / "fleet-repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _fg(repo, "init", "-q")
-    _fcommit(repo, {
+    files = {
         "docs/fleet-adapters.md": _MATRIX,
         "backend/app/version.py": '__version__ = "2026.12.1"\n',
         "fleet/pyproject.toml": '[project]\nname = "graphban-fleet"\nversion = "0.18.1"\n',
         "fleet/uv.lock": _FLEET_LOCK.format(v="0.18.1"),
         "fleet/src/gbfleet/server_compat.py": _COMPAT.format(v=released_with),
-    }, "base")
+    }
+    if extra:
+        files.update(extra)
+    _fcommit(repo, files, "base")
     _fg(repo, "tag", "2026.12.1")
     _fg(repo, "tag", "fleet-v0.18.1")
     return repo
@@ -1736,6 +1752,117 @@ def test_the_package_runbook_names_fleet_bump_and_what_it_writes():
     text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
     assert "graphban_release.py fleet-bump" in text
     assert "RELEASED_WITH" in text and rel.SERVER_COMPAT.as_posix() in text
+
+
+def _skills(version, skills=("graphban-work",)):
+    return json.dumps({"version": version, "skills": list(skills)}, indent=2) + "\n"
+
+
+def test_THE_CALL_check_fleet_tag_passes_when_the_only_backend_edit_is_the_skills_version(
+        tmp_path, monkeypatch, capsys):
+    """GRPH-2699. A CLI bump writes only `"version"` in backend/scripts/gban_skills.json.
+    After the box stamp that line is not a backend change, so the fleet tag passes.
+
+    Sabotage: put the manifest back under the plain `backend/` prefix
+    (`_backend_log_paths` returns `BACKEND_PATHS` alone). This test goes red.
+    """
+    repo = _fleet_repo(tmp_path, extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills("0.8.2")}, "cli version line")
+    _fcommit(repo, {"fleet/src/gbfleet/x.py": "x = 1\n"}, "fleet bump")
+    monkeypatch.chdir(repo)
+    assert rel.main(["check-fleet-tag", "fleet-v0.18.2"]) == 0
+    out = capsys.readouterr().out
+    assert "no backend changes" in out
+    assert "no published CalVer" not in out
+
+
+def test_a_version_only_skills_edit_does_not_raise_the_released_with_floor(tmp_path):
+    """The second refusal on 2026-12-21: a CalVer cut only to carry the version line became
+    the floor, so RELEASED_WITH from the real box was 'older' and the fleet tag was refused
+    again. The version line must not be that floor, for the tag or for fleet-bump.
+
+    Sabotage: `_manifest_version_only` returns False, so the version line counts as
+    backend. This test goes red — the floor becomes 2026.12.3.
+    """
+    repo = _fleet_repo(tmp_path, released_with="2026.12.1", extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/app/x.py": "x = 1\n"}, "real backend")
+    _fg(repo, "tag", "2026.12.2")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": _COMPAT.format(v="2026.12.2")},
+             "stamp the real box")
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills("0.8.2")}, "cli version line")
+    _fg(repo, "tag", "2026.12.3")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert ok, msg
+    assert "2026.12.2" in msg and "2026.12.3" not in msg
+    assert "older than" not in msg
+    rel.fleet_bump(repo, "0.18.2")
+    assert 'RELEASED_WITH = "2026.12.2"' in (repo / rel.SERVER_COMPAT).read_text()
+
+
+def test_a_shared_timestamp_still_picks_the_descendant_as_the_floor(tmp_path):
+    """Two backend commits in the same second. Date order names the ancestor, because
+    `rev-list --max-count=1 a b` returns the first sha on a tie, so the later skills edit
+    would not raise RELEASED_WITH. Ancestry does: the floor is the CalVer on the descendant.
+
+    Sabotage: `_newer_commit` goes back to `rev-list --max-count=1`. This test goes red
+    and carrying_calver returns 2026.12.2.
+    """
+    same = 1_800_000_000
+    repo = _fleet_repo(tmp_path, extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/app/x.py": "x = 1\n"}, "real backend", when=same)
+    _fg(repo, "tag", "2026.12.2")
+    _fcommit(repo, {"fleet/src/gbfleet/server_compat.py": _COMPAT.format(v="2026.12.2")},
+             "stamp the real box", when=same)
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills(
+        "0.8.2", ("graphban-work", "graphban-wave"))}, "skills list", when=same)
+    _fg(repo, "tag", "2026.12.3")
+    carrying, last, _ = rel.carrying_calver(repo, (0, 18, 2), "HEAD")
+    assert carrying == "2026.12.3", (carrying, last)
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "older than 2026.12.3" in msg
+
+
+def test_a_real_backend_change_is_still_refused_including_the_skills_manifest(tmp_path):
+    """Any other backend file, or a gban_skills.json edit beyond `"version"`, is still a
+    backend change. A version edit in the same commit as another backend file is too."""
+    repo = _fleet_repo(tmp_path, extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/app/x.py": "x = 1\n"}, "another backend file")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "backend changes" in msg and "no published CalVer" in msg
+
+    repo = _fleet_repo(tmp_path / "skills", extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {"backend/scripts/gban_skills.json": _skills("0.8.2", ("graphban-work",
+                                                                          "graphban-wave"))},
+             "skills list, not just version")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "no published CalVer" in msg
+
+    repo = _fleet_repo(tmp_path / "both", extra={
+        "backend/scripts/gban_skills.json": _skills("0.8.1"),
+    })
+    _fcommit(repo, {
+        "backend/scripts/gban_skills.json": _skills("0.8.2"),
+        "backend/app/y.py": "y = 1\n",
+    }, "version line and a real file")
+    ok, msg = rel.check_fleet_tag(repo, "fleet-v0.18.2", ref="HEAD", today=dt.date(2026, 12, 15))
+    assert not ok and "no published CalVer" in msg
+
+
+def test_the_package_runbook_says_a_fleet_and_cli_bump_can_share_a_pr_after_the_box_stamp():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "A fleet and CLI bump can share one PR after the box stamp" in text
+    assert "backend/scripts/gban_skills.json" in text
+    assert "does not move `RELEASED_WITH`" in text
 
 
 def test_the_carrying_calver_is_picked_by_number_not_by_string(tmp_path):
