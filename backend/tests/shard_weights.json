@@ -406,6 +406,7 @@
 "tests/test_prd_link_deps.py": 3.01,
 "tests/test_prd_links.py": 4.56,
 "tests/test_prd_list_recency.py": 0.61,
+"tests/test_prd_ref_in_project.py": 0.7,
 "tests/test_prd_request_links.py": 2.3,
 "tests/test_prd_section_edit.py": 4.73,
 "tests/test_prd_sections.py": 11.77,

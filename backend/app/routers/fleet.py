@@ -995,7 +995,6 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     does not resolve in a project this key can write answers 404 and alerts no one, the same
     answer as a PRD that does not exist.
     """
-    from app.models import Prd
     from app.services import alerts as alerts_svc
     from app.services import keys as keys_svc
     from app.services import push as push_svc
@@ -1019,8 +1018,10 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     writable = authz.key_writable_ids(db, key)
     if body.project_id is not None and body.project_id not in writable:
         raise HTTPException(404, "no such PRD")
-    prd_id = keys_svc.resolve_prd(db, body.prd) or body.prd
-    prd = db.get(Prd, prd_id)
+    # The caller's projects, not a box-wide get: a console id such as PRD-2 is
+    # shared, and db.get(Prd, id) then returns None (GRPH-2718).
+    projects = [body.project_id] if body.project_id else list(writable)
+    prd = keys_svc.prd_for_ref(db, (body.prd or "").strip(), projects)
     if prd is None or prd.project_id not in writable \
             or (body.project_id is not None and prd.project_id != body.project_id):
         raise HTTPException(404, "no such PRD")
@@ -1354,9 +1355,9 @@ def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
         if body.prd:
             from app.models import Prd
 
-            prd_id = keys_svc.resolve_prd(db, body.prd) or body.prd
-            prd = db.get(Prd, prd_id)
-            prd_id = prd.id if prd is not None and prd.project_id == pid else None
+            sid = keys_svc.resolve_prd_in(db, body.prd, pid)
+            prd = db.get(Prd, (pid, sid)) if sid else None
+            prd_id = prd.id if prd is not None else None
         text = body.text.strip() or f"{drain} is stuck ({reason})"
         out = alerts_svc.post_stuck_alert(db, pid, wave, title=f"{drain} stuck: {reason}",
                                           body=text, prd_id=prd_id)

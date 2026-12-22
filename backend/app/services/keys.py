@@ -176,5 +176,64 @@ def resolve_prd(db: Session, key: str) -> str | None:
     return resolve(db, key, "prd")
 
 
+def resolve_prd_in(db: Session, ref: str, project_id: str | None = None) -> str | None:
+    """Stored id of the PRD ``ref`` names in this project, or None.
+
+    A display key (``GRPH-P2``), a stored id (``PRD-2``), or a number (``2``).
+    Stored ids are not unique across projects, so ``db.get(Prd, id)`` returns
+    None when two rows share one (GRPH-2718). The display key is resolved
+    first and is never re-read as another project's stored id: ``GRPH-P2``
+    naming project A must not become ``db.get(Prd, (B, "PRD-2"))``. A number
+    is this project's ``Prd.number``, and only when a project was given.
+    """
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    if project_id is None:
+        if ref.isdigit():
+            return None
+        row = find(db, ref, "prd")
+        return row.id if row is not None else None
+    if ref.isdigit():
+        row = db.scalar(
+            select(Prd).where(Prd.project_id == project_id, Prd.number == int(ref))
+        )
+        return row.id if row is not None else None
+    parsed = tagging.parse(ref)
+    if parsed and parsed[1] == "prd":
+        row = find(db, ref, "prd")
+        if row is not None:
+            if row.project_id == project_id:
+                return row.id
+            # Names another project's PRD. Do not steal it as a stored id.
+            return None
+    owned = db.get(Prd, (project_id, ref))
+    return owned.id if owned is not None else None
+
+
+def prd_for_ref(db: Session, ref: str, project_ids) -> Prd | None:
+    """The one PRD ``ref`` names among these projects, or None if none or more than one.
+
+    Two hits is not a guess (GRPH-2674). The caller that can see both still
+    has to pass a display key.
+    """
+    hits: list[Prd] = []
+    seen: set[tuple[str, str]] = set()
+    for pid in project_ids or []:
+        if not pid:
+            continue
+        sid = resolve_prd_in(db, ref, pid)
+        if sid is None or (pid, sid) in seen:
+            continue
+        row = db.get(Prd, (pid, sid))
+        if row is None:
+            continue
+        seen.add((pid, sid))
+        hits.append(row)
+        if len(hits) > 1:
+            return None
+    return hits[0] if hits else None
+
+
 def resolve_line(db: Session, key: str) -> str | None:
     return resolve(db, key, "line")
