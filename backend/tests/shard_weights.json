@@ -133,6 +133,7 @@
 "tests/test_decompose_rebaseline.py": 0.97,
 "tests/test_decompose_requires_approved.py": 2.7,
 "tests/test_decompose_split_clauses.py": 1.11,
+"tests/test_decompose_split_dependencies.py": 1.77,
 "tests/test_decompose_split_touchpoints.py": 0.83,
 "tests/test_decompose_split_touchpoints_paragraphs.py": 1.43,
 "tests/test_decompose_superseded.py": 1.17,

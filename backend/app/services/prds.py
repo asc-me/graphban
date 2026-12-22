@@ -9956,6 +9956,16 @@ def route_level_by_inline(
     return whole, {h: [t for t, _c in rows] for h, rows in split.items()}, duplicates, unassigned
 
 
+def _split_file_deps(touchpoints: list[list[str]]) -> list[tuple[int, int]]:
+    """`(later, earlier)` index pairs for consecutive pieces of a split that share a
+    touchpoint (GRPH-2730). Two pieces editing one file cannot be built at the same
+    time — the drain did exactly that on GRPH-P2's "Diagram blocks" and the later piece
+    came back for rework. The later piece depends on the piece before it, in piece
+    order; pieces that share nothing keep only the semantic split link."""
+    return [(i, i - 1) for i in range(1, len(touchpoints))
+            if set(touchpoints[i]) & set(touchpoints[i - 1])]
+
+
 def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
     """File accepted pieces blocked, link them, then move the ones with nothing else
     holding them to backlog. One commit, so a drain never sees a backlog row that
@@ -9988,6 +9998,18 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
                 project_id=prd.project_id, a=item.id, b=first.id, type="semantic",
                 reason=f"split of {section}", confidence=1.0,
             ))
+    # GRPH-2730. Consecutive pieces that share a file are ordered, not just related:
+    # a semantic link does not hold a piece out of the drain's ready set.
+    for later, earlier in _split_file_deps([s.get("touchpoints") or [] for s in subs]):
+        later_name = subs[later].get("heading") or _REMAINDER_HEADING
+        earlier_name = subs[earlier].get("heading") or _REMAINDER_HEADING
+        db.add(Link(
+            project_id=prd.project_id, a=made[later][0].id, b=made[earlier][0].id,
+            type="dependency",
+            reason=(f"decompose_prd: {section} — piece {later_name} shares files with "
+                    f"piece {earlier_name}, so it builds after it"),
+            confidence=1.0,
+        ))
     for item, blocker in made:
         if blocker:
             item.status = "blocked"
@@ -11002,7 +11024,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     on it at create; a clause-less piece is never offered (GRPH-1946). ``unfiled_pieces`` lists
     any suggested piece whose clauses landed on no created item; it is null when
     ``create`` is false, because nothing was filed and an empty list would read as a
-    clean pass. A section dependency is written onto each filed piece."""
+    clean pass. A section dependency is written onto each filed piece. Consecutive
+    pieces of a split that share a touchpoint are ordered: the later piece depends on
+    the one before it, in piece order, so a drain never builds two pieces editing one
+    file at the same time (GRPH-2730). Each piece's ``depends_on_piece`` names that
+    heading in the dry run, and ``create=True`` writes it as a dependency link; pieces
+    that share no touchpoint keep only the semantic split link."""
     from app.services import design_sets as design_svc
     from app.services import links as links_svc
 
@@ -11511,6 +11538,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *given]))
             claimed_by_pieces = [
                 list(dict.fromkeys([*c, *given])) for c in claimed_by_pieces]
+        # GRPH-2730. The same ordering the filing writes, shown before anything is
+        # created: the heading of the piece before this one it shares files with, or
+        # None. Always present on a piece — None means no shared-file dependency.
+        for sub in sub_items:
+            sub["depends_on_piece"] = None
+        for later, earlier in _split_file_deps([s["touchpoints"] for s in sub_items]):
+            sub_items[later]["depends_on_piece"] = sub_items[earlier]["heading"]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own
