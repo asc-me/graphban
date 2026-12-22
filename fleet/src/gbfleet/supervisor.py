@@ -560,6 +560,11 @@ class Wave:
     #: the item is still ready. Empty means none were refused. A missing list would
     #: read the same way, which is how a drain exited idle for hours.
     delegate_refused: list[dict] = field(default_factory=list)
+    #: GRPH-2701. `{item, paths}` for a ready item whose touchpoints name no file in
+    #: this repo, though a top-level directory they name does. Empty means this pass
+    #: found none. A missing list would read as "another repo", which is how a wrong
+    #: path sat for hours with the drain calling it someone else's.
+    touchpoints_missing: list[dict] = field(default_factory=list)
     #: GRPH-2576. What `list_project_links` said about filing. None means the drain
     #: did not read links — not the same as none gone. "" means it read and none
     #: are gone. "the link is gone" is the sentence when a row's filing says so.

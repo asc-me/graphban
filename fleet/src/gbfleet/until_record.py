@@ -305,7 +305,8 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
         found = outcome_mod.scope_state(
             items, seated=key in seated, closed=_prd_status(planner, key) == "closed",
             dependency_holds=holds, review_waits=list(wave.review_waits),
-            delegate_refused=list(wave.delegate_refused))
+            delegate_refused=list(wave.delegate_refused),
+            touchpoints_missing=list(wave.touchpoints_missing))
         if found.state == outcome_mod.DRAINED:
             landing = sorted(merging & {i.id for i in items})
             if landing:
