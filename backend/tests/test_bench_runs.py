@@ -330,3 +330,81 @@ def test_posting_a_run_archives_its_scratch_project_and_keeps_the_baseline(clien
 def test_an_open_run_keeps_its_scratch_project(client, env):
     out = _open(client, env).json()
     assert not _archived(out["project_id"])
+
+
+def test_a_partial_post_archives_the_runs_scratch_project(client, env):
+    """A per-task invocation posts once: planned=3 with one outcome is a finished run
+    (GRPH-2656). The baseline stays partial and readable; the next task's own run is
+    archived the same way, and a run that has not posted keeps its project."""
+    first = _open(client, env).json()
+    one = {"task_id": "t1", "outcome": "check_green", "capabilities": ["A1"], "tokens": 10}
+    r = _post(client, env, run_id=first["id"], planned=3, outcomes=[one])
+    assert r.status_code == 201, r.text
+    assert r.json()["status"] == "partial"
+    assert _archived(first["project_id"])
+    from app.security.apikey import verify_api_key
+    with SessionLocal() as db:
+        assert verify_api_key(db, first["api_key"]) is None
+
+    second = _open(client, env).json()
+    r = _post(client, env, run_id=second["id"], planned=3, outcomes=[
+        {"task_id": "t2", "outcome": "check_green", "capabilities": ["A1"]}])
+    assert r.status_code == 201, r.text
+    assert r.json()["tasks_done"] == 2 and r.json()["status"] == "partial"
+    assert _archived(second["project_id"])
+
+    still_open = _open(client, env).json()
+    assert not _archived(still_open["project_id"])
+
+    res = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"])
+    assert res.status_code == 200
+    rows = res.json()["results"]
+    assert len(rows) == 1 and rows[0]["status"] == "partial"
+    assert rows[0]["run_id"] == first["id"] and rows[0]["tasks_done"] == 2
+
+
+def test_0296_archives_a_posted_run_and_leaves_an_open_one():
+    """The one-time cleanup agrees with the service: any run that has a baseline is
+    archived, partial or not. A run with no baseline stays (GRPH-2656)."""
+    import importlib.util
+    import pathlib
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, text
+
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE projects (id VARCHAR PRIMARY KEY, archived_at TIMESTAMP, "
+            "archived_reason TEXT)"))
+        conn.execute(text("CREATE TABLE bench_runs (id VARCHAR PRIMARY KEY, project_id VARCHAR)"))
+        conn.execute(text("CREATE TABLE bench_baselines (id VARCHAR PRIMARY KEY, run_id VARCHAR)"))
+        conn.execute(text(
+            "CREATE TABLE api_keys (id VARCHAR PRIMARY KEY, project_id VARCHAR, revoked INTEGER)"))
+        conn.execute(text(
+            "INSERT INTO projects VALUES ('posted', NULL, ''), ('open', NULL, '')"))
+        conn.execute(text(
+            "INSERT INTO bench_runs VALUES ('run-posted', 'posted'), ('run-open', 'open')"))
+        conn.execute(text("INSERT INTO bench_baselines VALUES ('b1', 'run-posted')"))
+        conn.execute(text(
+            "INSERT INTO api_keys VALUES ('k-posted', 'posted', 0), ('k-open', 'open', 0)"))
+    path = (pathlib.Path(__file__).parents[1] / "alembic" / "versions"
+            / "0296_archive_posted_bench_scratch.py")
+    spec = importlib.util.spec_from_file_location("mig_0296", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with eng.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mod.upgrade()
+    with eng.connect() as conn:
+        posted_at, reason = conn.execute(text(
+            "SELECT archived_at IS NOT NULL, archived_reason FROM projects WHERE id='posted'"
+        )).one()
+        opened = conn.execute(text(
+            "SELECT archived_at IS NOT NULL FROM projects WHERE id='open'")).scalar()
+        keys = dict(conn.execute(text("SELECT project_id, revoked FROM api_keys")).all())
+    assert posted_at == 1 and "GRPH-2656" in reason
+    assert opened == 0
+    assert keys == {"posted": 1, "open": 0}

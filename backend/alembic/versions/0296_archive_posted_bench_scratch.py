@@ -1,15 +1,19 @@
 """Archive the scratch projects of bench runs that already posted (GRPH-2656).
 
-`bench.post_result` now archives a run's scratch project when its baseline is complete. This
-retires the ones left behind before that: a scratch project whose run has a posted baseline is
-archived once and its keys revoked. A run with no baseline (still open) is left alone.
+`bench.post_result` archives a run's scratch project on any post that carries the run,
+partial or not: a run posts once. This retires the ones left behind before that. A
+scratch project whose run has a posted baseline — partial or complete — is archived
+once and its keys revoked. A run with no baseline (still open) is left alone.
+
+Revision ID: 0296
+Revises: 0295
 """
 from typing import Sequence, Union
 
 from alembic import op
 
-revision: str = "0287"
-down_revision: Union[str, None] = "0286"
+revision: str = "0296"
+down_revision: Union[str, None] = "0295"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
