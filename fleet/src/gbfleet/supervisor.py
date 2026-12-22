@@ -3113,6 +3113,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
                 child.adapter, git_paths, child.stdout_text())
         _note_touchpoints(wave, child, client)
         _note_staleness(wave, tree, client)
+        own = _batch_mate_branches(child, tree.repo)
+        _gate_reaped_mates(wave, child, tree.repo, own, client)
         salvaged = reaped.disposition is wt_mod.Disposition.SALVAGED
         _publish(wave, tree, client=client, child=child,
                  propose_prs=not salvaged, base_branch=base_branch)
@@ -3123,8 +3125,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
                           commit or "", base=tree.base, reason=why)
         else:
             _note_batch_salvage(wave, client, tree, reaped)
-        _record_build_outcome(wave, client, tree, held, reaped,
-                              batch=_batch_mate_branches(child, tree.repo))
+        _record_build_outcome(wave, client, tree, held, reaped, batch=own)
         _record_reaped(wave, child, reaped)
 
 
@@ -3452,7 +3453,11 @@ def _note_touchpoints(wave: Wave, child: Child, client: Graphban | None = None) 
     unread: list[str] = []
     if history:
         unread.append(history)
-    for item_id in _branch_items(child):
+    # A batch's later items are on branches of their own (GRPH-2644): their declarations are
+    # not this branch's operand, and a stray file here is not theirs to answer for. They are
+    # gated on their own branches (`_gate_batch_mates`), never judged on this one.
+    items = [i for i in _branch_items(child) if i not in _batch_mates(child)]
+    for item_id in items:
         now, why = _declared_now(client, item_id)
         if now is None:
             unread.append(f"{item_id}: {why}")
@@ -3461,8 +3466,7 @@ def _note_touchpoints(wave: Wave, child: Child, client: Graphban | None = None) 
     if unread:
         wave.declared_unread[child.branch] = "; ".join(unread)
     if declared:
-        _undeclared_on(wave, client, child, child.branch, measured, declared,
-                       _branch_items(child))
+        _undeclared_on(wave, client, child, child.branch, measured, declared, items)
     # Recomputed over every branch measured so far, so the last reap holds the whole wave's
     # answer — a pairwise check at each reap would miss the pair reaped either side of it.
     wave.collided = tp_mod.overlaps(wave.touched)
@@ -4153,6 +4157,16 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
 
 
+def _batch_mates(child) -> set[str]:
+    """The LATER items of a batch child — each is built on a branch of its own (GRPH-2644).
+
+    None of them is judged on the child's branch, which is the FIRST item's: their work is
+    not on it, so its gate, its proposal and its merge-main are not theirs to answer for.
+    Empty for a child that is not a batch. The branch each is built on is `_batch_mate_branches`.
+    """
+    return {str(i) for i, _ in tuple(getattr(child, "batch", None) or ())[1:] if i}
+
+
 def _batch_mate_branches(child, repo: Path) -> dict[str, str]:
     """Each LATER item of a batch child -> the branch it is built on (GRPH-2562).
 
@@ -4257,6 +4271,25 @@ def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
             _hold_undeclared(wave, client, [item], branch, missing, in_review={item})
             continue
         wave.review_publish_tried[branch] = head
+
+
+def _gate_reaped_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
+                       client: Graphban | None) -> None:
+    """Gate a batch child's later items on their OWN branches at reap (GRPH-2644).
+
+    The running gate (`_publish_in_review` → `_gate_batch_mates`) only runs while the child is
+    alive. A mate that reached `review` as the worker exited would otherwise never be gated on
+    its own branch, and the lead's gate is not its gate. Each mate in review is measured on its
+    own branch against its own declaration, exactly as the running gate does: a pass posts
+    nothing, a stray file is held on that mate's branch — never on the first item's. A head the
+    running gate already judged is skipped (`review_publish_tried`), so this is idempotent.
+    """
+    if not own:
+        return
+    in_review = _ids_in_review(client)
+    if in_review is None:
+        return
+    _gate_batch_mates(wave, child, repo, own, in_review, client)
 
 
 def _move_if_rejected(wave: Wave, client: Graphban | None, repo: Path, branch: str,
@@ -4455,10 +4488,14 @@ def _proposal_items(tree: Worktree, child: Child | None) -> list[str]:
     for GRPH-1562". With none named, the old reading stands, and the single-item gate in
     `propose_branch` refuses a branch carrying another item's commits.
     """
-    held = [i for i in ((child.held_items if child else []) or []) if i]
+    # A batch's later items are proposed on their own branches, never on this one (GRPH-2644):
+    # keeping them out of the fallback too, so a lead whose commits name no item does not
+    # propose — and so hold or merge-main — a mate on the lead's branch for the lead's files.
+    mates = _batch_mates(child) if child is not None else set()
+    held = [i for i in ((child.held_items if child else []) or []) if i and i not in mates]
     if child is None or not tree.base:
         return held
-    known = _branch_items(child)
+    known = [i for i in _branch_items(child) if i not in mates]
     named: list[str] = []
     for _sha, ids in wt_mod.attributed_commits(tree.repo, tree.branch, tree.base, known):
         named += [i for i in ids if i in known and i not in named]
@@ -6992,6 +7029,8 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             )
         _note_touchpoints(wave, child, client)
         _note_staleness(wave, tree, client)
+        own = _batch_mate_branches(child, tree.repo)
+        _gate_reaped_mates(wave, child, tree.repo, own, client)
         salvaged = reaped.disposition is wt_mod.Disposition.SALVAGED
         _publish(wave, tree, client=client, child=child,
                  propose_prs=not salvaged, base_branch=base_branch)
@@ -7002,8 +7041,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
                           commit or "", base=tree.base, reason=why)
         else:
             _note_batch_salvage(wave, client, tree, reaped)
-        _record_build_outcome(wave, client, tree, held, reaped,
-                              batch=_batch_mate_branches(child, tree.repo))
+        _record_build_outcome(wave, client, tree, held, reaped, batch=own)
         if not _inside(child.seat_path, child.worktree):
             seat_mod.remove(child.seat_path)
 
