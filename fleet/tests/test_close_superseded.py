@@ -66,6 +66,9 @@ class _Gh:
             if not self.reopen_ok:
                 return subprocess.CompletedProcess(argv, 1, "", "failed to reopen")
             return ok("reopened\n")
+        if (argv[0] == "gh" and argv[1:2] == ["api"] and "pulls" in " ".join(argv)
+                and "-X" not in argv and "POST" not in argv):
+            return ok("[]")
         if argv[1:2] == ["api"]:
             # `gh api <path>` is one verb plus a path, not "api <path>" as two words.
             if "--jq" in argv and argv[argv.index("--jq") + 1] == ".status":

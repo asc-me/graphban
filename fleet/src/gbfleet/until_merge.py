@@ -445,6 +445,9 @@ def ci_run_in_progress(repo: Path, row: dict, logged: set | None = None) -> str:
             ["gh", "run", "list", "--branch", branch, "--limit", "50",
              "--json", "databaseId,status,name,headSha"],
             cwd=str(repo), capture_output=True, text=True, timeout=60)
+        from . import github_budget
+        github_budget.note_call(("run", "list"))
+        github_budget.note_result(done)
         if done.returncode != 0:
             return ""
         runs = json.loads(done.stdout or "[]")
@@ -1286,11 +1289,10 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     from .supervisor import _branch_head
     if not branch or not _forge_remote(repo) or not propose.find():
         return False
-    try:
-        auth = propose._gh(repo, "auth", "status")
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if auth.returncode != 0:
+    # A confirmed login is cached for the run; a refusal or an unread probe asks
+    # again, so one blip does not refuse this opener for the rest of the drain
+    # (GRPH-2635).
+    if wt_mod.gh_logged_in(repo) is not True:
         return False
     base = (base or "").strip()
     if not base:

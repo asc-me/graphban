@@ -75,6 +75,9 @@ class _Gh:
             return ok("[]")
         if verb == "pr create":
             return ok(self.create_url + "\n")
+        if (argv[0] == "gh" and "api" in argv[1:4] and "pulls" in " ".join(argv)
+                and "-X" not in argv and "POST" not in argv):
+            return ok(json.dumps(self.merged))
         raise AssertionError(f"unexpected gh call: {argv}")
 
 

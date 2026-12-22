@@ -114,6 +114,9 @@ class _ShaForge:
             return subprocess.CompletedProcess(argv, 0, json.dumps(self.pr), "")
         if verb == "pr list":
             return subprocess.CompletedProcess(argv, 0, "[]", "")
+        if (argv[0] == "gh" and "api" in argv[1:4] and "pulls" in " ".join(argv)
+                and "-X" not in argv and "POST" not in argv):
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
         raise AssertionError(argv)
 
 

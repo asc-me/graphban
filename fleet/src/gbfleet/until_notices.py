@@ -431,32 +431,32 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     """Every PR's state and head, or None when `gh` cannot answer (GRPH-2234).
 
     None is "unknown", and the prune then deletes nothing: an unread listing is not
-    "no open PR".
+    "no open PR". Read over conditional REST (GRPH-2635): a 304 reuses the rows this
+    run already has and spends no GraphQL points and no REST quota.
     """
-    from . import github_rate
-    # GRPH-2633. A spent GraphQL budget is not asked again before the reset (the pr
-    # lookups speak GraphQL, GRPH-1752's rule). The gate's answer reads as the same limit,
-    # so this is an unread listing — the prune deletes nothing.
-    if github_rate.gate(repo, limit="graphql") is not None:
-        return None
-    try:
+    from . import github_budget, github_rate
+
+    def _run(argv, timeout=120.0):
+        # GRPH-2633. The listing is a conditional REST read (GRPH-2635), so it draws on
+        # the REST core quota: a spent REST budget is not asked again before the reset.
+        # The gate's answer reads as the same limit, so this is an unread listing — the
+        # prune deletes nothing.
+        blocked = github_rate.gate(repo, limit="rest")
+        if blocked is not None:
+            return blocked
         done = subprocess.run(
-            ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
-             "--json", "state,headRefName,headRefOid"],
-            cwd=str(repo), capture_output=True, text=True, timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    github_rate.note(done, repo=repo)
-    if done.returncode != 0:
-        return None
+            argv, cwd=str(repo), capture_output=True, text=True, timeout=timeout)
+        github_rate.note(done, repo=repo)
+        github_budget.note_call(argv)
+        github_budget.note_result(done)
+        return done
+
     try:
-        rows = json.loads(done.stdout or "[]")
-    except ValueError:
+        rows, _line = github_budget.listing(
+            repo, "all", "state,headRefName,headRefOid", PRUNE_PR_LIMIT, run=_run)
+    except (OSError, subprocess.SubprocessError):
         return None
-    if not isinstance(rows, list):
-        return None
-    return [r for r in rows if isinstance(r, dict)]
+    return rows
 
 
 def notify_worktree_unavailable(planner: Graphban, *, item: str, path: str,

@@ -3198,8 +3198,15 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     Only the exit code and the no-credential text are read; the output, which can name a
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
+
+    A confirmed login is cached for the run per host (GRPH-2635); a refusal or an
+    unread probe is NOT cached, so the next check probes again — one network blip must
+    not refuse PR opens for the rest of a drain, and `gh auth login` must take effect
+    without a restart. A later `gh` call that fails on authentication forgets the
+    cached True, and the next check probes again. A cache hit still touches the loop,
+    so a quiet auth check is not a silent drain.
     """
-    from . import github_rate, observe
+    from . import github_budget, github_rate, observe
 
     observe.touch_loop()
     # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
@@ -3207,17 +3214,25 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     # is not "not logged in": the credential is fine; the allowance is what waits.
     if github_rate.gate(repo) is not None:
         return None
+    host = github_budget.host_of(repo)
+    if github_budget.cached_auth(host) is True:
+        return True
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
                               text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
+        github_budget.note_call(("auth", "status"))
         return None
     github_rate.note(done, repo=repo)
     if done.returncode == 0:
-        return True
-    if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
-        return False
-    return None
+        result: bool | None = True
+    elif gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
+        result = False
+    else:
+        result = None
+    github_budget.store_auth(host, result)
+    github_budget.note_call(("auth", "status"))
+    return result
 
 
 #: How long a capability probe may block the until loop. A real push or a `gh`
@@ -3272,7 +3287,10 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    from . import github_budget
     github_rate.note(done, repo=repo)
+    github_budget.note_call(("pr", "list"))
+    github_budget.note_result(done)
     if done.returncode == 0:
         return True
     text = f"{done.stderr or ''}\n{done.stdout or ''}"

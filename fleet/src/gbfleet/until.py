@@ -781,6 +781,12 @@ def run(
 
             def _cycle() -> Report:
               nonlocal loop_minted, stall, mark, cycles
+              from . import github_budget
+              with github_budget.meter(repo):
+                return _one_cycle()
+
+            def _one_cycle() -> Report:
+              nonlocal loop_minted, stall, mark, cycles
               if cycles:
                 # A later pass of this process starts as a new process would: a stop a
                 # person lifted during the wait is read, and nothing is carried over from

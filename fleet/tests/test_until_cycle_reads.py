@@ -155,7 +155,10 @@ def test_the_cycle_event_is_server_time_before_the_first_delegation(
     names = [name for name, _ in events]
     assert "cycle" in names and "delegated" in names
     assert names.index("cycle") < names.index("delegated")
-    cycle = next(fields for name, fields in events if name == "cycle")
+    # The server-time event stays the first `cycle`. A later one is the GitHub
+    # spend for that pass (GRPH-2635); it is not this event.
+    cycle = next(fields for name, fields in events
+                 if name == "cycle" and fields.get("detail") == "server time before first delegation")
     assert cycle["server_s"] < 120
-    assert cycle["detail"] == "server time before first delegation"
-    assert sum(1 for name, _ in events if name == "cycle") == 1
+    assert sum(1 for name, fields in events
+               if name == "cycle" and fields.get("detail") == "server time before first delegation") == 1

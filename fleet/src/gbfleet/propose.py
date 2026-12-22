@@ -72,13 +72,15 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
-    from . import github_rate
+    from . import github_budget, github_rate
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
     done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
                           timeout=timeout)
     github_rate.note(done, repo=repo)
+    github_budget.note_call(args)
+    github_budget.note_result(done)
     return done
 
 
@@ -822,7 +824,20 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
     A listing that cannot be read still answers [] to callers of `open_prs` /
     `merged_prs`. The line is how `propose` tells "GitHub said nothing" from "GitHub
     refused to say", and only the second one stops a create.
+
+    The merged listing is the one every cycle re-read in full over GraphQL (GRPH-2635).
+    It is a conditional REST GET: a 304 costs no quota and returns the rows already read.
     """
+    if state == "merged":
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(repo, "merged", fields, 200, run=_run)
+        if line:
+            return [], line
+        return rows or [], ""
     done = _gh(repo, "pr", "list", "--state", state, "--limit", "200", "--json", fields)
     if _graphql_rate_limited(done):
         return [], _rate_limit_line(done)
