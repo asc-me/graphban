@@ -62,7 +62,16 @@ def _status(report: Report, name: str) -> str:
     )
 
 
+def _grok_probe_answered(binary, reported):
+    """A stand-in for the headless MCP call. These tests are not about that call,
+    and the real one starts grok."""
+    from gbfleet.adapters.grok import McpProbe
+    return McpProbe(called=True)
+
+
 def _run(repo: Path, **kw) -> Report:
+    if kw.get("adapter") == "grok" and "grok_probe" not in kw:
+        kw["grok_probe"] = _grok_probe_answered
     return doctor.run(repo=repo, out=io.StringIO(), **kw)
 
 

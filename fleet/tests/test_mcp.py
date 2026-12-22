@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -297,8 +298,182 @@ def test_spawn_resumes_a_salvage_orphan_without_injected_items(
     try:
         assert value["branch"] == dead.branch, value
         assert (Path(value["worktree"]) / "wip.py").read_text(encoding="utf-8") == "keep-me\n"
+        # Not a divert: the slot stays the branch's own last segment (GRPH-2736).
+        assert Path(value["worktree"]).name == "wave-1-resume", value["worktree"]
     finally:
         _call(fleet, "stop", agent_id=value["agent_id"])
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def _commit(path: Path, name: str, body: str, message: str) -> str:
+    (path / name).write_text(body, encoding="utf-8")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-qm", message)
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _orphan_late(
+    repo: Path, workspace: Path, slot: str, item: str, *,
+    sha: bool = False, sha_len: int = 8, nested: bool = False,
+) -> str:
+    """A `<cut>--<item>--late` salvage orphan, or `--late-<sha>` when `sha` is set.
+
+    `nested` names a divert of that divert: `<cut>--<item>--late--<item>--late`.
+    The branch it was cut from stays, and its tip is not a salvage, so `choose_resume`
+    offers the divert.
+    """
+    tree = create(repo, workspace / f"cut-{slot}", "w", slot)
+    _commit(tree.path, "work.py", f"{item} work\n", f"{item}: work")
+    late = f"{tree.branch}--{item}--late"
+    _git(repo, "branch", late, tree.branch)
+    side = workspace / f"side-{slot}"
+    _git(repo, "worktree", "add", "-q", str(side), late)
+    if nested:
+        _commit(side, "mid.py", f"mid-{item}\n", f"{item}: divert")
+        _git(repo, "worktree", "remove", str(side))
+        nested_name = f"{late}--{item}--late"
+        _git(repo, "branch", nested_name, late)
+        late = nested_name
+        side = workspace / f"side-{slot}-nested"
+        _git(repo, "worktree", "add", "-q", str(side), late)
+    tip = _commit(side, "wip.py", f"keep-{item}\n", salvage_message("fake", [item]))
+    if sha:
+        named = f"{late}-{tip[:sha_len]}"
+        _git(repo, "branch", "-m", late, named)
+        late = named
+    _git(repo, "worktree", "remove", str(side))
+    _git(repo, "worktree", "remove", str(tree.path))
+    return late
+
+
+def _fleet_for(repo: Path, workspace: Path, scripts, items: list[dict]) -> Fleet:
+    return Fleet(
+        repo=repo,
+        workspace=workspace,
+        client=_server(workspace, items=items),
+        launch_for=lambda name, model="", tuning=None: _factory(
+            scripts, "works_then_waits", adapter=name
+        ),
+    )
+
+
+def test_two_mcp_spawns_resume_different_late_diverts_onto_distinct_paths(
+    git_repo: Path, tmp_path: Path, scripts,
+):
+    """GRPH-2736. `<branch>--<item>--late` ends in `late`, so both spawns used to
+    check out `<wave>-late-resume` and the second found that path already there.
+
+    Sabotage: `slot = orphan.branch.rsplit("-", 1)[-1]` in `call_tool('spawn')`
+    makes the second spawn miss its divert because `wave-late-resume` already exists.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    late1 = _orphan_late(git_repo, workspace, "4", "GRPH-1")
+    late2 = _orphan_late(git_repo, workspace, "5", "GRPH-2")
+    fleet = _fleet_for(git_repo, workspace, scripts, [
+        {"id": "GRPH-1", "status": "next", "claimed_by": ""},
+        {"id": "GRPH-2", "status": "next", "claimed_by": ""},
+    ])
+    started: list[str] = []
+    try:
+        first = _value(_call(
+            fleet, "spawn", adapter="fake", enrolment_code="WORKER-1", item="GRPH-1",
+        ))
+        started.append(first["agent_id"])
+        second = _value(_call(
+            fleet, "spawn", adapter="fake", enrolment_code="WORKER-2", item="GRPH-2",
+        ))
+        started.append(second["agent_id"])
+        assert first["branch"] == late1, first
+        shared = workspace / "wave-late-resume"
+        assert second["branch"] == late2, (
+            f"{late2}: {shared} already exists; not resuming "
+            f"(second spawn took {second['branch']} at {second['worktree']})"
+            if shared.exists() else
+            f"second spawn took {second['branch']} at {second['worktree']}"
+        )
+        assert Path(first["worktree"]).name == "wave-4-resume", first["worktree"]
+        assert Path(second["worktree"]).name == "wave-5-resume", second["worktree"]
+        assert Path(first["worktree"]) != Path(second["worktree"])
+        assert (Path(first["worktree"]) / "wip.py").read_text(encoding="utf-8") == "keep-GRPH-1\n"
+        assert (Path(second["worktree"]) / "wip.py").read_text(encoding="utf-8") == "keep-GRPH-2\n"
+        assert fleet.wave.resumed == [late1, late2]
+    finally:
+        for agent_id in started:
+            _call(fleet, "stop", agent_id=agent_id)
+
+
+def test_a_late_sha_divert_uses_the_slot_of_the_branch_it_was_cut_from(
+    git_repo: Path, tmp_path: Path, scripts,
+):
+    """GRPH-2736. `<cut>--<item>--late-<sha>` is the same divert. The sha is not a slot."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    late = _orphan_late(git_repo, workspace, "6", "GRPH-3", sha=True, sha_len=12)
+    assert late.rsplit("-", 1)[-1] != "6"
+    assert len(late.rsplit("-", 1)[-1]) == 12
+    fleet = _fleet_for(git_repo, workspace, scripts, [
+        {"id": "GRPH-3", "status": "next", "claimed_by": ""},
+    ])
+    value = _value(_call(
+        fleet, "spawn", adapter="fake", enrolment_code="WORKER-1", item="GRPH-3",
+    ))
+    try:
+        assert value["branch"] == late, value
+        assert Path(value["worktree"]).name == "wave-6-resume", value["worktree"]
+        assert (Path(value["worktree"]) / "wip.py").read_text(encoding="utf-8") == "keep-GRPH-3\n"
+    finally:
+        _call(fleet, "stop", agent_id=value["agent_id"])
+
+
+def test_two_mcp_spawns_resume_diverts_of_diverts_onto_distinct_paths(
+    git_repo: Path, tmp_path: Path, scripts,
+):
+    """GRPH-2736. A divert of a divert still ends in `late`. Stripping one tail
+    leaves slot `late`, so two such spawns share `<wave>-late-resume`.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    late1 = _orphan_late(git_repo, workspace, "7", "GRPH-4", nested=True)
+    late2 = _orphan_late(git_repo, workspace, "8", "GRPH-5", nested=True)
+    assert late1.endswith("--GRPH-4--late--GRPH-4--late"), late1
+    assert late2.endswith("--GRPH-5--late--GRPH-5--late"), late2
+    fleet = _fleet_for(git_repo, workspace, scripts, [
+        {"id": "GRPH-4", "status": "next", "claimed_by": ""},
+        {"id": "GRPH-5", "status": "next", "claimed_by": ""},
+    ])
+    started: list[str] = []
+    try:
+        first = _value(_call(
+            fleet, "spawn", adapter="fake", enrolment_code="WORKER-1", item="GRPH-4",
+        ))
+        started.append(first["agent_id"])
+        second = _value(_call(
+            fleet, "spawn", adapter="fake", enrolment_code="WORKER-2", item="GRPH-5",
+        ))
+        started.append(second["agent_id"])
+        assert first["branch"] == late1, first
+        shared = workspace / "wave-late-resume"
+        assert second["branch"] == late2, (
+            f"{late2}: {shared} already exists; not resuming "
+            f"(second spawn took {second['branch']} at {second['worktree']})"
+            if shared.exists() else
+            f"second spawn took {second['branch']} at {second['worktree']}"
+        )
+        assert Path(first["worktree"]).name == "wave-7-resume", first["worktree"]
+        assert Path(second["worktree"]).name == "wave-8-resume", second["worktree"]
+        assert Path(first["worktree"]) != Path(second["worktree"])
+        assert (Path(first["worktree"]) / "wip.py").read_text(encoding="utf-8") == "keep-GRPH-4\n"
+        assert (Path(second["worktree"]) / "wip.py").read_text(encoding="utf-8") == "keep-GRPH-5\n"
+        assert fleet.wave.resumed == [late1, late2]
+    finally:
+        for agent_id in started:
+            _call(fleet, "stop", agent_id=agent_id)
 
 
 # --- GRPH-1012: the ref is fetched per spawn, the rule is not -------------------------

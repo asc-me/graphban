@@ -672,7 +672,11 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
         # one child's work was started under a different item (GRPH-1053).
         orphan = wt_mod.take_resume(resumes, item or None)
         if orphan is not None:
-            slot = orphan.branch.rsplit("-", 1)[-1] or slot
+            # A `--late` divert's last segment is `late` or a sha, so two items
+            # in one wave shared `<wave>-late-resume` (GRPH-2736). The slot is
+            # the branch the divert was cut from, including a divert of a divert
+            # and an 8–40 hex `--late-<sha>` (worktree.resume_slot, GRPH-2735).
+            slot = wt_mod.resume_slot(orphan.branch) or slot
             try:
                 tree = wt_mod.resume(
                     fleet.repo, fleet.workspace / f"{wave}-{slot}-resume", orphan,
