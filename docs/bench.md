@@ -1,0 +1,220 @@
+# How gbfleet bench measures a model
+
+`gbfleet bench` measures a coding model on work taken from a real project. It does not use
+puzzles. The model runs under the same fleet supervision as any other child: the same
+registration window, wall clock, reap and salvage. It gets an ordinary brief, and a check it
+never saw decides the result.
+
+This page is the source for the methodology page on graphban.dev. The site is built from this
+file so the two cannot drift. `fleet/tests/test_bench_doc.py` checks that every `gbfleet bench`
+command below is one the CLI accepts.
+
+## The two suites
+
+A **suite** is a versioned list of tasks. Each task has a base commit, a brief (title,
+description, acceptance), touchpoints, and a check (a test command and the test files it runs).
+
+- **The template suite** (`gbfleet-template`) ships inside gbfleet, in
+  `fleet/src/gbfleet/bench/template/suite.toml`. Its tasks run against a small fixture
+  repository that gbfleet builds the same way every time, so running it needs none of your
+  code. It has build tasks and review tasks and covers the capability leaves A1, A3, A5, C1,
+  C2, E1, E2, H5, F1 and F2. `gbfleet bench list` prints its id, version and task count. It has
+  its own version, which goes up whenever its manifest or fixture changes.
+- **The repo suite** is harvested from one project's own merged history (see below) and is
+  stored on that project's Graphban server. It covers the leaves the template cannot, such as
+  the B family, because its tasks are real changes to real code. Its version goes up each time
+  tasks are adopted into it.
+
+Template results and repo-suite results are always reported apart. They are never added into
+one score.
+
+## How harvest picks a merge
+
+`gbfleet bench harvest` scans the first-parent merges on the default branch (180 days back by
+default, at most 50 merges). For each merge it:
+
+1. Takes the test files the merge **added or changed**. A merge that touched no test file is
+   dropped as `no_tests`.
+2. Runs those tests 3 times at the merge's **first parent** with the merge's test files laid
+   over it. Every run must be **red**. If they pass, the merge is dropped as
+   `green_at_parent`.
+3. Runs them 3 times **at the merge**. Every run must be **green**. If they fail, the merge is
+   dropped as `red_at_merge`.
+4. Drops the merge as `flaky` if the 3 runs at either point disagree.
+
+If a merge's tests span more than one component, such as `backend/` and `fleet/`, each
+component's tests must pass this check separately.
+
+A merge that passes becomes a **candidate**. Its base is the first parent, its reference
+solution is the merge, and its touchpoints are the non-test files the merge changed. Harvest
+only reads git and runs tests. It writes nothing to the server. It saves candidates in the
+repository's git directory and prints one line per candidate and one per dropped merge with
+the reason.
+
+`gbfleet bench adopt` posts the candidates you choose to the repo suite. A candidate needs a
+spec to become a brief: the work item it names, or failing that the merge's commit body. A
+candidate with neither is refused as `no_spec`. Adopt writes against the suite's current
+version, so two people adopting at once cannot overwrite each other.
+
+## Held-out tests
+
+A build task's check runs the tests the reference solution added or changed. The child must not
+see them, or it would be writing to the answer.
+
+For each build task, `gbfleet bench run` cuts a worktree at the task's base commit. It then
+**holds out** the check's test files. A test file the base did not have is deleted. A test file
+the base already had is reset to its version at the base. The child is spawned in that tree
+with only the brief. It has to write its own tests too.
+
+When the child finishes, the check runs on the child's branch with the held-out files
+**restored** from the reference solution. The task's outcome is:
+
+- `check_green`: the restored tests pass. This is the only build outcome that counts as a
+  success.
+- `check_red`: the child pushed work and the restored tests fail.
+- `no_branch`: the child pushed nothing beyond the base.
+- `timed_out`: the child ran past its wall clock. The check is not run.
+- `never_registered`, `harness_error` or `vendor_refused`: see "What is excluded" below.
+
+## Review tasks: a seeded defect and a clean control
+
+A review task gives a reviewer a commit and a brief and asks for a verdict: `bounce` or
+`sign_off`. Each review task comes in two kinds:
+
+- **Seeded defect** (`expect = bounce`): the change with a known bug planted in it. For the
+  repo suite, the bug comes from a red sabotage recorded on the original item, applied to the
+  merge. A sabotage that cannot be applied mechanically is dropped as
+  `mutation_not_applicable`.
+- **Clean control** (`expect = sign_off`): the same change with no bug planted.
+
+Before a reviewer is spawned, the task is checked. The seeded defect must make its check red,
+and the clean control must leave it green. A task that fails this records `harness_error`, not
+a verdict. Review is scored two ways:
+
+- **F1 (precision)**: of the reviewer's bounces, the share that were on a seeded defect.
+- **F2 (recall)**: of the seeded defects, the share the reviewer bounced.
+
+A clean control is what makes precision mean something. Without one, a reviewer that bounces
+everything would look perfect.
+
+## The validity guard
+
+A task can only measure models if it tells them apart. A task that every model fails, or that
+fails for a reason the brief never mentioned, measures nothing. Before a run's numbers are
+published, every task it scored must pass two checks:
+
+- **Discriminates**: the check is red at the task's base and green at its reference solution.
+  For a review task, red on the seeded defect and green on the clean control.
+  `gbfleet bench validate` runs this check today, one line per task, and exits 1 if any task
+  fails it.
+- **The brief states what the check checks**: the held-out tests pass against an
+  implementation that follows the brief's words literally. Each build task in the versioned
+  suite manifest carries a hand-written literal implementation of its brief, and the validity
+  check runs the held-out tests against it. This catches a task that rewards guessing a rule
+  the brief never stated. On 2026-12-17, `build-slugify` was red in 8 of 8 runs across three
+  models for exactly that reason (GRPH-2643).
+
+A task that fails either check is listed as invalid, with the reason. Its outcomes are dropped
+from the published rollups. A task that every published model fails in every chosen run is
+flagged with the run ids for a person to look at. It is not dropped automatically, because a
+hard task is not necessarily a broken one.
+
+## What is excluded, and why
+
+Some outcomes say nothing about the model. These are **excluded**: they are not counted as
+scored tasks (n) and not counted as passes. They are shown as a separate excluded count.
+
+- `never_registered`: the child never started work, for example because its binary failed to
+  launch.
+- `harness_error`: the bench's own plumbing failed, for example a worktree could not be cut or
+  a review task failed its pre-check.
+- `vendor_refused`: the vendor's API refused the request, such as a 403. The run measured
+  nothing, and that is not a failure of the harness either.
+
+Counting these as failures would mark a model down for a broken network or an expired key. A
+run with many exclusions shows a large excluded count next to a small n, so a reader can see
+it.
+
+`timed_out`, `no_branch` and `check_red` are **not** excluded. Running out of time or
+delivering nothing is something the model did.
+
+Tokens are whatever the vendor reports. A vendor that reports none is shown as "not
+reported", never as 0.
+
+## The sample floor
+
+A cell scored on fewer than **5** tasks is not shown as a percentage. It is shown as "not
+enough data". At that size a single task changes the figure by 20 points or more. The template
+suite is built so that each leaf it claims has at least 5 tasks. `gbfleet bench validate`
+refuses a template that claims a leaf with fewer.
+
+`gbfleet bench run --quick` runs only a fixed quick sample: the tasks the suite marks quick. A
+quick run is labelled quick and is never shown beside a full run as if the two were
+comparable.
+
+## Reproduce a result on your own repository
+
+Every published row names its suite id and version, and the snapshot it comes from pins each
+task's base commit and brief. You can run the identical task set.
+
+**Running the same tasks does not mean getting the same outcome.** Models are not
+deterministic. The same model, given the same task twice, can pass once and fail once. Expect
+your figures to differ from the published ones, more so on small samples. That is one reason
+for the sample floor.
+
+You need a Graphban server, a project on it, and an agent key in `GBFLEET_API_KEY`. In the
+commands below, replace the example server URL, project id, candidate ids and adapter with your
+own. Run them from your repository's checkout.
+
+Check that the shipped template suite is sound, then run a model against it:
+
+```bash
+gbfleet bench list
+gbfleet bench validate fleet/src/gbfleet/bench/template/suite.toml
+gbfleet bench run --suite template --adapter claude:opus --server https://graphban.example.com --project my-project --dry-run
+gbfleet bench run --suite template --adapter claude:opus --server https://graphban.example.com --project my-project
+```
+
+Harvest candidate tasks from your own merge history. This writes nothing to the server:
+
+```bash
+gbfleet bench harvest --repo . --since 180d --limit 50
+```
+
+Adopt the candidates you want, using the ids harvest printed, then run a model against your
+repo suite:
+
+```bash
+gbfleet bench adopt h-0123456789 h-abcdef0123 --repo . --server https://graphban.example.com --project my-project
+gbfleet bench run --suite repo --adapter claude:opus --repo . --server https://graphban.example.com --project my-project
+```
+
+`--dry-run` lists the tasks, the adapter, the model and the estimated spend, and spawns
+nothing. Run it before a full run. Add `--quick` to run only the quick sample.
+
+Compare two of your runs side by side:
+
+```bash
+gbfleet bench compare RUN_A RUN_B --server https://graphban.example.com --project my-project
+```
+
+## The published snapshot
+
+The benchmarks page on graphban.dev is built from one file: the snapshot the box returns when
+a person names the runs to publish (`POST /api/bench/snapshot`). Nobody edits a number on the
+site. The file's format is
+[`docs/bench-snapshot.schema.json`](bench-snapshot.schema.json), a JSON Schema (draft
+2020-12), and [`docs/bench-snapshot.example.json`](bench-snapshot.example.json) is an example
+of it. `backend/tests/test_bench_snapshot_schema.py` validates the example and a snapshot the
+box builds against the schema, so a field the box writes and the schema does not name fails
+this repository's CI, not the site's.
+
+The site build validates the snapshot against the same schema. A missing or corrupt snapshot,
+or one whose `schema_version` the schema does not name, fails the build. The host publishes
+only a green build, so the live site keeps serving the last good version and nothing partial
+goes live. A change to the format raises `schema_version` and changes the schema in the same
+pull request.
+
+Any string inside a row may be null. Before the snapshot is returned, a scrub pass nulls any
+string that carried an API key, an agent id, a person's or org's name, or an absolute path from
+the machine that ran the bench, and lists where under `redacted`, never what it held.

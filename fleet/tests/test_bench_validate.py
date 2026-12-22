@@ -150,3 +150,72 @@ def test_validate_refuses_a_quick_list_that_drops_a_leaf():
     assert probs and "F2" in probs[0]
     out = V.validate(only, Path("."))
     assert any(v.task == "quick" and v.status == "quick_misses_leaf" for v in out)
+
+
+# GRPH-2649: the held-out tests must pass a literal implementation of the brief.
+PRE_2643_SLUGIFY = "Lowercase `text`, turning each run of non-alphanumerics into one '-'."
+PRE_2643_LITERAL = "import re\n\n\ndef slugify(text):\n    return re.sub(r'[^a-z0-9]+', '-', text.lower())\n"
+
+
+def _slugify_suite(**over):
+    import dataclasses
+
+    from gbfleet.bench import suite as S
+
+    tpl = S.load(S.template_manifest())
+    task = next(t for t in tpl.tasks if t.id == "build-slugify")
+    return dataclasses.replace(tpl, tasks=(dataclasses.replace(task, **over),))
+
+
+def test_template_build_tasks_each_carry_a_literal_implementation():
+    from gbfleet.bench import suite as S
+
+    builds = [t for t in S.load(S.template_manifest()).tasks if t.kind == "build"]
+    assert builds and all(t.literal for t in builds)
+    for t in builds:
+        (mod,) = [p for p in t.touchpoints if p.startswith("pkg/")]
+        assert [p for p, _ in t.literal] == [mod]
+
+
+def test_validate_reports_the_pre_2643_slugify_brief(tmp_path):
+    from gbfleet.bench.template import fixture
+
+    repo = fixture.build(tmp_path / "fx")
+    old = _slugify_suite(
+        description=f"pkg/m1.py holds a stub that raises NotImplementedError. Implement "
+                    f"`slugify(text)`: {PRE_2643_SLUGIFY} Add your own test in tests/test_m1.py.",
+        literal=(("pkg/m1.py", PRE_2643_LITERAL),))
+    (v,) = [v for v in V.validate(old, repo) if v.task == "build-slugify"]
+    assert v.status == "brief_unstated" and "does not state" in v.detail
+    # Sabotage: skipping the literal run lets the same task through as ok.
+    (hid,) = [v for v in V.validate(old, repo, skip_literal=True) if v.task == "build-slugify"]
+    assert hid.ok
+    # The shipped (1.0.4) brief and literal pass.
+    (now,) = [v for v in V.validate(_slugify_suite(), repo) if v.task == "build-slugify"]
+    assert now.ok, now.line()
+
+
+def test_a_build_task_with_no_literal_is_not_valid(tmp_path):
+    from gbfleet.bench.template import fixture
+
+    repo = fixture.build(tmp_path / "fx")
+    (v,) = [v for v in V.validate(_slugify_suite(literal=()), repo) if v.task == "build-slugify"]
+    assert v.status == "no_literal"
+
+
+def test_loader_refuses_a_bad_literal():
+    import pytest
+
+    from gbfleet.bench.suite import SuiteError, parse
+
+    head = '[suite]\nid = "s"\nversion = "1.0.0"\n[[task]]\nid = "t"\nkind = "%s"\n' \
+           'base_sha = "a"\nsize_band = "S"\ncapabilities = ["B7"]\n%s' \
+           '[task.brief]\ntitle = "t"\ndescription = "d"\n' \
+           '[task.check]\ncommand = "x"\ntests = ["t.py"]\n'
+    review = head % ("review", 'ref = "r"\nexpect = "bounce"\n')
+    build = head % ("build", 'reference = "r"\n')
+    with pytest.raises(SuiteError, match="only for a build task"):
+        parse(review + '[task.literal]\n"m.py" = "x"\n')
+    with pytest.raises(SuiteError, match="relative path"):
+        parse(build + '[task.literal]\n"../m.py" = "x"\n')
+    assert parse(build + '[task.literal]\n"m.py" = "x"\n').tasks[0].literal == (("m.py", "x"),)

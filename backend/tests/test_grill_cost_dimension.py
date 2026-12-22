@@ -35,6 +35,19 @@ STATED = (
     "## Acceptance\n\n"
     "- D1 — Cross-project waits: a wait clears when the other item merges.\n"
 )
+# Every run mode, and no call-count word. `_CALL_COST` is the half the other fixtures
+# never isolate: PER_CYCLE names none of the modes, STATED names a call (GRPH-2645).
+MODES_NO_COUNT = (
+    "# Waits\n\n"
+    "## D1 — Cross-project waits\n\n"
+    "On every cycle the drain checks each wait in `fleet/src/gbfleet/until.py` and clears "
+    "it when the other item merges.\n\n"
+    "Scope: a `--prd` run reads that PRD's items with waits; a `--line` run reads "
+    "the line's items; a `--drain` run reads the items of the scopes in the drain. "
+    "It never walks the whole project.\n\n"
+    "## Acceptance\n\n"
+    "- D1 — Cross-project waits: a wait clears when the other item merges.\n"
+)
 NO_DRAIN = (
     "# Tokens\n\n"
     "## D1 — Tokens\n\nUse the teal accent on the board.\n\n"
@@ -124,6 +137,24 @@ def test_stating_it_in_the_section_lets_it_complete(client, auth, key):
     assert out["complete"] is True, out
     assert out["outstanding_questions"] == []
     assert _status(client, auth, prd) == "approved"
+
+
+def test_naming_the_run_modes_without_a_call_count_stays_held(client, auth, key):
+    """Naming `--prd`, `--line` and `--drain` is not a call count (GRPH-2645)."""
+    from app.services import prds as prd_svc
+
+    held = prd_svc.missing_drain_cost(MODES_NO_COUNT)
+    assert held.startswith(prd_svc.DRAIN_COST_QUESTION)
+
+    prd = _prd(client, auth, MODES_NO_COUNT)
+    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    assert prd_svc.DRAIN_COST_QUESTION in asked["questions"]
+
+    out = _call(client, key, "answer_grill", {"prd_id": prd["id"], "answer": "All settled."})
+    assert out["outstanding"] == [], "every dimension resolved — only the body holds it"
+    assert out["complete"] is False
+    assert any(prd_svc.DRAIN_COST_QUESTION in q for q in out["outstanding_questions"])
+    assert _status(client, auth, prd) != "approved"
 
 
 # ---- not asked where there is no per-cycle drain work ---------------------------------------

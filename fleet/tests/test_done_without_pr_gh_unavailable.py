@@ -56,6 +56,8 @@ def _wire(monkeypatch, gh):
     monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose_mod, "_gh", fake_gh)
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a, **k: 2)
+    monkeypatch.setattr(sup.wt_mod, "count_beyond_base", lambda *a, **k: 2)
+    monkeypatch.setattr(sup.wt_mod, "branch_ref", lambda repo, branch: branch)
     monkeypatch.setattr(propose_mod, "title_subject", lambda *a, **k: "subject")
     monkeypatch.setattr(sup, "_branch_head", lambda *a: REVIEWED)
     monkeypatch.setattr(observe, "emit", lambda event, **kw: events.append((event, kw)))

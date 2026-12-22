@@ -760,6 +760,9 @@ def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
         elif name == "--include-unopted":
             # A watcher's choice of which PRDs to take; the drain it starts has one PRD.
             continue
+        elif name == "--strict-spend":
+            # A watcher's spend hold (GRPH-2713); the drain it starts has no watcher gate.
+            continue
         elif name in ("--on", "--cap", "--wave"):
             skip = not eq
         elif name == "--merge":
@@ -808,7 +811,8 @@ def answer_command(adapter: str, binary: str | None = None,
             "{reason}, {prd} and {seat_file} (stuck) for the rest.")
     found = resolve(vendor, binary=binary, model=model)
     # GRPH-2309: the result record is where the child's tokens are read from at reap. Plain
-    # text carries none, and an attempt with no tokens blocks the watcher's next start.
+    # text carries none: an attempt with no tokens is spend unknown — warned about by default,
+    # or blocking the watcher's next start under --strict-spend (GRPH-2713).
     return [str(found.binary), *found.adapter.model_argv(model), "--output-format", "json"]
 
 
@@ -909,8 +913,9 @@ def report_attempts(directory: Path, post: Callable[..., object],
 
     `post(**payload)` is `Graphban.post_attempt`, which answers None when the post did not
     land: the record is kept and posted next cycle. Tokens the child's stdout did not report
-    are left out, never sent as zero, so the server keeps them null and the spend cap blocks
-    the next start with a notice naming the attempt (GRPH-P115 D2)."""
+    are left out, never sent as zero, so the server keeps them null: spend unknown, warned
+    about once per attempt and counted as 0 toward the cap, or — under `--strict-spend` —
+    blocking the next start with a notice naming the attempt (GRPH-P115 D2, GRPH-2713)."""
     from .adapters import result_facts
 
     done: list[str] = []
@@ -936,7 +941,8 @@ def report_attempts(directory: Path, post: Callable[..., object],
             continue
         if facts.get("tokens_in") is None and facts.get("tokens_out") is None:
             log(f"watcher: {subject}'s child reported no tokens; its attempt is recorded "
-                "with none, which blocks new starts until a person clears it")
+                "with none — spend unknown, counted as 0 toward the cap (with --strict-spend "
+                "it blocks new starts until a person clears it)")
         else:
             log(f"watcher: {subject}'s attempt posted "
                 f"({int(facts.get('tokens_in') or 0) + int(facts.get('tokens_out') or 0)} "

@@ -209,3 +209,56 @@ def test_an_older_server_that_refuses_the_field_still_gets_the_report(home, monk
     monkeypatch.setattr("gban.machine.authenticated", lambda url, act: _Old())
     assert machine.send("http://gb.invalid", "core", []) == []
     assert len(sent) == 2 and "bridge_token" not in sent[1]
+
+
+# --- The report names the checkout setup / adopt wired (GRPH-2692) ----------------------------
+
+def _git_checkout(path, remote="git@github.com:Acme/API.git"):
+    import subprocess
+
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    if remote:
+        subprocess.run(["git", "-C", str(path), "remote", "add", "origin", remote], check=True)
+    return path
+
+
+def test_payload_carries_the_repo_path_and_normalized_remote(home, monkeypatch):
+    _quiet_payload(monkeypatch)
+    repo = _git_checkout(home / "api")
+    (repo / "sub").mkdir()
+    got = machine.payload("core", [], repo=repo / "sub")["repo"]
+    # The checkout's toplevel, not the subdirectory it ran in; the remote as the server keys it.
+    assert got == {"path": str(repo.resolve()), "remote": "github.com/acme/api"}
+
+
+def test_payload_repo_without_a_remote_still_names_the_path(home, monkeypatch):
+    _quiet_payload(monkeypatch)
+    repo = _git_checkout(home / "local", remote="")
+    assert machine.payload("core", [], repo=repo)["repo"] == {"path": str(repo.resolve()), "remote": ""}
+
+
+def test_doctor_report_carries_no_repo(home, monkeypatch):
+    _quiet_payload(monkeypatch)
+    assert "repo" not in machine.payload("core", [])
+
+
+def test_an_older_server_that_refuses_repo_still_gets_the_report(home, monkeypatch):
+    from gban.client import Refused
+
+    _quiet_payload(monkeypatch)
+    _bridge(home, token="gbh_secret")
+    repo = _git_checkout(home / "api")
+    sent = []
+
+    class _Old:
+        def call(self, method, path, body=None):
+            sent.append(dict(body))
+            for f in ("repo", "bridge_token"):
+                if f in body:
+                    raise Refused(422, f"body.{f}: Extra inputs are not permitted")
+            return {}
+
+    monkeypatch.setattr("gban.machine.authenticated", lambda url, act: _Old())
+    assert machine.send("http://gb.invalid", "core", [], repo=repo) == []
+    assert len(sent) == 3 and "repo" not in sent[2] and "bridge_token" not in sent[2]

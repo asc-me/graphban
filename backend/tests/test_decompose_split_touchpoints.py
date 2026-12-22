@@ -338,3 +338,100 @@ def test_a_touches_line_path_a_piece_did_not_name_is_marked_inherited(
     assert "docs/alert.md" in by["Bell"]["touchpoints_inherited_paths"]
     assert "backend/app/alert.py" in by["Bell"]["touchpoints_inherited_paths"]
     assert by["Bell"]["touchpoints_inherited"] is True
+
+
+# GRPH-2654, found filing GRPH-P135 (2026-12-17). "What is published" was given
+# backend/app/services/bench_snapshot.py. Two pieces inherited that list. The third
+# says "the page shows", which the code graph reads as a view and places on
+# `web/src/features/`. That guess was the piece's own touchpoints, so the override
+# never landed and the item was filed unblocked in the web app.
+_PUBLISHED = "What is published"
+_PUBLISHED_OVERRIDE = [
+    "backend/app/services/bench_snapshot.py",
+    "backend/tests/test_bench_snapshot.py",
+]
+_PUBLISHED_BODY = """\
+# Benchmarks
+
+## What is published
+
+Each published row is one bench rollup naming its vendor, its model and its adapter.
+
+A cell whose sample count sits below the floor renders as insufficient, and a plumbing \
+outcome counts as excluded.
+
+Every row shows its run date and the page shows the snapshot date, and a superseded \
+harness is labelled stale.
+
+## Acceptance
+
+### What is published
+- Each published row is one bench rollup naming its vendor, its model and its adapter
+- A cell whose sample count sits below the floor renders as insufficient, and a plumbing \
+outcome counts as excluded
+- Every row shows its run date and the page shows the snapshot date, and a superseded \
+harness is labelled stale
+"""
+
+
+def _published_decompose(client, auth, monkeypatch, **kw):
+    from app.db import SessionLocal
+    from app.services import code_graph
+    from tests.prd_approve import approve_id
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Benchmarks", "body": _PUBLISHED_BODY},
+                      headers=auth).json()
+    approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=[
+            {"path": "web/src/features/rules/RulesView.tsx", "kind": "file",
+             "summary": "rules page"},
+            {"path": "web/src/features/bench/BenchView.tsx", "kind": "file",
+             "summary": "benchmarks page"},
+        ])
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), **kw)
+    finally:
+        db.close()
+    [p] = [p for p in out["proposals"] if p["section"] == _PUBLISHED]
+    return out, p
+
+
+def _page_piece(proposal):
+    """The piece whose text says "the page shows" — the one the graph places itself."""
+    hits = [s for s in proposal["sub_items"]
+            if "the page shows" in (s.get("description") or "")]
+    assert len(hits) == 1, ([s["heading"] for s in proposal["sub_items"]],
+                            proposal["split_refused"])
+    return hits[0]
+
+
+def test_a_graph_guess_does_not_outrank_the_sections_touchpoints(
+        client, auth, monkeypatch):
+    """Every filed piece carries the override, including the one the graph placed.
+
+    Sabotage: count a view guess as the piece's own path (apply the override only
+    when the piece inherited, i.e. when the graph proposed nothing). The page piece
+    keeps `web/src/features/` and this test fails.
+    """
+    _out, bare = _published_decompose(client, auth, monkeypatch)
+    page = _page_piece(bare)
+    graph_paths = [t for t in page["touchpoints"] if "web/src/features" in t]
+    assert graph_paths, page["touchpoints"]
+    assert page["touchpoints_inherited"] is False
+
+    out, proposed = _published_decompose(
+        client, auth, monkeypatch, create=True,
+        touchpoints={_PUBLISHED: _PUBLISHED_OVERRIDE})
+    assert proposed["sub_items"], proposed["split_refused"]
+    assert _page_piece(proposed)["heading"]
+    for sub in proposed["sub_items"]:
+        assert sub["touchpoints"] == _PUBLISHED_OVERRIDE, (sub["heading"], sub["touchpoints"])
+        assert not set(sub["touchpoints"]) & set(graph_paths), sub["heading"]
+    filed = _filed(out, _PUBLISHED)
+    assert len(filed) == len(proposed["sub_items"]), filed
+    for heading, (_status, _blocker, _evidence, tps) in filed.items():
+        assert tps == _PUBLISHED_OVERRIDE, (heading, tps)
+        assert not set(tps) & set(graph_paths), heading

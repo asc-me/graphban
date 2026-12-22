@@ -267,9 +267,12 @@ def _doc_id(spec: object) -> str:
     return str(spec.get("doc_id") or spec.get("prd_id") or "")
 
 
-def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
+def _replace_own(db: Session, project: Project, specs: list) -> dict[str, list[str]]:
     """Protocol 2 (contract section 7): replace the local copy of each PRD this box holds
-    whose console version differs from the one it holds, unless it has an unpushed change."""
+    whose console version differs from the one it holds, unless it has an unpushed change.
+
+    Scoped to ``project``. A console doc id is per project, so ``PRD-1`` in another
+    project on this box is not this project's spec (GRPH-2537)."""
     from app.services import prds as prd_svc
 
     out: dict[str, list[str]] = {"replaced": [], "pending_push": [], "refused": []}
@@ -277,13 +280,13 @@ def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
         pid = _doc_id(s)
         if not pid or (s.get("kind") or "prd") != "prd":
             continue
-        prd = db.get(Prd, pid)
+        prd = db.get(Prd, (project.id, pid))
         if prd is None:
             continue
         served, body = _served_version(s)
         if not served:
             continue
-        rec = db.get(SpecPublish, pid)
+        rec = db.get(SpecPublish, (project.id, pid))
         held = (rec.held_hash or rec.base_hash) if rec is not None else ""
         if served == held:
             if rec is not None and not rec.held_hash:
@@ -299,14 +302,14 @@ def _replace_own(db: Session, specs: list) -> dict[str, list[str]]:
             if title and title != prd.title:
                 fields["title"] = title
             try:
-                prd_svc.update_prd(db, prd.id, **fields)
+                prd_svc.update_prd(db, prd.id, row=prd, **fields)
             except (prd_svc.PrdClosed, prd_svc.RebaselineExpandsScope, prd_svc.PrdApproved):
                 db.rollback()
                 out["refused"].append(pid)
                 continue
-            prd_svc.create_version(db, prd.id, note=f"Pulled from the console ({served}).")
+            prd_svc.create_version(db, prd.id, note=f"Pulled from the console ({served}).", row=prd)
             db.refresh(prd)
-        rec = db.get(SpecPublish, pid)
+        rec = db.get(SpecPublish, (project.id, pid))
         rec.base_hash = prd_svc.body_hash(prd.body or "")
         rec.held_hash = served
         db.commit()
@@ -347,14 +350,15 @@ def _store_remote(db: Session, project: Project, specs: list, *,
         if kind not in (None, *_ACCEPTED_KINDS):
             not_stored.add(key)
             continue
-        if key == pid and db.get(Prd, pid) is not None:  # ours: the box's own copy always wins
+        # Ours: this project's copy wins. Another project's PRD-1 is not this spec.
+        if key == pid and db.get(Prd, (project.id, pid)) is not None:
             not_stored.add(key)
             continue
         # An edit this box has not pushed yet (GRPH-2535). The console's older body must
         # not replace it: publish runs first, and a push that could not land leaves the
         # edit queued for the next sync.
-        if _queued_spec_edit(db, project.id, pid) and db.get(RemoteSpec, key) is not None:
-            row = db.get(RemoteSpec, key)
+        if _queued_spec_edit(db, project.id, pid) and db.get(RemoteSpec, (project.id, key)) is not None:
+            row = db.get(RemoteSpec, (project.id, key))
             row.project_id, row.project_name = project.id, (project.name or "").strip()
             row.title, row.home = str(s.get("title") or row.title), _home_label(s.get("home"))
             row.pulled_at = utcnow()
@@ -362,7 +366,8 @@ def _store_remote(db: Session, project: Project, specs: list, *,
             seen.add(key)
             stored.add(pid)
             continue
-        row = db.get(RemoteSpec, key) or RemoteSpec(prd_id=key)
+        row = db.get(RemoteSpec, (project.id, key)) or RemoteSpec(
+            prd_id=key, project_id=project.id)
         row.project_id, row.project_name = project.id, (project.name or "").strip()
         row.title, row.home = str(s.get("title") or ""), _home_label(s.get("home"))
         row.base_hash, row.body = _served_version(s)
@@ -399,7 +404,7 @@ def _mark_own(db: Session, project: Project, specs: list) -> None:
     for rec in db.scalars(select(SpecPublish).where(SpecPublish.project_id == project.id)):
         if rec.prd_id in served:
             rec.not_on_console_at = None
-        elif rec.not_on_console_at is None and db.get(Prd, rec.prd_id) is not None:
+        elif rec.not_on_console_at is None and db.get(Prd, (project.id, rec.prd_id)) is not None:
             rec.not_on_console_at = utcnow()
     db.commit()
 
@@ -412,7 +417,7 @@ def not_on_console(db: Session, project_id: str) -> list[str]:
         SpecPublish.project_id == project_id, SpecPublish.not_on_console_at.is_not(None)))
     pulled = db.scalars(select(RemoteSpec).where(
         RemoteSpec.project_id == project_id, RemoteSpec.not_on_console_at.is_not(None)))
-    return sorted({pid for pid in own if db.get(Prd, pid) is not None}
+    return sorted({pid for pid in own if db.get(Prd, (project_id, pid)) is not None}
                   | {doc_id_of(row) for row in pulled})
 
 
@@ -425,7 +430,7 @@ def held_specs(db: Session, project_id: str) -> list[dict]:
     held: dict[str, str] = {}
     for rec in db.scalars(select(SpecPublish).where(SpecPublish.project_id == project_id)):
         if rec.held_hash and rec.not_on_console_at is None \
-                and db.get(Prd, rec.prd_id) is not None:
+                and db.get(Prd, (project_id, rec.prd_id)) is not None:
             held[rec.prd_id] = rec.held_hash
     for row in db.scalars(select(RemoteSpec).where(RemoteSpec.project_id == project_id)):
         if row.base_hash and row.not_on_console_at is None:
@@ -504,12 +509,14 @@ def pull_specs(db: Session, *, cloud_url: str, api_key: str) -> dict | None:
         protocol_2 = (spec_publish.speaks_protocol_2(resp) and record.get("protocol") == 2
                       and isinstance(specs, list))
         if protocol_2:
-            own = _replace_own(db, specs)
+            own = _replace_own(db, project, specs)
             replaced += own["replaced"]
             pending += own["pending_push"]
             refused += own["refused"]
         remote += _store_remote(db, project, specs, protocol_2=protocol_2)
         if protocol_2:
+            from app.services import spec_ids
+            spec_ids.settle_notices(db, project.id)
             _mark_own(db, project, specs)
             absent += not_on_console(db, project.id)
             sent = _report_held(db, project, cloud_url=base, api_key=api_key, headers=headers)

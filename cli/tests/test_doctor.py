@@ -1022,3 +1022,39 @@ def test_doctor_says_when_the_repositorys_project_has_no_stored_key(home, monkey
     assert line["status"] == "UNKNOWN"
     assert "no supervisor key stored" in line["detail"]
     assert "gban setup --project rules" in line["detail"]
+
+
+# ---- GRPH-2687: doctor checks the directory's project, and says which -----------------------
+
+def test_doctor_checks_the_directory_project_over_the_stored_default(home, tmp_path, monkeypatch, capsys):
+    """Standing in repository B with stored default A, doctor checks B and says why.
+
+    Sabotage: have `cmd_doctor` read `config.resolve(... "project")` again and this fails —
+    the doctor certifies A while the person is working in B."""
+    from gban import cli as cli_mod
+
+    config.save_settings(url="http://gb.invalid", project="agentledger")
+    monkeypatch.setattr(cli_mod, "_cwd_project", lambda args, configured, client=None: "super-arc")
+    seen = {}
+    monkeypatch.setattr(cli_mod.doctor_mod, "run",
+                        lambda url, project, key: (seen.setdefault("project", project), ([], 0))[1])
+    monkeypatch.setattr(cli_mod.doctor_mod, "resolve_supervisor_key", lambda *a, **k: "")
+    monkeypatch.setattr(cli_mod, "_poll", lambda args: None)
+    assert main(["--json", "doctor", "--no-report"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert seen["project"] == "super-arc"
+    first = payload["lines"][0]
+    assert first["name"] == "project" and first["detail"] == "super-arc (from this directory)"
+
+
+def test_doctor_outside_any_checkout_names_the_stored_default(home, monkeypatch, capsys):
+    from gban import cli as cli_mod
+
+    config.save_settings(url="http://gb.invalid", project="agentledger")
+    monkeypatch.setattr(cli_mod, "_cwd_project", lambda args, configured, client=None: "")
+    monkeypatch.setattr(cli_mod.doctor_mod, "run", lambda *a, **k: ([], 0))
+    monkeypatch.setattr(cli_mod.doctor_mod, "resolve_supervisor_key", lambda *a, **k: "")
+    monkeypatch.setattr(cli_mod, "_poll", lambda args: None)
+    assert main(["--json", "doctor", "--no-report"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "agentledger (the stored default" in payload["lines"][0]["detail"]

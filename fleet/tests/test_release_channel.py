@@ -62,12 +62,16 @@ def test_version_channel_refuses_a_non_string():
 def test_install_command_names_the_channel_and_nothing_for_unknown():
     assert install_command("stable") == "uv tool install graphban-fleet@latest"
     assert install_command("stable", "graphban-cli") == "uv tool install graphban-cli@latest"
-    assert install_command("beta") == "uv tool install --prerelease allow graphban-fleet@latest"
+    assert install_command("beta") == "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest"
     assert (install_command("beta", "graphban-cli")
-            == "uv tool install --prerelease allow graphban-cli@latest")
+            == "uv tool install --prerelease if-necessary-or-explicit graphban-cli@latest")
     assert install_command("unknown") == ""
     assert install_command("nope") == ""
     assert "uv tool install" not in install_command("")
+    # GRPH-2672: `allow` applies to every dependency, not just the named package — it
+    # resolved httpx 1.0.dev6 (no ReadTimeout) and killed every gbfleet command at import.
+    assert "--prerelease allow" not in install_command("beta")
+    assert "--prerelease allow" not in install_command("beta", "graphban-cli")
 
 
 def test_a_matching_channel_adds_no_sentence():
@@ -78,7 +82,7 @@ def test_a_matching_channel_adds_no_sentence():
 def test_a_mismatch_names_both_channels_and_the_box_command():
     notice = channel_notice("0.18.76", "beta")
     assert "this gbfleet is on stable and this box is on beta" in notice
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in notice
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in notice
     assert "still runs" in notice
 
 
@@ -92,7 +96,7 @@ def test_an_unread_box_channel_names_no_command():
 def test_an_unreadable_fleet_version_still_names_the_box_command():
     notice = channel_notice("0+not-installed", "beta")
     assert "not Stable or Beta" in notice
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in notice
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in notice
 
 
 class _Info:
@@ -115,7 +119,7 @@ def test_a_channel_mismatch_does_not_refuse_a_new_enough_box(monkeypatch):
     assert verdict.outcome == COMPATIBLE and not verdict.refused
     assert verdict.box_channel == "beta" and verdict.fleet_channel == "stable"
     assert "this gbfleet is on stable and this box is on beta" in verdict.detail
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in verdict.detail
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in verdict.detail
 
 
 def test_the_same_channel_leaves_the_version_sentence_alone(monkeypatch):
@@ -186,7 +190,7 @@ def test_until_reports_a_mismatch_and_still_runs(git_repo, tmp_path, scripts, st
     assert box, log
     detail = box[0]["detail"]
     assert "this gbfleet is on stable and this box is on beta" in detail
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in detail
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in detail
 
 
 def test_up_runs_when_the_channel_differs(monkeypatch, tmp_path, git_repo, capsys):
@@ -253,7 +257,7 @@ def test_doctor_names_the_command_and_a_mismatch_is_not_a_failure(git_repo, monk
     row = _channel(report)
     assert row.status == "PASS"
     assert "this gbfleet is on stable and this box is on beta" in row.detail
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in row.detail
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in row.detail
 
 
 def test_doctor_names_the_stable_command_when_the_channels_agree(git_repo, monkeypatch):
@@ -293,7 +297,7 @@ def test_doctor_names_the_command_when_only_the_fleet_version_is_unreadable(git_
 
 
 def test_a_beta_box_switches_the_byte_drift_remedy(git_repo, monkeypatch):
-    assert "uv tool install --prerelease allow graphban-fleet@latest" in doctor._reinstall_remedy("beta")
+    assert "uv tool install --prerelease if-necessary-or-explicit graphban-fleet@latest" in doctor._reinstall_remedy("beta")
     assert doctor._reinstall_remedy("") == (
         "uv tool install graphban-fleet@latest  (`uv tool upgrade` is a no-op on a pinned "
         "install and says 'Nothing to upgrade', which reads as confirmation)"

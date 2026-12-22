@@ -303,6 +303,25 @@ declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge 
 fails because `gh` could not run, while the lease is still held, stays a merge
 failure: the item stays `done` and due, and the failure is not read as "no PR".
 
+A host whose measured list lacks `gh` still builds (GRPH-2599). After the child
+pushes, the supervisor records the build outcome and does not open a PR. The
+reason says this host has no `gh`, and a host of the same record that declares
+`gh` opens the PR on its next cycle — the host holding the merger lease — without
+changing the item's status to do it. That host fetches the branch another host
+pushed and compares `<remote>/<branch>` (the PR head stays the bare name). A
+branch it cannot read, or one with nothing beyond the base, is a wait naming
+the item, not a silent skip. A host whose list lacks `gh` does not take
+a signed-off item out of `done` because it could not find a PR. When no live
+host of the record declares `gh`, the record carries one drain notice
+(`POST /api/fleet/drain-notices`, outcome `capability`, condition `gh`) naming
+the capability and the items waiting on it. That notice is not a status change
+and it has no timeout: the items stay `done` until a host declaring `gh` serves
+the record, and that host's cycle clears the notice. A declaration that is an
+explicit list without `push` seats nothing. The declaration says so, the host
+logs `this host has no push; seating nothing`, and `POST /api/fleet/cluster-lease`
+is refused with the capability named. A NULL list — the field omitted, or not
+yet stamped — does not refuse.
+
 Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
 each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
 `POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and
@@ -316,11 +335,39 @@ adapters) and renews the leases its live seats build (`POST /api/fleet/drain-hos
 finished seat's lease is given back on that cycle. Omitting `capabilities` does not change
 the stored list. A list without `gh` from the host that holds the merger lease releases
 that lease. `renew_leases: false` updates the host row without giving cluster leases back.
+
+**One view of the hosts** (GRPH-2600). `fleet_status.drains[]` lists every host
+serving the record: `host`, `host_id` (null when the declaration carried none),
+`capabilities`, `capabilities_known` (false when the stored list is NULL — that
+NULL is still reported as `capabilities: []`, and unread is not "declared
+none"), `serves` (`"all"` when the host named no scopes, which seats the whole
+record, or the scope keys it joined for), `seats`, `leases` (the live item
+keys; `leased_items` remains the count), `holds_merger`, `seen_at` (when it
+last declared) and `live`. `capable_merger` is a field of the record, not of a
+host: false means the live hosts were read and none declares `gh`. It stays
+put as hosts join, leave or are replaced. `missing` on a host is the record's
+`allows`, plus `gh` when the record merges, absent from a known declaration;
+null when that declaration was not measured. `unjoined[]` is a run seen inside
+the lease window whose registration scope is a PRD or line of this record and
+that has no host row — after "join instead of duplicate", a run still draining
+the scope without joining. Each names the host, the agent, the scope and the
+gbfleet version (`unknown` when the run declared none). `[]` means that look
+found none. A registration whose scope is `{"drain": <record>}` has joined and
+is not listed. The Fleet page shows the same per record and calls out a record
+with no capable merger, a live host missing a capability the record needs, and
+each unjoined run. `gbfleet drain status <record>` prints it (`--server` and
+`--project`, or the server `gban login` recorded, and `$GBFLEET_API_KEY`).
+The durable "no host declares gh" notice that survives a change of hosts is
+the record's own alert (GRPH-2599); this view does not open a new record when
+the hosts change.
+
 A host that stops renewing lapses after the presence timeout (150s), or the drain's
 `lease_seconds`. Another
 host then takes its work, after checking that the dead host's branch did not move past the last
-commit it reported; when it moved, the cluster's open items are blocked "held for a person"
-rather than built twice, and an unreadable remote takes nothing.
+commit it reported; when it moved with work that has not landed, the open items that own that
+branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
+merged with a tree identical to the merge commit's already landed, and is taken. An unreadable
+remote takes nothing.
 
 Every host has an id drawn once from the operating system's random source, at least 64 bits,
 saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two

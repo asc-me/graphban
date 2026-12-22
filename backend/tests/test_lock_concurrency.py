@@ -30,6 +30,7 @@ APP = Path(__file__).resolve().parents[1] / "app"
 #: Each `with_for_update` site, and the test below that races it. A lock with no entry
 #: fails `test_every_lock_has_a_race` — on either engine.
 RACED = {
+    "db.py": "test_string_id_get_locks_the_row_it_resolves",
     "services/orgs.py": "test_the_floor_check_locks_the_seats_it_counts",
     "services/teams.py": "test_recompute_locks_the_project_it_materialises_into",
     "services/keys.py": "test_minting_a_key_locks_the_project_it_numbers",
@@ -205,6 +206,36 @@ def test_minting_a_key_locks_the_project_it_numbers(org):
         "SELECT id FROM projects WHERE id = 'lk_prj' FOR NO KEY UPDATE",
         lambda v: items_svc.create_item(v, title="raced", project_id=org["project"]),
     ), "the mint path never contended for the project row — the lock is absent"
+
+
+@postgres_only
+def test_string_id_get_locks_the_row_it_resolves(org):
+    """`LedgerSession.get` resolves a stored PRD id that is unique on the box, and forwards
+    `with_for_update` to that lookup (GRPH-2537). Without the forwarding the get is a plain
+    read: a caller asking for the lock silently never takes it, and two rewriters of one id
+    queue on nothing.
+
+    `FOR NO KEY UPDATE` is the discriminator: the get only reads, so nothing else in the
+    path can contend — a pass here means the explicit lock ran.
+    """
+    from app.models import Prd
+    from app.services import prds as prd_svc
+
+    s = SessionLocal()
+    try:
+        prd = prd_svc.create_prd(s, title="Locked", project_id=org["project"])
+        prd_id = prd.id
+    finally:
+        s.close()
+
+    def locked_get(v):
+        row = v.get(Prd, prd_id, with_for_update=True)
+        assert row is not None and row.id == prd_id
+
+    assert _blocks_while_row_is_locked(
+        f"SELECT id FROM prds WHERE id = '{prd_id}' FOR NO KEY UPDATE",
+        locked_get,
+    ), "the string-id get never contended for the row — with_for_update is not forwarded"
 
 
 @postgres_only

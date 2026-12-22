@@ -17,6 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from gbfleet import __version__ as fleet_version  # noqa: E402
 from gbfleet import service, until  # noqa: E402
 from gbfleet.client import ToolFailed  # noqa: E402
 
@@ -88,7 +89,8 @@ def test_a_service_declares_its_drain_record_at_register(git_repo: Path, monkeyp
     assert kw["capabilities"] == {"host": socket.gethostname().strip(),
                                   "drain": {"service": "P75W-P1", "every": 900,
                                             "prd": "P75W-P1"},
-                                  "scope": {"prd": "P75W-P1"}}
+                                  "scope": {"prd": "P75W-P1"},
+                                  "gbfleet": fleet_version}
 
 
 def test_a_one_off_until_declares_its_host_and_no_drain_record(git_repo: Path, monkeypatch):
@@ -101,7 +103,8 @@ def test_a_one_off_until_declares_its_host_and_no_drain_record(git_repo: Path, m
     assert tool == "register_agent"
     # GRPH-2284: no `drain` (nothing restarts it), but the scope it is working right now.
     assert kw["capabilities"] == {"host": socket.gethostname().strip(),
-                                  "scope": {"prd": "P75W-P1"}}
+                                  "scope": {"prd": "P75W-P1"},
+                                  "gbfleet": fleet_version}
     assert kw["capabilities"]["host"]
 
 

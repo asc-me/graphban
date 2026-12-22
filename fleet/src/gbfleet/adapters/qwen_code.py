@@ -36,6 +36,12 @@ Children are already launched with `-o json` (see `launch`), and their stdout is
 in `stdout.log` — so every qwen child in every wave has been announcing its effective model,
 and its `result.usage` token counts, into a file nothing parses. Reading it is GRPH-982.
 
+The init record is not the last word. Measured 2026-12-17, a free sign-in ignores `-m` and
+the init event can echo the request while `~/.qwen/usage/token-usage-*.jsonl` records a
+different model (`qwen3.7-plus` for `-m qwen4-max`, and for the settings default, and for a
+bogus name, exit 0, no warning). That file is what ran. GRPH-2662 reads it and keeps it
+beside the request. An API-key provider honors `-m` and the two agree.
+
 Until that lands the pre-spawn answer stays "unchecked": `known_models` returns None, a wrong
 name is not refused, and a matrix row for a named model stays `unverified` because no attempt
 has been ATTRIBUTED to a model even though every attempt recorded one.
@@ -47,6 +53,8 @@ Exit codes measured: 0 normal; 55 `FatalBudgetExceededError` when `--max-wall-ti
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -68,7 +76,7 @@ class QwenCode(Adapter):
         "Instruction on stdin; --mcp-config keeps the seat out of the worktree but the "
         "entry must be `httpUrl` (the generic url shape silently never connects); "
         "--allowed-mcp-server-names keeps the operator's own servers out of the child. "
-        "-m is unchecked and an unknown name is silently replaced by the configured default. "
+        "-m is unchecked; a free sign-in ignores it and the usage record names what ran. "
         "Exit 55 = wall-time or tool-call budget exceeded."
     )
 
@@ -199,3 +207,228 @@ class QwenCode(Adapter):
             instruction="",
             stdin_file=instruction_file,
         )
+
+
+#: What a doctor FAIL names. A free sign-in has no API key and serves one fixed model
+#: no matter what `-m` says (measured 2026-12-17).
+FREE_SIGN_IN_CAUSE = "a free sign-in serves a fixed model; configure an API-key provider"
+
+#: One sentence, once per run, when a usage record disagrees with the request.
+_NOTICE = "a free sign-in ignores -m; configure an API-key provider"
+
+#: Qwen's writer uses this when the event carried no model. It is not a model that ran.
+_ABSENT_MODEL = "unknown"
+
+#: The doctor prompt. One turn, no tools, nothing to spend.
+PROBE_PROMPT = "Reply with the single word ok."
+PROBE_TIMEOUT = 60
+
+
+def substitution_notice(requested: str, served: str) -> str:
+    return f"asked for {requested}, {served} served — {_NOTICE}"
+
+
+def usage_directory() -> Path | None:
+    """Where Qwen Code writes `token-usage-*.jsonl`, or None when this process must not look.
+
+    `QWEN_RUNTIME_DIR` is the runtime base (its `usage/` child holds the ledger). Unset, a
+    real `gbfleet` process reads `~/.qwen/usage`, which is where Qwen Code writes.
+
+    Under pytest, with that variable unset, this returns None. The GRPH-982 fixture's
+    session id is present in a developer's real `~/.qwen/usage/token-usage-2026-09.jsonl`
+    (measured 2026-12-18). Reading it would turn that fixture's control — a stream rewritten
+    to the requested model — into a substitution. A test that wants a ledger sets
+    `QWEN_RUNTIME_DIR`. Production is not under pytest and still reads the home ledger.
+    """
+    override = os.environ.get("QWEN_RUNTIME_DIR", "").strip()
+    if override:
+        return Path(override) / "usage"
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return Path.home() / ".qwen" / "usage"
+
+
+def session_id_of(stdout: str) -> str:
+    """The init event's `session_id`, or "". No session means the usage ledger is not consulted.
+
+    Scanning the whole ledger for "whatever ran last" would attribute another session's model
+    to this child. The stream and the usage file name the same session differently: the
+    stream says `session_id`, the usage row says `sessionId`.
+    """
+    text = (stdout or "").strip()
+    if not text.startswith("["):
+        return ""
+    try:
+        events = json.loads(text)
+    except ValueError:
+        return ""
+    if not isinstance(events, list):
+        return ""
+    for event in events:
+        if not isinstance(event, dict) or event.get("subtype") != "init":
+            continue
+        sid = event.get("session_id") or event.get("sessionId") or ""
+        return str(sid).strip()
+    return ""
+
+
+def _load_row(line: str) -> dict | None:
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        row = json.loads(text)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _record_model(row: dict) -> str | None:
+    """The model a usage row names, or None when the row does not say.
+
+    Empty and `"unknown"` are the writer's own "I was not told" (qwen-code
+    `tokenUsageService`). Treating either as a served model would store a name that
+    never ran, which is the defect this reading exists to stop.
+    """
+    model = row.get("model")
+    if not isinstance(model, str):
+        return None
+    model = model.strip()
+    if not model or model.lower() == _ABSENT_MODEL:
+        return None
+    return model
+
+
+def served_model_for_session(directory: Path | None, session_id: str) -> str | None:
+    """The model the usage ledger recorded for `session_id`, or None.
+
+    The last row for that session wins (a later timestamp, and a later line on a tie).
+    None when there is no session, no directory, no matching row, or the winning row
+    names no model. Never the model somebody asked for: a gap stays a gap.
+    """
+    session_id = (session_id or "").strip()
+    if not session_id or directory is None or not directory.is_dir():
+        return None
+    best: tuple[str, int] | None = None
+    best_model: str | None = None
+    seq = 0
+    for path in sorted(directory.glob("token-usage-*.jsonl")):
+        try:
+            handle = path.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with handle:
+            for line in handle:
+                row = _load_row(line)
+                if row is None or str(row.get("sessionId") or "").strip() != session_id:
+                    continue
+                seq += 1
+                stamp = str(row.get("timestamp") or "")
+                if best is not None and (stamp, seq) < best:
+                    continue
+                best = (stamp, seq)
+                best_model = _record_model(row)
+    return best_model if best is not None else None
+
+
+def served_model_of(stdout: str) -> str | None:
+    """The usage-ledger model for the session this stream's init event names."""
+    return served_model_for_session(usage_directory(), session_id_of(stdout))
+
+
+def _offsets(directory: Path) -> dict[Path, int]:
+    if not directory.is_dir():
+        return {}
+    found: dict[Path, int] = {}
+    for path in directory.glob("token-usage-*.jsonl"):
+        try:
+            found[path] = path.stat().st_size
+        except OSError:
+            continue
+    return found
+
+
+def _growth_text(path: Path, start: int) -> str:
+    """Bytes appended after `start`. A snapshot that landed mid-line drops that fragment.
+
+    A file that already ended on a newline starts the next record at `start` even though
+    the new bytes do not begin with one. Skipping to the next newline in that case drops
+    the only row the prompt wrote.
+    """
+    try:
+        with path.open("rb") as handle:
+            prev = b""
+            if start:
+                handle.seek(start - 1)
+                prev = handle.read(1)
+                handle.seek(start)
+            chunk = handle.read()
+    except OSError:
+        return ""
+    text = chunk.decode("utf-8", errors="replace")
+    if start and prev not in (b"\n", b"") and text:
+        newline = text.find("\n")
+        text = "" if newline < 0 else text[newline + 1:]
+    return text
+
+
+def _last_in_growth(directory: Path, before: dict[Path, int], session_id: str = "") -> str | None:
+    """The model appended after `before`. With a session id, only that session counts."""
+    if not directory.is_dir():
+        return None
+    best: tuple[str, int] | None = None
+    best_model: str | None = None
+    seq = 0
+    for path in sorted(directory.glob("token-usage-*.jsonl")):
+        text = _growth_text(path, before.get(path, 0))
+        for line in text.splitlines():
+            row = _load_row(line)
+            if row is None:
+                continue
+            if session_id and str(row.get("sessionId") or "").strip() != session_id:
+                continue
+            seq += 1
+            stamp = str(row.get("timestamp") or "")
+            if best is not None and (stamp, seq) < best:
+                continue
+            best = (stamp, seq)
+            best_model = _record_model(row)
+    return best_model if best is not None else None
+
+
+def probe_served_model(binary: str, model: str, *, usage: Path | None = None,
+                       timeout: float = PROBE_TIMEOUT) -> str | None:
+    """Run one minimal prompt and return the model the usage ledger appended, or None.
+
+    None is "the record could not be read": a timeout, a binary that would not start, a
+    prompt that wrote no usage row. Callers must not treat that as the model they asked
+    for. Rows already in the file before this prompt do not count — a byte offset, not a
+    clock, so an old `qwen3.7-plus` cannot answer for a prompt that just ran.
+
+    When `usage` is set, the child is given `QWEN_RUNTIME_DIR` pointing at its parent so a
+    test double writes where this function reads. A real `qwen` ignores that variable and
+    writes `~/.qwen/usage`, which is the directory used when `usage` is omitted.
+    """
+    directory = usage if usage is not None else usage_directory()
+    if directory is None:
+        return None
+    before = _offsets(directory)
+    env = None
+    if usage is not None:
+        env = os.environ.copy()
+        env["QWEN_RUNTIME_DIR"] = str(Path(usage).parent)
+    try:
+        proc = subprocess.run(
+            [str(binary), "-m", model, "-p", PROBE_PROMPT,
+             "--approval-mode", "yolo", "-o", "json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    session = session_id_of(proc.stdout or "")
+    return _last_in_growth(directory, before, session)

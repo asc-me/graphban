@@ -66,6 +66,8 @@ export const keys = {
   rulePackAvailable: ["rule-pack-available"] as const,
   /** No project id: log export is one config for the whole box (PRD-47 S15). */
   logExport: ["log-export"] as const,
+  /** No project id: one GitHub App for the whole box (GRPH-2631). */
+  githubApp: ["github-app"] as const,
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
@@ -143,6 +145,16 @@ export function useInstancePosture(enabled = true) {
 /** Settings → Machines and the dashboard Setup status card (GRPH-1442). */
 export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
+}
+
+/** The project page's connected repositories (GRPH-2692). Keyed under `machines` so a machine
+ *  removal refreshes it too. */
+export function useConnectedRepos(projectId: string) {
+  return useQuery({
+    queryKey: ["machines", "repos", projectId],
+    queryFn: () => api.connectedRepos(projectId),
+    enabled: !!projectId,
+  });
 }
 
 /** The local harnesses this server may offer — AI settings and the new-project wizard's Model
@@ -539,6 +551,26 @@ export function useGrillDefer(id: string) {
 
 export function usePrd(id: string) {
   return useQuery({ queryKey: keys.prd(id), queryFn: () => api.prd(id), enabled: !!id });
+}
+
+/** GRPH-2537: undismissed renames of the PRD that is open. Empty when nobody renamed it. */
+export function usePrdRenumbers(id: string) {
+  return useQuery({
+    queryKey: ["prd-renumbers", id] as const,
+    queryFn: () => api.prdRenumbers(id),
+    enabled: !!id,
+  });
+}
+
+export function useDismissPrdRenumber(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (noticeId: number) => api.dismissPrdRenumber(id, noticeId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["prd-renumbers", id] });
+      qc.invalidateQueries({ queryKey: ["sync", "status"] });
+    },
+  });
 }
 
 /** GRPH-2307: the PRD's watcher opt-in and merge choice, and whether this person may switch them. */
@@ -1325,9 +1357,23 @@ export function useSyncOrg(enabled: boolean) {
 
 /** Box project-sync read (`GET /api/sync/projects`). Instance-wide, like the link.
  *  A missing `local` is "this body was not that read", not "there are no projects". */
-export function useSyncLocal() {
-  return useQuery({ queryKey: ["sync-local"], queryFn: () => api.syncCloudProjects(), retry: false });
+export function useSyncLocal(enabled = true) {
+  return useQuery({
+    queryKey: ["sync-local"],
+    queryFn: () => api.syncCloudProjects(),
+    retry: false,
+    enabled,
+    // GRPH-2659: re-read every few seconds while a first sync is still sending, so the
+    // progress shown moves; otherwise the read is on demand.
+    refetchInterval: (query) =>
+      query.state.data?.local?.some((l) => l.sync_level === "sync" && l.backfill?.state === "running")
+        ? SYNC_PROGRESS_POLL_MS
+        : false,
+  });
 }
+
+/** How often a running first sync's progress is re-read. */
+export const SYNC_PROGRESS_POLL_MS = 4000;
 
 /** Live flush budget. Instance-wide. An error is not a budget of zero. */
 export function useSyncBudget(enabled = true) {
@@ -1453,6 +1499,51 @@ export function useLogExportTestBatch() {
   });
 }
 
+/** The org's GitHub App (GRPH-2631). Deployment-wide, so there is no project id in the key. */
+export function useGitHubApp() {
+  return useQuery({
+    queryKey: keys.githubApp,
+    queryFn: () => api.githubApp(),
+    // A cached "connected" after the App was disconnected, or a cached reach answer after the
+    // installation was removed, is the lie this panel exists to prevent.
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+export function useGitHubAppManifest() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { org: string; name: string }) => api.githubAppManifest(body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.githubApp }),
+  });
+}
+
+export function useGitHubAppRotateKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (privateKey: string) => api.githubAppRotateKey(privateKey),
+    onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
+  });
+}
+
+export function useGitHubAppCheckReach() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.githubAppCheckReach(),
+    // The check writes the snapshot the view reads, so the answer is the whole panel.
+    onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
+  });
+}
+
+export function useGitHubAppDisconnect() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.githubAppDisconnect(),
+    onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
+  });
+}
+
 export function useGitops(projectId: string) {
   return useQuery({
     queryKey: keys.gitops(projectId),
@@ -1538,6 +1629,36 @@ export function useAcceptLicense() {
 
 export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
+}
+
+/** The caller's seats, including `access` (`write` | `read` | `none`). */
+export function useMyMemberships() {
+  return useQuery({ queryKey: ["my-memberships"], queryFn: () => api.myMemberships() });
+}
+
+/** Links this project is an end of, including removed ones (GRPH-2658). */
+export function useProjectLinks(projectId: string) {
+  return useQuery({
+    queryKey: ["project-links", projectId],
+    queryFn: () => api.projectLinks(projectId),
+    enabled: !!projectId,
+  });
+}
+
+export function useCreateProjectLink(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (toProjectId: string) => api.createProjectLink(projectId, toProjectId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["project-links", projectId] }),
+  });
+}
+
+export function useRemoveProjectLink(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (linkId: string) => api.removeProjectLink(projectId, linkId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["project-links", projectId] }),
+  });
 }
 
 /** PATCH a project and refresh every surface that paints its tile or accent. */

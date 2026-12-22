@@ -287,7 +287,9 @@ def test_a_resend_and_a_poll_on_another_worker_find_the_job(client, auth, monkey
     polled = client.get(job_url + job, headers=auth)
     assert polled.status_code == 200, polled.text
     assert polled.json()["pending"] is True and polled.json()["status"] == "running"
-    assert calls == [True]  # the resend did not start a second create
+    # Same wait as GRPH-2568: the worker may not have entered before the POST
+    # returned. The resend must not have started a second create.
+    assert _until(lambda: calls == [True])
 
     gate.set()
     decompose_svc._LOCAL.clear()
@@ -365,7 +367,9 @@ def test_the_running_worker_keeps_its_job_alive_for_the_others(client, auth, mon
     decompose_svc._LOCAL.clear()
     again = client.post(url, headers=auth).json()
     assert again["pending"] is True and again["job"] == job
-    assert calls == [False]
+    # Same GRPH-2568 wait: the first worker may not have entered before the
+    # POST returned. The resend joined that job, so it must not append again.
+    assert _until(lambda: calls == [False])
     gate.set()
     assert _until(lambda: _job_row(job).status == "done")
 
@@ -420,7 +424,10 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     created = client.post(create_url, headers=auth).json()
     assert created["pending"] is True and created["create"] is True
     assert created["job"] != dry["job"]
-    assert calls == [False, True]  # the create started its own decompose
+    # `calls.append` runs on the worker. The POST returns when INLINE_SECONDS
+    # elapses, which on a loaded shard is before that thread has entered
+    # (GRPH-2568). Wait for the entry; it is the work.
+    assert _until(lambda: calls == [False, True])
 
     gate.set()
     done = _until(lambda: (r := client.post(create_url, headers=auth).json())

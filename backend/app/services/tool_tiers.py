@@ -42,6 +42,8 @@ saving is worth nothing if it costs an agent a capability it cannot discover.
 """
 from __future__ import annotations
 
+import re
+
 #: Tool -> the tier that must be granted for it to appear in the manifest.
 #:
 #: Chosen conservatively, and the principle is worth stating because a tempting split failed
@@ -260,3 +262,56 @@ def unknown(requested: list[str]) -> list[str]:
     failure surfaces much later as a tool the agent cannot see.
     """
     return [t for t in requested if t not in TIERS]
+
+
+# A hint names a tool when it tells the caller to invoke one: `create_project_link(...)`,
+# or "use" / "call" / "via" / "with" followed by the name. Argument names (`to_project_id`)
+# and a script (`decider_calibrate.py`) are not invocations. The same expression is what
+# the enumeration test reads, so a hint and the check cannot drift apart.
+_NAMED_TOOL = re.compile(
+    r"(?<![\w.])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?=\s*\()"
+    r"|(?:\b(?:use|call|via|with)\s+)([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b(?!\s*\.)"
+)
+
+
+def tools_named(text: str) -> list[str]:
+    """Tool names `text` tells the caller to invoke, first appearance, no duplicates."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _NAMED_TOOL.finditer(text or ""):
+        name = match.group(1) or match.group(2)
+        if name in seen:
+            continue
+        seen.add(name)
+        found.append(name)
+    return found
+
+
+def annotate_refusal_hint(hint: str | None, granted: list[str] | None) -> str | None:
+    """Say when a hint names a tool this key's manifest does not list (GRPH-2683).
+
+    The manifest is not the boundary: a tool absent from it still dispatches for an
+    authorised key. A hint that only names the call reads as "that tool does not
+    exist" to an agent whose key was minted without the tier, and it goes looking
+    for a route. Append which tier, how to be shown the tool (re-mint, then
+    reconnect), and that the call dispatches anyway.
+
+    A key that already holds the tier gets `hint` back unchanged. A core tool, or
+    a name that is not a tool, adds nothing.
+    """
+    if not hint:
+        return hint
+    allow = set(granted or ())
+    notes: list[str] = []
+    for name in tools_named(hint):
+        tier = TOOL_TIERS.get(name)
+        if tier is None or tier in allow:
+            continue
+        notes.append(
+            f"{name} is in the {tier} tier and is not listed in this key's manifest. "
+            f"Re-mint the key with the {tier} tier, or reconnect after that key is minted. "
+            "An authorised call dispatches even though the tool is not listed."
+        )
+    if not notes:
+        return hint
+    return hint.rstrip() + " " + " ".join(notes)

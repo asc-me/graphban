@@ -15,7 +15,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Credential, Machine, utcnow
+from app.models import Credential, Machine, Project, utcnow
 from app.security import secrets
 from app.security.net import client_ip
 
@@ -32,11 +32,15 @@ def _clip(value, n: int = _FIELD_MAX) -> str:
 def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
            gban_version: str = "", gbfleet_version: str = "", harnesses: list | None = None,
            project: str = "", lines: list[dict], same_host: bool = False,
-           bridge_token: str = "") -> Machine:
+           bridge_token: str = "", repo: dict | None = None) -> Machine:
     """Upsert the machine and record this report against `project` ('' = no project).
 
     `bridge_token` is kept only when the report is `same_host`; from anywhere else it is
-    discarded unread (the server can never reach that machine's bridge anyway)."""
+    discarded unread (the server can never reach that machine's bridge anyway).
+
+    `repo` (`{path, remote}`, from `gban setup` / `gban adopt`, GRPH-2692) is kept on the
+    project's entry under `repos`, keyed by its normalized remote (its path when it has none);
+    a report without one — `gban doctor` — keeps the repositories already recorded."""
     machine_id = _clip(machine_id, 80)
     if not machine_id:
         raise ValueError("machine_id is required")
@@ -64,13 +68,69 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
     if same_host:
         _keep_bridge_token(db, m, bridge_token)
     projects = dict(m.projects or {})
+    repos = dict((projects.get(project or "") or {}).get("repos") or {})
+    kept = _repo(repo, now)
+    if kept:
+        repos[kept["remote"] or kept["path"]] = kept
     projects[project or ""] = {
         "state": state, "fails": len(failing), "unknowns": len(unknown),
-        "failing": (failing + unknown)[:MAX_FAILING_KEPT], "at": now.isoformat()}
+        "failing": (failing + unknown)[:MAX_FAILING_KEPT], "at": now.isoformat(),
+        **({"repos": dict(list(repos.items())[-MAX_REPOS_KEPT:])} if repos else {})}
     m.projects = projects  # reassign: a mutated JSON dict is not change-tracked
     m.state, m.fail_count, m.last_reported_at = state, len(failing), now
     db.commit()
     return m
+
+
+MAX_REPOS_KEPT = 50
+
+
+def _repo(repo: dict | None, now) -> dict | None:
+    """One reported checkout, `{path, remote, at}`; None when it names neither. A remote that
+    does not normalize is kept as "" rather than refusing the whole report."""
+    from app.services.projects import normalize_repo_url
+
+    if not repo:
+        return None
+    path = _clip(repo.get("path"), 400)
+    try:
+        remote = normalize_repo_url(_clip(repo.get("remote"), 400)) or ""
+    except ValueError:
+        remote = ""
+    if not (path or remote):
+        return None
+    return {"path": path, "remote": remote, "at": now.isoformat()}
+
+
+ADOPT_COMMAND = "gban adopt --project {project}"
+
+
+def project_repos(db: Session, project_id: str) -> dict:
+    """Per repository on `project_id`'s list (`repos`, `repo_url` first), the machines whose
+    setup / adopt reported it: `{machine, path, at}`, freshest first. A listed repository no
+    machine reported is `connected: false` with `command`. A reported checkout whose remote is
+    not on the list (or has none) follows as `listed: false`, so nothing reported is hidden.
+    Every user's machines count: the page answers "is this repository connected anywhere"."""
+    p = db.get(Project, project_id)
+    if p is None:
+        raise LookupError(project_id)
+    listed = [r for r in ([p.repo_url] if p.repo_url else []) + list(p.repos or []) if r]
+    listed = list(dict.fromkeys(listed))
+    seen: dict[str, list[dict]] = {}
+    for m in db.scalars(select(Machine).execution_options(populate_existing=True)).all():
+        entry = (m.projects or {}).get(project_id) or {}
+        for key, r in (entry.get("repos") or {}).items():
+            seen.setdefault(r.get("remote") or "path:" + (r.get("path") or key), []).append(
+                {"id": m.id, "machine": m.label or m.machine_id, "path": r.get("path", ""),
+                 "at": r.get("at", "")})
+    command = ADOPT_COMMAND.format(project=project_id)
+    out = []
+    for key in listed + [k for k in seen if k not in listed]:
+        rows = sorted(seen.get(key, []), key=lambda r: r["at"], reverse=True)
+        out.append({"repo": "" if key.startswith("path:") else key,
+                    "listed": key in listed, "connected": bool(rows), "machines": rows,
+                    "command": "" if rows else command})
+    return {"project_id": project_id, "repos": out, "command": command}
 
 
 # --- Harness detection (GRPH-P106 Detection) --------------------------------------------------

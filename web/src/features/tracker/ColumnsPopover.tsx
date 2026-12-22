@@ -54,7 +54,7 @@ export function ColumnsPopover({ prefs, items }: { prefs: ColumnPrefsApi; items:
         )}
       >
         <SlidersHorizontal size={12} />
-        Columns
+        Columns{" "}
         {(prefs.hidden > 0 || prefs.collapsed > 0) && (
           <span className="font-mono text-[10.5px]">{columnsSummary(prefs.hidden, prefs.collapsed).slice("Columns ".length)}</span>
         )}

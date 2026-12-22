@@ -675,7 +675,10 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                                      stop=stop, reap=reap))
             discard_cut(task_repo)
     by_id = {p.task.id: p.task for p in plan.tasks}
+    from .. import __version__ as gbfleet_version
+
     post = {**{k: body[k] for k in ("vendor", "model", "binary_version", "suite_id", "suite_version")},
+            "adapter": plan.adapter.split(":")[0], "gbfleet_version": gbfleet_version,
             "outcomes": [{"task_id": r.task_id, "outcome": r.outcome,
                           "capabilities": list(by_id[r.task_id].capabilities),
                           "tokens": r.tokens, "wall_seconds": r.wall_seconds,

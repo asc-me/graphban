@@ -321,7 +321,21 @@ python3 scripts/graphban_release.py promote fleet-v0.18.76
 python3 scripts/graphban_release.py promote cli-v1.2.3
 python3 scripts/graphban_release.py promote 2026.12.50 --override "the clock was wrong"
 python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
+python3 scripts/graphban_release.py promote 2026.12.52 fleet-v0.18.78   # box first, then fleet
 ```
+
+**Order: box first, then fleet and CLI.** A fleet or CLI cut carries
+`RELEASED_WITH` (`fleet/src/gbfleet/server_compat.py` at the cut's commit), the
+box CalVer a gbfleet refuses to run below. Promoting that fleet while its box
+CalVer is still a Beta pre-release would put a fleet on Stable that refuses
+every Stable box, so `promote` refuses it, names that CalVer, and says to
+promote it first. Promote the box CalVer first, or name both in one call:
+`promote` takes several versions and promotes every box cut before any fleet
+or CLI cut, stopping at the first refusal. A box promoted earlier in the same
+call counts as on Stable. An unreadable `RELEASED_WITH`, or a box release whose
+channel GitHub does not report, refuses too. `--override` does not skip this
+check (it covers the soak and the cycle check only, GRPH-P133). A fleet commit
+with no `server_compat.py` is older than the check and names no box.
 
 1. **Soak.** A cut from `main` has been on Beta at least `release.beta_soak_hours`
    (24 when the file does not say). A cut that is not an ancestor of `origin/main`
@@ -362,7 +376,8 @@ python3 scripts/graphban_release.py promote 2026.12.50 --dry-run
 
 `--override "<reason>"` skips only the soak and the cycle check. A blank reason
 is refused and does not skip them. The reason is written on the release. An
-open blocker still refuses.
+open blocker still refuses, and so does a fleet or CLI cut whose
+`RELEASED_WITH` box is not on Stable.
 
 When the checks pass, a box cut drops its pre-release mark and becomes
 `/releases/latest`. That edit is the same one a box promotion has always made,
@@ -379,9 +394,33 @@ same commit — not another `rc1`. A patch publishes `X.Y.Z.postN`, the number
 the commit already carries, not the `.dev1` canary the tag built. Either way
 the promotion is recorded on the GitHub Release for that tag. A cut from
 `main` also moves `refs/heads/stable` to that commit. A named patch does not.
-The notes record who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`,
-else `user@host:pid`), and the override reason when one was used. If the Stable
-ref does not move after the cut is promoted, the command says so and exits 1.
+When `stable` does not exist yet, or it has no commits of its own, that
+move is a fast-forward (the first one creates the branch). When `stable` has its
+own commits, the move is a reset to the promoted commit, and only after each of
+those patches is already in that commit (`git cherry` against the cut, not
+against current `main`: a cherry-pick does not share main's commit id, and a
+fix that landed on `main` after the cut is not in the commit `stable` would
+move to). A commit that only re-stamps the release version is not one of those
+patches. It counts when every path it changes is a file `stamp()` writes and
+those files are exactly what `stamp()` would write for the patch version read
+at that commit (a patch number, after the parent). `main` never contains that
+commit, because its next cut stamps a different version. The `commit_message`
+`cmd_patch --stamp` uses is not a reason to drop the commit: a dependency bump
+edits the same files, and that message can sit on a commit that also carries a
+fix. A remaining patch the cut does not
+contain refuses, leaves `stable` where it is, and exits 1 — the cut can already
+be promoted by then, and the message says the ref did not move. The reset uses `--force-with-lease` on the tip just
+read, so a `stable` that moved in between is not overwritten. The notes record
+who promoted it and when (`GRAPHBAN_RELEASE_HOLDER`, else `user@host:pid`), and
+the override reason when one was used. If the Stable ref does not move after
+the cut is promoted, the command says so and exits 1.
+
+`stable` takes pull requests the way `main` does. CI runs on a PR into `stable`
+and on a push that lands there, the same workflow as `main`. Protecting the
+branch on GitHub — pull requests only, with the `ci` check required — is an
+operator setting on the repository. `promote` updates the ref and does not
+change that protection. Drains are not pointed at `stable`; they keep building
+on the remote's default branch, which is `main`.
 
 `--dry-run` prints the checks and what would change. It does not edit, publish,
 or move `stable`.

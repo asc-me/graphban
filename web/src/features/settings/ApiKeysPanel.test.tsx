@@ -107,11 +107,20 @@ async function mint(kind: "Agent key" | "Link key" | "Gate key", name = "github-
 beforeEach(() => {
   keyList = [];
   listFails = null;
+  listKeys.mockImplementation(async () => {
+    if (listFails) throw new Error(JSON.stringify({ detail: listFails }));
+    return [...keyList];
+  });
   createApiKey.mockClear();
   rotateApiKey.mockClear();
   revokeApiKey.mockReset();
   revokeApiKey.mockResolvedValue(undefined);
 });
+
+function badgeDigits(): string {
+  const el = screen.getByTestId("keys-count");
+  return el.childNodes[0]?.textContent ?? "";
+}
 
 describe("tabs", () => {
   it("opens on Set up with the gban block and three collapsed mint cards", async () => {
@@ -131,7 +140,58 @@ describe("tabs", () => {
   it("counts only keys not marked revoked on the Keys tab", async () => {
     keyList = [key({ id: "a", name: "live" }), key({ id: "b", name: "dead", revoked: true })];
     view();
-    await waitFor(() => expect(screen.getByTestId("keys-count")).toHaveTextContent("1"));
+    await waitFor(() => expect(badgeDigits()).toBe("1"));
+  });
+
+  it("renders no digit on the Keys badge while the list is loading", async () => {
+    let release: (rows: ApiKey[]) => void = () => {};
+    listKeys.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
+    view();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Keys" }));
+    // The project list resolves on its own. Wait for its heading so this
+    // assertion is about the key list still pending. The tab exists while
+    // project context is loading, and projectsLoading hides the badge then,
+    // so an earlier assertion passed with the keys-pending guard removed.
+    expect(await screen.findByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading keys" })).toBeInTheDocument();
+    const tab = screen.getByRole("tab", { name: /Keys/ });
+    expect(tab.textContent ?? "").not.toMatch(/\d/);
+    expect(screen.queryByTestId("keys-count")).toBeNull();
+    release([key({ id: "a", name: "live" })]);
+    await waitFor(() => expect(badgeDigits()).toBe("1"));
+  });
+
+  it("shows this project's keys and global keys, not another project's", async () => {
+    keyList = [
+      key({ id: "mine", name: "mine-key", project_id: "core" }),
+      key({ id: "glob", name: "global-key", project_id: null }),
+      key({ id: "theirs", name: "other-key", project_id: "other" }),
+      key({ id: "dead", name: "dead-key", project_id: "core", revoked: true }),
+    ];
+    view();
+    const user = await keysTab();
+    expect(await screen.findByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+    expect(screen.getByText("mine-key")).toBeInTheDocument();
+    expect(screen.getByText("global-key")).toBeInTheDocument();
+    // A revoked key for this project stays visible. It is not a working key.
+    expect(screen.getByText("dead-key")).toBeInTheDocument();
+    expect(screen.queryByText("other-key")).toBeNull();
+    expect(badgeDigits()).toBe("2");
+    await user.click(screen.getByRole("button", { name: "Show every project's keys" }));
+    expect(screen.getByRole("heading", { name: "Every project" })).toBeInTheDocument();
+    expect(screen.getByText("other-key")).toBeInTheDocument();
+    // The badge stays on this project and All projects, the same count as the top bar.
+    expect(badgeDigits()).toBe("2");
+    await user.click(screen.getByRole("button", { name: "Show this project only" }));
+    expect(screen.queryByText("other-key")).toBeNull();
+    expect(screen.getByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+  });
+
+  it("names gban agents as the command that says which key an agent is on", async () => {
+    view();
+    const line = await screen.findByText(/Which key is that agent on/);
+    expect(line.querySelector("code")?.textContent).toBe("gban agents");
   });
 
   it("keeps the two header links where they went", async () => {
@@ -356,8 +416,9 @@ describe("Keys tab", () => {
     expect(labels("web-agent")).toEqual(["Rotate", "Revoke"]);
     expect(labels("wave-agent")).toEqual(["Revoke"]);
     expect(labels("link-one")).toEqual(["Unlink and relink…", "Revoke"]);
-    expect(labels("setup-agent")).toEqual(["Revoke and rerun…", "Revoke"]);
-    expect(labels("swamp-gate")).toEqual(["Revoke and rerun…", "Revoke"]);
+    // One revoke entry on a gban-minted row; the rerun step lives in its dialog (GRPH-2696).
+    expect(labels("setup-agent")).toEqual(["Revoke"]);
+    expect(labels("swamp-gate")).toEqual(["Revoke"]);
   });
 
   it("greys a revoked row, tags it, and gives it no actions", async () => {
@@ -438,13 +499,15 @@ describe("row dialogs", () => {
     expect(await within(screen.getByRole("dialog")).findByText("key is already revoked")).toBeInTheDocument();
   });
 
-  it("Revoke and rerun sends only DELETE, then names gban setup", async () => {
+  it("the single Revoke on a gban-setup row opens the rerun dialog, sends only DELETE, then names gban setup", async () => {
     keyList = [key({ id: "k1", name: "p delegation", origin: "gban_setup" })];
     view();
     const user = await keysTab();
     expect(await screen.findByText("p delegation")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Rotate" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Revoke and rerun…" }));
+    expect(screen.getAllByRole("button", { name: /^Revoke/ })).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(screen.getByRole("dialog", { name: /then run gban setup/ })).toBeInTheDocument();
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke key" }));
     await waitFor(() => expect(revokeApiKey).toHaveBeenCalledWith("k1"));
     expect(rotateApiKey).not.toHaveBeenCalled();
@@ -457,7 +520,7 @@ describe("row dialogs", () => {
     keyList = [key({ id: "k1", name: "swamp gate", scopes: ["read", "write", "gate"], origin: "gban_swamp_setup" })];
     view();
     const user = await keysTab();
-    await user.click(await screen.findByRole("button", { name: "Revoke and rerun…" }));
+    await user.click(await screen.findByRole("button", { name: "Revoke" }));
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke key" }));
     const done = await screen.findByRole("dialog", { name: /revoked/ });
     expect(within(done).getByText("gban swamp setup --replace")).toBeInTheDocument();
@@ -571,29 +634,35 @@ describe("design-audit gaps (GRPH-1313)", () => {
     ];
     view();
     const user = await keysTab();
+    const rowOf = (n: string) => screen.getByText(n).closest("div")!.parentElement!;
     await user.click(await screen.findByRole("button", { name: "Rotate" }));
     expect(within(dialog()).getByRole("button", { name: "Rotate key" }).className).not.toContain("text-st-blocked");
     await user.click(within(dialog()).getByRole("button", { name: "Cancel" }));
-    for (const [row, confirm] of [["Revoke and rerun…", "Revoke key"], ["Unlink and relink…", "Unlink and relink"]]) {
-      await user.click(screen.getByRole("button", { name: row }));
-      expect(within(dialog()).getByRole("button", { name: confirm }).className).toContain("text-st-blocked");
-      await user.click(within(dialog()).getByRole("button", { name: "Cancel" }));
-    }
-    await user.click(screen.getAllByRole("button", { name: "Revoke" })[0]);
+    // The gban-setup row's single Revoke is itself destructive and opens the rerun dialog.
+    const setupRevoke = within(rowOf("setup")).getByRole("button", { name: "Revoke" });
+    expect(setupRevoke.className).toContain("text-st-blocked");
+    await user.click(setupRevoke);
+    expect(within(dialog()).getByRole("button", { name: "Revoke key" }).className).toContain("text-st-blocked");
+    await user.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Unlink and relink…" }));
+    expect(within(dialog()).getByRole("button", { name: "Unlink and relink" }).className).toContain("text-st-blocked");
+    await user.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+    const plainRevoke = within(rowOf("plain")).getByRole("button", { name: "Revoke" });
+    expect(plainRevoke.className).toContain("text-st-blocked");
+    await user.click(plainRevoke);
     expect(within(dialog()).getByRole("button", { name: "Revoke key" }).className).toContain("text-st-blocked");
   });
 
-  it("row actions are bordered buttons; no-expiry rows say so", async () => {
+  it("row actions: Rotate is a neutral outline, Revoke is destructive; no-expiry rows say so", async () => {
     keyList = [key({ id: "b1", origin: "web" })];
     view();
     await keysTab();
-    for (const n of ["Rotate", "Revoke"]) {
-      expect((await screen.findByRole("button", { name: n })).className).toContain("border-control");
-    }
+    expect((await screen.findByRole("button", { name: "Rotate" })).className).toContain("border-control");
+    expect(screen.getByRole("button", { name: "Revoke" }).className).toContain("text-st-blocked");
     expect(screen.getByText(/no expiry/i)).toBeInTheDocument();
   });
 
-  it("meta items (expiry, wave, origin) wrap to the second line; buttons stay on the first", async () => {
+  it("identity stays whole on line one; toggles and actions sit on the actions line (GRPH-2696)", async () => {
     keyList = [
       key({ id: "m1", name: "setup-row", origin: "gban_setup" }),
       key({ id: "m2", name: "swamp-row", origin: "gban_swamp_setup", fleet_wave: "wave-7" }),
@@ -607,11 +676,12 @@ describe("design-audit gaps (GRPH-1313)", () => {
       expect(within(meta as HTMLElement).getByText(/no expiry/i)).toBeInTheDocument();
       for (const re of extra) expect(within(meta as HTMLElement).getByText(re)).toBeInTheDocument();
       expect(within(meta as HTMLElement).queryAllByRole("button")).toHaveLength(0);
-      const first = meta.parentElement!.querySelector('[data-line="first"]') as HTMLElement;
-      expect(first.className).not.toContain("flex-wrap");
-      const buttons = within(first).getAllByRole("button", { name: /^(Revoke|Revoke and rerun…)$/ });
-      expect(buttons.length).toBeGreaterThan(0);
-      for (const b of buttons) expect(b.className).toContain("flex-none");
+      const card = meta.parentElement!;
+      const first = card.querySelector('[data-line="first"]') as HTMLElement;
+      expect(within(first).queryAllByRole("button")).toHaveLength(0);
+      const actionsLine = card.querySelector('[data-line="actions"]') as HTMLElement;
+      expect(within(actionsLine).getAllByRole("button", { name: /^Revoke/ })).toHaveLength(1);
+      expect(within(actionsLine).getByTitle("Minted with")).toBeInTheDocument();
     }
   });
 
@@ -652,5 +722,93 @@ describe("design-audit gaps (GRPH-1313)", () => {
     await user.click(screen.getByRole("tab", { name: "Set up" }));
     await mint("Agent key", "x");
     expect((await screen.findByRole("button", { name: "I’ve copied it — close" })).className).toContain("bg-accent");
+  });
+});
+
+describe("row layout (GRPH-2696)", () => {
+  const rowOf = (n: string) => screen.getByText(n).closest("div")!.parentElement!;
+
+  it("a gban-setup row renders its full prefix and last-used text and exactly one revoke control", async () => {
+    // jsdom does no layout, so "at the panel's width" (max-w-2xl, ~672px) is asserted
+    // structurally: prefix and last-used are flex-none with no truncate, and line one
+    // holds no actions that could squeeze them. Restoring the second "Revoke and rerun…"
+    // button is the sabotage: the one-control count below goes red.
+    keyList = [key({
+      id: "gs", name: "p delegation", origin: "gban_setup", prefix: "gb_sk_ab12cd34",
+      last_used: new Date(Date.now() - 3 * 86400000).toISOString(),
+    })];
+    view();
+    await keysTab();
+    const row = rowOf("p delegation");
+    const prefix = within(row).getByText("gb_sk_ab12cd34…");
+    expect(prefix.className).not.toMatch(/truncate/);
+    expect(prefix.className).toContain("flex-none");
+    expect(prefix.className).toContain("whitespace-nowrap");
+    const used = within(row).getByText("used 3d ago");
+    expect(used.className).not.toMatch(/truncate/);
+    expect(used.className).toContain("flex-none");
+    expect(used.className).toContain("whitespace-nowrap");
+    // Spare space sits before the last-used time. A flex-1 name pushes the prefix
+    // to the far edge, which is the same row reading as a truncated prefix.
+    expect(used.className).toContain("ml-auto");
+    const first = row.querySelector('[data-line="first"]') as HTMLElement;
+    expect(within(first).getByText("p delegation").className).not.toMatch(/\bflex-1\b/);
+    expect(within(first).queryAllByRole("button")).toHaveLength(0);
+    expect(within(first).getByText("p delegation")).toBeInTheDocument();
+    expect(within(first).getByText("core")).toBeInTheDocument();
+    expect(within(first).getByText("gb_sk_ab12cd34…")).toBeInTheDocument();
+    expect(within(first).getByText("used 3d ago")).toBeInTheDocument();
+    const revokes = within(row).getAllByRole("button", { name: /^Revoke/ });
+    expect(revokes).toHaveLength(1);
+    expect(revokes[0].className).toContain("text-st-blocked");
+    expect(within(row).queryByRole("button", { name: "Revoke and rerun…" })).toBeNull();
+  });
+
+  it("no row kind truncates its prefix or last-used label", async () => {
+    keyList = [
+      key({ id: "a", name: "web-agent", origin: "web", prefix: "gb_sk_web12345", last_used: new Date(Date.now() - 5 * 3600000).toISOString() }),
+      key({ id: "s", name: "setup-agent", origin: "gban_setup", prefix: "gb_sk_set12345" }),
+      key({ id: "w", name: "wave-agent", fleet_wave: "w-1", prefix: "gb_sk_wav12345" }),
+      key({ id: "l", name: "link-one", scopes: ["sync"], prefix: "gb_sk_lnk12345" }),
+      key({ id: "g", name: "gate-one", scopes: ["read", "write", "gate"], prefix: "gb_sk_gat12345" }),
+      key({ id: "r", name: "revoked-one", revoked: true, prefix: "gb_sk_rev12345" }),
+    ];
+    view();
+    await keysTab();
+    await screen.findByText("web-agent");
+    for (const n of ["web-agent", "setup-agent", "wave-agent", "link-one", "gate-one", "revoked-one"]) {
+      const first = rowOf(n).querySelector('[data-line="first"]') as HTMLElement;
+      expect(within(first).getByText(/gb_sk_/).className).not.toMatch(/truncate/);
+      expect(within(first).getByText(/^(used \d+[mhd] ago|never used)$/).className).not.toMatch(/truncate/);
+    }
+  });
+
+  it("Minted with, Connect and CI secrets are icon toggles beside the row's actions", async () => {
+    keyList = [
+      key({ id: "ag", name: "agent-row", origin: "web" }),
+      key({ id: "gt", name: "gate-row", scopes: ["read", "write", "gate"], origin: "web" }),
+    ];
+    view();
+    const user = await keysTab();
+    await screen.findByText("agent-row");
+    for (const [name, label, panel] of [["agent-row", "Connect", "minted-with"], ["gate-row", "CI secrets", "gate-ci-table"]] as const) {
+      const actionsLine = rowOf(name).querySelector('[data-line="actions"]') as HTMLElement;
+      const minted = within(actionsLine).getByTitle("Minted with");
+      const toggle = within(actionsLine).getByRole("button", { name: label });
+      expect(minted.querySelector("svg")).not.toBeNull();
+      expect(toggle.querySelector("svg")).not.toBeNull();
+      expect(toggle.className).toBe(minted.className);
+      expect(minted).toHaveAttribute("aria-expanded", "false");
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(within(actionsLine).getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+      await user.click(minted);
+      await user.click(toggle);
+      expect(minted).toHaveAttribute("aria-expanded", "true");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(toggle.className).toBe(minted.className);
+      expect(screen.getByTestId(panel)).toBeInTheDocument();
+      await user.click(minted);
+      await user.click(toggle);
+    }
   });
 });

@@ -75,6 +75,11 @@ class Drain(Base):
     # GRPH-2612. Null is "not measured", not zero waits. Hosts post their own slice
     # under `by_host` so one declaration does not erase another's.
     reservation_waits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # GRPH-2633 (P134 "Seeing the GitHub budget"). Null is "no host has reported a
+    # GitHub rate limit", not "no limit was hit". Hosts post their own slice under
+    # `by_host` so one declaration does not erase another's; the payload aggregates
+    # the last event per identity across hosts.
+    github_rate_limits: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow,
                                                  onupdate=_utcnow)
@@ -128,7 +133,8 @@ class DrainLease(Base):
     UNIQUE, so no item is ever leased to two hosts at once — the schema is the arbiter, not a
     read-then-write. A row whose `expires_at` has passed is lapsed: another host may take it,
     after checking that `branch` did not move past `head` (the last commit the holder
-    reported), or it is held for a person instead of being built twice.
+    reported). When it moved with work that has not landed, the items whose lease names
+    that branch are held for a person instead of being built twice (GRPH-2677).
     """
 
     __tablename__ = "drain_leases"

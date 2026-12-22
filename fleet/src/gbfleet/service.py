@@ -562,6 +562,10 @@ class Plan:
     #: (GRPH-2293). Empty: the unit owns `<name>.env`. Set: `env_path` is that service's
     #: file, install writes no key, and uninstall never deletes it.
     credential: str = ""
+    #: The operator gave no `--name` and `DEFAULT_NAME` drains something else, so this plan
+    #: took `name` instead (GRPH-2553). The CLI prints it: the name is how every later
+    #: `status` / `uninstall` finds this unit.
+    renamed: bool = False
 
     @property
     def argv(self) -> list[str]:
@@ -794,7 +798,7 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
 def make_plan(
     until_args: list[str],
     *,
-    name: str = DEFAULT_NAME,
+    name: str | None = DEFAULT_NAME,
     kind: str = "",
     binary: str | None = None,
     path_env: str | None = None,
@@ -806,16 +810,25 @@ def make_plan(
 
     Every refusal here is a failure that would otherwise be discovered by a service that
     starts, restarts, and never does any work.
+
+    `name=None` means the operator did not choose one (GRPH-2553): the plan takes
+    `DEFAULT_NAME` unless a unit of that name already drains another repository or project,
+    and then the first free `drain-N`. A name that WAS given and belongs to another
+    repository or project is refused, never replaced.
     """
     kind = kind or host().kind
     if not kind:
         raise Refused(host().why)
+    chosen = name is None
     if every < 1:
         raise Refused(
             f"--every must be at least 1 second (got {every}); a zero delay makes a unit that "
             "fails at startup respawn as fast as the supervisor can fork it")
     if not until_args:
         raise Refused(_NOTHING_TO_RUN)
+    if chosen:
+        # Before the credential check, which compares against the name.
+        name = _free_name(until_args, kind)
     if credential == name:
         # Borrowing your own file is owning it, and uninstall would then keep a key it wrote.
         credential = ""
@@ -833,6 +846,12 @@ def make_plan(
             _value_of(until_args, "--adapter") or "")
         if problem:
             raise Refused(problem)
+    if "--strict-spend" in until_args and not ons:
+        # `until` refuses the flag without --on at every start; a unit carrying it would be
+        # a service that fails on every restart (GRPH-2713).
+        raise Refused(
+            "--strict-spend needs --on: it changes a standing watcher's spend hold, and a "
+            "unit without --on drains one scope and has none")
     if _value_of(until_args, "--drain") and (
             _value_of(until_args, "--prd") is not None or "--line" in until_args
             or any(a.startswith("--line=") for a in until_args)):
@@ -868,6 +887,14 @@ def make_plan(
         common = repo_root(root)
     except Exception as exc:  # noqa: BLE001 — reported as a refusal, not a traceback
         raise Refused(f"--repo {root} is not inside a git repository ({exc})") from exc
+    clash = install_clash(name, kind, until_args)
+    if clash:
+        # Replacing it would drop the other project's unit AND its key file, silently.
+        raise Refused(
+            f"a service named {name!r} is already installed ({unit_path_for(name, kind)}) "
+            f"and {clash}. Installing over it would replace that unit and its environment "
+            "file. Pick another --name, or `gbfleet service uninstall --name "
+            f"{name}` first if that drain is finished with")
     return Plan(
         name=name,
         kind=kind,
@@ -885,7 +912,47 @@ def make_plan(
         path_env=path_env if path_env is not None else os.environ.get("PATH", ""),
         every=every,
         credential=credential,
+        renamed=chosen and name != DEFAULT_NAME,
     )
+
+
+_IDENTITY_FLAGS = ("--repo", "--project")
+
+
+def install_clash(name: str, kind: str, until_args: list[str]) -> str:
+    """Why installing `until_args` as `name` would replace somebody else's drain (GRPH-2553).
+
+    Empty when there is no unit of that name, or when it drains the same repository and the
+    same project — that is a reinstall, and replacing it is the point. A unit whose arguments
+    cannot be read back is not judged: there is nothing to compare, and refusing would make
+    a hand-edited unit impossible to reinstall.
+    """
+    if not unit_path_for(name, kind).exists():
+        return ""
+    existing = until_args_of(name, kind)
+    if existing is None:
+        return ""
+    for flag in _IDENTITY_FLAGS:
+        have, want = _identity(existing, flag), _identity(until_args, flag)
+        if have != want:
+            return f"drains {flag} {have or '(none)'}, not {want or '(none)'}"
+    return ""
+
+
+def _identity(args: list[str], flag: str) -> str | None:
+    value = _value_of(args, flag)
+    if flag == "--repo" and value:
+        return str(Path(value).resolve())
+    return value
+
+
+def _free_name(until_args: list[str], kind: str) -> str:
+    """`DEFAULT_NAME`, or the first `drain-N` no other repository or project holds."""
+    candidate, n = DEFAULT_NAME, 1
+    while install_clash(candidate, kind, until_args):
+        n += 1
+        candidate = f"{DEFAULT_NAME}-{n}"
+    return candidate
 
 
 def _this_gbfleet() -> str:

@@ -233,7 +233,7 @@ def _error(e: BaseException) -> dict:
     return {"kind": kind, "type": type(e).__name__, "message": str(e)}
 
 
-def _work(job_id: str, prd_id: str, kwargs: dict, local: _Local) -> None:
+def _work(job_id: str, prd_id: str, project_id: str, kwargs: dict, local: _Local) -> None:
     from app.services import prds as prd_svc
 
     stop = threading.Event()
@@ -241,7 +241,8 @@ def _work(job_id: str, prd_id: str, kwargs: dict, local: _Local) -> None:
                      daemon=True).start()
     db = _session()
     try:
-        prd = prd_svc.get_prd(db, prd_id)
+        prd = prd_svc.get_prd(
+            db, prd_id, project_ids=[project_id] if project_id else None)
         if prd is None:
             raise LookupError(f"prd not found: {prd_id}")
         local.result = prd_svc.decompose(db, prd, **kwargs)
@@ -386,7 +387,7 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
         if fresh:
             ctx = contextvars.copy_context()
             threading.Thread(target=ctx.run,
-                             args=(_work, job.id, prd.id, dict(kwargs), local),
+                             args=(_work, job.id, prd.id, prd.project_id, dict(kwargs), local),
                              name=f"decompose-{job.id}", daemon=True).start()
         else:
             logger.info("decompose %s resumed job %s (%s, %s)", prd_key, job.id, job.state,

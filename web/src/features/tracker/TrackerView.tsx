@@ -444,6 +444,7 @@ export function TrackerView() {
           open={!!selected}
           onClose={() => setSelectedId(null)}
           onStatus={(s) => setStatus(selected, s)}
+          onRecordMerge={() => setClosing(selected)}
         />
       )}
 

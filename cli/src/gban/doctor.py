@@ -54,13 +54,18 @@ def install_command(channel: object, package: str) -> str:
     """The install command for the box's channel, or "" when the channel was not read.
 
     `@latest` with no flag is the Stable command. Naming it for an unknown channel
-    would tell the operator the box is on Stable. Beta is `--prerelease allow`,
-    which considers pre-releases without preferring a final first.
+    would tell the operator the box is on Stable. Beta is
+    `--prerelease if-necessary-or-explicit`, NOT `--prerelease allow` (GRPH-2672):
+    `allow` applies to every dependency, so it resolved httpx 1.0.dev6 and gbfleet
+    died at import. This strategy takes a pre-release of the named package when it
+    has only pre-releases (or an exact pre-release is pinned) and otherwise prefers
+    a final; dependencies resolve to finals either way. Same spelling as
+    `fleet/src/gbfleet/server_compat.py`, which this copy has to stay in step with.
     """
     if channel == CHANNEL_STABLE:
         return f"uv tool install {package}@latest"
     if channel == CHANNEL_BETA:
-        return f"uv tool install --prerelease allow {package}@latest"
+        return f"uv tool install --prerelease if-necessary-or-explicit {package}@latest"
     return ""
 
 

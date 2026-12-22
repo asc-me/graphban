@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.errors import Refused
 from app.models import (
-    LINK_WITHDRAWN_TAG, Agent, Enrolment, Item, Link, Prd, Project, utcnow,
+    BACKPORT_STATES, BACKPORT_TAG, LINK_WITHDRAWN_TAG, Agent, Enrolment, Item,
+    Link, Prd, Project, utcnow,
 )
 from app.services import keys
 from app.services import routing as routing_svc
@@ -26,11 +27,96 @@ FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype 
 #: answer and not a synonym for any of these: an old row must not read as "not a feature".
 KINDS = ["feature", "fix", "chore"]
 
+#: Who may not add or remove `backport: stable` (GRPH-2622). A person, a planner,
+#: and an all-in-one caller may. The progress column is a different write: the
+#: merger records it, and the merger may be a worker.
+_BACKPORT_BUILDERS = frozenset({"worker", "unidentified", "expired"})
+BACKPORT_MARK_REFUSAL = (
+    "backport: stable is set by a person or a planner, never a builder"
+)
+
 
 def _check_kind(kind: str) -> None:
     if kind not in KINDS and kind != "":
         raise ValueError(
             f"invalid kind: {kind!r} — one of {', '.join(KINDS)}, or empty for not recorded")
+
+
+def _tags_carry_backport(tags) -> bool:
+    return any(isinstance(t, str) and t.strip() == BACKPORT_TAG for t in (tags or []))
+
+
+def _backport_role(db: Session, submitted_by: str | None,
+                   actor_role: str | None) -> str | None:
+    """The role that may not mark a backport, or None when this caller may.
+
+    An explicit role wins. Otherwise a registered agent is read from
+    `submitted_by`, so a handler that forgets `actor_role` still refuses a
+    worker. No agent — a person, a bare key, an internal call — may mark.
+    """
+    if actor_role is not None and str(actor_role).strip():
+        role = str(actor_role).strip()
+        if role in ("*", "all-in-one", "person"):
+            return None
+        return role
+    who = (submitted_by or "").strip()
+    if not who or who.startswith("key:"):
+        return None
+    agent = db.get(Agent, who)
+    if agent is None:
+        return None
+    role = agent.active_role or "worker"
+    if role in ("*", "all-in-one"):
+        return None
+    return role
+
+
+def _refuse_backport_mark(db: Session, submitted_by: str | None,
+                          actor_role: str | None) -> None:
+    if _backport_role(db, submitted_by, actor_role) in _BACKPORT_BUILDERS:
+        raise ValueError(BACKPORT_MARK_REFUSAL)
+
+
+def marked_backport_column() -> dict:
+    return {
+        "target": "stable",
+        "state": "marked",
+        "pr": "",
+        "main_commit": "",
+        "stable_commit": "",
+        "branch": "",
+        "needs_signoff": False,
+    }
+
+
+def normalize_backport(value) -> dict:
+    """The progress object the merger writes. A worker may write this; it is
+    not the tag."""
+    if not isinstance(value, dict):
+        raise ValueError("backport must be an object")
+    state = str(value.get("state") or "marked")
+    if state not in BACKPORT_STATES:
+        raise ValueError(f"invalid backport state: {state}")
+
+    def _text(key: str) -> str:
+        raw = value.get(key)
+        return "" if raw is None else str(raw)
+
+    stable_commit = _text("stable_commit").strip()
+    # A worker may record on_stable (the merger is a worker). The commit is
+    # what makes that claim checkable; an empty one reads as landed.
+    if state == "on_stable" and not stable_commit:
+        raise ValueError("on_stable requires the stable commit")
+
+    return {
+        "target": "stable",
+        "state": state,
+        "pr": _text("pr"),
+        "main_commit": _text("main_commit"),
+        "stable_commit": stable_commit,
+        "branch": _text("branch"),
+        "needs_signoff": bool(value.get("needs_signoff")),
+    }
 
 
 def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
@@ -370,13 +456,24 @@ def batched_row_lookups(db: Session, items: list[Item]):
     Yields the referenced PRDs, and holding them IS the fix rather than a formality: the
     identity map keeps objects weakly, so a PRD nothing else references is collected the
     moment its key is rendered and the next row queries it again.
+
+    The select takes EVERY row holding these ids, across all projects, and registers that
+    completeness on the session: a stored PRD id can be shared by two projects (GRPH-2537),
+    so `LedgerSession.get` answers a string id from the identity map only while this
+    registration says the map holds the whole set — one row is the row, two are the
+    ambiguity it must refuse. Without it the get queries per rendered row and the page is
+    N+1 again.
     """
     from app.services import waits as waits_svc
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
     held = list(db.scalars(select(Prd).where(Prd.id.in_(prd_ids)))) if prd_ids else []
-    with waits_svc.batched(db, items):
-        yield held
+    db.info.setdefault("gb_complete_ids", {})[Prd] = prd_ids
+    try:
+        with waits_svc.batched(db, items):
+            yield held
+    finally:
+        db.info.get("gb_complete_ids", {}).pop(Prd, None)
 
 
 def get_item(db: Session, item_id: str) -> Item | None:
@@ -402,6 +499,45 @@ def default_maintenance_line(db: Session, *, kind: str | None, explicit_kind: bo
     if line is None:
         return line_id, False
     return line.id, True
+
+
+def normalize_item_repo(raw: str | None) -> str | None:
+    """The repository an item names, in `Project.repo_url`'s spelling (GRPH-2690).
+
+    None or blank is "the project's first repository" and stores NULL. Anything else must
+    look like `host/owner/name`; a malformed value raises ValueError naming it.
+    """
+    from app.services.projects import normalize_repo_url
+
+    return normalize_repo_url(raw)
+
+
+def item_repo(db: Session, item: Item) -> str | None:
+    """The repository `item` builds in: its own, else its project's first (GRPH-2690).
+
+    None when neither says: the item names none and the project never set `repo_url`.
+    That is "unknown", not "no repository" — `builds_in` lets every drain take it.
+    """
+    if item.repo:
+        return item.repo
+    from app.models import Project
+
+    project = db.get(Project, item.project_id)
+    return (project.repo_url or None) if project is not None else None
+
+
+def builds_in(db: Session, item: Item, repo: str | None) -> bool:
+    """Is `item` for the repository `repo`? The rule a drain pinned to `repo` claims by.
+
+    No `repo` (an unpinned drain) takes every item, as before GRPH-2690. An item whose
+    repository cannot be told (`item_repo` is None) is taken too: "cannot tell" must not
+    strand work that only one repository ever existed for.
+    """
+    if not repo:
+        return True
+    want = normalize_item_repo(repo)
+    have = item_repo(db, item)
+    return have is None or have == want
 
 
 def create_item(
@@ -432,8 +568,13 @@ def create_item(
     held: list[Item] | None = None,
     through_link: dict | None = None,
     waiting_item_id: str | None = None,
+    actor_role: str | None = None,
+    submitted_by: str | None = None,
+    repo: str | None = None,
 ) -> Item:
     """Create a tracked item.
+
+    `repo` is the repository it builds in (GRPH-2690); None or blank is the project's first.
 
     `kind` unset (None) takes `_default_kind(tags)`; an explicit `""` records "not recorded".
 
@@ -510,6 +651,8 @@ def create_item(
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
         line_id = lines_svc_resolve(db, line_id, project_id)
+    if _tags_carry_backport(tags):
+        _refuse_backport_mark(db, submitted_by, actor_role)
     effort_val = int(effort or 0)
     if effort_val < 0:
         raise ValueError(f"negative effort: {effort_val}")
@@ -536,11 +679,14 @@ def create_item(
         fidelity=fidelity,
         kind=kind,
         severity=severity,
+        repo=normalize_item_repo(repo),
         filed_from_project_id=home if through_link is not None else None,
         filed_by_agent_id=(through_link or {}).get("agent_id") if through_link else None,
         filed_by_key_id=(through_link or {}).get("key_id") if through_link else None,
         filed_waiting_item_id=waiter.id if waiter is not None else None,
     )
+    if _tags_carry_backport(item.tags):
+        item.backport = marked_backport_column()
     if question or options:
         from app.services.waits import set_decision
         set_decision(item, question, options)
@@ -2481,6 +2627,29 @@ def set_reach(db: Session, item: Item, value: str) -> Item:
 RESOLUTION_KINDS = ("duplicate", "superseded", "moved", "framing")
 #: The rule a refused resolution cites (services/rules.py).
 RESOLUTION_RULE = "close.resolution_points_at_the_work"
+# A bare "2596" is this project's item 2596, and a bare "P75" is this project's PRD 75
+# (GRPH-2694). Neither falls through to key resolution: the identity rung would read the
+# digits as a stored id and could name another project's row.
+_BARE_ITEM_NUMBER = re.compile(r"^\d+$")
+_BARE_PRD_NUMBER = re.compile(r"^P(\d+)$", re.IGNORECASE)
+# Item.number and Prd.number are 32-bit. A longer digit string matches no row; querying
+# it raises on Postgres instead of coming back as target_missing.
+_NUMBER_MAX = 2_147_483_647
+
+
+def _close_number(text: str) -> int | None:
+    number = int(text)
+    if number > _NUMBER_MAX:
+        return None
+    return number
+
+
+def _item_numbered(db: Session, project_id: str, number: int) -> Item | None:
+    return db.scalar(select(Item).where(Item.project_id == project_id, Item.number == number))
+
+
+def _prd_numbered(db: Session, project_id: str, number: int) -> Prd | None:
+    return db.scalar(select(Prd).where(Prd.project_id == project_id, Prd.number == number))
 
 
 class ResolutionRefused(ValueError):
@@ -2575,13 +2744,23 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     ref = (of or "").strip()
     target_item = None
     target_prd = None
-    tid = keys.resolve_item(db, ref) if ref else None
-    if tid:
-        target_item = db.get(Item, tid)
-    elif ref and kind == "superseded":
-        from app.models import Prd
-        pid = keys.resolve_prd(db, ref)
-        target_prd = db.get(Prd, pid) if pid else None
+    item_digits = _BARE_ITEM_NUMBER.fullmatch(ref)
+    prd_digits = _BARE_PRD_NUMBER.fullmatch(ref)
+    if item_digits:
+        number = _close_number(item_digits.group(0))
+        if number is not None:
+            target_item = _item_numbered(db, item.project_id, number)
+    elif prd_digits and kind == "superseded":
+        number = _close_number(prd_digits.group(1))
+        if number is not None:
+            target_prd = _prd_numbered(db, item.project_id, number)
+    elif ref:
+        tid = keys.resolve_item(db, ref)
+        if tid:
+            target_item = db.get(Item, tid)
+        elif kind == "superseded":
+            pid = keys.resolve_prd(db, ref)
+            target_prd = db.get(Prd, pid) if pid else None
     if target_item is None and target_prd is None:
         raise ResolutionRefused(
             "target_missing",
@@ -2936,7 +3115,8 @@ def withdraw_filed_item(db: Session, item: Item) -> bool:
 
 
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
-                *, closed_by_owner: bool = False, **fields) -> Item | None:
+                *, closed_by_owner: bool = False, actor_role: str | None = None,
+                **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
@@ -2959,6 +3139,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             raise ValueError(f"negative effort: {effort_update}")
     prev_status = item.status
     prev_prd_id = item.prd_id
+    # GRPH-2622. Adding or removing the mark is a person's or a planner's act.
+    # Raised before any write, so a refused call leaves the row as it was. The
+    # progress object is not this check: the merger writes that as a worker.
+    if "tags" in fields and fields["tags"] is not None:
+        if _tags_carry_backport(item.tags) != _tags_carry_backport(fields["tags"]):
+            _refuse_backport_mark(db, submitted_by, actor_role)
     # GRPH-1961. Before anything is written: a refusal here leaves the row as it was.
     fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
     if fields.get("status") == "blocked" and prev_status != "blocked":
@@ -3190,12 +3376,25 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # alone — a metric that rises when you work is one people learn to ignore.
         if fields["prd_id"] != item.prd_id:
             item.prd_linked_at = utcnow()
+    if fields.get("repo") is not None:
+        # GRPH-2690. Blank clears it: the item builds in its project's first repository again.
+        item.repo = normalize_item_repo(fields["repo"])
     for key in ("title", "description", "status", "tags", "effort", "blocker", "pr", "date",
                 "head_commit",
                 "github_url", "assignee", "prd_id", "prd_section", "fidelity", "kind",
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
+    if "tags" in fields and fields["tags"] is not None:
+        # Removing the mark clears the progress. Adding it starts at `marked`
+        # and does not knock a later state back to marked when the tag is re-saved.
+        if not _tags_carry_backport(item.tags):
+            item.backport = None
+        elif item.backport is None:
+            item.backport = marked_backport_column()
+    if "backport" in fields and fields["backport"] is not None:
+        # After the tag init, so the merger's object wins over a fresh `marked`.
+        item.backport = normalize_backport(fields["backport"])
     if cleared_blocker:
         item.evidence = append_evidence(item.evidence, [{
             "kind": "note",
@@ -3766,6 +3965,9 @@ def item_dict(item: Item) -> dict:
         "title": item.title,
         "status": item.status,
         "tags": item.tags,
+        # Present only when this item is a backport (GRPH-2622). Null is "not a
+        # backport", and that must not ride along as on_stable.
+        **({"backport": item.backport_public} if item.backport_public else {}),
         "touchpoints": item.touchpoints or [],
         "effort": item.effort,
         "assignee": item.assignee,
@@ -3856,6 +4058,10 @@ def item_dict(item: Item) -> dict:
         # `"reach": "repo"` on every row would spend the manifest's remaining headroom saying
         # "ordinary" a thousand times.
         out["reach"] = item.reach
+    if item.repo:
+        # GRPH-2690. Present only when set, like `reach`: NULL builds in the project's
+        # first repository, and saying so on every row would spend the manifest headroom.
+        out["repo"] = item.repo
     out.update(bounce_fields(item))
     # In-flight invalidation (GRPH-242/312). Present only when this item's PRD rebaselined
     # after work on it started — so it costs nothing on the overwhelming majority of reads
@@ -5479,7 +5685,8 @@ def release_refusal(db: Session, item_id: str) -> tuple[str, str]:
     if fleet_svc.sweep_offline(db, agent):
         hint = (
             f"{holder} is offline. fleet_status runs the offline sweep "
-            f"(requeue_offline_items), which releases items that agent holds"
+            f"(requeue_offline_items), which releases what that agent holds once the "
+            f"item lease has lapsed; a lease still inside its window is kept"
         )
         if bound:
             hint += ". A planner force-releases that bound seat with retire_wave"
