@@ -1414,6 +1414,12 @@ FLEET_TAG_RE = re.compile(r"^fleet-v(\d+)\.(\d+)\.(\d+)(?:\.post[1-9]\d*|rc\d+)?
 #: Paths whose change means the box's server half moved. A fleet release over these before a
 #: CalVer carries them ships a fleet that talks to a server nobody can install (GRPH-2498).
 BACKEND_PATHS = ("backend/",)
+#: The image pack reads this file's `"version"` (a CLI bump writes it). That field is not a
+#: server half (GRPH-2699): `check-fleet-tag` takes the file back out of the plain `backend/`
+#: prefix, and a version-only edit does not move the CalVer the fleet requires. Any other edit
+#: of the file still counts. Putting the path back under the plain prefix — dropping the
+#: exclude — counts the version line again.
+SKILLS_MANIFEST = "backend/scripts/gban_skills.json"
 
 
 def parse_fleet_tag(raw: str) -> tuple[int, int, int] | None:
@@ -1456,6 +1462,73 @@ def _calver_key(tag: str) -> tuple[int, int, int]:
     return parse_calver(tag) or (0, 0, 0)
 
 
+def _backend_log_paths() -> tuple[str, ...]:
+    """`backend/`, with the skills manifest taken back out of that prefix.
+
+    A version-only edit of the manifest is not a server half (GRPH-2699). Changes beyond
+    `"version"` are read separately (`_newest_manifest_change`) and still count. Returning
+    `BACKEND_PATHS` alone puts the file back under the plain prefix.
+    """
+    return (*BACKEND_PATHS, f":(exclude,top){SKILLS_MANIFEST}")
+
+
+def _range_log(repo: pathlib.Path, rng: str, run, *paths: str, one: bool = False) -> list[str]:
+    """Commit shas in `rng` touching `paths`, newest first. Raises when the range is unreadable."""
+    args = ("log", *(("-1",) if one else ()), "--format=%H", rng, "--", *paths)
+    log = run(repo, *args, check=False)
+    if log.returncode != 0:
+        raise RuntimeError(f"could not read the range {rng}: the interval is unmeasured")
+    return [s for s in (log.stdout or "").split() if s]
+
+
+def _json_object_at(repo: pathlib.Path, rev: str, run) -> dict | None:
+    """The skills manifest at `rev` when it is a JSON object; None when it is absent or not."""
+    proc = run(repo, "show", f"{rev}:{SKILLS_MANIFEST}", check=False)
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _manifest_version_only(repo: pathlib.Path, sha: str, run) -> bool:
+    """True when this commit's manifest differs from its parent only in `"version"`.
+
+    Unreadable JSON, a missing file, or any other field is not this: those stay a backend
+    change. An absent difference must not read as a clean server half.
+    """
+    parent = run(repo, "rev-parse", "--verify", "--quiet", f"{sha}^", check=False)
+    if parent.returncode != 0:
+        return False
+    before = _json_object_at(repo, (parent.stdout or "").strip(), run)
+    after = _json_object_at(repo, sha, run)
+    if before is None or after is None:
+        return False
+    return ({k: v for k, v in before.items() if k != "version"}
+            == {k: v for k, v in after.items() if k != "version"})
+
+
+def _newest_manifest_change(repo: pathlib.Path, rng: str, run) -> str:
+    """Newest commit in `rng` that edits the skills manifest beyond its `"version"` field."""
+    for sha in _range_log(repo, rng, run, SKILLS_MANIFEST):
+        if not _manifest_version_only(repo, sha, run):
+            return sha
+    return ""
+
+
+def _newer_commit(repo: pathlib.Path, a: str, b: str, run) -> str:
+    """The newer of two shas in this repo; either one when the other is empty."""
+    if not a or not b or a == b:
+        return a or b
+    proc = run(repo, "rev-list", "--max-count=1", a, b, check=False)
+    newer = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not newer:
+        raise RuntimeError(f"could not order {a[:12]} and {b[:12]}: the interval is unmeasured")
+    return newer
+
+
 def carrying_calver(repo: pathlib.Path, want: tuple[int, int, int], ref: str, *,
                     git_run=None) -> tuple[str, str, str]:
     """(calver, last_backend_sha, range) for a fleet release `want` cut at `ref`.
@@ -1464,13 +1537,17 @@ def carrying_calver(repo: pathlib.Path, want: tuple[int, int, int], ref: str, *,
     fleet range — the oldest box that carries every server half this fleet can lean on. ""
     with a sha: no published CalVer contains it. "" with no sha: the range has no backend
     change. Raises RuntimeError when the range cannot be read.
+
+    A commit that only edits `"version"` in `backend/scripts/gban_skills.json` is not a
+    backend change (GRPH-2699). A CLI bump writes that field for the image pack. Counting it
+    refused the fleet tag and, once a later CalVer was cut to carry the line, raised
+    `RELEASED_WITH` to a box that held no server change.
     """
     run = git_run or git
     rng = _fleet_range(repo, want, ref, run)
-    log = run(repo, "log", "-1", "--format=%H", rng, "--", *BACKEND_PATHS, check=False)
-    if log.returncode != 0:
-        raise RuntimeError(f"could not read the range {rng}: the interval is unmeasured")
-    last = (log.stdout or "").strip()
+    others = _range_log(repo, rng, run, *_backend_log_paths(), one=True)
+    last = _newer_commit(repo, others[0] if others else "",
+                         _newest_manifest_change(repo, rng, run), run)
     if not last:
         return "", "", rng
     contains = run(repo, "tag", "--contains", last, check=False)

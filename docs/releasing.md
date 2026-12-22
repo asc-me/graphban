@@ -28,6 +28,14 @@ refusal knows the bump PR head (`check-fleet-tag <tag> --pr <number-or-branch>`)
 that head and suggests tagging it instead of cutting another CalVer. An rc sorts before its
 final, so `fleet-bump 0.3.1rc1` is refused once the tree says `0.3.1`, and a later `rc2` or
 the final is accepted.
+
+A fleet and CLI bump can share one PR after the box stamp (GRPH-2699). The CLI bump
+writes the `"version"` field of `backend/scripts/gban_skills.json`, which the image pack
+reads, and that field is not a backend change: `check-fleet-tag` does not refuse the fleet
+tag for it, and it does not move `RELEASED_WITH`. A change to that file beyond `"version"`,
+or any other file under `backend/`, is still a backend change and is still refused until a
+CalVer carries it.
+
 Do not tag the final first to let `beta-pypi` upload `rc1`: that spends the final tag's name,
 and the release can never be promoted. The workflow publishes the rc tag. `check-major-bump` accepts the rc tag. The rc
 and the final of the same `X.Y.Z` are not a major bump: the notes were required when
