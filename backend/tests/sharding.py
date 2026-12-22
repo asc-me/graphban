@@ -109,6 +109,13 @@ that put the unweighted count at 26. Three serial Postgres passes beside 34
 reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.26):
 4.306/3.603/3.704s. The references ran at 0.9272x, 0.9170x and 0.9192x, so
 each pass divided by that pass's ratio is 4.644/3.929/4.030, median 4.03.
+
+On 2026-12-22 `tests/test_sign_off_hand_pushed_head.py` (GRPH-2739) was the
+file that put the unweighted count at 26. Three serial Postgres passes beside
+34 reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
+263 passed each pass: 1.937/1.692/1.709s. The references ran at 1.0596x,
+1.0468x and 1.0392x, so each pass divided by that pass's ratio is
+1.828/1.617/1.645, median 1.64.
 """
 from __future__ import annotations
 
