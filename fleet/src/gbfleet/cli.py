@@ -599,9 +599,10 @@ def build_parser() -> argparse.ArgumentParser:
              "(`gbfleet service install --on-notify` sets this)")
     until.add_argument("--merge", action="store_true", default=False, help=_MERGE_HELP)
     until.add_argument(
-        "--merge-prds", default="", metavar="PRD[,PRD...]",
+        "--prd-merge", dest="merge_prds", default="", metavar="PRD[,PRD...]",
         help="with --drain --merge, land only these PRDs' items; the record's other PRDs open "
-             "PRs and stop. A standing watcher's per-PRD merge opt-in (GRPH-2729)")
+             "PRs and stop. A standing watcher's per-PRD merge opt-in (GRPH-2729). "
+             "Named so it does not share a prefix with --merge: --merg stays --merge")
     until.add_argument(
         "--base", default=None, metavar="BRANCH",
         help="cut children from origin/BRANCH instead of the remote's default ref, and "
@@ -1393,11 +1394,11 @@ def _until(args) -> int:
               file=sys.stderr)
         return 2
     if args.merge_prds and not args.drain:
-        print("gbfleet until: --merge-prds names the PRDs of a shared drain record to land; "
+        print("gbfleet until: --prd-merge names the PRDs of a shared drain record to land; "
               "it needs --drain (a --prd run already has one scope)", file=sys.stderr)
         return 2
     if args.merge_prds and not args.merge:
-        print("gbfleet until: --merge-prds needs --merge: it narrows which PRDs a merging "
+        print("gbfleet until: --prd-merge needs --merge: it narrows which PRDs a merging "
               "drain lands, and without --merge nothing is merged", file=sys.stderr)
         return 2
     if args.subagents is not None and args.subagents < 0:

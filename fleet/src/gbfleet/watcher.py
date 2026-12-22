@@ -2,8 +2,9 @@
 
 A watcher polls. Each cycle it reads the server's current state and decides from that state
 alone, so a network blip or a restart costs one cycle and loses nothing. It has no model in
-its loop: it starts `gbfleet until --prd X` as a child process, the same command a person
-would type, under the watcher's own project credential.
+its loop. `--on prd-approved` keeps one drain record and starts `gbfleet until --drain
+<record>` for every opted-in PRD on it (GRPH-2729), the same command a person would type,
+under the watcher's own project credential.
 
 The one thing kept on the box is a pidfile per started drain. That is not memory of events —
 it answers "is a drain for this PRD running right now", which the server cannot see. Under
@@ -768,10 +769,11 @@ def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED,
     """The watcher's own `until` argv with `--on` swapped for `--drain RECORD`, and `--wave` set
     under this watcher's tag so the drain's seats are counted against its cap (GRPH-2729).
 
-    `merge_prds` are the PRDs whose own opt-in says merge: they ride as `--merge --merge-prds`,
+    `merge_prds` are the PRDs whose own opt-in says merge: they ride as `--merge --prd-merge`,
     so the shared drain lands those and opens PRs for the rest. Merging is the PRD owner's
-    choice, not the watcher installer's, so any `--merge`/`--merge-prds` on the installer argv
-    is dropped and rebuilt from the per-PRD opt-in."""
+    choice, not the watcher installer's, so any `--merge`/`--prd-merge` on the installer argv
+    is dropped and rebuilt from the per-PRD opt-in. The flag is `--prd-merge`, not a name
+    under `--merge`, so `--merg` stays the unambiguous abbreviation of `--merge`."""
     out: list[str] = []
     skip = False
     for arg in argv:
@@ -789,12 +791,12 @@ def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED,
             skip = not eq
         elif name == "--merge":
             continue
-        elif name == "--merge-prds":
+        elif name == "--prd-merge":
             skip = not eq
         else:
             out.append(arg)
     if merge_prds:
-        out += ["--merge", "--merge-prds", ",".join(sorted(merge_prds))]
+        out += ["--merge", "--prd-merge", ",".join(sorted(merge_prds))]
     return [*out, "--drain", record, "--wave", f"{wave_tag(event)}shared"]
 
 
@@ -1214,8 +1216,18 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
 
     if not eligible:
         return added
+    # An add that the server refused is not on the record. Starting `until --drain` for a
+    # record that holds none of these PRDs exits `config` and looks like the watcher ran.
+    on_record = set(added)
+    if current is not None:
+        on_record.update(pid for pid in current if pid not in off)
+    if not any(p["id"] in on_record for p in eligible):
+        return added
     if drain_running(directory, record.name):
-        return added  # the running child re-reads the record each cycle; the adds reach it
+        # Said, so a cycle that starts nothing is not "nobody looked". The child re-reads
+        # the record, so the adds and removals above reach it without a second `until`.
+        log(f"watcher: drain {record.name} is already running; it re-reads its record each cycle")
+        return added
     if (held := busy()):
         log(f"watcher: waiting: one until per clone, and {held}")
         return added
