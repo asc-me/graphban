@@ -193,8 +193,12 @@ def test_one_named_full_path_beats_a_live_file_of_the_same_name(client, auth, mo
     touch = {p["section"]: p for p in dry["proposals"]}["Pointer"]["touchpoints"]
     assert touch[0] == "backend/app/services/memory.py"
     assert "backend/app/routers/memory.py" not in touch
-    # Sibling tests follow the placed service (GRPH-2712). They are not the router.
-    assert set(touch[1:]) <= set(prd_svc._sibling_tests("backend/app/services/memory.py"))
+    # Sibling tests follow the placed service only when the graph has them (GRPH-2712).
+    # These two nodes are the whole graph, so a sibling read off this checkout's disk
+    # (`backend/tests/test_memory*.py`) is not one of them, and neither is the router.
+    known = {"backend/app/services/memory.py", "backend/app/routers/memory.py"}
+    assert set(touch[1:]) <= set(prd_svc._sibling_tests(
+        "backend/app/services/memory.py", known))
 
 
 # ── GRPH-2028: a quoted plain word is not a file by its stem alone ─────────────────────────

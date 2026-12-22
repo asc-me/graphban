@@ -810,6 +810,7 @@ def test_a_directory_node_does_not_crowd_out_the_files_named_under_it(client, au
         {"path": "backend/app/routers", "kind": "module", "summary": "routers"},
         {"path": "backend/app/routers/fleet.py", "kind": "file", "summary": "fleet routes"},
         {"path": "backend/app/services/alerts.py", "kind": "file", "summary": "alerts"},
+        {"path": "backend/tests/test_alerts.py", "kind": "file", "summary": "alerts tests"},
         {"path": "docs/api-reference.md", "kind": "doc", "summary": "the REST surface"},
     ])
     db.close()
@@ -862,6 +863,8 @@ def test_truncation_keeps_named_files_ahead_of_search_hits(client, auth, monkeyp
         {"path": "backend/app/routers/fleet.py", "kind": "file", "summary": "fleet routes"},
         {"path": "backend/app/services/alerts.py", "kind": "file", "summary": "alerts"},
         {"path": "backend/app/services/push.py", "kind": "file", "summary": "web push"},
+        {"path": "backend/tests/test_alerts.py", "kind": "file", "summary": "alerts tests"},
+        {"path": "backend/tests/test_push.py", "kind": "file", "summary": "push tests"},
         {"path": "backend/tests/test_cross_tenant_writes.py", "kind": "file", "summary": "probes"},
         {"path": "fleet/src/gbfleet/until.py", "kind": "file", "summary": "the drain loop"},
         {"path": "web/src/lib/api.ts", "kind": "file", "summary": "api client"},
@@ -877,8 +880,8 @@ def test_truncation_keeps_named_files_ahead_of_search_hits(client, auth, monkeyp
         "backend/app/services/push.py",
         "backend/tests/test_cross_tenant_writes.py",
     ]
-    # The cap's leftover slot is still the search hit. Sibling tests of the
-    # services the section named are added after it (GRPH-2712).
+    # The cap's leftover slot is still the search hit. Sibling tests the graph
+    # describes for the services the section named are added after it (GRPH-2712).
     assert touch[4] == "fleet/src/gbfleet/until.py"
     assert touch[5:] == ["backend/tests/test_alerts.py", "backend/tests/test_push.py"]
 
@@ -1820,7 +1823,8 @@ def test_p92_proposes_no_rule_test_and_no_supervisor(client, auth, monkeypatch):
     for section, proposal in by.items():
         paths = _all_paths(proposal)
         assert "fleet/src/gbfleet/supervisor.py" not in paths, section
-        siblings = {sib for path in paths for sib in prd_svc._sibling_tests(path)}
+        known = {n["path"].split("::", 1)[0] for n in _P92_GRAPH}
+        siblings = {sib for path in paths for sib in prd_svc._sibling_tests(path, known)}
         stray = [p for p in paths if p.startswith("backend/tests/") and p not in siblings]
         assert not stray, (section, stray)
     d1 = {e["path"]: e for e in by[_D1]["touchpoint_evidence"]}

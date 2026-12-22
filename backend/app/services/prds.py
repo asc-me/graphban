@@ -11,7 +11,6 @@ import json
 import logging
 import re
 import time
-from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -8703,9 +8702,6 @@ _SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file d
 # tier resolved it (symbol node, owns-edge, or "the entry says it defines it").
 _NAMES_BACKTICK = re.compile(r"the section names `([^`]+)`")
 
-# Repo root when this file is the source tree (`backend/app/services/prds.py`). Sibling
-# tests and manifests are read from it; a path that is not on disk is not proposed.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
 # "add the mermaid library", "new dependency", "install a package". "dependency link"
 # is a tracker edge, not a package (the lookahead).
 _NEW_LIBRARY = re.compile(
@@ -8729,8 +8725,14 @@ _AREA_MANIFESTS = {
 }
 
 
-def _on_disk(rel: str) -> bool:
-    return (_REPO_ROOT / rel).is_file()
+def _graph_files(nodes) -> set[str]:
+    """File paths the project's live code graph names.
+
+    A symbol node counts as its file. This is the existence signal placement already
+    uses: the server holds no checkout (a deployed image's workdir makes a path off
+    `__file__` into `/`), and another project's tree is not this process's source.
+    """
+    return {p for n in nodes if (p := _node_file(n))}
 
 
 def _under_prefix(paths: list[str], prefix: str) -> bool:
@@ -8742,8 +8744,14 @@ def _under_prefix(paths: list[str], prefix: str) -> bool:
     return False
 
 
-def _sibling_tests(path: str) -> list[str]:
-    """Test files that sit beside `path`: `x.tsx` → `x.test.tsx`, `services/y.py` → `tests/test_y*.py`."""
+def _sibling_tests(path: str, files: set[str] | None = None) -> list[str]:
+    """Test files the project's code graph has beside `path`.
+
+    `x.tsx` → `x.test.tsx` when that path is a node. `services/y.py` → every
+    `backend/tests/test_y*.py` node. `files` is the live graph; nothing on this
+    server's disk counts, so an empty graph proposes no sibling.
+    """
+    known = files or set()
     norm = (path or "").split("::", 1)[0].replace("\\", "/").lstrip("./")
     name = norm.rsplit("/", 1)[-1]
     if (not norm or norm.endswith("/") or ".test." in name
@@ -8753,27 +8761,47 @@ def _sibling_tests(path: str) -> list[str]:
     ui = re.match(r"^(.+)\.(tsx|ts|jsx|js)$", norm)
     if ui:
         sib = f"{ui.group(1)}.test.{ui.group(2)}"
-        if _on_disk(sib):
+        if sib in known:
             out.append(sib)
     svc = re.match(r"^backend/app/services/([^/]+)\.py$", norm)
     if svc:
-        folder = _REPO_ROOT / "backend" / "tests"
-        if folder.is_dir():
-            for hit in sorted(folder.glob(f"test_{svc.group(1)}*.py")):
-                rel = hit.relative_to(_REPO_ROOT).as_posix()
-                if rel not in out:
-                    out.append(rel)
+        pattern = f"backend/tests/test_{svc.group(1)}*.py"
+        for rel in sorted(known):
+            if fnmatch.fnmatch(rel, pattern) and rel not in out:
+                out.append(rel)
     return out
 
 
-def _augment_touchpoints(entries: list[dict], text: str) -> list[dict]:
+def _web_clients(files: set[str]) -> list[str]:
+    """`api.ts` and `queries.ts` under `web/`, only the paths the graph has.
+
+    Prefer `web/src/lib/` when the project describes that pair; otherwise the
+    web file of that name the graph actually holds. A project with neither is
+    not given Graphban's paths.
+    """
+    found: list[str] = []
+    for name in ("api.ts", "queries.ts"):
+        hits = sorted(
+            p for p in files
+            if _is_web_touchpoint(p) and p.rsplit("/", 1)[-1] == name)
+        preferred = [p for p in hits if p.startswith("web/src/lib/")]
+        choose = preferred or hits
+        if choose:
+            found.append(choose[0])
+    return found
+
+
+def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
     """Manifest, router and sibling-test paths a placed file implies (GRPH-2712).
 
     Run after `_TP_MAX`. These follow a path the section already placed, so the cap
-    on weak search hits must not be what drops the lockfile.
+    on weak search hits must not be what drops the lockfile. Each added path is a
+    live code-graph node for this project (a router directory is one the graph's
+    own layout has). The server's checkout is not consulted.
     """
     out = list(entries)
     have = {e["path"] for e in out}
+    files = _graph_files(nodes)
 
     def add(path: str, evidence: str) -> None:
         if path and path not in have:
@@ -8787,21 +8815,21 @@ def _augment_touchpoints(entries: list[dict], text: str) -> list[dict]:
             if area not in areas:
                 continue
             for manifest in manifests:
-                if _on_disk(manifest):
+                if manifest in files:
                     add(manifest, f"the section names a new library, so `{manifest}` changes")
     if _BOX_REQUEST.search(text or ""):
-        if not _under_prefix(paths, "backend/app/routers"):
-            add("backend/app/routers/",
+        router = _home_dir(nodes, ("routers", "routes"))
+        if router and not _under_prefix(paths, router):
+            add(f"{router}/",
                 "the section says the box resolves a request, so a router changes")
         if any(_is_web_touchpoint(p) for p in paths):
-            add("web/src/lib/api.ts",
-                "the section resolves a request and changes a web file, so the client "
-                "calls it through api.ts")
-            add("web/src/lib/queries.ts",
-                "the section resolves a request and changes a web file, so the client "
-                "calls it through queries.ts")
+            for client in _web_clients(files):
+                base = client.rsplit("/", 1)[-1]
+                add(client,
+                    "the section resolves a request and changes a web file, so the client "
+                    f"calls it through {base}")
     for path in paths:
-        for sib in _sibling_tests(path):
+        for sib in _sibling_tests(path, files):
             add(sib, f"sibling test of `{path}`")
     return out
 
@@ -8832,9 +8860,12 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     web-only PRD is not blocked for no touchpoints (GRPH-2680). A tool named only as an
     existing read path that does not change ("read through `get_prd`, with no new
     storage") is not a touchpoint. A section that names a new library also gets that
-    area's manifest and lockfile; one that says the box answers, resolves or serves a
-    request gets a router, and the web client pair when it already changes a web file.
-    A source file whose sibling test exists gets that test too (GRPH-2712).
+    area's manifest and lockfile when the project's graph has them; one that says the
+    box answers, resolves or serves a request gets the router directory the graph's
+    own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
+    when it already changes a web file. A source file whose sibling test is a node
+    (`x.test.tsx`, or `backend/tests/test_y*.py`) gets that test too (GRPH-2712).
+    None of these are read off the server's disk.
 
     What the section named is collected before search runs and keeps its order, so
     `_TP_MAX` truncation cuts search hits first and the named files last.
@@ -9021,7 +9052,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
             budget -= 1
     # After the cap. These are consequences of a path already placed; a weak hit
     # must not be what crowds the lockfile or the sibling test off the item.
-    return _augment_touchpoints(out, raw)
+    # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
+    return _augment_touchpoints(out, raw, nodes)
 
 
 # GRPH-1691. One section became one item, including sections that are more than
