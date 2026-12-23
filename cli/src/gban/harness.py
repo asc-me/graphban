@@ -1612,3 +1612,201 @@ def test_command(name: str, *, server: str | None = None, project: str | None = 
     for line in machine.publish_test(name, result, server=server, project=project):
         print(doctor.render([line]))
     return 0 if result["state"] == "available" else 1
+
+
+# --------------------------------------------------------------------------- list (GRPH-2764)
+
+
+#: The order a person reads tiers in. A tier the catalog has never named still prints,
+#: after these, so a new word is not dropped.
+_TIER_ORDER = ("cheap", "frontier", "s")
+
+
+def _forget_probe_cache() -> None:
+    """Drop the display cache so the next detect asks the bridge again.
+
+    A missing file is already fresh. A file that cannot be removed stays, and the
+    detect that follows shows that cached state — this does not pretend it was cleared."""
+    from gban import machine
+
+    path = config.home() / machine.PROBE_CACHE_FILE
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _order_harnesses(rows: list[dict]) -> list[dict]:
+    """Installed first, in roster order, then the ones that are not. Not-installed
+    coming last is the reading the command exists to give; roster order within each
+    group is the list's own order, not an alphabetical re-sort."""
+    return [row for row in rows if row.get("installed")] + [
+        row for row in rows if not row.get("installed")]
+
+
+def _tier_cells(body) -> list[dict] | None:
+    """The cells, or None when this body is not a tier map.
+
+    None is not an empty list. The catalog always has cells, so a reply without a
+    `cells` list was not read. An empty list is a map that names no cell."""
+    if not isinstance(body, dict) or not isinstance(body.get("cells"), list):
+        return None
+    return [cell for cell in body["cells"] if isinstance(cell, dict)]
+
+
+def _tiers_served(name: str, cells: list[dict]) -> list[dict]:
+    """The tiers `name` serves, cheap then frontier then s.
+
+    `effective_model` is what the fleet will run. A cell that names no tier is not a
+    service. The first cell for a tier wins: a second one would make the line depend
+    on which copy the reply listed last."""
+    found: dict[str, str] = {}
+    for cell in cells:
+        if cell.get("harness") != name:
+            continue
+        tier = cell.get("tier")
+        if not isinstance(tier, str) or not tier.strip() or tier in found:
+            continue
+        model = cell.get("effective_model")
+        if not isinstance(model, str):
+            raw = cell.get("model")
+            model = raw if isinstance(raw, str) else ""
+        found[tier] = model
+    order = [tier for tier in _TIER_ORDER if tier in found]
+    order += sorted(tier for tier in found if tier not in _TIER_ORDER)
+    return [{"tier": tier, "model": found[tier]} for tier in order]
+
+
+def _format_tiers(name: str, served: list[dict] | None) -> str:
+    """None means the map was not read. An empty list means it was, and this
+    harness serves no tier. Those two readings are not the same line."""
+    if served is None:
+        return "tier map not read"
+    if not served:
+        return "serves no tier"
+    parts = []
+    for row in served:
+        model = row["model"]
+        parts.append(f"{row['tier']} · {name}:{model}" if model else f"{row['tier']} · {name}")
+    return ", ".join(parts)
+
+
+def _format_harness_line(row: dict, tier_text: str) -> str:
+    """One harness: name, version or "not installed", state with the time of its
+    last test, the tier it serves, and — only when it is not installed — the
+    install command."""
+    name = str(row.get("name") or "")
+    if row.get("installed"):
+        version = str(row.get("version") or "").strip() or "version not reported"
+        head = f"{name}  {version}"
+    else:
+        head = f"{name}  not installed"
+    state = str(row.get("state") or "not_tested")
+    tested = row.get("tested_at")
+    if isinstance(tested, str) and tested.strip():
+        state_text = f"{state}  tested {tested.strip()}"
+    else:
+        state_text = state
+    line = f"{head}  {state_text}  {tier_text}"
+    if not row.get("installed"):
+        install = str(row.get("install") or "").strip() or "no install command"
+        line = f"{line}  {install}"
+    return line
+
+
+def _read_tier_map(url: str, project: str) -> tuple[list[dict] | None, str]:
+    """`(cells, reason)`. `cells` is None when the map was not read, and `reason`
+    says why. An empty list was read and names nothing."""
+    from gban import machine
+    from gban.client import NoSession, Refused, Unreachable
+
+    if not url:
+        return None, "no server configured"
+    if not project:
+        return None, "no project configured"
+    try:
+        client = machine.authenticated(url, act="harness list")
+        body = client.call(
+            "GET", "/api/fleet/tier-map?project_id=" + urllib.parse.quote(project, safe=""))
+    except NoSession as exc:
+        return None, str(exc)
+    except Refused as exc:
+        return None, str(exc.detail or exc)
+    except Unreachable as exc:
+        return None, str(exc)
+    except Exception as exc:  # noqa: BLE001 — the list still prints; the map is unread
+        return None, f"{type(exc).__name__}: {exc}"
+    cells = _tier_cells(body)
+    if cells is None:
+        return None, "the server's reply was not a tier map"
+    return cells, ""
+
+
+def list_command(*, server: str | None = None, project: str | None = None,
+                 rescan: bool = False, as_json: bool = False) -> int:
+    """Print one line per roster harness on this machine.
+
+    Installed harnesses come first. Each line names the version or "not installed",
+    the state and the time of the last test, and the tier this harness serves on the
+    current project. A tier map that was not read is that fact, not "serves no tier".
+    Not-installed lines end with the install command.
+
+    `--rescan` drops the probe cache, detects again, and sends a harness report.
+    The report is `harness_only`: this command did not run the doctor, and posting
+    `lines=[]` without that flag would store `unknown` and hide FAIL lines."""
+    from gban import doctor, machine
+
+    if rescan:
+        _forget_probe_cache()
+    chosen = machine.roster()
+    rows = _order_harnesses(machine._harnesses(chosen))
+    url = config.resolve(server, config.URL_ENV, "url")
+    project_id = config.resolve(project, config.PROJECT_ENV, "project") or ""
+    report_notes: list[dict] = []
+    if rescan:
+        if not url:
+            report_notes = [machine._unreported("(no server configured)", "no server configured")]
+        else:
+            report_notes = machine.send(
+                url, project_id, [], probe_offered=True, harness_only=True)
+    cells, why = _read_tier_map(url, project_id)
+    rendered: list[str] = []
+    public: list[dict] = []
+    for row in rows:
+        # None travels into the line. An empty list would say this harness serves
+        # nothing, which is the reassuring reading of a map nobody read.
+        served = None if cells is None else _tiers_served(str(row.get("name") or ""), cells)
+        tier_text = _format_tiers(str(row.get("name") or ""), served)
+        rendered.append(_format_harness_line(row, tier_text))
+        public.append({
+            "name": row.get("name") or "",
+            "installed": bool(row.get("installed")),
+            "version": row.get("version") or "",
+            "state": row.get("state") or "",
+            "tested_at": row.get("tested_at") or "",
+            "install": row.get("install") or "",
+            "tiers": served,
+        })
+    notes: list[dict] = []
+    if cells is None:
+        where = url or "(no server configured)"
+        notes.append(doctor._line(
+            "ledger", doctor.UNKNOWN, "tier map",
+            f"could not read the tier map from {where}: {why}"))
+    notes.extend(report_notes)
+    payload = {
+        "harnesses": public,
+        "roster": {"source": chosen["source"], "version": chosen["version"],
+                   "note": chosen["note"]},
+        "tier_map": {"read": cells is not None, "reason": why},
+        "report": [{"status": note["status"], "name": note["name"],
+                    "detail": note.get("detail", "")} for note in notes],
+    }
+    if as_json:
+        print(json.dumps(payload, indent=1, sort_keys=True))
+    else:
+        human = [chosen["note"], *rendered]
+        if notes:
+            human.append(doctor.render(notes))
+        print("\n".join(human))
+    return 0
