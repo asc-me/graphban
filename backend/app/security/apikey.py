@@ -64,8 +64,8 @@ REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person")
 #: before owners) is on neither window: GRPH-2722 adopts those.
 OWNER_IDLE_DAYS = 30
 OWNER_NOTICE_DAYS = 7
-#: The alert kind the 7-day notice writes; `item_id` is the key's id, which is what makes
-#: the notice one per key rather than one per sweep.
+#: The alert kind the 7-day notice writes; `item_id` is the key's id. Dedup is per idle
+#: period (`created_at >= idle_since`), so a later unused stretch can notify again.
 IDLE_NOTICE_KIND = "key_idle_notice"
 
 
@@ -253,7 +253,7 @@ def renewable(row: ApiKey) -> bool:
 def sweep_idle(db: Session, now: datetime | None = None) -> dict:
     """Revoke every live owned key past its idle window, and write the 7-day notice for a
     person- or org-owned key about to lapse. Commits. Idempotent: a revoked key is not
-    revisited and a key already noticed is not noticed again.
+    revisited and a key already noticed in this idle period is not noticed again.
 
     The key lookup revokes a lapsed key on its next call anyway; this is what makes the
     keys page say so before anyone tries the key, and what gives the owner the notice.
@@ -279,11 +279,14 @@ def sweep_idle(db: Session, now: datetime | None = None) -> dict:
 
 
 def _notice_idle(db: Session, row: ApiKey, lapses: datetime) -> int:
-    """One alert per owner, once per key. The person for a person's key; the org's owners
-    for the org's. Returns how many were written."""
-    done = db.scalar(select(Alert.id).where(
-        Alert.kind == IDLE_NOTICE_KIND, Alert.item_id == row.id))
-    if done is not None:
+    """One alert per owner, once per idle period. The person for a person's key; the org's
+    owners for the org's. A notice written before the last use belongs to the previous
+    period, so using the key (as the notice asks) lets a later unused stretch notify again.
+    Returns how many were written."""
+    since = idle_since(row)
+    prior = list(db.scalars(select(Alert).where(
+        Alert.kind == IDLE_NOTICE_KIND, Alert.item_id == row.id)))
+    if any(_aware(alert.created_at) >= since for alert in prior):
         return 0
     if row.owner_kind == "org":
         recipients = list(db.scalars(select(OrgMembership.user_id).where(

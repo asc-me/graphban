@@ -216,7 +216,7 @@ def test_the_sweep_notices_the_owner_7_days_ahead_once_then_revokes(client):
     _idle(key["id"], days=24)
     with SessionLocal() as db:
         assert apikey.sweep_idle(db)["noticed"] == 1
-        assert apikey.sweep_idle(db)["noticed"] == 0  # once per key
+        assert apikey.sweep_idle(db)["noticed"] == 0  # once per idle period
         notes = db.query(Alert).filter(Alert.kind == apikey.IDLE_NOTICE_KIND).all()
         assert [n.user_id for n in notes] == [_user_id()]
         assert notes[0].item_id == key["id"]
@@ -231,6 +231,32 @@ def test_the_sweep_notices_the_owner_7_days_ahead_once_then_revokes(client):
     with SessionLocal() as db:
         assert apikey.sweep_idle(db)["revoked"] == 1
     assert _row(key["id"]).revoked_act == "idle"
+
+
+def test_a_later_idle_period_gets_its_own_notice(client):
+    """The notice tells the owner to use the key. Using it starts a new idle period,
+    and that period gets its own 7-day notice rather than staying silent."""
+    tok = _login(client)
+    key = _mint(client, tok, origin="web", project_id="core")
+    _idle(key["id"], days=24)
+    with SessionLocal() as db:
+        assert apikey.sweep_idle(db)["noticed"] == 1
+        first = db.query(Alert).filter(
+            Alert.kind == apikey.IDLE_NOTICE_KIND, Alert.item_id == key["id"]).one()
+        # The suite does not advance the wall clock, so the first notice is aged into
+        # the idle period it belonged to — before the use that starts the next one.
+        first.created_at = utcnow() - timedelta(days=25)
+        db.commit()
+    with SessionLocal() as db:
+        db.query(ApiKey).filter(ApiKey.id == key["id"]).update({"last_used": utcnow()})
+        db.commit()
+    _idle(key["id"], days=24)
+    with SessionLocal() as db:
+        assert apikey.sweep_idle(db)["noticed"] == 1
+        notes = db.query(Alert).filter(
+            Alert.kind == apikey.IDLE_NOTICE_KIND, Alert.item_id == key["id"]).all()
+        assert len(notes) == 2
+        assert apikey.sweep_idle(db)["noticed"] == 0  # still once in this period
 
 
 def test_an_org_keys_notice_reaches_the_org_owner(client):
