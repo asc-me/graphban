@@ -91,6 +91,54 @@ def test_a_fleet_wave_mint_records_the_session(client):
         assert row.session_id == sid
 
 
+def _fleet_mint(client, headers):
+    return client.post("/api/fleet/keys",
+                       json={"project_id": "core", "role": "worker", "wave": "wave-1"},
+                       headers=headers)
+
+
+def test_a_fleet_mint_on_a_session_owned_key_copies_that_session(client):
+    tok = _login(client, machine_id="gbm_fleet_copy", label="copy-box")
+    sid = _sid(tok)
+    caller = _mint(client, tok, origin="gban_setup", project_id="core")
+    assert caller["owner_kind"] == "session" and caller["owner_id"] == sid
+    r = _fleet_mint(client, {"X-API-Key": caller["plaintext"]})
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        row = db.get(ApiKey, r.json()["id"])
+        assert row.owner_kind == "session"
+        assert row.owner_id == sid
+        assert row.session_id == sid
+
+
+def test_a_fleet_mint_on_a_person_owned_key_copies_that_person(client):
+    tok = _login(client)
+    caller = _mint(client, tok, origin="web", project_id="core")
+    assert caller["owner_kind"] == "person" and caller["owner_id"] == _user_id()
+    r = _fleet_mint(client, {"X-API-Key": caller["plaintext"]})
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        row = db.get(ApiKey, r.json()["id"])
+        assert row.owner_kind == "person"
+        assert row.owner_id == _user_id()
+        assert row.session_id is None
+
+
+def test_a_fleet_mint_on_an_ownerless_key_is_refused_and_names_gban_login(client):
+    with SessionLocal() as db:
+        _row, raw = generate_api_key(db, _user_id(), "legacy", project_id="core")
+        before = db.query(ApiKey).filter(ApiKey.origin == "fleet").count()
+    r = _fleet_mint(client, {"X-API-Key": raw})
+    assert r.status_code == 422, r.text
+    assert "gban login" in r.text
+    with SessionLocal() as db:
+        after = db.query(ApiKey).filter(ApiKey.origin == "fleet").count()
+        assert after == before
+        ownerless = db.query(ApiKey).filter(
+            ApiKey.origin == "fleet", ApiKey.owner_kind.is_(None)).count()
+        assert ownerless == 0
+
+
 def test_revoking_the_session_refuses_the_key_and_names_sign_out(client):
     tok = _login(client, machine_id="gbm_drain", label="drain")
     sid = _sid(tok)
