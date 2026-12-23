@@ -1,0 +1,405 @@
+"""GRPH-P137 Key owners (GRPH-2720): every new key has one owner, a key works only
+while that owner does, and every revoke names the act that did it.
+
+Acceptance:
+- `gban setup` / fleet mint records the session; web mint records the person or the org.
+- After the owning session is revoked, the key's next call is refused and the list
+  shows it revoked by that sign-out.
+- Removing a person from the org revokes their sessions' keys and their own keys;
+  an org-owned key still works.
+- Deleting an org revokes its org-owned keys at once.
+- `gban setup` twice on one machine for one project leaves one live key.
+- Every revoked key names the act; a successor link stays after the successor is revoked.
+"""
+from datetime import timedelta
+
+from sqlalchemy import event
+
+from app.config import settings
+from app.db import SessionLocal
+from app.models import ApiKey, OrgMembership, Organization, Project, User
+from app.models import Session as SessionRow, utcnow
+from app.security.apikey import generate_api_key, mark_revoked, verify_api_key
+from app.security.deps import get_agent_key
+from app.security.jwt import decode_token
+from app.services import orgs as orgs_svc
+
+
+ALEX = "alex@ascme-labs.com"
+KATE = "kate@ascme-labs.com"
+PW = "graphban"
+
+
+def _login(client, email=ALEX, **extra):
+    r = client.post("/api/auth/login", json={"email": email, "password": PW, **extra})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _auth(tok):
+    return {"Authorization": f"Bearer {tok['access_token']}"}
+
+
+def _sid(tok):
+    return decode_token(tok["access_token"])["sid"]
+
+
+def _mint(client, tok, **body):
+    r = client.post("/api/api-keys", json={"name": "agent", **body}, headers=_auth(tok))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _call(client, plaintext):
+    return client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "get_context", "arguments": {}}},
+        headers={"X-API-Key": plaintext},
+    )
+
+
+def _listed(client, tok, key_id):
+    rows = client.get("/api/api-keys", headers=_auth(tok)).json()
+    return next(r for r in rows if r["id"] == key_id)
+
+
+def _user_id(email=ALEX):
+    with SessionLocal() as db:
+        return db.query(User).filter(User.email == email).one().id
+
+
+def test_setup_and_fleet_mints_record_the_session_web_records_the_person(client):
+    tok = _login(client, machine_id="gbm_setup", label="setup-box")
+    sid = _sid(tok)
+    setup = _mint(client, tok, origin="gban_setup", project_id="core")
+    assert setup["owner_kind"] == "session"
+    assert setup["owner_id"] == sid
+    assert setup["session_id"] == sid
+
+    fleet = _mint(client, tok, origin="fleet", project_id="core")
+    assert fleet["owner_kind"] == "session" and fleet["session_id"] == sid
+
+    web = _mint(client, tok, origin="web", project_id="core")
+    assert web["owner_kind"] == "person"
+    assert web["owner_id"] == _user_id()
+
+
+def test_a_fleet_wave_mint_records_the_session(client):
+    tok = _login(client)
+    sid = _sid(tok)
+    r = client.post("/api/fleet/keys",
+                    json={"project_id": "core", "role": "worker", "wave": "wave-1"},
+                    headers=_auth(tok))
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        row = db.get(ApiKey, r.json()["id"])
+        assert row.owner_kind == "session"
+        assert row.session_id == sid
+
+
+def test_revoking_the_session_refuses_the_key_and_names_sign_out(client):
+    tok = _login(client, machine_id="gbm_drain", label="drain")
+    sid = _sid(tok)
+    key = _mint(client, tok, origin="gban_setup", project_id="core")
+    assert _call(client, key["plaintext"]).status_code == 200
+
+    gone = client.post(f"/api/auth/sessions/{sid}/revoke", headers=_auth(tok))
+    assert gone.status_code == 204, gone.text
+
+    # The keys list must show the revoke before the key is used again: session
+    # revoke itself records the act, not only the next lookup.
+    again = _login(client)
+    listed = _listed(client, again, key["id"])
+    assert listed["revoked"] is True
+    assert listed["revoked_act"] == "sign_out"
+
+    assert _call(client, key["plaintext"]).status_code == 401
+    row = _listed(client, again, key["id"])
+    assert row["revoked"] is True
+    assert row["revoked_act"] == "sign_out"
+
+
+def test_an_unowned_key_minted_before_owners_still_authenticates(client):
+    with SessionLocal() as db:
+        _row, raw = generate_api_key(db, _user_id(), "legacy")
+    assert _call(client, raw).status_code == 200
+
+
+def test_setup_twice_leaves_one_live_key_for_that_session_and_project(client):
+    tok = _login(client, machine_id="gbm_twice", label="twice")
+    first = _mint(client, tok, origin="gban_setup", project_id="core")
+    second = _mint(client, tok, origin="gban_setup", project_id="core")
+    assert first["id"] != second["id"]
+    assert _call(client, first["plaintext"]).status_code == 401
+    assert _call(client, second["plaintext"]).status_code == 200
+    old = _listed(client, tok, first["id"])
+    assert old["revoked"] is True
+    assert old["revoked_act"] == "adoption"
+    assert old["successor_id"] == second["id"]
+
+    # Revoking the successor by hand does not erase the adoption link.
+    gone = client.delete(f"/api/api-keys/{second['id']}", headers=_auth(tok))
+    assert gone.status_code == 204
+    still = _listed(client, tok, first["id"])
+    assert still["successor_id"] == second["id"]
+    assert still["revoked_act"] == "adoption"
+    new = _listed(client, tok, second["id"])
+    assert new["revoked_act"] == "person"
+    assert new["revoked_by_user_id"] == _user_id()
+
+
+def _seed_org_with_kate(client):
+    """Hosted-style org on the self-host schema: org, project, alex owner, kate member."""
+    with SessionLocal() as db:
+        db.add(Organization(id="org_keys", name="Keys Org"))
+        db.flush()
+        project = db.get(Project, "core")
+        project.org_id = "org_keys"
+        alex, kate = _user_id(), _user_id(KATE)
+        db.add(OrgMembership(org_id="org_keys", user_id=alex, role="owner"))
+        db.add(OrgMembership(org_id="org_keys", user_id=kate, role="member"))
+        db.commit()
+        return alex, kate
+
+
+def test_an_org_admin_mints_an_org_owned_key(client):
+    _seed_org_with_kate(client)
+    tok = _login(client)
+    key = _mint(client, tok, origin="web", project_id="core", owner="org")
+    assert key["owner_kind"] == "org"
+    assert key["owner_id"] == "org_keys"
+    assert _call(client, key["plaintext"]).status_code == 200
+
+
+def test_removing_a_person_revokes_their_keys_and_leaves_the_org_key(client):
+    alex, kate = _seed_org_with_kate(client)
+    kate_tok = _login(client, KATE, machine_id="gbm_kate", label="kate-box")
+    person = _mint(client, kate_tok, origin="web", project_id="core")
+    session_key = _mint(client, kate_tok, origin="gban_setup", project_id="core")
+    alex_tok = _login(client)
+    org_key = _mint(client, alex_tok, origin="web", project_id="core", owner="org")
+    assert _call(client, person["plaintext"]).status_code == 200
+    assert _call(client, session_key["plaintext"]).status_code == 200
+    assert _call(client, org_key["plaintext"]).status_code == 200
+
+    with SessionLocal() as db:
+        actor = db.get(User, alex)
+        orgs_svc.remove_member(db, "org_keys", kate, actor=actor)
+
+    assert _call(client, person["plaintext"]).status_code == 401
+    assert _call(client, session_key["plaintext"]).status_code == 401
+    assert _call(client, org_key["plaintext"]).status_code == 200
+    with SessionLocal() as db:
+        assert db.get(ApiKey, person["id"]).revoked_act == "owner_ending"
+        assert db.get(ApiKey, session_key["id"]).revoked_act == "sign_out"
+        assert db.get(ApiKey, org_key["id"]).revoked is False
+
+
+def test_deleting_an_org_revokes_its_org_owned_key_including_one_just_used(client):
+    _seed_org_with_kate(client)
+    tok = _login(client)
+    key = _mint(client, tok, origin="web", project_id="core", owner="org")
+    assert _call(client, key["plaintext"]).status_code == 200
+    with SessionLocal() as db:
+        orgs_svc.delete_org(db, "org_keys")
+    assert _call(client, key["plaintext"]).status_code == 401
+    with SessionLocal() as db:
+        row = db.get(ApiKey, key["id"])
+        assert row.revoked is True
+        assert row.revoked_act == "owner_ending"
+
+
+def test_owner_check_is_what_refuses_a_key_whose_session_is_gone(client):
+    """Sabotage target: if verify skipped owner_alive, this key would still call.
+
+    The session row is marked revoked without going through `sessions.revoke`, so
+    the eager key sweep does not run. Lookup itself has to refuse a dead owner.
+    """
+    from app.models import Session as SessionRow
+    from app.models import utcnow
+
+    tok = _login(client)
+    sid = _sid(tok)
+    with SessionLocal() as db:
+        row, raw = generate_api_key(
+            db, _user_id(), "owned", project_id="core",
+            owner_kind="session", owner_id=sid, session_id=sid)
+        key_id = row.id
+    assert verify_api_key(SessionLocal(), raw) is not None
+    with SessionLocal() as db:
+        ses = db.get(SessionRow, sid)
+        ses.revoked_at = utcnow()
+        db.commit()
+        live = db.get(ApiKey, key_id)
+        assert live.revoked is False
+    with SessionLocal() as db:
+        assert verify_api_key(db, raw) is None
+        dead = db.get(ApiKey, key_id)
+        assert dead.revoked is True
+        assert dead.revoked_act == "sign_out"
+
+
+def test_mark_revoked_keeps_the_first_act(client):
+    with SessionLocal() as db:
+        row, _raw = generate_api_key(db, _user_id(), "once")
+        mark_revoked(row, "adoption", successor_id=None)
+        mark_revoked(row, "person", user_id=_user_id())
+        db.commit()
+        db.refresh(row)
+        assert row.revoked_act == "adoption"
+
+
+# ---- the act names the cause (GRPH-2780) ----------------------------------------------------
+# End wave, a posted bench run and a fixed expiry each record their own act. None of them is
+# a person pressing Revoke, and a fixed expires_at passing is not measured idleness. Each
+# test reads the act back from the keys list endpoint — the surface the keys page shows.
+
+
+def test_end_wave_records_the_wave_ending_not_a_persons_revoke(client):
+    tok = _login(client)
+    key = client.post("/api/fleet/keys",
+                      json={"project_id": "core", "role": "worker", "wave": "wave-1"},
+                      headers=_auth(tok))
+    assert key.status_code == 201, key.text
+    ended = client.post("/api/fleet/end-wave",
+                        json={"project_id": "core", "wave": "wave-1"}, headers=_auth(tok))
+    assert ended.status_code == 200, ended.text
+    row = _listed(client, tok, key.json()["id"])
+    assert row["revoked"] is True
+    assert row["revoked_act"] == "wave_ending"
+    assert row["revoked_by_user_id"] is None
+
+
+def test_bench_post_result_records_the_bench_ending_not_a_persons_revoke(client):
+    tok = _login(client)
+    poster = _mint(client, tok, project_id="core")
+    h = {"X-API-Key": poster["plaintext"]}
+    ident = {"vendor": "anthropic", "model": "sonnet", "binary_version": "1.2.3",
+             "suite_id": "template", "suite_version": "0.1.0"}
+    run = client.post("/api/bench/runs?project_id=core", headers=h,
+                      json={**ident, "tasks": [{"id": "t1", "title": "fix a thing"}]})
+    assert run.status_code == 200, run.text
+    out = run.json()
+    posted = client.post("/api/bench/results?project_id=core", headers=h,
+                         json={**ident, "run_id": out["id"],
+                               "outcomes": [{"task_id": "t1", "outcome": "check_green"}]})
+    assert posted.status_code == 201, posted.text
+    rows = client.get("/api/api-keys", headers=_auth(tok)).json()
+    scratch = next(r for r in rows if r["name"] == f"bench run {out['id']}")
+    assert scratch["revoked"] is True
+    assert scratch["revoked_act"] == "bench_ending"
+    assert scratch["revoked_by_user_id"] is None
+
+
+def test_fixed_expiry_records_expiry_not_idle(client):
+    from datetime import timedelta
+
+    from app.models import utcnow
+
+    tok = _login(client)
+    key = _mint(client, tok, project_id="core")
+    with SessionLocal() as db:
+        row = db.get(ApiKey, key["id"])
+        row.expires_at = utcnow() - timedelta(hours=1)
+        db.commit()
+    swept = client.post("/api/fleet/keys/revoke-expired", json={"project_id": "core"},
+                        headers=_auth(tok))
+    assert swept.status_code == 200, swept.text
+    assert swept.json()["revoked"] == 1
+    row = _listed(client, tok, key["id"])
+    assert row["revoked"] is True
+    assert row["revoked_act"] == "expiry"
+
+
+# ---- one joined read per verification (GRPH-2781) -------------------------------------------
+
+def _auth_selects(db, raw):
+    """The SELECTs one authenticated request's auth dependency issues for a key.
+
+    `get_agent_key` is what every agent request resolves through and it calls
+    `verify_api_key` and nothing else, so this is the lookup's own statement count —
+    the boundary, not just the function. SELECTs only: the `last_used` stamp is a
+    deliberately separate, throttled WRITE, not one of the reads being counted.
+    A fresh session matters: `db.get` serves from the identity map, which would hide
+    the very round-trips being counted.
+    """
+    engine = db.get_bind()
+    seen = []
+
+    def hit(conn, cursor, statement, *a, **k):
+        if statement.lstrip().upper().startswith("SELECT"):
+            seen.append(" ".join(statement.split())[:120])
+
+    event.listen(engine, "before_cursor_execute", hit)
+    try:
+        key = get_agent_key(x_api_key=raw, db=db)
+    finally:
+        event.remove(engine, "before_cursor_execute", hit)
+    return key, seen
+
+
+def test_a_session_owned_key_authenticates_in_one_query(client):
+    """Sabotage: put back the separate session read in the lookup — this fails."""
+    tok = _login(client)
+    key = _mint(client, tok, origin="gban_setup", project_id="core")
+    with SessionLocal() as db:
+        row, selects = _auth_selects(db, key["plaintext"])
+    assert row is not None and row.id == key["id"]
+    assert len(selects) == 1, selects
+
+
+def test_a_person_owned_key_authenticates_in_one_query(client):
+    """Both person paths: a project membership and a global key with no project."""
+    tok = _login(client)
+    scoped = _mint(client, tok, origin="web", project_id="core")
+    global_key = _mint(client, tok, origin="web")
+    for minted in (scoped, global_key):
+        with SessionLocal() as db:
+            row, selects = _auth_selects(db, minted["plaintext"])
+        assert row is not None and row.id == minted["id"]
+        assert len(selects) == 1, selects
+
+
+def test_an_org_owned_key_authenticates_in_one_query(client):
+    """The org owner and a person seated through the org's project, each in one read."""
+    _seed_org_with_kate(client)
+    tok = _login(client)
+    org_key = _mint(client, tok, origin="web", project_id="core", owner="org")
+    person_key = _mint(client, tok, origin="web", project_id="core")
+    for minted in (org_key, person_key):
+        with SessionLocal() as db:
+            row, selects = _auth_selects(db, minted["plaintext"])
+        assert row is not None and row.id == minted["id"]
+        assert len(selects) == 1, selects
+
+
+def test_an_idle_session_refuses_its_key_but_live_key_activity_keeps_it_alive(client):
+    """The joined read must carry the session's idle facts: its own last activity and
+    the freshest `last_used` of its LIVE keys. Sabotage: drop the key-activity subquery
+    (or count revoked keys in it) — this fails."""
+    tok = _login(client)
+    sid = _sid(tok)
+    key = _mint(client, tok, origin="fleet", project_id="core")
+    old = utcnow() - timedelta(days=settings.refresh_token_days + 1)
+    with SessionLocal() as db:
+        db.get(SessionRow, sid).last_active_at = old
+        db.get(ApiKey, key["id"]).last_used = utcnow()
+        db.commit()
+    # The session's own activity is past the window; the key's recent use keeps it alive.
+    with SessionLocal() as db:
+        assert verify_api_key(db, key["plaintext"]) is not None
+    # Age the key too. A revoked sister key's recent use must NOT rescue the session.
+    with SessionLocal() as db:
+        db.get(ApiKey, key["id"]).last_used = old
+        dead, _raw = generate_api_key(
+            db, _user_id(), "dead sister", project_id="core",
+            owner_kind="session", owner_id=sid, session_id=sid)
+        dead.revoked = True
+        dead.last_used = utcnow()
+        db.commit()
+    with SessionLocal() as db:
+        assert verify_api_key(db, key["plaintext"]) is None
+        row = db.get(ApiKey, key["id"])
+        assert row.revoked is True
+        assert row.revoked_act == "idle"

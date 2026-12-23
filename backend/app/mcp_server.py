@@ -3494,6 +3494,23 @@ def _builder_head_on_branch(db: Session, _key: ApiKey, args: dict, _session_id: 
     return items_svc.declared_head_on_branch(item, str(args.get("head_commit") or ""))
 
 
+def _ci_gate_key(key: ApiKey) -> bool:
+    """The swamp CI credential (`GRAPHBAN_GATE_KEY`), not every key that carries `gate`.
+
+    Fleet workers also carry `gate` so they can attest, and tests mint gate keys with no
+    registered agent to call `create_item`. Boxing those would refuse ordinary creates.
+    The secret CI already holds is the one swamp mints: origin `gban_swamp_setup`, or the
+    name `{project} swamp gate` that migration 0177 classifies the same way. A registered
+    agent on that key does not widen it — a pull request can call `register_agent`.
+    """
+    if "gate" not in (key.scopes or []):
+        return False
+    if key.origin == "gban_swamp_setup":
+        return True
+    pid = key.project_id or ""
+    return bool(pid) and key.name == f"{pid} swamp gate"
+
+
 def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                session_id: str | None = None, defer=None,
                scope_out: dict | None = None, check_only: bool = False) -> Any:
@@ -3926,6 +3943,38 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             if p.id in readable and (args.get("include_archived") or p.archived_at is None)
         ]}
     if name == "create_item":
+        # GRPH-2771. The CI gate key may only find or file the shard-weight refresh
+        # item, so the planner key never has to live in GitHub. The sentinel is
+        # recognised from the title and tag the script already sends; the stored row
+        # is the canonical one, not whatever the caller put in the other fields.
+        # Returned before the idempotency cache: a repeat must find the open item,
+        # not a previously cached create of something else.
+        if items_svc.shard_weight_request(args) or _ci_gate_key(key):
+            projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
+        if items_svc.shard_weight_request(args):
+            if "gate" not in (key.scopes or []):
+                raise errors.Refused(
+                    403,
+                    "filing the shard-weight refresh item needs the gate scope; "
+                    "CI uses GRAPHBAN_GATE_KEY",
+                    rule_id="gate.shard_weight_refresh",
+                    hint="mint a key with the gate scope, or send a different title",
+                )
+            result = items_svc.ensure_shard_weight_refresh(db, pid)
+            out = _item_dict(result["item"])
+            # Reply-only, like line_defaulted: the manifest has no room for it, and a
+            # later read of the item does not say whether this call filed it.
+            out["created"] = result["created"]
+            return out
+        if _ci_gate_key(key):
+            raise errors.Refused(
+                403,
+                "the CI gate key may only find or file the shard-weight refresh item",
+                rule_id="gate.shard_weight_refresh",
+                hint="send create_item with title 'Refresh backend shard weights' and "
+                     "tags bug, maintenance, shard-weight; other item writes need a "
+                     "planner key, which does not belong in GitHub",
+            )
         cached = _idempotent_get(db, args, "create_item", Item)
         if cached is not None:
             return _item_dict(cached)
@@ -3999,9 +4048,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             through_link=filing,
             waiting_item_id=waiting,
             repo=args.get("repo"),
+            # Same transaction as the item (GRPH-2788). A decision wait stays
+            # uncommitted until attach_to_claim; the key rides that commit too.
+            idempotency_key=args.get("idempotency_key") or None,
         )
         wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
-        _idempotent_remember(db, args, "create_item", item.id)
         out = _item_dict(item)
         if item.id in db.info.get("line_defaulted", ()):
             # GRPH-1798. Reply-only, like touchpoint_warnings: the manifest has no room

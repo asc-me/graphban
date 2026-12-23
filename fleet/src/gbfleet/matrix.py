@@ -24,6 +24,7 @@ Below `MIN_SAMPLE` finished attempts an axis contributes nothing and the explana
 """
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1122,10 +1123,65 @@ def unregistered_adapter_files() -> list[str]:
     return sorted(n.replace("_", "-") for n in stems - registered - helpers)
 
 
+def probe_local_endpoint() -> str:
+    """"host:port" when a default local Ollama's port accepts a connection, else "" (GRPH-2551).
+
+    Named on the doctor line as a HINT when `GBAGENT_BASE_URL` is unset — never written
+    anywhere. Choosing the endpoint is the operator's call; a check that set it would make
+    doctor change the thing it reports on.
+
+    Nothing is opened HERE. The connect is `gbagent.llm.probe_local_endpoint`, because that
+    module is the model-endpoint door and `test_client.py` pins the doors at two: this module
+    is not one, and neither is `adapters/gbagent.py`. Imported on use, so loading the matrix
+    does not load the model door.
+    """
+    from gbagent import llm
+
+    return llm.probe_local_endpoint()
+
+
+class BinaryPresent(str):
+    """An installed-check refusal whose binary DID resolve (GRPH-2551).
+
+    Still a refusal — `resolve` must not pick a row that cannot spawn (GRPH-805) — but the
+    doctor line must not call it "not installed": the binary is on PATH and what is missing is
+    something else, named by `missing`. A `str` subclass so every caller that treats the reason
+    as text keeps working unchanged.
+    """
+
+    binary: str
+    missing: str
+
+    def __new__(cls, text: str, *, binary: str, missing: str) -> "BinaryPresent":
+        obj = super().__new__(cls, text)
+        obj.binary, obj.missing = binary, missing
+        return obj
+
+
+def _blocked_reason(resolved, blocked: str, probe: Callable[[], str]) -> BinaryPresent:
+    from .adapters.gbagent import BASE_URL_ENV
+
+    if resolved.adapter.name == "gbagent" and not os.environ.get(BASE_URL_ENV):
+        seen = probe()
+        text = blocked
+        if seen:
+            text += (f"; something is listening at {seen} (a local Ollama's default) — "
+                     f"{BASE_URL_ENV}=http://{seen}/v1 would point at it. This check sets nothing")
+        return BinaryPresent(text, binary=str(resolved.binary), missing="endpoint missing")
+    return BinaryPresent(blocked, binary=str(resolved.binary), missing="cannot spawn")
+
+
 def installed_checker(binary_overrides: dict[str, str] | None = None) -> Callable[[Row], tuple[bool, str]]:
     """Resolve each row's adapter and, where the adapter can be asked, whether it serves the
     model. `None` from `known_models` means "cannot be asked", which is not "no" (D11)."""
     cache: dict[str, tuple[bool, str, object]] = {}
+    probed: list[str] = []
+
+    def probe() -> str:
+        # Once per checker: doctor asks every gbagent row, and the answer is about the machine.
+        if not probed:
+            probed.append(probe_local_endpoint())
+        return probed[0]
 
     def check(row: Row) -> tuple[bool, str]:
         if row.status == "unregistered":
@@ -1145,7 +1201,7 @@ def installed_checker(binary_overrides: dict[str, str] | None = None) -> Callabl
             # the listing's `None` ("cannot be asked") is exactly what used to swallow this.
             blocked = resolved.adapter.spawn_blocked(resolved.binary)
             if blocked:
-                return False, blocked
+                return False, _blocked_reason(resolved, blocked, probe)
         if row.model and resolved is not None:
             try:
                 served = resolved.adapter.known_models(resolved.binary)
@@ -1237,12 +1293,24 @@ def doctor_lines(matrix: Matrix, installed: Callable[[Row], tuple[bool, str]],
                 layer_bits.append(f"{cap}/{layer} {q.value:.2f} (n={q.n})")
         layer_text = " · layers " + ", ".join(layer_bits) if layer_bits else ""
         cap_text = _cap_status_text(r)
+        # GRPH-2551: a binary on PATH that cannot spawn (gbagent with no endpoint) is NOT
+        # "not installed" — the line says what is present and what is missing.
+        present = isinstance(why, BinaryPresent) and not ok
+        if ok:
+            installed_text = "yes"
+        elif present:
+            installed_text = f"binary present at {why.binary}, {why.missing} — {why}"
+        else:
+            installed_text = "no — " + why
         detail = (f"{r.tier}/{r.lane} · {r.status}{cap_text} · {ev_text} · "
-                  f"installed: {'yes' if ok else 'no — ' + why} · {meas}{band_text}{layer_text}")
+                  f"installed: {installed_text} · {meas}{band_text}{layer_text}")
         if not ok:
             # Not installed HERE is a fact about this machine, not about the row: UNKNOWN. A
             # verified row whose harness has no adapter at all is caught by load() (D17).
-            out.append((f"matrix {r.key}", "UNKNOWN", ("not installed here — " if r.status == "verified" else "") + detail))
+            prefix = ""
+            if r.status == "verified":
+                prefix = f"{why.missing} here — " if present else "not installed here — "
+            out.append((f"matrix {r.key}", "UNKNOWN", prefix + detail))
         elif r.status == "unregistered":
             out.append((f"matrix {r.key}", "UNKNOWN", detail))
         else:

@@ -84,13 +84,14 @@ def pair(client, auth):
     from sqlalchemy import select
 
     from app.db import SessionLocal
-    from app.models import Membership, Organization, Project, User
+    from app.models import Membership, Organization, OrgMembership, Project, User
 
     db = SessionLocal()
     try:
         user = db.scalar(select(User).where(User.email == "alex@ascme-labs.com"))
         db.add(Organization(id="olk", name="Links Org", prd_link_accept_agents=True))
         db.flush()
+        db.add(OrgMembership(org_id="olk", user_id=user.id, role="owner"))
         db.add_all([Project(id="pcon", name="Console", tag="PCON", org_id="olk"),
                     Project(id="pbox", name="Box", tag="PBOX", org_id="olk")])
         db.flush()

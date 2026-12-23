@@ -2,7 +2,7 @@ import uuid
 from typing import Literal
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
@@ -25,6 +25,7 @@ from app.services import orgs as orgs_svc
 from app.services import password_reset as reset_svc
 from app.services import preferences as preferences_svc
 from app.services import ratelimit
+from app.services import sessions as sessions_svc
 from app.services import setup as setup_svc
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -43,16 +44,37 @@ def _guard_login_rate(request: Request, email: str) -> None:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too many login attempts; try again shortly")
 
 
+def _pair(user: User, session_id: str | None = None) -> TokenOut:
+    """The token pair for one sign-in. `session_id` rides both tokens as `sid` (GRPH-P137);
+    None is a legacy issuance with no session row, which keeps validating on `tv` alone."""
+    return TokenOut(
+        access_token=create_access_token(user.id, user.token_version, session_id),
+        refresh_token=create_refresh_token(user.id, user.token_version, session_id),
+    )
+
+
+def _token_sid(authorization: str | None) -> str | None:
+    """The session id of the presented access token, for a route that acts on the caller's
+    OWN sign-in. `get_current_user` has already validated the token; this only reads it."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    try:
+        return decode_token(authorization.split(" ", 1)[1], expected_type="access").get("sid")
+    except jwt.PyJWTError:
+        return None
+
+
 @router.post("/login", response_model=TokenOut)
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     _guard_login_rate(request, body.email)
     user = db.scalar(select(User).where(User.email == body.email))
     if user is None or not verify_password(body.password, user.password_hash):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
-    return TokenOut(
-        access_token=create_access_token(user.id, user.token_version),
-        refresh_token=create_refresh_token(user.id, user.token_version),
-    )
+    # A machine id makes this a CLI sign-in naming that machine; the web form sends none.
+    ses = sessions_svc.start(db, user,
+                             kind="cli" if body.machine_id.strip() else "browser",
+                             machine_id=body.machine_id, label=body.label)
+    return _pair(user, ses.id)
 
 
 @router.post("/register", response_model=TokenOut, status_code=201)
@@ -108,10 +130,8 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
         else:
             # Seat the new user in the org they were invited to (idempotent join).
             orgs_svc.accept_invite(db, body.invite_token, user)
-    return TokenOut(
-        access_token=create_access_token(user.id, user.token_version),
-        refresh_token=create_refresh_token(user.id, user.token_version),
-    )
+    ses = sessions_svc.start(db, user, kind="browser")
+    return _pair(user, ses.id)
 
 
 @router.post("/refresh", response_model=TokenOut)
@@ -126,18 +146,68 @@ def refresh(body: RefreshIn, db: Session = Depends(get_db)):
     # A refresh token from before the last logout/password-change is dead (AL-59).
     if payload.get("tv", 0) != user.token_version:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "refresh token revoked")
-    return TokenOut(
-        access_token=create_access_token(user.id, user.token_version),
-        refresh_token=create_refresh_token(user.id, user.token_version),
-    )
+    sid = payload.get("sid")
+    if sid:
+        # GRPH-P137: a revoked or idle-expired session does not renew. The sid stays the
+        # SAME across refreshes — the CLI keeps presenting its original refresh token.
+        try:
+            ses = sessions_svc.check_refresh(db, user, sid)
+        except sessions_svc.SessionDead as exc:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, f"session {exc.reason}") from None
+        sessions_svc.touch(db, ses)
+    # A token minted before sessions existed carries no sid and keeps refreshing on `tv`
+    # alone: upgrading the box must not sign out every CLI already in the field.
+    return _pair(user, sid)
 
 
 @router.post("/logout", status_code=204)
 def logout(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Server-side logout (AL-59): bump the user's token_version so every access AND
-    refresh token issued so far — on any device — stops validating immediately."""
+    """Server-side logout-everywhere (AL-59): bump the user's token_version so every access
+    AND refresh token issued so far — on any device — stops validating immediately, and
+    revoke every session row so the sign-outs are visible and a refresh of any of them is
+    refused by name (GRPH-P137). One machine's sign-out is `POST /auth/session/logout`."""
     user.token_version += 1
+    sessions_svc.revoke_all(db, user.id)
     db.commit()
+
+
+@router.get("/sessions")
+def my_sessions(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                authorization: str | None = Header(default=None)):
+    """The caller's sign-ins (GRPH-P137 Sessions): machine, kind, last activity (including
+    activity by any live key the session owns), live-key count, and state — `active`,
+    `revoked` or `expired` (idle past the refresh lifetime). `current` marks the caller's
+    own sign-in. Newest first."""
+    return sessions_svc.list_for(db, user, current_sid=_token_sid(authorization))
+
+
+@router.post("/sessions/{session_id}/revoke", status_code=204)
+def revoke_session(session_id: str, user: User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """Sign out ONE of the caller's sessions (Settings' Sign out on a row). 404 for a row
+    that is not theirs — another person's session id is not readable here. Revoking the
+    keys the session owns is GRPH-2720 (Key owners)."""
+    row = sessions_svc.get_for_user(db, user, session_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "session not found")
+    sessions_svc.revoke(db, row)
+
+
+@router.post("/session/logout", status_code=204)
+def session_logout(user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                   authorization: str | None = Header(default=None)):
+    """Sign out the caller's CURRENT session only — what `gban logout` calls (GRPH-P137).
+    The session is read from the validated access token, never from a body the client
+    could point at someone else's row. A token with no session (minted before sessions
+    existed) falls back to the only lever it has: the token_version bump."""
+    sid = _token_sid(authorization)
+    row = sessions_svc.get_for_user(db, user, sid) if sid else None
+    if row is None:
+        user.token_version += 1
+        sessions_svc.revoke_all(db, user.id)
+        db.commit()
+        return
+    sessions_svc.revoke(db, row)
 
 
 @router.post("/me/password", response_model=TokenOut)
@@ -169,12 +239,12 @@ def change_password(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "current password is incorrect")
     user.password_hash = hash_password(body.new_password)
     user.token_version += 1
+    sessions_svc.revoke_all(db, user.id)
     db.commit()
     db.refresh(user)
-    return TokenOut(
-        access_token=create_access_token(user.id, user.token_version),
-        refresh_token=create_refresh_token(user.id, user.token_version),
-    )
+    # The caller stays signed in on a NEW session — the fresh pair is a sign-in too.
+    ses = sessions_svc.start(db, user, kind="browser")
+    return _pair(user, ses.id)
 
 
 #: Said for every request, registered address or not. The endpoint must not be an
@@ -233,10 +303,10 @@ def confirm_password_reset(body: PasswordResetConfirmIn, db: Session = Depends(g
         user = reset_svc.consume_reset(db, token=body.token, new_password=body.new_password)
     except reset_svc.InvalidReset as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
-    return TokenOut(
-        access_token=create_access_token(user.id, user.token_version),
-        refresh_token=create_refresh_token(user.id, user.token_version),
-    )
+    # consume_reset bumped token_version; the rows record the same sign-out-everywhere.
+    sessions_svc.revoke_all(db, user.id)
+    ses = sessions_svc.start(db, user, kind="browser")
+    return _pair(user, ses.id)
 
 
 def _api_key_summary(db: Session, user: User) -> dict:

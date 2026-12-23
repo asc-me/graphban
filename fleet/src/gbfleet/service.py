@@ -48,6 +48,7 @@ import time
 import xml.etree.ElementTree as ET  # nosec B405
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .hostos import WINDOWS, is_owner_only, restrict_to_owner, user_tag
 from .state import repo_root
@@ -766,12 +767,33 @@ _NOTHING_TO_RUN = (
 )
 
 
-def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+def _silent_cap_refusal(adapter: str, able: list[str]) -> str:
+    return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+            "reached and would only look like protection. "
+            + (f"Adapters that report: {', '.join(able)}" if able else ""))
+
+
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
+                    cap_required: bool = True) -> str:
     """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
 
-    One event per watcher, a spend cap chosen by the person installing it (no default, so
-    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
-    cap over a vendor that prints no result record can never be reached.
+    One event per watcher. `cap_required` (the default) is the old install refusal: an
+    adapter that reports tokens had to name `--cap`. `make_plan` passes `cap_required=False`
+    (GRPH-2750), and `gbfleet until --on` does the same (GRPH-2746). With no `--cap` the
+    deployment and org limits bind, and with none stated there is no ceiling. Deleting
+    that argument from `make_plan` puts the required-cap sentence back.
+
+    A known adapter that does not report tokens, with no `--cap`, installs and runs
+    (GRPH-2747). There is no ceiling to pretend to enforce, and its attempts stay
+    unreported rather than a measured zero. `--cap` on that adapter is still refused:
+    a cap over a vendor that prints no result record can never be reached. An unknown
+    name is not that case — it is still refused, with or without a cap.
+
+    An org or deployment ceiling is not known here. The spend gate reads it each cycle.
+    While one is in force on this adapter, the gate pauses and posts a notice naming
+    the limit, instead of counting the window as zero and spending past it unseen
+    (GRPH-2749). A limit that was absent when the process started and appears on a
+    later cycle is that pause, not a second refusal at argv time.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
@@ -782,15 +804,19 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
-    if not cap or cap < 1:
+    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
+    vendor = adapter.partition(":")[0]
+    reports = reports_tokens(vendor)
+    silent = vendor in ADAPTERS and not reports
+    stated = bool(cap) and cap >= 1
+    able = sorted(n for n in ADAPTERS if reports_tokens(n))
+    if stated and not reports:
+        return _silent_cap_refusal(adapter, able)
+    if cap_required and not stated and not silent:
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")
-    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
-    if not reports_tokens(adapter.partition(":")[0]):
-        able = sorted(n for n in ADAPTERS if reports_tokens(n))
-        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
-                "reached and would only look like protection. "
-                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    if not reports and not silent:
+        return _silent_cap_refusal(adapter, able)
     return ""
 
 
@@ -842,7 +868,8 @@ def make_plan(
         cap = _value_of(until_args, "--cap")
         problem = watcher_refusal(
             ons, int(cap) if cap and cap.isdigit() else None,
-            _value_of(until_args, "--adapter") or "")
+            _value_of(until_args, "--adapter") or "",
+            cap_required=False)
         if problem:
             raise Refused(problem)
     if "--strict-spend" in until_args and not ons:
@@ -1381,7 +1408,36 @@ def _load_existing(name: str, kind: str, path: Path) -> str:
     return out
 
 
-def install(plan: Plan, api_key: str) -> Installed:
+def _print_err(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def push_check(repo: Path) -> tuple[bool | None, str]:
+    """GRPH-2640. Can `repo` create a branch on its remote? `(answer, line to print)`.
+
+    The same probe `until` runs at start (`doctor.probe_push`): a dry-run push of a new
+    ref. None when there is no remote to ask. The line is a fixed sentence plus the remedy;
+    none of git's text, which can carry a credential.
+    """
+    # Imported here: doctor imports this module.
+    from . import doctor as doctor_mod
+    from .worktree import remote_for
+
+    try:
+        remote = remote_for(repo)
+    except Exception:  # noqa: BLE001 - a check that cannot run is said, never raised
+        remote = ""
+    if not remote:
+        return None, f"push check: {repo} has no remote to push to; not checked"
+    probe = doctor_mod.probe_push(repo, remote)
+    if probe.ok:
+        return True, f"push check: {remote} accepts a new branch from {repo}"
+    return False, (f"push check FAILED ({probe.cause}): {probe.detail}. A drain here spawns "
+                   f"no builder until it can push. {probe.remedy}")
+
+
+def install(plan: Plan, api_key: str, *,
+            report: Callable[[str], None] | None = None) -> Installed:
     """Write, load, and then ask the supervisor whether it is actually running.
 
     **Accepted is not running**, on both platforms. `launchctl bootstrap` returning 0 means
@@ -1423,9 +1479,16 @@ def install(plan: Plan, api_key: str) -> Installed:
             "refusing to write a unit that would carry a credential: "
             + "; ".join(leaked)
             + ". A unit file is world-readable; the key belongs in the environment file")
+    # GRPH-2640. Before anything is written: a drain whose push credential is read-only
+    # fails every new-branch spawn, and nothing said so. Reported, not refused — a
+    # review-only drain needs no push — and printed now, then again as a warning.
+    pushable, push_line = push_check(plan.repo)
+    (report or _print_err)(push_line)
     # A borrowed credential is never written: the file belongs to the service that owns it,
     # and a second copy of the same key is what `--credential` exists to avoid (GRPH-2293).
     warnings = [] if plan.credential else write_env(plan, api_key)
+    if pushable is False:
+        warnings.append(push_line)
     plan.log_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.write_bytes(unit)

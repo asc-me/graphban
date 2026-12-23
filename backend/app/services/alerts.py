@@ -137,6 +137,8 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
 #: stuck reason (`fleet.unstick_wave`), the pair the watcher posts once per; `prd_id` is the
 #: drain's PRD when it has one.
 STUCK_KIND = "drain_stuck"
+#: An owned key's 7-day idle notice (GRPH-P137). Same string as `security/apikey.IDLE_NOTICE_KIND`.
+KEY_IDLE_KIND = "key_idle_notice"
 
 
 def _live_stuck(db: Session, project_id: str, key: str) -> list[Alert]:
@@ -687,6 +689,17 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "read": row.read_at is not None,
         }
+    if row.kind == KEY_IDLE_KIND:  # an owned key about to idle out: `item_id` is the key
+        project = seen.projects.get(row.project_id)
+        return {
+            "id": row.id, "kind": row.kind, "project": row.project_id or None,
+            "project_tag": project.tag if project is not None else None,
+            "title": row.title, "impact": "key",
+            "question": row.title, "body": row.body, "wait": None, "ticket": None,
+            "prd": None, "asked_by": None, "run_id": None, "prd_id": None,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "read": row.read_at is not None,
+        }
     if row.kind == STUCK_KIND:  # a stuck drain: `item_id` names the drain, not a wait
         project = seen.projects.get(row.project_id)
         prd = db.get(Prd, row.prd_id) if row.prd_id else None
@@ -755,6 +768,9 @@ def list_for_user(db: Session, user_id: str) -> dict:
     rows = db.scalars(select(Alert).where(
         Alert.user_id == user_id, Alert.cleared_at.is_(None), Alert.kind != PAUSE_KIND,
         or_(Alert.project_id.in_(readable),
+            # A key's idle notice is about the reader's own key (or their org's), which may
+            # be global: it has no project to be readable through.
+            Alert.kind == KEY_IDLE_KIND,
             and_(Alert.kind.in_(("link_stale", "link_request")),
                  Alert.project_id.in_(owned_org_projects))))
                       .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
@@ -765,7 +781,8 @@ def list_for_user(db: Session, user_id: str) -> dict:
 
 def mark_read(db: Session, user_id: str, alert_id: str) -> bool:
     row = db.get(Alert, alert_id)
-    if row is None or row.user_id != user_id or row.project_id not in readable_project_ids(db, user_id):
+    if row is None or row.user_id != user_id or (
+            row.kind != KEY_IDLE_KIND and row.project_id not in readable_project_ids(db, user_id)):
         return False
     if row.read_at is None:
         row.read_at = utcnow()

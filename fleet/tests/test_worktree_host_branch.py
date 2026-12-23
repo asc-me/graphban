@@ -14,7 +14,7 @@ from gbfleet import host_id
 from gbfleet.seat import Seat
 from gbfleet.supervisor import Limits, Wave, _start
 from gbfleet.worktree import (
-    branch_name, is_wave_slot, prune_wave_branches,
+    branch_name, is_wave_slot, prune_wave_branches, qualify_host,
 )
 
 HOST_A = "aaaaaaaaaaaaaaaa"
@@ -68,9 +68,15 @@ def test_two_hosts_with_one_wave_name_never_cut_the_same_branch(
         names[host] = got
     flat = names[HOST_A] + names[HOST_B]
     assert len(set(flat)) == 4
-    assert names[HOST_A] == [branch_name("w", "1", HOST_A), branch_name("w", "2", HOST_A)]
-    assert names[HOST_B] == [branch_name("w", "1", HOST_B), branch_name("w", "2", HOST_B)]
+    # GRPH-2776. `_start` qualifies the host with this clone's id before the cut,
+    # so the name is not `branch_name(wave, slot, host)` alone. Two clones of one
+    # host then cannot both cut `gb/w-<host>-1`.
+    host_a = qualify_host(git_repo, HOST_A)
+    host_b = qualify_host(git_repo, HOST_B)
+    assert names[HOST_A] == [branch_name("w", "1", host_a), branch_name("w", "2", host_a)]
+    assert names[HOST_B] == [branch_name("w", "1", host_b), branch_name("w", "2", host_b)]
     assert set(names[HOST_A]).isdisjoint(names[HOST_B])
+    assert host_a != HOST_A and host_b != HOST_B
 
 
 def test_a_resume_and_a_rework_keep_the_branch_the_item_already_has(
@@ -102,9 +108,11 @@ def test_a_resume_and_a_rework_keep_the_branch_the_item_already_has(
         items={"GRPH-9": {"status": "next", "claimed_by": "", "branch": foreign}},
     )
     assert [t.branch for t in reworked] == [foreign]
-    assert branch_name("w", "1", HOST_A) not in {
-        t.branch for t in resumed + reworked
+    fresh = {
+        branch_name("w", "1", HOST_A),
+        branch_name("w", "1", qualify_host(git_repo, HOST_A)),
     }
+    assert fresh.isdisjoint({t.branch for t in resumed + reworked})
 
 
 def test_the_drain_cuts_a_new_slot_with_the_saved_host_id(
@@ -130,7 +138,9 @@ def test_the_drain_cuts_a_new_slot_with_the_saved_host_id(
         lambda *a, **k: None, git_repo, tmp_path / "ws", "w", None,
         Limits(max_workers=1), None, False, base="main",
     )
-    assert [t.branch for t in launched] == [branch_name("w", "1", HOST_A)]
+    qualified = qualify_host(git_repo, HOST_A)
+    assert qualified != HOST_A
+    assert [t.branch for t in launched] == [branch_name("w", "1", qualified)]
 
 
 def test_up_mcp_spawn_and_bench_pass_the_saved_host():

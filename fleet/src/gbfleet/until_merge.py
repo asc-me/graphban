@@ -441,10 +441,9 @@ def ci_run_in_progress(repo: Path, row: dict, logged: set | None = None) -> str:
     if pr_head and pr_head not in wanted:
         wanted.append(pr_head)
     try:
-        done = subprocess.run(
-            ["gh", "run", "list", "--branch", branch, "--limit", "50",
-             "--json", "databaseId,status,name,headSha"],
-            cwd=str(repo), capture_output=True, text=True, timeout=60)
+        from . import propose
+        done = propose._gh(repo, "run", "list", "--branch", branch, "--limit", "50",
+                           "--json", "databaseId,status,name,headSha")
         if done.returncode != 0:
             return ""
         runs = json.loads(done.stdout or "[]")
@@ -1334,6 +1333,11 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
       back to its builder and no reviewer starts;
     - nothing yet on the head: `pending`, so the row waits on CI, logged once per head as
       `review_waits_on_ci` naming what GitHub read;
+    - `pending` too when the local branch has moved past the head GitHub names
+      (GRPH-2777): after a bounce, that head's `suite_green` is the bounced build's
+      attestation, and the rework (or the supervisor's merge before proposing) is
+      local-only. The wait names the tip; nothing is opened or bounced here, because
+      the rework's supervisor is still proposing;
     - `needs_pr`: GitHub named no head, the branch tip (or the newest build-outcome
       note) is a commit no attestation covers, and this box cannot open a PR for it.
       Logged once per head as `review_waits_on_pr`. The item is not reopened.
@@ -1357,6 +1361,22 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     if ledger == "red":
         m = _LEDGER_JOBS.search(detail)
         return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
+    if (ledger == "green" and github_head and tip
+            and not _same_tip(tip, github_head)
+            and wt_mod.is_ancestor(repo, github_head, tip)):
+        # GRPH-2777. The branch descends past the head GitHub names: a bounce's rework,
+        # or the supervisor's merge before proposing, is local-only. The green is the
+        # old head's attestation and never answers for this work. Wait for the tip to
+        # be pushed and attested; opening a PR or bouncing here would race the rework's
+        # supervisor, which is still proposing.
+        key = ("review_waits_on_ci", item, tip)
+        if key not in logged:
+            logged.add(key)
+            observe.emit("review_waits_on_ci", item=item, commit=tip, detail=(
+                f"{item}: branch tip {tip[:12]} is ahead of the attested head "
+                f"{github_head[:12]}; that suite_green is the old head's — no reviewer "
+                "until the tip is pushed and CI attests it"))
+        return "pending", tip, job
     if ledger != "waiting":
         return state, head, job
     # A head_commit with no tip is the row's own head (a push GitHub has not named

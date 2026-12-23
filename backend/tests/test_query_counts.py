@@ -42,8 +42,10 @@ FLEET_STATUS_REAL_MAX = 28
 #: two bounded statements, where it used to build the whole Agent table in one. 68 since
 #: GRPH-2427 (`deadlocks`, one statement). 69 since GRPH-2579: `cluster_board` builds
 #: `prioritization.context`, which reads live `project_links` once so a linked-project
-#: dependency stays off the board until that work has landed.
-FLEET_ROUTE_MAX = 69
+#: dependency stays off the board until that work has landed. 70 since GRPH-2719:
+#: `get_current_user` loads the JWT's session row once so a revoked sign-in cannot keep
+#: calling with a still-valid access token.
+FLEET_ROUTE_MAX = 70
 ITEM_SELECTS_MAX = 8
 LINK_SELECTS_MAX = 2
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1243.json"
@@ -364,6 +366,11 @@ def test_get_api_fleet_statement_count_is_flat_in_agents(client, auth, db, seede
     link_reads = [s for s in big.sql if "project_links" in s]
     assert len(link_reads) == sum(1 for s in small.sql if "project_links" in s) == 1, (
         link_reads, small.sql)
+    # The session PK lookup GRPH-2719 added on every JWT request, once, on both sizes.
+    # `_Count` keeps the first 100 characters, which stop before `FROM sessions`.
+    session_reads = [s for s in big.sql if "sessions.id" in s]
+    assert len(session_reads) == sum(1 for s in small.sql if "sessions.id" in s) == 1, (
+        session_reads, small.sql)
 
 
 def test_cluster_board_item_and_link_reads_are_flat_in_items(client, auth, db, seeded):

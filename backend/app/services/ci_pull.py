@@ -29,8 +29,9 @@ not read as one waiting for CI.
 Zero check-runs is not a green suite. A missing token, a 401 and a 404 are
 not silence — `last_error` is what `/health` reports, and `refusal_clause` is
 what the done gate appends. A head is polled at most every 60 seconds, less
-often when `ci_pull_seconds` is higher, and not at all once a pass or a fail
-is on the item.
+often when `ci_pull_seconds` is higher, and not at all once a pass is on the
+item. A failure is not that answer: GitHub re-runs the same head, and the
+later attempt is polled on the same gap until one of them passes.
 
 The loop runs in the leader process. `/health` and the done refusal run on
 whichever worker the request hits, and a module global is true in one process
@@ -728,8 +729,11 @@ def _name(run, default: str = "check") -> str:
 
 
 def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tuple]]:
-    """Review items with a linked GitHub PR and no `suite_green` yet, split by
-    whether the server knows the head.
+    """Review items with a linked GitHub PR and no passing `suite_green` yet,
+    split by whether the server knows the head.
+
+    A recorded failure stays in the list. GitHub re-runs that head, and the
+    later attempt is the verdict sign_off reads.
 
     The first list is `(item, head, owner, repo)` — what gets polled. The second
     is `(item, owner, repo, number, url)` for a PR whose head was never recorded,
@@ -787,19 +791,41 @@ def _head(item) -> str:
     return ""
 
 
-def _answered(item, sha: str) -> bool:
-    """A pass or a fail at this head. Either one is the answer; stop polling."""
+def _suite_flag(item, sha: str) -> bool | None:
+    """The newest `suite_green` `passed` flag at this head, or None.
+
+    Evidence only grows, so the last flag is the latest attempt. `passed` has
+    to be a real bool: a truthy string is not a verdict.
+    """
+    found: bool | None = None
     for receipt in items_svc.attestation_receipts(item.evidence):
         if str(receipt.get("commit") or "") != sha:
             continue
         for pred in receipt.get("predicates") or []:
-            if isinstance(pred, dict) and pred.get("name") == items_svc.CI_PREDICATE:
-                return True
-    return False
+            if not isinstance(pred, dict) or pred.get("name") != items_svc.CI_PREDICATE:
+                continue
+            passed = pred.get("passed")
+            if passed is True or passed is False:
+                found = passed
+    return found
+
+
+def _answered(item, sha: str) -> bool:
+    """A passing `suite_green` at this head. Polling stops there.
+
+    A failure is not an answer. GitHub re-runs the same head, and a pass on
+    the later attempt is what sign_off reads. Stopping on the failure leaves
+    that pass unrecorded and the item refused on the old one.
+    """
+    return _suite_flag(item, sha) is True
 
 
 def _write(db: Session, item: Item, sha: str, verdict: _Verdict) -> None:
-    if _answered(item, sha):
+    passed = verdict.kind == "pass"
+    newest = _suite_flag(item, sha)
+    # A pass is final. The same verdict again — a head that is still red — is
+    # not appended on every gap, or a red PR would grow a receipt a minute.
+    if newest is True or newest is passed:
         return
     # Direct service write, not a minted gate key and not an endpoint. The
     # boundary that demands `gate` is what stops an agent from forging this;

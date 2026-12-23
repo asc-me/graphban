@@ -152,7 +152,8 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
     from app.security import apikey as apikey_svc
     _row, api_key = apikey_svc.generate_api_key(
         db, user_id, f"bench run {run.id}", scopes=["read", "write"], project_id=scratch.id,
-        expires_in_days=1, origin="bench", commit=False)
+        expires_in_days=1, origin="bench", commit=False,
+        owner_kind="person", owner_id=user_id)
     return {"id": run.id, "project_id": scratch.id, "source_project_id": project_id,
             **ident, "seats": [{k: v for k, v in s.items() if k != "_seat_id"} for s in seats],
             "api_key": api_key}
@@ -311,6 +312,26 @@ def view(row) -> dict:
             "wall_seconds": row.wall_seconds, "posted_at": row.posted_at.isoformat()}
 
 
+SCRATCH_ARCHIVE_REASON = "bench run posted its baseline: scratch project retired (GRPH-2656)"
+
+
+def _archive_scratch(db: Session, run) -> None:
+    """Archive a posted run's scratch project so it leaves project lists (GRPH-2656).
+
+    Items and history stay readable; the posted baseline lives on the source project.
+    A run posts once, at the end of its invocation, and this same post has already
+    revoked the scratch keys. `planned` larger than this post's outcomes is the
+    per-task path (GRPH-2250): the baseline row stays partial and the next invocation
+    joins it with its own scratch project. This project is finished either way.
+    """
+    from app.models import Project
+
+    scratch = db.get(Project, run.project_id)
+    if scratch is not None and scratch.archived_at is None:
+        scratch.archived_at = datetime.now(timezone.utc)
+        scratch.archived_reason = SCRATCH_ARCHIVE_REASON
+
+
 def post_result(db: Session, *, project_id: str, body: dict) -> dict:
     """Store one baseline record. Writes `bench_baselines` and nothing else."""
     from app.models import BenchBaseline, BenchRun
@@ -366,9 +387,16 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             raise AttemptRefused("run not found", status=404)
     if run_id is not None:
         from app.models import ApiKey
-        for k in db.scalars(select(ApiKey).where(
-                ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all():
-            k.revoked = True
+        scratch_keys = list(db.scalars(select(ApiKey).where(
+            ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
+        from app.security.apikey import mark_revoked
+
+        for k in scratch_keys:
+            # The run posted its baseline; no person pressed Revoke (GRPH-2780).
+            mark_revoked(k, "bench_ending")
+        # A run posts once. Completeness is the baseline row later posts join, not
+        # this post's outcome count (GRPH-2656).
+        _archive_scratch(db, run)
     if planned is not None:
         # A row accumulates: outcomes posted for the same pair, suite and quick flag join the
         # unfinished one, a repeated task replacing its earlier outcome. Rollups are recomputed.
@@ -394,6 +422,14 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             open_row.adapter = adapter
             open_row.gbfleet_version = gbfleet_version or open_row.gbfleet_version
             db.flush()
+            if run_id is not None:
+                # GRPH-2632 (P134 owner decision 7): the revoked scratch credentials take
+                # their outstanding GitHub tokens with them. After the flush, so the
+                # revocation's commit publishes the whole post, not the revocation alone.
+                from app.services import drains as drains_svc
+
+                for k in scratch_keys:
+                    drains_svc.revoke_github_tokens_for_key(db, k.id)
             return view(open_row)
     reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
     walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
@@ -405,6 +441,13 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         wall_seconds=float(sum(walls)) if walls else None, **ident)
     db.add(row)
     db.flush()
+    if run_id is not None:
+        # GRPH-2632: as on the join path above — the post and the token revocation commit
+        # together, so a failed post never leaves a revoked key behind.
+        from app.services import drains as drains_svc
+
+        for k in scratch_keys:
+            drains_svc.revoke_github_tokens_for_key(db, k.id)
     return view(row)
 
 

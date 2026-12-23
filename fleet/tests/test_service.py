@@ -207,6 +207,95 @@ def test_install_without_a_key_is_refused_before_anything_is_written(git_repo: P
     assert not plan.unit_path.exists()
 
 
+def test_service_install_of_a_watcher_with_no_cap_installs_and_the_unit_runs(
+        git_repo: Path, monkeypatch, capsys):
+    """GRPH-2750. `gbfleet service install --name X -- … --on stuck` with no `--cap`
+    writes the unit, and the supervisor reports it running.
+
+    Sabotage: in `make_plan`, delete `cap_required=False` from the `watcher_refusal`
+    call. The command exits 2 with `--cap TOKENS is required with --on` and the unit
+    is not written.
+    """
+    name = "grph-stuck"
+    kind = "launchd"
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    monkeypatch.setenv(service.API_KEY_ENV, KEY)
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    monkeypatch.setattr(service, "linger", lambda: True)
+    label = service.label_for(name)
+    calls: list[list[str]] = []
+    loaded = {"on": False}
+
+    def fake(cmd, timeout=20.0):
+        calls.append(list(cmd))
+        if cmd[:2] == ["launchctl", "bootstrap"]:
+            loaded["on"] = True
+            return 0, "bootstrapped"
+        if len(cmd) >= 2 and cmd[0] == "launchctl" and cmd[1] == "list":
+            if loaded["on"]:
+                return 0, f"4242\t0\t{label}"
+            return 0, "1\t0\tcom.apple.something"
+        return 0, ""
+
+    monkeypatch.setattr(service, "_run", fake)
+    code = main([
+        "service", "install", "--name", name, "--every", "300", "--",
+        "--repo", str(git_repo), "--server", "http://gb.invalid",
+        "--project", "graphban", "--adapter", "claude", "--on", "stuck",
+    ])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert f"{name}: running" in out.out
+    unit = service.unit_path_for(name, kind)
+    assert unit.is_file()
+    text = service._unit_text(unit.read_bytes())
+    assert "--on" in text and "stuck" in text
+    assert "--cap" not in text
+    assert service.status(name, kind=kind).running is True
+    assert ["launchctl", "bootstrap", "gui/501", str(unit)] in calls
+
+
+def test_until_help_describes_cap_as_optional(capsys):
+    """GRPH-2750. `until --help` says `--cap` is optional, and that the lower of it
+    and the org's limit binds.
+
+    Sabotage: put `Required with --on` back in the `--cap` help. This fails.
+    """
+    with pytest.raises(SystemExit) as raised:
+        main(["until", "--help"])
+    assert raised.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    start = text.rindex("--cap TOKENS")
+    window = text[start:text.index("--strict-spend", start)]
+    assert "optional" in window
+    assert "the lower of it and the org's limit binds" in window
+    assert "Required with --on" not in window
+
+
+def test_the_standing_watcher_install_example_omits_cap():
+    """GRPH-2750. The runbook's standing-watcher install command no longer copies
+    a spend cap, and the section says `--cap` is optional.
+
+    Sabotage: put `--cap 50000000` back on the example command. This fails.
+    """
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "fleet-remote.md").read_text(
+        encoding="utf-8")
+    heading = "### A standing PRD watcher starts only opted-in PRDs"
+    start = doc.index(heading)
+    section = doc[start:doc.index("### Linger, or it dies when you log out", start)]
+    fence = section.index("```bash")
+    example = section[fence:section.index("```", fence + 3)]
+    prose = " ".join(section.split())
+    assert "--on prd-approved" in example
+    assert "--cap" not in example
+    assert "50000000" not in section
+    assert "--cap TOKENS` is optional" in prose
+    assert "the lower of it and the org's limit binds" in prose
+
+
 # --- the repo path the unit ends up carrying ---------------------------------------
 
 

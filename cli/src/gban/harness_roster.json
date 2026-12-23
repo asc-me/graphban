@@ -1,0 +1,68 @@
+{
+  "harnesses": [
+    {
+      "name": "agy",
+      "binary": "agy",
+      "display_name": "Antigravity",
+      "vendor": "Google",
+      "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+      "sign_in": "agy"
+    },
+    {
+      "name": "claude",
+      "binary": "claude",
+      "display_name": "Claude Code",
+      "vendor": "Anthropic",
+      "install": "curl -fsSL https://claude.ai/install.sh | bash",
+      "sign_in": "run `claude` and type `/login`"
+    },
+    {
+      "name": "codex",
+      "binary": "codex",
+      "display_name": "Codex",
+      "vendor": "OpenAI",
+      "install": "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+      "sign_in": "codex login"
+    },
+    {
+      "name": "cursor-agent",
+      "binary": "cursor-agent",
+      "display_name": "Cursor Agent",
+      "vendor": "Cursor",
+      "install": "curl https://cursor.com/install -fsS | bash",
+      "sign_in": "cursor-agent login"
+    },
+    {
+      "name": "dsh",
+      "binary": "dsh",
+      "display_name": "DeepSeek Harness",
+      "vendor": "DeepSeek",
+      "install": "npm install -g @deepseek-ai/dsh",
+      "sign_in": "sign in with the DeepSeek Harness desktop app — this adapter uses that login"
+    },
+    {
+      "name": "gbagent",
+      "binary": "gbagent",
+      "display_name": "gbagent",
+      "vendor": "Graphban",
+      "install": "uv tool install graphban-fleet",
+      "sign_in": "none — local; a fleet seat is its credential"
+    },
+    {
+      "name": "grok",
+      "binary": "grok",
+      "display_name": "Grok",
+      "vendor": "xAI",
+      "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+      "sign_in": "grok login"
+    },
+    {
+      "name": "qwen-code",
+      "binary": "qwen",
+      "display_name": "Qwen Code",
+      "vendor": "Alibaba",
+      "install": "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
+      "sign_in": "run `qwen`, then `/auth`"
+    }
+  ]
+}
