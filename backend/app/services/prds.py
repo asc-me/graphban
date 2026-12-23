@@ -8843,6 +8843,12 @@ def _outright_paths(raw: str, all_nodes, nodes, gone: set[str], edges):
     outright_creates: set[str] = set()
     live_files = {_node_file(n) for n in nodes} - {""}
     walked = {_dir_of(f) for f in live_files}
+    # GRPH-2772. The Files: line is already the list. A path on it is not absent and
+    # is not a former location, whatever the prose above it says.
+    for entry in _files_line_touchpoints(raw, live_files) or []:
+        outright[entry["path"]] = entry["evidence"]
+        if entry["create"]:
+            outright_creates.add(entry["path"])
     for token in [*_named_repo_paths(raw, roots, _inner_dirs(all_nodes)),
                   *_named_root_files(raw, all_nodes)]:
         path = known.get(token.rstrip("/"), token)
@@ -9481,6 +9487,12 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
 
     A path the section names that the graph shows is not in this repository, and that the
     section does not say to create, is not proposed (GRPH-2529); `absent` collects it.
+
+    A `Files:` line is the section's list, not one more sentence (GRPH-2772). Every path
+    on it is proposed as written — a file the graph does not have, a `scripts/` file, a
+    path that starts with a dot — and a path the prose or the code search would add is
+    not. `backend/tests/shard_weights.json` is the one exception, added when the line
+    names a backend test file the graph does not have.
     """
     from app.services import code_graph
 
@@ -9494,6 +9506,12 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     graph_clock = time.perf_counter()
     all_nodes, edges = _graph_for(db, prd.project_id)
     nodes, gone = _live_nodes(all_nodes)
+    # GRPH-2772. Before search and before the "no longer" cue can mark a later path as
+    # somewhere a thing used to live. The line is a list.
+    listed = _files_line_touchpoints(raw, _graph_files(nodes))
+    if listed is not None:
+        _lap("graph", graph_clock)
+        return listed
     roots = _path_roots(all_nodes)
     bare_text = _without_rooted_paths(text, roots)
     found: dict[str, dict] = {}
@@ -10322,6 +10340,45 @@ _FILES_LINE = re.compile(
     r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$", re.IGNORECASE)
 #: A path token: a directory (`a/b/`), a nested file, or a bare filename with an extension.
 _FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
+
+
+#: A backend test module. `decompose_rules.py` is a module the section is adding;
+#: only `test_*.py` is a test file whose weight has to be recorded (GRPH-2772).
+_BACKEND_TEST_FILE = re.compile(r"^backend/tests/(?:[^/]+/)*test_[^/]+\.py$")
+_SHARD_WEIGHTS = "backend/tests/shard_weights.json"
+
+
+def _files_line_touchpoints(text: str, live_files: set[str]) -> list[dict] | None:
+    """Touchpoints a `Files:` line names, or None when the text has none (GRPH-2772).
+
+    The line is the section's list. Each path is proposed as written, including a
+    file the graph does not have and a path that starts with a dot. Nothing inferred
+    from the surrounding prose is added. The one exception is the shard-weight file,
+    and only when the line names a backend test file the graph does not have: that
+    file has to be weighed, and the line often leaves the weight file to the harness.
+    """
+    listed = piece_files(text)
+    if not listed:
+        return None
+    paths = list(listed)
+    new_test = any(
+        _BACKEND_TEST_FILE.match(path.rstrip("/")) and path.rstrip("/") not in live_files
+        for path in paths)
+    if new_test and _SHARD_WEIGHTS not in paths:
+        paths.append(_SHARD_WEIGHTS)
+    out: list[dict] = []
+    for path in paths:
+        bare = path.rstrip("/")
+        create = not path.endswith("/") and bare not in live_files
+        if path == _SHARD_WEIGHTS and path not in listed:
+            evidence = ("the Files: line names a new backend test file, so "
+                        f"`{_SHARD_WEIGHTS}` changes")
+        else:
+            evidence = f"path `{path}` named on the section's Files: line"
+            if create:
+                evidence += "; the code graph does not describe it"
+        out.append({"path": path, "evidence": evidence, "create": create})
+    return out
 
 
 def piece_files(text: str) -> list[str]:
@@ -12250,7 +12307,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # web/src/ and drops the CLI commands it tells a person to run. A section the
         # API stores drops the view directory "the page shows" reserved. A list the
         # caller typed, rather than extras on top of a placed file, stays as typed.
-        if not (given and not add_mode):
+        # GRPH-2772. The layer pass adds files the clauses suggest. A Files: line
+        # already named the section's paths, and that pass is what puts prds.py on
+        # a section whose line does not.
+        if not (given and not add_mode) and not piece_files(body):
             tp_evidence = _layer_touchpoints(
                 db, prd, p["section"], body, clauses, tp_evidence)
             tps = [e["path"] for e in tp_evidence]
@@ -12378,6 +12438,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                             for t in _piece_given(f"{h2}\n{b2}", given)}
                         sub_tps = ([t for t in given if t not in named_elsewhere]
                                    or list(given))
+                elif piece_files(body):
+                    # GRPH-2772. The section's Files: line already named the paths.
+                    # A single ### Acceptance beside that line is split into a lead,
+                    # which keeps the line, and the acceptance, whose own text does
+                    # not repeat it. Searching that piece added files the line does
+                    # not name. It carries the section's list instead.
+                    sub_tps = list(tps)
+                    inherited = True
                 else:
                     with _phase("touchpoints"):
                         piece_ev = propose_touchpoints(
