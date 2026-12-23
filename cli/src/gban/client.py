@@ -194,7 +194,8 @@ def authenticated(url: str, *, act: str = "") -> Client:
     if not token:
         raise NoSession("the server returned no access token")
     # The new refresh token is NOT written back. The presented one stays valid (the server
-    # keys on `token_version` and the session, neither of which a refresh moves), so
+    # keys on `token_version` and the session, neither of which a refresh moves; a
+    # sid-bearing refresh token has no JWT exp, so the idle window is the session's), so
     # rewriting the file on every call would buy nothing and create a race between
     # concurrent invocations.
     return Client(url, token=token)

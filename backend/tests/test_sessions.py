@@ -11,6 +11,8 @@ The acceptance walk:
 """
 from datetime import timedelta, timezone
 
+from sqlalchemy import event
+
 from app.db import SessionLocal
 from app.models import ApiKey, Machine, Session as SessionRow, User, utcnow
 from app.security.apikey import generate_api_key
@@ -61,6 +63,24 @@ def _sessions(client, tok):
     r = client.get("/api/auth/sessions", headers=_auth(tok))
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def _login_minted_days_ago(client, monkeypatch, days, **extra):
+    """Mint the login pair as if `days` had already passed. The access token is then
+    expired too, so callers that need a live bearer mint a fresh one for the same sid."""
+    from app.security import jwt as jwt_mod
+
+    minted = utcnow() - timedelta(days=days)
+    real_now = jwt_mod._now
+    monkeypatch.setattr(jwt_mod, "_now", lambda: minted)
+    tok = _login(client, **extra)
+    monkeypatch.setattr(jwt_mod, "_now", real_now)
+    return tok
+
+
+def _bearer_for(sid, email=ALEX):
+    return {"access_token": create_access_token(_user_id(email), 0, sid),
+            "refresh_token": ""}
 
 
 # ---- one row per sign-in --------------------------------------------------------------------
@@ -231,19 +251,26 @@ def test_password_reset_confirm_revokes_every_session_and_opens_a_new_one(client
 
 # ---- the idle window is the refresh lifetime, key activity included ---------------------------
 
-def test_a_session_idle_past_the_refresh_lifetime_is_refused(client):
-    tok = _login(client)
-    _backdate_session(_sid(tok["refresh_token"]), days=15)
+def test_a_session_idle_past_the_refresh_lifetime_is_refused(client, monkeypatch):
+    tok = _login_minted_days_ago(client, monkeypatch, days=15)
+    sid = _sid(tok["refresh_token"])
+    _backdate_session(sid, days=15)
     r = client.post("/api/auth/refresh", json={"refresh_token": tok["refresh_token"]})
     assert r.status_code == 401
-    assert "expired" in r.text
+    # The JWT itself is still valid: the idle window, not `exp`, is what refused it.
+    assert r.json()["detail"] == "session expired"
     listed = _sessions(client, _login(client))
-    assert next(s for s in listed if s["id"] == _sid(tok["refresh_token"]))["state"] == "expired"
+    assert next(s for s in listed if s["id"] == sid)["state"] == "expired"
 
 
-def test_key_activity_keeps_a_session_alive_past_14_days_without_refresh(client):
-    """Acceptance 3: the drain uses its key every day; the person never types gban."""
-    tok = _login(client, machine_id="gbm_drain", label="drain-host")
+def test_key_activity_keeps_a_session_alive_past_14_days_without_refresh(client, monkeypatch):
+    """Acceptance 3: the drain uses its key every day; the person never types gban.
+
+    The refresh token is the one login minted 15 days ago — the CLI never writes the
+    rotated token back — so a JWT `exp` of login+14d would 401 before check_refresh.
+    """
+    tok = _login_minted_days_ago(client, monkeypatch, days=15,
+                                 machine_id="gbm_drain", label="drain-host")
     sid = _sid(tok["refresh_token"])
     with SessionLocal() as db:
         key, _raw = generate_api_key(db, _user_id(), "drain key")
@@ -257,18 +284,31 @@ def test_key_activity_keeps_a_session_alive_past_14_days_without_refresh(client)
         db.commit()
     # Read the list BEFORE refreshing: a refresh touches last_active_at itself, and the
     # claim under test is that the KEY's activity is what keeps the session alive.
-    listed = _sessions(client, tok)
+    listed = _sessions(client, _bearer_for(sid))
     row = next(s for s in listed if s["id"] == sid)
     assert row["state"] == "active"
     assert row["live_keys"] == 1
     # The listed last activity is the KEY's, not the stale refresh.
     assert row["last_activity_at"] > row["last_active_at"]
-    assert client.post("/api/auth/refresh",
-                       json={"refresh_token": tok["refresh_token"]}).status_code == 200
+    refreshed = client.post("/api/auth/refresh",
+                            json={"refresh_token": tok["refresh_token"]})
+    assert refreshed.status_code == 200, refreshed.text
+    assert _sid(refreshed.json()["refresh_token"]) == sid
 
 
-def test_a_revoked_or_expired_keys_activity_does_not_keep_the_session_alive(client):
+def test_a_sid_refresh_token_has_no_jwt_exp_and_a_legacy_one_does(client):
     tok = _login(client)
+    sid_payload = decode_token(tok["refresh_token"], expected_type="refresh")
+    assert "sid" in sid_payload
+    assert "exp" not in sid_payload
+    legacy = create_refresh_token(_user_id(), 0)
+    legacy_payload = decode_token(legacy, expected_type="refresh")
+    assert "sid" not in legacy_payload
+    assert "exp" in legacy_payload
+
+
+def test_a_revoked_or_expired_keys_activity_does_not_keep_the_session_alive(client, monkeypatch):
+    tok = _login_minted_days_ago(client, monkeypatch, days=15)
     sid = _sid(tok["refresh_token"])
     with SessionLocal() as db:
         key, _raw = generate_api_key(db, _user_id(), "drain key")
@@ -282,6 +322,32 @@ def test_a_revoked_or_expired_keys_activity_does_not_keep_the_session_alive(clie
     assert "expired" in r.text
     listed = _sessions(client, _login(client))
     assert next(s for s in listed if s["id"] == sid)["live_keys"] == 0
+
+
+def test_sessions_list_query_count_does_not_grow_with_rows(client):
+    """GET /auth/sessions used to run last_activity + live_keys per row."""
+    tok = _login(client)
+    engine = SessionLocal().get_bind()
+
+    def count_list():
+        n = {"sql": 0}
+
+        def hit(*_a, **_k):
+            n["sql"] += 1
+
+        event.listen(engine, "before_cursor_execute", hit)
+        try:
+            listed = _sessions(client, tok)
+        finally:
+            event.remove(engine, "before_cursor_execute", hit)
+        return n["sql"], len(listed)
+
+    small_n, small_rows = count_list()
+    for i in range(8):
+        _login(client, machine_id=f"gbm_n1_{i}", label=f"box-{i}")
+    big_n, big_rows = count_list()
+    assert big_rows == small_rows + 8
+    assert big_n == small_n, (small_n, big_n, small_rows, big_rows)
 
 
 def test_live_keys_counts_only_live_keys_of_that_session(client):

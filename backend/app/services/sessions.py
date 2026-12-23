@@ -4,6 +4,7 @@ One row per sign-in — `gban login` (password or `--pair`) and browser sign-ins
 refresh token carries the row's id (`sid`), stable across refreshes: the CLI keeps
 presenting its ORIGINAL refresh token (`gban/client.py` never writes the rotated one
 back), so a refresh that named a new session would orphan the stored token's sign-in.
+A sid-bearing refresh token carries no JWT `exp`; `check_refresh` is the idle gate.
 
 Three revocation levers, deliberately distinct:
 - `revoke` — one session (`gban logout`, Settings' Sign out on a row).
@@ -142,6 +143,26 @@ def live_keys(db: Session, session_id: str) -> int:
         select(func.count(ApiKey.id)).where(ApiKey.session_id == session_id, *_live_key_filter())) or 0
 
 
+def _live_key_stats(db: Session, session_ids: list[str]) -> tuple[dict[str, datetime], dict[str, int]]:
+    """Per-session max `last_used` and live-key count, in one grouped read.
+
+    `list_for` used to call `last_activity` and `live_keys` per row, so GET /auth/sessions
+    grew two queries per sign-in. Browser sign-ins add a row every time, so that N+1
+    showed up on the Settings list."""
+    if not session_ids:
+        return {}, {}
+    last_used: dict[str, datetime] = {}
+    counts: dict[str, int] = {}
+    for sid, key_last, n in db.execute(
+            select(ApiKey.session_id, func.max(ApiKey.last_used), func.count(ApiKey.id))
+            .where(ApiKey.session_id.in_(session_ids), *_live_key_filter())
+            .group_by(ApiKey.session_id)):
+        counts[sid] = n
+        if key_last is not None:
+            last_used[sid] = _aware(key_last)
+    return last_used, counts
+
+
 def list_for(db: Session, user, current_sid: str | None = None) -> list[dict]:
     """The person's sessions, newest sign-in first, with the machine's current label where
     one reported (the sign-in's own label otherwise), the last activity INCLUDING key use,
@@ -151,10 +172,14 @@ def list_for(db: Session, user, current_sid: str | None = None) -> list[dict]:
         .order_by(SessionRow.created_at.desc())).all()
     labels = {m.machine_id: m.label for m in
               db.scalars(select(Machine).where(Machine.user_id == user.id))}
+    key_last, key_counts = _live_key_stats(db, [row.id for row in rows])
     now = utcnow()
     out = []
     for row in rows:
-        activity = last_activity(db, row)
+        activity = _aware(row.last_active_at)
+        used = key_last.get(row.id)
+        if used is not None and used > activity:
+            activity = used
         out.append({
             "id": row.id,
             "kind": row.kind,
@@ -167,7 +192,7 @@ def list_for(db: Session, user, current_sid: str | None = None) -> list[dict]:
             "last_activity_at": activity.isoformat(),
             "revoked": row.revoked_at is not None,
             "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
-            "live_keys": live_keys(db, row.id),
+            "live_keys": key_counts.get(row.id, 0),
             "state": _state(row, activity, now),
             "current": row.id == current_sid,
         })

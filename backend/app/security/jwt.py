@@ -28,13 +28,18 @@ def create_refresh_token(user_id: str, token_version: int = 0, session_id: str |
         "type": "refresh",
         "tv": token_version,
         "iat": _now(),
-        "exp": _now() + timedelta(days=settings.refresh_token_days),
     }
     if session_id:
         # Stable across refreshes: the CLI keeps presenting its ORIGINAL refresh token
         # (client.py never writes the rotated one back), so every refresh must name the
         # same session or the stored token would orphan its own sign-in.
+        # No JWT `exp`: a 14-day clock from mint would 401 before `check_refresh` ran,
+        # and a drain that uses its key every day would die on day 15 even though the
+        # session idle window is counted from last activity (GRPH-P137 Sessions §4).
         payload["sid"] = session_id
+    else:
+        # Tokens minted before sessions still expire on the JWT clock alone.
+        payload["exp"] = _now() + timedelta(days=settings.refresh_token_days)
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
