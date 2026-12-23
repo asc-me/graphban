@@ -488,3 +488,46 @@ export function deleteErEdge(body: string, index: number): string {
   lines.splice(edge.line, 1);
   return lines.join("\n");
 }
+
+/** Whether the visual editor can read every line. A line the scanner rejects is a failed parse.
+
+Blanks, `%%` comments and opaque directives stay as written. So does the inside of an ER
+entity block: `addErNode` writes the closing brace, and attribute lines are not structure
+the editor rewrites. An unclosed block is a failed parse, as is any other line it cannot read.
+*/
+export function visualEditorParse(body: string): { ok: true } | { ok: false; reason: string } {
+  const kind = diagramKind(body);
+  if (kind.family === "other") {
+    return { ok: false, reason: `${kind.typeName} is not supported by the visual editor. Edit the text instead.` };
+  }
+  if (firstUnparsedLine(body, kind.family) !== null) {
+    return { ok: false, reason: `The visual editor could not parse this ${kind.typeName}. Edit the text instead.` };
+  }
+  return { ok: true };
+}
+
+function firstUnparsedLine(body: string, family: DiagramFamily): string | null {
+  let headerSeen = false;
+  let erOpen: string | null = null;
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!headerSeen && trimmed !== "" && !trimmed.startsWith("%%")) {
+      headerSeen = true;
+      continue;
+    }
+    if (trimmed === "" || trimmed.startsWith("%%")) continue;
+    if (family === "er" && erOpen !== null) {
+      if (trimmed === "}") erOpen = null;
+      continue;
+    }
+    const understood =
+      family === "flowchart"
+        ? OPAQUE.test(trimmed) || scanFlowLine(line) !== null
+        : family === "state"
+          ? STATE_ALIAS.test(line) || STATE_STEREO.test(line) || STATE_EDGE.test(line)
+          : ER_REL.test(line) || ER_BLOCK.test(line);
+    if (!understood) return line;
+    if (family === "er" && ER_BLOCK.test(line)) erOpen = line;
+  }
+  return erOpen;
+}
