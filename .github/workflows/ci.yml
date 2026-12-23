@@ -76,6 +76,12 @@ jobs:
           filters: |
             backend:
               - 'backend/**'
+              # GRPH-2768: the decompose corpus runs in this suite. These two are
+              # named even though backend/** already covers them, so a later
+              # narrowing of that glob still has to say it kept decompose and
+              # the frozen PRDs.
+              - 'backend/app/services/prds.py'
+              - 'backend/tests/fixtures/prds/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/stale-base.yml'
               # The release workflows call scripts/graphban_release.py, whose guards the
