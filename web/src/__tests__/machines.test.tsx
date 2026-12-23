@@ -1,15 +1,25 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ProjectProvider } from "@/features/ProjectContext";
 import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { api } from "@/lib/api";
 import type { Machine } from "@/lib/types";
 
 vi.mock("@/lib/api", () => ({
-  api: { machines: vi.fn(), removeMachine: vi.fn(), sessions: vi.fn(), revokeSession: vi.fn() },
+  api: {
+    machines: vi.fn(),
+    removeMachine: vi.fn(),
+    projects: vi.fn(async () => []),
+    fleetTierMap: vi.fn(),
+    sessions: vi.fn(),
+    revokeSession: vi.fn(),
+  },
   hasSession: () => true,
+  setActiveProjectId: vi.fn(),
 }));
 
 const base: Machine = {
@@ -23,7 +33,15 @@ function renderPanel(rows: Machine[]) {
   vi.mocked(api.removeMachine).mockResolvedValue(undefined as never);
   vi.mocked(api.sessions).mockResolvedValue([]);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}><MachinesPanel /></QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <ProjectProvider>
+          <MachinesPanel />
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
 afterEach(() => cleanup());
@@ -54,9 +72,34 @@ describe("Settings → Machines (GRPH-1442)", () => {
     expect(rows[1]).toHaveTextContent("✓ CLEAN");
   });
 
-  it("an empty list says never reported", async () => {
+  it("an empty page names gban setup and gban doctor (GRPH-2766)", async () => {
     renderPanel([]);
-    expect(await screen.findByTestId("machines-empty")).toHaveTextContent("NEVER REPORTED");
+    const empty = await screen.findByTestId("machines-empty");
+    expect(empty).toHaveTextContent("NEVER REPORTED");
+    expect(empty).toHaveTextContent("gban setup");
+    expect(empty).toHaveTextContent("gban doctor");
+    expect(screen.queryByTestId("machine-row")).toBeNull();
+  });
+
+  it("only never-reported rows read as the empty page, not a blank list (GRPH-2766)", async () => {
+    renderPanel([{ ...base, id: "mch_never", label: "ghost", last_reported_at: "" }]);
+    const empty = await screen.findByTestId("machines-empty");
+    expect(empty).toHaveTextContent("gban setup");
+    expect(empty).toHaveTextContent("gban doctor");
+    expect(screen.queryByText("ghost")).toBeNull();
+    expect(screen.queryByTestId("machine-row")).toBeNull();
+  });
+
+  it("a machine that has never reported is not listed (GRPH-2766)", async () => {
+    renderPanel([
+      base,
+      { ...base, id: "mch_never", label: "ghost", last_reported_at: "" },
+    ]);
+    const rows = await screen.findAllByTestId("machine-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("laptop");
+    expect(screen.queryByText("ghost")).toBeNull();
+    expect(screen.queryByTestId("machines-empty")).toBeNull();
   });
 
   it("two machines with the same label are two rows, and Remove calls the API", async () => {

@@ -243,6 +243,49 @@ def test_a_missing_result_is_unread_not_a_clean_pass(tmp_path):
     assert findings[0].rule != "stale_exception"
 
 
+_CORPUS_GROWTH = re.compile(
+    r"a decompose bug adds the PRD body to `backend/tests/fixtures/prds/` "
+    r"and a rule if none catches it",
+    re.IGNORECASE,
+)
+
+
+def _tracked(pathspec: str) -> list[str]:
+    out = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "--", pathspec],
+        capture_output=True, text=True, check=True,
+    )
+    return [line for line in out.stdout.splitlines() if line]
+
+
+def test_a_decompose_bug_grows_the_corpus_in_every_shipped_copy():
+    """GRPH-2770. Every tracked graphban-prd skill says a decompose bug adds the
+    PRD body and a rule if none catches it, and so does every doc that describes
+    these tests.
+
+    An empty doc list is not a pass. If nothing under ``docs/`` names the corpus,
+    the sentence has nowhere to be read.
+    """
+    skills = [rel for rel in _tracked(".") if rel.endswith("graphban-prd/SKILL.md")]
+    assert skills, "no graphban-prd skill is tracked"
+    missing = [
+        rel for rel in skills
+        if _CORPUS_GROWTH.search((REPO / rel).read_text(encoding="utf-8")) is None
+    ]
+    described: list[str] = []
+    for rel in _tracked("docs"):
+        if not rel.endswith(".md"):
+            continue
+        text = (REPO / rel).read_text(encoding="utf-8")
+        if "backend/tests/fixtures/prds/" not in text and "test_decompose_corpus" not in text:
+            continue
+        described.append(rel)
+        if _CORPUS_GROWTH.search(text) is None:
+            missing.append(rel)
+    assert described, "no document under docs/ describes the decompose corpus tests"
+    assert not missing, "missing the corpus-growth sentence: " + ", ".join(missing)
+
+
 def test_no_new_one_prd_decompose_file():
     """A decompose bug adds a corpus file. It does not add another one-PRD test."""
     names = sorted(
