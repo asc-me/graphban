@@ -395,7 +395,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="attempt ids the watcher's notice named; one call clears every id given")
     svc_remove = svc_do.add_parser(
         "uninstall",
-        help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
+        help="revoke the key minted for it (never a borrowed one, nor your own), then stop "
+             "it and remove the unit AND the key file it wrote; exits 1, keeping the file, "
+             "when that key could not be revoked")
     svc_remove.add_argument("--name", default=service_mod.DEFAULT_NAME)
 
     drn = sub.add_parser(
@@ -2061,15 +2063,20 @@ def _service(args) -> int:
         if found.kind:
             drain_mod.release_record(args.name, found.kind)
         try:
-            removed = service_mod.uninstall(args.name)
+            # GRPH-2697: the key minted for this service is revoked before its file goes.
+            done = service_mod.uninstall_revoking(args.name)
         except service_mod.Refused as exc:
             print(f"gbfleet service: {exc}", file=sys.stderr)
             return 2
-        for path in removed:
+        for line in done.lines:
+            print(line)
+        for path in done.removed:
             print(f"removed {path}")
-        if not removed:
+        if not done.removed:
             print(f"nothing to remove for {args.name!r}")
-        return 0
+        for problem in done.problems:
+            print(f"gbfleet service: {problem}", file=sys.stderr)
+        return 0 if done.ok else 1
 
     rest = [a for a in (args.rest or []) if a != "--"]
     if getattr(args, "drain", "") and rest and "--drain" not in rest \
