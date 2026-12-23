@@ -252,7 +252,7 @@ export function PrdEditorView() {
         />
         <div className="min-h-0 overflow-y-auto p-5">
           {rightTab === "preview" ? (
-            <Markdown source={body} />
+            <Markdown source={body} onChange={closed ? undefined : setBody} />
           ) : rightTab === "requests" ? (
             <div className="space-y-3">
               <div className="flex justify-end">
@@ -367,7 +367,7 @@ function NewPrdReader({ projectId }: { projectId: string }) {
           className="min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none"
         />
         <div className="min-h-0 overflow-y-auto p-5">
-          <Markdown source={body} />
+          <Markdown source={body} onChange={setBody} />
         </div>
       </div>
       </DiagramTextSlot>
