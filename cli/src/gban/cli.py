@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -405,6 +405,23 @@ def _parser() -> argparse.ArgumentParser:
                               help="the default branch (default: origin's HEAD, else main)")
     rules_import.add_argument("--repo", default=None,
                               help="repository to read (default: the current directory)")
+
+    prd_cmd = sub.add_parser(
+        "prd", help="copy an approved PRD baseline into the decompose corpus")
+    prd_do = prd_cmd.add_subparsers(dest="act", required=True)
+    prd_export = prd_do.add_parser(
+        "export", help="write one approved baseline into the corpus",
+        description=("Reads GET /api/prds/{id}/baseline and writes the whole body to "
+                     "backend/tests/fixtures/prds/<id>.md with a version header. The "
+                     "file is a frozen copy: a later revision of the PRD does not "
+                     "change it. --corpus is required so a bare export cannot write "
+                     "somewhere else."))
+    prd_export.add_argument("prd_id", help="GRPH-Pnnn")
+    prd_export.add_argument(
+        "--corpus", action="store_true", required=True,
+        help="write backend/tests/fixtures/prds/<id>.md")
+    prd_export.add_argument("--repo", default=None,
+                            help="repository to write into (default: the current checkout)")
     return parser
 
 
@@ -2293,6 +2310,28 @@ def cmd_keys(args) -> int:
     return 0
 
 
+def cmd_prd(args) -> int:
+    """`prd export <id> --corpus` (GRPH-2768). One GET, then one file."""
+    if args.act != "export" or not args.corpus:
+        print(f"{PROG}: usage: {PROG} prd export GRPH-Pnnn --corpus", file=sys.stderr)
+        return EXIT_REFUSED
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    repo = playbooks.checkout(start)
+    if repo is None:
+        print(f"{PROG}: {start} is not a git checkout, so there is nowhere to write "
+              f"the corpus.", file=sys.stderr)
+        return EXIT_REFUSED
+    url = _server(args)
+    client = authenticated(url, act="prd export")
+    try:
+        path = prd_mod.export_corpus(client, repo, args.prd_id)
+    except prd_mod.ExportError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"{PROG}: wrote {path.relative_to(repo)} from the approved baseline")
+    return 0
+
+
 def cmd_rules(args) -> int:
     repo = Path(args.repo) if args.repo else Path.cwd()
     if args.ci_template:
@@ -2485,7 +2524,8 @@ def cmd_update(args) -> int:
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
-            "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
+            "clean": cmd_clean, "rules": cmd_rules, "prd": cmd_prd, "harness": cmd_harness,
+            "server": cmd_server}
 
 
 def _poll(args) -> None:
