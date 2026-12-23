@@ -96,6 +96,25 @@ def plan_for(db: Session, entity_type: str, entity_id: str, args: dict | None) -
     return plan(text, args)
 
 
+def approved_refusal(db: Session, entity_type: str, entity_id: str) -> str | None:
+    """Why a diagram on this entity must not change. None means it is not an approved PRD.
+
+    The approved body is the frozen baseline. A chat proposal that a person then approves
+    still must not write the diagram, and the reply names `request_rebaseline` — the
+    action that re-opens the grill — rather than editing a draft copy of the baseline.
+    """
+    if entity_type != "prd":
+        return None
+    prd = db.get(Prd, entity_id)
+    if prd is None or prd.status != "approved":
+        return None
+    return (
+        f"{prd.key} is approved: this diagram is part of its frozen baseline, so the change "
+        f"was refused and the body is unchanged. The PRD needs a rebaseline — call "
+        f"request_rebaseline (reason_type learning|scope-change|correction)."
+    )
+
+
 def refusal(db: Session, entity_type: str, entity_id: str, args: dict | None) -> str | None:
     """Why this call must not be staged. None means it is a real proposal."""
     planned = plan_for(db, entity_type, entity_id, args)

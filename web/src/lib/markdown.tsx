@@ -28,6 +28,7 @@ import {
   type EditorNode,
 } from "@/lib/diagram-edit";
 
+import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, tagFromPath } from "@/lib/routes";
 
@@ -1200,11 +1201,14 @@ export function Markdown({
   source,
   citationVerdicts,
   onChange,
+  diagramLocked,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   onChange?: (next: string) => void;
+  /** An approved PRD: the visual editor names the rebaseline action and does not write. */
+  diagramLocked?: { prdId: string };
 }) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
@@ -1223,33 +1227,42 @@ export function Markdown({
       while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
       i++; // closing fence
       const body = buf.join("\n");
+      // A locked diagram still offers the editor so the refusal is visible on the
+      // control the person used. The write is dropped; the body stays the baseline.
       const writeBody = onChange
-        ? (next: string) => onChange(replaceDiagramFence(source, thisFence, next))
+        ? (next: string) => {
+            if (diagramLocked) return;
+            onChange(replaceDiagramFence(source, thisFence, next));
+          }
         : undefined;
-      if (lang === "mermaid") {
+      const refusal = diagramLocked && writeBody
+        ? <DiagramBaselineRefusal prdId={diagramLocked.prdId} />
+        : null;
+      const place = (node: React.ReactNode) => {
         blocks.push(
-          writeBody ? (
-            <MermaidBlock key={key++} body={body} onBody={writeBody} citationVerdicts={citationVerdicts} />
-          ) : (
-            <MermaidDiagram key={key++} source={body} citationVerdicts={citationVerdicts} />
-          ),
+          refusal
+            ? <div key={key++}>{refusal}{node}</div>
+            : <React.Fragment key={key++}>{node}</React.Fragment>,
         );
+      };
+      if (lang === "mermaid") {
+        place(writeBody ? (
+          <MermaidBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} />
+        ) : (
+          <MermaidDiagram source={body} citationVerdicts={citationVerdicts} />
+        ));
         continue;
       }
       if (lang === "sketch") {
         if (writeBody) {
-          blocks.push(
-            <SketchBlock key={key++} body={body} onBody={writeBody} citationVerdicts={citationVerdicts} />,
-          );
+          place(<SketchBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} />);
         } else {
           const parsed = parseSketch(body);
-          blocks.push(
-            parsed.ok ? (
-              <SketchDrawing key={key++} scene={parsed.scene} citationVerdicts={citationVerdicts} />
-            ) : (
-              <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
-            ),
-          );
+          place(parsed.ok ? (
+            <SketchDrawing scene={parsed.scene} citationVerdicts={citationVerdicts} />
+          ) : (
+            <SketchUnrendered source={body} reason={parsed.reason} />
+          ));
         }
         continue;
       }

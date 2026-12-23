@@ -92,6 +92,12 @@ def _create_item(ctx: ToolContext, inp: dict) -> str:
 def _edit_diagram(ctx: ToolContext, inp: dict) -> str:
     """Write the planned body. A refusal raises so dispatch marks the result an error
     and apply leaves the proposal pending instead of recording a change that did not happen."""
+    # An approved PRD's diagram is the frozen baseline. Checked here, on the apply path,
+    # so approving the card cannot write a copy even if update_prd would also refuse a
+    # body edit that stays approved.
+    frozen = diagram_edit.approved_refusal(ctx.db, ctx.entity_type, ctx.entity_id)
+    if frozen:
+        raise ValueError(frozen)
     planned = diagram_edit.plan_for(ctx.db, ctx.entity_type, ctx.entity_id, inp)
     if isinstance(planned, str):
         raise ValueError(planned)
