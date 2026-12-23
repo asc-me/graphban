@@ -257,6 +257,30 @@ export interface ConnectedRepos {
   repos: ConnectedRepo[];
 }
 
+/**
+ * One harness on a machine report (GRPH-2760, GRPH-2761).
+ *
+ * `state` is the AI-provider lens (`not_offered`, `not_this_host`). The machines page
+ * reads `installed`, `test_state` and `freshness` instead: a harness fleet can start is
+ * not the same fact as one this box may use for its own chat.
+ */
+export interface MachineHarness {
+  name: string;
+  label?: string;
+  display_name?: string;
+  vendor?: string;
+  version?: string;
+  installed?: boolean;
+  install?: string;
+  sign_in?: string;
+  state?: string;
+  detail?: string;
+  test_state?: string;
+  freshness?: string;
+  tested_at?: string | null;
+  same_host?: boolean;
+}
+
 /** GET /api/machines — a dev machine that reported from `gban setup` / `gban doctor`. */
 export interface Machine {
   id: string;
@@ -266,6 +290,13 @@ export interface Machine {
   gban_version: string;
   gbfleet_version: string;
   harnesses: string[];
+  /**
+   * Every roster row the report carried, installed or not. Absent means this payload
+   * never included the list — not the same as a report that listed nothing.
+   */
+  harness_states?: MachineHarness[];
+  /** Which roster the report used (GRPH-2760). Absent when the report never said. */
+  roster?: { source: string; version: string; note: string };
   state: MachineReportState;
   fail_count: number;
   projects: Record<string, MachineProjectReport>;
