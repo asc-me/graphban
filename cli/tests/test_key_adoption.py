@@ -6,6 +6,7 @@ call keeps the old key, records why on the box, and a later run tries again.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -21,7 +22,9 @@ URL = "http://gb.invalid"
 @pytest.fixture()
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
-    monkeypatch.setenv("HOME", str(tmp_path))  # no installed drains under a real home
+    # No installed drains under a real home. `Path.home()` reads USERPROFILE on Windows, not
+    # HOME, so the home itself is pinned rather than one platform's variable for it.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for var in (config.URL_ENV, config.PROJECT_ENV, config.API_KEY_ENV):
         monkeypatch.delenv(var, raising=False)
     config.save_settings(url=URL)
