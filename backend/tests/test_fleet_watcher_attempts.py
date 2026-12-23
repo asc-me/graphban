@@ -70,10 +70,20 @@ def test_returns_own_finished_children_in_the_window_only(client, auth, db):
     assert rows[unreported.id]["tokens_in"] is None and rows[unreported.id]["tokens_out"] is None
 
 
+def _second_session(client):
+    """A second sign-in of the same person. Setup uniqueness is per session+project,
+    so two live setup keys on one project need two sessions (two machines)."""
+    r = client.post("/api/auth/login", json={
+        "email": "alex@ascme-labs.com", "password": "graphban",
+        "machine_id": "gbm_watch_other", "label": "other-box"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
 def test_another_keys_children_are_not_returned(client, auth, db):
     proj, hand, _planner = _project(client, auth)
     setup, _kid = _setup_key(client, auth, proj)
-    other, _oid = _setup_key(client, auth, proj)
+    other, _oid = _setup_key(client, _second_session(client), proj)
     mine = _ok(client, setup, "register_agent", {"label": "a", "branch": "gb/a"})
     _w, item = _item(client, hand, title="y")
     now = datetime.now(timezone.utc)
