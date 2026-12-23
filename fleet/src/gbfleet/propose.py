@@ -933,8 +933,13 @@ def _moved_past_merged(repo: Path, branch: str, prior: dict, head: str) -> bool:
     with nothing for CI to run on.
     """
     merged = _oid(str(prior.get("head") or ""))
+    # No recorded head: this is the pre-GRPH-2776 answer (the merged PR stands).
+    # Do not ask git first — a lookup with nothing to compare against is not
+    # "the tip moved", and callers that stub `gh` do not answer `git`.
+    if not merged:
+        return False
     tip = _oid(head) or _oid(_commit_of(repo, branch))
-    if not merged or not tip:
+    if not tip:
         return False
     return not same_commit(merged, tip)
 

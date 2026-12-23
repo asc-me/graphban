@@ -27,6 +27,10 @@ from gbfleet import until as until_mod
 from tests.test_review_skipped_ci_wait import CI_WAIT, _go, _row
 
 HOST = "81b7ab9d21fb6412"
+# Captured before a test replaces `subprocess.run` with a `gh` stub. The stub
+# patches the module, so a git call that goes back through `subprocess.run`
+# recurses.
+_REAL_RUN = subprocess.run
 
 
 class _Planner:
@@ -40,7 +44,7 @@ class _Planner:
 
 
 def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
+    return _REAL_RUN(
         ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
     ).stdout.strip()
 
@@ -79,7 +83,7 @@ class _Gh:
 
     def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         if argv and argv[0] == "git":
-            return subprocess.run(
+            return _REAL_RUN(
                 argv, cwd=cwd, capture_output=capture_output, text=text, timeout=timeout, **kw)
         self.calls.append(list(argv))
         verb = " ".join(argv[1:3])
