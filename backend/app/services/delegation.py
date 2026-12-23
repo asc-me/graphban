@@ -36,13 +36,15 @@ say "signed off" about the attempt that bounced.
 from __future__ import annotations
 
 import contextvars
+import copy
 import fnmatch
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.errors import Refused
@@ -1009,8 +1011,93 @@ def _empty_cell() -> dict:
             "tokens_in": 0, "tokens_out": 0, "tokens_reported": 0, "signed_off_reported": 0}
 
 
+#: GRPH-2792. A warm `measured` / `probe_suggestions` re-reads this watermark and
+#: returns the memo. Rollups, priors and harness constants are not in the watermark;
+#: they are picked up when the memo is older than this. Each API worker has its own
+#: dict — nothing here is shared across processes, and a stale worker is still correct
+#: once an attempt finishes or the ceiling passes.
+MEASURED_CACHE_CEILING_S = 60.0
+
+_measured_cache: dict[tuple, tuple[tuple, float, list]] = {}
+_measured_cache_lock = threading.Lock()
+
+
+def _cache_clock() -> float:
+    return time.monotonic()
+
+
+def forget_measured_cache() -> None:
+    """Drop the process-local memos. Tests restore one database template per test, so
+    two tests can share a watermark; the suite calls this between them."""
+    with _measured_cache_lock:
+        _measured_cache.clear()
+
+
+def _attempt_watermark(db: Session, project_id: str | None) -> tuple:
+    """One statement: max id, max finish time, and count for finished delegations and
+    for derived attempt-telemetry rows.
+
+    `max(id)` alone does not move on every insert — both id columns are random strings,
+    so a new row often sorts below the current max. The count does. `finished_at` lives
+    on the delegation; telemetry's finish mark is `derived_at` (indexed with the project).
+    """
+    from app.models import AttemptTelemetry
+
+    d_pred = [Delegation.outcome.is_not(None)]
+    t_pred = [AttemptTelemetry.derived_at.is_not(None)]
+    if project_id:
+        d_pred.append(Delegation.project_id == project_id)
+        t_pred.append(AttemptTelemetry.project_id == project_id)
+
+    def sub(*cols, model, pred):
+        return select(*cols).select_from(model).where(*pred).scalar_subquery()
+
+    row = db.execute(select(
+        sub(func.max(Delegation.id), model=Delegation, pred=d_pred),
+        sub(func.max(Delegation.finished_at), model=Delegation, pred=d_pred),
+        sub(func.count(Delegation.id), model=Delegation, pred=d_pred),
+        sub(func.max(AttemptTelemetry.id), model=AttemptTelemetry, pred=t_pred),
+        sub(func.max(AttemptTelemetry.derived_at), model=AttemptTelemetry, pred=t_pred),
+        sub(func.count(AttemptTelemetry.id), model=AttemptTelemetry, pred=t_pred),
+    )).one()
+    return tuple(str(v) for v in row)
+
+
+def _memoised(key: tuple, db: Session, project_id: str | None, compute) -> list:
+    """Return the memo for `key` while its watermark holds and it is inside the ceiling.
+
+    The watermark is read on every call, including a hit. The aggregate that builds the
+    matrix runs only on a miss.
+    """
+    mark = _attempt_watermark(db, project_id)
+    now = _cache_clock()
+    with _measured_cache_lock:
+        hit = _measured_cache.get(key)
+    if hit is not None and hit[0] == mark and (now - hit[1]) < MEASURED_CACHE_CEILING_S:
+        return copy.deepcopy(hit[2])
+    value = compute()
+    stored = copy.deepcopy(value)
+    with _measured_cache_lock:
+        _measured_cache[key] = (mark, now, stored)
+    return value
+
+
 def measured(db: Session, project_id: str | None, *, window_days: int | None = None) -> list[dict]:
     """What finished attempts say, keyed on vendor × model × binary_version × capability.
+
+    GRPH-2792: memoised in this process per (project_id, window) while the attempt
+    watermark is unchanged, for at most MEASURED_CACHE_CEILING_S. A hit re-reads the
+    watermark and does not rebuild the matrix. Each API worker keeps its own memo.
+    """
+    days = WINDOW_DAYS if window_days is None else window_days
+    return _memoised(
+        ("measured", project_id, days), db, project_id,
+        lambda: _measured_uncached(db, project_id, window_days=window_days))
+
+
+def _measured_uncached(db: Session, project_id: str | None, *,
+                       window_days: int | None = None) -> list[dict]:
+    """The matrix rebuild. `measured` holds the result; callers use that.
 
     PRD-41 D3/D5: lane and tier left the key; binary_version stayed (criterion 25). Each
     cell names which layer produced it (`project | org | platform | prior`) so a score
@@ -1254,7 +1341,18 @@ def measured_for_lane(db: Session, item: Item, caps: list[str]) -> list[dict]:
 def probe_suggestions(db: Session, project_id: str | None) -> list[dict]:
     """A declared vendor/model/binary_version that is new, or newly versioned, is a probe
     suggestion. A supervisor-side release that leaves those three unchanged is not
-    (criterion 25). Nothing here starts a probe — S3 does that."""
+    (criterion 25). Nothing here starts a probe — S3 does that.
+
+    GRPH-2792: memoised like `measured`, per project, on the same attempt watermark and
+    ceiling. This read has no window; the key is the project.
+    """
+    return _memoised(
+        ("probe", project_id), db, project_id,
+        lambda: _probe_suggestions_uncached(db, project_id))
+
+
+def _probe_suggestions_uncached(db: Session, project_id: str | None) -> list[dict]:
+    """The probe-suggestion rebuild. `probe_suggestions` holds the result."""
     from app.models import AttemptTelemetry
 
     stmt = select(AttemptTelemetry).where(AttemptTelemetry.derived_at.is_not(None))

@@ -1399,6 +1399,11 @@ def _measured_block(db: Session, project_id: str | None, routing_project) -> dic
     """`measured`, `routing_guidance` and `probe_suggestions` for `fleet_status` (GRPH-2301).
 
     The expensive half of the roster, split out so `view=roster` can skip it whole.
+
+    GRPH-2792: both reads are memoised in this process (`delegation.measured`,
+    `delegation.probe_suggestions`). A repeat call inside the ceiling re-reads the
+    attempt watermark and does not rebuild the matrix. The guidance text is graded
+    from that memo, so it stays with the cells it was graded from.
     """
     from app.services import delegation as delegation_svc
 
