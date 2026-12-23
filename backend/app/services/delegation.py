@@ -74,7 +74,8 @@ FAILURE_WORK = "work"
 FAILURE_DELIVERY = "delivery"
 FAILURE_CLASSES = (FAILURE_WORK, FAILURE_DELIVERY)
 S_ATTEMPT_CAP = 2
-S_CAP_TOKEN = "s_attempt_cap"
+#: Refusal detail key that `gbfleet until` matches as `s_attempt_cap=`.
+S_CAP_FIELD = "s_attempt_cap"
 #: GRPH-2778. The drain handed the child a base from before the dependency merged, and
 #: the child blocked asking for a re-cut. That is the drain's stale slot, not a failed
 #: attempt: it is recorded, and it does not escalate the next tier.
@@ -1512,7 +1513,7 @@ def _refuse_s_attempt_cap(db: Session, item: Item) -> None:
         f"{item.key} has reached the S attempt cap of {S_ATTEMPT_CAP}: {named}",
         hint=(f"answer {wait.key} before delegating again; "
               "the item is blocked on that wait"),
-        detail={S_CAP_TOKEN: S_ATTEMPT_CAP, "wait": wait.key,
+        detail={S_CAP_FIELD: S_ATTEMPT_CAP, "wait": wait.key,
                 "attempts": named},
     )
 
