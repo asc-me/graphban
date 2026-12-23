@@ -2595,6 +2595,19 @@ def _delegate_next(
                         if pin_line not in lines:
                             lines.append(pin_line)
                     continue
+                if "s_attempt_cap=" in str(exc):
+                    # GRPH-2786. The server parked the item on a wait:decision after two
+                    # unsigned S attempts. A wait, not a spawn failure, and not retried
+                    # this cycle: the item is blocked, and `delegate_refused` would turn
+                    # an idle-with-waits exit into `stalled`.
+                    observe.emit("delegate_s_cap", item=candidate, detail=str(exc))
+                    if bound_out is not None:
+                        cap_line = f"{candidate}: S attempt cap"
+                        lines = bound_out.setdefault("pin_waits", [])
+                        if cap_line not in lines:
+                            lines.append(cap_line)
+                    delegated.add(candidate)
+                    continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
                 if refused_text is not None:
                     # GRPH-2430. What was refused, so a later pass can tell an edit.

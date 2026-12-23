@@ -147,8 +147,9 @@ it, and two boxes on the same release can route differently by design. `gbfleet 
 ## The S cells (GRPH-P118, GRPH-2340)
 
 Tier `s` sits above `frontier`: work reaches it by
-escalation after a frontier attempt bounced, blocked or lost its lease, or because the planner
-marked the item S-class. A row may carry an `effort`, checked against the adapter at load the
+escalation after a frontier attempt failed on the work (a reviewer bounce or a block),
+or because the planner marked the item S-class. A lost lease or a gbfleet delivery
+bounce keeps the tier that was asked; S retries are capped at 2 (GRPH-2786). A row may carry an `effort`, checked against the adapter at load the
 same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S rows:
 
 | harness | model | effort | status | order |

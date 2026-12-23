@@ -1439,7 +1439,8 @@ def _bounce_review(planner, item: str, head: str, reason: str, agent_id: str,
     if planner is None or not item:
         return False
     # Absent kind is stored as NULL and left out of the review gate rows (GRPH-2369).
-    args: dict = {"id": item, "reason": reason, "kind": "defect"}
+    args: dict = {"id": item, "reason": reason, "kind": "defect",
+                  "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
     try:
@@ -2087,7 +2088,8 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
     if str(reason or "").startswith(CI_RED_BOUNCE):
         return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch)
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}"}
+    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}",
+                  "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
     try:
