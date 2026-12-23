@@ -116,6 +116,39 @@ file that put the unweighted count at 26. Three serial Postgres passes beside
 263 passed each pass: 1.937/1.692/1.709s. The references ran at 1.0596x,
 1.0468x and 1.0392x, so each pass divided by that pass's ratio is
 1.828/1.617/1.645, median 1.64.
+
+On 2026-12-22 the 23 files that still had no entry were put on that same
+scale, not appended raw (GRPH-2752). One serial Postgres session held those
+23 plus the same 34 reference files (committed sum 63.27).
+`tests/test_get_prd.py` was collected first, so session setup landed on a
+reference. Three passes, 465 passed each: the references ran at 1.0101x,
+1.0695x and 1.1025x. Each new file's setup+call was divided by that pass's
+ratio, and the committed figure is the median of the three. Two pairs round
+to the same hundredth; the scaled triples are not one typed default.
+
+- `tests/test_bench_snapshot.py`: 2.632/2.711/2.730s, scaled 2.606/2.535/2.476, median 2.54.
+- `tests/test_bench_snapshot_publish.py`: 1.479/1.391/1.386s, scaled 1.464/1.301/1.257, median 1.30.
+- `tests/test_bench_snapshot_schema.py`: 1.785/1.728/1.810s, scaled 1.768/1.616/1.642, median 1.64.
+- `tests/test_bench_snapshot_terms.py`: 1.919/2.029/2.151s, scaled 1.900/1.897/1.951, median 1.90.
+- `tests/test_bench_snapshot_validity.py`: 0.666/0.793/0.776s, scaled 0.659/0.741/0.703, median 0.70.
+- `tests/test_box_channel.py`: 1.135/1.345/1.387s, scaled 1.124/1.257/1.258, median 1.26.
+- `tests/test_cycle_item_reads.py`: 1.774/1.683/1.744s, scaled 1.757/1.574/1.582, median 1.58.
+- `tests/test_decompose_new_names.py`: 1.013/0.885/1.176s, scaled 1.003/0.828/1.067, median 1.00.
+- `tests/test_delegation_brief_found_bug.py`: 0.633/0.510/0.627s, scaled 0.627/0.477/0.569, median 0.57.
+- `tests/test_drain_rate_limit_notice.py`: 0.889/1.129/1.353s, scaled 0.880/1.055/1.227, median 1.06.
+- `tests/test_drains_capability.py`: 1.379/1.455/1.779s, scaled 1.365/1.360/1.613, median 1.36.
+- `tests/test_drains_hosts.py`: 1.187/1.856/1.715s, scaled 1.175/1.735/1.555, median 1.56.
+- `tests/test_github_app.py`: 10.923/11.212/12.216s, scaled 10.814/10.483/11.081, median 10.81.
+- `tests/test_github_rate_limits.py`: 2.749/2.665/2.856s, scaled 2.722/2.492/2.590, median 2.59.
+- `tests/test_grill_cost_dimension.py`: 2.415/3.340/2.791s, scaled 2.391/3.123/2.531, median 2.53.
+- `tests/test_item_backport.py`: 1.245/1.372/1.370s, scaled 1.233/1.283/1.242, median 1.24.
+- `tests/test_item_repo.py`: 1.014/1.059/1.115s, scaled 1.004/0.990/1.011, median 1.00.
+- `tests/test_prd_link_triage.py`: 1.733/1.777/1.813s, scaled 1.716/1.662/1.644, median 1.66.
+- `tests/test_project_link_refusal_hint.py`: 3.396/4.080/3.813s, scaled 3.362/3.815/3.459, median 3.46.
+- `tests/test_project_repos.py`: 1.350/1.501/1.754s, scaled 1.337/1.404/1.591, median 1.40.
+- `tests/test_reservation_waits.py`: 1.032/1.456/1.439s, scaled 1.022/1.361/1.305, median 1.30.
+- `tests/test_review_head_commit.py`: 2.075/2.494/2.433s, scaled 2.055/2.332/2.207, median 2.21.
+- `tests/test_spec_ids.py`: 6.845/6.865/6.888s, scaled 6.777/6.419/6.248, median 6.42.
 """
 from __future__ import annotations
 
