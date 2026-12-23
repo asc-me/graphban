@@ -84,9 +84,10 @@ def _probe_login(repo: Path | str) -> str | None:
     """Ask `gh` which login this host acts as. None when it cannot be asked. The suite
     pins this so no test reaches the real GitHub for an identity."""
     try:
+        from . import github_token
         done = subprocess.run(
             ["gh", "api", "user", "--jq", ".login"], cwd=str(repo),
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=15, env=github_token.env())
     except (OSError, subprocess.SubprocessError):
         return None
     login = (done.stdout or "").strip()
@@ -99,9 +100,10 @@ def _probe_rate_reset(limit: str) -> float | None:
     pins this so no test reaches the real GitHub for a reset."""
     resource = "graphql" if limit == "graphql" else "core"
     try:
+        from . import github_token
         done = subprocess.run(
             ["gh", "api", "rate_limit", "--jq", f".resources.{resource}.reset"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=15, env=github_token.env())
     except (OSError, subprocess.SubprocessError):
         return None
     token = (done.stdout or "").strip()
@@ -137,7 +139,19 @@ class GithubRate:
     # -- identity ---------------------------------------------------------------------------
     def resolve_identity(self, repo: Path | str | None = None) -> str:
         """The GitHub login this host's `gh` acts as, read once and cached. Best effort:
-        a host that cannot be asked is the person's token, named `person` — not an error."""
+        a host that cannot be asked is the person's token, named `person` — not an error.
+        An App token in use is this host's identity (GRPH-2632): the budget belongs to
+        the installation, not to the person's login the host would otherwise probe."""
+        from . import github_token
+        app_identity = github_token.identity()
+        if app_identity:
+            if self.identity != app_identity:
+                self.identity = app_identity
+                self.save()
+            return self.identity
+        # A cached App identity is not this run's person login.
+        if self.identity.endswith("[bot]") or self.identity.startswith("app:"):
+            self.identity = ""
         if self.identity:
             return self.identity
         if self.holds:
@@ -184,8 +198,9 @@ class GithubRate:
             remaining = int(match.group(1))
         line = next((ln.strip() for ln in text.splitlines()
                      if "rate limit" in ln.lower()), "GitHub rate limit")[:200]
-        event = RateEvent(identity=identity, kind="person", limit=limit, reset_at=reset_at,
-                          remaining=remaining, seen_at=now, said=line)
+        from . import github_token
+        event = RateEvent(identity=identity, kind=github_token.kind(), limit=limit,
+                          reset_at=reset_at, remaining=remaining, seen_at=now, said=line)
         self.holds[(identity, limit)] = event
         self.save()
         observe.emit("wait", item="", kind="github_rate_limited",

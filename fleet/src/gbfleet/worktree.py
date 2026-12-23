@@ -288,14 +288,21 @@ def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, st
     """The environment for a git call that may talk to `cwd`'s remote.
 
     `base` (default: this process's environment) with the shared ssh connection added
-    when `shared_ssh_command` gives one. None when there is nothing to add and no `base`,
-    so `subprocess` inherits the environment as it always has.
+    when `shared_ssh_command` gives one, and the App token's `url.insteadOf` push rewrite
+    when one is in use (GRPH-2632): a drain host pushes as the App over https, with no
+    personal SSH key or PAT. None when there is nothing to add and no `base`, so
+    `subprocess` inherits the environment as it always has.
     """
+    from . import github_token
+
     command = shared_ssh_command(cwd)
-    if command is None:
+    source = os.environ if base is None else base
+    env = github_token.overlay_env(source, cwd)
+    if command is not None:
+        env = dict(env)
+        env["GIT_SSH_COMMAND"] = command
+    if env is source:
         return base
-    env = dict(os.environ if base is None else base)
-    env["GIT_SSH_COMMAND"] = command
     return env
 
 
@@ -3384,7 +3391,7 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
     """
-    from . import github_rate, observe
+    from . import github_rate, github_token, observe
 
     observe.touch_loop()
     # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
@@ -3394,7 +3401,7 @@ def gh_logged_in(repo: Path | str) -> bool | None:
         return None
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
-                              text=True, timeout=30)
+                              text=True, timeout=30, env=github_token.env())
     except (OSError, subprocess.SubprocessError):
         return None
     github_rate.note(done, repo=repo)
@@ -3437,7 +3444,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     repo's PRs are refused (403/404). None when `gh` could not be asked: unread
     is not a capability (GRPH-2598).
     """
-    from . import github_rate, observe
+    from . import github_rate, github_token, observe
 
     observe.touch_loop()
     # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
@@ -3454,6 +3461,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         done = subprocess.run(
             ["gh", "pr", "list", "--limit", "1", "--json", "number"],
             cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+            env=github_token.env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
