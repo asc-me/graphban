@@ -344,7 +344,9 @@ def test_an_older_server_that_refuses_not_installed_still_gets_the_report(home, 
 # --- The bridge token rides on the report (GRPH-2084) ------------------------------------------
 
 def _quiet_payload(monkeypatch):
-    monkeypatch.setattr("gban.machine._harnesses", lambda chosen=None: [])
+    # payload forwards probe_offered. This double stands in for "no rows", so it
+    # has to take the keyword or the token and repo assertions never reach the body.
+    monkeypatch.setattr("gban.machine._harnesses", lambda chosen=None, **_kw: [])
     monkeypatch.setattr("gban.machine.roster", lambda: {
         "entries": [], "source": "gban", "version": "0.8.x",
         "note": "list from gban 0.8.x — install gbfleet for the full list"})

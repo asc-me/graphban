@@ -271,7 +271,8 @@ def _parser() -> argparse.ArgumentParser:
         description=("`serve` runs the bridge; `install` makes it a user-level service "
                      "(launchd / systemd) that restarts it when it cannot bind. It binds "
                      "loopback, plus the Docker bridge address on Linux — never 0.0.0.0, a "
-                     "LAN or a Wi-Fi interface — and every request needs the bridge token."))
+                     "LAN or a Wi-Fi interface — and every request needs the bridge token. "
+                     "`test <name>` runs one short prompt through that harness."))
     hdo = hcmd.add_subparsers(dest="harness_act", required=True)
     for name, text in (("serve", "run the bridge in the foreground (what the service runs)"),
                        ("install", "mint the token, write and load the service"),
@@ -284,6 +285,9 @@ def _parser() -> argparse.ArgumentParser:
             hp.add_argument("--host", action="append", default=None, metavar="ADDR",
                             help="address to bind, repeatable; loopback or the Docker gateway "
                                  "only (default: loopback, plus the Docker gateway on Linux)")
+    test_cmd = hdo.add_parser(
+        "test", help="run one short prompt through a harness and print the reply")
+    test_cmd.add_argument("name", help="harness name, as the roster spells it")
 
     scan_cmd = sub.add_parser(
         "scan", help="run the installed code-health scanners at a sha and record them",
@@ -2322,10 +2326,16 @@ def cmd_rules(args) -> int:
 
 
 def cmd_harness(args) -> int:
-    """`harness serve|install|uninstall|status` (GRPH-P106 Bridge). Needs no session: the
-    bridge's credential is its own token."""
+    """`harness serve|install|uninstall|status|test` (GRPH-P106 Bridge, GRPH-2762).
+
+    `test` needs no session to run the prompt. Sending the result does, and a box that
+    cannot be reached is printed as UNKNOWN rather than failing the line that showed
+    the reply."""
     h = harness_mod
     try:
+        if args.harness_act == "test":
+            return h.test_command(args.name, server=args.server, project=args.project,
+                                  as_json=args.as_json)
         if args.harness_act == "serve":
             return h.serve(port=args.port, hosts=args.host)
         if args.harness_act == "install":

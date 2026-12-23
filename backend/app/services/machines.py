@@ -34,7 +34,7 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
            gban_version: str = "", gbfleet_version: str = "", harnesses: list | None = None,
            project: str = "", lines: list[dict], same_host: bool = False,
            bridge_token: str = "", repo: dict | None = None,
-           roster: dict | None = None) -> Machine:
+           roster: dict | None = None, harness_only: bool = False) -> Machine:
     """Upsert the machine and record this report against `project` ('' = no project).
 
     `bridge_token` is kept only when the report is `same_host`; from anywhere else it is
@@ -42,7 +42,12 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
 
     `repo` (`{path, remote}`, from `gban setup` / `gban adopt`, GRPH-2692) is kept on the
     project's entry under `repos`, keyed by its normalized remote (its path when it has none);
-    a report without one — `gban doctor` — keeps the repositories already recorded."""
+    a report without one — `gban doctor` — keeps the repositories already recorded.
+
+    `harness_only` is a `gban harness test`: the harness rows are stored, and the doctor
+    proof is left as the last doctor set it. Empty `lines` on that report are not a doctor
+    result — they must not become `unknown` or hide FAIL lines. A project that has never
+    had a doctor stays `unknown`: no lines is not a clean proof."""
     machine_id = _clip(machine_id, 80)
     if not machine_id:
         raise ValueError("machine_id is required")
@@ -59,8 +64,10 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
     unknown = [l for l in clean_lines if l["status"] == "UNKNOWN"]
     state = _state(clean_lines)
     now = utcnow()
+    created = False
     m = db.scalar(select(Machine).where(Machine.user_id == user.id, Machine.machine_id == machine_id))
     if m is None:
+        created = True
         m = Machine(id="mch_" + uuid.uuid4().hex[:12], user_id=user.id, machine_id=machine_id,
                     first_reported_at=now)
         db.add(m)
@@ -82,16 +89,40 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
     if same_host:
         _keep_bridge_token(db, m, bridge_token)
     projects = dict(m.projects or {})
-    repos = dict((projects.get(project or "") or {}).get("repos") or {})
+    prior_project = dict(projects.get(project or "") or {})
+    repos = dict(prior_project.get("repos") or {})
     kept = _repo(repo, now)
     if kept:
         repos[kept["remote"] or kept["path"]] = kept
-    projects[project or ""] = {
-        "state": state, "fails": len(failing), "unknowns": len(unknown),
-        "failing": (failing + unknown)[:MAX_FAILING_KEPT], "at": now.isoformat(),
-        **({"repos": dict(list(repos.items())[-MAX_REPOS_KEPT:])} if repos else {})}
+    repo_part = {"repos": dict(list(repos.items())[-MAX_REPOS_KEPT:])} if repos else {}
+    if harness_only and prior_project.get("state") in ("clean", "failed", "unknown"):
+        # Not a doctor run. Keep the proof and the FAIL lines, including `at`:
+        # a harness test must not read as a fresh all-PASS.
+        entry = {
+            "state": prior_project["state"],
+            "fails": int(prior_project.get("fails") or 0),
+            "unknowns": int(prior_project.get("unknowns") or 0),
+            "failing": list(prior_project.get("failing") or []),
+            "at": prior_project.get("at") or now.isoformat(),
+            **repo_part,
+        }
+    elif harness_only:
+        entry = {"state": "unknown", "fails": 0, "unknowns": 0, "failing": [],
+                 "at": now.isoformat(), **repo_part}
+    else:
+        entry = {
+            "state": state, "fails": len(failing), "unknowns": len(unknown),
+            "failing": (failing + unknown)[:MAX_FAILING_KEPT], "at": now.isoformat(),
+            **repo_part}
+    projects[project or ""] = entry
     m.projects = projects  # reassign: a mutated JSON dict is not change-tracked
-    m.state, m.fail_count, m.last_reported_at = state, len(failing), now
+    if harness_only and not created:
+        m.last_reported_at = now
+    elif harness_only:
+        # The column default is `clean`. A first contact that never ran doctor is not proof.
+        m.state, m.fail_count, m.last_reported_at = "unknown", 0, now
+    else:
+        m.state, m.fail_count, m.last_reported_at = state, len(failing), now
     db.commit()
     return m
 
