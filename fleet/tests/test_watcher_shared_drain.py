@@ -202,8 +202,8 @@ def test_a_failed_add_after_the_release_puts_the_prd_back(tmp_path):
     assert record.shared == []
     assert record.drains[0]["scopes"][0]["scope"] == "P1"  # put back on the old record
     assert record.removed == [("P1", "P1")]
-    assert notices and "P1" in notices[0][0]
-    assert any("left drain P1" not in line for line in logs)  # put-back succeeded, so no orphan line
+    assert notices and notices[0][0] == "P1"
+    assert "drn_P1" in notices[0][1]
     assert not any("could not be put back" in line for line in logs)
 
 
@@ -235,7 +235,30 @@ def test_server_record_reads_rows_and_removes_from_the_named_drain():
 
     client = Client()
     record = watcher.ServerRecord(client, REC, label="w")
+    assert record.agent_id == ""
     assert record.rows()[0][0]["name"] == "P1"
+    # The credential check reads agent_id off the record rows() just filled. It is empty
+    # until then, so a first cycle that skipped this would adopt another credential's record.
+    assert record.agent_id == "GRPH-AW"
+    assert client.calls[0][0] == "register_agent"
     record.remove("P1", drain="P1")
     assert ("remove_from_drain", {"drain": "P1", "scope": "P1", "agent_id": "GRPH-AW"}) in [
         (t, kw) for t, kw in client.calls]
+
+
+def test_rows_still_lists_drains_when_registration_is_refused():
+    """A key that cannot plan must not hide the drain list: the cycle reports the refusal
+    on the write, and an unreadable list would take nothing off on a guess."""
+    class Client:
+        def call(self, tool, **kw):
+            if tool == "register_agent":
+                raise ToolFailed("register_agent", "forbidden", "not a planner")
+            if tool == "fleet_status":
+                return {"drains": [{"name": "P1", "scopes": []}], "agents": []}
+            return {}
+
+    record = watcher.ServerRecord(Client(), REC, label="w")
+    drains, agents = record.rows()
+    assert record.agent_id == ""
+    assert drains[0]["name"] == "P1"
+    assert agents == []

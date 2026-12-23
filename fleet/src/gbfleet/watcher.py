@@ -934,7 +934,14 @@ class ServerRecord:
         """Every drain record and the roster, or None when `fleet_status` could not be read.
 
         None is not an empty project: `cycle` takes nothing off a record it could not see.
-        The roster is how a scope's `added_by` is told apart from this credential."""
+        The roster is how a scope's `added_by` is told apart from this credential. Registering
+        first is what puts `agent_id` on this object before that comparison: it stays empty
+        until the first write, and the old record is recognised before any write. A
+        registration the server refuses does not hide the drains."""
+        try:
+            self._identity()
+        except (ToolFailed, ProtocolError):
+            pass
         try:
             got = self.client.call("fleet_status")
         except (ToolFailed, ProtocolError):
@@ -1268,12 +1275,20 @@ def holding_drain(drains: list | None, prd: str, *, own: str) -> str | None:
 
 
 def _with_holder(why: str, holder: str | None) -> str:
-    """`why`, plus the drain that holds the PRD when `why` does not already name it."""
+    """`why`, plus the drain that holds the PRD when `why` does not already name that record.
+
+    The old per-PRD record is named after the PRD, so the PRD id appearing in `why` is not
+    the record being named. The parenthetical id is, and so is a `drain <name>` phrase."""
     if not holder:
         return why
-    name = holder.split(" (", 1)[0]
-    if name and name in why:
-        return why
+    if "(" in holder and holder.endswith(")"):
+        ident = holder[holder.rfind("(") + 1:-1].strip()
+        if ident and ident in why:
+            return why
+    else:
+        quoted = (f"drain {holder}", f"drain '{holder}'", f'drain "{holder}"')
+        if any(phrase in why for phrase in quoted):
+            return why
     return f"{why}; held by drain {holder}"
 
 
