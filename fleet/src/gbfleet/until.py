@@ -2364,8 +2364,14 @@ def _loop(
             if live or busy:
                 sleep(poll)
                 continue
+            # GRPH-2759. Nothing is live, so this is not `--max-children`. A restart
+            # that answers 502 (or refuses the connection) on `search_items` used to
+            # exit `cap`, and the no-progress counter counts a `cap` exit as a pass
+            # (GRPH-2428). Name the unread call and keep the error. `cap` stays the
+            # exit where spawned reached the operator's own limit.
+            wave.reason = "server_unreachable"
             raise CapError(
-                "cap",
+                "server_unreachable",
                 f"search_items unreachable; leftover review is unknown, not empty ({exc})",
             ) from exc
         wd.progress("review/waits read")

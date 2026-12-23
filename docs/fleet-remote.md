@@ -183,30 +183,37 @@ Two things the install prints that are worth reading rather than scrolling past:
 The unit above drains whatever is ready. `gbfleet until --on prd-approved` is a different job:
 a standing watcher that puts every approved, opted-in PRD with tasks on ONE drain record it
 owns and starts a single `until --drain <record>` for them all (GRPH-2729). One supervisor,
-one `--max-workers` and one spend cap across the PRDs; colliding items wait on the reservation
-item by item, so a stalled or long PRD does not hold a later one back.
+one `--max-workers`, and one spend ceiling when a limit is stated, across the PRDs; colliding
+items wait on the reservation item by item, so a stalled or long PRD does not hold a later one
+back.
 
 ```bash
 gbfleet service install --name grph-prd --every 300 -- \
     --repo /home/you/drain --server http://localhost:8080 \
-    --project graphban --adapter claude --on prd-approved --cap 50000000
+    --project graphban --adapter claude --on prd-approved
 ```
 
-- **`--cap TOKENS` is required with `--on`, and it has no default.** It is the tokens the
-  watcher's children may spend in any rolling 24 hours. Without it `install` and `until` both
-  refuse.
+- **`--cap TOKENS` is optional.** `install` and `until` both accept a standing watcher
+  without it. With no limit stated anywhere — not on the install, not by the org, not by
+  the deployment — the watcher has no spend cap. To set one on this install, add
+  `--cap TOKENS` after `--`. When both `--cap` and the org's limit are set, the lower of
+  it and the org's limit binds. At that limit the watcher starts nothing new, posts a
+  notice naming which limit stopped it (the org or `--cap`), and lets running children
+  finish.
 - **A child that finishes with no token report is a warning, not a hold (GRPH-2713).** Its
   spend is unknown: the watcher counts it as 0 toward the cap, posts one notice naming the
   attempt and item ("spend unknown for one child … counted as 0 toward the cap"), and keeps
   starting work. The count of unknown-spend children is a log line in each pass, not a
   notice — it repeats every check, so it never fires the `--on-notify` hook. One silent child
-  does not stop every PRD on the watcher. Pass `--strict-spend` (beside `--cap`, after `--`) to
-  opt into the hold: every unreported attempt in the window then blocks new starts until a
+  does not stop every PRD on the watcher. Pass `--strict-spend` (after `--`, next to
+  `--cap` when you set one) to opt into the hold: every unreported attempt in the window
+  then blocks new starts until a
   person clears them. The notice names how many there are and lists every attempt id (the first
   few, plus a count, when there are many). One call clears all of them:
   `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
   `gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the window
-  and clears nothing (GRPH-2737). The measured cap blocks at `--cap` either way.
+  and clears nothing (GRPH-2737). A stated limit still blocks at the lower of `--cap`
+  and the org's limit either way.
 - **Each cycle keeps the record in step with every PRD that is `approved`, has `watcher_opt_in` set, and
   has tasks filed**, and starts one shared drain for them when none is already running.
   A newly eligible PRD is added to the record and seated by the running child without a restart;
