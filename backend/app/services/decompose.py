@@ -256,9 +256,14 @@ def _work(job_id: str, prd_id: str, project_id: str, kwargs: dict, local: _Local
             now = _now()
             values: dict[str, Any] = {"heartbeat_at": now, "finished_at": now}
             if local.error is None:
-                # Through JSON once, so another worker reads what this one returns.
+                # GRPH-2767. The dry run's touchpoint resolution stays on the row so a
+                # later create, possibly on another worker, files what this dry run
+                # showed. The caller-facing reply does not carry it.
+                stored = dict(local.result or {})
+                if isinstance(local.result, dict):
+                    local.result.pop("touchpoint_resolution", None)
                 values |= {"status": "done",
-                           "result": json.loads(json.dumps(local.result, default=str))}
+                           "result": json.loads(json.dumps(stored, default=str))}
             else:
                 values |= {"status": "failed", "error": _error(local.error)}
             with _session() as s:
@@ -276,6 +281,13 @@ def _work(job_id: str, prd_id: str, project_id: str, kwargs: dict, local: _Local
         with _LOCK:
             _LOCAL.pop(job_id, None)
         local.done.set()
+
+
+def _public_result(result: dict | None) -> dict:
+    """The reply a caller reads. The dry run's touchpoint resolution stays on the row."""
+    out = dict(result or {})
+    out.pop("touchpoint_resolution", None)
+    return out
 
 
 def _base(job: Job, prd_key: str) -> dict:
@@ -400,7 +412,7 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
             _consume(job.id)
             if local.error is not None:
                 raise local.error
-            return dict(local.result or {}) | {"job": job.id}
+            return _public_result(local.result) | {"job": job.id}
         if job.state == "lost":
             continue  # its process died while this call waited: claim the call again
         if job.state == "running":
@@ -408,7 +420,7 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
         _consume(job.id)
         if job.state == "failed":
             _raise_recorded(job)
-        out = dict(job.result or {}) | {"job": job.id}
+        out = _public_result(job.result) | {"job": job.id}
         if stored is not None:
             out["computed_seconds_ago"] = round(
                 max((_now() - stored).total_seconds(), 0.0), 1)
@@ -424,7 +436,7 @@ def read_job(job: Job, prd_key: str) -> dict:
     """What the job has to say now, without waiting: its result when `done`, else a reply
     whose `status` is `running` (with `pending: true`), `failed` (with `error`) or `lost`."""
     if job.state == "done":
-        return dict(job.result or {}) | {"job": job.id}
+        return _public_result(job.result) | {"job": job.id}
     if job.state == "running":
         return _pending(job, prd_key)
     if job.state == "failed":

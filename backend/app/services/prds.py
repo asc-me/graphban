@@ -9440,6 +9440,110 @@ def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
     return out
 
 
+# GRPH-2767. A dry run and a later create are two calls. `search_code` and a
+# graph described in between are not arguments of either call, and `measure_size`
+# reads the touchpoints they produce, so the create can file different pieces
+# than the dry run showed. The dry run records every `propose_touchpoints`
+# result, the touchpoints `measure_size` saw, and each piece's touchpoints.
+# Create replays that record. The in-process copy is this worker; the decompose
+# job row is what another worker reads after the copy is gone.
+_REPLAY: contextvars.ContextVar[dict[str, list] | None] = contextvars.ContextVar(
+    "tp_replay", default=None)
+_RECORD: contextvars.ContextVar[dict[str, list] | None] = contextvars.ContextVar(
+    "tp_record", default=None)
+_MEASURED: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tp_measured", default=None)
+_PIECES: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tp_pieces", default=None)
+_USE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tp_use", default=None)
+# Same process, after the decompose job row has expired. Keyed by the PRD id and
+# the body hash, so an edit of the body does not replay the old resolution.
+# Capped: a worker dry-runs for as long as it stays up, and an unbounded map
+# would keep every one of those resolutions.
+_RESOLUTION_MAX = 64
+_RESOLUTION_BY_PRD: dict[tuple[str, str], dict] = {}
+
+
+def _remember_resolution(prd_id: str, body_hash: str, stored: dict) -> None:
+    key = (prd_id, body_hash)
+    if key not in _RESOLUTION_BY_PRD and len(_RESOLUTION_BY_PRD) >= _RESOLUTION_MAX:
+        _RESOLUTION_BY_PRD.pop(next(iter(_RESOLUTION_BY_PRD)))
+    _RESOLUTION_BY_PRD[key] = stored
+
+
+def _tp_resolution_key(section: str, body: str) -> str:
+    return hashlib.sha256(f"{section}\0{body}".encode()).hexdigest()
+
+
+def _jsonish(value):
+    return json.loads(json.dumps(value, default=str))
+
+
+def _body_hash(prd: Prd) -> str:
+    return hashlib.sha256((getattr(prd, "body", None) or "").encode()).hexdigest()
+
+
+def _prior_resolution(db: Session, prd: Prd) -> dict | None:
+    """The dry run's touchpoint resolution for this body, or None.
+
+    The latest finished dry-run job wins over this process's copy: another
+    worker may have dry-run the same text since. The copy is what remains
+    after that job row expires, and what a direct ``decompose`` call recorded
+    when no job was written. None means there is no dry run of this text to
+    reuse, so create resolves touchpoints itself. That is a different answer
+    from an empty resolution, which is a dry run that placed nothing.
+    """
+    body_hash = _body_hash(prd)
+    from app.models import DecomposeJob
+
+    rows = db.scalars(
+        select(DecomposeJob)
+        .where(DecomposeJob.prd_id == prd.id,
+               DecomposeJob.creates.is_(False),
+               DecomposeJob.status == "done")
+        .order_by(DecomposeJob.finished_at.desc())
+    ).all()
+    for row in rows:
+        stored = (row.result or {}).get("touchpoint_resolution") or {}
+        if stored.get("body_hash") != body_hash:
+            continue
+        found = {
+            "body_hash": body_hash,
+            "by_section": stored.get("by_section") or {},
+            "measured": stored.get("measured") or {},
+            "pieces": stored.get("pieces") or {},
+        }
+        _remember_resolution(prd.id, body_hash, found)
+        return found
+    return _RESOLUTION_BY_PRD.get((prd.id, body_hash))
+
+
+def _publish_resolution(prd: Prd, by_section: dict, measured: dict, pieces: dict) -> dict:
+    stored = {
+        "body_hash": _body_hash(prd),
+        "by_section": _jsonish(by_section),
+        "measured": _jsonish(measured),
+        "pieces": _jsonish(pieces),
+    }
+    _remember_resolution(prd.id, stored["body_hash"], stored)
+    return stored
+
+
+def _saved_measured(section: str) -> dict | None:
+    used = _USE.get()
+    if not used:
+        return None
+    return (used.get("measured") or {}).get(section)
+
+
+def _saved_piece(section: str, heading: str) -> dict | None:
+    used = _USE.get()
+    if not used:
+        return None
+    return ((used.get("pieces") or {}).get(section) or {}).get(heading)
+
+
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                         absent: list[str] | None = None) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
@@ -9495,6 +9599,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     not. `backend/tests/shard_weights.json` is the one exception, added when the line
     names a backend test file the graph does not have.
     """
+    replay = _REPLAY.get()
+    key = _tp_resolution_key(section, body or "")
+    if replay is not None and key in replay:
+        return _jsonish(replay[key])
     from app.services import code_graph
 
     raw = f"{section}\n{body}"
@@ -9699,7 +9807,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # must not be what crowds the lockfile or the sibling test off the item.
     # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
     out = _place_behavior_of_reads(out, nodes, raw, section)
-    return _augment_touchpoints(out, raw, nodes)
+    out = _augment_touchpoints(out, raw, nodes)
+    record = _RECORD.get()
+    if record is not None:
+        record[key] = _jsonish(out)
+    return out
 
 
 # GRPH-1691. One section became one item, including sections that are more than
@@ -10644,6 +10756,53 @@ _HEADING_JOIN = r"[\s\-_/\u2010-\u2015]*"
 _ROUTE_DEF = re.compile(r"`((?:GET|POST|PUT|PATCH|DELETE)\s+/[^`\n]+)`", re.IGNORECASE)
 
 
+#: A one-word heading that is ordinary English. "Test" matched every "test" and
+#: "Test or Rescan" on GRPH-P138, so "Signed-in state" waited on Test even though
+#: the state section is what stores the result (GRPH-2767). These headings link
+#: only when the other section names them as a heading.
+_COMMON_HEADING_WORDS = frozenset({
+    "button", "buttons", "check", "checks", "close", "data", "error", "errors",
+    "file", "files", "filter", "hide", "item", "items", "list", "lists", "load",
+    "login", "mode", "modes", "name", "names", "open", "page", "pages", "read",
+    "report", "reports", "result", "results", "run", "runs", "save", "search",
+    "setup", "show", "start", "state", "states", "status", "stop", "test",
+    "tests", "type", "types", "user", "users", "view", "views", "write",
+})
+
+
+def _heading_words(title: str) -> list[str]:
+    """The heading's words after the same cleaning `_heading_matcher` uses."""
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    return [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+
+
+def _common_word_heading(title: str) -> bool:
+    """True when the heading is one ordinary English word, such as "Test"."""
+    words = _heading_words(title)
+    return len(words) == 1 and words[0].lower() in _COMMON_HEADING_WORDS
+
+
+def _cited_as_heading(text: str, title: str) -> re.Match[str] | None:
+    """The match when `text` names `title` as a heading, else None.
+
+    Quotes (`"Test"`, `'Test'`, `` `Test` ``) or "the Test section". A bare use of
+    the word is ordinary prose, not a dependency on that section (GRPH-2767).
+    The match is on `text`, so its span can take part in longest-heading-wins.
+    """
+    words = _heading_words(title)
+    if not words:
+        return None
+    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
+    quoted = re.search(
+        rf"""(?<![A-Za-z0-9])["'`\u201c\u2018]({inner})["'`\u201d\u2019](?![A-Za-z0-9])""",
+        text or "", re.IGNORECASE)
+    if quoted:
+        return quoted
+    return re.search(
+        rf"(?<![A-Za-z0-9])the\s+({inner})\s+section(?![A-Za-z0-9])",
+        text or "", re.IGNORECASE)
+
+
 def _heading_matcher(title: str) -> re.Pattern[str] | None:
     """A pattern for `title` as another section's body would write it, or None if too short.
 
@@ -10809,7 +10968,13 @@ def propose_section_links(
             matcher = matchers[other]
             if matcher is None:
                 continue
-            found = list(matcher.finditer(text))
+            # GRPH-2767. A one-word common heading ("Test") is ordinary prose
+            # unless the body names it as a heading.
+            if _common_word_heading(other):
+                cited = _cited_as_heading(text, other)
+                found = [cited] if cited else []
+            else:
+                found = list(matcher.finditer(text))
             if found:
                 matches[other] = found
                 spans.extend((m.start(), m.end()) for m in found)
@@ -11404,6 +11569,69 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
                 have.add(entry["path"])
         rows = _augment_touchpoints(rows, "\n".join(clauses), nodes)
         rows = [e for e in rows if not _is_web_touchpoint(e["path"])]
+    return rows
+
+
+#: A split piece that names a control the page draws. "button" is not a view
+#: cue, so `_ui_work` never sees "The web Test button" (GRPH-2767).
+_WEB_CONTROL = re.compile(
+    r"\b(?:web\s+)?(?:[\w'-]+\s+){0,3}buttons?\b"
+    r"|\b(?:settings\s+)?panels?\b"
+    r"|\bfrontend tests?\b",
+    re.IGNORECASE,
+)
+#: A piece that talks to the box: the machines API, or the harness bridge.
+_API_OR_BRIDGE = re.compile(r"\b(?:API|bridge)\b", re.IGNORECASE)
+
+
+def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
+                        evidence: list[dict]) -> list[dict]:
+    """Give a split piece the layers its own text names (GRPH-2767).
+
+    A piece cut out of "Test" inherited only `cli/src/gban/harness.py`. Its text
+    is the web Test button, the harness bridge and the last result the box
+    stores, so it needs `web/src/` and `backend/` as well. The section's
+    inherited list is what it keeps when its text names none of those.
+    """
+    text = "\n".join([heading or "", body or "", *(clauses or [])])
+    rows = [dict(e) for e in evidence]
+    have = {e["path"] for e in rows}
+    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    if _WEB_CONTROL.search(text) and not any(
+            e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
+        page = _page_touchpoint(nodes, heading, body)
+        if page["path"] not in have:
+            rows.append(page)
+            have.add(page["path"])
+    if _API_OR_BRIDGE.search(text) and not any(
+            e["path"].split("::", 1)[0].startswith("backend/") for e in rows):
+        added = False
+        for n in nodes:
+            path = _node_file(n)
+            if (not path or not path.startswith("backend/")
+                    or _TESTISH_PATH.search(path) or "::" in path):
+                continue
+            stem = _node_stem(path).lower()
+            summary = (getattr(n, "summary", "") or "").lower()
+            if not any(token in stem or token in summary or token in path.lower()
+                       for token in ("machine", "harness", "bridge")):
+                continue
+            if path not in have:
+                rows.append({
+                    "path": path,
+                    "evidence": ("the piece names the bridge or the API; "
+                                 f"`{path}` is that store"),
+                    "create": False,
+                })
+                have.add(path)
+                added = True
+        if not added and "backend/app/" not in have:
+            rows.append({
+                "path": "backend/app/",
+                "evidence": ("the piece names the bridge or the API and the "
+                             "code graph proposed no backend file"),
+                "create": False,
+            })
     return rows
 
 
@@ -12005,6 +12233,26 @@ def _timed_decompose(fn):
     def timed(db: Session, prd: Prd, create: bool = False, *args, **kwargs) -> dict:
         run = _DecomposeRun()
         token = _DECOMPOSE_RUN.set(run)
+        # GRPH-2767. Record on a dry run; a create of the same body replays it.
+        # The resolution rides on the result until the job row stores it and the
+        # caller-facing reply drops it (decompose.py).
+        record: dict[str, list] = {}
+        measured: dict = {}
+        pieces: dict = {}
+        rec_token = _RECORD.set(None if create else record)
+        measured_token = _MEASURED.set(None if create else measured)
+        pieces_token = _PIECES.set(None if create else pieces)
+        replay_token = None
+        use_token = None
+        # A caller list is a correction of the dry run, not a resend of it.
+        # Replaying over that list would file the paths the dry run showed
+        # and drop the ones this call named.
+        if create and not kwargs.get("touchpoints"):
+            prior = _prior_resolution(db, prd)
+            if prior:
+                use_token = _USE.set(prior)
+                if prior.get("by_section"):
+                    replay_token = _REPLAY.set(prior["by_section"])
         started = time.perf_counter()
         outcome = "error"
         out: dict | None = None
@@ -12013,6 +12261,16 @@ def _timed_decompose(fn):
             outcome = "ok"
             return out
         finally:
+            if out is not None and not create:
+                out["touchpoint_resolution"] = _publish_resolution(
+                    prd, record, measured, pieces)
+            _RECORD.reset(rec_token)
+            _MEASURED.reset(measured_token)
+            _PIECES.reset(pieces_token)
+            if replay_token is not None:
+                _REPLAY.reset(replay_token)
+            if use_token is not None:
+                _USE.reset(use_token)
             _DECOMPOSE_RUN.reset(token)
             total_ms = (time.perf_counter() - started) * 1000.0
             proposals = (out or {}).get("proposals") or []
@@ -12325,6 +12583,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if split_ui:
             tps = other_tps
             tp_evidence = [e for e in tp_evidence if not _is_web_touchpoint(e["path"])]
+        # GRPH-2767. The touchpoints the dry run measured, not a search hit or a
+        # graph node that appeared before create. Create files what the dry run showed.
+        saved = _saved_measured(p["section"])
+        if saved is not None:
+            tp_evidence = _jsonish(saved["evidence"])
+            tps = list(saved["paths"])
+        else:
+            sink = _MEASURED.get()
+            if sink is not None:
+                sink[p["section"]] = {
+                    "paths": list(tps),
+                    "evidence": _jsonish(tp_evidence),
+                }
         no_tp = not tps
         if no_tp:
             no_touchpoints.append(p["section"])
@@ -12456,6 +12727,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         # Otherwise "The web page" splits into CLI commands again.
                         piece_ev = _layer_touchpoints(
                             db, prd, p["section"], gbody, own or clauses, piece_ev)
+                        # GRPH-2767. The layer pass above is the section's: "Test"
+                        # is not the page, so a piece whose own text is the web
+                        # button kept only the CLI path the section placed.
+                        piece_ev = _piece_named_layers(
+                            db, prd, heading, gbody, own or clauses, piece_ev)
                         sub_tps = [e["path"] for e in piece_ev]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
@@ -12465,6 +12741,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     inherited = not sub_tps
                     if inherited:
                         sub_tps = list(tps)
+                # GRPH-2767. The piece touchpoints the dry run filed. A search hit
+                # create sees, or a file described in between, does not replace them.
+                saved_piece = _saved_piece(p["section"], heading)
+                if saved_piece is not None:
+                    sub_tps = list(saved_piece["paths"])
+                    inherited = bool(saved_piece["inherited"])
+                else:
+                    sink = _PIECES.get()
+                    if sink is not None:
+                        sink.setdefault(p["section"], {})[heading] = {
+                            "paths": list(sub_tps),
+                            "inherited": bool(inherited),
+                        }
                 # Clauses the piece's own text lists (`Acceptance:` inline) are its own
                 # too — `parse_acceptance` reads them at filing time.
                 inline = list(parse_acceptance(gbody)[0])
