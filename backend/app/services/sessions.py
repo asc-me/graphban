@@ -78,16 +78,25 @@ def touch(db: Session, row: SessionRow) -> None:
 def revoke(db: Session, row: SessionRow) -> None:
     if row.revoked_at is None:
         row.revoked_at = utcnow()
+        from app.security.apikey import revoke_keys_of_session
+
+        revoke_keys_of_session(db, row.id, act="sign_out", commit=False)
         db.commit()
 
 
 def revoke_all(db: Session, user_id: str) -> None:
     """Every live session of one person — the row-side of a `token_version` bump."""
+    live_ids = list(db.scalars(
+        select(SessionRow.id).where(
+            SessionRow.user_id == user_id, SessionRow.revoked_at.is_(None))))
     db.execute(
         update(SessionRow)
         .where(SessionRow.user_id == user_id, SessionRow.revoked_at.is_(None))
         .values(revoked_at=utcnow())
         .execution_options(synchronize_session=False))
+    from app.security.apikey import revoke_keys_of_sessions
+
+    revoke_keys_of_sessions(db, live_ids, act="sign_out", commit=False)
     db.commit()
 
 

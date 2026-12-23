@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -8,7 +8,13 @@ from app.mcp_server import manifest_tool_count
 from app.models import ApiKey, Prd, Project, User
 from app.schemas import ApiKeyCreate, ApiKeyCreated, ApiKeyOut, ApiKeyRotate
 from app.security import authz
-from app.security.apikey import generate_api_key
+from app.security.apikey import (
+    SESSION_ORIGINS,
+    SETUP_ORIGINS,
+    generate_api_key,
+    live_setup_key,
+    mark_revoked,
+)
 from app.security.deps import get_current_user
 from app.services import events as events_svc
 from app.services import keys as keys_svc
@@ -30,8 +36,28 @@ def list_keys(db: Session = Depends(get_db), user: User = Depends(get_current_us
     return [_out(row) for row in db.scalars(select(ApiKey).where(ApiKey.user_id == user.id))]
 
 
+def _assign_owner(body: ApiKeyCreate, db: Session, user: User, request: Request,
+                  project_id: str | None) -> tuple[str, str, str | None]:
+    """`(owner_kind, owner_id, session_id)` for a key minted on this request."""
+    sid = getattr(request.state, "session_id", None)
+    if body.origin in SESSION_ORIGINS:
+        if not sid:
+            raise HTTPException(422, "a session-owned key needs a signed-in session")
+        return "session", sid, sid
+    if body.owner == "org":
+        if not project_id:
+            raise HTTPException(422, "an org-owned key must target one project")
+        project = db.get(Project, project_id)
+        if project is None or not project.org_id:
+            raise HTTPException(422, "an org-owned key needs a project that belongs to an org")
+        authz.require_org_admin(db, user.id, project.org_id)
+        return "org", project.org_id, None
+    return "person", user.id, None
+
+
 @router.post("", response_model=ApiKeyCreated, status_code=201)
-def create_key(body: ApiKeyCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def create_key(body: ApiKeyCreate, request: Request, db: Session = Depends(get_db),
+               user: User = Depends(get_current_user)):
     prd = None
     if body.prd_id is not None:
         # A key limited to one PRD (GRPH-1973): one per drain, so a leaked one cannot claim
@@ -74,11 +100,21 @@ def create_key(body: ApiKeyCreate, db: Session = Depends(get_db), user: User = D
     # A PRD-limited key is a drain's key, so it carries the fleet tools.
     tiers = (list(dict.fromkeys([*body.tool_tiers, "fleet"])) if prd is not None
              else body.tool_tiers)
+    owner_kind, owner_id, session_id = _assign_owner(
+        body, db, user, request, body.project_id)
+    replaced = None
+    if body.origin in SETUP_ORIGINS and session_id:
+        replaced = live_setup_key(db, session_id, body.project_id)
     row, plaintext = generate_api_key(
         db, user.id, body.name, body.scopes, body.project_id, body.expires_in_days,
         tool_tiers=tiers, origin=body.origin, commit=False,
+        owner_kind=owner_kind, owner_id=owner_id, session_id=session_id,
     )
     row.prd_id = prd.id if prd is not None else None
+    if replaced is not None:
+        # A second `gban setup` on this machine replaces the session's live key
+        # rather than leaving two beside each other (GRPH-P137 Key owners §6).
+        mark_revoked(replaced, "adoption", successor_id=row.id)
     db.commit()
     db.refresh(row)
     events_svc.record_user(db, user, action="create_api_key", target_type="api_key",
@@ -112,7 +148,7 @@ def revoke_key(key_id: str, db: Session = Depends(get_db), user: User = Depends(
     if row is None or row.user_id != user.id:
         raise HTTPException(404, "key not found")
     project_id, name = row.project_id, row.name
-    row.revoked = True
+    mark_revoked(row, "person", user_id=user.id)
     db.commit()
     # GRPH-2632 (P134 owner decision 7): a revoked drain credential takes its outstanding
     # GitHub installation tokens with it, so a lost host's token dies at once.
@@ -159,9 +195,10 @@ def rotate_key(key_id: str, body: ApiKeyRotate, db: Session = Depends(get_db),
         row, plaintext = generate_api_key(
             db, user.id, old.name, list(old.scopes or []), old.project_id, body.expires_in_days,
             tool_tiers=list(old.tool_tiers) if old.tool_tiers else None, origin=old.origin,
-            roles=list(old.roles or []), posture=old.posture, commit=False)
+            roles=list(old.roles or []), posture=old.posture, commit=False,
+            owner_kind=old.owner_kind, owner_id=old.owner_id, session_id=old.session_id)
         row.prd_id = old.prd_id  # GRPH-1973: a replacement keeps the old key's PRD bound
-        old.revoked = True
+        mark_revoked(old, "person", user_id=user.id, successor_id=row.id)
         db.commit()
     except Exception:
         db.rollback()

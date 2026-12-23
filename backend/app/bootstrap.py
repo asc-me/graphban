@@ -189,6 +189,7 @@ def provision(
     _, api_key = generate_api_key(
         db, user.id, "first-run", ["read", "write"], key_project_id, None,
         tool_tiers=list(key_tiers) or None,
+        owner_kind="person", owner_id=user.id,
     )
 
     return {

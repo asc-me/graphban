@@ -107,7 +107,8 @@ class User(Base):
     license_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     memberships: Mapped[list[Membership]] = relationship(back_populates="user")
-    api_keys: Mapped[list[ApiKey]] = relationship(back_populates="user")
+    api_keys: Mapped[list[ApiKey]] = relationship(
+        back_populates="user", foreign_keys="ApiKey.user_id")
 
 
 class UserPreference(Base):
@@ -2649,8 +2650,21 @@ class ApiKey(Base):
     # Key owners (GRPH-2720) records the owner at mint; this link is what lets a session's
     # idle window read the activity of the keys it owns, and Settings count them per session.
     session_id: Mapped[str | None] = mapped_column(ForeignKey("sessions.id"), nullable=True, index=True)
+    # Exactly one owner after GRPH-2720 (migration 0300): `session`, `person`, or `org`.
+    # NULL = minted before owners; those keys keep working (GRPH-2722 adopts them).
+    owner_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    # The single act that revoked this key: sign_out, idle, adoption, owner_ending, or
+    # person. NULL on a live key, and on a key revoked before this column existed.
+    revoked_act: Mapped[str | None] = mapped_column(String, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set when `revoked_act` is `person`: who pressed Revoke. NULL otherwise.
+    revoked_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    # The key that replaced this one (setup replace, adoption, renewal). History: stays
+    # set even after the successor is itself revoked.
+    successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
 
-    user: Mapped[User] = relationship(back_populates="api_keys")
+    user: Mapped[User] = relationship(back_populates="api_keys", foreign_keys=[user_id])
 
 
 class SyncState(Base):
