@@ -130,6 +130,7 @@
 "tests/test_decompose_add_links_section_names.py": 0.96,
 "tests/test_decompose_clause_placement_p122.py": 0.58,
 "tests/test_decompose_context.py": 2.23,
+"tests/test_decompose_files_line.py": 1.37,
 "tests/test_decompose_fixture_dirs.py": 0.74,
 "tests/test_decompose_held_clauses.py": 2.81,
 "tests/test_decompose_layer_examples.py": 0.67,
