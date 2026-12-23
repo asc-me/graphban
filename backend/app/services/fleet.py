@@ -6808,7 +6808,9 @@ FLEET_KEY_DAYS = 1
 
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
-                   session_id: str | None = None) -> tuple:
+                   session_id: str | None = None,
+                   owner_kind: str | None = None,
+                   owner_id: str | None = None) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `roles` is the ceiling from D2, so an agent on this key cannot register into a role
@@ -6880,11 +6882,17 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # which reads as them not existing rather than as a missing grant — the same argument the
     # single-role case makes, applied to the ceiling instead of to the role.
     tiers = ["fleet", "prd"] if any(r in ("planner", ALL_IN_ONE) for r in wanted) else []
-    owner_kind = "session" if session_id else None
+    # A session mint still records the session when the caller named only `session_id`.
+    # An API-key mint passes the asking key's owner through (GRPH-2779).
+    if owner_kind is None and session_id:
+        owner_kind, owner_id = "session", session_id
+    if owner_kind == "session":
+        session_id = session_id or owner_id
+        owner_id = owner_id or session_id
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
         FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet",
-        owner_kind=owner_kind, owner_id=session_id, session_id=session_id)
+        owner_kind=owner_kind, owner_id=owner_id, session_id=session_id)
     # `all-in-one` mints an UNNARROWED credential — all three roles — which is what makes an
     # agent registering on it unrestricted. It is still wave-tagged, so "End wave" sweeps it
     # like any other: the posture differs, the lifecycle does not.
