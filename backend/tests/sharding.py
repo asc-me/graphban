@@ -116,6 +116,13 @@ file that put the unweighted count at 26. Three serial Postgres passes beside
 263 passed each pass: 1.937/1.692/1.709s. The references ran at 1.0596x,
 1.0468x and 1.0392x, so each pass divided by that pass's ratio is
 1.828/1.617/1.645, median 1.64.
+
+On 2026-12-22 `tests/test_decompose_p138.py` (GRPH-2740) was the file that
+put the unweighted count at 26. Three serial Postgres passes beside 34
+reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
+263 passed each pass: 0.509/0.547/0.524s. The references ran at 1.0262x,
+0.9731x and 0.9545x, so each pass divided by that pass's ratio is
+0.496/0.562/0.549, median 0.55.
 """
 from __future__ import annotations
 
