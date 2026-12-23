@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
 
@@ -38,11 +39,13 @@ PROBE_CACHE_FILE = "harness_probe.json"
 PROBE_TTL_SECONDS = 60  # display only: a real request never waits on a probe
 # The bridge runs one real one-shot answer per probe (it gives up at 30 s); wait past that.
 PROBE_TIMEOUT_SECONDS = 40
-# Probed through the harness bridge (P106 D6). Every other roster harness is detected and
-# reported, and its sign-in state is not guessed from the binary being on PATH.
+# Probed through the harness bridge (P106 D6). That probe is a test, and it carries the
+# time it ran. Every other installed harness is `not_tested` until something tests it:
+# the binary being on PATH is not `available` (GRPH-2761).
 OFFERED = frozenset({"claude", "grok"})
 PROBE_STATES = ("available", "not_signed_in", "bridge_not_running", "error", "not_probed",
-                "not_installed")
+                "not_tested", "not_installed")
+_PROBE_TEST_STATES = ("available", "not_signed_in", "error")
 _ROSTER_PATH = Path(__file__).with_name("harness_roster.json")
 _ROSTER_KEYS = ("name", "binary", "display_name", "vendor", "install", "sign_in")
 
@@ -121,21 +124,35 @@ def _probe_bridge(name: str) -> dict:
     return {"state": state, "detail": str(body.get("detail") or "")[:200]}
 
 
+def _tested_at(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+
 def probe(name: str, now: float | None = None) -> dict:
     """The bridge's answer for `name`, cached ~60 s for display. A `bridge_not_running` answer
     is never cached, and a cached answer never outlives the TTL, so a bridge that has gone
-    away is not shown as a remembered sign-in state for longer than that."""
+    away is not shown as a remembered sign-in state for longer than that.
+
+    A real answer (`available`, `not_signed_in`, `error`) is a test. `tested_at` is when
+    that probe ran, including on a cache hit: reading the cache is not a new test."""
     now = time.time() if now is None else now
     path = config.home() / PROBE_CACHE_FILE
     cache = config._read(path)
     hit = cache.get(name)
     if isinstance(hit, dict) and isinstance(hit.get("at"), (int, float)) \
             and 0 <= now - hit["at"] < PROBE_TTL_SECONDS and hit.get("state") in PROBE_STATES:
-        return {"state": hit["state"], "detail": str(hit.get("detail") or "")}
+        out = {"state": hit["state"], "detail": str(hit.get("detail") or "")}
+        if isinstance(hit.get("tested_at"), str) and hit["tested_at"]:
+            out["tested_at"] = hit["tested_at"]
+        elif hit["state"] in _PROBE_TEST_STATES:
+            out["tested_at"] = _tested_at(float(hit["at"]))
+        return out
     result = _probe_bridge(name)
     if result["state"] == "bridge_not_running":
         cache.pop(name, None)
     else:
+        if result["state"] in _PROBE_TEST_STATES:
+            result = {**result, "tested_at": _tested_at(now)}
         cache[name] = {**result, "at": now}
     try:
         config._write(path, cache)
@@ -258,7 +275,8 @@ def _harnesses(chosen: dict | None = None) -> list[dict]:
     One that is not on PATH is `installed: false` with state `not_installed`. It is not
     left out, and it is not probed: sign-in is known only from a bridge that answered,
     and a missing binary has no bridge to ask. Claude and grok, when installed, are
-    still probed (P106 D6). The others stay `not_probed`."""
+    still probed (P106 D6), and that probe is the test. Every other installed harness
+    is `not_tested`: finding the binary is not `available`."""
     chosen = roster() if chosen is None else chosen
     out = []
     for entry in chosen["entries"]:
@@ -273,7 +291,7 @@ def _harnesses(chosen: dict | None = None) -> list[dict]:
         elif entry["name"] in OFFERED:
             row.update(probe(entry["name"]))
         else:
-            row.update({"state": "not_probed", "detail": ""})
+            row.update({"state": "not_tested", "detail": ""})
         out.append(row)
     return out
 
@@ -323,9 +341,10 @@ _OPTIONAL_FIELDS = ("bridge_token", "repo", "roster")
 def _reconcile_older_server(body: dict, detail: str) -> bool:
     """One change an older server needs before it will take this report.
 
-    A field it has never heard of is dropped. `not_installed` is rewritten to
-    `not_probed`, and `installed` stays false: that server already shows an
-    uninstalled harness as not installed, and it refuses the newer state word.
+    A field it has never heard of is dropped. `not_installed` and `not_tested` are
+    rewritten to `not_probed` when the refusal names that word, and `installed`
+    stays false: that server already shows an uninstalled harness as not installed,
+    and it refuses the newer state word. `tested_at` is dropped the same way.
     Returns whether the body changed. A second 422 that names nothing left to
     change is the server's refusal, not a loop."""
     changed = False
@@ -337,6 +356,19 @@ def _reconcile_older_server(body: dict, detail: str) -> bool:
         for h in body.get("harnesses") or []:
             if isinstance(h, dict) and h.get("state") == "not_installed":
                 h["state"] = "not_probed"
+                changed = True
+    # `not_tested` is the word for an installed harness nobody has tested. A server
+    # that has never heard it lists the states it does know; the input value is in
+    # that 422, so this rewrites only when the server named the word it refused.
+    if "not_tested" in detail:
+        for h in body.get("harnesses") or []:
+            if isinstance(h, dict) and h.get("state") == "not_tested":
+                h["state"] = "not_probed"
+                changed = True
+    if "tested_at" in detail:
+        for h in body.get("harnesses") or []:
+            if isinstance(h, dict) and "tested_at" in h:
+                h.pop("tested_at", None)
                 changed = True
     return changed
 
