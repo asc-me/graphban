@@ -1577,7 +1577,26 @@ export interface ApiKey {
   fleet_wave?: string | null;
   /** Which surface minted it. Null/absent = unknown (an older gban), NOT `web`. */
   origin?: ApiKeyOrigin | null;
+  /** Who owns it (GRPH-2720). Null = minted before owners. */
+  owner_kind?: "session" | "person" | "org" | null;
+  owner_id?: string | null;
+  session_id?: string | null;
+  /** The single act that revoked it. Null on a live key or one revoked before acts existed. */
+  revoked_act?: ApiKeyRevokedAct | null;
+  revoked_at?: string | null;
+  successor_id?: string | null;
+  /**
+   * Minted before owners (GRPH-2722): listed under "No owner" until gban/gbfleet adopts it on
+   * the machine that holds it, a person revokes it, or it goes 30 days unused. Absent = an
+   * older server that does not say, which is treated as owned rather than guessed at.
+   */
+  unowned?: boolean;
+  /** Set on a live unowned key = "adoption failing", with the last error. */
+  adoption_error?: string | null;
+  adoption_failed_at?: string | null;
 }
+
+export type ApiKeyRevokedAct = "sign_out" | "idle" | "adoption" | "owner_ending" | "person";
 
 export type ApiKeyOrigin = "web" | "gban_setup" | "gban_swamp_setup" | "fleet" | "quickstart";
 

@@ -812,3 +812,62 @@ describe("row layout (GRPH-2696)", () => {
     }
   });
 });
+
+describe("ApiKeysPanel — keys minted before owners (GRPH-2722)", () => {
+  beforeEach(() => {
+    keyList = [];
+    listFails = null;
+    revokeApiKey.mockClear();
+  });
+
+  it("lists a live unowned key under No owner, once, with last used, origin and only Revoke", async () => {
+    keyList = [
+      key({ id: "u", name: "agentledger delegation", unowned: true, origin: "gban_setup",
+            last_used: new Date().toISOString() }),
+      key({ id: "o", name: "owned-agent", owner_kind: "session" }),
+    ];
+    view();
+    await keysTab();
+    const section = await screen.findByRole("region", { name: "No owner (minted before sessions)" });
+    const row = within(section).getByTestId("unowned-key");
+    expect(within(row).getByText("agentledger delegation")).toBeInTheDocument();
+    expect(within(row).getByText("via gban setup")).toBeInTheDocument();
+    expect(within(row).queryByText("never used")).toBeNull();
+    expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Revoke"]);
+    expect(within(section).queryByText("owned-agent")).toBeNull();
+    // Listed once: not again in Agent keys.
+    expect(screen.getAllByText("agentledger delegation")).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "Agent keys" })).getByText("owned-agent")).toBeInTheDocument();
+  });
+
+  it("marks an unowned key 'adoption failing' with the last error", async () => {
+    keyList = [key({ id: "u", name: "laptop key", unowned: true,
+                     adoption_error: "the new key's first call failed: timed out",
+                     adoption_failed_at: "2026-12-22T10:00:00Z" })];
+    view();
+    await keysTab();
+    const row = await screen.findByTestId("unowned-key");
+    expect(within(row).getByText("adoption failing")).toBeInTheDocument();
+    expect(within(row).getByText(/Last error: the new key's first call failed: timed out/)).toBeInTheDocument();
+  });
+
+  it("revokes an unowned key through the revoke dialog", async () => {
+    keyList = [key({ id: "u", name: "old key", unowned: true })];
+    view();
+    const user = await keysTab();
+    const row = await screen.findByTestId("unowned-key");
+    await user.click(within(row).getByRole("button", { name: "Revoke" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke key" }));
+    await waitFor(() => expect(revokeApiKey).toHaveBeenCalledWith("u"));
+  });
+
+  it("never lists a key whose owner ended under No owner, and says why it was revoked", async () => {
+    keyList = [key({ id: "e", name: "ended-key", unowned: false, owner_kind: "person",
+                     revoked: true, revoked_act: "owner_ending" })];
+    view();
+    await keysTab();
+    await screen.findByText("ended-key");
+    expect(screen.queryByRole("region", { name: "No owner (minted before sessions)" })).toBeNull();
+    expect(screen.getByText("revoked · owner ended")).toBeInTheDocument();
+  });
+});

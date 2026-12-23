@@ -870,7 +870,9 @@ function KeyRow({ k, projectName, onAction }: {
         )}
         <span className="ml-auto flex flex-wrap items-center gap-1.5">
           {k.revoked ? (
-            <span className="font-mono text-meta uppercase tracking-wide text-faint">revoked</span>
+            <span className="font-mono text-meta uppercase tracking-wide text-faint">
+              {REVOKED_BY[k.revoked_act ?? ""] ?? "revoked"}
+            </span>
           ) : (
             actions.map(([label, type]) => (
               <Button key={label} size="sm" variant={type === "revoke" || type === "rerun" ? "danger" : "outline"}
@@ -911,6 +913,61 @@ function KeyRow({ k, projectName, onAction }: {
   );
 }
 
+/** What revoked a key, in the words the row shows (GRPH-2720 acts). Unknown = plain "revoked". */
+const REVOKED_BY: Record<string, string> = {
+  sign_out: "revoked · signed out",
+  idle: "revoked · idled out",
+  adoption: "revoked · replaced by adoption",
+  owner_ending: "revoked · owner ended",
+  person: "revoked by hand",
+};
+
+const ORIGIN_LABEL: Record<string, string> = {
+  web: "minted on the web",
+  gban_setup: "via gban setup",
+  gban_swamp_setup: "via gban swamp setup",
+  fleet: "via gbfleet",
+  quickstart: "via quick start",
+};
+
+/** A live key minted before owners (GRPH-2722). Only these are listed under "No owner": a key
+ *  whose owner ended was revoked with it and stays in its kind group, saying so. */
+const isUnownedLive = (k: ApiKey) => k.unowned === true && !k.revoked;
+
+/** One "No owner" row: name, last used, origin, and Revoke — the only act the page has, since
+ *  it cannot write a key file on somebody's machine; gban or gbfleet there adopts it. */
+function UnownedRow({ k, projectName, onRevoke }: {
+  k: ApiKey; projectName: (id: string | null) => string; onRevoke: () => void;
+}) {
+  return (
+    <div className="rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5" data-testid="unowned-key">
+      <div className="flex items-center gap-x-3">
+        <span className="min-w-0 truncate text-[13px] text-fg-2" title={k.name}>{k.name}</span>
+        <code className="flex-none whitespace-nowrap font-mono text-small text-faint">{k.prefix}…</code>
+        <span className={cn(chip, "flex-none border-line-2 text-muted")}>
+          {k.project_id ? projectName(k.project_id) : "All projects"}
+        </span>
+        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
+          {lastUsedLabel(k.last_used)}
+        </span>
+        <Button size="sm" variant="danger" className="whitespace-nowrap" onClick={onRevoke}>Revoke</Button>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className={cn(chip, "border-line-2 text-muted")}>{ORIGIN_LABEL[k.origin ?? ""] ?? "origin unknown"}</span>
+        {k.adoption_error && (
+          <span role="status" className="font-mono text-meta uppercase tracking-wide text-st-blocked"
+                title={k.adoption_failed_at ? `Last tried ${k.adoption_failed_at}` : undefined}>
+            adoption failing
+          </span>
+        )}
+      </div>
+      {k.adoption_error && (
+        <p className="mt-1 text-[11.5px] text-muted">Last error: {k.adoption_error}</p>
+      )}
+    </div>
+  );
+}
+
 function KeysTab({ rows, loading, error, onRetry, projectName, onAction }: {
   rows: ApiKey[]; loading: boolean; error: string | null; onRetry: () => void;
   projectName: (id: string | null) => string; onAction: (k: ApiKey, type: DialogKind) => void;
@@ -934,13 +991,33 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction }: {
       </div>
     );
   }
+  const unowned = rows.filter(isUnownedLive)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   return (
     <div>
+      {unowned.length > 0 && (
+        <section className="mb-5" aria-label="No owner (minted before sessions)">
+          <div className="mb-1 flex items-center gap-2">
+            <h3 className="text-lead font-semibold text-fg">No owner (minted before sessions)</h3>
+            <span className="font-mono text-[10px] text-faint" aria-label="No owner count">{unowned.length}</span>
+          </div>
+          <p className="mb-2.5 max-w-[74ch] text-[11.5px] leading-relaxed text-muted">
+            These keys still work. The next gban or gbfleet run on the machine that holds one swaps it for a key owned by
+            that machine’s session; one nothing uses for 30 days is revoked. Revoke any you do not recognise.
+          </p>
+          <div className="space-y-2">
+            {unowned.map((k) => (
+              <UnownedRow key={k.id} k={k} projectName={projectName} onRevoke={() => onAction(k, "revoke")} />
+            ))}
+          </div>
+        </section>
+      )}
       {GROUPS.map((g) => {
         // Revoked rows stay (greyed) — dropping them would make a deliberately revoked
         // credential look like one that never existed — but only live ones are counted.
+        // A live unowned key is listed once, under "No owner", not again here.
         const inGroup = rows
-          .filter((k) => kindOf(k) === g.kind)
+          .filter((k) => kindOf(k) === g.kind && !isUnownedLive(k))
           .sort((a, b) => Number(a.revoked) - Number(b.revoked) || Date.parse(b.created_at) - Date.parse(a.created_at));
         const live = inGroup.filter(isWorkingKey).length;
         return (
