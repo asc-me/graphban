@@ -34,6 +34,12 @@ class _Gh:
 
     def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         self.calls.append(list(argv))
+        if argv[1] == "api" and "pulls" in " ".join(argv) and "-X" not in argv:
+            # The merged listing, not the REST create. A rate-limited one still stops
+            # the create; any other answer is an empty listing.
+            if self.limited == "merged_prs":
+                return subprocess.CompletedProcess(argv, 1, "", RATE)
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
         if argv[1] == "api":
             body = self.rest_stdout
             if body is None:
@@ -91,7 +97,8 @@ def _created(calls: list[list[str]]) -> bool:
 
 
 def _posted(calls: list[list[str]]) -> list[list[str]]:
-    return [c for c in calls if len(c) > 1 and c[1] == "api"]
+    """REST creates. A conditional pulls GET is a listing, not a create."""
+    return [c for c in calls if len(c) > 1 and c[1] == "api" and "-X" in c]
 
 
 # ---- the create falls back to REST -----------------------------------------------------------
