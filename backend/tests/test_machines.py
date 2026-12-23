@@ -178,6 +178,43 @@ def test_an_unknown_probe_state_is_refused(client, auth):
     assert _report(client, auth, harnesses=[_h("claude", "signed_in_maybe")]).status_code == 422
 
 
+def test_a_roster_report_keeps_not_installed_and_says_which_list(client, auth):
+    """GRPH-2760: the stored report carries every roster row and which copy it came from.
+    Settings → Machines still lists only what is installed."""
+    install = ("curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/"
+               "installation/install-qwen-standalone.sh | bash")
+    harnesses = [
+        {"name": "claude", "installed": True, "version": "2.1.0", "state": "available",
+         "detail": "", "display_name": "Claude Code", "vendor": "Anthropic",
+         "install": "curl claude", "sign_in": "run `claude` and type `/login`"},
+        {"name": "qwen-code", "installed": False, "version": "", "state": "not_installed",
+         "detail": "", "display_name": "Qwen Code", "vendor": "Alibaba",
+         "install": install, "sign_in": "run `qwen`, then `/auth`"},
+    ]
+    note = "list from gbfleet 9.9.9"
+    r = _report(client, auth, harnesses=harnesses,
+                roster={"source": "gbfleet", "version": "9.9.9", "note": note})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["harnesses"] == ["claude"]
+    assert body["roster"] == {"source": "gbfleet", "version": "9.9.9", "note": note}
+    rows = {h["name"]: h for h in body["harness_states"]}
+    assert rows["qwen-code"]["state"] == "not_installed"
+    assert rows["qwen-code"]["installed"] is False
+    assert rows["qwen-code"]["install"] == install
+    assert rows["qwen-code"]["display_name"] == "Qwen Code"
+    assert _offer(client, auth) == {}  # not installed, and not the server's own host
+
+
+def test_eleven_harness_rows_are_all_kept(client, auth):
+    """The old cap of 10 would drop the last roster entry and report a shorter list."""
+    harnesses = [_h(f"h{i}", "not_installed", installed=False, version="") for i in range(11)]
+    r = _report(client, auth, harnesses=harnesses)
+    assert r.status_code == 200, r.text
+    assert [h["name"] for h in r.json()["harness_states"]] == [f"h{i}" for i in range(11)]
+    assert r.json()["harnesses"] == []
+
+
 def test_same_host_is_loopback_or_the_container_gateway(monkeypatch):
     from types import SimpleNamespace
 

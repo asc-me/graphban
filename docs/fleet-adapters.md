@@ -10,6 +10,30 @@ because that produces a fleet whose composition nobody chose — quietly defeati
 thing the supervisor is uniquely able to enforce. Resolving the *named* vendor's binary
 on PATH is a different act; `--binary` overrides it.
 
+## One harness roster (GRPH-2760)
+
+`gbfleet` owns the list of harnesses it can start. Each entry is the adapter name,
+the binary, the display name, the vendor line a person reads, and the install and
+sign-in commands. The list is `ROSTER` in `fleet/src/gbfleet/harnesses.py`.
+`gbfleet harnesses` prints it; `gbfleet harnesses --json` is what `gban` reads for
+the machine report.
+
+`gban` ships a copy at `cli/src/gban/harness_roster.json` and uses it only when
+`gbfleet` is not installed, or when `gbfleet` is installed and `harnesses --json`
+does not answer. When both lists exist and they disagree, gbfleet's list is the
+one reported, because that is what starts the children. The report says which copy
+it used. On a machine without gbfleet the note reads `list from gban <version> —
+install gbfleet for the full list`.
+
+A binary on PATH that the roster does not name is not reported. A roster harness
+that is not on PATH is reported with `installed: false` and state `not_installed`.
+Nothing is guessed from whichever agent CLIs happen to be installed.
+
+The install and sign-in lines are the vendor's commands for macOS and Linux, the
+hosts the adapters were measured on. Windows installers differ; Qwen's is in
+[fleet-remote.md](fleet-remote.md). A harness with no vendor account says so in
+`sign_in` — an empty string would read as a command nobody wrote down.
+
 ## Getting from the Fleet view to a running supervisor (GRPH-556)
 
 The Fleet view's Wave tab mints **seats** — one per agent, each granting a role for one

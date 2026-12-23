@@ -147,7 +147,10 @@ def test_the_report_after_the_step_carries_the_bridge_token(monkeypatch):
     setup_mod.harness_step(LOCAL, which=lambda b: "/bin/claude", installer=_installer([]),
                            healthy=lambda port, token: harness_mod.RUNNING,
                            prober=lambda name: {"state": "available", "detail": ""})
-    monkeypatch.setattr(machine_mod, "_harnesses", lambda: [])
+    monkeypatch.setattr(machine_mod, "_harnesses", lambda chosen=None: [])
+    monkeypatch.setattr(machine_mod, "roster", lambda: {
+        "entries": [], "source": "gban", "version": "0.8.x",
+        "note": "list from gban 0.8.x — install gbfleet for the full list"})
     monkeypatch.setattr(machine_mod, "_gbfleet_version", lambda: "")
 
     assert machine_mod.payload("core", [])["bridge_token"] == harness_mod.stored_token()

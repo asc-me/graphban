@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 import uuid
 from importlib import metadata
+from pathlib import Path
 
 from gban import config
 from gban.client import NoSession, Refused, Unreachable, authenticated
@@ -37,11 +38,13 @@ PROBE_CACHE_FILE = "harness_probe.json"
 PROBE_TTL_SECONDS = 60  # display only: a real request never waits on a probe
 # The bridge runs one real one-shot answer per probe (it gives up at 30 s); wait past that.
 PROBE_TIMEOUT_SECONDS = 40
-# (name, binary, offered as a provider). Codex, gbagent and qwen are detected and reported,
-# never offered (D6, GRPH-2547).
-HARNESSES = (("claude", "claude", True), ("grok", "grok", True), ("codex", "codex", False),
-             ("gbagent", "gbagent", False), ("qwen", "qwen", False))
-PROBE_STATES = ("available", "not_signed_in", "bridge_not_running", "error", "not_probed")
+# Probed through the harness bridge (P106 D6). Every other roster harness is detected and
+# reported, and its sign-in state is not guessed from the binary being on PATH.
+OFFERED = frozenset({"claude", "grok"})
+PROBE_STATES = ("available", "not_signed_in", "bridge_not_running", "error", "not_probed",
+                "not_installed")
+_ROSTER_PATH = Path(__file__).with_name("harness_roster.json")
+_ROSTER_KEYS = ("name", "binary", "display_name", "vendor", "install", "sign_in")
 
 
 def machine_id() -> str:
@@ -141,21 +144,137 @@ def probe(name: str, now: float | None = None) -> dict:
     return result
 
 
-def _harnesses() -> list[dict]:
-    """Per supported harness on PATH: installed, version, and whether it can answer through the
-    bridge. A harness not on PATH is left out, so a PATH with none of them reports an empty list
-    (GRPH-2547)."""
+def _roster_entry(row) -> dict | None:
+    """One roster row, or None when it does not name both an adapter and a binary.
+
+    A hole is not skipped. Dropping one row would make the report look complete with a
+    harness missing, which is the reading this list exists to stop."""
+    if not isinstance(row, dict):
+        return None
+    name, binary = row.get("name"), row.get("binary")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if not isinstance(binary, str) or not binary.strip():
+        return None
+    out = {"name": name.strip(), "binary": binary.strip()}
+    for key in _ROSTER_KEYS[2:]:
+        value = row.get(key)
+        out[key] = value.strip() if isinstance(value, str) else ""
+    if not out["display_name"]:
+        out["display_name"] = out["name"]
+    return out
+
+
+def _rows(raw) -> list[dict] | None:
+    """The harness list, or None when the document is not a complete list of entries."""
+    rows = raw.get("harnesses") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return None
     out = []
-    for name, binary, offered in HARNESSES:
-        exe = shutil.which(binary)
+    for row in rows:
+        parsed = _roster_entry(row)
+        if parsed is None:
+            return None
+        out.append(parsed)
+    return out
+
+
+def shipped_roster() -> list[dict] | None:
+    """The copy shipped with gban, or None when it cannot be read.
+
+    None is not an empty roster. An empty list is a copy that names nothing. Neither
+    is filled in by scanning PATH."""
+    try:
+        raw = json.loads(_ROSTER_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _rows(raw)
+
+
+#: What `gban setup` asks when it decides whether to install the harness bridge.
+#: Offered stays claude and grok (P106 D6); the roster is a wider list than the providers.
+HARNESSES = tuple(
+    (e["name"], e["binary"], e["name"] in OFFERED) for e in (shipped_roster() or [])
+)
+
+
+def _read_gbfleet_roster() -> dict:
+    """What `gbfleet harnesses --json` answered.
+
+    `installed` is False only when `gbfleet` is not on PATH. A binary that is there and
+    does not answer is not "gbfleet is missing": the caller says so, and does not treat
+    the shipped copy as gbfleet's list."""
+    exe = shutil.which("gbfleet")
+    if not exe:
+        return {"ok": False, "installed": False}
+    try:
+        done = subprocess.run(  # nosec B603 - fixed argv, no shell
+            [exe, "harnesses", "--json"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": False, "installed": True}
+    if done.returncode != 0 or not (done.stdout or "").strip():
+        return {"ok": False, "installed": True}
+    try:
+        body = json.loads(done.stdout)
+    except ValueError:
+        return {"ok": False, "installed": True}
+    rows = _rows(body)
+    if rows is None:
+        return {"ok": False, "installed": True}
+    version = body.get("version") if isinstance(body, dict) and isinstance(body.get("version"), str) else ""
+    return {"ok": True, "installed": True, "version": version.strip(), "entries": rows}
+
+
+def roster() -> dict:
+    """The list this report uses, and which copy it came from.
+
+    gbfleet wins when `gbfleet harnesses --json` answers, including when that list is
+    empty or disagrees with the copy shipped in gban. The shipped copy is used only
+    when gbfleet is not installed, or when it is installed and did not answer — and
+    the note says which of those it was. A binary on PATH that the chosen list does
+    not name is not added."""
+    live = _read_gbfleet_roster()
+    if live["ok"]:
+        version = live["version"]
+        note = (f"list from gbfleet {version}" if version
+                else "list from gbfleet (version not reported)")
+        return {"entries": live["entries"], "source": "gbfleet", "version": version, "note": note}
+    label = _version("graphban-cli") or "0.8.x"
+    shipped = shipped_roster()
+    if shipped is None:
+        note = (f"list from gban {label} could not be read — install gbfleet for the full list")
+        shipped = []
+    elif live["installed"]:
+        note = (f"list from gban {label} — gbfleet is installed but "
+                "`gbfleet harnesses --json` did not answer")
+    else:
+        note = f"list from gban {label} — install gbfleet for the full list"
+    return {"entries": shipped, "source": "gban", "version": label, "note": note}
+
+
+def _harnesses(chosen: dict | None = None) -> list[dict]:
+    """Every harness on the roster this report used.
+
+    One that is not on PATH is `installed: false` with state `not_installed`. It is not
+    left out, and it is not probed: sign-in is known only from a bridge that answered,
+    and a missing binary has no bridge to ask. Claude and grok, when installed, are
+    still probed (P106 D6). The others stay `not_probed`."""
+    chosen = roster() if chosen is None else chosen
+    out = []
+    for entry in chosen["entries"]:
+        exe = shutil.which(entry["binary"])
+        row = {
+            "name": entry["name"], "display_name": entry["display_name"],
+            "vendor": entry["vendor"], "install": entry["install"], "sign_in": entry["sign_in"],
+            "installed": bool(exe), "version": _binary_version(exe) if exe else "",
+        }
         if not exe:
-            continue
-        entry = {"name": name, "installed": True, "version": _binary_version(exe)}
-        if offered:
-            entry.update(probe(name))
+            row.update({"state": "not_installed", "detail": ""})
+        elif entry["name"] in OFFERED:
+            row.update(probe(entry["name"]))
         else:
-            entry.update({"state": "not_probed", "detail": ""})
-        out.append(entry)
+            row.update({"state": "not_probed", "detail": ""})
+        out.append(row)
     return out
 
 
@@ -177,11 +296,13 @@ def payload(project: str, lines: list[dict], repo=None) -> dict:
     person can use a local harness in one click: the server keeps it only from a report made on
     its own host, encrypted, and never shows it back. `repo` is the checkout `gban setup` /
     `gban adopt` wired (GRPH-2692); `gban doctor` sends none."""
+    chosen = roster()
     out = {
         "machine_id": machine_id(), "label": socket.gethostname().split(".")[0],
         "os": f"{platform.system()} {platform.release()}".strip(),
         "gban_version": _version("gban"), "gbfleet_version": _gbfleet_version(),
-        "harnesses": _harnesses(), "project": project,
+        "harnesses": _harnesses(chosen), "project": project,
+        "roster": {"source": chosen["source"], "version": chosen["version"], "note": chosen["note"]},
         "lines": [{"status": l["status"], "name": l["name"], "detail": l.get("detail", "")}
                   for l in lines],
     }
@@ -194,8 +315,30 @@ def payload(project: str, lines: list[dict], repo=None) -> dict:
 
 
 #: Fields a newer report carries that an older server's `extra="forbid"` refuses: dropped one
-#: at a time on that 422, so a current gban still reports to an older server.
-_OPTIONAL_FIELDS = ("bridge_token", "repo")
+#: at a time on that 422, so a current gban still reports to an older server. `roster` is
+#: which copy the harness list came from (GRPH-2760).
+_OPTIONAL_FIELDS = ("bridge_token", "repo", "roster")
+
+
+def _reconcile_older_server(body: dict, detail: str) -> bool:
+    """One change an older server needs before it will take this report.
+
+    A field it has never heard of is dropped. `not_installed` is rewritten to
+    `not_probed`, and `installed` stays false: that server already shows an
+    uninstalled harness as not installed, and it refuses the newer state word.
+    Returns whether the body changed. A second 422 that names nothing left to
+    change is the server's refusal, not a loop."""
+    changed = False
+    drop = next((f for f in _OPTIONAL_FIELDS if f in body and f in detail), None)
+    if drop is not None:
+        body.pop(drop, None)
+        changed = True
+    if "not_installed" in detail:
+        for h in body.get("harnesses") or []:
+            if isinstance(h, dict) and h.get("state") == "not_installed":
+                h["state"] = "not_probed"
+                changed = True
+    return changed
 
 
 def send(url: str, project: str, lines: list[dict], repo=None) -> list[dict]:
@@ -209,13 +352,10 @@ def send(url: str, project: str, lines: list[dict], repo=None) -> list[dict]:
                 client.call("POST", "/api/machines/report", body)
                 break
             except Refused as exc:
-                # A server older than GRPH-2084 / GRPH-2692 forbids the unknown field: report
-                # without it.
-                drop = next((f for f in _OPTIONAL_FIELDS
-                             if exc.status == 422 and f in body and f in str(exc.detail)), None)
-                if drop is None:
+                # A server older than the field or the `not_installed` state refuses it.
+                # Report without that field, or with the state that server already stores.
+                if exc.status != 422 or not _reconcile_older_server(body, str(exc.detail)):
                     raise
-                body.pop(drop)
     except NoSession as exc:
         return [_unreported(url, exc.why)]
     except Refused as exc:
