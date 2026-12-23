@@ -1579,9 +1579,14 @@ def _until(args) -> int:
                 elif remote:
                     base = default_ref(repo, remote)
                 outcome["base"] = base
+                try:
+                    plan_host = saved_host_id()
+                except OSError:
+                    plan_host = ""
                 outcome["plan"] = until_mod.plan(planner, args.prd or None, args.max_workers,
                                                  repo=repo, base=base, line=args.line,
-                                                 acknowledge_reach=acknowledge)
+                                                 acknowledge_reach=acknowledge,
+                                                 host=plan_host, wave=args.wave or "wave")
             except BaseException as exc:  # noqa: BLE001 — re-raised on the main thread below
                 outcome["error"] = exc
 
