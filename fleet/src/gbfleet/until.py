@@ -106,6 +106,7 @@ from .until_review import (
     _offer_merged_for_review, _exited_build_items, _track_exits, _hand_exited_to_review,
     _renew_review_hold, _release_empty_review, _release_empty_branches, review_held,
     review_needs_person, review_held_for_ci, CI_HELD_MARK, ci_held_line, review_hold_withheld,
+    MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     forget_review_reads, REVIEW_REFUSED,
@@ -2269,8 +2270,11 @@ def _loop(
             ci_held = [r for r in rows if review_held_for_ci(r)]
             # GRPH-2591. A hold that only waits on CI never ends when the PR
             # conflicts, or when no run was registered for the head. Bounce
-            # those on this pass. An unreadable PR stays the wait it was.
+            # those on this pass. A recorded URL whose PR cannot be read stays
+            # the CI wait it was. A row with no pull request at all is not that
+            # wait (GRPH-2776): CI never starts, and the line names the missing PR.
             kept_held: list[dict] = []
+            missing_pr: list[dict] = []
             for held_row in ci_held:
                 held_branch, held_head = review_ci_branch(repo, held_row, ci_logged)
                 if _release_if_ci_will_not_run(
@@ -2280,7 +2284,10 @@ def _loop(
                         logged=ci_logged, planner=planner, agent_id=agent_id,
                         allow_no_run=True):
                     continue
-                kept_held.append(held_row)
+                if _recorded_pr_url(held_row):
+                    kept_held.append(held_row)
+                else:
+                    missing_pr.append(held_row)
             ci_held = kept_held
             progress["ci_held"] = [{"item": str(r.get("id") or ""),
                                     "branch": str(r.get("branch") or "")} for r in ci_held]
@@ -2341,14 +2348,22 @@ def _loop(
             # GRPH-2444: `run` starts that cycle on the CI event, in this process, when it
             # holds between cycles (`hold_cycles`); otherwise the service's restart does.
             ci_held_now = {ci_held_line(r) for r in ci_held}
+            missing_now = {missing_pr_line(r) for r in missing_pr}
             wave.review_waits[:] = [w for w in wave.review_waits
-                                    if CI_HELD_MARK not in w or w in ci_held_now]
+                                    if ((CI_HELD_MARK not in w and MISSING_PR_MARK not in w)
+                                        or w in ci_held_now or w in missing_now)]
             for wait_line in sorted(ci_held_now):
                 if wait_line not in waits:
                     waits.append(wait_line)
                 if wait_line not in wave.review_waits:
                     wave.review_waits.append(wait_line)
                     observe.emit("review_waits_on_ci", detail=wait_line)
+            for wait_line in sorted(missing_now):
+                if wait_line not in waits:
+                    waits.append(wait_line)
+                if wait_line not in wave.review_waits:
+                    wave.review_waits.append(wait_line)
+                    observe.emit("review_waits_on_pr", detail=wait_line)
             for rid, running in ci_pending.items():
                 wait_line = f"{rid}: review_waits_on_ci ({running})"
                 if wait_line not in waits:

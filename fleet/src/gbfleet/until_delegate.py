@@ -1246,7 +1246,8 @@ def _joined(cluster: dict) -> list[str]:
 
 def plan(planner: Graphban, prd: str | None, max_workers: int,
          repo: Path | None = None, base: str = "", line: str | None = None,
-         acknowledge_reach: set[str] | None = None) -> dict:
+         acknowledge_reach: set[str] | None = None, *,
+         host: str = "", wave: str = "wave") -> dict:
     """What this wave WOULD delegate, without delegating it (GRPH-819).
 
     Reported after a real wave: "you cannot ask what a wave would delegate before it does —
@@ -1266,6 +1267,12 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     free, blocked = _free_and_blocked(clusters)
     would = [c for c in free[:max_workers]]
     outside_rows, no_file_rows = _scope_rows(planner, free, repo, base)
+    # GRPH-2776. The names a cut in this clone would take, one per seat the plan
+    # would hand out. Present only when the caller names the host: a plan with no
+    # host still prints what it printed before. Two clones of one machine pass the
+    # same host id and get disjoint names, because the clone id is part of each.
+    branches = (wt_mod.planned_branches(repo, wave or "wave", host, len(would))
+                if repo is not None and host else None)
     return {
         "prd": prd or None,
         "line": line or None,
@@ -1315,6 +1322,7 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
             "acknowledge_reach": sorted(
                 {str(i).strip() for i in acknowledge_reach if str(i).strip()}),
         }),
+        **({} if branches is None else {"branches": branches}),
     }
 
 
