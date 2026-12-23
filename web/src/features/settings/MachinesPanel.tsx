@@ -184,8 +184,12 @@ export interface TierFact {
   tier: string;
 }
 
-export interface TierWarning {
+export interface TierGap {
   tier: string;
+  /** "unserved" is the red warning; "untested" is a muted note naming the test command. */
+  kind: "unserved" | "untested";
+  /** untested only: an installed harness whose test would settle the tier. */
+  harness?: string;
 }
 
 /** Installed is the roster flag, not the AI-provider `state` (`not_offered` is still installed). */
@@ -204,6 +208,17 @@ export function isSignedIn(h: MachineHarness | undefined): boolean {
     && isInstalledHarness(h)
     && h.test_state === "available"
     && h.freshness === "current";
+}
+
+/**
+ * Installed but never tested: no dated test result (`available`/`not_signed_in`/`error`).
+ * Its signed-in state is unknown, not signed out (GRPH-2784).
+ */
+export function isUntestedHarness(h: MachineHarness): boolean {
+  return isInstalledHarness(h)
+    && h.test_state !== "available"
+    && h.test_state !== "not_signed_in"
+    && h.test_state !== "error";
 }
 
 export function harnessTitle(h: MachineHarness): string {
@@ -232,14 +247,18 @@ export function tiersListedFor(name: string, cells: TierFact[]): string {
 }
 
 /**
- * One warning per tier that nothing on this machine can serve.
+ * One gap per tier no harness on this machine is known to serve.
  *
  * A tier is the set of harnesses the catalog lists for it. The machine serves it when any
  * one of those is installed and signed in. Walking each cell as "the tier names this
  * harness" warns for every other catalog harness, including on a machine that has one
  * that would actually run (GRPH-2773).
+ *
+ * Of the rest, "unserved" needs none of the listed harnesses installed, or every installed
+ * one with a known signed-out or failed test. A tier with an installed but never-tested
+ * harness is "untested": unknown is not "cannot serve" (GRPH-2784).
  */
-export function tierWarnings(rows: MachineHarness[] | undefined, cells: TierFact[]): TierWarning[] {
+export function tierGaps(rows: MachineHarness[] | undefined, cells: TierFact[]): TierGap[] {
   const byName = new Map((rows ?? []).map((h) => [h.name, h]));
   const harnessesByTier = new Map<string, string[]>();
   const tierOrder: string[] = [];
@@ -253,16 +272,21 @@ export function tierWarnings(rows: MachineHarness[] | undefined, cells: TierFact
     }
     if (!listed.includes(cell.harness)) listed.push(cell.harness);
   }
-  const out: TierWarning[] = [];
+  const out: TierGap[] = [];
   for (const tier of tierOrder) {
-    const listed = harnessesByTier.get(tier) ?? [];
-    if (listed.some((name) => isSignedIn(byName.get(name)))) continue;
-    out.push({ tier });
+    const listed = (harnessesByTier.get(tier) ?? []).map((name) => byName.get(name));
+    if (listed.some(isSignedIn)) continue;
+    const untested = listed.filter((h): h is MachineHarness => !!h && isUntestedHarness(h));
+    if (untested.length > 0) {
+      out.push({ tier, kind: "untested", harness: untested[0].name });
+    } else {
+      out.push({ tier, kind: "unserved" });
+    }
   }
   return out;
 }
 
-export function warningText(w: TierWarning): string {
+export function warningText(w: { tier: string }): string {
   return `nothing here can serve ${w.tier}`;
 }
 
@@ -423,7 +447,9 @@ function MachineHarnesses({
   }
   const installed = rows.filter(isInstalledHarness);
   const missing = rows.filter((h) => !isInstalledHarness(h));
-  const warnings = read === "ready" ? tierWarnings(rows, cells) : [];
+  const gaps = read === "ready" ? tierGaps(rows, cells) : [];
+  const warnings = gaps.filter((g) => g.kind === "unserved");
+  const untested = gaps.filter((g) => g.kind === "untested");
   return (
     <div className="mt-3 border-t border-line pt-3" data-testid="machine-harnesses">
       {warnings.length > 0 ? (
@@ -431,6 +457,15 @@ function MachineHarnesses({
           {warnings.map((w) => (
             <li key={w.tier} role="status" data-testid="tier-warning" className="text-[13px] text-danger">
               {warningText(w)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {untested.length > 0 ? (
+        <ul className="mb-2 space-y-1" data-testid="tier-untested-notes">
+          {untested.map((g) => (
+            <li key={g.tier} role="status" data-testid="tier-untested" className="text-[13px] text-muted">
+              {g.tier}: not tested yet — <code className="font-mono text-fg-2">gban harness test {g.harness}</code>
             </li>
           ))}
         </ul>
