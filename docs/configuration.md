@@ -19,6 +19,7 @@ This file is the environment variables only. Screens and per-box choices are in 
 | `JWT_SECRET` | dev placeholder | **Set a long random value in production** (≥ 32 bytes) |
 | `ACCESS_TOKEN_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `14` | Refresh token lifetime |
+| `AGENT_KEY_IDLE_HOURS` | `24` | How long a session-owned agent key may go unused before it is revoked: `12` or `24`, nothing else. `gban` and `gbfleet` renew an idled-out key from the machine's session. Person- and org-owned keys idle out after 30 days, with an alert to the owner 7 days before (GRPH-P137) |
 | `JWT_ALGORITHM` | `HS256` | Signing algorithm. Changing it invalidates every issued token |
 | `REQUIRE_STRONG_SECRET` | `false` | **Refuses to boot** on a weak or default `JWT_SECRET` rather than warning. Set it on anything exposed |
 | `MIN_PASSWORD_LENGTH` | `8` | Minimum on signup and password change |
