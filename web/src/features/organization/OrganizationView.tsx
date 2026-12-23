@@ -11,6 +11,7 @@ import {
   useOrgs,
   useRevokeInvite,
 } from "@/lib/queries";
+import { copyText, selectText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
 import type { Invite, Org, OrgRole } from "@/lib/types";
 
@@ -173,13 +174,25 @@ function InviteRow({
 }) {
   const revoke = useRevokeInvite(org.id);
   const [copied, setCopied] = React.useState(false);
+  // Copy failed (plain http, no clipboard API): show the URL selected for a manual copy.
+  const [manual, setManual] = React.useState(false);
+  const urlRef = React.useRef<HTMLSpanElement>(null);
 
-  function copyLink() {
-    navigator.clipboard?.writeText(invite.accept_url).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+  async function copyLink() {
+    const ok = await copyText(invite.accept_url);
+    if (!ok) {
+      setCopied(false);
+      setManual(true);
+      return;
+    }
+    setManual(false);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   }
+
+  React.useEffect(() => {
+    if (manual && urlRef.current) selectText(urlRef.current);
+  }, [manual]);
 
   return (
     <div className={`flex items-center gap-3 px-4 py-3 ${first ? "" : "border-t border-line"}`}>
@@ -188,11 +201,19 @@ function InviteRow({
         <div className="font-mono text-[10px] uppercase tracking-wide text-faint">
           {invite.role}
         </div>
+        {manual && (
+          <div className="mt-1 text-small text-faint">
+            <span ref={urlRef} className="block truncate font-mono text-[10.5px]" data-testid="invite-url">
+              {invite.accept_url}
+            </span>
+            Press ⌘C / Ctrl+C to copy.
+          </div>
+        )}
       </div>
       {manage && (
         <>
           <button
-            onClick={copyLink}
+            onClick={() => void copyLink()}
             title="Copy invite link"
             className="flex items-center gap-1 rounded-md px-2 py-1 text-small text-muted hover:bg-surface-3 hover:text-fg"
           >
