@@ -1204,6 +1204,8 @@ def handle_completion(body: dict, timeout: float | None = None, run=_exec) -> tu
 
 #: The machine report's probe (GRPH-P106 Detection, `machine._probe_bridge`).
 PROBE_PATH = "/v1/harnesses/{name}/probe"
+#: The web Test button asks the bridge for the same run as `gban harness test` (GRPH-2763).
+TEST_PATH = "/v1/harnesses/{name}/test"
 #: A probe is one tiny answer; it gives up well before the report's own wait on it.
 PROBE_TIMEOUT = 30.0
 PROBE_PROMPT = "Reply with the single word: ok"
@@ -1238,7 +1240,8 @@ def handle_probe(body: dict, timeout: float | None = None, run=_exec) -> tuple[i
 
 
 def chat_routes() -> dict:
-    return {("POST", COMPLETIONS_PATH): handle_completion, ("GET", PROBE_PATH): handle_probe}
+    return {("POST", COMPLETIONS_PATH): handle_completion, ("GET", PROBE_PATH): handle_probe,
+            ("POST", TEST_PATH): handle_harness_test}
 
 
 # --------------------------------------------------------------------------- `gban harness test` (GRPH-2762)
@@ -1598,17 +1601,60 @@ def adapter_for_test(name: str) -> ChildPrompt:
     return ChildPrompt(name)
 
 
-def test_command(name: str, *, server: str | None = None, project: str | None = None,
-                 as_json: bool = False) -> int:
-    """Print the test, remember it, and send it. A box that cannot be reached is an
-    UNKNOWN line naming that server; the result stays for the next machine report."""
-    from gban import doctor, machine
+def handle_harness_test(body: dict) -> tuple[int, dict]:
+    """One `gban harness test` for `body["name"]`, answered as JSON.
 
+    `tested_at` is when this bridge finished it. The box stores that separately from
+    the time the reply arrived, so a result that sat on the machine does not read as
+    if it had just run."""
+    name = str((body or {}).get("name") or "")
     result = run_harness_test(name)
+    tested_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return 200, {**result, "name": name, "tested_at": tested_at}
+
+
+def uninstalled_install(name: str) -> str | None:
+    """The install command when `name` is on the roster and its binary is not on PATH.
+
+    None when the roster does not name it — that is not "not installed", and the test
+    still runs so the failure says why it could not start — or when the binary is there.
+    An empty install command is still a command to name (`no install command`), because
+    a missing line must not read as a harness that was tested."""
+    from gban import machine
+
+    entry = next((row for row in (machine.roster().get("entries") or [])
+                  if row.get("name") == name), None)
+    if entry is None:
+        return None
+    binary = str(entry.get("binary") or name)
+    if shutil.which(binary):
+        return None
+    return str(entry.get("install") or "").strip() or "no install command"
+
+
+def _print_result(result: dict, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps({k: result[k] for k in ("state", "reply", "seconds", "detail")}))
     else:
         print(format_test_result(result))
+
+
+def test_command(name: str, *, server: str | None = None, project: str | None = None,
+                 as_json: bool = False) -> int:
+    """Print the test, remember it, and send it. A box that cannot be reached is an
+    UNKNOWN line naming that server; the result stays for the next machine report.
+
+    A harness the roster names that is not on PATH exits non-zero, names the install
+    command, and does not start a test: no home, no lock, no process, no report."""
+    from gban import doctor, machine
+
+    install = uninstalled_install(name)
+    if install is not None:
+        result = _result("error", "", 0.0, f"{name} is not installed — {install}")
+        _print_result(result, as_json=as_json)
+        return 1
+    result = run_harness_test(name)
+    _print_result(result, as_json=as_json)
     for line in machine.publish_test(name, result, server=server, project=project):
         print(doctor.render([line]))
     return 0 if result["state"] == "available" else 1

@@ -10,19 +10,20 @@
  * Switching project refetches that project's map. A successful rescan re-reads the
  * stored report and does not say the machine can't be reached.
  */
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider, useProjectCtx } from "@/features/ProjectContext";
 import { RESCAN_COMMAND, MachinesPanel } from "@/features/settings/MachinesPanel";
-import type { FleetTierCell, FleetTierMap, Machine, MachineHarness, Project, Session } from "@/lib/types";
+import type { FleetTierCell, FleetTierMap, HarnessTestResult, Machine, MachineHarness, Project, Session } from "@/lib/types";
 
 const api = vi.hoisted(() => ({
   machines: vi.fn(),
   removeMachine: vi.fn(),
+  testMachineHarness: vi.fn(),
   projects: vi.fn(),
   fleetTierMap: vi.fn(),
   sessions: vi.fn(),
@@ -81,14 +82,15 @@ function machine(over: Partial<Machine> = {}): Machine {
   return {
     id: "mch_1", machine_id: "gbm_1", label: "laptop", os: "Darwin", gban_version: "0.8.0",
     gbfleet_version: "0.18.0", harnesses: ["claude"], state: "clean", fail_count: 0, projects: {},
-    first_reported_at: now, last_reported_at: now, harness_states: [], ...over,
+    first_reported_at: now, last_reported_at: now, harness_states: [],
+    bridge_reachable: true, ...over,
   };
 }
 
 const QWEN_INSTALL = "curl -fsSL https://example.test/install-qwen.sh | bash";
 
-function show(path = "/p/CORE/fleet") {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function show(path = "/p/CORE/fleet", client?: QueryClient) {
+  const qc = client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[path]}>
@@ -108,6 +110,7 @@ function SwitchTo({ id }: { id: string }) {
 
 beforeEach(() => {
   api.machines.mockReset();
+  api.testMachineHarness.mockReset();
   api.fleetTierMap.mockReset();
   api.projects.mockReset();
   api.sessions.mockReset();
@@ -357,5 +360,111 @@ describe("Settings → Sessions (GRPH-P137, GRPH-2719)", () => {
   it("an empty list says no sign-ins recorded yet — not that everything is signed out", async () => {
     renderSessions([]);
     expect(await screen.findByTestId("sessions-empty")).toHaveTextContent("No sign-ins recorded yet");
+  });
+});
+
+describe("Settings → Machines web Test (GRPH-2763)", () => {
+  afterEach(() => focusManager.setFocused(undefined));
+
+  function answered(over: Partial<HarnessTestResult> = {}): HarnessTestResult {
+    const at = new Date().toISOString();
+    return {
+      reachable: true, name: "claude", state: "available", reply: "pong from the bridge",
+      detail: "pong from the bridge", tested_at: at, received_at: at, seconds: 0.4,
+      command: "gban harness test claude", ...over,
+    };
+  }
+
+  it("calls the bridge when it is reachable and shows the reply and the time", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [
+        harness({ reply: "old" }),
+        harness({ name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4" }),
+      ],
+    })]);
+    let release: (value: HarnessTestResult) => void = () => {};
+    api.testMachineHarness.mockImplementation(
+      () => new Promise<HarnessTestResult>((resolve) => { release = resolve; }),
+    );
+    show();
+    const claude = await screen.findByRole("button", { name: "Test claude" });
+    const grok = screen.getByRole("button", { name: "Test grok" });
+    await userEvent.click(claude);
+    expect(await screen.findByTestId("testing-claude")).toHaveTextContent(/Testing… \d+s/);
+    expect(claude).toBeDisabled();
+    expect(grok).toBeEnabled();
+    await userEvent.click(claude);
+    expect(api.testMachineHarness).toHaveBeenCalledTimes(1);
+    expect(api.testMachineHarness).toHaveBeenCalledWith("mch_1", "claude");
+    const calls = api.machines.mock.calls.length;
+    release(answered());
+    const result = await screen.findByTestId("test-result-claude");
+    expect(result).toHaveTextContent("pong from the bridge");
+    expect(result).toHaveTextContent(/tested \d+s ago/);
+    await waitFor(() => expect(api.machines.mock.calls.length).toBeGreaterThan(calls));
+    expect(screen.queryByTestId("testing-claude")).toBeNull();
+    expect(screen.getByRole("button", { name: "Test claude" })).toBeEnabled();
+  });
+
+  it("shows the command and the last result when the bridge is not reachable", async () => {
+    const tested = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    api.machines.mockResolvedValue([machine({
+      bridge_reachable: false,
+      harness_states: [harness({ reply: "pong from last time", tested_at: tested })],
+    })]);
+    show();
+    const row = await screen.findByTestId("harness-claude");
+    expect(within(row).queryByRole("button", { name: "Test claude" })).toBeNull();
+    expect(within(row).getByTestId("test-command-claude")).toHaveTextContent("gban harness test claude");
+    expect(within(row).getByTestId("test-result-claude")).toHaveTextContent("pong from last time");
+    expect(within(row).getByTestId("test-result-claude")).toHaveTextContent("tested 5m ago");
+    expect(api.testMachineHarness).not.toHaveBeenCalled();
+  });
+
+  it("shows a refused connection at once and keeps the last result", async () => {
+    const tested = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness({ reply: "pong from last time", tested_at: tested })],
+    })]);
+    api.testMachineHarness.mockResolvedValue(answered({
+      reachable: false, reply: "", detail: "bridge connection refused: connection refused",
+      tested_at: null, received_at: null, state: "error", seconds: 0,
+    }));
+    show();
+    const row = await screen.findByTestId("harness-claude");
+    await userEvent.click(within(row).getByRole("button", { name: "Test claude" }));
+    expect(await within(row).findByTestId("test-error-claude")).toHaveTextContent(
+      "bridge connection refused: connection refused");
+    expect(within(row).getByTestId("test-result-claude")).toHaveTextContent("pong from last time");
+    expect(within(row).queryByTestId("testing-claude")).toBeNull();
+  });
+
+  it("a failed load shows the banner and does not keep the machines it already showed", async () => {
+    api.machines.mockResolvedValue([machine({ label: "laptop" })]);
+    show();
+    await screen.findByText("laptop");
+    api.machines.mockRejectedValue(new Error("offline"));
+    await userEvent.click(screen.getByRole("button", { name: "Rescan laptop" }));
+    expect(await screen.findByTestId("machines-load-error")).toHaveTextContent("Could not load machines");
+    expect(screen.queryByTestId("machine-row")).toBeNull();
+    expect(screen.queryByText("laptop")).toBeNull();
+  });
+
+  it("refetches when the window regains focus", async () => {
+    api.machines.mockResolvedValue([machine({ label: "laptop" })]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 15_000 } },
+    });
+    show("/p/CORE/fleet", qc);
+    await screen.findByText("laptop");
+    api.machines.mockResolvedValue([machine({ label: "desk-after-focus" })]);
+    const calls = api.machines.mock.calls.length;
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await waitFor(() => expect(api.machines.mock.calls.length).toBeGreaterThan(calls));
+    expect(await screen.findByText("desk-after-focus")).toBeTruthy();
+    expect(screen.queryByText("laptop")).toBeNull();
   });
 });

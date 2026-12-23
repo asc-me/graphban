@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -268,6 +269,14 @@ def _merge_signed_in(previous: dict | None, incoming) -> dict:
             prev_when is None or inc_when >= prev_when):
         out["test_state"] = inc_state
         out["tested_at"] = inc_when.isoformat()
+        # When the box took the result, not when the test ran. A result that was held
+        # on the machine and posted later keeps an older `tested_at` and a new receipt.
+        out["received_at"] = utcnow().isoformat()
+        reply = _clip(out.get("reply"), 200)
+        if reply:
+            out["reply"] = reply
+        else:
+            out.pop("reply", None)
         if inc_state == "available":
             out["last_available_at"] = inc_when.isoformat()
         elif prev_good is not None:
@@ -277,6 +286,12 @@ def _merge_signed_in(previous: dict | None, incoming) -> dict:
     elif prev_state in _TEST_STATES and prev_when is not None:
         out["test_state"] = prev_state
         out["tested_at"] = prev_when.isoformat()
+        kept_received = _parse_time(prev.get("received_at"))
+        if kept_received is not None:
+            out["received_at"] = kept_received.isoformat()
+        kept_reply = _clip(prev.get("reply"), 200)
+        if kept_reply:
+            out["reply"] = kept_reply
         if prev_good is not None:
             out["last_available_at"] = prev_good.isoformat()
         else:
@@ -331,6 +346,12 @@ def _harness(h, same_host: bool, roster: dict | None = None) -> dict:
         last_good = _parse_time(h.get("last_available_at"))
         if last_good is not None:
             out["last_available_at"] = last_good.isoformat()
+    reply = _clip(h.get("reply"), 200)
+    if reply:
+        out["reply"] = reply
+    received = _parse_time(h.get("received_at"))
+    if received is not None:
+        out["received_at"] = received.isoformat()
     return out
 
 
@@ -376,9 +397,11 @@ def _harness_view(h: dict) -> dict:
     name, label = h["name"], OFFERED_HARNESSES.get(h["name"], h["name"])
     out = {"name": name, "label": label, "installed": h["installed"], "version": h["version"],
            "same_host": h["same_host"], "available": False, "command": "", "detail": h["detail"]}
-    for key in ("display_name", "vendor", "install", "sign_in"):
+    for key in ("display_name", "vendor", "install", "sign_in", "reply"):
         if h.get(key):
             out[key] = h[key]
+    if h.get("received_at"):
+        out["received_at"] = h["received_at"]
     if not h["installed"]:
         return {**out, "state": "not_installed"}
     if name not in OFFERED_HARNESSES:
@@ -449,6 +472,148 @@ def use_harness(db: Session, user, project_id: str, name: str) -> Credential:
     return cred
 
 
+#: The web Test waits this long for the bridge (GRPH-2763). The bridge's own test gives
+#: up at 30s; these extra seconds are the margin for that reply to reach the box.
+WEB_TEST_TIMEOUT = 35.0
+#: A connection that is refused fails inside this, not after the test's own wait.
+WEB_TEST_CONNECT_TIMEOUT = 3.0
+NO_REPLY_FROM_MACHINE = "no reply from the machine"
+
+
+class BridgeRefused(Exception):
+    """The bridge did not accept the connection. The test did not start."""
+
+
+class BridgeSilent(Exception):
+    """The bridge was asked and did not answer before WEB_TEST_TIMEOUT."""
+
+
+def harness_test_command(name: str) -> str:
+    return f"gban harness test {name}"
+
+
+def _bridge_reachable(m: Machine, rows: list[dict]) -> bool:
+    """The box can call this machine's bridge: the report is from this host and a token is held.
+
+    A remote machine is never reachable from here. A same-host report that left no token
+    cannot authenticate, so the page shows the command instead of a button that would fail.
+    The token itself is not part of this answer."""
+    return bool(m.bridge_token) and any(h.get("same_host") for h in rows)
+
+
+def _bridge_base() -> str:
+    from app.providers.local_harness import DEFAULT_BASE_URL
+    return DEFAULT_BASE_URL.rstrip("/")
+
+
+def _call_bridge(token: str, name: str) -> dict:
+    """POST the bridge's test route. A refused connection raises BridgeRefused at once.
+    Silence until WEB_TEST_TIMEOUT raises BridgeSilent."""
+    import httpx
+
+    url = _bridge_base() + "/harnesses/" + urllib.parse.quote(name, safe="") + "/test"
+    timeout = httpx.Timeout(WEB_TEST_TIMEOUT, connect=WEB_TEST_CONNECT_TIMEOUT)
+    try:
+        response = httpx.post(
+            url, headers={"Authorization": f"Bearer {token}"}, timeout=timeout)
+    except httpx.ConnectError as exc:
+        raise BridgeRefused(str(exc) or "connection refused") from exc
+    except httpx.TimeoutException as exc:
+        raise BridgeSilent(str(exc) or NO_REPLY_FROM_MACHINE) from exc
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise BridgeRefused("bridge answered with something that is not JSON") from exc
+    if not isinstance(body, dict):
+        raise BridgeRefused("bridge answered with something that is not a test result")
+    if response.status_code == 401:
+        raise BridgeRefused("the bridge refused the token")
+    if response.status_code >= 400:
+        err = body.get("error") if isinstance(body.get("error"), dict) else {}
+        message = str(err.get("message") or body.get("detail") or response.status_code)
+        raise BridgeRefused(message[:200])
+    return body
+
+
+def _unreachable(name: str, detail: str) -> dict:
+    return {"reachable": False, "name": name, "state": "error", "reply": "",
+            "detail": detail[:300], "tested_at": None, "received_at": None,
+            "seconds": 0, "command": harness_test_command(name)}
+
+
+def _store_web_test(db: Session, m: Machine, name: str, result: dict) -> dict:
+    """Write one harness's test onto the machine. Display fields already stored stay."""
+    rows = list(m.harnesses or [])
+    prior = next((h for h in rows if isinstance(h, dict) and h.get("name") == name), None)
+    if prior is None:
+        raise LookupError(name)
+    tested = _parse_time(result.get("tested_at")) or utcnow()
+    state = str(result.get("state") or "error")
+    if state not in _TEST_STATES:
+        state = "error"
+    # The sentence a person reads. The bridge puts it on `reply` or, when that is
+    # empty, on `detail` (what `gban harness test` sends). An empty one stays empty.
+    text = _clip(result.get("reply") or result.get("detail"), 200)
+    # `state` and `detail` on the stored row are the probe the report carried. The
+    # test outcome goes to `test_state` / `reply`. Writing the test over `state`
+    # would take an offered harness off the box's own AI because one test timed out.
+    incoming = {**prior, "name": name, "state": state, "detail": prior.get("detail") or "",
+                "tested_at": tested.isoformat(), "reply": text}
+    merged = _merge_signed_in(prior, incoming)
+    if "state" in prior:
+        merged["state"] = prior.get("state")
+    else:
+        merged.pop("state", None)
+    merged["detail"] = prior.get("detail") or ""
+    stored = _harness(merged, bool(prior.get("same_host")))
+    m.harnesses = [stored if isinstance(h, dict) and h.get("name") == name else h for h in rows]
+    db.commit()
+    db.refresh(m)
+    return stored
+
+
+def test_harness(db: Session, user, row_id: str, name: str) -> dict:
+    """Run `name`'s test through this machine's bridge, or say the bridge cannot be reached.
+
+    A refused connection returns at once and leaves the last stored result alone.
+    Silence for WEB_TEST_TIMEOUT is recorded as `error` with "no reply from the machine".
+    A result keeps the bridge's `tested_at` and the time this box received it.
+    """
+    name = _clip(name, 40)
+    if not name:
+        raise LookupError(name)
+    m = db.get(Machine, row_id)
+    if m is None or m.user_id != user.id:
+        raise LookupError(row_id)
+    rows = _harness_rows(m)
+    if not any(h.get("name") == name for h in rows):
+        raise LookupError(name)
+    if not _bridge_reachable(m, rows):
+        return _unreachable(name, "the harness bridge on this machine is not reachable from here")
+    token = secrets.decrypt(m.bridge_token) if m.bridge_token else ""
+    if not token:
+        return _unreachable(name, "no bridge token is held for this machine")
+    try:
+        body = _call_bridge(token, name)
+    except BridgeRefused as exc:
+        return _unreachable(name, f"bridge connection refused: {exc}")
+    except BridgeSilent:
+        body = {"state": "error", "reply": "", "detail": NO_REPLY_FROM_MACHINE,
+                "seconds": WEB_TEST_TIMEOUT}
+    stored = _store_web_test(db, m, name, body)
+    # The reply is the test. `stored["detail"]` is still the probe's sentence, and
+    # returning that here would show the old probe line as this test's result.
+    shown = stored.get("reply") or ""
+    return {"reachable": True, "name": name,
+            "state": stored.get("test_state") or "error",
+            "reply": shown,
+            "detail": shown,
+            "tested_at": stored.get("tested_at"),
+            "received_at": stored.get("received_at"),
+            "seconds": body.get("seconds") or 0,
+            "command": harness_test_command(name)}
+
+
 def _host_addresses() -> set[str]:
     """Addresses the server's own host reaches this process from: inside a container that is
     the default gateway (Linux Docker bridge), and the names Docker Desktop publishes for the
@@ -493,17 +658,43 @@ def _state(lines: list[dict]) -> str:
     return "clean"
 
 
+def _shown_reply(h: dict) -> str:
+    """The last result a person reads on the row.
+
+    The offer lens overwrites `detail` with why the harness cannot be chosen for the
+    box's own chat. That sentence is not the test. A stored `reply` wins. A report
+    that only carried the text in `detail` — what `gban harness test` sends — is
+    still a result, and an empty one stays empty rather than borrowing the offer line."""
+    reply = _clip(h.get("reply"), 200)
+    if reply:
+        return reply
+    if str(h.get("test_state") or "") in _TEST_STATES:
+        return _clip(h.get("detail"), 200)
+    return ""
+
+
+def _state_row(h: dict, now: datetime) -> dict:
+    row = {**_harness_view(h), **_signed_in_view(h, now)}
+    shown = _shown_reply(h)
+    if shown:
+        row["reply"] = shown
+    else:
+        row.pop("reply", None)
+    return row
+
+
 def view(m: Machine) -> dict:
     rows = _harness_rows(m)
     now = utcnow()
     out = {"id": m.id, "machine_id": m.machine_id, "label": m.label, "os": m.os,
            "gban_version": m.gban_version, "gbfleet_version": m.gbfleet_version,
            "harnesses": [h["name"] for h in rows if h["installed"]],
-           "harness_states": [{**_harness_view(h), **_signed_in_view(h, now)} for h in rows],
+           "harness_states": [_state_row(h, now) for h in rows],
            "state": m.state,
            "fail_count": m.fail_count, "projects": m.projects or {},
            "first_reported_at": m.first_reported_at.isoformat(),
-           "last_reported_at": m.last_reported_at.isoformat()}
+           "last_reported_at": m.last_reported_at.isoformat(),
+           "bridge_reachable": _bridge_reachable(m, rows)}
     roster = _roster_view(rows)
     if roster is not None:
         out["roster"] = roster

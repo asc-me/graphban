@@ -134,6 +134,23 @@ def use_harness(name: str, project_id: str, db: Session = Depends(get_db),
     return {"project_id": project_id, "credential_id": cred.id, "state": cred.state}
 
 
+@router.post("/{machine_row_id}/harnesses/{name}/test")
+def test_machine_harness(machine_row_id: str, name: str, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    """Run this harness's test through the machine's bridge (GRPH-2763).
+
+    Same host and a held token: the box calls the bridge and stores the reply, with the
+    time the test ran and the time it was received. Anything else — including a connection
+    the bridge refuses — returns `reachable: false` and `gban harness test <name>` without
+    replacing the last result. Silence for 35s is stored as `error` with detail
+    "no reply from the machine". 404 when the machine is not the caller's or the harness
+    is not on its report."""
+    try:
+        return svc.test_harness(db, user, machine_row_id, name)
+    except LookupError:
+        raise HTTPException(404, "machine or harness not found") from None
+
+
 @router.delete("/{machine_row_id}", status_code=204)
 def remove_machine(machine_row_id: str, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
