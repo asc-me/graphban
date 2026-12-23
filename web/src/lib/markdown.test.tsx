@@ -3,7 +3,8 @@
  * follows a blank line or a heading, and is what the item drawer's description renders through.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import React from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -479,5 +480,133 @@ describe("GRPH-2704 diagram citations", () => {
     expectUnresolved(diagram, MISSING_PRD, "renamed section");
     expect(diagram.querySelectorAll('a[data-citation-state="resolved"]')).toHaveLength(4);
     expect(diagram.querySelectorAll('a[data-citation-state="unresolved"]')).toHaveLength(4);
+  });
+});
+
+function EditorHarness({ initial }: { initial: string }) {
+  const [value, setValue] = React.useState(initial);
+  return (
+    <div>
+      <Markdown source={value} onChange={setValue} />
+      <textarea data-testid="edited-body" readOnly value={value} />
+    </div>
+  );
+}
+
+function editedBody(): string {
+  return (screen.getByTestId("edited-body") as HTMLTextAreaElement).value;
+}
+
+describe("GRPH-2708 visual editor", () => {
+  const sketchFence = [
+    "```sketch",
+    '{"shapes":[{"id":"a","kind":"rectangle","x":0,"y":0,"w":10,"h":10,"label":"A","style":{}}],"arrows":[]}',
+    "```",
+  ].join("\n");
+
+  const flowchartDoc = [
+    "Intro line.",
+    "",
+    "```mermaid",
+    "flowchart TD",
+    "    A[Start]",
+    "    A --> B",
+    "    B[End]",
+    "    C[Keep]",
+    "%% note",
+    "```",
+    "",
+    sketchFence,
+    "",
+    "After the diagram.",
+  ].join("\n");
+
+  it("writes a flowchart edit into that block and leaves every other byte", () => {
+    render(<EditorHarness initial={flowchartDoc} />);
+    fireEvent.click(screen.getByTestId("diagram-add-node"));
+    fireEvent.change(screen.getByLabelText("Label for N1"), { target: { value: "Ready" } });
+    fireEvent.change(screen.getByTestId("diagram-connect-from"), { target: { value: "N1" } });
+    fireEvent.change(screen.getByTestId("diagram-connect-to"), { target: { value: "C" } });
+    fireEvent.click(screen.getByTestId("diagram-connect"));
+    fireEvent.change(screen.getByLabelText("Shape for B"), { target: { value: "diamond" } });
+    const edge = screen.getAllByTestId("diagram-edge").find(
+      (item) => item.getAttribute("data-from") === "A" && item.getAttribute("data-to") === "B",
+    );
+    fireEvent.click(within(edge!).getByTestId("diagram-delete-edge"));
+
+    const expected = [
+      "Intro line.",
+      "",
+      "```mermaid",
+      "flowchart TD",
+      "    A[Start]",
+      "    B{End}",
+      "    C[Keep]",
+      "%% note",
+      "    N1[Ready]",
+      "    N1 --> C",
+      "```",
+      "",
+      sketchFence,
+      "",
+      "After the diagram.",
+    ].join("\n");
+    expect(editedBody()).toBe(expected);
+  });
+
+  it("opens a state diagram and an ER diagram in the visual editor", () => {
+    const { unmount } = render(<EditorHarness initial={"```mermaid\nstateDiagram-v2\n  [*] --> Idle\n```"} />);
+    expect(screen.getByTestId("diagram-editor").getAttribute("data-diagram-kind")).toBe("state");
+    expect(screen.queryByTestId("diagram-text-editor")).toBeNull();
+    unmount();
+    render(<EditorHarness initial={"```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER : places\n```"} />);
+    expect(screen.getByTestId("diagram-editor").getAttribute("data-diagram-kind")).toBe("er");
+    expect(screen.queryByTestId("diagram-text-editor")).toBeNull();
+  });
+
+  it("opens an unsupported diagram type in the text editor and names the type", () => {
+    const source = ["Before", "", "```mermaid", "sequenceDiagram", "  Alice->>Bob: hi", "```", "", "After"].join("\n");
+    render(<EditorHarness initial={source} />);
+    const note = screen.getByTestId("diagram-editor-note");
+    expect(note.textContent).toContain("sequenceDiagram");
+    expect(screen.queryByTestId("diagram-add-node")).toBeNull();
+    const area = screen.getByTestId("diagram-source") as HTMLTextAreaElement;
+    expect(area.value).toContain("Alice->>Bob: hi");
+    fireEvent.change(area, { target: { value: "sequenceDiagram\n  Alice->>Bob: edited" } });
+    expect(editedBody()).toBe(
+      ["Before", "", "```mermaid", "sequenceDiagram", "  Alice->>Bob: edited", "```", "", "After"].join("\n"),
+    );
+  });
+
+  it("keeps a sketch arrow attached when its shape moves and writes the new position", () => {
+    const scene: SketchScene = {
+      shapes: [
+        { id: "a", kind: "rectangle", x: 10, y: 10, w: 40, h: 20, label: "A", style: {} },
+        { id: "b", kind: "ellipse", x: 120, y: 10, w: 40, h: 20, label: "B", style: {} },
+      ],
+      arrows: [{ from: "a", to: "b", label: "go" }],
+    };
+    const source = ["Head", "", "```sketch", serialiseSketch(scene), "```", "", "Tail"].join("\n");
+    const { container } = render(<EditorHarness initial={source} />);
+    const arrow = container.querySelector("[data-testid=sketch-arrow] line");
+    const before = arrow?.getAttribute("x1");
+    const shape = container.querySelector('[data-shape-id="a"]')!;
+    fireEvent.pointerDown(shape, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(shape, { clientX: 25, clientY: 4, pointerId: 1 });
+    fireEvent.pointerUp(shape, { clientX: 25, clientY: 4, pointerId: 1 });
+
+    const next = editedBody();
+    expect(next.startsWith("Head\n\n```sketch\n")).toBe(true);
+    expect(next.endsWith("\n```\n\nTail")).toBe(true);
+    const open = next.indexOf("```sketch\n") + "```sketch\n".length;
+    const body = next.slice(open, next.indexOf("\n```", open));
+    const parsed = parseSketch(body);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.scene.shapes.find((item) => item.id === "a")).toMatchObject({ x: 35, y: 14 });
+    expect(parsed.scene.shapes.find((item) => item.id === "b")).toMatchObject({ x: 120, y: 10 });
+    expect(parsed.scene.arrows).toEqual([{ from: "a", to: "b", label: "go" }]);
+    const moved = container.querySelector("[data-testid=sketch-arrow] line");
+    expect(moved?.getAttribute("x1")).not.toBe(before);
   });
 });
