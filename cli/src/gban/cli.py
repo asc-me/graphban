@@ -272,7 +272,8 @@ def _parser() -> argparse.ArgumentParser:
                      "(launchd / systemd) that restarts it when it cannot bind. It binds "
                      "loopback, plus the Docker bridge address on Linux — never 0.0.0.0, a "
                      "LAN or a Wi-Fi interface — and every request needs the bridge token. "
-                     "`test <name>` runs one short prompt through that harness."))
+                     "`test <name>` runs one short prompt through that harness. "
+                     "`list` prints every roster harness on this machine."))
     hdo = hcmd.add_subparsers(dest="harness_act", required=True)
     for name, text in (("serve", "run the bridge in the foreground (what the service runs)"),
                        ("install", "mint the token, write and load the service"),
@@ -288,6 +289,11 @@ def _parser() -> argparse.ArgumentParser:
     test_cmd = hdo.add_parser(
         "test", help="run one short prompt through a harness and print the reply")
     test_cmd.add_argument("name", help="harness name, as the roster spells it")
+    list_cmd = hdo.add_parser(
+        "list", help="print every roster harness, its state, and the tier it serves")
+    list_cmd.add_argument(
+        "--rescan", action="store_true",
+        help="re-detect and send a fresh harness report")
 
     scan_cmd = sub.add_parser(
         "scan", help="run the installed code-health scanners at a sha and record them",
@@ -2326,13 +2332,17 @@ def cmd_rules(args) -> int:
 
 
 def cmd_harness(args) -> int:
-    """`harness serve|install|uninstall|status|test` (GRPH-P106 Bridge, GRPH-2762).
+    """`harness serve|install|uninstall|status|test|list` (GRPH-P106 Bridge, GRPH-2762, GRPH-2764).
 
     `test` needs no session to run the prompt. Sending the result does, and a box that
     cannot be reached is printed as UNKNOWN rather than failing the line that showed
-    the reply."""
+    the reply. `list` prints without a session; the tier map and `--rescan` name the
+    server when they cannot be reached."""
     h = harness_mod
     try:
+        if args.harness_act == "list":
+            return h.list_command(server=args.server, project=args.project,
+                                  rescan=args.rescan, as_json=args.as_json)
         if args.harness_act == "test":
             return h.test_command(args.name, server=args.server, project=args.project,
                                   as_json=args.as_json)
