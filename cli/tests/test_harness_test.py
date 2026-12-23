@@ -55,9 +55,22 @@ def _no_gbfleet(monkeypatch):
     monkeypatch.setattr(machine, "_read_gbfleet_roster", lambda: {"ok": False, "installed": False})
 
 
+def _claude_on_path(monkeypatch):
+    """`gban harness test` stops when `which` cannot see a roster binary.
+
+    These three commands are about a harness that started. The runner's PATH is
+    not that fact: Windows CI has no `claude`, so the real lookup takes the
+    not-installed exit before the adapter runs."""
+    monkeypatch.setattr(
+        harness.shutil, "which",
+        lambda binary: "/bin/claude" if binary == "claude" else None,
+    )
+
+
 def test_a_reply_prints_available_the_reply_and_the_time(home, monkeypatch, capsys):
     """Acceptance: a fake adapter that replies. The command prints all three."""
     reply = _Reply("pong from the fake\nand a second line")
+    _claude_on_path(monkeypatch)
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: reply)
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
@@ -71,6 +84,7 @@ def test_a_reply_prints_available_the_reply_and_the_time(home, monkeypatch, caps
 def test_no_reply_prints_error_after_the_time_limit(home, monkeypatch, capsys):
     """Acceptance: a fake that never replies. The limit wins, and the line says no reply."""
     hang = _Hang()
+    _claude_on_path(monkeypatch)
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: hang)
     monkeypatch.setattr(harness, "TEST_TIMEOUT", 0.2)
     code = main(["harness", "test", "claude"])
@@ -92,6 +106,7 @@ def test_a_spawn_refusal_is_could_not_start_not_a_harness_failure(home, monkeypa
         def run(self, prompt, home, timeout):
             raise OSError("spawn refused")
 
+    _claude_on_path(monkeypatch)
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: Refused())
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
