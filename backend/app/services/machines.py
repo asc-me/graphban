@@ -199,10 +199,21 @@ def _harness(h, same_host: bool, roster: dict | None = None) -> dict:
         text = _clip(h.get(key), limit)
         if text:
             out[key] = text
+    # `view` runs every stored row back through here. The roster note is not a field of
+    # the harness the CLI sent; it was stamped on the stored row. Dropping it makes a
+    # report that named its list look like one that never said (GRPH-2760).
+    for key, limit in (("roster_source", 20), ("roster_version", 40), ("roster_note", 200)):
+        text = _clip(h.get(key), limit)
+        if text:
+            out[key] = text
     if isinstance(roster, dict) and (roster.get("source") or roster.get("note")):
         out["roster_source"] = _clip(roster.get("source"), 20)
         out["roster_version"] = _clip(roster.get("version"), 40)
-        out["roster_note"] = _clip(roster.get("note"), 200)
+        note = _clip(roster.get("note"), 200)
+        if note:
+            out["roster_note"] = note
+        else:
+            out.pop("roster_note", None)
     return out
 
 

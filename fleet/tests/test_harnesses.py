@@ -31,8 +31,13 @@ def test_gban_ships_the_same_list():
 
 
 def test_json_command_is_the_document(capsys):
+    """What `gbfleet harnesses --json` prints is the roster, not merely whatever
+    `document()` returns. A command that drops a harness while `document()` drops
+    the same one would still match, and gban would report the shorter list."""
     assert main(["harnesses", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == document()
+    got = json.loads(capsys.readouterr().out)
+    assert got["harnesses"] == entries()
+    assert got == document()
 
 
 def test_text_command_names_every_adapter(capsys):
