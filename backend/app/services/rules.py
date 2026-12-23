@@ -301,6 +301,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "a person, a person's or the org's key, and a key already renewed are refused "
          "(GRPH-P137, GRPH-2721).",
          "enforced", _src("app/routers/apikeys.py", "renew_key"), "code", risk="standard"),
+    Rule("keys.fleet_mint_within_asking_key", "build",
+         "A key mints a fleet key only within what it holds",
+         "An API key that asks for a fleet key gets no role and no scope it does not hold "
+         "itself, and a fleet wave key cannot mint at all. The minted key keeps the asking "
+         "key's owner, its PRD limit and its expiry (GRPH-2779).",
+         "enforced", _src("app/services/fleet.py", "_check_fleet_mint_within"), "code",
+         risk="standard"),
     Rule("keys.prd_limited", "build", "A key limited to one PRD claims only that PRD's work",
          "A key minted with prd_id is pinned to the PRD's project, its agents claim and review "
          "only that PRD's items, it writes (update_item, bounce, sign_off, release_item, "
