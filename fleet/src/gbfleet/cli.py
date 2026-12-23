@@ -489,10 +489,12 @@ def build_parser() -> argparse.ArgumentParser:
              "(GRPH-2585)")
     until.add_argument(
         "--cap", type=int, default=None, metavar="TOKENS",
-        help="a standing watcher's spend cap: tokens its children may spend in any rolling 24 "
-             "hours, read from the server's attempt records. Required with --on; there is no "
-             "default. At the cap the watcher starts nothing, posts a notice, and lets running "
-             "children finish (GRPH-P115 D2)")
+        help="optional. A standing watcher's spend cap: tokens its children may spend in any "
+             "rolling 24 hours, read from the server's attempt records. Omit it and only a "
+             "limit the org or the deployment states applies; with none stated there is no "
+             "spend cap. When both this and the org's limit are set, the lower of it and the "
+             "org's limit binds. At the cap the watcher starts nothing, posts a notice naming "
+             "which limit stopped it, and lets running children finish (GRPH-P115 D2)")
     until.add_argument(
         "--strict-spend", action="store_true",
         help="with --on: children that finish with no token report block new starts until a "
@@ -1400,7 +1402,7 @@ def _until(args) -> int:
               "spend hold, and a plain drain has none", file=sys.stderr)
         return 2
     if args.on:
-        # Install still requires --cap (make_plan). A run does not (GRPH-2746): the
+        # Neither install nor a run requires --cap (GRPH-2746, GRPH-2750): the
         # deployment and org limits bind, and with none stated there is no ceiling.
         problem = service_mod.watcher_refusal(
             args.on, args.cap, args.adapter, cap_required=False)
