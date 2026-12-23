@@ -323,6 +323,7 @@
 "tests/test_items.py": 3.81,
 "tests/test_items_list.py": 4.56,
 "tests/test_items_list_perf.py": 5.11,
+"tests/test_items_prd_project.py": 0.74,
 "tests/test_key_rendering.py": 3.72,
 "tests/test_key_resolution.py": 5.56,
 "tests/test_key_revocation.py": 1.58,

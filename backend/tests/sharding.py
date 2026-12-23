@@ -123,6 +123,12 @@ reference files (committed sum 63.27), 279 passed each pass: 8.209/7.938/8.082s.
 The references ran at 0.7159x, 0.7485x and 0.7426x, so each pass divided by
 that pass's ratio is 11.467/10.605/10.884, median 10.88.
 
+On 2026-12-22 `tests/test_items_prd_project.py` (GRPH-2741) was the file that
+put the unweighted count at 26. Three serial Postgres passes beside the same
+34 reference files (committed sum 63.27), 262 passed each pass:
+0.852/0.800/0.826s. The references ran at 1.1614x, 1.0781x and 1.0744x, so
+each pass divided by that pass's ratio is 0.733/0.742/0.769, median 0.74.
+
 On 2026-12-22 the 23 files that still had no entry were put on that same
 scale, not appended raw (GRPH-2752). One serial Postgres session held those
 23 plus the same 34 reference files (committed sum 63.27).
