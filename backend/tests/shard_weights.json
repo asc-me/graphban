@@ -137,6 +137,7 @@
 "tests/test_decompose_new_names.py": 1.0,
 "tests/test_decompose_oversized_default.py": 1.13,
 "tests/test_decompose_oversized_one_paragraph.py": 0.86,
+"tests/test_decompose_p138.py": 0.55,
 "tests/test_decompose_prd.py": 26.46,
 "tests/test_decompose_rebaseline.py": 0.97,
 "tests/test_decompose_requires_approved.py": 2.7,

@@ -10721,6 +10721,237 @@ def propose_introduced_links(
     return edges
 
 
+# GRPH-2740. A page the section IS, against a page it only mentions. "The web page"
+# is accepted entirely by frontend tests. "Signed-in state" says "the page shows"
+# and is accepted by the machines API: the page is where that state is read.
+_FRONTEND_PIN = re.compile(r"\bfrontend tests?\b", re.IGNORECASE)
+_BACKEND_PIN = re.compile(r"\bbackend tests?\b", re.IGNORECASE)
+_STORED_API = re.compile(
+    r"\b(?:stored and )?returned by the ([A-Za-z][\w-]*) API\b",
+    re.IGNORECASE,
+)
+# "`installed` true or false" and "reports state `not_installed`": the value a
+# report carries, not a command two sections both mention.
+_STATE_VALUE = re.compile(
+    r"`([a-z][a-z0-9_]*)`\s+true or false"
+    r"|reports state `([a-z][a-z0-9_]*)`",
+    re.IGNORECASE,
+)
+_CARRIES_INSTALL = re.compile(
+    r"\b(?:carries|owns|defines)\b[^.]{0,120}\binstall(?:\s+and\s+sign-in)?\s+commands?\b",
+    re.IGNORECASE,
+)
+_USES_INSTALL = re.compile(r"\binstall commands?\b", re.IGNORECASE)
+
+
+def _ui_work(title: str, body: str, clauses: list[str]) -> bool:
+    """Whether this section's work is the page, not a mention of one (GRPH-2740).
+
+    Every clause is pinned by a frontend test, none by a backend test, and the
+    heading or the body describes a page. This is the detection a page section's
+    web touchpoint and its `ui_items` row both hang on: drop it and the page
+    keeps the CLI files it only tells a person to run, and leaves `ui_items`.
+    """
+    if not clauses or not all(_FRONTEND_PIN.search(c) for c in clauses):
+        return False
+    if any(_BACKEND_PIN.search(c) for c in clauses):
+        return False
+    return (_section_describes_ui(f"{title}\n{body}")
+            or _UI_CUE.search(title or "") is not None)
+
+
+def _stored_api_name(clauses: list[str]) -> str:
+    """The API a clause says stores the state, when the section is not the page.
+
+    Empty when a clause is a frontend test: that section still draws the page.
+    """
+    if not clauses or any(_FRONTEND_PIN.search(c) for c in clauses):
+        return ""
+    for clause in clauses:
+        found = _STORED_API.search(clause)
+        if found and (_BACKEND_PIN.search(clause) or re.search(
+                r"SQLite|Postgres", clause, re.IGNORECASE)):
+            return found.group(1).lower()
+    return ""
+
+
+def _page_touchpoint(nodes, title: str, body: str) -> dict:
+    """One `web/src/` path for a section whose work is the page.
+
+    The view tier places a screen the section says shows something. A heading
+    that names the page is given that shape, so the same tier places it. With
+    no web screens in the graph the path is still under `web/src/`.
+    """
+    sentence = f"{title} shows the work.\n{body}"
+    for path, evidence, create in _view_homes(nodes, sentence, prd_body=body or ""):
+        if path.split("::", 1)[0].startswith("web/src/"):
+            return {"path": path, "evidence": evidence, "create": create}
+    return {
+        "path": "web/src/features/",
+        "evidence": ("the section is the page (every clause is a frontend test) "
+                     "and the code graph proposed no web file"),
+        "create": False,
+    }
+
+
+def _stored_api_files(nodes, api: str, clauses_text: str) -> list[dict]:
+    """Service, route, CLI producer, model and migration for an API that stores state.
+
+    "stored and returned by the machines API" on SQLite and Postgres is the
+    machines service and route, the CLI report that produces the state, and the
+    model and migration the store lives in.
+    """
+    word = (api or "").lower()
+    stem = _name_word(word)
+    stems = {s for s in (word, stem) if s}
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(path: str, evidence: str, create: bool = False) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            out.append({"path": path, "evidence": evidence, "create": create})
+
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or _TESTISH_PATH.search(path)
+                or "::" in (getattr(n, "path", "") or "")):
+            continue
+        file_stem = _node_stem(path).lower()
+        if file_stem not in stems and _name_word(file_stem) not in stems:
+            continue
+        parent = _dir_of(path).rsplit("/", 1)[-1]
+        if parent in {"routers", "routes", "services"} or path.startswith("cli/"):
+            add(path,
+                f"the acceptance says the {word} API stores and returns the state; "
+                f"`{path}` is that store")
+    if re.search(r"stored|SQLite|Postgres", clauses_text or "", re.IGNORECASE):
+        anchor = next((e["path"] for e in out if "/services/" in e["path"]),
+                      "backend/app/services")
+        for names, what in ((("models",), "its model"),
+                            (("versions", "migrations"), "its migration")):
+            directory = _home_dir(nodes, names, anchor)
+            if directory:
+                add(f"{directory}/",
+                    f"create: the acceptance says the state is stored; {what} goes in "
+                    f"`{directory}/`",
+                    True)
+    return out
+
+
+def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
+                       evidence: list[dict]) -> list[dict]:
+    """Put a page section on `web/src/` and a stored-state section on the API.
+
+    A page whose clauses are frontend tests keeps no `cli/` path: those are
+    commands the page tells a person to run. A section the API stores keeps no
+    `web/` path: "the page shows" is the display, and the unqualified view tier
+    would reserve every screen. Runs only on paths the section placed; a list
+    the caller typed is left as they typed it.
+    """
+    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    rows = [dict(e) for e in evidence]
+    if _ui_work(section, body, clauses):
+        rows = [e for e in rows if not e["path"].split("::", 1)[0].startswith("cli/")]
+        if not any(e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
+            rows.append(_page_touchpoint(nodes, section, body))
+    else:
+        api = _stored_api_name(clauses)
+        if not api:
+            return rows
+        rows = [e for e in rows if not _is_web_touchpoint(e["path"])]
+        have = {e["path"] for e in rows}
+        for entry in _stored_api_files(nodes, api, "\n".join(clauses)):
+            if entry["path"] not in have:
+                rows.append(entry)
+                have.add(entry["path"])
+        rows = _augment_touchpoints(rows, "\n".join(clauses), nodes)
+        rows = [e for e in rows if not _is_web_touchpoint(e["path"])]
+    return rows
+
+
+def _defined_states(body: str) -> list[str]:
+    """State tokens a section introduces: ``installed`` true or false, state ``not_installed``."""
+    out: list[str] = []
+    for match in _STATE_VALUE.finditer(body or ""):
+        token = (match.group(1) or match.group(2) or "").lower()
+        if token and token not in out:
+            out.append(token)
+    return out
+
+
+def _state_in(text: str, token: str) -> re.Match | None:
+    """`token` as prose writes it: `not_installed` matches "not installed"."""
+    parts = [p for p in (token or "").split("_") if p]
+    if not parts:
+        return None
+    inner = r"[\s_-]+".join(re.escape(p) for p in parts)
+    return re.search(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", text or "", re.IGNORECASE)
+
+
+def propose_vocabulary_links(
+    order: list[str], bodies: dict[str, str], proposed: set[str],
+    existing: list[dict], no_acceptance=frozenset(),
+) -> list[dict]:
+    """Edges to the section that defines a state or the install command others use.
+
+    GRPH-2740. "One harness roster" says the report carries `installed` true or
+    false and reports state `not_installed`, and that each adapter carries the
+    install command. Later sections use those words and never the heading, so a
+    heading match and a record definition both miss them. The first section that
+    states the value owns it. The edge points backward through the document.
+    """
+    rank = {s: i for i, s in enumerate(order)}
+    seen = {(e["section"], e["depends_on"]) for e in existing}
+    states: dict[str, list[str]] = {}
+    install: list[str] = []
+    for section in order:
+        body = bodies.get(section, "")
+        tokens = _defined_states(body)
+        if tokens:
+            states[section] = tokens
+        if _CARRIES_INSTALL.search(body or ""):
+            install.append(section)
+    edges: list[dict] = []
+
+    def link(dep: str, target: str, why: str, matched: str) -> None:
+        if (dep == target or (dep, target) in seen or target in no_acceptance
+                or dep not in proposed or rank.get(target, 0) >= rank.get(dep, 0)):
+            return
+        seen.add((dep, target))
+        edge = {"section": dep, "depends_on": target, "why": why, "matched": matched,
+                "inferred": True}
+        if target not in proposed:
+            edge["existing"] = True
+        edges.append(edge)
+
+    for dep in order:
+        text = bodies.get(dep, "")
+        if not text or dep not in proposed:
+            continue
+        for target in order:
+            if rank.get(target, 0) >= rank.get(dep, 0):
+                continue
+            linked = False
+            for token in states.get(target, []):
+                found = _state_in(text, token)
+                if found:
+                    link(dep, target,
+                         f'body uses "{found.group(0)}", which "{target}" defines '
+                         f"as the state `{token}`",
+                         found.group(0))
+                    linked = True
+                    break
+            if linked or target not in install:
+                continue
+            found = _USES_INSTALL.search(text)
+            if found:
+                link(dep, target,
+                     f'body uses "{found.group(0)}", which "{target}" defines',
+                     found.group(0))
+    return edges
+
+
 def _find_cycle(edges: list[dict]) -> list[str] | None:
     """One cycle as a closed path of section names (`[a, b, a]`), or None."""
     adj: dict[str, list[str]] = {}
@@ -10759,7 +10990,9 @@ def break_link_cycles(edges: list[dict], order: list[str]) -> tuple[list[dict], 
     The edge cut is the one pointing furthest with the document — an earlier section naming
     a later one — because a PRD is written as a later section naming an earlier one it
     builds on. A cut is reported: an unreported cycle fix is a dependency the caller
-    cannot see went missing.
+    cannot see went missing. `kept` on that report is the reverse edge that stayed, the
+    link kept instead of the one cut. It is None when the cut had no reverse, and the
+    reason then says none was kept (GRPH-2740).
     """
     kept = list(edges)
     cycles: list[dict] = []
@@ -10775,11 +11008,22 @@ def break_link_cycles(edges: list[dict], order: list[str]) -> tuple[list[dict], 
         cut = next(e for e in kept
                    if e["section"] == worst[0] and e["depends_on"] == worst[1])
         kept.remove(cut)
+        reverse = next((e for e in kept
+                        if e["section"] == cut["depends_on"]
+                        and e["depends_on"] == cut["section"]), None)
+        if reverse is not None:
+            kept_link = {k: reverse[k] for k in ("section", "depends_on", "why", "matched")}
+            instead = (f'kept "{reverse["section"]}" depends on '
+                       f'"{reverse["depends_on"]}" instead')
+        else:
+            kept_link = None
+            instead = "none was kept in its place"
         cycles.append({
             "cycle": path,
             "cut": {k: cut[k] for k in ("section", "depends_on", "why", "matched")},
+            "kept": kept_link,
             "reason": "proposed links must not form a cycle, so the edge pointing forward "
-                      "through the document was cut rather than created",
+                      "through the document was cut rather than created; " + instead,
         })
 
 
@@ -11429,6 +11673,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # none names its heading or a record it defines.
     edges = [*edges, *propose_introduced_links(
         universe, bodies, set(wanted), edges, clauseless)]
+    # GRPH-2740. A later section that uses a state value or the install command an
+    # earlier section defines depends on that section. The heading and a record
+    # definition both miss `installed` true or false.
+    edges = [*edges, *propose_vocabulary_links(
+        universe, link_texts, set(wanted), edges, clauseless)]
     # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
     # past the check.
     edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)
@@ -11514,6 +11763,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                   for t in given if t not in have),
             ]
         else:
+            tps = [e["path"] for e in tp_evidence]
+        # GRPH-2740. Inferred paths only. A page accepted by frontend tests lands under
+        # web/src/ and drops the CLI commands it tells a person to run. A section the
+        # API stores drops the view directory "the page shows" reserved. A list the
+        # caller typed, rather than extras on top of a placed file, stays as typed.
+        if not (given and not add_mode):
+            tp_evidence = _layer_touchpoints(
+                db, prd, p["section"], body, clauses, tp_evidence)
             tps = [e["path"] for e in tp_evidence]
         web_tps = [t for t in tps if _is_web_touchpoint(t)]
         other_tps = [t for t in tps if not _is_web_touchpoint(t)]
@@ -11641,8 +11898,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                                    or list(given))
                 else:
                     with _phase("touchpoints"):
-                        sub_tps = [e["path"] for e in propose_touchpoints(
-                            db, prd, f"{p['section']} {heading}", _without_touches(piece))]
+                        piece_ev = propose_touchpoints(
+                            db, prd, f"{p['section']} {heading}", _without_touches(piece))
+                        # GRPH-2740. A piece is cut out of the section, so it is judged
+                        # on the section's acceptance when it carried none of its own.
+                        # Otherwise "The web page" splits into CLI commands again.
+                        piece_ev = _layer_touchpoints(
+                            db, prd, p["section"], gbody, own or clauses, piece_ev)
+                        sub_tps = [e["path"] for e in piece_ev]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
                     # "nobody knows where this work lands" — the section does. The
@@ -11983,6 +12246,20 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             })
         elif design is not None:
             ui_skipped.append({"section": p["section"], "why": _UI_ALREADY_WEB})
+        elif _ui_work(p["section"], body, clauses):
+            # GRPH-2740. The section is the page. Listing it is how the dry run says
+            # so. same_item: the proposal already is that UI, so create must not file
+            # a second item that depends on itself.
+            ui_items.append({
+                "section": p["section"],
+                "title": f"Implement: {p['section']}",
+                "description": described,
+                "touchpoints": [t for t in tps if _is_web_touchpoint(t)] or ["web/src/"],
+                "depends_on": p["section"],
+                "fidelity": reading["fidelity"],
+                "acceptance": clauses,
+                "same_item": True,
+            })
         clock = _lap("assemble", clock)
     filed = {pr["section"] for pr in proposals}
     for title, text in bodies.items():
@@ -12158,6 +12435,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if ui_items:
             from app.services import links as links_svc
             for ui in ui_items:
+                # GRPH-2740. A page section is already the proposal. Filing the ui_items
+                # row as well would open a second item for the same page.
+                if ui.get("same_item"):
+                    continue
                 parent_ids = behaviour_ids.get(ui["section"], [])
                 item = items_svc.create_item(
                     db, title=ui["title"], description=ui["description"],
