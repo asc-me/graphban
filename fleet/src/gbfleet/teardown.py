@@ -326,10 +326,12 @@ def gh_open_prs(clone: Path) -> list[dict] | str:
     if not shutil.which("gh"):
         return "gh is not installed, so the wave's PRs cannot be checked"
     try:
+        from . import github_token
         done = subprocess.run(
             ["gh", "pr", "list", "--state", "open", "--limit", "1000",
              "--json", "headRefName,url"],
-            cwd=str(clone), capture_output=True, text=True, timeout=60)
+            cwd=str(clone), capture_output=True, text=True, timeout=60,
+            env=github_token.env())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"gh pr list failed: {exc}"
     if done.returncode != 0:

@@ -116,6 +116,12 @@ file that put the unweighted count at 26. Three serial Postgres passes beside
 263 passed each pass: 1.937/1.692/1.709s. The references ran at 1.0596x,
 1.0468x and 1.0392x, so each pass divided by that pass's ratio is
 1.828/1.617/1.645, median 1.64.
+
+On 2026-12-22 `tests/test_drain_tokens.py` (GRPH-2632) was the file that put
+the unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.27), 279 passed each pass: 8.209/7.938/8.082s.
+The references ran at 0.7159x, 0.7485x and 0.7426x, so each pass divided by
+that pass's ratio is 11.467/10.605/10.884, median 10.88.
 """
 from __future__ import annotations
 
