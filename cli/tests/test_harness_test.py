@@ -331,6 +331,47 @@ def test_a_newer_probe_is_kept_over_an_older_test(home, monkeypatch):
     assert got["tested_at"] == "2099-01-01T00:00:00+00:00"
 
 
+def test_a_reachable_box_is_sent_the_test_and_not_probed_again(home, monkeypatch, capsys):
+    """The call, not only the flag: `publish_test` passes probe_offered=False, and `send`
+    has to forward it. A probe here is a second one-shot whose newer time replaces the reply."""
+    config.save_settings(url="http://box.example", project="core")
+    posted = {}
+
+    class Client:
+        def call(self, method, path, body):
+            posted["method"] = method
+            posted["path"] = path
+            posted["body"] = body
+
+    probed = []
+
+    def _probe(name):
+        probed.append(name)
+        # Newer than the test just stored. If send probes, this replaces the reply.
+        return {"state": "error", "detail": "second one-shot",
+                "tested_at": "2099-01-01T00:00:00+00:00"}
+
+    monkeypatch.setattr(machine, "authenticated", lambda url, act="": Client())
+    monkeypatch.setattr(machine, "probe", _probe)
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr(machine, "_version", lambda dist: "")
+    monkeypatch.setattr(machine.shutil, "which",
+                        lambda binary: "/bin/claude" if binary == "claude" else None)
+    monkeypatch.setattr(machine, "_binary_version", lambda exe: "1")
+    monkeypatch.setattr(harness, "adapter_for_test", lambda name: _Reply("pong"))
+    code = main(["harness", "test", "claude"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.splitlines()[0].startswith("available  pong  ")
+    assert "UNKNOWN" not in out
+    assert probed == []
+    assert posted["method"] == "POST" and posted["path"] == "/api/machines/report"
+    row = {h["name"]: h for h in posted["body"]["harnesses"]}["claude"]
+    assert row["state"] == "available"
+    assert row["detail"] == "pong"
+    assert row["tested_at"]
+
+
 def test_an_unreachable_box_names_the_server_and_the_next_report_still_has_the_result(
         home, monkeypatch, capsys):
     config.save_settings(url="http://box.example", project="core")

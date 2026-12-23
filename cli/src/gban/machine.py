@@ -440,11 +440,15 @@ def _reconcile_older_server(body: dict, detail: str) -> bool:
 
 def send(url: str, project: str, lines: list[dict], repo=None, *,
          probe_offered: bool = True) -> list[dict]:
-    """Deliver the report. Returns the line to append when it could not be delivered, else []."""
+    """Deliver the report. Returns the line to append when it could not be delivered, else [].
+
+    `probe_offered` is forwarded. A caller that just finished `gban harness test` passes
+    False: probing here would start a second one-shot and, being newer, replace the
+    result this send exists to deliver."""
     try:
         # The session first: without one there is nothing to send, so nothing is probed.
         client = authenticated(url, act="report")
-        body = payload(project, lines, repo)
+        body = payload(project, lines, repo, probe_offered=probe_offered)
         while True:
             try:
                 client.call("POST", "/api/machines/report", body)
