@@ -162,6 +162,13 @@ reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
 263 passed each pass: 0.509/0.547/0.524s. The references ran at 1.0262x,
 0.9731x and 0.9545x, so each pass divided by that pass's ratio is
 0.496/0.562/0.549, median 0.55.
+
+On 2026-12-22 `tests/test_diagram_citations.py` (GRPH-2705) had no entry.
+Three serial Postgres passes beside 34 reference files in the 1.2-3.0 band
+nearest 1.88s (committed sum 63.18). `tests/test_get_prd.py` was collected
+first, so session setup landed on a reference. 263 passed each pass:
+0.703/0.764/0.756s. The references ran at 0.8503x, 0.8080x and 0.8213x, so
+each pass divided by that pass's ratio is 0.827/0.945/0.920, median 0.92.
 """
 from __future__ import annotations
 
