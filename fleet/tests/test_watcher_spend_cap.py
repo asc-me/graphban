@@ -731,12 +731,119 @@ def test_the_lowest_stated_limit_binds_and_a_bool_is_not_a_ceiling():
 
 
 def test_a_run_without_a_cap_is_allowed_and_install_still_requires_one():
-    """Install keeps the required-cap sentence (GRPH-2750). A run does not. The adapter
-    check still fires with no cap: dropping it is GRPH-2749."""
+    """Install keeps the required-cap sentence for an adapter that reports (GRPH-2750).
+    A run does not. An unknown name with no cap is still refused. A known adapter that
+    reports nothing is GRPH-2747, below."""
     assert service.watcher_refusal(["review-ready"], None, "gbagent", cap_required=False) == ""
     assert "--cap" in service.watcher_refusal(["review-ready"], None, "gbagent")
     assert "no token usage" in service.watcher_refusal(
         ["review-ready"], None, "no-such-adapter", cap_required=False)
+
+
+def test_a_silent_adapter_with_no_cap_installs_and_runs_and_a_cap_is_refused(git_repo):
+    """GRPH-2747. No limit stated: cursor-agent installs and a run is not refused.
+    `--cap` on that adapter is still refused. Sabotage: refuse every non-reporting
+    adapter again inside `watcher_refusal` and both the install and the run fail."""
+    assert service.watcher_refusal(
+        ["review-ready"], None, "cursor-agent", cap_required=False) == ""
+    assert service.watcher_refusal(["review-ready"], None, "cursor-agent") == ""
+    assert "no token usage" in service.watcher_refusal(["review-ready"], 500, "cursor-agent")
+    assert "no token usage" in service.watcher_refusal(
+        ["stuck"], 500, "cursor-agent", cap_required=False)
+    plan = service.make_plan(
+        ["--on", "stuck", "--repo", str(git_repo), "--server", "http://x",
+         "--adapter", "cursor-agent"],
+        kind="systemd", binary="/opt/fake/bin/gbfleet")
+    assert "--cap" not in plan.until_args
+    assert "--adapter" in plan.until_args and "cursor-agent" in plan.until_args
+    with pytest.raises(Refused, match="no token usage"):
+        service.make_plan(
+            ["--on", "stuck", "--cap", "500", "--repo", str(git_repo), "--server", "http://x",
+             "--adapter", "cursor-agent"],
+            kind="systemd", binary="/opt/fake/bin/gbfleet")
+    with pytest.raises(Refused, match="--cap"):
+        service.make_plan(
+            ["--on", "stuck", "--repo", str(git_repo), "--server", "http://x",
+             "--adapter", "gbagent"],
+            kind="systemd", binary="/opt/fake/bin/gbfleet")
+
+
+def test_no_ceiling_logs_unreported_attempts_and_does_not_read_them_as_zero(tmp_path):
+    """GRPH-2747. A silent adapter's attempts are unreported in the pass log, work
+    starts, and `--strict-spend` is still the hold. Sabotage: drop the no-ceiling
+    branch in `gate` and this log is empty while the start still returns ""."""
+    rows = [_unreported()]
+    logs, notes = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, notice=notes.append,
+                      log=logs.append, clock=lambda: NOW)
+    assert gate() == "" and notes == []
+    assert logs == ["spend unknown for 1 child(ren) in the last 24 hours; unreported, not zero"]
+    assert not any("counted as 0" in line for line in logs)
+    held = spend.gate(lambda since: rows, None, tmp_path, strict=True, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, log=logs.append,
+                      clock=lambda: NOW)
+    assert "no token report" in held()
+
+
+def test_review_ready_on_a_silent_adapter_starts_and_logs_unreported(tmp_path):
+    """The CALL. `watch_reviews` runs the gate, so a no-ceiling cycle with an
+    unreported attempt both starts the reviewer and logs it as unreported.
+    Drop the log from `gate` and the start still happens while this log is missing."""
+    rows = [_unreported()]
+    logs, started = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW,
+                      log=logs.append)
+
+    class View:
+        def reviews(self):
+            return [{"id": "GRPH-1", "prd_id": "P", "builder_vendor": "xai",
+                     "builder_model": ""}]
+
+        def drain_scopes(self):
+            return set()
+
+    class Proc:
+        def poll(self):
+            return 0
+
+    def start(item, code):
+        started.append(item)
+        return Proc()
+
+    watcher.watch_reviews(View(), adapter="cursor-agent", model="", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == ["GRPH-1"]
+    assert any("unreported, not zero" in line for line in logs)
+    assert any(line == "watcher: no spend cap" for line in logs)
+
+
+def test_until_on_a_silent_adapter_runs_without_a_cap_and_refuses_one(monkeypatch, tmp_path, capsys):
+    """The CALL from `until`. A cursor-agent watcher with no `--cap` reaches the loop.
+    The same adapter with `--cap` is refused before any watch starts."""
+    from gbfleet import cli
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    seen = {}
+
+    def fake_watch(args, key):
+        seen["cap"] = args.cap
+        seen["adapter"] = args.adapter
+        seen["on"] = args.on
+        return 0
+
+    monkeypatch.setattr(cli, "_watch", fake_watch)
+    rc = cli.main(["until", "--on", "review-ready", "--server", "http://x",
+                   "--adapter", "cursor-agent", "--repo", str(tmp_path)])
+    assert rc == 0, capsys.readouterr().err
+    assert seen == {"cap": None, "adapter": "cursor-agent", "on": "review-ready"}
+    seen.clear()
+    rc = cli.main(["until", "--on", "review-ready", "--cap", "500", "--server", "http://x",
+                   "--adapter", "cursor-agent", "--repo", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "no token usage" in err and seen == {}
 
 
 def test_no_limit_anywhere_starts_past_any_total_and_says_no_spend_cap(tmp_path):
