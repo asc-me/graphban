@@ -142,6 +142,7 @@
 "tests/test_decompose_prd.py": 26.46,
 "tests/test_decompose_rebaseline.py": 0.97,
 "tests/test_decompose_requires_approved.py": 2.7,
+"tests/test_decompose_rules.py": 0.47,
 "tests/test_decompose_split_clauses.py": 1.11,
 "tests/test_decompose_split_dependencies.py": 1.77,
 "tests/test_decompose_split_touchpoints.py": 0.83,
