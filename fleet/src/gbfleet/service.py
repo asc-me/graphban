@@ -788,8 +788,11 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
     a cap over a vendor that prints no result record can never be reached. An unknown
     name is not that case — it is still refused, with or without a cap.
 
-    A limit that appears later (an org or deployment ceiling on a silent adapter) is
-    not decided here. The limits are read each cycle, and that pause is a later item.
+    An org or deployment ceiling is not known here. The spend gate reads it each cycle.
+    While one is in force on this adapter, the gate pauses and posts a notice naming
+    the limit, instead of counting the window as zero and spending past it unseen
+    (GRPH-2749). A limit that was absent when the process started and appears on a
+    later cycle is that pause, not a second refusal at argv time.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the

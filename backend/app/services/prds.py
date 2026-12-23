@@ -6706,14 +6706,30 @@ def _whole_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", text) is not None
 
 
-def _named_things(text: str) -> list[tuple[str, str]]:
+def _blank_quoted_spans(text: str) -> str:
+    """Spaces where a double-quoted span was. The words inside are an example, not the work.
+
+    GRPH-2756. P141 states a piece's job as ("add `DrainToken` …", "test `rotate_key` …").
+    Those names illustrate the job; they are not what the section changes. `_QUOTED_SPAN`
+    already keeps a quoted verb from counting as work (GRPH-1895). A quoted symbol is the
+    same kind of text. Length is preserved so a later offset into the same string still
+    points at the same character.
+    """
+    return _QUOTED_SPAN.sub(lambda m: " " * (m.end() - m.start()), text or "")
+
+
+def _named_things(text: str, *, keep_quoted: bool = False) -> list[tuple[str, str]]:
     """`(token, kind)` for the names a section uses that the code graph may be able to place.
 
     `kind` is "command" for a backticked `gban rules import`, "name" for a backticked
     symbol, rule id or file name, and "surface" for a product page the section draws on.
-    Text inside a fenced block is code the section quotes, not a name it uses.
+    Text inside a fenced block is code the section quotes, not a name it uses. Text inside
+    a double-quoted span is an example, not a name it uses (GRPH-2756). `keep_quoted`
+    leaves those spans in, so a caller can see which names lived only there.
     """
     body = _FENCED_BLOCK.sub(" ", text or "")
+    if not keep_quoted:
+        body = _blank_quoted_spans(body)
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for span in _BACKTICK_SPAN.finditer(body):
@@ -6735,6 +6751,103 @@ def _named_things(text: str) -> list[tuple[str, str]]:
             continue
         seen.add(name.lower())
         out.append((f"{name} {match.group(2)}", "surface"))
+    return out
+
+
+def _example_only_symbols(text: str) -> list[str]:
+    """Symbol names that occur only inside a double-quoted example (GRPH-2756).
+
+    A name that also appears outside the quotes is the section's, and is not listed.
+    Order is the order the quotes name them. Empty means no symbol was only an example.
+    """
+    def symbols(keep_quoted: bool) -> list[str]:
+        return [token for token, kind in _named_things(text, keep_quoted=keep_quoted)
+                if kind == "name" and _is_symbol_name(token)]
+
+    kept = {token.lower() for token in symbols(False)}
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in symbols(True):
+        low = token.lower()
+        if low in kept or low in seen:
+            continue
+        seen.add(low)
+        out.append(token)
+    return out
+
+
+#: A function written in prose as the thing that does the work: "decompose lists".
+#: The name is not backticked, so `_named_things` never sees it (GRPH-2756).
+_PROSE_ACTOR = re.compile(
+    r"(?<![A-Za-z0-9_`])([A-Za-z_][A-Za-z0-9_]{4,})(?![A-Za-z0-9_`])"
+    r"\s+(?:also\s+|then\s+|now\s+|still\s+)?"
+    r"(lists|says|groups|maps|proposes|returns|places|files|records|checks|skips|"
+    r"refuses|creates|builds|turns|holds|names|writes|delegates)\b",
+    re.IGNORECASE,
+)
+#: English subjects of those verbs. They are not the subsystem a section changes.
+_PROSE_ACTOR_STOP = frozenset({
+    "section", "sections", "block", "blocks", "parent", "parents", "piece", "pieces",
+    "graph", "item", "items", "name", "file", "files", "path", "paths", "test",
+    "tests", "model", "models", "page", "pages", "drain", "child", "children",
+    "work", "works", "caller", "server", "client", "agent", "user", "person",
+    "owner", "reviewer", "proposal", "system", "code", "this", "that", "they",
+    "each", "every", "which", "there", "when", "where", "what", "with", "from",
+    "into", "also", "only", "then", "once", "after", "before", "other", "same",
+    "such", "both", "acceptance", "decision", "frontier", "schema", "layer",
+    "check", "brief", "token", "symbol", "symbols", "clause", "clauses",
+    "subagent", "subagents", "watcher", "nothing", "something", "anyone",
+    "someone", "everyone", "decompose_prd",
+})
+
+
+def _prose_subsystem_names(text: str) -> list[str]:
+    """Function names the section uses as the subject of the work, written in prose.
+
+    GRPH-2756. P141's "Blocks from the code graph" says "decompose lists …" and
+    "decompose says …" and never backticks the function. Quoted examples and
+    backticked names are removed first: an example is not the subsystem, and a
+    backticked name is already `_named_things`'s.
+    """
+    body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
+    body = _BACKTICK_SPAN.sub(lambda m: " " * (m.end() - m.start()), body)
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _PROSE_ACTOR.finditer(body):
+        token = match.group(1)
+        low = token.lower()
+        if low in seen or low in _PROSE_ACTOR_STOP:
+            continue
+        seen.add(low)
+        out.append(token)
+    return out
+
+
+def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
+    """`(path, evidence)` for a prose subsystem name one source file defines.
+
+    A plain word is English before it is a name when it is backticked (GRPH-2028):
+    "the agent's `heartbeat`" places nothing unless the section names its home.
+    A word the section uses as the function that does the work, defined by exactly
+    one source file, is that file. Two definers, or only a test, place nothing —
+    the section did not say which.
+    """
+    defined: dict[str, list[str]] = {}
+    for file, name in _edge_symbols(edges):
+        low = name.lower()
+        if file not in defined.setdefault(low, []):
+            defined[low].append(file)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for token in _prose_subsystem_names(text):
+        source = [p for p in defined.get(token.lower(), []) if not _definition_rank(p)]
+        uniq = list(dict.fromkeys(source))
+        if len(uniq) != 1 or uniq[0] in seen:
+            continue
+        seen.add(uniq[0])
+        out.append((uniq[0],
+                    f"the section names `{token}` in prose, a name in this file's "
+                    "symbol list"))
     return out
 
 
@@ -7703,6 +7816,13 @@ def _view_homes(nodes, text: str, gone=frozenset(),
     by_noun = _graph_view_for_noun(nodes, home, words)
     if by_noun:
         return [(by_noun, f"{why}; the code graph names `{by_noun}` for that noun", False)]
+    # GRPH-2755. Heading words name a new file ("The web page" → web/WebView.tsx)
+    # only when the body does not already name the settings screen it belongs on.
+    settings = _settings_screen(nodes, clean, gone)
+    if settings:
+        return [(settings,
+                 f"{why}; `{settings}` is the settings screen the section names",
+                 False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
     if path in gone:
@@ -7881,6 +8001,46 @@ def _settings_destination_files(nodes, text: str) -> list[tuple[str, str]]:
             out.append((path, f"the section names Settings → {match.group(1)}; this file is "
                               "that destination's API report"))
     return out
+
+
+def _settings_screen(nodes, text: str, gone=frozenset()) -> str:
+    """The settings panel a ``Settings → Name`` phrase already has (GRPH-2755).
+
+    "The web page" is a heading. The sentence that places the screen is
+    "A Harnesses section in Settings → Machines", and that panel is
+    ``MachinesPanel.tsx``. A new ``web/WebView.tsx`` from the heading words is
+    a file the repository does not have. A destination with no settings panel
+    returns "" so a screen the graph does not hold is still created.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    dests: list[str] = []
+    for match in _SETTINGS_DEST.finditer(clean):
+        word = match.group(1).lower()
+        if word and word not in dests:
+            dests.append(word)
+    if not dests:
+        return ""
+    stems = set(dests)
+    stems.update(_name_word(w) for w in dests)
+    best = ""
+    best_rank: tuple | None = None
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or path in gone or not _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path)
+                or "::" in (getattr(n, "path", "") or "")):
+            continue
+        if "settings" not in [part.lower() for part in path.split("/")]:
+            continue
+        words = _view_path_words(path)
+        folded = words | {_name_word(w) for w in words}
+        stem = _node_stem(path).lower()
+        if not (stems & folded or any(bit in stem for bit in stems)):
+            continue
+        rank = (not _screenish(path), len(path), path)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, path
+    return best
 
 
 #: "**The oversight view.**": the bold label a view's sentence sits under names the view.
@@ -8146,6 +8306,41 @@ def _inner_dirs(all_nodes) -> set[str]:
     return out
 
 
+def _top_level_directory(token: str) -> bool:
+    """Whether `token` is only a tree root: ``cli/``, ``backend/``, ``web``.
+
+    A deeper directory (``backend/alembic/versions/``) and a file are not. A rule
+    that quotes ``web/``, ``backend/`` and ``cli/`` as the layers it checks is not
+    naming those directories as the work (GRPH-2755).
+    """
+    stripped = (token or "").strip().strip("/")
+    return bool(stripped) and "/" not in stripped
+
+
+def _example_layer_roots(text: str) -> set[str]:
+    """Tree roots the section backticks only as that root, not as a file under it.
+
+    "gets a ``web/`` touchpoint" is an example of a layer. "edit
+    ``web/src/App.tsx``" is that file, so ``web`` is not an example root. A root
+    the section never backticks is absent: search may still place a file there.
+    """
+    bare: set[str] = set()
+    concrete: set[str] = set()
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+        token = span.group(1).strip().strip(".,)")
+        if (not token or "/" not in token or token.startswith(("/", "~", "."))
+                or any(c.isspace() for c in token) or "*" in token):
+            continue
+        first = token.split("/", 1)[0].lower()
+        if not first or first in {".", ".."}:
+            continue
+        if _top_level_directory(token):
+            bare.add(first)
+        else:
+            concrete.add(first)
+    return bare - concrete
+
+
 def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset()) -> list[str]:
     """Repository paths the section backticks outright, in the order it names them (GRPH-2024).
 
@@ -8155,6 +8350,9 @@ def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset())
     (`services/waits.py`) is a path written relative to somewhere, not from the root. It is
     the strongest signal a section can give, and it does not depend on the graph having
     described that file: P105's S1 names nine and got five.
+
+    A path that is only a top-level directory is not one (GRPH-2755): ``cli/`` quoted
+    as a layer names no file.
     """
     out: list[str] = []
     for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
@@ -8164,6 +8362,8 @@ def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset())
             continue
         first = token.split("/", 1)[0].lower()
         if first not in roots and (first in inner or first in {"", ".."}):
+            continue
+        if _top_level_directory(token):
             continue
         if not token.endswith("/") and not _PATH_FILE_NAME.match(token.rsplit("/", 1)[-1]):
             continue
@@ -9261,7 +9461,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     storage") is not a touchpoint. A symbol named only as something the section
     reads or compares against (`fleet_spend_cap` under "Limits a watcher reads")
     places the files in another tree where that behavior lives, not only the
-    file that defines the symbol (GRPH-2751). A section that names a new library also gets that
+    file that defines the symbol (GRPH-2751). A symbol that appears only inside a
+    double-quoted example is not evidence (GRPH-2756); the proposal lists it as
+    skipped because it is an example. A function the section names in prose as the
+    thing that does the work, defined by one source file, places that file.
+    A section that names a new library also gets that
     area's manifest and lockfile when the project's graph has them; one that says the
     box answers, resolves or serves a request gets the router directory the graph's
     own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
@@ -9282,6 +9486,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
 
     raw = f"{section}\n{body}"
     text = raw.lower()
+    # GRPH-2755. `web/` quoted as a layer is not a request for every web file
+    # search can associate with the section. A concrete `web/…` path, or a
+    # section that describes a screen, still places its web file.
+    example_layers = _example_layer_roots(raw)
+    describes_ui = _section_describes_ui(raw)
     graph_clock = time.perf_counter()
     all_nodes, edges = _graph_for(db, prd.project_id)
     nodes, gone = _live_nodes(all_nodes)
@@ -9292,6 +9501,9 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     creates: dict[str, str] = {}
 
     def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
+        if (not create and not outright and "web" in example_layers and not describes_ui
+                and touchpoint_area(path).lower() == "web"):
+            return
         if not path or path in found or _is_read_only_path(raw, path, outright=outright):
             return
         if not create and not outright and path in gone:
@@ -9362,6 +9574,12 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         if _order == 5:
             surface_paths.add(target)
         add(target, evidence, create)
+    # GRPH-2756. After the backticked names, so a name the section backticks still
+    # wins its own evidence. This is the call that places a subsystem written only
+    # in prose; dropping it leaves the section with the quoted examples or with
+    # nothing.
+    for path, evidence in _prose_subsystem_files(raw, edges):
+        add(path, evidence)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
     # GRPH-2634. "the hosts view (GRPH-2600)" names an open item that builds that view.
@@ -11032,8 +11250,12 @@ def _page_touchpoint(nodes, title: str, body: str) -> dict:
     """One `web/src/` path for a section whose work is the page.
 
     The view tier places a screen the section says shows something. A heading
-    that names the page is given that shape, so the same tier places it. With
-    no web screens in the graph the path is still under `web/src/`.
+    that names the page is given that shape, so the same tier places it. The
+    body has to be the section's, including when a piece of it is what asked:
+    a later paragraph does not repeat "Settings → Machines", and naming the
+    view from the heading again is the file the repository does not have
+    (GRPH-2755). With no web screens in the graph the path is still under
+    `web/src/`.
     """
     sentence = f"{title} shows the work.\n{body}"
     for path, evidence, create in _view_homes(nodes, sentence, prd_body=body or ""):
@@ -11104,10 +11326,14 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
     """
     nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
     rows = [dict(e) for e in evidence]
+    # The section's own text, not the piece that asked. A paragraph split off
+    # the page does not repeat the settings destination the heading would
+    # otherwise turn into a new file (GRPH-2755).
+    section_text = section_bodies(getattr(prd, "body", "") or "").get(section) or body
     if _ui_work(section, body, clauses):
         rows = [e for e in rows if not e["path"].split("::", 1)[0].startswith("cli/")]
         if not any(e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
-            rows.append(_page_touchpoint(nodes, section, body))
+            rows.append(_page_touchpoint(nodes, section, section_text))
     else:
         api = _stored_api_name(clauses)
         if not api:
@@ -12412,6 +12638,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
+            # GRPH-2756. Symbols that occurred only inside a quoted example. They are
+            # not touchpoints. Empty means the section named no symbol only as an
+            # example — looked, not "nobody checked".
+            "skipped_examples": [
+                {"name": name, "why": "skipped because it is an example"}
+                for name in _example_only_symbols(f"{p['section']}\n{body}")
+            ],
             # "" means this proposal was read and is not a command-only thin one.
             "thin": thin_why,
             # GRPH-2105. What the section names that the graph placed nowhere, so the

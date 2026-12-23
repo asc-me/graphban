@@ -1,4 +1,33 @@
 import * as React from "react";
+import {
+  FLOW_SHAPES,
+  STATE_SHAPES,
+  addErNode,
+  addFlowNode,
+  addStateNode,
+  connectEr,
+  connectFlow,
+  connectState,
+  deleteErEdge,
+  deleteFlowEdge,
+  deleteStateEdge,
+  diagramKind,
+  erEdges,
+  erNodes,
+  flowEdges,
+  flowNodes,
+  renameErNode,
+  renameFlowNode,
+  renameStateNode,
+  replaceDiagramFence,
+  reshapeFlowNode,
+  reshapeStateNode,
+  stateEdges,
+  stateNodes,
+  visualEditorParse,
+  type EditorEdge,
+  type EditorNode,
+} from "@/lib/diagram-edit";
 
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, tagFromPath } from "@/lib/routes";
@@ -11,8 +40,10 @@ import { projectPath, tagFromPath } from "@/lib/routes";
  *  A ```sketch fence is a freeform scene — shapes and arrows — drawn as SVG this module
  *  generates. The scene text is what is stored; raw SVG is not editable by those fields and
  *  is not safe to render as-is. A scene that does not parse is the source plus the reason,
- *  never a blank drawing. A ```mermaid fence is drawn by mermaid; one that cannot be drawn
- *  shows its source. A node label in either kind may carry `@code:`, `@item:`,
+ *  never a blank drawing. A ```mermaid fence is drawn by mermaid in strict security
+ *  mode, and only when a fence is on the page. One that does not parse, is empty,
+ *  or whose renderer fails to load shows its source and the reason — never a blank
+ *  diagram. A node label in either kind may carry `@code:`, `@item:`,
  *  `@prd:<id>#<section>` and `@stack:` citations. Each one links to that thing.
  *  A verdict of unresolved is drawn as unresolved, with its reason, and listed
  *  above the diagram — never as a resolved link. React escapes text. */
@@ -450,14 +481,27 @@ function borderToward(shape: SketchShape, toward: { x: number; y: number }): { x
   return { x: c.x + vx * t, y: c.y + vy * t };
 }
 
+function paintOf(style: SketchStyle): { stroke?: string; fill?: string } | undefined {
+  if (typeof style !== "object" || style === null || Array.isArray(style)) return undefined;
+  const stroke = typeof style.stroke === "string" ? style.stroke : undefined;
+  const fill = typeof style.fill === "string" ? style.fill : undefined;
+  if (!stroke && !fill) return undefined;
+  return { stroke, fill };
+}
+
 function ShapeGlyph({
   shape,
   citationVerdicts,
+  onPointerDown,
+  onResizeDown,
 }: {
   shape: SketchShape;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onPointerDown?: (event: React.PointerEvent<SVGGElement>) => void;
+  onResizeDown?: (event: React.PointerEvent<SVGRectElement>) => void;
 }) {
   const { x, y, w, h, kind, label } = shape;
+  const paint = paintOf(shape.style);
   const labelNode =
     label === "" ? null : (
       <CitationText
@@ -468,56 +512,59 @@ function ShapeGlyph({
       />
     );
   const ink = "fill-surface-3 stroke-fg-2";
+  const inkStyle = paint ? { stroke: paint.stroke, fill: paint.fill } : undefined;
+  let glyph: React.ReactNode;
   if (kind === "ellipse") {
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        <ellipse
-          cx={x + w / 2}
-          cy={y + h / 2}
-          rx={Math.abs(w) / 2}
-          ry={Math.abs(h) / 2}
-          className={ink}
-          strokeWidth={1.5}
-        />
-        {labelNode}
-      </g>
+    glyph = (
+      <ellipse
+        cx={x + w / 2}
+        cy={y + h / 2}
+        rx={Math.abs(w) / 2}
+        ry={Math.abs(h) / 2}
+        className={ink}
+        strokeWidth={1.5}
+        style={inkStyle}
+      />
     );
-  }
-  if (kind === "diamond") {
+  } else if (kind === "diamond") {
     const cx = x + w / 2;
     const cy = y + h / 2;
     const points = `${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}`;
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        <polygon points={points} className={ink} strokeWidth={1.5} />
-        {labelNode}
-      </g>
-    );
-  }
-  if (kind === "text") {
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        {labelNode}
-      </g>
-    );
-  }
-  if (kind === "freehand") {
+    glyph = <polygon points={points} className={ink} strokeWidth={1.5} style={inkStyle} />;
+  } else if (kind === "text") {
+    glyph = labelNode;
+  } else if (kind === "freehand") {
     const d = [
       `M ${x + w * 0.08} ${y + h * 0.72}`,
       `Q ${x + w * 0.28} ${y + h * 0.12}, ${x + w * 0.52} ${y + h * 0.58}`,
       `T ${x + w * 0.92} ${y + h * 0.28}`,
     ].join(" ");
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        <path d={d} fill="none" className="stroke-fg-2" strokeWidth={1.5} />
-        {labelNode}
-      </g>
+    glyph = (
+      <path d={d} fill="none" className="stroke-fg-2" strokeWidth={1.5} style={paint?.stroke ? { stroke: paint.stroke } : undefined} />
     );
+  } else {
+    glyph = <rect x={x} y={y} width={w} height={h} className={ink} strokeWidth={1.5} style={inkStyle} />;
   }
   return (
-    <g data-kind={kind} data-shape-id={shape.id}>
-      <rect x={x} y={y} width={w} height={h} className={ink} strokeWidth={1.5} />
-      {labelNode}
+    <g
+      data-kind={kind}
+      data-shape-id={shape.id}
+      onPointerDown={onPointerDown}
+      style={onPointerDown ? { cursor: "grab" } : undefined}
+    >
+      {glyph}
+      {kind !== "text" ? labelNode : null}
+      {onResizeDown ? (
+        <rect
+          data-testid="sketch-resize"
+          x={x + w - 6}
+          y={y + h - 6}
+          width={6}
+          height={6}
+          className="fill-fg-2"
+          onPointerDown={onResizeDown}
+        />
+      ) : null}
     </g>
   );
 }
@@ -525,10 +572,67 @@ function ShapeGlyph({
 function SketchDrawing({
   scene,
   citationVerdicts,
+  onCommit,
 }: {
   scene: SketchScene;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onCommit?: (id: string, patch: Partial<Pick<SketchShape, "x" | "y" | "w" | "h">>) => void;
 }) {
+  const svgRef = React.useRef<SVGSVGElement>(null);
+  const drag = React.useRef<null | {
+    id: string;
+    mode: "move" | "resize";
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    cx: number;
+    cy: number;
+  }>(null);
+
+  function userDelta(event: React.PointerEvent, cx: number, cy: number): { dx: number; dy: number } {
+    const svg = svgRef.current;
+    const ctm = svg && typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+    if (svg && ctm && typeof svg.createSVGPoint === "function") {
+      const point = svg.createSVGPoint();
+      point.x = event.clientX;
+      point.y = event.clientY;
+      const current = point.matrixTransform(ctm.inverse());
+      point.x = cx;
+      point.y = cy;
+      const start = point.matrixTransform(ctm.inverse());
+      return { dx: current.x - start.x, dy: current.y - start.y };
+    }
+    return { dx: event.clientX - cx, dy: event.clientY - cy };
+  }
+
+  function applyDrag(event: React.PointerEvent) {
+    const current = drag.current;
+    if (!current || !onCommit) return;
+    const { dx, dy } = userDelta(event, current.cx, current.cy);
+    if (current.mode === "move") onCommit(current.id, { x: current.x + dx, y: current.y + dy });
+    else onCommit(current.id, { w: Math.max(8, current.w + dx), h: Math.max(8, current.h + dy) });
+  }
+
+  function begin(event: React.PointerEvent, shape: SketchShape, mode: "move" | "resize") {
+    if (!onCommit) return;
+    event.stopPropagation();
+    drag.current = {
+      id: shape.id,
+      mode,
+      x: shape.x,
+      y: shape.y,
+      w: shape.w,
+      h: shape.h,
+      cx: event.clientX,
+      cy: event.clientY,
+    };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // jsdom has no pointer capture; the test dispatches the later events on this node.
+    }
+  }
   const pad = 16;
   let minX = 0;
   let minY = 0;
@@ -561,11 +665,14 @@ function SketchDrawing({
         citationVerdicts={citationVerdicts}
       />
       <svg
+        ref={svgRef}
         data-testid="sketch-diagram"
         role="img"
         aria-label={`Sketch: ${caption}`}
         viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
         style={{ aspectRatio: `${vbW} / ${vbH}`, width: "100%", height: "auto" }}
+        onPointerMove={onCommit ? applyDrag : undefined}
+        onPointerUp={onCommit ? (event) => { applyDrag(event); drag.current = null; } : undefined}
       >
         <defs>
           <marker
@@ -581,7 +688,13 @@ function SketchDrawing({
           </marker>
         </defs>
         {scene.shapes.map((s) => (
-          <ShapeGlyph key={s.id} shape={s} citationVerdicts={citationVerdicts} />
+          <ShapeGlyph
+            key={s.id}
+            shape={s}
+            citationVerdicts={citationVerdicts}
+            onPointerDown={onCommit ? (event) => begin(event, s, "move") : undefined}
+            onResizeDown={onCommit ? (event) => begin(event, s, "resize") : undefined}
+          />
         ))}
         {scene.arrows.map((a, i) => {
           const from = byId.get(a.from);
@@ -634,6 +747,19 @@ function fenceLang(open: string): string {
 
 function CodeFence({ text }: { text: string }) {
   return <pre className={CODE_FENCE}>{text}</pre>;
+}
+
+function MermaidUnrendered({ source, reason }: { source: string; reason: string }) {
+  return (
+    <figure data-testid="mermaid-unrendered" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <figcaption data-testid="mermaid-reason" className="mb-2 text-[13px] text-fg-2">
+        {reason}
+      </figcaption>
+      <pre data-testid="mermaid-source" className="overflow-x-auto font-mono text-[12px] text-muted">
+        {source}
+      </pre>
+    </figure>
+  );
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -744,36 +870,54 @@ function MermaidDiagram({
   const seq = React.useRef(0);
   const prepared = React.useMemo(() => withCitationMarkers(source), [source]);
   const [svg, setSvg] = React.useState<string | null>(null);
-  const [failed, setFailed] = React.useState(false);
+  const [failure, setFailure] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    if (source.trim() === "") return;
     let cancelled = false;
     const n = ++seq.current;
     const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
     setSvg(null);
-    setFailed(false);
+    setFailure(null);
     (async () => {
+      let mermaid: typeof import("mermaid").default;
       try {
         // A dynamic import keeps mermaid out of the main bundle until a fence is on the page.
-        const { default: mermaid } = await import("mermaid");
+        ({ default: mermaid } = await import("mermaid"));
+      } catch {
+        if (!cancelled) setFailure("did not render: the diagram renderer failed to load");
+        return;
+      }
+      if (cancelled) return;
+      if (!mermaid || typeof mermaid.render !== "function") {
+        setFailure("did not render: the diagram renderer failed to load");
+        return;
+      }
+      try {
+        // strict: no HTML labels, no click callbacks, no script. Diagram text cannot turn this off.
         mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
         const { svg: out } = await mermaid.render(id, prepared.source);
         if (cancelled) return;
         if (!out.includes("<svg")) {
-          setFailed(true);
+          setFailure("did not render: the diagram renderer returned no drawing");
           return;
         }
         setSvg(out);
-      } catch {
-        if (!cancelled) setFailed(true);
+      } catch (err) {
+        if (cancelled) return;
+        const message = err instanceof Error && err.message ? err.message : String(err);
+        setFailure(`did not render: ${message}`);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [prepared.source, reactId]);
+  }, [prepared.source, reactId, source]);
 
-  if (failed) return <CodeFence text={source} />;
+  if (source.trim() === "") {
+    return <MermaidUnrendered source={source} reason="did not render: the diagram is empty" />;
+  }
+  if (failure) return <MermaidUnrendered source={source} reason={failure} />;
   if (!svg) {
     return (
       <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
@@ -785,7 +929,7 @@ function MermaidDiagram({
     <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
       <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
       <div
-        // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
+        // mermaid.render returns an SVG document. strict mode has refused HTML labels, click handlers and script.
         // Citation links are written into that SVG afterwards, from the label text mermaid kept.
         dangerouslySetInnerHTML={{ __html: annotateCitationSvg(svg, prepared.markers, citationVerdicts) }}
       />
@@ -793,42 +937,396 @@ function MermaidDiagram({
   );
 }
 
+function StructuredEditor({
+  kind,
+  body,
+  nodes,
+  edges,
+  shapes,
+  citationVerdicts,
+  onRename,
+  onReshape,
+  onAdd,
+  onConnect,
+  onDelete,
+}: {
+  kind: string;
+  body: string;
+  nodes: readonly EditorNode[];
+  edges: readonly EditorEdge[];
+  shapes: readonly string[];
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onRename: (id: string, label: string) => void;
+  onReshape?: (id: string, shape: string) => void;
+  onAdd: () => void;
+  onConnect: (from: string, to: string) => void;
+  onDelete: (index: number) => void;
+}) {
+  const [from, setFrom] = React.useState("");
+  const [to, setTo] = React.useState("");
+  const fromId = nodes.some((node) => node.id === from) ? from : (nodes[0]?.id ?? "");
+  const toId = nodes.some((node) => node.id === to) ? to : (nodes[1]?.id ?? nodes[0]?.id ?? "");
+  return (
+    <div data-testid="diagram-editor" data-diagram-kind={kind} className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <MermaidDiagram source={body} citationVerdicts={citationVerdicts} />
+      <ul className="mt-2 space-y-1">
+        {nodes.map((node) => (
+          <li key={node.id} data-testid="diagram-node" data-node-id={node.id} className="flex flex-wrap items-center gap-2 text-[12px]">
+            <span className="font-mono text-muted">{node.id}</span>
+            <input
+              aria-label={`Label for ${node.id}`}
+              value={node.label}
+              onChange={(event) => onRename(node.id, event.target.value)}
+              className="rounded border border-control bg-surface px-1.5 py-0.5 text-[12px] text-fg"
+            />
+            {onReshape && shapes.length > 0 ? (
+              <select
+                aria-label={`Shape for ${node.id}`}
+                value={node.shape}
+                onChange={(event) => onReshape(node.id, event.target.value)}
+                className="rounded border border-control bg-surface px-1 py-0.5 text-[12px] text-fg"
+              >
+                {shapes.map((shape) => (
+                  <option key={shape} value={shape}>
+                    {shape}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+        <button type="button" data-testid="diagram-add-node" onClick={onAdd} className="rounded border border-control px-2 py-0.5">
+          Add node
+        </button>
+        <select aria-label="Connect from" data-testid="diagram-connect-from" value={fromId} onChange={(event) => setFrom(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {nodes.map((node) => (
+            <option key={node.id} value={node.id}>{node.id}</option>
+          ))}
+        </select>
+        <select aria-label="Connect to" data-testid="diagram-connect-to" value={toId} onChange={(event) => setTo(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {nodes.map((node) => (
+            <option key={node.id} value={node.id}>{node.id}</option>
+          ))}
+        </select>
+        <button type="button" data-testid="diagram-connect" onClick={() => onConnect(fromId, toId)} className="rounded border border-control px-2 py-0.5">
+          Connect
+        </button>
+      </div>
+      <ul className="mt-2 space-y-1">
+        {edges.map((edge, index) => (
+          <li key={`${edge.from}-${edge.to}-${index}`} data-testid="diagram-edge" data-from={edge.from} data-to={edge.to} className="flex items-center gap-2 text-[12px]">
+            <span>{edge.from} → {edge.to}</span>
+            <button type="button" data-testid="diagram-delete-edge" onClick={() => onDelete(index)} className="rounded border border-control px-2 py-0.5">
+              Delete
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function MermaidVisual({
+  body,
+  onBody,
+  citationVerdicts,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const kind = diagramKind(body);
+  if (kind.family === "flowchart") {
+    return (
+      <StructuredEditor
+        citationVerdicts={citationVerdicts}
+        kind="flowchart"
+        body={body}
+        nodes={flowNodes(body)}
+        edges={flowEdges(body)}
+        shapes={FLOW_SHAPES}
+        onRename={(id, label) => onBody(renameFlowNode(body, id, label))}
+        onReshape={(id, shape) => onBody(reshapeFlowNode(body, id, shape))}
+        onAdd={() => onBody(addFlowNode(body))}
+        onConnect={(from, to) => onBody(connectFlow(body, from, to))}
+        onDelete={(index) => onBody(deleteFlowEdge(body, index))}
+      />
+    );
+  }
+  if (kind.family === "state") {
+    return (
+      <StructuredEditor
+        citationVerdicts={citationVerdicts}
+        kind="state"
+        body={body}
+        nodes={stateNodes(body)}
+        edges={stateEdges(body)}
+        shapes={STATE_SHAPES}
+        onRename={(id, label) => onBody(renameStateNode(body, id, label))}
+        onReshape={(id, shape) => onBody(reshapeStateNode(body, id, shape))}
+        onAdd={() => onBody(addStateNode(body))}
+        onConnect={(from, to) => onBody(connectState(body, from, to))}
+        onDelete={(index) => onBody(deleteStateEdge(body, index))}
+      />
+    );
+  }
+  return (
+    <StructuredEditor
+      citationVerdicts={citationVerdicts}
+      kind="er"
+      body={body}
+      nodes={erNodes(body)}
+      edges={erEdges(body)}
+      shapes={[]}
+      onRename={(id, label) => onBody(renameErNode(body, id, label))}
+      onAdd={() => onBody(addErNode(body))}
+      onConnect={(from, to) => onBody(connectEr(body, from, to))}
+      onDelete={(index) => onBody(deleteErEdge(body, index))}
+    />
+  );
+}
+
+function MermaidBlock({
+  body,
+  onBody,
+  citationVerdicts,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const parsed = visualEditorParse(body);
+  const [mode, setMode] = React.useState<"text" | "visual">(parsed.ok ? "visual" : "text");
+  const visual = mode === "visual" && parsed.ok;
+  const kind = diagramKind(body);
+
+  return (
+    <div data-testid="diagram-block" data-diagram-mode={visual ? "visual" : "text"}>
+      <div className="mb-2 flex gap-1 text-[12px]">
+        <button
+          type="button"
+          data-testid="diagram-mode-text"
+          aria-pressed={!visual}
+          onClick={() => setMode("text")}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Text
+        </button>
+        <button
+          type="button"
+          data-testid="diagram-mode-visual"
+          aria-pressed={visual}
+          onClick={() => setMode(visualEditorParse(body).ok ? "visual" : "text")}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Visual
+        </button>
+      </div>
+      {visual ? (
+        <MermaidVisual body={body} onBody={onBody} citationVerdicts={citationVerdicts} />
+      ) : (
+        <div data-testid="diagram-text-editor" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+          {parsed.ok ? null : (
+            <p data-testid="diagram-editor-note" className="mb-2 text-[13px] text-fg-2">
+              {parsed.reason}
+            </p>
+          )}
+          <textarea
+            data-testid="diagram-source"
+            aria-label={`${kind.typeName} source`}
+            value={body}
+            onChange={(event) => onBody(event.target.value)}
+            spellCheck={false}
+            className="w-full resize-y rounded-lg border border-control bg-surface-2 p-3 font-mono text-[12px] text-fg-2 outline-none"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function styleRecord(style: SketchStyle): Record<string, SketchStyle> | null {
+  if (typeof style !== "object" || style === null || Array.isArray(style)) return null;
+  return style;
+}
+
+function SketchBlock({
+  body,
+  onBody,
+  citationVerdicts,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const parsed = parseSketch(body);
+  if (!parsed.ok) return <SketchUnrendered source={body} reason={parsed.reason} />;
+  const scene = parsed.scene;
+  const commit = (next: SketchScene) => onBody(serialiseSketch(next));
+  const [selected, setSelected] = React.useState(scene.shapes[0]?.id ?? "");
+  const [from, setFrom] = React.useState(scene.shapes[0]?.id ?? "");
+  const [to, setTo] = React.useState(scene.shapes[1]?.id ?? scene.shapes[0]?.id ?? "");
+  const current = scene.shapes.find((shape) => shape.id === selected) ?? scene.shapes[0];
+  const fromId = scene.shapes.some((shape) => shape.id === from) ? from : (scene.shapes[0]?.id ?? "");
+  const toId = scene.shapes.some((shape) => shape.id === to) ? to : (scene.shapes[1]?.id ?? scene.shapes[0]?.id ?? "");
+
+  function patchShape(id: string, patch: Partial<SketchShape>) {
+    commit({ ...scene, shapes: scene.shapes.map((shape) => (shape.id === id ? { ...shape, ...patch } : shape)) });
+  }
+
+  function addShape(kind: ShapeKind) {
+    const used = new Set(scene.shapes.map((shape) => shape.id));
+    let id = "s1";
+    for (let n = 1; n < 10000; n++) {
+      if (!used.has(`s${n}`)) {
+        id = `s${n}`;
+        break;
+      }
+    }
+    const shape: SketchShape = {
+      id,
+      kind,
+      x: 24 + scene.shapes.length * 12,
+      y: 24,
+      w: kind === "text" ? 80 : 72,
+      h: kind === "text" ? 24 : 48,
+      label: kind === "text" ? "Text" : "",
+      style: {},
+    };
+    commit({ ...scene, shapes: [...scene.shapes, shape] });
+    setSelected(id);
+  }
+
+  return (
+    <div data-testid="sketch-editor" className="my-3">
+      <SketchDrawing
+        scene={scene}
+        citationVerdicts={citationVerdicts}
+        onCommit={(id, patch) => {
+          setSelected(id);
+          patchShape(id, patch);
+        }}
+      />
+      <div className="flex flex-wrap gap-1 text-[12px]">
+        {SHAPE_KINDS.map((kind) => (
+          <button key={kind} type="button" data-testid={`sketch-add-${kind}`} onClick={() => addShape(kind)} className="rounded border border-control px-2 py-0.5">
+            Add {kind}
+          </button>
+        ))}
+        <select aria-label="Arrow from" data-testid="sketch-arrow-from" value={fromId} onChange={(event) => setFrom(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {scene.shapes.map((shape) => (
+            <option key={shape.id} value={shape.id}>{shape.id}</option>
+          ))}
+        </select>
+        <select aria-label="Arrow to" data-testid="sketch-arrow-to" value={toId} onChange={(event) => setTo(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {scene.shapes.map((shape) => (
+            <option key={shape.id} value={shape.id}>{shape.id}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          data-testid="sketch-add-arrow"
+          onClick={() => commit({ ...scene, arrows: [...scene.arrows, { from: fromId, to: toId }] })}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Add arrow
+        </button>
+      </div>
+      {current ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]" data-testid="sketch-inspector">
+          <input
+            aria-label={`Sketch label for ${current.id}`}
+            value={current.label}
+            onChange={(event) => patchShape(current.id, { label: event.target.value })}
+            className="rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+          <input
+            aria-label={`Width for ${current.id}`}
+            type="number"
+            value={current.w}
+            onChange={(event) => patchShape(current.id, { w: Number(event.target.value) })}
+            className="w-16 rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+          <input
+            aria-label={`Height for ${current.id}`}
+            type="number"
+            value={current.h}
+            onChange={(event) => patchShape(current.id, { h: Number(event.target.value) })}
+            className="w-16 rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+          <input
+            aria-label={`Stroke for ${current.id}`}
+            value={styleRecord(current.style)?.stroke && typeof styleRecord(current.style)?.stroke === "string" ? String(styleRecord(current.style)?.stroke) : ""}
+            onChange={(event) => {
+              const record = styleRecord(current.style);
+              const style: SketchStyle = record ? { ...record, stroke: event.target.value } : { stroke: event.target.value };
+              patchShape(current.id, { style });
+            }}
+            className="w-24 rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function Markdown({
   source,
   citationVerdicts,
+  onChange,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onChange?: (next: string) => void;
 }) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
   let key = 0;
+  let fenceIndex = 0;
 
   while (i < lines.length) {
     const line = lines[i];
 
     if (line.startsWith("```")) {
       const lang = fenceLang(line);
+      const thisFence = fenceIndex++;
       const buf: string[] = [];
       i++;
       while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
       i++; // closing fence
       const body = buf.join("\n");
+      const writeBody = onChange
+        ? (next: string) => onChange(replaceDiagramFence(source, thisFence, next))
+        : undefined;
       if (lang === "mermaid") {
-        blocks.push(<MermaidDiagram key={key++} source={body} citationVerdicts={citationVerdicts} />);
+        blocks.push(
+          writeBody ? (
+            <MermaidBlock key={key++} body={body} onBody={writeBody} citationVerdicts={citationVerdicts} />
+          ) : (
+            <MermaidDiagram key={key++} source={body} citationVerdicts={citationVerdicts} />
+          ),
+        );
         continue;
       }
       if (lang === "sketch") {
-        const parsed = parseSketch(body);
-        blocks.push(
-          parsed.ok ? (
-            <SketchDrawing key={key++} scene={parsed.scene} citationVerdicts={citationVerdicts} />
-          ) : (
-            <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
-          ),
-        );
+        if (writeBody) {
+          blocks.push(
+            <SketchBlock key={key++} body={body} onBody={writeBody} citationVerdicts={citationVerdicts} />,
+          );
+        } else {
+          const parsed = parseSketch(body);
+          blocks.push(
+            parsed.ok ? (
+              <SketchDrawing key={key++} scene={parsed.scene} citationVerdicts={citationVerdicts} />
+            ) : (
+              <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
+            ),
+          );
+        }
         continue;
       }
       blocks.push(<CodeFence key={key++} text={body} />);
