@@ -8721,6 +8721,113 @@ def _unchanged_read_path(raw: str, token: str) -> bool:
     return True
 
 
+# GRPH-2751. "The watcher reads `fleet_spend_cap`" names a setting the behavior is
+# compared against. The file that defines the setting is not the work; the work is
+# the file whose summary states the behavior the section is changing, in another tree.
+_READ_OR_COMPARE = re.compile(
+    r"\b(?:reads?|reading|compares?|comparing|compared)\b",
+    re.IGNORECASE,
+)
+_BEHAVIOR_WORD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def _norm_words(text: str) -> list[str]:
+    """Lowercased words, possessives folded (`watcher's` and `watcher` are one word)."""
+    flat = (text or "").lower().replace("\u2019", "'")
+    flat = re.sub(r"'s\b", "", flat)
+    return _BEHAVIOR_WORD.findall(_FENCED_BLOCK.sub(" ", flat))
+
+
+def _nearest_governing_verb(before: str) -> str:
+    """`read` or `write` for the verb closest to the end of `before`, else ""."""
+    last_at = -1
+    kind = ""
+    for pattern, name in ((_READ_OR_COMPARE, "read"), (_CHANGES_THE_NAME, "write")):
+        for match in pattern.finditer(before or ""):
+            if match.start() >= last_at:
+                last_at = match.start()
+                kind = name
+    return kind
+
+
+def _symbols_only_read_or_compared(raw: str) -> set[str]:
+    """Backticked symbols whose every mention is the object of read or compare.
+
+    "`load_key` reads the key" is the subject doing the reading: the file that
+    defines it is the work. "The watcher reads `fleet_spend_cap`" is the object,
+    a value the behavior is compared against. One mention the section changes
+    keeps the symbol out of this set.
+    """
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    mentions: dict[str, list[str]] = {}
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = " ".join(span.group(1).split())
+        if not _is_symbol_name(token):
+            continue
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
+        start = ends[-1] if ends else 0
+        mentions.setdefault(token, []).append(body[start:span.start()])
+    return {token for token, befores in mentions.items()
+            if befores and all(_nearest_governing_verb(b) == "read" for b in befores)}
+
+
+def _behavior_of_reads(nodes, text: str, symbols: set[str],
+                       definitions: set[str]) -> list[tuple[str, str]]:
+    """Files in another tree where a read-only symbol's behavior lives (GRPH-2751).
+
+    `symbols` are names the section only reads or compares against. `definitions`
+    are the files that define them. A file qualifies when it sits in a different
+    tree from every definition and either its summary repeats four words the
+    section writes, or its file name is a word of the section and the summary
+    shares two longer words with it. Tests are not the behavior. At most
+    `_TP_MAX` files, phrase matches first.
+    """
+    if not symbols:
+        return []
+    section_words = _norm_words(text)
+    section = " ".join(section_words)
+    section_set = set(section_words)
+    section_long = {w for w in section_set if len(w) >= 5}
+    def_areas = {touchpoint_area(p) for p in definitions if touchpoint_area(p)}
+    named = ", ".join(f"`{s}`" for s in sorted(symbols))
+    phrase_hits: list[tuple[str, str]] = []
+    stem_hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for n in nodes:
+        raw_path = getattr(n, "path", "") or ""
+        if "::" in raw_path:
+            continue
+        path = _node_file(n)
+        if not path or path in seen or path in definitions or _definition_rank(path):
+            continue
+        area = touchpoint_area(path)
+        if not area or area in def_areas:
+            continue
+        summary = getattr(n, "summary", "") or ""
+        words = _norm_words(summary)
+        phrase = ""
+        for i in range(0, max(len(words) - 3, 0)):
+            cand = " ".join(words[i:i + 4])
+            long = [w for w in cand.split() if len(w) >= 5]
+            if len(long) >= 3 and cand in section:
+                phrase = cand
+                break
+        stem = _node_stem(path).lower()
+        shared = {w for w in words if len(w) >= 5} & section_long
+        if phrase:
+            why = (f"the section reads or compares {named}; this file's summary "
+                   f"says \"{phrase}\"")
+            phrase_hits.append((path, why))
+        elif len(stem) >= 4 and stem in section_set and len(shared) >= 2:
+            why = (f"the section reads or compares {named}; `{stem}` is the behavior "
+                   "it changes and this file's summary describes it")
+            stem_hits.append((path, why))
+        else:
+            continue
+        seen.add(path)
+    return (phrase_hits + stem_hits)[:_TP_MAX]
+
+
 #: A component phrase: "the PRD editor", "shared Markdown component", "in-app assistant".
 _UI_PHRASE = re.compile(
     r"\b((?:[A-Za-z][\w'-]*\s+){0,4}?)(components?|editors?|renderers?|assistants?|"
