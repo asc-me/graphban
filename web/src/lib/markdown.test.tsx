@@ -610,3 +610,37 @@ describe("GRPH-2708 visual editor", () => {
     expect(moved?.getAttribute("x1")).not.toBe(before);
   });
 });
+
+describe("GRPH-2709 diagram modes", () => {
+  it("opens a mermaid block the visual editor cannot parse in the text editor with a note", () => {
+    const source = ["```mermaid", "flowchart TD", "  A[Start] -->", "```"].join("\n");
+    render(<EditorHarness initial={source} />);
+    const note = screen.getByTestId("diagram-editor-note");
+    expect(note.textContent).toContain("could not parse");
+    expect(screen.getByTestId("diagram-text-editor")).toBeTruthy();
+    expect((screen.getByTestId("diagram-source") as HTMLTextAreaElement).value).toContain("A[Start] -->");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("text");
+  });
+
+  it("keeps one mode open, and switching from text to visual shows the edited text", () => {
+    render(<EditorHarness initial={"```mermaid\nflowchart TD\n  A[Start]\n```"} />);
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.queryByTestId("diagram-text-editor")).toBeNull();
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Start");
+
+    fireEvent.click(screen.getByTestId("diagram-mode-text"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("text");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    const area = screen.getByTestId("diagram-source") as HTMLTextAreaElement;
+    expect(area.value).toContain("A[Start]");
+
+    fireEvent.change(area, { target: { value: "flowchart TD\n  A[Ready]" } });
+    fireEvent.click(screen.getByTestId("diagram-mode-visual"));
+
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.queryByTestId("diagram-text-editor")).toBeNull();
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Ready");
+    expect(editedBody()).toBe("```mermaid\nflowchart TD\n  A[Ready]\n```");
+  });
+});

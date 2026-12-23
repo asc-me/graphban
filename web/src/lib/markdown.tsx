@@ -24,6 +24,7 @@ import {
   reshapeStateNode,
   stateEdges,
   stateNodes,
+  visualEditorParse,
   type EditorEdge,
   type EditorNode,
 } from "@/lib/diagram-edit";
@@ -994,7 +995,7 @@ function StructuredEditor({
   );
 }
 
-function MermaidBlock({
+function MermaidVisual({
   body,
   onBody,
   citationVerdicts,
@@ -1004,23 +1005,6 @@ function MermaidBlock({
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
 }) {
   const kind = diagramKind(body);
-  if (kind.family === "other") {
-    return (
-      <div data-testid="diagram-text-editor" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
-        <p data-testid="diagram-editor-note" className="mb-2 text-[13px] text-fg-2">
-          {kind.typeName} is not supported by the visual editor. Edit the text instead.
-        </p>
-        <textarea
-          data-testid="diagram-source"
-          aria-label={`${kind.typeName} source`}
-          value={body}
-          onChange={(event) => onBody(event.target.value)}
-          spellCheck={false}
-          className="w-full resize-y rounded-lg border border-control bg-surface-2 p-3 font-mono text-[12px] text-fg-2 outline-none"
-        />
-      </div>
-    );
-  }
   if (kind.family === "flowchart") {
     return (
       <StructuredEditor
@@ -1068,6 +1052,65 @@ function MermaidBlock({
       onConnect={(from, to) => onBody(connectEr(body, from, to))}
       onDelete={(index) => onBody(deleteErEdge(body, index))}
     />
+  );
+}
+
+function MermaidBlock({
+  body,
+  onBody,
+  citationVerdicts,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const parsed = visualEditorParse(body);
+  const [mode, setMode] = React.useState<"text" | "visual">(parsed.ok ? "visual" : "text");
+  const visual = mode === "visual" && parsed.ok;
+  const kind = diagramKind(body);
+
+  return (
+    <div data-testid="diagram-block" data-diagram-mode={visual ? "visual" : "text"}>
+      <div className="mb-2 flex gap-1 text-[12px]">
+        <button
+          type="button"
+          data-testid="diagram-mode-text"
+          aria-pressed={!visual}
+          onClick={() => setMode("text")}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Text
+        </button>
+        <button
+          type="button"
+          data-testid="diagram-mode-visual"
+          aria-pressed={visual}
+          onClick={() => setMode(visualEditorParse(body).ok ? "visual" : "text")}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Visual
+        </button>
+      </div>
+      {visual ? (
+        <MermaidVisual body={body} onBody={onBody} citationVerdicts={citationVerdicts} />
+      ) : (
+        <div data-testid="diagram-text-editor" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+          {parsed.ok ? null : (
+            <p data-testid="diagram-editor-note" className="mb-2 text-[13px] text-fg-2">
+              {parsed.reason}
+            </p>
+          )}
+          <textarea
+            data-testid="diagram-source"
+            aria-label={`${kind.typeName} source`}
+            value={body}
+            onChange={(event) => onBody(event.target.value)}
+            spellCheck={false}
+            className="w-full resize-y rounded-lg border border-control bg-surface-2 p-3 font-mono text-[12px] text-fg-2 outline-none"
+          />
+        </div>
+      )}
+    </div>
   );
 }
 
