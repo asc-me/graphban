@@ -135,6 +135,17 @@ def test_a_bridge_that_went_away_is_not_a_remembered_sign_in(home, monkeypatch):
     assert machine.probe("grok", now=2)["state"] == "available"  # "down" was not cached
 
 
+def test_a_probe_keeps_the_time_it_ran(home, monkeypatch):
+    """The bridge probe is a test. A cache hit repeats that time; it does not start another."""
+    _bridge(home)
+    monkeypatch.setattr("urllib.request.urlopen",
+                        lambda req, timeout: _Resp(b'{"state": "available", "detail": "ok"}'))
+    first = machine.probe("claude", now=1_700_000_000)
+    assert first["state"] == "available" and first["tested_at"].startswith("2023-11-14T22:13:20")
+    second = machine.probe("claude", now=1_700_000_030)
+    assert second["tested_at"] == first["tested_at"] and second["state"] == "available"
+
+
 def test_an_unknown_bridge_answer_is_an_error_not_a_sign_in_state(home, monkeypatch):
     _bridge(home)
     monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout: _Resp(b'{"state": "maybe"}'))
@@ -170,7 +181,7 @@ def test_a_path_holding_two_binaries_lists_every_roster_harness(home, monkeypatc
     assert set(got) == {name for name, _binary, _offered in machine.HARNESSES}
     assert got["claude"]["installed"] is True and got["claude"]["version"] == "2.1.0"
     assert got["claude"]["state"] == "available" and got["claude"]["detail"] == ""
-    assert got["codex"]["installed"] is True and got["codex"]["state"] == "not_probed"  # D6
+    assert got["codex"]["installed"] is True and got["codex"]["state"] == "not_tested"  # not offered, and not tested
     assert probed == ["claude"]  # grok is not on PATH, so nothing asks the bridge about it
     for name, row in got.items():
         if name in ("claude", "codex"):
@@ -193,7 +204,8 @@ def test_report_lists_gbagent_and_qwen_code_when_on_path_never_probed(home, monk
     assert set(got) == {name for name, _binary, _offered in machine.HARNESSES}
     for name in ("gbagent", "qwen-code"):
         assert got[name]["installed"] is True and got[name]["version"] == "0.4.0"
-        assert got[name]["state"] == "not_probed" and got[name]["detail"] == ""
+        assert got[name]["state"] == "not_tested" and got[name]["detail"] == ""
+        assert "tested_at" not in got[name]  # the binary is not a test
     assert got["claude"]["state"] == "not_installed"
 
 
@@ -350,6 +362,44 @@ def test_payload_omits_the_bridge_token_when_there_is_none(home, monkeypatch):
     assert "bridge_token" not in machine.payload("core", [])
     config._write(home / machine.BRIDGE_FILE, {"port": 18999})
     assert "bridge_token" not in machine.payload("core", [])
+
+
+def test_an_older_server_that_refuses_not_tested_still_gets_the_report(home, monkeypatch):
+    """`not_tested` and `tested_at` are new. A server that names them in a 422 gets the
+    report without those words, and the harness stays installed."""
+    import json
+
+    from gban.client import Refused
+
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine.shutil.which", _on_path("qwen"))
+    monkeypatch.setattr("gban.machine._binary_version", lambda exe: "0.4.0")
+    monkeypatch.setattr("gban.machine._version", lambda dist: "")
+    monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
+    monkeypatch.setattr("gban.machine.probe", lambda name: pytest.fail(f"probed {name}"))
+    sent = []
+
+    class _Old:
+        def call(self, method, path, body=None):
+            sent.append(json.loads(json.dumps(body)))
+            detail = []
+            for h in body.get("harnesses") or []:
+                if isinstance(h, dict) and h.get("tested_at"):
+                    detail.append("tested_at: Extra inputs are not permitted")
+                if isinstance(h, dict) and h.get("state") == "not_tested":
+                    detail.append("input_value='not_tested'")
+            if detail:
+                raise Refused(422, " ".join(detail))
+            if "roster" in body:
+                raise Refused(422, "body.roster: Extra inputs are not permitted")
+            return {}
+
+    monkeypatch.setattr("gban.machine.authenticated", lambda url, act: _Old())
+    assert machine.send("http://gb.invalid", "core", []) == []
+    last = sent[-1]
+    qwen = next(h for h in last["harnesses"] if h["name"] == "qwen-code")
+    assert qwen["installed"] is True and qwen["state"] == "not_probed"
+    assert "tested_at" not in qwen and "roster" not in last
 
 
 def test_an_older_server_that_refuses_the_field_still_gets_the_report(home, monkeypatch):

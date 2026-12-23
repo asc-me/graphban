@@ -628,6 +628,9 @@ class Machine(Base):
     os: Mapped[str] = mapped_column(String, default="")
     gban_version: Mapped[str] = mapped_column(String, default="")
     gbfleet_version: Mapped[str] = mapped_column(String, default="")
+    # Each row is one roster harness. The last test the box holds (GRPH-2761) is
+    # `test_state`, `tested_at` and `last_available_at` on that row. JSON only: no new
+    # column, and a row with no dated test is not `available`.
     harnesses: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # The harness bridge token `gban` read from `harness.json` (GRPH-2084), kept only from a
     # same-host report and only as `secrets.encrypt` output. Never returned by any read.

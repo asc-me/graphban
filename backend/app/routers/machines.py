@@ -29,7 +29,10 @@ class HarnessIn(BaseModel):
     installed: bool = True
     version: str = ""
     state: Literal["available", "not_signed_in", "bridge_not_running", "error", "not_probed",
-                   "not_installed"] = "not_probed"
+                   "not_tested", "not_installed"] = "not_probed"
+    # When this probe or test ran. Empty is not a test: the server does not stamp "now",
+    # because a result that arrives late would otherwise read as fresh (GRPH-2761).
+    tested_at: str = ""
     detail: str = ""
     display_name: str = ""
     vendor: str = ""
