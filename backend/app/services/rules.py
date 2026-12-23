@@ -306,7 +306,7 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "An API key that asks for a fleet key gets no role and no scope it does not hold "
          "itself, and a fleet wave key cannot mint at all. The minted key keeps the asking "
          "key's owner, its PRD limit and its expiry (GRPH-2779).",
-         "enforced", _src("app/services/fleet.py", "_check_fleet_mint_within"), "code",
+         "enforced", _src("app/services/fleet.py", "FleetMintRefused"), "code",
          risk="standard"),
     Rule("keys.prd_limited", "build", "A key limited to one PRD claims only that PRD's work",
          "A key minted with prd_id is pinned to the PRD's project, its agents claim and review "
