@@ -5,6 +5,7 @@ The adapter is fake. The command, the timeout, and the fresh home are real.
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import threading
@@ -269,44 +270,156 @@ def test_different_harnesses_run_side_by_side(home, monkeypatch):
 
 
 def test_a_second_test_of_the_same_harness_joins_the_running_one(home, monkeypatch):
+    """The second call joins the probe already in flight.
+
+    The probe blocks on `release`, which the test sets only after the joiner
+    has read the holder's token. A short `Event.wait` used to be the order:
+    under `pytest -n auto` that wait expired, the first probe ended, and the
+    second started its own. A timeout here only fails the test.
+    """
     calls = []
     started = threading.Event()
     release = threading.Event()
+    have_token = threading.Event()
 
     class Once:
         def run(self, prompt, home, timeout):
             calls.append(Path(home))
             started.set()
-            assert release.wait(timeout=2)
+            release.wait()
             return "only-once"
 
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: Once())
-    joined = threading.Event()
-    real_join = harness._join_running
+    real_token = harness._lock_token
 
-    def watch_join(*args, **kwargs):
-        joined.set()
-        return real_join(*args, **kwargs)
+    def watch_token(lock):
+        got = real_token(lock)
+        if got:
+            have_token.set()
+        return got
 
-    monkeypatch.setattr(harness, "_join_running", watch_join)
+    monkeypatch.setattr(harness, "_lock_token", watch_token)
     results = []
 
     def go():
-        results.append(harness.run_harness_test("claude", timeout=3))
+        results.append(harness.run_harness_test("claude", timeout=60))
 
     first = threading.Thread(target=go)
-    first.start()
-    assert started.wait(2)
     second = threading.Thread(target=go)
-    second.start()
-    assert joined.wait(2)  # the second call is waiting on the first, not starting another
-    assert len(calls) == 1
-    release.set()
-    first.join(3)
-    second.join(3)
+    try:
+        first.start()
+        assert started.wait(60)
+        second.start()
+        assert have_token.wait(60)
+        assert len(calls) == 1
+        release.set()
+        first.join(60)
+        second.join(60)
+    finally:
+        release.set()
+    assert not first.is_alive() and not second.is_alive()
     assert len(calls) == 1
     assert [row["state"] for row in results] == ["available", "available"]
     assert {row["reply"] for row in results} == {"only-once"}
+
+
+def test_the_lock_appears_with_its_pid_already_inside(home, monkeypatch):
+    """The lock path is never mkdir'd. It is renamed into place with pid and token.
+
+    That is the window a second caller used: the directory existed, the pid
+    file did not, `_lock_holder_dead` said the holder was gone, and it ran
+    its own probe.
+    """
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    made = []
+    real_mkdir = Path.mkdir
+
+    def spy(self, mode=0o777, parents=False, exist_ok=False):
+        made.append(self.name)
+        return real_mkdir(self, mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", spy)
+    assert harness._try_lock(lock, "tok-1") is True
+    assert "claude.lock" not in made
+    assert (lock / "pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (lock / "token").read_text(encoding="utf-8").strip() == "tok-1"
+    assert harness._try_lock(lock, "tok-2") is False
+    assert (lock / "token").read_text(encoding="utf-8").strip() == "tok-1"
+
+
+def test_a_lock_whose_holder_is_gone_can_be_taken(home):
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "pid").write_text("0", encoding="utf-8")
+    assert harness._try_lock(lock, "tok-new") is True
+    assert (lock / "pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (lock / "token").read_text(encoding="utf-8").strip() == "tok-new"
+
+
+def test_a_fresh_pidless_lock_is_not_taken(home):
+    """No pid file, and the directory is new: that is the teardown window.
+
+    Stealing it now races a holder that unlinked the pid and has not removed
+    the token. The missing pid is not dead on its own, so the joiner waits.
+    """
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "token").write_text("old", encoding="utf-8")
+    assert harness._pid_text_dead(None) is False
+    assert harness._lock_holder_dead(lock) is False
+    assert harness._try_lock(lock, "tok-new") is False
+    assert not (lock / "pid").exists()
+    assert (lock / "token").read_text(encoding="utf-8") == "old"
+
+
+def test_a_pidless_lock_older_than_the_grace_is_taken(home):
+    """A pidless directory older than the grace is a leftover, and it is taken.
+
+    A holder interrupted mid-rmtree, or a lock the old mkdir-first code left
+    behind, used to stay forever: the steal refused a missing pid, the joiner
+    saw that missing pid as a dead holder and returned nothing, and every later
+    test of that harness reported that it could not take the lock.
+    """
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "token").write_text("old", encoding="utf-8")
+    stale = time.time() - harness._PIDLESS_GRACE_S - 5
+    os.utime(lock, (stale, stale))
+    assert harness._lock_holder_dead(lock) is True
+    assert harness._try_lock(lock, "tok-new") is True
+    assert (lock / "pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (lock / "token").read_text(encoding="utf-8").strip() == "tok-new"
+
+
+def test_a_stale_pidless_lock_does_not_block_the_next_harness_test(home, monkeypatch):
+    """The leftover is the state run_harness_test used to refuse forever."""
+    calls = []
+
+    class Once:
+        def run(self, prompt, home, timeout):
+            calls.append(prompt)
+            return "after-leftover"
+
+    monkeypatch.setattr(harness, "adapter_for_test", lambda name: Once())
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "token").write_text("old", encoding="utf-8")
+    stale = time.time() - harness._PIDLESS_GRACE_S - 5
+    os.utime(lock, (stale, stale))
+    got = harness.run_harness_test("claude", timeout=3)
+    assert got["state"] == "available"
+    assert got["reply"] == "after-leftover"
+    assert len(calls) == 1
 
 
 def test_the_next_report_carries_a_test_the_probe_never_ran(home, monkeypatch):
