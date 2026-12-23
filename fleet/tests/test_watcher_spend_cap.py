@@ -279,10 +279,14 @@ def test_refusals():
     assert service.watcher_refusal(["prd-approved"], 5, "gbagent") == ""
 
 
-def test_install_refuses_a_watcher_without_a_cap(tmp_path):
-    with pytest.raises(Refused, match="--cap"):
+def test_install_accepts_a_watcher_without_a_cap(tmp_path):
+    """GRPH-2750. Missing `--cap` is not why install refuses. This directory is not a
+    git repository, which still is. Two events are still one watcher too many."""
+    with pytest.raises(Refused, match="git repository") as exc:
         service.make_plan(["--on", "prd-approved", "--repo", str(tmp_path), "--server", "http://x",
-                           "--adapter", "gbagent"], kind="systemd")
+                           "--adapter", "gbagent"], kind="systemd",
+                          binary="/opt/fake/bin/gbfleet")
+    assert "--cap TOKENS is required" not in str(exc.value)
     with pytest.raises(Refused, match="one event"):
         service.make_plan(["--on", "prd-approved", "--on", "review-ready", "--cap", "9",
                            "--repo", str(tmp_path), "--server", "http://x",
@@ -291,8 +295,9 @@ def test_install_refuses_a_watcher_without_a_cap(tmp_path):
 
 @pytest.mark.parametrize("event", ["wait-decision", "stuck"])
 def test_install_accepts_a_capped_wait_decision_or_stuck_watcher(tmp_path, event):
-    """GRPH-2309: their children post an attempt with tokens, so the cap can be reached. Only
-    the ordinary rules (a cap, a reporting adapter) are left."""
+    """GRPH-2309: their children post an attempt with tokens, so a cap can be reached.
+    GRPH-2750: a cap is optional. What remains is a reporting adapter, and a directory
+    that is not a git repository."""
     assert service.watcher_refusal([event], 5, "gbagent") == ""
     assert service.watcher_refusal([event], 1000, "agy") == ""
     try:
@@ -300,9 +305,12 @@ def test_install_accepts_a_capped_wait_decision_or_stuck_watcher(tmp_path, event
                            "--server", "http://x", "--adapter", "gbagent"], kind="systemd")
     except Refused as exc:  # tmp_path is no git repository; that refusal is not this test's
         assert "cannot be capped" not in str(exc)
-    with pytest.raises(Refused, match="--cap"):
+        assert "--cap TOKENS is required" not in str(exc)
+    with pytest.raises(Refused, match="git repository") as missing:
         service.make_plan(["--on", event, "--repo", str(tmp_path), "--server", "http://x",
-                           "--adapter", "gbagent"], kind="systemd")
+                           "--adapter", "gbagent"], kind="systemd",
+                          binary="/opt/fake/bin/gbfleet")
+    assert "--cap TOKENS is required" not in str(missing.value)
 
 
 # ---- GRPH-2309: an answer or unstick child's attempt, posted at reap --------------------------
@@ -730,12 +738,14 @@ def test_the_lowest_stated_limit_binds_and_a_bool_is_not_a_ceiling():
     assert spend.binding(100, 100, 100) == (100, "--cap")
 
 
-def test_a_run_without_a_cap_is_allowed_and_install_still_requires_one():
-    """Install keeps the required-cap sentence for an adapter that reports (GRPH-2750).
-    A run does not. An unknown name with no cap is still refused. A known adapter that
-    reports nothing is GRPH-2747, below."""
+def test_a_run_without_a_cap_is_allowed_and_the_default_still_names_one():
+    """`until` and `make_plan` pass `cap_required=False` (GRPH-2746, GRPH-2750). The
+    function default is still the old required-cap sentence: deleting that argument
+    from `make_plan` puts it back. An unknown name with no cap is still refused. A
+    known adapter that reports nothing is GRPH-2747, below."""
     assert service.watcher_refusal(["review-ready"], None, "gbagent", cap_required=False) == ""
-    assert "--cap" in service.watcher_refusal(["review-ready"], None, "gbagent")
+    assert "--cap TOKENS is required" in service.watcher_refusal(
+        ["review-ready"], None, "gbagent")
     assert "no token usage" in service.watcher_refusal(
         ["review-ready"], None, "no-such-adapter", cap_required=False)
 
@@ -761,11 +771,12 @@ def test_a_silent_adapter_with_no_cap_installs_and_runs_and_a_cap_is_refused(git
             ["--on", "stuck", "--cap", "500", "--repo", str(git_repo), "--server", "http://x",
              "--adapter", "cursor-agent"],
             kind="systemd", binary="/opt/fake/bin/gbfleet")
-    with pytest.raises(Refused, match="--cap"):
-        service.make_plan(
-            ["--on", "stuck", "--repo", str(git_repo), "--server", "http://x",
-             "--adapter", "gbagent"],
-            kind="systemd", binary="/opt/fake/bin/gbfleet")
+    # GRPH-2750: a reporting adapter installs with no --cap too.
+    reporting = service.make_plan(
+        ["--on", "stuck", "--repo", str(git_repo), "--server", "http://x",
+         "--adapter", "gbagent"],
+        kind="systemd", binary="/opt/fake/bin/gbfleet")
+    assert "--cap" not in reporting.until_args
 
 
 def test_no_ceiling_logs_unreported_attempts_and_does_not_read_them_as_zero(tmp_path):
