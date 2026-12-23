@@ -1660,6 +1660,23 @@ def proposal_base(branch: str, wave_base: str) -> str:
 SLOT_SEARCH_LIMIT = 1000
 
 
+def _fetched_base(repo: Path, base: str) -> str:
+    """Fetch `base` when it is a remote-tracking ref, and return the same ref name.
+
+    GRPH-2778. A hold lifts when the forge says the dependency's PR merged, and the
+    cut then rev-parses `origin/main`. That ref is only as fresh as the last fetch.
+    Wave start fetched it once; a merge that landed later is not in it until this
+    fetch. A local ref (`main`, HEAD) is not a remote-tracking name and is left alone.
+    """
+    ref = (base or "").strip()
+    if not ref:
+        return ref
+    remote = wt_mod.remote_for(repo)
+    if remote and ref.startswith(f"{remote}/"):
+        wt_mod.refresh_ref(repo, remote, ref)
+    return ref
+
+
 def _start(
     wave: Wave,
     seats: Sequence[Seat],
@@ -1698,6 +1715,15 @@ def _start(
     # counted slots on their own and both cut `gb/<wave>-<host>-<n>`. The clone id
     # is part of the name from here on, including the taken-name check below.
     host = wt_mod.qualify_host(repo, host)
+    # Before any slot is chosen. The rev-parse inside the cut has to see the
+    # origin/main this cycle fetched, and an empty slot is "behind" only against
+    # that tip — measured before the fetch, the stale slot looks current.
+    base = _fetched_base(repo, base)
+    try:
+        behind = wt_mod.slots_strictly_behind(
+            repo, wt_mod.wave_prefix(wave_name), base) if base else set()
+    except wt_mod.GitError:
+        behind = set()
     started: list[Child] = into if into is not None else []
     planned = len(seats)
     taken = set(occupied or ())
@@ -1903,6 +1929,37 @@ def _start(
                 slot_n += 1
                 agent_slot = f"{wave_name}-{slot}"
                 branch = wt_mod.branch_name(wave_name, slot, host)
+                # GRPH-2778. An empty slot left at an older base is not somebody
+                # else's work. Fast-forward it onto the base just fetched and
+                # check that out. Reusing the slot as it stands hands the child
+                # the commit the dependency was not in. A slot at the current
+                # base, or one with its own commits, is not in `behind` and is
+                # still skipped below.
+                if (branch in behind and branch not in taken
+                        and branch not in listed.names
+                        and wt_mod.worktree_holding(repo, branch) is None):
+                    try:
+                        tree = wt_mod.fast_forward_slot(
+                            repo, workspace / f"{wave_name}-{slot}", branch,
+                            base or "HEAD")
+                        break
+                    except wt_mod.PathOccupied as exc:
+                        behind.discard(branch)
+                        if slot_n > SLOT_SEARCH_LIMIT:
+                            raise wt_mod.WorktreeUnavailable(
+                                seat.item or "", exc.path,
+                                f"{seat.item or agent_slot}: no worktree; {exc.path} is "
+                                f"taken and no free slot path remains",
+                            ) from exc
+                        continue
+                    except (wt_mod.SeatPathIsTracked, wt_mod.WorkspaceUnwritable):
+                        raise
+                    except wt_mod.BranchExists:
+                        # The remote already has this name. The ref was not moved.
+                        # The skip below takes the next slot.
+                        behind.discard(branch)
+                    except wt_mod.GitError:
+                        behind.discard(branch)
                 if (branch in listed.names or branch in taken
                         or wt_mod.branch_exists(repo, branch)):
                     said = listed.heads.get(branch) or listed.claims.get(branch)

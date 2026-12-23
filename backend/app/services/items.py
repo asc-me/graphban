@@ -3287,8 +3287,18 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
     if fields.get("status") == "blocked" and prev_status != "blocked":
         # PRD-35 D9: a linked delegation's attempt ended here.
+        # GRPH-2778: a block that says the drain handed over a stale base is not a
+        # failed attempt. Recording it as `blocked` escalates the next tier.
         from app.services import delegation as delegation_svc
-        delegation_svc.on_outcome(db, item, "blocked")
+        blocker_text = fields.get("blocker")
+        if blocker_text is None:
+            blocker_text = item.blocker or ""
+        outcome = (
+            delegation_svc.STALE_BASE_OUTCOME
+            if delegation_svc.stale_base_block(str(blocker_text))
+            else "blocked"
+        )
+        delegation_svc.on_outcome(db, item, outcome)
     # THE CALL (GRPH-636). Observe answers live on this write, not a helper the
     # handler might forget. Deleting this leaves PATCH 200 and siblings still waiting.
     from app.services import gitops as gitops_svc
