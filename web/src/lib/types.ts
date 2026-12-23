@@ -280,7 +280,24 @@ export interface MachineHarness {
   /** `current` is inside 24h. `not_tested_recently` keeps the old state and is not signed in. */
   freshness?: string;
   tested_at?: string | null;
+  /** When the box took the result. The page shows `tested_at`, not this. */
+  received_at?: string | null;
+  /** The last result the box holds. Empty is not a pass. */
+  reply?: string;
   same_host?: boolean;
+}
+
+/** POST /machines/{id}/harnesses/{name}/test — one web Test (GRPH-2763). */
+export interface HarnessTestResult {
+  reachable: boolean;
+  name: string;
+  state: string;
+  reply: string;
+  detail: string;
+  tested_at: string | null;
+  received_at: string | null;
+  seconds: number;
+  command: string;
 }
 
 /** GET /api/machines — a dev machine that reported from `gban setup` / `gban doctor`. */
@@ -302,6 +319,11 @@ export interface Machine {
   projects: Record<string, MachineProjectReport>;
   first_reported_at: string;
   last_reported_at: string;
+  /**
+   * The box can call this machine's bridge (GRPH-2763). True only when the report is
+   * from this host and a token is held. Absent or false is not "the bridge is up".
+   */
+  bridge_reachable?: boolean;
 }
 
 /** GET /machines/harnesses — one offered harness's best state across the caller's machines on

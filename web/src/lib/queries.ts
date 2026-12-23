@@ -142,9 +142,17 @@ export function useInstancePosture(enabled = true) {
   return useQuery({ queryKey: ["setup-instance"], queryFn: () => api.instancePosture(), enabled, retry: false });
 }
 
-/** Settings → Machines and the dashboard Setup status card (GRPH-1442). */
+/** Settings → Machines and the dashboard Setup status card (GRPH-1442).
+
+ *  The machines page has no live push (GRPH-2763). Regaining focus refetches, and the
+ *  app-wide 15s stale window would swallow a result that arrived while the tab was away. */
 export function useMachines() {
-  return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
+  return useQuery({
+    queryKey: ["machines"],
+    queryFn: () => api.machines(),
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
 }
 
 /** The project page's connected repositories (GRPH-2692). Keyed under `machines` so a machine
@@ -181,6 +189,17 @@ export function useRemoveMachine() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["machines"] });
       qc.invalidateQueries({ queryKey: ["setup"] });
+    },
+  });
+}
+
+/** One web Test (GRPH-2763). The list refetches when it returns, focus or not. */
+export function useTestMachineHarness() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: string; name: string }) => api.testMachineHarness(v.id, v.name),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["machines"] });
     },
   });
 }

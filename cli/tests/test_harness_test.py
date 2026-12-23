@@ -423,3 +423,36 @@ def test_an_unreachable_box_names_the_server_and_the_next_report_still_has_the_r
     assert "no stored session" in out
     stored = {row["name"]: row for row in machine._harnesses()}["claude"]
     assert stored["state"] == "available" and stored["detail"] == "pong"
+
+
+def test_an_uninstalled_harness_exits_nonzero_names_the_install_and_runs_nothing(
+        home, monkeypatch, capsys):
+    """Acceptance: a roster harness that is not on PATH. The install command is named,
+    and nothing starts — no home, no lock, no process, no report."""
+    _no_gbfleet(monkeypatch)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the test ran")
+
+    monkeypatch.setattr(harness, "run_harness_test", boom)
+    monkeypatch.setattr(machine, "publish_test", boom)
+    monkeypatch.setattr(harness.shutil, "which", lambda binary: None)
+    code = main(["harness", "test", "qwen-code"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "qwen-code is not installed" in out
+    assert ("curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/"
+            "installation/install-qwen-standalone.sh | bash") in out
+    assert not (home / "harness-tests").exists()
+
+
+def test_the_bridge_test_route_runs_the_same_test(home, monkeypatch):
+    """The web Test asks this route. Dropping it from the table is a button that 404s."""
+    monkeypatch.setattr(
+        harness, "run_harness_test",
+        lambda name: harness._result("available", "pong", 0.2, "pong"))
+    status, body = harness.handle_harness_test({"name": "claude"})
+    assert status == 200
+    assert body["name"] == "claude" and body["reply"] == "pong"
+    assert str(body["tested_at"]).endswith("Z")
+    assert ("POST", harness.TEST_PATH) in harness.chat_routes()

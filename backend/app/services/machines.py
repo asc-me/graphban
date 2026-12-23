@@ -646,13 +646,38 @@ def _state(lines: list[dict]) -> str:
     return "clean"
 
 
+def _shown_reply(h: dict) -> str:
+    """The last result a person reads on the row.
+
+    The offer lens overwrites `detail` with why the harness cannot be chosen for the
+    box's own chat. That sentence is not the test. A stored `reply` wins. A report
+    that only carried the text in `detail` — what `gban harness test` sends — is
+    still a result, and an empty one stays empty rather than borrowing the offer line."""
+    reply = _clip(h.get("reply"), 200)
+    if reply:
+        return reply
+    if str(h.get("test_state") or "") in _TEST_STATES:
+        return _clip(h.get("detail"), 200)
+    return ""
+
+
+def _state_row(h: dict, now: datetime) -> dict:
+    row = {**_harness_view(h), **_signed_in_view(h, now)}
+    shown = _shown_reply(h)
+    if shown:
+        row["reply"] = shown
+    else:
+        row.pop("reply", None)
+    return row
+
+
 def view(m: Machine) -> dict:
     rows = _harness_rows(m)
     now = utcnow()
     out = {"id": m.id, "machine_id": m.machine_id, "label": m.label, "os": m.os,
            "gban_version": m.gban_version, "gbfleet_version": m.gbfleet_version,
            "harnesses": [h["name"] for h in rows if h["installed"]],
-           "harness_states": [{**_harness_view(h), **_signed_in_view(h, now)} for h in rows],
+           "harness_states": [_state_row(h, now) for h in rows],
            "state": m.state,
            "fail_count": m.fail_count, "projects": m.projects or {},
            "first_reported_at": m.first_reported_at.isoformat(),

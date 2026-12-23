@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { errorDetail } from "@/lib/errors";
-import { useFleetTierMap, useMachines, useRemoveMachine } from "@/lib/queries";
+import { useFleetTierMap, useMachines, useRemoveMachine, useTestMachineHarness } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import { projectPath } from "@/lib/routes";
 import type { FleetTierCell, Machine, MachineHarness } from "@/lib/types";
@@ -220,16 +220,39 @@ function HarnessMark({ title, name }: { title: string; name: string }) {
   );
 }
 
-function HarnessRow({ h, cells, read }: { h: MachineHarness; cells: TierFact[]; read: TierRead }) {
+/** What one in-flight or just-finished web Test has to say before the list refetches. */
+interface LiveNote {
+  error: string;
+  reply: string;
+  testedAt: string | null;
+}
+
+function HarnessRow({
+  h, cells, read, bridge, busy, elapsed, notice, shownReply, shownAt, onTest,
+}: {
+  h: MachineHarness;
+  cells: TierFact[];
+  read: TierRead;
+  /** The box can call this machine's bridge. False replaces the button with the command. */
+  bridge: boolean;
+  busy: boolean;
+  elapsed: number;
+  notice: string;
+  shownReply: string;
+  shownAt: string | null | undefined;
+  onTest: () => void;
+}) {
   const installed = isInstalledHarness(h);
   const title = harnessTitle(h);
   const stale = installed && h.freshness === "not_tested_recently";
   const tiers = read === "ready" ? tiersListedFor(h.name, cells) : "";
+  const when = shownAt ? relTime(shownAt) : null;
   return (
     <li
       data-testid={`harness-${h.name}`}
       data-installed={installed ? "true" : "false"}
       data-freshness={h.freshness ?? ""}
+      data-bridge={installed ? (bridge ? "up" : "down") : ""}
       className={`flex flex-wrap items-center gap-2 py-1.5 ${stale ? "text-muted" : ""}`}
     >
       <HarnessMark title={title} name={h.name} />
@@ -242,16 +265,37 @@ function HarnessRow({ h, cells, read }: { h: MachineHarness; cells: TierFact[]; 
           {tiers || "serves no tier on this project"}
         </span>
       ) : null}
-      {installed ? (
-        // The click that runs a test is GRPH-2763. This row only names the control.
-        <Button type="button" variant="outline" size="sm" aria-label={`Test ${h.name}`}>
-          Test
-        </Button>
+      {installed && bridge ? (
+        <>
+          <Button type="button" variant="outline" size="sm" aria-label={`Test ${h.name}`} disabled={busy} onClick={() => { void onTest(); }}>
+            Test
+          </Button>
+          {busy ? (
+            <span data-testid={`testing-${h.name}`} className="font-mono text-[12px] text-muted">
+              Testing… {elapsed}s
+            </span>
+          ) : null}
+        </>
+      ) : installed ? (
+        <code data-testid={`test-command-${h.name}`} className="font-mono text-[12px] text-fg-2">
+          gban harness test {h.name}
+        </code>
       ) : h.install ? (
         <code className="font-mono text-[12px] text-fg-2">{h.install}</code>
       ) : (
         <span className="text-[12px] text-muted">No install command in this report.</span>
       )}
+      {shownReply || when ? (
+        <span data-testid={`test-result-${h.name}`} className="basis-full pl-9 text-[12px] text-fg-2">
+          {shownReply ? <span>{shownReply}</span> : null}
+          {when ? <span> tested {when}</span> : null}
+        </span>
+      ) : null}
+      {notice ? (
+        <span role="alert" data-testid={`test-error-${h.name}`} className="basis-full pl-9 text-[12px] text-danger">
+          {notice}
+        </span>
+      ) : null}
       {installed && h.test_state === "not_signed_in" && h.sign_in ? (
         <span className="basis-full pl-9 text-[12px] text-muted">
           Sign in with <code className="font-mono text-fg-2">{h.sign_in}</code>
@@ -262,7 +306,7 @@ function HarnessRow({ h, cells, read }: { h: MachineHarness; cells: TierFact[]; 
 }
 
 function MachineHarnesses({
-  machine, cells, read, onRescan, rescanning, rescanned,
+  machine, cells, read, onRescan, rescanning, rescanned, bridge, pending, live, now, onTest,
 }: {
   machine: Machine;
   cells: TierFact[];
@@ -270,6 +314,11 @@ function MachineHarnesses({
   onRescan: () => void;
   rescanning: boolean;
   rescanned: boolean;
+  bridge: boolean;
+  pending: Record<string, number>;
+  live: Record<string, LiveNote>;
+  now: number;
+  onTest: (name: string) => void;
 }) {
   const rows = machine.harness_states;
   const name = machine.label || machine.machine_id;
@@ -304,7 +353,26 @@ function MachineHarnesses({
         <p className="py-1 text-[13px] text-muted">None installed.</p>
       ) : (
         <ul data-testid="harnesses-installed">
-          {installed.map((h) => <HarnessRow key={h.name} h={h} cells={cells} read={read} />)}
+          {installed.map((h) => {
+            const key = `${machine.id}:${h.name}`;
+            const started = pending[key];
+            const note = live[key];
+            return (
+              <HarnessRow
+                key={h.name}
+                h={h}
+                cells={cells}
+                read={read}
+                bridge={bridge}
+                busy={started != null}
+                elapsed={started == null ? 0 : Math.max(0, Math.floor((now - started) / 1000))}
+                notice={note?.error ?? ""}
+                shownReply={note?.reply || h.reply || ""}
+                shownAt={note?.testedAt || h.tested_at}
+                onTest={() => onTest(h.name)}
+              />
+            );
+          })}
         </ul>
       )}
       <details className="mt-2" data-testid="harnesses-not-installed">
@@ -315,7 +383,21 @@ function MachineHarnesses({
           <p className="py-1 text-[13px] text-muted">Every reported harness is installed.</p>
         ) : (
           <ul>
-            {missing.map((h) => <HarnessRow key={h.name} h={h} cells={cells} read={read} />)}
+            {missing.map((h) => (
+              <HarnessRow
+                key={h.name}
+                h={h}
+                cells={cells}
+                read={read}
+                bridge={false}
+                busy={false}
+                elapsed={0}
+                notice=""
+                shownReply={h.reply || ""}
+                shownAt={h.tested_at}
+                onTest={() => {}}
+              />
+            ))}
           </ul>
         )}
       </details>
@@ -345,9 +427,52 @@ export function MachinesPanel() {
   const { active, activeId } = useProjectCtx();
   const q = useMachines();
   const remove = useRemoveMachine();
+  const test = useTestMachineHarness();
   const tierMap = useFleetTierMap(activeId || undefined);
   const [rescanned, setRescanned] = useState<Record<string, boolean>>({});
   const [rescanning, setRescanning] = useState<string | null>(null);
+  const [pending, setPending] = useState<Record<string, number>>({});
+  const [live, setLive] = useState<Record<string, LiveNote>>({});
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (Object.keys(pending).length === 0) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pending]);
+
+  async function runTest(machineId: string, name: string) {
+    const key = `${machineId}:${name}`;
+    // A second click joins the one already running: the button is disabled, and this
+    // returns without a second request. The bridge does the same if two callers arrive.
+    if (pending[key]) return;
+    setPending((prev) => ({ ...prev, [key]: Date.now() }));
+    setLive((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    try {
+      const result = await test.mutateAsync({ id: machineId, name });
+      setLive((prev) => ({
+        ...prev,
+        [key]: result.reachable
+          ? { error: "", reply: result.reply || result.detail, testedAt: result.tested_at }
+          : { error: result.detail || "the harness bridge refused the connection", reply: "", testedAt: null },
+      }));
+    } catch (err) {
+      setLive((prev) => ({
+        ...prev,
+        [key]: { error: errorDetail(err, "the test could not be sent"), reply: "", testedAt: null },
+      }));
+    } finally {
+      setPending((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }
   const rows = (q.data ?? []).filter(hasReported);
   const read: TierRead = !activeId
     ? "no-project"
@@ -383,7 +508,7 @@ export function MachinesPanel() {
         <Link to={tierHref} className="text-[13px] text-muted underline">Tier map</Link>
       </div>
       {q.isError ? (
-        <p role="alert" className="text-[13px] text-danger">Could not load machines: {errorDetail(q.error, "request failed")}</p>
+        <p role="alert" data-testid="machines-load-error" className="text-[13px] text-danger">Could not load machines: {errorDetail(q.error, "request failed")}</p>
       ) : q.isPending ? (
         <p className="text-[13px] text-muted">Loading…</p>
       ) : rows.length === 0 ? (
@@ -438,6 +563,11 @@ export function MachinesPanel() {
                   rescanning={rescanning === m.id}
                   rescanned={!!rescanned[m.id]}
                   onRescan={() => { void rescan(m.id); }}
+                  bridge={m.bridge_reachable === true}
+                  pending={pending}
+                  live={live}
+                  now={now}
+                  onTest={(name) => { void runTest(m.id, name); }}
                 />
               </article>
             );

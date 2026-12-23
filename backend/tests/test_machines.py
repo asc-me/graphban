@@ -389,3 +389,151 @@ def test_an_api_key_cannot_check_a_machine_in_only_a_logged_in_person_can(client
     assert r.status_code == 401, r.text
     assert client.get("/api/machines", headers=auth).json() == []
     assert _report(client, auth).status_code == 200
+
+
+# --- Web Test (GRPH-2763) -------------------------------------------------------------------
+
+
+def _seconds(value) -> float:
+    return value.total_seconds() if hasattr(value, "total_seconds") else float(value)
+
+
+def _claude_report(client, auth, **extra):
+    harness = {"name": "claude", "installed": True, "version": "1", "state": "available",
+               "detail": "pong", "tested_at": "2026-12-23T01:02:03Z",
+               "display_name": "Claude Code"}
+    return _report(client, auth, harnesses=[harness], **extra).json()
+
+
+def test_the_web_test_stores_the_reply_and_both_times(client, auth, same_host, monkeypatch):
+    from app.services import machines as svc
+
+    reported = _claude_report(client, auth, bridge_token="sekret")
+    assert reported["bridge_reachable"] is True
+
+    def fake(token, name):
+        assert token == "sekret" and name == "claude"
+        return {"state": "available", "reply": "pong from the bridge",
+                "detail": "pong from the bridge", "tested_at": "2026-12-23T01:02:03Z",
+                "seconds": 0.4}
+
+    monkeypatch.setattr(svc, "_call_bridge", fake)
+    r = client.post(f"/api/machines/{reported['id']}/harnesses/claude/test", headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["reachable"] is True
+    assert body["reply"] == "pong from the bridge"
+    assert body["tested_at"].startswith("2026-12-23T01:02:03")
+    assert body["received_at"] and not body["received_at"].startswith("2026-12-23T01:02:03")
+    assert body["command"] == "gban harness test claude"
+    listed = client.get("/api/machines", headers=auth).json()[0]
+    row = next(h for h in listed["harness_states"] if h["name"] == "claude")
+    assert row["reply"] == "pong from the bridge"
+    assert row["test_state"] == "available"
+    assert row["tested_at"].startswith("2026-12-23T01:02:03")
+    assert row["received_at"]
+
+
+def test_a_report_detail_is_the_reply_when_the_offer_lens_replaces_detail(client, auth, same_host):
+    """The CLI sends the text as detail, not reply. Codex is not an offered provider, so
+    the offer lens replaces detail. The row's reply is still the test."""
+    body = _report(client, auth, harnesses=[{
+        "name": "codex", "installed": True, "version": "1", "state": "available",
+        "detail": "pong", "tested_at": "2026-12-23T01:02:03Z",
+    }]).json()
+    row = next(h for h in body["harness_states"] if h["name"] == "codex")
+    assert row["state"] == "not_offered"
+    assert row["detail"] == "not offered as an AI provider"
+    assert row["reply"] == "pong"
+    assert row["test_state"] == "available"
+
+
+def test_a_refused_bridge_returns_at_once_and_keeps_the_last_result(
+        client, auth, same_host, monkeypatch):
+    import httpx
+
+    from app.services import machines as svc
+
+    reported = _claude_report(client, auth, bridge_token="sekret")
+    seen = {}
+
+    def post(url, headers=None, timeout=None):
+        seen["url"] = url
+        seen["timeout"] = timeout
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx, "post", post)
+    r = client.post(f"/api/machines/{reported['id']}/harnesses/claude/test", headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["reachable"] is False
+    assert "connection refused" in body["detail"]
+    assert body["command"] == "gban harness test claude"
+    assert body["tested_at"] is None
+    assert _seconds(seen["timeout"].connect) == svc.WEB_TEST_CONNECT_TIMEOUT
+    assert _seconds(seen["timeout"].read) == svc.WEB_TEST_TIMEOUT
+    assert seen["url"].endswith("/v1/harnesses/claude/test")
+    row = next(h for h in client.get("/api/machines", headers=auth).json()[0]["harness_states"]
+               if h["name"] == "claude")
+    assert row["reply"] == "pong"
+    assert row["tested_at"].startswith("2026-12-23T01:02:03")
+
+
+def test_silence_is_stored_as_no_reply_from_the_machine(client, auth, same_host, monkeypatch):
+    from app.services import machines as svc
+
+    reported = _claude_report(client, auth, bridge_token="sekret")
+
+    def fake(token, name):
+        raise svc.BridgeSilent("timed out")
+
+    monkeypatch.setattr(svc, "_call_bridge", fake)
+    body = client.post(f"/api/machines/{reported['id']}/harnesses/claude/test", headers=auth).json()
+    assert body["reachable"] is True
+    assert body["state"] == "error"
+    assert body["detail"] == "no reply from the machine"
+    row = next(h for h in client.get("/api/machines", headers=auth).json()[0]["harness_states"]
+               if h["name"] == "claude")
+    assert row["test_state"] == "error"
+    assert row["reply"] == "no reply from the machine"
+
+
+def test_a_machine_the_box_cannot_reach_names_the_command_and_does_not_call(
+        client, auth, monkeypatch):
+    from app.services import machines as svc
+
+    reported = _claude_report(client, auth, bridge_token="sekret")
+    assert reported["bridge_reachable"] is False
+
+    def boom(token, name):
+        raise AssertionError("called the bridge")
+
+    monkeypatch.setattr(svc, "_call_bridge", boom)
+    body = client.post(f"/api/machines/{reported['id']}/harnesses/claude/test", headers=auth).json()
+    assert body["reachable"] is False
+    assert body["command"] == "gban harness test claude"
+    row = next(h for h in client.get("/api/machines", headers=auth).json()[0]["harness_states"]
+               if h["name"] == "claude")
+    assert row["reply"] == "pong"
+
+
+def test_a_same_host_machine_with_no_token_is_not_reachable(client, auth, same_host, monkeypatch):
+    from app.services import machines as svc
+
+    reported = _claude_report(client, auth)
+    assert reported["bridge_reachable"] is False
+    def boom(token, name):
+        raise AssertionError("called the bridge")
+
+    monkeypatch.setattr(svc, "_call_bridge", boom)
+    body = client.post(f"/api/machines/{reported['id']}/harnesses/claude/test", headers=auth).json()
+    assert body["reachable"] is False
+    assert body["command"] == "gban harness test claude"
+
+
+def test_an_unknown_harness_or_machine_is_not_found(client, auth, same_host):
+    reported = _claude_report(client, auth, bridge_token="sekret")
+    assert client.post(f"/api/machines/{reported['id']}/harnesses/nope/test",
+                       headers=auth).status_code == 404
+    assert client.post("/api/machines/mch_missing/harnesses/claude/test",
+                       headers=auth).status_code == 404
