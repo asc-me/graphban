@@ -395,6 +395,25 @@ obvious shapes were wrong in ways the binary does not report.
   PASS only when the usage record written by that prompt names `qwen4-max`. Anything else
   FAILs and names the model that was served: a free sign-in serves a fixed model; configure
   an API-key provider. A prompt that leaves no readable record is UNKNOWN, not a pass.
+- **A killed stream is not zero tokens.** `-o json` is one array written at exit. A child
+  stopped by the wall clock (69 of 1567 real logs, measured) leaves that file empty or
+  truncated, and the attempt stays NULL — never zero. Qwen's own ledger still has every
+  call: `~/.qwen/projects/<sanitizeCwd>/chats/<sessionId>.jsonl` names the session (mtime
+  during the attempt), and `~/.qwen/usage/token-usage-*.jsonl` sums `inputTokens` /
+  `outputTokens` for that `sessionId` (`cachedTokens` is a subset of input, not added).
+  Exactly one session in the window is stored with `token_source=ledger`, and the model
+  from the latest row when the stream named none. Zero sessions record NULL with
+  `ledger: no session`. More than one record NULL with `ledger: N sessions match`.
+  A stream that already carries usage wins and is stored as `token_source=stream`.
+  Fill attempts that were already stored as NULL, on this host, without guessing:
+
+  ```
+  gbfleet qwen-ledger --server https://cloud.agentldgr.dev --days 7
+  ```
+
+  It posts through the normal attempt path and prints each row it filled and each it
+  could not. `--attempts file.jsonl` reads that list instead of the server. `--home`
+  points at a runtime directory other than `~/.qwen`.
 - **Exit codes:** 0 normal; **55** `FatalBudgetExceededError` when `--max-wall-time` or
   `--max-tool-calls` is exceeded (the JSON tail names which); 1 when the run could not start.
 - **Debug:** `-d` exists but writes to stderr with no file flag, so `--debug` gets nothing from
@@ -455,7 +474,7 @@ and the drain that holds it, not only a log line (GRPH-2753).
 | `dsh` | yes | its result record |
 | `gbagent` | yes | its `{"gbagent": ...}` line |
 | `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
-| `qwen-code` | yes (GRPH-982) | `-o json` stream |
+| `qwen-code` | yes (GRPH-982, GRPH-2715) | `-o json` stream; when that stream has no usage, the sum of `~/.qwen/usage` for the one session whose chat file was written during the attempt. A stream that has usage wins |
 | `cursor-agent` | no | — |
 | `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
 
