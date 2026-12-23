@@ -551,11 +551,20 @@ def _store_web_test(db: Session, m: Machine, name: str, result: dict) -> dict:
     state = str(result.get("state") or "error")
     if state not in _TEST_STATES:
         state = "error"
-    reply = _clip(result.get("reply"), 200)
-    detail = _clip(result.get("detail") or reply)
-    incoming = {**prior, "name": name, "state": state, "detail": detail,
-                "tested_at": tested.isoformat(), "reply": reply}
+    # The sentence a person reads. The bridge puts it on `reply` or, when that is
+    # empty, on `detail` (what `gban harness test` sends). An empty one stays empty.
+    text = _clip(result.get("reply") or result.get("detail"), 200)
+    # `state` and `detail` on the stored row are the probe the report carried. The
+    # test outcome goes to `test_state` / `reply`. Writing the test over `state`
+    # would take an offered harness off the box's own AI because one test timed out.
+    incoming = {**prior, "name": name, "state": state, "detail": prior.get("detail") or "",
+                "tested_at": tested.isoformat(), "reply": text}
     merged = _merge_signed_in(prior, incoming)
+    if "state" in prior:
+        merged["state"] = prior.get("state")
+    else:
+        merged.pop("state", None)
+    merged["detail"] = prior.get("detail") or ""
     stored = _harness(merged, bool(prior.get("same_host")))
     m.harnesses = [stored if isinstance(h, dict) and h.get("name") == name else h for h in rows]
     db.commit()
@@ -592,10 +601,13 @@ def test_harness(db: Session, user, row_id: str, name: str) -> dict:
         body = {"state": "error", "reply": "", "detail": NO_REPLY_FROM_MACHINE,
                 "seconds": WEB_TEST_TIMEOUT}
     stored = _store_web_test(db, m, name, body)
+    # The reply is the test. `stored["detail"]` is still the probe's sentence, and
+    # returning that here would show the old probe line as this test's result.
+    shown = stored.get("reply") or ""
     return {"reachable": True, "name": name,
             "state": stored.get("test_state") or "error",
-            "reply": stored.get("reply") or "",
-            "detail": stored.get("detail") or "",
+            "reply": shown,
+            "detail": shown,
             "tested_at": stored.get("tested_at"),
             "received_at": stored.get("received_at"),
             "seconds": body.get("seconds") or 0,

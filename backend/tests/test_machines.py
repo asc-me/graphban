@@ -492,10 +492,16 @@ def test_silence_is_stored_as_no_reply_from_the_machine(client, auth, same_host,
     assert body["reachable"] is True
     assert body["state"] == "error"
     assert body["detail"] == "no reply from the machine"
+    assert body["reply"] == "no reply from the machine"
     row = next(h for h in client.get("/api/machines", headers=auth).json()[0]["harness_states"]
                if h["name"] == "claude")
     assert row["test_state"] == "error"
     assert row["reply"] == "no reply from the machine"
+    # The probe that offered this harness stays. A timed-out test is not a report
+    # that the bridge can no longer answer for the box's own AI.
+    assert row["state"] == "available"
+    assert row["available"] is True
+    assert row["detail"] == "pong"
 
 
 def test_a_machine_the_box_cannot_reach_names_the_command_and_does_not_call(

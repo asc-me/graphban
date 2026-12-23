@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -447,7 +449,8 @@ def test_an_uninstalled_harness_exits_nonzero_names_the_install_and_runs_nothing
 
 
 def test_the_bridge_test_route_runs_the_same_test(home, monkeypatch):
-    """The web Test asks this route. Dropping it from the table is a button that 404s."""
+    """The web Test asks this route. The server, not only the function: a POST through
+    the handler the bridge serves. Dropping the entry from `chat_routes` is a 404."""
     monkeypatch.setattr(
         harness, "run_harness_test",
         lambda name: harness._result("available", "pong", 0.2, "pong"))
@@ -455,4 +458,21 @@ def test_the_bridge_test_route_runs_the_same_test(home, monkeypatch):
     assert status == 200
     assert body["name"] == "claude" and body["reply"] == "pong"
     assert str(body["tested_at"]).endswith("Z")
-    assert ("POST", harness.TEST_PATH) in harness.chat_routes()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    token = "bridge-token"
+    server = harness.bind(
+        "127.0.0.1", port, harness.make_handler(token, harness.chat_routes()))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/harnesses/claude/test",
+            data=b"{}", method="POST",
+            headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            served = json.loads(resp.read().decode())
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert served["name"] == "claude" and served["reply"] == "pong"
