@@ -643,4 +643,56 @@ describe("GRPH-2709 diagram modes", () => {
     expect(screen.getByLabelText("Label for A")).toHaveValue("Ready");
     expect(editedBody()).toBe("```mermaid\nflowchart TD\n  A[Ready]\n```");
   });
+
+  it("re-parses on the way back to visual and stays in text when that edit does not parse", () => {
+    render(<EditorHarness initial={"```mermaid\nflowchart TD\n  A[Start]\n```"} />);
+    fireEvent.click(screen.getByTestId("diagram-mode-text"));
+    const area = screen.getByTestId("diagram-source") as HTMLTextAreaElement;
+    fireEvent.change(area, { target: { value: "flowchart TD\n  A[Start] -->" } });
+    fireEvent.click(screen.getByTestId("diagram-mode-visual"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("text");
+    expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    expect((screen.getByTestId("diagram-source") as HTMLTextAreaElement).value).toContain("A[Start] -->");
+    expect(editedBody()).toBe("```mermaid\nflowchart TD\n  A[Start] -->\n```");
+  });
+
+  it("keeps node ids and leaves untouched lines byte for byte after a mode round-trip", () => {
+    const source = ["```mermaid", "flowchart TD", "    A[Start]", "    B[End]", "%% keep", "```"].join("\n");
+    render(<EditorHarness initial={source} />);
+    fireEvent.click(screen.getByTestId("diagram-mode-text"));
+    fireEvent.click(screen.getByTestId("diagram-mode-visual"));
+    expect(editedBody()).toBe(source);
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Start");
+    fireEvent.change(screen.getByLabelText("Label for A"), { target: { value: "Ready" } });
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Ready");
+    expect(screen.getByLabelText("Label for B")).toHaveValue("End");
+    expect(editedBody()).toBe(
+      ["```mermaid", "flowchart TD", "    A[Ready]", "    B[End]", "%% keep", "```"].join("\n"),
+    );
+  });
+
+  it("keeps an ER entity block in the visual editor, including a node the editor just added", () => {
+    const body = ["erDiagram", "  CUSTOMER ||--o{ ORDER : places", "  CUSTOMER {", "    string name", "  }"].join("\n");
+    render(<EditorHarness initial={["```mermaid", body, "```"].join("\n")} />);
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.queryByTestId("diagram-editor-note")).toBeNull();
+    expect(screen.getByTestId("diagram-editor").getAttribute("data-diagram-kind")).toBe("er");
+    fireEvent.click(screen.getByTestId("diagram-add-node"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.getByLabelText("Label for E1")).toHaveValue("E1");
+    expect(editedBody()).toBe(["```mermaid", body, "  E1 {", "  }", "```"].join("\n"));
+  });
+
+  it("opens an ER line outside an entity block, and an unclosed block, in the text editor", () => {
+    const stray = ["```mermaid", "erDiagram", "  CUSTOMER ||--o{ ORDER : places", "  nope", "```"].join("\n");
+    const { unmount } = render(<EditorHarness initial={stray} />);
+    expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    unmount();
+    const unclosed = ["```mermaid", "erDiagram", "  CUSTOMER {", "    string name", "```"].join("\n");
+    render(<EditorHarness initial={unclosed} />);
+    expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+  });
 });
