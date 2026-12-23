@@ -1,8 +1,14 @@
-"""Propose a reaped branch for merge (GRPH-804).
+"""Propose a pushed branch for merge (GRPH-804, GRPH-2758).
 
 The other half of "done does not mean merged". GRPH-798 made the supervisor HOLD an item whose
 dependency's commit is not in the base; this is what makes that hold clear on its own, because
 nothing in the loop ever proposed the merge.
+
+The same draft is opened when a running child pushes its own branch while it still holds
+the claim (GRPH-2758). CI runs on a pull request, so waiting until reap left a migration
+item unable to collect `suite_green` until the child had already exited. Reap still
+proposes a child that never pushed, and a branch this already opened reads "already
+proposed" rather than a sibling.
 
 Reported from super-arc: SA-417 reached `done` with its commit only on `origin/gb/p11-m1-4`,
 while SA-416 — which only reached `review` — did have a PR. **The more complete item is the one
