@@ -1,13 +1,24 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ProjectProvider } from "@/features/ProjectContext";
 import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { api } from "@/lib/api";
 import type { Machine } from "@/lib/types";
 
-vi.mock("@/lib/api", () => ({ api: { machines: vi.fn(), removeMachine: vi.fn() }, hasSession: () => true }));
+vi.mock("@/lib/api", () => ({
+  api: {
+    machines: vi.fn(),
+    removeMachine: vi.fn(),
+    projects: vi.fn(async () => []),
+    fleetTierMap: vi.fn(),
+  },
+  hasSession: () => true,
+  setActiveProjectId: vi.fn(),
+}));
 
 const base: Machine = {
   id: "mch_1", machine_id: "gbm_1", label: "laptop", os: "Darwin 25", gban_version: "0.1.0",
@@ -19,7 +30,15 @@ function renderPanel(rows: Machine[]) {
   vi.mocked(api.machines).mockResolvedValue(rows);
   vi.mocked(api.removeMachine).mockResolvedValue(undefined as never);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}><MachinesPanel /></QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <ProjectProvider>
+          <MachinesPanel />
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
 afterEach(() => cleanup());

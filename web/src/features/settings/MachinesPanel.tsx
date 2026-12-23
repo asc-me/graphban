@@ -1,8 +1,13 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
+
 import { Button } from "@/components/ui/button";
+import { useProjectCtx } from "@/features/ProjectContext";
 import { errorDetail } from "@/lib/errors";
-import { useMachines, useRemoveMachine } from "@/lib/queries";
+import { useFleetTierMap, useMachines, useRemoveMachine } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
-import type { Machine } from "@/lib/types";
+import { projectPath } from "@/lib/routes";
+import type { FleetTierCell, Machine, MachineHarness } from "@/lib/types";
 
 /**
  * A report older than this is history, not current status (GRPH-1442, GRPH-2150): the machine
@@ -63,18 +68,311 @@ export function isStale(m: Machine, now = Date.now()): boolean {
   return isStaleAt(m.last_reported_at, now);
 }
 
+/** What a person runs on the machine for a new scan. This box only stores the last report. */
+export const RESCAN_COMMAND = "gban harness list --rescan";
+
+const TEST_STATE_LABEL: Record<string, string> = {
+  available: "available",
+  not_signed_in: "signed out",
+  not_tested: "not tested",
+  error: "error",
+  not_installed: "not installed",
+};
+
+export type TierRead = "no-project" | "loading" | "error" | "unserved" | "ready";
+
+/** A tier-map cell reduced to the facts this page joins. The model is not a pick. */
+export interface TierFact {
+  harness: string;
+  tier: string;
+}
+
+export interface TierWarning {
+  tier: string;
+}
+
+/** Installed is the roster flag, not the AI-provider `state` (`not_offered` is still installed). */
+export function isInstalledHarness(h: MachineHarness): boolean {
+  return h.installed !== false && h.test_state !== "not_installed";
+}
+
+/**
+ * Signed in, for a tier warning: installed, last test `available`, and that test is still
+ * inside the day the box calls current (GRPH-2761). A day-old `available` stays on the row
+ * and does not count. There is no second resolver — `Matrix.resolve`'s winner is not on
+ * this payload (GRPH-2773).
+ */
+export function isSignedIn(h: MachineHarness | undefined): boolean {
+  return !!h
+    && isInstalledHarness(h)
+    && h.test_state === "available"
+    && h.freshness === "current";
+}
+
+export function harnessTitle(h: MachineHarness): string {
+  return h.display_name || h.label || h.name;
+}
+
+export function harnessStateLabel(h: MachineHarness): string {
+  const base = TEST_STATE_LABEL[h.test_state ?? ""] ?? (isInstalledHarness(h) ? "not tested" : "not installed");
+  if (isInstalledHarness(h) && h.freshness === "not_tested_recently") return `${base} · not tested recently`;
+  return base;
+}
+
+/**
+ * The tiers the catalog lists this harness for, in the order the tier map sent them.
+ * "cheap · frontier · s", not one cell's model. Empty means this project lists it for none.
+ */
+export function tiersListedFor(name: string, cells: TierFact[]): string {
+  const seen = new Set<string>();
+  const tiers: string[] = [];
+  for (const cell of cells) {
+    if (cell.harness !== name || !cell.tier || seen.has(cell.tier)) continue;
+    seen.add(cell.tier);
+    tiers.push(cell.tier);
+  }
+  return tiers.join(" · ");
+}
+
+/**
+ * One warning per tier that nothing on this machine can serve.
+ *
+ * A tier is the set of harnesses the catalog lists for it. The machine serves it when any
+ * one of those is installed and signed in. Walking each cell as "the tier names this
+ * harness" warns for every other catalog harness, including on a machine that has one
+ * that would actually run (GRPH-2773).
+ */
+export function tierWarnings(rows: MachineHarness[] | undefined, cells: TierFact[]): TierWarning[] {
+  const byName = new Map((rows ?? []).map((h) => [h.name, h]));
+  const harnessesByTier = new Map<string, string[]>();
+  const tierOrder: string[] = [];
+  for (const cell of cells) {
+    if (!cell.harness || !cell.tier) continue;
+    let listed = harnessesByTier.get(cell.tier);
+    if (!listed) {
+      listed = [];
+      harnessesByTier.set(cell.tier, listed);
+      tierOrder.push(cell.tier);
+    }
+    if (!listed.includes(cell.harness)) listed.push(cell.harness);
+  }
+  const out: TierWarning[] = [];
+  for (const tier of tierOrder) {
+    const listed = harnessesByTier.get(tier) ?? [];
+    if (listed.some((name) => isSignedIn(byName.get(name)))) continue;
+    out.push({ tier });
+  }
+  return out;
+}
+
+export function warningText(w: TierWarning): string {
+  return `nothing here can serve ${w.tier}`;
+}
+
+function tierFacts(cells: FleetTierCell[] | undefined): TierFact[] {
+  return (cells ?? []).map((c) => ({ harness: c.harness, tier: c.tier }));
+}
+
+function TierMapNote({ read }: { read: TierRead }) {
+  if (read === "ready") return null;
+  if (read === "no-project") {
+    return (
+      <p className="text-[13px] text-muted" data-testid="tier-map-status">
+        Open a project to see which tiers each harness is listed for.
+      </p>
+    );
+  }
+  if (read === "loading") {
+    return <p className="text-[13px] text-muted" data-testid="tier-map-status">Loading this project’s tier map…</p>;
+  }
+  if (read === "error") {
+    return (
+      <p role="alert" className="text-[13px] text-danger" data-testid="tier-map-status">
+        Could not read this project’s tier map. A tier this machine cannot serve would not show here.
+      </p>
+    );
+  }
+  return (
+    <p className="text-[13px] text-muted" data-testid="tier-map-status">
+      This project’s tier map has not been served, so a tier this machine cannot serve would not show here.
+    </p>
+  );
+}
+
+function HarnessMark({ title, name }: { title: string; name: string }) {
+  const letter = Array.from(title)[0]?.toUpperCase() || "?";
+  return (
+    <span
+      aria-hidden
+      data-testid={`harness-icon-${name}`}
+      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-surface-3 font-mono text-[12px] text-fg"
+    >
+      {letter}
+    </span>
+  );
+}
+
+function HarnessRow({ h, cells, read }: { h: MachineHarness; cells: TierFact[]; read: TierRead }) {
+  const installed = isInstalledHarness(h);
+  const title = harnessTitle(h);
+  const stale = installed && h.freshness === "not_tested_recently";
+  const tiers = read === "ready" ? tiersListedFor(h.name, cells) : "";
+  return (
+    <li
+      data-testid={`harness-${h.name}`}
+      data-installed={installed ? "true" : "false"}
+      data-freshness={h.freshness ?? ""}
+      className={`flex flex-wrap items-center gap-2 py-1.5 ${stale ? "text-muted" : ""}`}
+    >
+      <HarnessMark title={title} name={h.name} />
+      <span className="font-medium text-fg">{title}</span>
+      {h.vendor ? <span className="text-fg-2">{h.vendor}</span> : null}
+      <span className="font-mono text-[12px] text-fg-2">{h.version || "—"}</span>
+      <span className="font-mono text-[11px] uppercase tracking-wide text-muted">{harnessStateLabel(h)}</span>
+      {read === "ready" ? (
+        <span data-testid={`served-tier-${h.name}`} className="font-mono text-[12px] text-fg-2">
+          {tiers || "serves no tier on this project"}
+        </span>
+      ) : null}
+      {installed ? (
+        // The click that runs a test is GRPH-2763. This row only names the control.
+        <Button type="button" variant="outline" size="sm" aria-label={`Test ${h.name}`}>
+          Test
+        </Button>
+      ) : h.install ? (
+        <code className="font-mono text-[12px] text-fg-2">{h.install}</code>
+      ) : (
+        <span className="text-[12px] text-muted">No install command in this report.</span>
+      )}
+      {installed && h.test_state === "not_signed_in" && h.sign_in ? (
+        <span className="basis-full pl-9 text-[12px] text-muted">
+          Sign in with <code className="font-mono text-fg-2">{h.sign_in}</code>
+        </span>
+      ) : null}
+    </li>
+  );
+}
+
+function MachineHarnesses({
+  machine, cells, read, onRescan, rescanning, rescanned,
+}: {
+  machine: Machine;
+  cells: TierFact[];
+  read: TierRead;
+  onRescan: () => void;
+  rescanning: boolean;
+  rescanned: boolean;
+}) {
+  const rows = machine.harness_states;
+  const name = machine.label || machine.machine_id;
+  if (!rows) {
+    return (
+      <div className="mt-3 border-t border-line pt-3" data-testid="machine-harnesses">
+        <p className="text-[13px] text-muted" data-testid="harnesses-unknown">
+          This report did not include a harness list.
+        </p>
+        <Rescan name={name} onRescan={onRescan} rescanning={rescanning} rescanned={rescanned} />
+      </div>
+    );
+  }
+  const installed = rows.filter(isInstalledHarness);
+  const missing = rows.filter((h) => !isInstalledHarness(h));
+  const warnings = read === "ready" ? tierWarnings(rows, cells) : [];
+  return (
+    <div className="mt-3 border-t border-line pt-3" data-testid="machine-harnesses">
+      {warnings.length > 0 ? (
+        <ul className="mb-2 space-y-1" data-testid="tier-warnings">
+          {warnings.map((w) => (
+            <li key={w.tier} role="status" data-testid="tier-warning" className="text-[13px] text-danger">
+              {warningText(w)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <h3 className="font-mono text-[10px] uppercase tracking-wide text-faint">
+        Installed harnesses ({installed.length})
+      </h3>
+      {installed.length === 0 ? (
+        <p className="py-1 text-[13px] text-muted">None installed.</p>
+      ) : (
+        <ul data-testid="harnesses-installed">
+          {installed.map((h) => <HarnessRow key={h.name} h={h} cells={cells} read={read} />)}
+        </ul>
+      )}
+      <details className="mt-2" data-testid="harnesses-not-installed">
+        <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-wide text-faint">
+          Not installed ({missing.length})
+        </summary>
+        {missing.length === 0 ? (
+          <p className="py-1 text-[13px] text-muted">Every reported harness is installed.</p>
+        ) : (
+          <ul>
+            {missing.map((h) => <HarnessRow key={h.name} h={h} cells={cells} read={read} />)}
+          </ul>
+        )}
+      </details>
+      <Rescan name={name} onRescan={onRescan} rescanning={rescanning} rescanned={rescanned} />
+    </div>
+  );
+}
+
+function Rescan({
+  name, onRescan, rescanning, rescanned,
+}: { name: string; onRescan: () => void; rescanning: boolean; rescanned: boolean }) {
+  return (
+    <div className="mt-2">
+      <Button type="button" variant="ghost" size="sm" aria-label={`Rescan ${name}`} disabled={rescanning} onClick={onRescan}>
+        Rescan
+      </Button>
+      {rescanned ? (
+        <p className="mt-1 text-[13px] text-muted" data-testid="rescan-note">
+          Refreshed the stored report. Run <code className="font-mono text-fg-2">{RESCAN_COMMAND}</code> on this machine for a new scan.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function MachinesPanel() {
+  const { active, activeId } = useProjectCtx();
   const q = useMachines();
   const remove = useRemoveMachine();
+  const tierMap = useFleetTierMap(activeId || undefined);
+  const [rescanned, setRescanned] = useState<Record<string, boolean>>({});
+  const [rescanning, setRescanning] = useState<string | null>(null);
   const rows = q.data ?? [];
+  const read: TierRead = !activeId
+    ? "no-project"
+    : tierMap.isError
+      ? "error"
+      : tierMap.isPending
+        ? "loading"
+        : (tierMap.data?.cells.length ?? 0) === 0
+          ? "unserved"
+          : "ready";
+  const cells = read === "ready" ? tierFacts(tierMap.data?.cells) : [];
+  const tierHref = active?.tag ? projectPath(active.tag, "fleet") : "/fleet";
+
+  async function rescan(id: string) {
+    setRescanning(id);
+    const result = await q.refetch();
+    setRescanning(null);
+    // GET /api/machines re-reads what the box already stored. Success is not a reachability
+    // check, and it is not "can't be reached" — that sentence was a refetch wearing a failure.
+    if (!result.isError) setRescanned((prev) => ({ ...prev, [id]: true }));
+  }
+
   return (
     <div className="space-y-4 p-5" data-testid="machines-panel">
-      <div>
-        <h2 className="text-lead font-semibold">Machines</h2>
-        <p className="mt-0.5 text-[13px] text-muted">
-          Computers that ran <code>gban setup</code> or <code>gban doctor</code> and reported. A clean report
-          is what turns “Connect your agent” ✓.
-        </p>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 className="text-lead font-semibold">Machines</h2>
+          <p className="mt-0.5 text-[13px] text-muted">
+            Computers that ran <code>gban setup</code> or <code>gban doctor</code> and reported. A clean report
+            is what turns “Connect your agent” ✓.
+          </p>
+        </div>
+        <Link to={tierHref} className="text-[13px] text-muted underline">Tier map</Link>
       </div>
       {q.isError ? (
         <p role="alert" className="text-[13px] text-danger">Could not load machines: {errorDetail(q.error, "request failed")}</p>
@@ -86,48 +384,53 @@ export function MachinesPanel() {
           <code>gban doctor</code> on a dev machine and it appears here.
         </p>
       ) : (
-        <table className="w-full text-left text-[13px]">
-          <thead className="font-mono text-[10px] uppercase tracking-wide text-faint">
-            <tr>
-              <th className="py-1.5 pr-3">Machine</th>
-              <th className="pr-3">OS</th>
-              <th className="pr-3">gban</th>
-              <th className="pr-3">gbfleet</th>
-              <th className="pr-3">Harnesses</th>
-              <th className="pr-3">Last report</th>
-              <th className="pr-3">State</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((m) => (
-              <tr key={m.id} className="border-t border-line" data-testid="machine-row">
-                <td className="py-2 pr-3 font-semibold">{m.label || m.machine_id}</td>
-                <td className="pr-3 text-fg-2">{m.os || "—"}</td>
-                <td className="pr-3 font-mono text-[12px]">{m.gban_version || "—"}</td>
-                <td className="pr-3 font-mono text-[12px]">{m.gbfleet_version || "—"}</td>
-                <td className="pr-3 text-fg-2">{m.harnesses.join(", ") || "—"}</td>
-                <td className="pr-3 text-fg-2">
-                  {isStale(m)
-                    ? `last seen ${lastSeenDate(m.last_reported_at)}`
-                    : relTime(m.last_reported_at) ?? "—"}
-                </td>
-                <td className="pr-3"><MachineState machine={m} staleSince={isStale(m) ? m.last_reported_at : null} /></td>
-                <td className="text-right">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={remove.isPending}
-                    aria-label={`Remove ${m.label || m.machine_id}`}
-                    onClick={() => remove.mutate(m.id)}
-                  >
-                    Remove
-                  </Button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div className="space-y-3">
+          <TierMapNote read={read} />
+          {rows.map((m) => {
+            const stale = isStale(m);
+            const name = m.label || m.machine_id;
+            return (
+              <article key={m.id} className="rounded-md border border-line px-4 py-3" data-testid="machine-row">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-[14px] font-semibold">{name}</h3>
+                    <p className="mt-0.5 text-[13px] text-fg-2">
+                      <span>{m.os || "—"}</span>
+                      <span className="px-1.5 text-faint">·</span>
+                      <span className="font-mono text-[12px]">gban {m.gban_version || "—"}</span>
+                      <span className="px-1.5 text-faint">·</span>
+                      <span className="font-mono text-[12px]">gbfleet {m.gbfleet_version || "—"}</span>
+                      <span className="px-1.5 text-faint">·</span>
+                      <span>
+                        {stale ? `last seen ${lastSeenDate(m.last_reported_at)}` : relTime(m.last_reported_at) ?? "—"}
+                      </span>
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <MachineState machine={m} staleSince={stale ? m.last_reported_at : null} />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={remove.isPending}
+                      aria-label={`Remove ${name}`}
+                      onClick={() => remove.mutate(m.id)}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                </div>
+                <MachineHarnesses
+                  machine={m}
+                  cells={cells}
+                  read={read}
+                  rescanning={rescanning === m.id}
+                  rescanned={!!rescanned[m.id]}
+                  onRescan={() => { void rescan(m.id); }}
+                />
+              </article>
+            );
+          })}
+        </div>
       )}
       {remove.isError ? (
         <p role="alert" className="text-[13px] text-danger">Could not remove: {errorDetail(remove.error, "request failed")}</p>

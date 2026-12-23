@@ -1,0 +1,294 @@
+/**
+ * Settings → Machines harness section (GRPH-2765, GRPH-2773).
+ *
+ * The tier map is every packaged (harness, tier) cell, not one harness per tier.
+ * A harness is labelled with the tiers that list it ("cheap · frontier · s").
+ * The card warns once per tier when none of the harnesses listed for that tier
+ * is installed and signed in here ("nothing here can serve frontier").
+ *
+ * A tier map that failed, or that has not been served, must not read as "no warnings".
+ * Switching project refetches that project's map. A successful rescan re-reads the
+ * stored report and does not say the machine can't be reached.
+ */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ProjectProvider, useProjectCtx } from "@/features/ProjectContext";
+import { RESCAN_COMMAND, MachinesPanel } from "@/features/settings/MachinesPanel";
+import type { FleetTierCell, FleetTierMap, Machine, MachineHarness, Project } from "@/lib/types";
+
+const api = vi.hoisted(() => ({
+  machines: vi.fn(),
+  removeMachine: vi.fn(),
+  projects: vi.fn(),
+  fleetTierMap: vi.fn(),
+}));
+vi.mock("@/lib/api", () => ({ api, hasSession: () => true, setActiveProjectId: vi.fn() }));
+
+function cell(over: Partial<FleetTierCell> = {}): FleetTierCell {
+  return {
+    harness: "claude", tier: "frontier", packaged_model: "opus",
+    override: null, effective_model: "opus", overridden: false,
+    models: ["opus"], graded_model: null, measured: null, ...over,
+  };
+}
+
+function mapOf(cells: FleetTierCell[]): FleetTierMap {
+  return { rows: [], cells, overridden: false };
+}
+
+/**
+ * The packaged catalog `fleet_matrix.payload` serves: one cell per (harness, tier),
+ * catalog order. Twelve cells, several harnesses on every tier. A one-cell fixture
+ * cannot catch a warning that walks every cell.
+ */
+const CATALOG: FleetTierCell[] = [
+  cell({ harness: "gbagent", tier: "cheap", packaged_model: "qwen3.6:35b-a3b-coding-mtp-det", effective_model: "qwen3.6:35b-a3b-coding-mtp-det", models: ["qwen3.6:35b-a3b-coding-mtp-det"] }),
+  cell({ harness: "claude", tier: "cheap", packaged_model: "sonnet", effective_model: "sonnet", models: ["sonnet"] }),
+  cell({ harness: "qwen-code", tier: "cheap", packaged_model: "", effective_model: "", models: [] }),
+  cell({ harness: "cursor-agent", tier: "cheap", packaged_model: "composer-2.5", effective_model: "composer-2.5", models: ["composer-2.5"] }),
+  cell({ harness: "agy", tier: "cheap", packaged_model: "gemini-4-hydrogen-high", effective_model: "gemini-4-hydrogen-high", models: ["gemini-4-hydrogen-high"] }),
+  cell({ harness: "dsh", tier: "cheap", packaged_model: "deepseek-flash", effective_model: "deepseek-flash", models: ["deepseek-flash"] }),
+  cell({ harness: "claude", tier: "frontier", packaged_model: "opus", effective_model: "opus", models: ["opus"] }),
+  cell({ harness: "grok", tier: "frontier", packaged_model: "grok-4.7", effective_model: "grok-4.7", models: ["grok-4.7"] }),
+  cell({ harness: "agy", tier: "frontier", packaged_model: "gemini-4-hydrogen-xhigh", effective_model: "gemini-4-hydrogen-xhigh", models: ["gemini-4-hydrogen-xhigh"] }),
+  cell({ harness: "claude", tier: "s", packaged_model: "fable", effective_model: "fable", models: ["fable"] }),
+  cell({ harness: "grok", tier: "s", packaged_model: "grok-4.7", effective_model: "grok-4.7", models: ["grok-4.7"] }),
+  cell({ harness: "codex", tier: "s", packaged_model: "gpt-6.2-sol", effective_model: "gpt-6.2-sol", models: ["gpt-6.2-sol"] }),
+];
+
+const proj = (id: string, tag: string): Project => ({
+  id, tag, name: tag, accent: "#c6f24e", visibility: "private", description: "",
+  share_global_memory: false, auto_extract: true, mcp_enabled: true, embed_model: "",
+  memory_auto_reject: true, memory_write_mode: "review", memory_llm_judge: false,
+  agent_adjudication: false, allow_self_review: false, credential_id: null, model_override: "",
+});
+
+function harness(over: Partial<MachineHarness> = {}): MachineHarness {
+  return {
+    name: "claude", display_name: "Claude Code", vendor: "Anthropic", version: "2.1.0",
+    installed: true, test_state: "available", freshness: "current", ...over,
+  };
+}
+
+function machine(over: Partial<Machine> = {}): Machine {
+  const now = new Date().toISOString();
+  return {
+    id: "mch_1", machine_id: "gbm_1", label: "laptop", os: "Darwin", gban_version: "0.8.0",
+    gbfleet_version: "0.18.0", harnesses: ["claude"], state: "clean", fail_count: 0, projects: {},
+    first_reported_at: now, last_reported_at: now, harness_states: [], ...over,
+  };
+}
+
+const QWEN_INSTALL = "curl -fsSL https://example.test/install-qwen.sh | bash";
+
+function show(path = "/p/CORE/fleet") {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[path]}>
+        <ProjectProvider>
+          <MachinesPanel />
+          <SwitchTo id="othr" />
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function SwitchTo({ id }: { id: string }) {
+  const { setActiveId } = useProjectCtx();
+  return <button type="button" onClick={() => setActiveId(id)}>switch-project</button>;
+}
+
+beforeEach(() => {
+  api.machines.mockReset();
+  api.fleetTierMap.mockReset();
+  api.projects.mockReset();
+  api.projects.mockResolvedValue([proj("core", "CORE"), proj("othr", "OTHR")]);
+  api.fleetTierMap.mockImplementation(async (projectId?: string) => {
+    if (projectId === "othr") {
+      return mapOf([cell({ harness: "grok", tier: "cheap", packaged_model: "fast", effective_model: "fast", models: ["fast"] })]);
+    }
+    return mapOf(CATALOG);
+  });
+});
+
+describe("Settings → Machines harnesses (GRPH-2765)", () => {
+  it("shows installed and not-installed harnesses with version, state and the tiers that list them", async () => {
+    api.machines.mockResolvedValue([machine({
+      harnesses: ["claude"],
+      harness_states: [
+        harness({ sign_in: "run `claude` and type `/login`" }),
+        harness({
+          name: "qwen-code", display_name: "Qwen Code", vendor: "Alibaba", version: "",
+          installed: false, test_state: "not_installed", freshness: "not_installed",
+          install: QWEN_INSTALL,
+        }),
+      ],
+    })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    await within(card).findByTestId("served-tier-claude");
+    expect(card).toHaveTextContent("Installed harnesses (1)");
+    const installed = within(card).getByTestId("harness-claude");
+    expect(within(installed).getByTestId("harness-icon-claude")).toBeTruthy();
+    expect(installed).toHaveTextContent("Claude Code");
+    expect(installed).toHaveTextContent("Anthropic");
+    expect(installed).toHaveTextContent("2.1.0");
+    expect(installed).toHaveTextContent("available");
+    expect(within(installed).getByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    expect(installed).not.toHaveTextContent("claude:opus");
+    expect(within(installed).getByRole("button", { name: "Test claude" })).toBeTruthy();
+    // Claude is listed for every tier and is signed in, so a missing qwen is not a warning.
+    expect(within(card).queryByTestId("tier-warning")).toBeNull();
+
+    const missing = within(card).getByTestId("harnesses-not-installed");
+    expect(missing).not.toHaveAttribute("open");
+    expect(missing).toHaveTextContent("Not installed (1)");
+    const qwen = within(missing).getByTestId("harness-qwen-code");
+    expect(qwen).toHaveTextContent("Qwen Code");
+    expect(qwen).toHaveTextContent("Alibaba");
+    expect(qwen).toHaveTextContent("not installed");
+    expect(qwen).toHaveTextContent(QWEN_INSTALL);
+    expect(within(qwen).getByTestId("served-tier-qwen-code")).toHaveTextContent("cheap");
+  });
+
+  it("on the catalog, a machine whose only signed-in harness is claude shows no warning", async () => {
+    api.machines.mockResolvedValue([machine({
+      harnesses: ["claude"],
+      harness_states: [harness()],
+    })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    await within(card).findByTestId("served-tier-claude");
+    expect(within(card).getByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    expect(within(card).queryByTestId("tier-warning")).toBeNull();
+    expect(card.textContent).not.toMatch(/names (agy|dsh|codex|qwen-code|gbagent|cursor-agent)/);
+  });
+
+  it("warns once per tier that no listed harness on this machine is installed and signed in", async () => {
+    api.machines.mockResolvedValue([
+      machine({
+        id: "mch_laptop", label: "laptop",
+        harness_states: [
+          harness({ test_state: "not_signed_in", sign_in: "run `claude` and type `/login`" }),
+          harness({
+            name: "qwen-code", display_name: "Qwen Code", vendor: "Alibaba", version: "",
+            installed: false, test_state: "not_installed", freshness: "not_installed",
+            install: QWEN_INSTALL,
+          }),
+        ],
+      }),
+      machine({
+        id: "mch_desk", label: "desk", machine_id: "gbm_2",
+        harness_states: [harness({ name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4" })],
+      }),
+    ]);
+    show();
+    await screen.findAllByTestId("tier-warning");
+    const cards = screen.getAllByTestId("machine-row");
+    const laptop = cards.find((c) => c.textContent?.includes("laptop"))!;
+    const desk = cards.find((c) => c.textContent?.includes("desk"))!;
+    // Signed-out claude is listed for every tier, and nothing else here is signed in.
+    expect(within(laptop).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
+      "nothing here can serve cheap",
+      "nothing here can serve frontier",
+      "nothing here can serve s",
+    ]);
+    expect(laptop).toHaveTextContent("run `claude` and type `/login`");
+    expect(within(laptop).getByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    // Grok is listed for frontier and s. Cheap has no signed-in harness on this card.
+    expect(within(desk).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
+      "nothing here can serve cheap",
+    ]);
+    expect(within(desk).getByTestId("served-tier-grok")).toHaveTextContent("frontier · s");
+    expect(desk.textContent).not.toMatch(/nothing here can serve frontier/);
+  });
+
+  it("does not trust a day-old test: the row is grey and the tier is not served", async () => {
+    api.fleetTierMap.mockResolvedValue(mapOf(CATALOG));
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness({ freshness: "not_tested_recently" })],
+    })]);
+    show();
+    const row = await screen.findByTestId("harness-claude");
+    await screen.findAllByTestId("tier-warning");
+    expect(row).toHaveAttribute("data-freshness", "not_tested_recently");
+    expect(row.className).toContain("text-muted");
+    expect(row).toHaveTextContent("available · not tested recently");
+    expect(screen.getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
+      "nothing here can serve cheap",
+      "nothing here can serve frontier",
+      "nothing here can serve s",
+    ]);
+  });
+
+  it("follows the open project: switching refetches that project's tier map", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [
+        harness(),
+        harness({
+          name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4",
+          test_state: "available", freshness: "current",
+        }),
+      ],
+    })]);
+    show();
+    expect(await screen.findByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    expect(api.fleetTierMap).toHaveBeenCalledWith("core");
+    await userEvent.click(screen.getByRole("button", { name: "switch-project" }));
+    await waitFor(() => expect(screen.getByTestId("served-tier-grok")).toHaveTextContent(/^cheap$/));
+    expect(api.fleetTierMap).toHaveBeenCalledWith("othr");
+    expect(screen.getByTestId("served-tier-claude")).toHaveTextContent("serves no tier on this project");
+    expect(screen.queryByText("cheap · frontier · s")).toBeNull();
+  });
+
+  it("an unserved tier map is not a clean 'no warnings'", async () => {
+    api.fleetTierMap.mockResolvedValue(mapOf([]));
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness({ test_state: "not_signed_in" })],
+    })]);
+    show();
+    expect(await screen.findByText(/has not been served/)).toBeTruthy();
+    expect(screen.queryByTestId("tier-warning")).toBeNull();
+    expect(screen.queryByTestId("served-tier-claude")).toBeNull();
+  });
+
+  it("a failed tier-map read is an error, not an empty warning list", async () => {
+    api.fleetTierMap.mockRejectedValue(new Error("boom"));
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness({ test_state: "not_signed_in" })],
+    })]);
+    show();
+    expect(await screen.findByText(/Could not read this project’s tier map/)).toBeTruthy();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not read");
+    expect(screen.queryByTestId("tier-warning")).toBeNull();
+  });
+
+  it("rescan refetches the stored report and does not say the machine can't be reached", async () => {
+    api.machines.mockResolvedValue([machine({ harness_states: [harness()] })]);
+    show();
+    await screen.findByTestId("harness-claude");
+    expect(api.machines).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/can.t be reached/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Rescan laptop" }));
+    await waitFor(() => expect(api.machines.mock.calls.length).toBeGreaterThan(1));
+    const note = screen.getByTestId("rescan-note");
+    expect(note).toHaveTextContent("Refreshed the stored report");
+    expect(note).toHaveTextContent(RESCAN_COMMAND);
+    expect(note.textContent).not.toMatch(/can.t be reached/);
+    expect(screen.queryByTestId("rescan-unreachable")).toBeNull();
+  });
+
+  it("a report with no harness list is not an empty installed count", async () => {
+    api.machines.mockResolvedValue([machine({ harness_states: undefined })]);
+    show();
+    expect(await screen.findByTestId("harnesses-unknown")).toHaveTextContent("did not include a harness list");
+    expect(screen.queryByText(/Installed harnesses/)).toBeNull();
+    expect(screen.queryByTestId("tier-warning")).toBeNull();
+  });
+});
