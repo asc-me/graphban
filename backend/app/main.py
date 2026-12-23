@@ -98,6 +98,18 @@ async def lifespan(app: FastAPI):
             finally:
                 db.close()
 
+        # SQLite create_all never runs 0301's stamp; start the unowned window here so a
+        # key minted before owners still authenticates on the day this ships (GRPH-2722).
+        db = SessionLocal()
+        try:
+            from app.security.apikey import stamp_unowned_idle_windows
+
+            stamp_unowned_idle_windows(db)
+        except Exception:  # noqa: BLE001
+            logger.warning("unowned idle window stamp failed", exc_info=True)
+        finally:
+            db.close()
+
     # The installed rule pack (GRPH-1329): every worker re-verifies and registers it, since
     # the library is per-process. Never fatal: a pack that no longer verifies is refused with
     # its reason (shown in the Library group) and the server serves without it.

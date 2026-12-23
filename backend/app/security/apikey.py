@@ -125,6 +125,7 @@ def generate_api_key(
         owner_kind=owner_kind,
         owner_id=owner_id,
         session_id=session_id,
+        unowned_idle_from=(utcnow() if owner_kind is None and not session_id else None),
     )
     if roles is not None:
         row.roles = list(roles)
@@ -296,11 +297,33 @@ def is_unowned(row: ApiKey) -> bool:
     return row.owner_kind is None and not row.session_id
 
 
+def stamp_unowned_idle_windows(db: Session, *, commit: bool = True) -> int:
+    """Start the unowned 30-day window for keys that do not have one yet.
+
+    SQLite uses `create_all` and never runs 0301, so boot stamps any unowned key whose
+    `unowned_idle_from` is still NULL. A missing stamp is not a lapsed key.
+    """
+    now = utcnow()
+    rows = db.scalars(select(ApiKey).where(
+        ApiKey.owner_kind.is_(None),
+        ApiKey.session_id.is_(None),
+        ApiKey.unowned_idle_from.is_(None),
+        ApiKey.revoked.is_(False),
+    )).all()
+    for row in rows:
+        row.unowned_idle_from = now
+    if commit and rows:
+        db.commit()
+    return len(rows)
+
+
 def idle_lapse(row: ApiKey, now=None) -> bool:
     """Whether this key has lapsed for want of use under GRPH-2722's two windows.
 
-    - An unowned key unused for `UNOWNED_IDLE_DAYS` (counted from creation when it was
-      never used). One still in use keeps working until it is adopted.
+    - An unowned key unused for `UNOWNED_IDLE_DAYS`. The window starts no earlier than
+      `unowned_idle_from` (when owners shipped, or when the key was minted unowned), so
+      a key last used before this shipped still authenticates on ship day. One still in
+      use keeps working until it is adopted. A missing stamp is not a lapse.
     - An adoption successor never used within `ADOPTION_PENDING_HOURS` of its mint: the
       swap failed, and the old key is still the one in the key file.
     """
@@ -309,8 +332,12 @@ def idle_lapse(row: ApiKey, now=None) -> bool:
         if _aware(row.created_at) + timedelta(hours=ADOPTION_PENDING_HOURS) <= now:
             return True
     if is_unowned(row):
+        floor = _aware(row.unowned_idle_from)
+        if floor is None:
+            return False
         last = _aware(row.last_used or row.created_at)
-        if last is not None and last + timedelta(days=UNOWNED_IDLE_DAYS) <= now:
+        start = floor if last is None else max(last, floor)
+        if start + timedelta(days=UNOWNED_IDLE_DAYS) <= now:
             return True
     return False
 

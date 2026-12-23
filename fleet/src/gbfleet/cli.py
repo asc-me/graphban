@@ -1460,6 +1460,90 @@ def _settle_key(key: str) -> None:
         pass  # only a cache: the next run asks the server again
 
 
+def _file_holds_key(path: Path, key: str) -> bool | None:
+    """True if `path` contains `key`, False if it does not, None if it cannot be read.
+
+    An unreadable file is a copy we cannot rule out — treating it as absent would swap
+    the key those callers still hold."""
+    try:
+        if not path.is_file():
+            return False
+        return key in path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _harness_config_paths(repo: Path | None) -> list[Path]:
+    """Harness files `gban setup` writes a supervisor key into, user and repo."""
+    home = Path.home()
+    paths = [
+        Path(os.environ.get("CLAUDE_CONFIG_PATH") or (home / ".claude.json")),
+        Path(os.environ.get("GROK_CONFIG_PATH") or (home / ".grok" / "config.toml")),
+        (Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME")
+         else home / ".codex") / "config.toml",
+        home / ".cursor" / "mcp.json",
+    ]
+    if repo is not None:
+        paths.extend([
+            repo / ".mcp.json",
+            repo / ".cursor" / "mcp.json",
+            repo / ".grok" / "config.toml",
+            repo / ".grok" / "mcp.json",
+        ])
+    return paths
+
+
+def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
+    """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
+    `*.env` files, and harness configs. Swapping only this service's env file would revoke
+    the key those still hold (GRPH-2722)."""
+    from .client import gban_home
+
+    found: list[str] = []
+    supervisor = gban_home() / "supervisor.json"
+    held = _file_holds_key(supervisor, api_key)
+    if held is True:
+        found.append("supervisor.json")
+    elif held is None:
+        found.append("supervisor.json (unreadable)")
+
+    try:
+        env_files = sorted(service_mod.CONFIG_DIR.glob("*.env"))
+    except OSError:
+        env_files = []
+        found.append(f"{service_mod.CONFIG_DIR} (unreadable)")
+    except_resolved = except_env.resolve() if except_env.exists() else except_env
+    for env_path in env_files:
+        try:
+            same = env_path.resolve() == except_resolved
+        except OSError:
+            same = env_path == except_env
+        if same:
+            continue
+        held = _file_holds_key(env_path, api_key)
+        if held is True:
+            found.append(f"drain {env_path.stem}")
+        elif held is None:
+            found.append(f"drain {env_path.stem} (unreadable)")
+
+    for path in _harness_config_paths(repo):
+        held = _file_holds_key(path, api_key)
+        if held is True:
+            found.append(f"a harness config ({path})")
+        elif held is None:
+            found.append(f"a harness config ({path}, unreadable)")
+    return found
+
+
+def _record_adoption_failure(server: str, key: str, error: str) -> None:
+    from .client import LedgerSession, NoSession, ServerUnreachable, ToolFailed
+
+    try:
+        LedgerSession.open(server).report_adoption_failure(key, error)
+    except (NoSession, ServerUnreachable, ToolFailed):
+        pass  # the run carries on with the old key; the next start tries again
+
+
 def _adopt_service_key(args, api_key: str) -> str:
     """GRPH-2722: a service's key minted before owners is swapped for one owned by this
     machine's `gban` session, in place, as `until` starts.
@@ -1468,6 +1552,8 @@ def _adopt_service_key(args, api_key: str) -> str:
     with — the file decides which key is used, so a key exported by hand is left alone.
     The successor is written into that file only after its first successful call, and this
     run continues on it; a failed swap keeps the old key and is retried on the next start.
+    A key that is also written into `supervisor.json`, another drain env, or a harness
+    config is not swapped: confirming would revoke the copies those callers still use.
     Never fails the run."""
     name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
     server = (getattr(args, "server", "") or "").strip()
@@ -1480,6 +1566,16 @@ def _adopt_service_key(args, api_key: str) -> str:
     except Exception:  # noqa: BLE001 — a host we cannot read is a run without adoption
         return api_key
     if drain_mod._read_key(path) != api_key:
+        return api_key
+
+    repo_arg = (getattr(args, "repo", "") or "").strip()
+    repo = Path(repo_arg).resolve() if repo_arg else None
+    copies = _other_copies(api_key, except_env=path, repo=repo)
+    if copies:
+        error = (f"this key is also written into {', '.join(copies)}; run `gban setup` "
+                 "there to replace it, then reload the drains")
+        _record_adoption_failure(server, api_key, error)
+        print(f"gbfleet until: key adoption failed: {error}", file=sys.stderr)
         return api_key
 
     from types import SimpleNamespace

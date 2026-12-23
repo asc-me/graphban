@@ -20,6 +20,8 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPHBAN_HOME", str(tmp_path / "gb"))
     (tmp_path / "gb").mkdir()
     (tmp_path / "gb" / "session.json").write_text(json.dumps({"refresh_token": "rt"}))
+    # Path.home() reads USERPROFILE on Windows, not HOME, so the home itself is pinned.
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
 
 
 def _server(seen, *, adopt=None, confirm=200):
@@ -142,3 +144,46 @@ def test_until_start_leaves_a_hand_exported_key_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(client_mod, "adopt_in_place", boom)
     assert cli_mod._adopt_service_key(SimpleNamespace(server="http://box"), OLD) == OLD
     assert env.read_text() == f"GBFLEET_API_KEY={NEW}\n"
+
+
+def test_until_start_does_not_swap_a_key_copied_elsewhere(tmp_path, monkeypatch):
+    """The drain env key is normally the same key supervisor.json and sibling drains hold.
+    Swapping only this env file would revoke the copies those callers still use."""
+    _home(tmp_path, monkeypatch)
+    monkeypatch.setattr(service_mod, "CONFIG_DIR", tmp_path / "cfg")
+    monkeypatch.setattr(service_mod, "env_path_for", lambda n: tmp_path / "cfg" / f"{n}.env")
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    env = cfg / "drain-a.env"
+    env.write_text(f"GBFLEET_API_KEY={OLD}\n")
+    (cfg / "drain-b.env").write_text(f"GBFLEET_API_KEY={OLD}\n")
+    (tmp_path / "gb" / "supervisor.json").write_text(
+        json.dumps({"keys": {"core": OLD}}))
+    monkeypatch.setenv(service_mod.SERVICE_NAME_ENV, "drain-a")
+    monkeypatch.setenv(cli_mod.API_KEY_ENV, OLD)
+    monkeypatch.setattr(service_mod, "host", lambda: SimpleNamespace(kind=""))
+    seen = []
+    real = client_mod.adopt_in_place
+    monkeypatch.setattr(client_mod, "adopt_in_place",
+                        lambda *a, **k: real(*a, transport=_server(seen), **k))
+    opened = []
+    real_open = client_mod.LedgerSession.open
+
+    def open_session(base_url, *, transport=None):
+        opened.append(base_url)
+        return real_open(base_url, transport=_server(seen))
+
+    monkeypatch.setattr(client_mod.LedgerSession, "open", open_session)
+
+    key = cli_mod._adopt_service_key(
+        SimpleNamespace(server="http://box", repo=str(tmp_path / "repo")), OLD)
+    assert key == OLD
+    assert env.read_text() == f"GBFLEET_API_KEY={OLD}\n"
+    assert (cfg / "drain-b.env").read_text() == f"GBFLEET_API_KEY={OLD}\n"
+    paths = [p for p, *_ in seen]
+    assert "/api/api-keys/adopt" not in paths
+    assert "/api/api-keys/adopt/confirm" not in paths
+    failed = [b for p, _k, b in seen if p == "/api/api-keys/adopt/failed"]
+    assert failed and failed[0]["key"] == OLD
+    assert "supervisor.json" in failed[0]["error"]
+    assert "drain drain-b" in failed[0]["error"]

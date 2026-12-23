@@ -228,12 +228,27 @@ def test_adoption_without_a_session_id_is_refused_and_recorded(client):
     assert "gban login" in _row(key_id).adoption_error
 
 
+def test_an_unowned_key_unused_before_ship_still_authenticates_on_ship_day(client):
+    """A monthly job last used 31 days ago still works the day owners ship."""
+    key_id, plaintext = _legacy_key(created_at=utcnow() - timedelta(days=90),
+                                    last_used=utcnow() - timedelta(days=31))
+    assert _call(client, plaintext).status_code == 200
+    tok = _login(client)
+    listed = _listed(client, tok, key_id)
+    assert listed["unowned"] is True
+    assert listed["revoked"] is False
+
+
 def test_an_unowned_key_unused_30_days_is_revoked(client):
+    shipped = utcnow() - timedelta(days=40)
     stale_id, stale = _legacy_key(created_at=utcnow() - timedelta(days=40),
-                                  last_used=utcnow() - timedelta(days=31))
-    never_id, _never = _legacy_key(created_at=utcnow() - timedelta(days=31))
+                                  last_used=utcnow() - timedelta(days=31),
+                                  unowned_idle_from=shipped)
+    never_id, _never = _legacy_key(created_at=utcnow() - timedelta(days=31),
+                                   unowned_idle_from=shipped)
     busy_id, busy = _legacy_key(created_at=utcnow() - timedelta(days=90),
-                                last_used=utcnow() - timedelta(days=2))
+                                last_used=utcnow() - timedelta(days=2),
+                                unowned_idle_from=shipped)
     # The lookup refuses the stale one on its next call ...
     assert _call(client, stale).status_code == 401
     assert _row(stale_id).revoked_act == "idle"
