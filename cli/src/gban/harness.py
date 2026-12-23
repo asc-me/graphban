@@ -1334,13 +1334,14 @@ def _join_running(lock: Path, result_path: Path, timeout: float) -> dict | None:
     and wrote nothing — the caller then starts its own. A holder that outlives
     `timeout` is `no reply`, not a second spawn."""
     deadline = time.monotonic() + timeout + 1.0
-    token = ""
+    # None, not "": bandit B105 reads `token = ""` as a hardcoded password.
+    token = None
     while time.monotonic() < deadline:
         if not token:
             try:
-                token = (lock / "token").read_text(encoding="utf-8").strip()
+                token = (lock / "token").read_text(encoding="utf-8").strip() or None
             except OSError:
-                token = ""
+                token = None
         got = config._read(result_path)
         if token and got.get("token") == token:
             return _public(got)

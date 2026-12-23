@@ -71,6 +71,9 @@ class ReportIn(BaseModel):
     # The bridge token from `harness.json` (GRPH-2084). Kept, encrypted, only from a same-host
     # report; never echoed back.
     bridge_token: str = ""
+    # `gban harness test` (GRPH-2762). The harness rows are stored; doctor state and
+    # FAIL lines are left as the last doctor set them. Absent on a doctor report.
+    harness_only: bool = False
 
 
 @router.post("/report")

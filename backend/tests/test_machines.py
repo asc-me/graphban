@@ -58,6 +58,46 @@ def test_an_empty_report_proves_nothing_and_a_bad_status_is_refused(client, auth
     assert _report(client, auth, lines=[{"status": "MAYBE", "name": "a"}]).status_code == 422
 
 
+def _harness_test_report(client, auth, **extra):
+    """What `gban harness test` posts: no doctor lines, and the flag that says so."""
+    return _report(client, auth, lines=[], harness_only=True, harnesses=[{
+        "name": "claude", "installed": True, "version": "1", "state": "available",
+        "detail": "pong", "tested_at": "2026-12-23T00:00:00+00:00"}], **extra)
+
+
+def test_a_clean_machine_stays_clean_after_a_harness_test_is_published(client, auth):
+    """Empty lines without the flag are `unknown`. A harness test must not do that."""
+    assert _report(client, auth).json()["state"] == "clean"
+    assert _step3(client, auth)["status"] == "done"
+    second = _harness_test_report(client, auth)
+    assert second.status_code == 200
+    body = second.json()
+    assert body["state"] == "clean" and body["fail_count"] == 0
+    project = body["projects"]["core"]
+    assert project["state"] == "clean" and project["fails"] == 0 and project["failing"] == []
+    assert _step3(client, auth)["status"] == "done"
+    row = next(h for h in body["harness_states"] if h["name"] == "claude")
+    # `detail` on the offer lens is "not this host" from the test client. The dated
+    # test is what the report stored.
+    assert row["test_state"] == "available" and row["tested_at"]
+
+
+def test_fail_lines_stay_listed_after_a_harness_test_is_published(client, auth):
+    _report(client, auth, lines=[{"status": "FAIL", "name": "gbfleet", "detail": "missing"}])
+    body = _harness_test_report(client, auth).json()
+    assert body["state"] == "failed" and body["fail_count"] == 1
+    assert body["projects"]["core"]["failing"][0]["name"] == "gbfleet"
+    assert _step3(client, auth)["status"] == "pending"
+
+
+def test_a_harness_test_with_no_doctor_is_not_a_clean_proof(client, auth):
+    """The machine column defaults to `clean`. A first harness test is not that."""
+    body = _harness_test_report(client, auth).json()
+    assert body["state"] == "unknown" and body["fail_count"] == 0
+    assert body["projects"]["core"]["state"] == "unknown"
+    assert _step3(client, auth)["status"] == "pending"
+
+
 def test_the_step_lists_each_machine_separately_and_one_clean_is_enough(client, auth):
     _report(client, auth, machine_id="a", label="ubuntu", lines=[{"status": "FAIL", "name": "x"}])
     _report(client, auth, machine_id="b", label="alex-mbp")

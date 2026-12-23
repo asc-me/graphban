@@ -358,7 +358,9 @@ def publish_test(name: str, result: dict, *, server: str | None = None,
         return [_unreported("(no server configured)", "no server configured")]
     # The test already ran. Probing again here would start a second one-shot and,
     # being newer, would replace the result this send exists to deliver.
-    return send(url, project_id, [], probe_offered=False)
+    # `harness_only` so an empty `lines` list does not replace the last doctor:
+    # the server would otherwise store `_state([]) == "unknown"` and hide FAIL lines.
+    return send(url, project_id, [], probe_offered=False, harness_only=True)
 
 
 def repo_info(repo) -> dict:
@@ -374,7 +376,8 @@ def repo_info(repo) -> dict:
     return {"path": str(path), "remote": remotes[0] if remotes else ""}
 
 
-def payload(project: str, lines: list[dict], repo=None, *, probe_offered: bool = True) -> dict:
+def payload(project: str, lines: list[dict], repo=None, *, probe_offered: bool = True,
+            harness_only: bool = False) -> dict:
     """The report. It carries the bridge token when `harness.json` has one (GRPH-2084), so a
     person can use a local harness in one click: the server keeps it only from a report made on
     its own host, encrypted, and never shows it back. `repo` is the checkout `gban setup` /
@@ -394,6 +397,11 @@ def payload(project: str, lines: list[dict], repo=None, *, probe_offered: bool =
     token = _bridge()["token"]
     if token:
         out["bridge_token"] = token
+    # Absent on a doctor report. An older server's extra=forbid refuses the field;
+    # `send` does not drop it and retry, because a retry with `lines=[]` would wipe
+    # the doctor result this flag exists to keep.
+    if harness_only:
+        out["harness_only"] = True
     return out
 
 
@@ -439,16 +447,18 @@ def _reconcile_older_server(body: dict, detail: str) -> bool:
 
 
 def send(url: str, project: str, lines: list[dict], repo=None, *,
-         probe_offered: bool = True) -> list[dict]:
+         probe_offered: bool = True, harness_only: bool = False) -> list[dict]:
     """Deliver the report. Returns the line to append when it could not be delivered, else [].
 
     `probe_offered` is forwarded. A caller that just finished `gban harness test` passes
     False: probing here would start a second one-shot and, being newer, replace the
-    result this send exists to deliver."""
+    result this send exists to deliver. That caller also passes `harness_only`: the
+    report carries no doctor lines, and the server must leave the last doctor alone."""
     try:
         # The session first: without one there is nothing to send, so nothing is probed.
         client = authenticated(url, act="report")
-        body = payload(project, lines, repo, probe_offered=probe_offered)
+        body = payload(project, lines, repo, probe_offered=probe_offered,
+                       harness_only=harness_only)
         while True:
             try:
                 client.call("POST", "/api/machines/report", body)
@@ -456,8 +466,16 @@ def send(url: str, project: str, lines: list[dict], repo=None, *,
             except Refused as exc:
                 # A server older than the field or the `not_installed` state refuses it.
                 # Report without that field, or with the state that server already stores.
-                if exc.status != 422 or not _reconcile_older_server(body, str(exc.detail)):
-                    raise
+                # `harness_only` is not one of those fields: dropping it and retrying
+                # would post `lines=[]` and replace a clean doctor with `unknown`.
+                detail = str(exc.detail)
+                if exc.status == 422 and _reconcile_older_server(body, detail):
+                    continue
+                if (exc.status == 422 and body.get("harness_only")
+                        and "harness_only" in detail):
+                    return [_unreported(
+                        url, "this server would replace the doctor report to store a harness test")]
+                raise
     except NoSession as exc:
         return [_unreported(url, exc.why)]
     except Refused as exc:

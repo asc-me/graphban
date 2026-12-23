@@ -175,7 +175,9 @@ def test_a_test_starts_through_the_fleet_adapter_in_a_fresh_home(home, monkeypat
     assert text == "ok"
     assert seen["tree"] == work
     assert seen["cwd"] == str(work)
-    assert seen["argv"][0] == "/bin/claude" and "--print" in seen["argv"]
+    # Windows Path stringifies a leading slash as a backslash. The claim is that
+    # launch used the binary `which` returned, not a particular slash spelling.
+    assert Path(seen["argv"][0]) == Path("/bin/claude") and "--print" in seen["argv"]
     assert "ok" in seen["instruction"] and seen["stdin"] == seen["instruction"]
     assert seen["env"] == {"HOME": "/operator", "FROM_ADAPTER": "1"}
     assert seen["launch_env"] == {"FROM_ADAPTER": "1"}
@@ -366,10 +368,41 @@ def test_a_reachable_box_is_sent_the_test_and_not_probed_again(home, monkeypatch
     assert "UNKNOWN" not in out
     assert probed == []
     assert posted["method"] == "POST" and posted["path"] == "/api/machines/report"
+    assert posted["body"]["harness_only"] is True
+    assert posted["body"]["lines"] == []
     row = {h["name"]: h for h in posted["body"]["harnesses"]}["claude"]
     assert row["state"] == "available"
     assert row["detail"] == "pong"
     assert row["tested_at"]
+
+
+def test_an_older_server_is_not_sent_an_empty_doctor_report(home, monkeypatch, capsys):
+    """Dropping `harness_only` and retrying would post `lines=[]` and wipe a clean doctor.
+    One refusal that names the field is UNKNOWN, and the body still carried the flag."""
+    config.save_settings(url="http://box.example", project="core")
+    posted = []
+
+    class Client:
+        def call(self, method, path, body):
+            posted.append({"method": method, "path": path, "body": body})
+            raise machine.Refused(422, "body.harness_only: Extra inputs are not permitted")
+
+    monkeypatch.setattr(machine, "authenticated", lambda url, act="": Client())
+    monkeypatch.setattr(machine, "probe", lambda name: pytest.fail(f"probed {name}"))
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr(machine.shutil, "which",
+                        lambda binary: "/bin/claude" if binary == "claude" else None)
+    monkeypatch.setattr(machine, "_binary_version", lambda exe: "1")
+    monkeypatch.setattr(harness, "adapter_for_test", lambda name: _Reply("pong"))
+    code = main(["harness", "test", "claude"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.splitlines()[0].startswith("available  pong  ")
+    assert "UNKNOWN" in out
+    assert "replace the doctor report" in out
+    assert len(posted) == 1
+    assert posted[0]["body"]["harness_only"] is True
+    assert posted[0]["body"]["lines"] == []
 
 
 def test_an_unreachable_box_names_the_server_and_the_next_report_still_has_the_result(
