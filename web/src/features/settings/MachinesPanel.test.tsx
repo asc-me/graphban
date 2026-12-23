@@ -4,7 +4,9 @@
  * The tier map is every packaged (harness, tier) cell, not one harness per tier.
  * A harness is labelled with the tiers that list it ("cheap · frontier · s").
  * The card warns once per tier when none of the harnesses listed for that tier
- * is installed and signed in here ("nothing here can serve frontier").
+ * is installed and signed in here ("nothing here can serve frontier") — but an
+ * installed, never-tested harness is unknown, not signed out: its tier reads a
+ * muted "not tested yet" note naming the command, not the red warning (GRPH-2784).
  *
  * A tier map that failed, or that has not been served, must not read as "no warnings".
  * Switching project refetches that project's map. A successful rescan re-reads the
@@ -299,6 +301,100 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     expect(await screen.findByTestId("harnesses-unknown")).toHaveTextContent("did not include a harness list");
     expect(screen.queryByText(/Installed harnesses/)).toBeNull();
     expect(screen.queryByTestId("tier-warning")).toBeNull();
+  });
+});
+
+describe("Settings → Machines untested harnesses (GRPH-2784)", () => {
+  it("a tier whose installed harnesses are all untested reads a muted note, not the red warning", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [
+        harness({ test_state: undefined, freshness: undefined }),
+        harness({
+          name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4",
+          test_state: "not_tested", freshness: undefined,
+        }),
+      ],
+    })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    await within(card).findByTestId("served-tier-claude");
+    expect(within(card).queryByTestId("tier-warning")).toBeNull();
+    expect(card.textContent).not.toMatch(/nothing here can serve/);
+    const notes = within(card).getAllByTestId("tier-untested");
+    expect(notes.map((n) => n.textContent)).toEqual([
+      "cheap: not tested yet — gban harness test claude",
+      "frontier: not tested yet — gban harness test claude",
+      "s: not tested yet — gban harness test claude",
+    ]);
+    for (const n of notes) {
+      expect(n.className).toContain("text-muted");
+      expect(n.className).not.toContain("text-danger");
+    }
+  });
+
+  it("warns when every installed harness for a tier has a known signed-out or failed test", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [
+        harness({ test_state: "not_signed_in", sign_in: "run `claude` and type `/login`" }),
+        harness({
+          name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4",
+          test_state: "error",
+        }),
+      ],
+    })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    await within(card).findByTestId("served-tier-claude");
+    expect(within(card).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
+      "nothing here can serve cheap",
+      "nothing here can serve frontier",
+      "nothing here can serve s",
+    ]);
+    expect(within(card).queryByTestId("tier-untested")).toBeNull();
+  });
+
+  it("one signed-in harness serves its tiers even beside untested and signed-out ones", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [
+        harness({ name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4" }),
+        harness({ test_state: "not_signed_in", sign_in: "run `claude` and type `/login`" }),
+        harness({
+          name: "qwen-code", display_name: "Qwen Code", vendor: "Alibaba", version: "",
+          test_state: undefined, freshness: undefined,
+        }),
+      ],
+    })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    await within(card).findByTestId("served-tier-grok");
+    // Grok is signed in for frontier and s; cheap has a signed-out claude and an
+    // untested qwen-code — unknown is not "cannot serve", so cheap is a note, not red.
+    expect(within(card).queryByTestId("tier-warning")).toBeNull();
+    const notes = within(card).getAllByTestId("tier-untested");
+    expect(notes.map((n) => n.textContent)).toEqual([
+      "cheap: not tested yet — gban harness test qwen-code",
+    ]);
+  });
+
+  it("a tier with no listed harness installed still warns, beside untested notes for other tiers", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [
+        harness({
+          name: "grok", display_name: "Grok", vendor: "xAI", version: "0.4",
+          test_state: undefined, freshness: undefined,
+        }),
+      ],
+    })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    await within(card).findByTestId("served-tier-grok");
+    expect(within(card).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
+      "nothing here can serve cheap",
+    ]);
+    expect(within(card).getAllByTestId("tier-untested").map((n) => n.textContent)).toEqual([
+      "frontier: not tested yet — gban harness test grok",
+      "s: not tested yet — gban harness test grok",
+    ]);
   });
 });
 
