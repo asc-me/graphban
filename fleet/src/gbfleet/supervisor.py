@@ -39,7 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from .adapters import explain_exit
-from .adapters.qwen_code import served_model_of, substitution_notice
+from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import drain_outcome as outcome_mod
@@ -6513,6 +6513,18 @@ def substitution(asked: str | None, answered: str | None,
     return asked, answered
 
 
+def _attempt_window(child: Child) -> tuple[float, float]:
+    """Unix seconds `[start, end]` of this child's life.
+
+    `started_at` is monotonic, taken when the child was spawned (`spawn._started_wall`).
+    The end is this reading; the start is that many wall seconds earlier. Chat files
+    Qwen wrote during the attempt fall inside it. A reversed span matches nothing.
+    """
+    end = time.time()
+    elapsed = max(0.0, time.monotonic() - child.started_at)
+    return end - elapsed, end
+
+
 def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" = None,
                   *, ledger: Graphban | None = None) -> None:
     """PRD-38 D3, the exit report: what only this process saw about a child that has ended.
@@ -6526,10 +6538,14 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
     registered has no seat id and is skipped — there is no attempt to report, and that
     silence is already the load-bearing signal `registration_latency` exists to carry.
 
-    **Turns and tokens are deliberately absent.** They live in each vendor's own result
-    record, in a shape this repository has not measured for any vendor but one, and a parser
-    written from memory would put invented numbers in a table whose whole purpose is to be
-    checkable. The columns exist and stay null, which the page renders as "not reported".
+    **Turns and tokens come from the vendor's own result record**, parsed by
+    `adapters.result_facts`. A vendor with no reader, or a record that could not be read,
+    leaves the columns null, which the page renders as "not reported" — never as zero.
+    For qwen-code, an empty stream is filled from Qwen's usage ledger when exactly one
+    session was written for that worktree during the attempt (GRPH-2715). The attempt
+    then says `token_source` `ledger`. Zero sessions, or more than one, stay null and
+    the reason is appended to `exit_meaning`. A stream that already carries usage wins,
+    and says `stream`.
     """
     for child in children:
         if child.running or child.reported:
@@ -6549,9 +6565,36 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
         # it can be read and the stream stays the fallback when it cannot. Never copy the
         # request into this field: a missing file is an absent served model, not a match.
         served = ""
+        ledger_reason = ""
         if child.adapter == "qwen-code":
             found = served_model_of(stdout)
             served = found or ""
+            # GRPH-2715. A stream that carries usage is the measurement. A stream that
+            # carries none — a child killed before it finished the JSON array — is filled
+            # from the usage ledger only when exactly one chat session was written for
+            # this worktree during the attempt. Any other count stays null.
+            if "tokens_in" in facts or "tokens_out" in facts:
+                # bandit B105: the key `token_source` matches its password-name list.
+                facts = {
+                    **facts,
+                    "token_source": "stream",  # nosec B105 — a measurement label, not a password
+                }
+            else:
+                start, end = _attempt_window(child)
+                usage = ledger_usage(str(child.worktree), start, end)
+                if "tokens_in" in usage and "tokens_out" in usage:
+                    extra = {
+                        "tokens_in": usage["tokens_in"],
+                        "tokens_out": usage["tokens_out"],
+                        "token_source": "ledger",  # nosec B105 — a measurement label, not a password
+                    }
+                    if "model" not in facts and usage.get("model"):
+                        extra["model"] = usage["model"]
+                    if not served and usage.get("model"):
+                        served = str(usage["model"])
+                    facts = {**facts, **extra}
+                else:
+                    ledger_reason = str(usage.get("reason") or "ledger: no session")
         if served:
             facts = {**facts, "served_model": served}
         if wave is not None and (facts or served):
@@ -6594,16 +6637,23 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             # posting, so a child whose registration never landed spent tokens that nothing
             # counted.
             continue
+        meaning = _exit_meaning(
+            child, code,
+            unreadable=(wave.review_unreadable.get(child.branch)
+                        if wave is not None else None))
+        if ledger_reason:
+            # Keep the reason: `_exit_meaning` already fills the column, and appending
+            # after a 256-character note would truncate the only fact this gap has.
+            note = f"; {ledger_reason}" if meaning else ledger_reason
+            room = 256 - len(note)
+            meaning = f"{meaning[:room]}{note}" if room > 0 else ledger_reason[:256]
         client.post_attempt(
             enrolment_id=child.seat_id,
             adapter=child.adapter,
             binary_version=child.binary_version or None,
             wall_seconds=int(time.monotonic() - child.started_at),
             turn_budget=child.turn_budget,
-            exit_meaning=_exit_meaning(
-                child, code,
-                unreadable=(wave.review_unreadable.get(child.branch)
-                            if wave is not None else None)),
+            exit_meaning=meaning,
             diff_shape=child.diff_shape,
             **facts,
             **_session_post(child),

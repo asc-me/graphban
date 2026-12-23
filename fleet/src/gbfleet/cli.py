@@ -672,6 +672,32 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--item", default="", help="the item id, for the printed update_item call")
     chk.add_argument("--path", default=".", help="the checkout to measure (default: here)")
 
+    qled = sub.add_parser(
+        "qwen-ledger",
+        help="back-fill unreported qwen-code tokens from Qwen's usage ledger",
+        description=(
+            "A qwen-code child stopped before it finished `-o json` recorded no tokens,\n"
+            "while ~/.qwen/usage still has every call (GRPH-2715). This reads the last N\n"
+            "days of those attempts and posts the sums through the normal attempt path\n"
+            "when exactly one session was written for that worktree during the attempt.\n"
+            "Zero sessions, or more than one, are printed and not posted — a guess would\n"
+            "store a number, and a zero would say the run was free.\n\n"
+            "With no --attempts, the list comes from the server (attempts whose tokens are\n"
+            "still null). --attempts is a JSONL file and wins over that list. --home is\n"
+            "Qwen's runtime directory (default ~/.qwen; tests set it so a developer home\n"
+            "is not read)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    qled.add_argument("--days", type=int, default=7,
+                      help="how many days back to fill (default 7)")
+    qled.add_argument("--attempts", default="",
+                      help="JSONL of attempts; otherwise ask the server")
+    qled.add_argument("--home", default="",
+                      help="Qwen runtime directory (default ~/.qwen)")
+    qled.add_argument("--server", default="", help="Graphban base URL")
+    qled.add_argument("--project", default="", help="Graphban project id")
+
     rec = sub.add_parser(
         "recover",
         help="rebase a salvaged-but-real branch onto the trunk and propose it for one item",
@@ -2911,6 +2937,48 @@ def _scripting(args: argparse.Namespace) -> int:
     return 0
 
 
+def _qwen_ledger(args: argparse.Namespace) -> int:
+    """Back-fill unreported qwen-code attempts from the usage ledger (GRPH-2715)."""
+    from datetime import datetime, timedelta, timezone
+
+    from .adapters.qwen_code import backfill_qwen_attempts, load_attempt_lines
+
+    days = int(args.days)
+    if days < 1:
+        print("gbfleet qwen-ledger: --days must be at least 1", file=sys.stderr)
+        return 2
+    runtime = Path(args.home) if args.home else None
+    if args.attempts:
+        try:
+            attempts = load_attempt_lines(Path(args.attempts))
+        except (OSError, ValueError) as exc:
+            print(f"gbfleet qwen-ledger: {exc}", file=sys.stderr)
+            return 2
+    else:
+        api_key = os.environ.get(API_KEY_ENV)
+        if not api_key:
+            print(f"gbfleet qwen-ledger: set ${API_KEY_ENV} to an agent key", file=sys.stderr)
+            return 2
+        if not args.server:
+            print("gbfleet qwen-ledger: --server is required to read attempts", file=sys.stderr)
+            return 2
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        try:
+            attempts = Graphban(
+                args.server, api_key, project_id=args.project or "",
+            ).get_unreported_qwen_attempts(since)
+        except ObservationRefused as exc:
+            print(f"gbfleet qwen-ledger: {exc}", file=sys.stderr)
+            return 2
+    api_key = os.environ.get(API_KEY_ENV)
+    if not api_key or not args.server:
+        def post(**_payload):
+            return None
+    else:
+        post = Graphban(args.server, api_key, project_id=args.project or "").post_attempt
+    return backfill_qwen_attempts(attempts, runtime=runtime, post=post, days=days)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2954,6 +3022,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check-touchpoints":
         return _check_touchpoints(args)
+
+    if args.command == "qwen-ledger":
+        return _qwen_ledger(args)
 
     if args.command == "recover":
         return _recover(args)
