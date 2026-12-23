@@ -10637,6 +10637,19 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
 #: dependency is worse than a missing one — it silently reorders somebody's drain.
 _MIN_HEADING_CHARS = 4
 
+#: A one-word heading that is ordinary English. "Test" matched every "test" and
+#: "Test or Rescan" on GRPH-P138, so "Signed-in state" waited on Test even though
+#: the state section is what stores the result (GRPH-2767). These headings link
+#: only when the other section names them as a heading.
+_COMMON_HEADING_WORDS = frozenset({
+    "button", "buttons", "check", "checks", "close", "data", "error", "errors",
+    "file", "files", "filter", "hide", "item", "items", "list", "lists", "load",
+    "login", "mode", "modes", "name", "names", "open", "page", "pages", "read",
+    "report", "reports", "result", "results", "run", "runs", "save", "search",
+    "setup", "show", "start", "state", "states", "status", "stop", "test",
+    "tests", "type", "types", "user", "users", "view", "views", "write",
+})
+
 #: Loose, so "Non-goals", "Non Goals" and "nongoals" are the same heading. En and em
 #: dashes join too: "7. S1 — Per-job decider resolution" is how P105's sections head
 #: themselves, and a body quoting that heading verbatim linked nothing (GRPH-2011).
@@ -10657,6 +10670,39 @@ def _heading_matcher(title: str) -> re.Pattern[str] | None:
         return None
     inner = _HEADING_JOIN.join(re.escape(w) for w in words)
     return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def _heading_words(title: str) -> list[str]:
+    """The heading's words after the same cleaning `_heading_matcher` uses."""
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    return [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+
+
+def _common_word_heading(title: str) -> bool:
+    """True when the heading is one ordinary English word, such as "Test"."""
+    words = _heading_words(title)
+    return len(words) == 1 and words[0].lower() in _COMMON_HEADING_WORDS
+
+
+def _cited_as_heading(text: str, title: str) -> re.Match[str] | None:
+    """The match when `text` names `title` as a heading, else None.
+
+    Quotes (`"Test"`, `'Test'`, `` `Test` ``) or "the Test section". A bare use of
+    the word is ordinary prose, not a dependency on that section (GRPH-2767).
+    The match is on `text`, so its span can take part in longest-heading-wins.
+    """
+    words = _heading_words(title)
+    if not words:
+        return None
+    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
+    quoted = re.search(
+        rf"""(?<![A-Za-z0-9])["'`\u201c\u2018]({inner})["'`\u201d\u2019](?![A-Za-z0-9])""",
+        text or "", re.IGNORECASE)
+    if quoted:
+        return quoted
+    return re.search(
+        rf"(?<![A-Za-z0-9])the\s+({inner})\s+section(?![A-Za-z0-9])",
+        text or "", re.IGNORECASE)
 
 
 #: Subjects that say nothing about what is built: "These are product code" defines nothing.
@@ -10809,7 +10855,13 @@ def propose_section_links(
             matcher = matchers[other]
             if matcher is None:
                 continue
-            found = list(matcher.finditer(text))
+            # GRPH-2767. A one-word common heading ("Test") is ordinary prose
+            # unless the body names it as a heading.
+            if _common_word_heading(other):
+                cited = _cited_as_heading(text, other)
+                found = [cited] if cited else []
+            else:
+                found = list(matcher.finditer(text))
             if found:
                 matches[other] = found
                 spans.extend((m.start(), m.end()) for m in found)
@@ -11404,6 +11456,69 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
                 have.add(entry["path"])
         rows = _augment_touchpoints(rows, "\n".join(clauses), nodes)
         rows = [e for e in rows if not _is_web_touchpoint(e["path"])]
+    return rows
+
+
+#: A split piece that names a control the page draws. "button" is not a view
+#: cue, so `_ui_work` never sees "The web Test button" (GRPH-2767).
+_WEB_CONTROL = re.compile(
+    r"\b(?:web\s+)?(?:[\w'-]+\s+){0,3}buttons?\b"
+    r"|\b(?:settings\s+)?panels?\b"
+    r"|\bfrontend tests?\b",
+    re.IGNORECASE,
+)
+#: A piece that talks to the box: the machines API, or the harness bridge.
+_API_OR_BRIDGE = re.compile(r"\b(?:API|bridge)\b", re.IGNORECASE)
+
+
+def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
+                        evidence: list[dict]) -> list[dict]:
+    """Give a split piece the layers its own text names (GRPH-2767).
+
+    A piece cut out of "Test" inherited only `cli/src/gban/harness.py`. Its text
+    is the web Test button, the harness bridge and the last result the box
+    stores, so it needs `web/src/` and `backend/` as well. The section's
+    inherited list is what it keeps when its text names none of those.
+    """
+    text = "\n".join([heading or "", body or "", *(clauses or [])])
+    rows = [dict(e) for e in evidence]
+    have = {e["path"] for e in rows}
+    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    if _WEB_CONTROL.search(text) and not any(
+            e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
+        page = _page_touchpoint(nodes, heading, body)
+        if page["path"] not in have:
+            rows.append(page)
+            have.add(page["path"])
+    if _API_OR_BRIDGE.search(text) and not any(
+            e["path"].split("::", 1)[0].startswith("backend/") for e in rows):
+        added = False
+        for n in nodes:
+            path = _node_file(n)
+            if (not path or not path.startswith("backend/")
+                    or _TESTISH_PATH.search(path) or "::" in path):
+                continue
+            stem = _node_stem(path).lower()
+            summary = (getattr(n, "summary", "") or "").lower()
+            if not any(token in stem or token in summary or token in path.lower()
+                       for token in ("machine", "harness", "bridge")):
+                continue
+            if path not in have:
+                rows.append({
+                    "path": path,
+                    "evidence": ("the piece names the bridge or the API; "
+                                 f"`{path}` is that store"),
+                    "create": False,
+                })
+                have.add(path)
+                added = True
+        if not added and "backend/app/" not in have:
+            rows.append({
+                "path": "backend/app/",
+                "evidence": ("the piece names the bridge or the API and the "
+                             "code graph proposed no backend file"),
+                "create": False,
+            })
     return rows
 
 
@@ -12456,6 +12571,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         # Otherwise "The web page" splits into CLI commands again.
                         piece_ev = _layer_touchpoints(
                             db, prd, p["section"], gbody, own or clauses, piece_ev)
+                        # GRPH-2767. The layer pass above is the section's: "Test"
+                        # is not the page, so a piece whose own text is the web
+                        # button kept only the CLI path the section placed.
+                        piece_ev = _piece_named_layers(
+                            db, prd, heading, gbody, own or clauses, piece_ev)
                         sub_tps = [e["path"] for e in piece_ev]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
