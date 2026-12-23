@@ -23,8 +23,8 @@ import time
 import uuid
 from datetime import timedelta, timezone
 
-from sqlalchemy import and_, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
 from app.models import (
     ApiKey,
@@ -157,47 +157,94 @@ def _session_owner_id(row: ApiKey) -> str | None:
     return None
 
 
-def owner_alive(db: Session, row: ApiKey) -> tuple[bool, str | None]:
-    """Whether this key's owner still holds. `(True, None)` or `(False, act)`.
-
-    Unowned keys (minted before owners) stay alive here; GRPH-2722 is their idle
-    window. A session owner is one join away on `session_id`.
+def _key_with_owner_facts(db: Session, criterion) -> tuple | None:
+    """The key row plus every fact its owner's validity needs, in ONE joined read
+    (GRPH-P137 "one join", GRPH-2781): the owning session and the freshest `last_used`
+    of its live keys, the person or org owner, and the membership that keeps a person
+    key alive. Each join is gated on the owner kind and matches at most one row (primary
+    keys, or the (user, project) / (org, user) unique constraints), so the read returns
+    one row per key. `nullif(…, "")` mirrors the Python truthiness the verdict applies.
     """
-    sid = _session_owner_id(row)
-    if sid:
-        from app.services import sessions as sessions_svc
+    from app.services import sessions as sessions_svc
 
-        ses = db.get(SessionRow, sid)
+    live = aliased(ApiKey)
+    key_last = (
+        select(func.max(live.last_used))
+        .where(live.session_id == SessionRow.id, *sessions_svc._live_key_filter(live))
+        .correlate(SessionRow)
+        .scalar_subquery()
+    )
+    uid = func.coalesce(func.nullif(ApiKey.owner_id, ""), ApiKey.user_id)
+    sid = case(
+        (ApiKey.owner_kind == "session",
+         func.coalesce(func.nullif(ApiKey.owner_id, ""), ApiKey.session_id)),
+        (ApiKey.owner_kind.is_(None), ApiKey.session_id),
+        else_=None,
+    )
+    person = ApiKey.owner_kind == "person"
+    stmt = (
+        select(ApiKey, SessionRow, key_last, User, Project,
+               OrgMembership.id, Membership.id, Organization)
+        .outerjoin(SessionRow, SessionRow.id == sid)
+        .outerjoin(User, and_(person, User.id == uid))
+        .outerjoin(Project, and_(person, Project.id == ApiKey.project_id))
+        .outerjoin(OrgMembership, and_(
+            person, func.nullif(Project.org_id, "").isnot(None),
+            OrgMembership.org_id == Project.org_id, OrgMembership.user_id == uid))
+        .outerjoin(Membership, and_(
+            person, func.nullif(ApiKey.project_id, "").isnot(None),
+            or_(Project.id.is_(None), func.nullif(Project.org_id, "").is_(None)),
+            Membership.project_id == ApiKey.project_id, Membership.user_id == uid,
+            Membership.access != "none"))
+        .outerjoin(Organization, and_(
+            ApiKey.owner_kind == "org", Organization.id == ApiKey.owner_id))
+        .where(criterion)
+    )
+    return db.execute(stmt).one_or_none()
+
+
+def _owner_verdict(facts: tuple) -> tuple[bool, str | None]:
+    """The owner-validity decision, pure over the facts `_key_with_owner_facts` reads.
+
+    Unowned keys (minted before owners) stay alive here; GRPH-2722 is their idle window.
+    """
+    from app.services import sessions as sessions_svc
+
+    row, ses, key_last, user, project, seat_id, membership_id, org = facts
+    if _session_owner_id(row):
         if ses is None or ses.revoked_at is not None:
             return False, "sign_out"
-        if sessions_svc._state(ses, sessions_svc.last_activity(db, ses), utcnow()) == "expired":
+        activity = sessions_svc.activity_from(ses, key_last)
+        if sessions_svc._state(ses, activity, utcnow()) == "expired":
             return False, "idle"
         return True, None
     if row.owner_kind == "person":
-        uid = row.owner_id or row.user_id
-        if db.get(User, uid) is None:
+        if user is None:
             return False, "owner_ending"
         if row.project_id:
-            project = db.get(Project, row.project_id)
             if project is not None and project.org_id:
-                seat = db.scalar(select(OrgMembership.id).where(
-                    OrgMembership.org_id == project.org_id,
-                    OrgMembership.user_id == uid))
-                if seat is None:
+                if seat_id is None:
                     return False, "owner_ending"
-            else:
-                membership = db.scalar(select(Membership.id).where(
-                    Membership.project_id == row.project_id,
-                    Membership.user_id == uid,
-                    Membership.access != "none"))
-                if membership is None:
-                    return False, "owner_ending"
+            elif membership_id is None:
+                return False, "owner_ending"
         return True, None
     if row.owner_kind == "org":
-        if not row.owner_id or db.get(Organization, row.owner_id) is None:
+        if not row.owner_id or org is None:
             return False, "owner_ending"
         return True, None
     return True, None
+
+
+def owner_alive(db: Session, row: ApiKey) -> tuple[bool, str | None]:
+    """Whether this key's owner still holds. `(True, None)` or `(False, act)`.
+
+    Reads the owner facts in the same single joined read the key lookup uses; a key row
+    that no longer exists is judged on its in-memory facts alone.
+    """
+    facts = _key_with_owner_facts(db, ApiKey.id == row.id)
+    if facts is None:
+        facts = (row, None, None, None, None, None, None, None)
+    return _owner_verdict(facts)
 
 
 def revoke_matching(db: Session, keys: list[ApiKey], act: str, *,
@@ -278,16 +325,13 @@ def live_setup_key(db: Session, session_id: str, project_id: str | None) -> ApiK
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     if not is_api_key(raw):
         return None
-    # One join: the key row with its owning session, so a revoked or idle-expired
-    # session refuses the key on this lookup rather than a later round-trip.
-    row = (
-        db.query(ApiKey)
-        .outerjoin(SessionRow, ApiKey.session_id == SessionRow.id)
-        .filter(ApiKey.hashed_key == _hash_key(raw))
-        .one_or_none()
-    )
-    if row is None:
+    # One joined read: the key row with every fact its owner's validity needs, so a
+    # revoked or idle-expired owner refuses the key on this lookup rather than a later
+    # round-trip (GRPH-P137 "one join", GRPH-2781).
+    facts = _key_with_owner_facts(db, ApiKey.hashed_key == _hash_key(raw))
+    if facts is None:
         return None
+    row = facts[0]
     # Lifecycle gate (AL-72): a revoked or expired key authenticates no one.
     if row.revoked:
         return None
@@ -295,7 +339,7 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
         expires_at = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
         if expires_at <= utcnow():
             return None
-    alive, act = owner_alive(db, row)
+    alive, act = _owner_verdict(facts)
     if not alive:
         mark_revoked(row, act or "owner_ending")
         db.commit()
