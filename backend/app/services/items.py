@@ -709,6 +709,7 @@ def create_item(
     actor_role: str | None = None,
     submitted_by: str | None = None,
     repo: str | None = None,
+    idempotency_key: str | None = None,
 ) -> Item:
     """Create a tracked item.
 
@@ -722,6 +723,12 @@ def create_item(
     and something that references it one transaction — `accept_request` needs the item and
     its link to land together, because an item that exists while its request still sits in
     the triage queue reads as untriaged work that is already on the board.
+
+    ``idempotency_key``, when set, is written into that same transaction (GRPH-2788).
+    A decision wait keeps ``commit=False``; `attach_to_claim` commits the item and the
+    key together. Remembering the key after this returns is too late: link inference
+    runs after the commit, and a retry in that window is refused as a duplicate of the
+    row this call just made.
     """
     if status not in STATUSES:
         raise ValueError(f"invalid status: {status}")
@@ -854,6 +861,12 @@ def create_item(
         # one. A later version holds it. No contract leaves the stamp null.
         from app.services import project_links as project_links_svc
         project_links_svc.stamp_started(db, item)
+    # GRPH-2788. In this commit, before link inference. `sync_code_links` runs
+    # after the commit and can outlast a client timeout; a retry in that window
+    # must find the key rather than this row.
+    if idempotency_key:
+        from app.services.idempotency import remember as remember_idem
+        remember_idem(db, idempotency_key, "create_item", item.id, commit=False)
     if commit:
         db.commit()
         db.refresh(item)
