@@ -529,6 +529,18 @@ class Wave:
     #: the loop everything else waits on. One attempt per REVISION: the reap pushes again at the
     #: end of the wave, so a transient refusal costs the early publish and not the work.
     review_publish_tried: dict[str, str] = field(default_factory=dict)
+    #: branch -> the head a draft PR was opened for while its child was STILL RUNNING and
+    #: still held the claim, because the child pushed that head itself (GRPH-2758). Kept apart
+    #: from `proposed`, which is the reap's: this is the proposal that lets CI attest
+    #: `suite_green` before the child exits, so a migration item waits on a run that can
+    #: actually start instead of spending the wall clock or rerunning the full suite locally.
+    #: Empty means no child pushed ahead of its reap, which is the ordinary case.
+    proposed_on_push: dict[str, str] = field(default_factory=dict)
+    #: branch -> (head, monotonic time) of the last `ls-remote` ask while a running child had
+    #: committed but not yet pushed (GRPH-2758). A push moves no local ref, so the ask cannot
+    #: be gated on the head alone; this bounds the polling to one ask per revision per
+    #: `PUSH_PROPOSE_RECHECK_SECONDS` instead of one per tick.
+    push_propose_asked: dict[str, tuple] = field(default_factory=dict)
     #: branch -> the undeclared files an item on it was last held from review for
     #: (GRPH-1591). A key, not a dedupe on its own: a hold is posted once per REVIEW EPISODE.
     #: The server takes the item out of review when it records the hold, so seeing it in
@@ -2803,6 +2815,12 @@ def watch_tick(
     # a child to die mid-tick and be taken by the wrong one of the two. A child that exits
     # during this tick belongs to the reap.
     _publish_in_review(wave, children, client)
+    # And propose for the children that pushed their OWN branch while still holding the claim
+    # (GRPH-2758). The publish above pushes on the transition to review; this opens the draft on
+    # the child's push, so CI can attest suite_green before the child exits instead of the child
+    # waiting on a run the reap had not started yet. After the reap and the publish, so a child
+    # that exits during this tick is still the reap's.
+    _propose_on_push(wave, children, client, base_branch=base_branch)
     _report_exits(children, client, wave)
     # GRPH-1530. Each drain pass, not a separate command: a blocker that names
     # only done items is cleared here, and one that names a person or a decision
@@ -4155,6 +4173,159 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+
+
+#: How long a running child's committed-but-unpushed head is left before `ls-remote` is asked
+#: again (GRPH-2758). A push moves no local ref, so the ask cannot be gated on the head alone;
+#: this bounds the polling to one ask per revision per interval instead of one per watch tick.
+#: CI takes minutes, so a few seconds of detection latency costs nothing beside the run.
+PUSH_PROPOSE_RECHECK_SECONDS = 10.0
+
+#: The default `build.engine_evidence` trigger path. An item whose touchpoints name it is the
+#: migration item that cannot move to review without a full Postgres receipt or `suite_green`
+#: on its head — the item class the push-proposal exists for (GRPH-2758).
+_MIGRATION_TOUCHPOINT = "alembic/versions/"
+
+
+def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | None,
+                     *, base_branch: str = "") -> None:
+    """Open a draft PR the moment a RUNNING child's own push lands (GRPH-2758).
+
+    The loop this breaks: a migration item cannot move to review without `suite_green` at its
+    head or a full local Postgres receipt; CI runs only on a pull request; and the reap opened
+    the PR only when the child EXITED. So a child that pushed and waited watched a CI run that
+    could not start until its wall clock, or reran the ~38-minute full suite locally that CI
+    would run again on the PR. Each rule was right alone; nothing applied them in order to a
+    child still holding its claim.
+
+    Here the child's push is the signal — the branch is on the remote at the child's own head —
+    and the draft is opened while the claim is still held, so CI can attest `suite_green` while
+    the child waits. Undeclared files are measured before that draft opens, so a branch the
+    reap gate would withhold does not start CI. Behind-ness is still classified at reap, and
+    the merge gates still guard the landing. The reap path is untouched: a child that never
+    pushed is proposed there as before, and a branch this already proposed reads "already
+    proposed" at reap rather than opening a sibling.
+
+    Cheap by construction: the remote is not asked until a running child has a commit beyond
+    its base that has not been push-proposed, and then at most once per revision per
+    `PUSH_PROPOSE_RECHECK_SECONDS`. The ledger is asked only for children whose push landed.
+    """
+    pending = [c for c in children
+               if c.running and c.base and c.branch and c.worktree is not None]
+    if not pending:
+        return
+    landed = []
+    for child in pending:
+        try:
+            repo = _repo_of(child)
+            if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
+                continue
+            head = _branch_head(repo, child.branch)
+        except Exception as exc:  # noqa: BLE001 — reported, never fatal to the watch loop
+            _note_once(wave, f"{child.branch}: could not resolve its tree ({exc})")
+            continue
+        if not head or wave.proposed_on_push.get(child.branch) == head:
+            continue
+        asked = wave.push_propose_asked.get(child.branch)
+        if (asked and asked[0] == head
+                and time.monotonic() - asked[1] < PUSH_PROPOSE_RECHECK_SECONDS):
+            continue
+        try:
+            remote = wt_mod.remote_name(repo, child.branch)
+        except Exception:  # noqa: BLE001  # nosec B112 — an unread remote is not a push
+            continue
+        wave.push_propose_asked[child.branch] = (head, time.monotonic())
+        if not remote.known or not remote.exists:
+            continue  # committed but not pushed yet; ask again after the interval
+        if not propose_mod.same_commit(remote.sha, head):
+            continue  # the remote carries a different head; not this child's push to propose
+        landed.append((child, repo, head))
+    if not landed:
+        return
+    in_progress = _ids_with_status(client, "in_progress")
+    if in_progress is None:
+        # A client that cannot read items cannot tell a held claim from a handed-over one.
+        # The reap still proposes; nothing here reads an unread board as an empty one.
+        return
+    for child, repo, head in landed:
+        items = [i for i in (child.held_items or []) if i and i in in_progress]
+        if not items:
+            continue
+        if not propose_mod.opens_prs(wave.capabilities):
+            wave.pr_handoff[child.branch] = propose_mod.NO_GH_HANDOFF
+            continue
+        if _undeclared_before_push_propose(wave, child, repo, client):
+            # The child is still building and may still declare. Opening the draft now
+            # would hand CI a branch the reap gate would have withheld (GRPH-949).
+            continue
+        base = proposal_base(child.branch, base_branch)
+        propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
+        got = wave.proposed.get(child.branch)
+        if got is not None and got.url:
+            first = wave.proposed_on_push.get(child.branch) != head
+            wave.proposed_on_push[child.branch] = head
+            if first:
+                _note_push_ci_wait(wave, client, items, child.branch, head)
+
+
+def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
+                                    client: Graphban | None) -> bool:
+    """Whether a running child's pushed branch changed a file nobody declared (GRPH-2758).
+
+    Measured here, against the declaration as it stands now, because `propose_branch`
+    only refuses undeclared files that a prior measurement recorded. Opening the draft
+    without that measurement would start CI on a branch the reap gate exists to withhold.
+    A live worktree is not merged with the trunk here: the child is still writing it.
+    """
+    tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
+    try:
+        measured = tp_mod.measure(tree)
+    except (ValueError, OSError) as exc:
+        _note_once(wave, f"{child.branch}: touchpoints not measured before push-propose ({exc})")
+        return True  # unread is not a clean declaration
+    wave.touched[child.branch] = tp_mod.including_stream(
+        child.adapter, measured, child.stdout_text())
+    wave.undeclared.pop(child.branch, None)
+    _note_touchpoints(wave, child, client)
+    missing = wave.undeclared.get(child.branch) or []
+    if not missing:
+        return False
+    return _undeclared_mode(client) != "warn"
+
+
+def _note_push_ci_wait(wave: Wave, client: Graphban | None, items: list[str],
+                       branch: str, head: str) -> None:
+    """Tell a migration item's builder that CI is running on its pushed head (GRPH-2758).
+
+    The child that pushed is waiting on `suite_green`; without this it cannot tell a run that
+    is coming from one that will never start, and the observed failure was rerunning the full
+    suite locally to satisfy `build.engine_evidence`. The note says the draft is open, CI is
+    running on this head, and the wait is the receipt — not a local rerun.
+
+    Posted through `update_item` where the client holds it (the drain's planner); a pure
+    supervisor client still records the `pr_opened` receipt via `propose_branch`, and the
+    delegation brief already names CI's `suite_green` as the Postgres proof. Only migration
+    items are told to wait: they are the class `build.engine_evidence` gates, and the advice
+    would be wrong for an `agent_full` item whose proof is its own local runs.
+    """
+    if client is None or "update_item" not in getattr(client, "allowed", ()):
+        return
+    for item_id in items:
+        try:
+            row = client.call("get_item_details", id=item_id)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            continue
+        touchpoints = (row or {}).get("touchpoints") or []
+        if not any(_MIGRATION_TOUCHPOINT in (t or "") for t in touchpoints):
+            continue
+        note = (f"gbfleet: draft PR opened for `{branch}` at {head[:12]} while you hold the "
+                "claim; CI is running on this head. Wait for suite_green here rather than "
+                "running the full suite locally — the claim is kept while CI reports.")
+        try:
+            client.call("update_item", id=item_id,
+                        evidence=[{"kind": "note", "detail": note}])
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            wave.failures.append(f"{branch}: CI-wait note not recorded on {item_id} ({exc})")
 
 
 def _batch_mates(child) -> set[str]:

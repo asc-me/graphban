@@ -2138,7 +2138,9 @@ def _loop(
             wave.capabilities = cap_cache.current(
                 _offer_names([c for c in children if getattr(c, "running", False)]))
         # GRPH-869: planner, not supervisor. `watch_tick` → `_reap_exited` → `_publish`
-        # → `propose_branch` → `update_item`. The supervisor allowlist is two reads;
+        # → `propose_branch` → `update_item`. The same tick also proposes a draft when a
+        # running child pushes its own branch (GRPH-2758), so CI can attest `suite_green`
+        # while the claim is still held. The supervisor allowlist is two reads;
         # `update_item` is on the planner. Passing supervisor here opened the PR and
         # then logged "PR opened but not recorded" on every item.
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,

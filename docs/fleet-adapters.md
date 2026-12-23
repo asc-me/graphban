@@ -55,8 +55,12 @@ needs to finish a signed-off item's merge, and without the flag the client is wh
 `until --on review-ready --merge` (GRPH-2359) the watcher's merger also holds `bounce`, so a
 signed-off item whose head moved goes back to its author instead of staying done.
 
-**`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
-a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge.
+**`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR
+when a running child pushes its own branch while it still holds the claim (GRPH-2758), so
+CI can attest `suite_green` before the child exits, and it opens the same draft for a
+reaped branch the child never pushed (GRPH-804). Under `--merge` it marks the PR ready
+and enables squash auto-merge. A migration item whose draft opened on that push is told
+on the item to wait for `suite_green` rather than rerun the full Postgres suite locally.
 When the box has a connected GitHub App that can reach the drain's repository, every drain
 `gh` call, GitHub API call and git push uses a repository-scoped installation token the host
 asks the box for (`POST /api/fleet/github-token`, GRPH-2632); the token is refreshed before
