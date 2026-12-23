@@ -355,6 +355,18 @@ async function requestText(path: string, retry = true): Promise<string> {
   return res.text();
 }
 
+/** One row of POST /documents/citations/resolve. `unresolved` is a finished check. */
+export interface DiagramCitation {
+  token: string;
+  status: "resolved" | "unresolved";
+  reason: string;
+}
+
+/** The whole document's citations, in the order sent. Empty means the document had none. */
+export interface DiagramCitationBatch {
+  citations: DiagramCitation[];
+}
+
 /** GRPH-1529: what `POST /items/{id}/answer` says about who answered and whether a drain is live. */
 export interface AnswerWaitResult {
   answered_by?: string;
@@ -1287,6 +1299,14 @@ export const api = {
       body: JSON.stringify({ expires_in_days: expiresInDays }),
     }),
   revokeApiKey: (id: string) => request<void>(`/api-keys/${id}`, { method: "DELETE" }),
+
+  /** One check for every diagram citation in a document (GRPH-2705). A non-2xx is
+   *  "could not check", which the caller must not read as resolved or unresolved. */
+  resolveDiagramCitations: (projectId: string, citations: string[]) =>
+    request<DiagramCitationBatch>("/documents/citations/resolve", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, citations }),
+    }),
 
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
