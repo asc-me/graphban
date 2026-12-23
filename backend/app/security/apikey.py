@@ -56,7 +56,8 @@ SESSION_ORIGINS = ("gban_setup", "gban_swamp_setup", "fleet")
 #: The one setup origin that must not leave two live keys for the same session+project.
 SETUP_ORIGINS = ("gban_setup", "gban_swamp_setup")
 OWNER_KINDS = ("session", "person", "org")
-REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person")
+REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person",
+               "wave_ending", "bench_ending", "expiry")
 
 #: Idle windows (GRPH-P137 "Idle expiry and renewal"). A session-owned agent key lapses
 #: after `settings.agent_key_idle_hours` (12 or 24) without use; a person's or the org's

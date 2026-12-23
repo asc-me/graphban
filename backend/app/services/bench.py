@@ -392,7 +392,8 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         from app.security.apikey import mark_revoked
 
         for k in scratch_keys:
-            mark_revoked(k, "person")
+            # The run posted its baseline; no person pressed Revoke (GRPH-2780).
+            mark_revoked(k, "bench_ending")
         # A run posts once. Completeness is the baseline row later posts join, not
         # this post's outcome count (GRPH-2656).
         _archive_scratch(db, run)
