@@ -2168,6 +2168,26 @@ def _session_holder(details: dict, live: list | None) -> object | None:
     return None
 
 
+def _candidate_in_merge_set(merger: Merger, details: dict) -> bool:
+    """Whether this candidate may name a dependency as a merge (GRPH-2729).
+
+    `scopes is None` is a `--prd` or `--line` wave: a hold outside that one scope
+    is still the merge that clears it. A drain replaces `scopes` every cycle from
+    the merge choice, including the empty set when no PRD opted into
+    `watcher_merge`. A candidate outside that set opens a PR and does not merge,
+    so its dependency is not handed to the merger.
+    """
+    scopes = merger.scopes
+    if scopes is None:
+        return True
+    prds, lines = scopes
+    line = str(details.get("line_id") or "")
+    if line and line in lines:
+        return True
+    prd = str(details.get("prd_id") or "")
+    return bool(prd) and prd in prds
+
+
 def _delegate_next(
     planner: Graphban,
     agent_id: str,
@@ -2426,7 +2446,11 @@ def _delegate_next(
                 delegated.add(candidate)
                 if held is not None:
                     held[candidate] = [str(d.get("id") or "") for d in absent]
-                if merger is not None:
+                # GRPH-2729. A candidate whose own PRD is outside the drain's merge set
+                # does not hand its dependency to the merger. The merger is enabled on
+                # every shared drain (`--merge --follow-watcher-merge`); naming the hold
+                # anyway landed a PRD that never opted in.
+                if merger is not None and _candidate_in_merge_set(merger, details):
                     merger.note_hold(absent)
                 continue
             for row in unknown:

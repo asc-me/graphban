@@ -37,6 +37,7 @@ from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
 from . import github_rate
+from . import github_token
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -435,6 +436,8 @@ def run(
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     merge: bool = False,
+    merge_prds: "frozenset[str] | None" = None,
+    follow_watcher_merge: bool = False,
     base_branch: str | None = None,
     entitlements: dict[str, list[str]] | None = None,
     records: "list[ent_mod.Entitlement] | None" = None,
@@ -454,6 +457,11 @@ def run(
 
     `merge` (GRPH-846, default OFF) makes the loop finish the merge of each item it sees
     reach `done` — see `supervisor.Merger` for the preconditions, every one of them checked.
+    `merge_prds` (GRPH-2729) narrows a `--drain` run's merger to those PRD keys, frozen for
+    the process: a one-shot `--prd-merge`. None merges every PRD scope the record holds.
+    `follow_watcher_merge` ignores that list and re-reads each PRD scope's `watcher_merge`
+    every cycle, which is what a standing watcher passes — the child lives as long as the
+    record has work, and an owner can turn the opt-in on or off while it runs.
 
     `request` is what every delegation this loop writes will REQUEST (PRD-35 D5). None means
     follow the brief's suggestion — a stated policy of this program, not a server default.
@@ -697,6 +705,18 @@ def run(
             identity = _identify(planner, repo, adapter, wave, prd, line,
                                  drain_record=view.ref if view is not None else None)
             wave.planner_agent_id = str(identity.get("agent_id") or identity.get("id") or "")
+            # GRPH-2632. Bind the App token before the first GitHub or push call:
+            # push_preflight, propose._gh and worktree.git_env all consult it. The start
+            # line names which identity this run uses and why — an unasked fallback
+            # must not read as a box that said no.
+            github_token.bind(
+                planner,
+                agent_id=wave.planner_agent_id,
+                drain=str(drain or (view.ref if view is not None else "") or ""),
+                scope=str(prd or (line if line is not None else "") or ""),
+                host=str(registration_capabilities(None).get("host") or ""),
+            )
+            observe.emit("github_identity", detail=github_token.start_line())
             _refresh_entitlement_registry(planner, wave)
             _preflight_observations(supervisor)
             # GRPH-1648. The seats file's seats were minted by somebody else's planner; a
@@ -827,6 +847,8 @@ def run(
                 matrix=matrix,
                 adapter=adapter,
                 merge=merge,
+                merge_prds=merge_prds,
+                follow_watcher_merge=follow_watcher_merge,
                 wave_base=chosen_base,
                 acknowledge_reach=acknowledge_reach,
                 verified_merges=verified_merges_path(repo, state),
@@ -1398,6 +1420,8 @@ def _loop(
     matrix: "matrix_mod.Matrix | None" = None,
     adapter: str = "",
     merge: bool = False,
+    merge_prds: "frozenset[str] | None" = None,
+    follow_watcher_merge: bool = False,
     wave_base: "WaveBase | None" = None,
     acknowledge_reach: set[str] | None = None,
     verified_merges: Path | None = None,
@@ -1690,6 +1714,30 @@ def _loop(
     #: the seat count, its re-read before a mint and the delegation share one sweep.
     cycle_owner: sched.CycleOwners | None = None
 
+    def _set_merger_scopes() -> None:
+        """Land the PRDs this cycle's merge choice names (GRPH-2729).
+
+        `--prd-merge` is frozen at spawn. `--follow-watcher-merge` asks each PRD scope's
+        `watcher_merge` again: a PRD added with the opt-in while this process runs is
+        landed on the next cycle, and one whose owner turns it off is not. A PRD the
+        read did not answer for is left out and named — unread is not an opt-in and
+        not a withdrawal.
+        """
+        if drain is None:
+            return
+        if follow_watcher_merge:
+            chosen, unread = drain.watcher_merge_choice(planner)
+            merger.scopes = drain.merge_scopes(chosen)
+            if unread:
+                observe.emit(
+                    "drain",
+                    detail=("merge choice unread for "
+                            + ", ".join(unread)
+                            + "; not landing them this cycle"),
+                )
+            return
+        merger.scopes = drain.merge_scopes(merge_prds)
+
     def _scope_pass(*, force: bool = False) -> list[str]:
         """GRPH-2399. Each PRD scope asked whether it is finished; the finished ones leave."""
         nonlocal cycle_owner
@@ -1703,7 +1751,7 @@ def _loop(
                                 merging=merging, on_notice=on_notice, force=force,
                                 agent_id=agent_id)
         if left:
-            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            _set_merger_scopes()
             # The cycle's owner map (GRPH-2410) was made for the scopes the record had when
             # this cycle read it. One that just left is seated no more, in this cycle too: a
             # map still naming its items would hand one to `_delegate_next` as a member of
@@ -1712,7 +1760,7 @@ def _loop(
         return left
 
     if drain is not None:
-        merger.scopes = (drain.keys("prd"), drain.keys("line"))
+        _set_merger_scopes()
     # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
     # its record: it leases each cluster from the server before it seats it, and declares its
     # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
@@ -2064,7 +2112,7 @@ def _loop(
                 return gone
             if changed:
                 observe.emit("drain", detail=drain.sentence())
-            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            _set_merger_scopes()
             # GRPH-2410. Never carried from the last cycle: a moved item or an added scope
             # is read afresh here, once.
             cycle_owner = sched.CycleOwners(drain.scopes)

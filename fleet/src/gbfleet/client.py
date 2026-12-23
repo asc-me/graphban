@@ -93,8 +93,15 @@ CLUSTER_LEASE_PATH = "/api/fleet/cluster-lease"
 DRAIN_HOST_PATH = "/api/fleet/drain-host"
 #: One finished cycle: the versions it ran and whether it stalled (GRPH-2627).
 DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
+#: A drain host's ask for a GitHub installation token (GRPH-2632): the supervisor's
+#: coordination with the box on the drain credential, like DRAIN_HOST_PATH — not an
+#: agent's act, so a REST route and not a tool.
+GITHUB_TOKEN_PATH = "/api/fleet/github-token"  # nosec B105 — a REST path, not a credential
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
+#: The deployment and org ceilings, one read per watcher cycle (GRPH-2746). Not a drain
+#: read: a `--prd` / `--line` / `--drain` run still takes its limits from the drain record.
+SPEND_LIMITS_PATH = "/api/fleet/spend-limits"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -106,7 +113,7 @@ BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
      UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
-     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, SUITE_ADOPT_PATH,
+     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, GITHUB_TOKEN_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -366,6 +373,32 @@ class Graphban:
         if not isinstance(rows, list):
             raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
         return rows
+
+    def get_spend_limits(self, *, timeout: float = 20.0) -> dict:
+        """The deployment and org ceilings for this project, one GET (GRPH-2746).
+
+        `{deployment, org, org_basis, project_id}`. Null is "looked, and none is stated",
+        never "not read". A reply that omits `deployment` or `org` is a refusal: a missing
+        field would otherwise read as no ceiling. Raises ObservationRefused on any failure.
+        """
+        url = self.base_url.rstrip("/") + SPEND_LIMITS_PATH
+        params = {"project_id": self.project_id} if self.project_id else None
+        try:
+            reply = self._client().get(url, params=params, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{SPEND_LIMITS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{SPEND_LIMITS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{SPEND_LIMITS_PATH}: reply was not JSON")
+        if not isinstance(parsed, dict) or "deployment" not in parsed or "org" not in parsed:
+            raise ObservationRefused(
+                f"{SPEND_LIMITS_PATH}: reply did not say deployment and org")
+        return parsed
 
     def get_cap_notice(self, watcher: str, *, timeout: float = 10.0) -> dict:
         """ONE watcher's latest cap notice on the server (GRPH-2289): `{condition, posted_at,
@@ -703,6 +736,28 @@ class Graphban:
         got = self._post(DRAIN_CYCLE_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_CYCLE_PATH}: empty reply")
+        return got
+
+    def post_github_token(self, *, agent_id: str, drain: str = "", scope: str = "",
+                          host: str, host_id: str | None = None,
+                          timeout: float = 15.0) -> dict:
+        """A drain host's ask for a GitHub installation token (GRPH-2632, P134).
+
+        The box mints one scoped to the drain's repository, valid at most an hour, on the
+        drain credential this client already holds — the supervisor's coordination with
+        the box, like `post_drain_host`, not an agent's act. `drain` names the record, or
+        `scope` the PRD or line when this host cannot name it. Raises ObservationRefused
+        when the ask did not land: a 422 is the box's refusal (no App, a repository the
+        App does not reach) and its `body` carries the reason; the caller falls back to
+        the person's gh login and says why. The reply's `token` is a credential: it goes
+        to the calls that need it and nowhere else — never logged, never posted back.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "scope": scope or None,
+                   "host": host, "host_id": host_id,
+                   "project_id": self.project_id or None}
+        got = self._post(GITHUB_TOKEN_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{GITHUB_TOKEN_PATH}: empty reply")
         return got
 
     def post_watcher_report(self, *, watcher: str, event: str, every: int,

@@ -441,10 +441,9 @@ def ci_run_in_progress(repo: Path, row: dict, logged: set | None = None) -> str:
     if pr_head and pr_head not in wanted:
         wanted.append(pr_head)
     try:
-        done = subprocess.run(
-            ["gh", "run", "list", "--branch", branch, "--limit", "50",
-             "--json", "databaseId,status,name,headSha"],
-            cwd=str(repo), capture_output=True, text=True, timeout=60)
+        from . import propose
+        done = propose._gh(repo, "run", "list", "--branch", branch, "--limit", "50",
+                           "--json", "databaseId,status,name,headSha")
         if done.returncode != 0:
             return ""
         runs = json.loads(done.stdout or "[]")

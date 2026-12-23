@@ -521,8 +521,27 @@ _P2_LATER = ["Citations", "Rendering and failure states", "Editing as text",
              "Visual editor", "Chat editing", "Approved specs"]
 
 
+#: GRPH-2731. Approved specs names the three editors by role ("the text editor, the
+#: visual editor and an approved chat proposal", in its clause) and must depend on each,
+#: not only on Diagram blocks. Visual editor and Chat editing name "the text editor" /
+#: "the text diff" and depend on Editing as text.
+_P2_EXPECTED = {
+    "Citations": ["Diagram blocks"],
+    # GRPH-2751. Rendering shares `web/src/lib/markdown.tsx` with Citations and
+    # neither already depended on the other, so the later section waits.
+    "Rendering and failure states": ["Diagram blocks", "Citations"],
+    "Editing as text": ["Diagram blocks", "Citations", "Rendering and failure states"],
+    "Visual editor": ["Editing as text", "Diagram blocks"],
+    "Chat editing": ["Editing as text", "Diagram blocks", "Visual editor"],
+    "Approved specs": ["Editing as text", "Visual editor", "Chat editing", "Diagram blocks"],
+}
+
+
 def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypatch):
-    """Replay GRPH-P2: each section acting on a diagram block depends on Diagram blocks."""
+    """Replay GRPH-P2: each section acting on a diagram block depends on Diagram blocks,
+    and Approved specs also depends on the three editor sections it builds on.
+    Sections that share a file and were otherwise unordered also wait on the earlier
+    one (GRPH-2751)."""
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "Diagrams in specs", "body": _P2_BODY},
                       headers=auth).json()
@@ -532,8 +551,14 @@ def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypa
     assert by["Diagram blocks"]["depends_on"] == []
     for section in _P2_LATER:
         deps = by[section]["depends_on"]
-        assert [d["section"] for d in deps] == ["Diagram blocks"], (section, deps)
-        assert "introduces" in deps[0]["why"], deps[0]
+        assert [d["section"] for d in deps] == _P2_EXPECTED[section], (section, deps)
+        blocks = next(d for d in deps if d["section"] == "Diagram blocks")
+        assert "introduces" in blocks["why"], blocks
+    approved = {d["section"]: d for d in by["Approved specs"]["depends_on"]}
+    assert {"Editing as text", "Visual editor", "Chat editing"} <= set(approved)
+    assert "subject" in approved["Editing as text"]["why"]
+    assert "heading" in approved["Visual editor"]["why"]
+    assert "subject" in approved["Chat editing"]["why"]
     assert dry["link_cycles"] == []
 
 
@@ -673,4 +698,77 @@ def test_everyday_prose_does_not_introduce_a_head_noun_dependency():
     assert {(e["section"], e["depends_on"]) for e in carried} == {
         ("Citations", "Diagram blocks")}
     assert carried[0]["matched"].lower() == "diagram"
+
+
+# ── GRPH-2731: a section named by role, not by its heading's title word ─────────────────
+#
+# P2's Approved specs builds on the three editors, but its body says "Every editor,
+# visual and chat included" and only its clause writes "the text editor, the visual
+# editor and an approved chat proposal". Decompose linked only Diagram blocks (the
+# introduced "diagram"), so the drain delegated Approved specs before any editor
+# existed and its builder released it blocked. Sabotage: drop the subject route from
+# `_reference`, or pass bodies without the clauses at the decompose caller — the P2
+# replay goes red.
+
+
+def test_heading_subject_is_the_noun_a_gerund_heading_is_built_from():
+    assert prd_svc._heading_subject("Chat editing") == "chat"
+    assert prd_svc._heading_subject("Editing as text") == "text"
+    assert prd_svc._heading_subject("Rendering and failure states") == "failure states"
+    assert prd_svc._heading_subject("7. Draining the line") == "line"
+    # A plain noun heading's subject is the heading itself, which _heading_matcher
+    # already matches; no bare noun leaks from it.
+    assert prd_svc._heading_subject("Visual editor") is None
+    assert prd_svc._heading_subject("Approved specs") is None
+    assert prd_svc._heading_subject("Diagram blocks") is None
+    assert prd_svc._heading_subject("Citations") is None
+    assert prd_svc._heading_subject("Something else") is None
+    assert prd_svc._heading_subject("The thing") is None
+
+
+def test_a_body_naming_a_gerund_headings_subject_depends_on_it():
+    order = ["Chat editing", "Approved specs"]
+    bodies = {"Chat editing": "The assistant proposes a diagram change.",
+              "Approved specs": "Every editor, visual and chat included, refuses to "
+                                "change a frozen diagram."}
+    edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
+    assert [(e["section"], e["depends_on"]) for e in edges] == [
+        ("Approved specs", "Chat editing")]
+    assert edges[0]["matched"].lower() == "chat"
+    assert "subject" in edges[0]["why"]
+
+
+def test_a_plain_noun_heading_does_not_leak_its_bare_noun():
+    order = ["Approved specs", "Rebaseline"]
+    bodies = {"Approved specs": "A frozen baseline.",
+              "Rebaseline": "The specs change after a rebaseline."}
+    edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
+    assert edges == []
+
+
+def test_the_subject_route_only_links_a_later_section_to_an_earlier_one():
+    # Diagram blocks' own "text scene" is not a dependency on the later Editing as
+    # text; without the document-order gate the edge appears and cycles with the
+    # introduced "diagram" edge pointing the other way.
+    order = ["Diagram blocks", "Editing as text"]
+    bodies = {"Diagram blocks": "A sketch holds a text scene.",
+              "Editing as text": "The editor redraws as the text changes."}
+    edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
+    assert edges == []
+
+
+def test_a_heading_inside_a_longer_heading_names_the_longer_section():
+    # "Issue Auth tokens to each caller" names Auth tokens, not the shorter siblings
+    # "Auth" / "Tokens" whose headings sit inside it. Without longest-match-wins those
+    # false edges appear and GRPH-2433 carries the clause-less siblings as framing.
+    order = ["Auth", "Auth tokens", "Tokens"]
+    bodies = {"Auth": "Who may enter.",
+              "Auth tokens": "Issue Auth tokens to each caller.",
+              "Tokens": "A credential's lifetime."}
+    edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
+    assert edges == []
+    # A standalone mention of the shorter heading still links.
+    bodies["Auth tokens"] = "Issue Auth tokens to each caller, after Auth approves."
+    edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Auth tokens", "Auth")]
 

@@ -3214,14 +3214,58 @@ class AttestedAnUnknownCommit(Exception):
     """The reviewer attested a commit that is not a known head of the item (GRPH-1282)."""
 
 
+def _carries_pr_url(item: Item, evidence) -> bool:
+    """Whether the item has a pull/merge request URL, on the row or in evidence."""
+    if items_svc.recorded_pr_url(item):
+        return True
+    return any(isinstance(e, dict) and items_svc.is_pr_url(str(e.get("url") or ""))
+               for e in evidence or [])
+
+
+def hand_pushed_heads(item: Item, evidence) -> list[str]:
+    """Commits a hand-opened PR's passing ``suite_green`` covers on this item's branch.
+
+    GRPH-2739. A person, or a user's own agent, merges the trunk into the item's
+    branch and opens the PR. No ``gbfleet: head is`` note names the new head, and
+    the URL receipt carries no commit. CI still greened that head: the run's
+    ``commit`` is often a merge ref, and the branch head the reviewer checked out
+    is a commit in the run's ``range``. ``_suite_green_releases`` already reads
+    both; ``known_heads`` used to read only ``commit``, so sign-off at the branch
+    head was refused.
+
+    The head counts only when all three hold: the item carries a PR URL, the
+    attestation's ``branch`` is the item's branch, and ``suite_green`` passed.
+    A green run on some other branch does not name a head of this one, and a PR
+    with no passing ``suite_green`` does not either. ``known_heads`` already
+    keeps an attestation's own ``commit``; the range is what this function adds.
+    """
+    branch = (getattr(item, "branch", None) or "").strip()
+    if not branch or not _carries_pr_url(item, evidence):
+        return []
+    out: list[str] = []
+    for e in items_svc.attestation_receipts(evidence):
+        if str(e.get("branch") or "").strip() != branch:
+            continue
+        if _suite_green_flag(e) is not True:
+            continue
+        covered = [str(e.get("commit") or "")] + [str(c) for c in (e.get("range") or [])]
+        for sha in covered:
+            c = sha.strip().lower()
+            if items_svc._SHA.fullmatch(c) and c not in out:
+                out.append(c)
+    return out
+
+
 def known_heads(item: Item, extra=None) -> list[str]:
     """Every commit the ledger already knows this item's work by, newest-known first.
 
     The adapter-observed head (`head_commit`), any commit an attestation other than a
     sign-off names (CI, `fleet.worktree`'s is a base and is excluded by `cut_from_commits`
     being checked first), a PR receipt's commit, the builder's `gbfleet: committed`
-    notes, and the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
-    reaped build, GRPH-2429). `extra` is evidence arriving with the call (a CI receipt posted with the
+    notes, the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
+    reaped build, GRPH-2429), and a hand-opened PR's branch head that a passing
+    `suite_green` on this item's branch covers in its commit or range (GRPH-2739).
+    `extra` is evidence arriving with the call (a CI receipt posted with the
     sign-off). Empty means nobody reported one, and the head check cannot run.
     """
     out: list[str] = []
@@ -3248,6 +3292,11 @@ def known_heads(item: Item, extra=None) -> list[str]:
     # `committed` note for that commit; the reap's build outcome and the supervisor's own
     # trunk merge are the records that name it.
     for sha in items_svc.recorded_heads(evidence):
+        add(sha)
+    # GRPH-2739: the branch head a hand-opened PR's green CI covered. Dropping this
+    # call leaves `hand_pushed_heads` correct and unused — sign-off at that head is
+    # refused again, which is the sabotage the test names.
+    for sha in hand_pushed_heads(item, evidence):
         add(sha)
     return out
 
@@ -7273,6 +7322,11 @@ def revoke_expired_keys(db: Session, *, project_id: str) -> int:
     for r in rows:
         r.revoked = True
     db.commit()
+    # GRPH-2632: a dead credential must not leave live GitHub tokens behind (owner decision 7).
+    from app.services import drains as drains_svc
+
+    for r in rows:
+        drains_svc.revoke_github_tokens_for_key(db, r.id)
     return len(rows)
 
 
@@ -7391,9 +7445,16 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
     for s in seats:
         s.revoked = True
     db.commit()
+    # GRPH-2632: revoke every GitHub token minted on the wave's credentials, so a lost host's
+    # token dies with the credential rather than living out its hour (owner decision 7).
+    from app.services import drains as drains_svc
+
+    github_tokens_revoked = sum(
+        drains_svc.revoke_github_tokens_for_key(db, k.id)["revoked"] for k in keys)
     _record_claim_release_events(db, cleared, "end_wave")
     return {"keys_revoked": len(keys), "seats_revoked": len(seats), "agents": len(agents),
-            "leases_released": len(released), "reservations_released": reservations}
+            "leases_released": len(released), "reservations_released": reservations,
+            "github_tokens_revoked": github_tokens_revoked}
 
 
 def retire_wave(db: Session, *, minter_id: str, project_id: str | None,

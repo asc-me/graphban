@@ -191,10 +191,11 @@ class Settings(BaseSettings):
     # Stripe live on the control plane, not on this product (GBC-35).
     hosted_mode: bool = False
 
-    # GRPH-2400 (P122 "Spend"): this deployment's ceiling on what any one drain spends, in
-    # tokens over a rolling 24 hours (the unit of `gbfleet --cap` and the entitlement
-    # `token_budget`). Unset is "the deployment states none", never zero: the org's, the
-    # drain's and the scope's limits still apply, and the lowest of them binds.
+    # GRPH-2400 (P122 "Spend"): this deployment's ceiling, in tokens over a rolling 24 hours
+    # (the unit of `gbfleet --cap` and the entitlement `token_budget`). It binds every drain
+    # and every standing watcher (GRPH-2746): an org on a hosted deployment sees it as its
+    # ceiling, and the lowest stated limit wins. Unset is "the deployment states none",
+    # never zero — with no limit stated at any level a drain or a watcher has no ceiling.
     fleet_spend_cap: int | None = None
 
     # Operator console (AL-94). Comma-separated emails that may use /api/admin/* on

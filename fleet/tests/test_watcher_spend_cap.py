@@ -23,6 +23,24 @@ class View:
                 {"id": "GRPH-P2", "status": "approved", "watcher_opt_in": True, "task_count": 2}]
 
 
+class Record:
+    """The watcher's one drain record (GRPH-2729), in memory."""
+
+    name = "watch-prd-approved"
+
+    def __init__(self):
+        self.scopes: list[str] = []
+
+    def prds(self):
+        return list(self.scopes)
+
+    def add(self, prd):
+        self.scopes.append(prd)
+
+    def remove(self, prd):
+        self.scopes.remove(prd)
+
+
 class Server:
     """The server's side of the cap notice (GRPH-2289): the drain notices it holds and the
     starts (seats) it has seen. The watcher keeps nothing; every gate built on the same Server
@@ -65,10 +83,12 @@ def _unreported(i="x", item="GRPH-9", hours_ago=1):
 def test_cap_reached_starts_nothing_and_posts_one_notice(tmp_path):
     rows, notes, started, server = [_row("a", 1), _row("b", 2)], [], [], Server()
     gate = _gate(rows, tmp_path, notes, server=server)
-    for _ in range(3):
+    record = Record()
+    for i in range(3):
         got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
-                            gate=gate)
-        assert got == []
+                            record=record, gate=gate)
+        # The record is kept in step even under the cap; only the START is held.
+        assert got == (["GRPH-P1", "GRPH-P2"] if i == 0 else [])
     assert started == []
     assert len(notes) == 1 and "300" in notes[0] and "Room opens at" in notes[0]
     # One drain notice on the server, posted as the `cap` condition — not a Response Needed.
@@ -109,10 +129,11 @@ def test_older_spend_leaving_the_window_lets_the_next_cycle_start(tmp_path):
     rows[1] = _row("b", 24.5)  # now outside the window
     gate = _gate(rows, tmp_path, notes)
     assert gate() == ""
-    got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
-                        gate=gate)
-    assert got == ["GRPH-P1", "GRPH-P2"] or got == ["GRPH-P1"]
-    assert started[0] == "GRPH-P1"
+    got = watcher.cycle(View(), directory=tmp_path,
+                        start=lambda rec, merge_prds=(): started.append(rec),
+                        log=lambda m: None, record=Record(), gate=gate)
+    assert got == ["GRPH-P1", "GRPH-P2"]
+    assert started == ["watch-prd-approved"]  # one shared drain for both PRDs
 
 
 def test_unreported_child_blocks_until_cleared_under_strict_spend(tmp_path):
@@ -152,8 +173,9 @@ def test_unreported_child_warns_once_and_work_starts_by_default(tmp_path):
     rows = [_row("a", 1), _unreported()]  # 150 measured, under the 300 cap
     notes, logs, started, server = [], [], [], Server()
     gate = _gate(rows, tmp_path, notes, server=server, logs=logs)
-    got = watcher.cycle(View(), directory=tmp_path, start=started.append, log=lambda m: None,
-                        gate=gate)
+    got = watcher.cycle(View(), directory=tmp_path,
+                        start=lambda rec, merge_prds=(): started.append(rec),
+                        log=lambda m: None, record=Record(), gate=gate)
     assert got and started, "an unreported attempt stopped new work by default"
     assert gate() == ""
     named = [t for t in notes if "attempt x" in t]
@@ -354,8 +376,9 @@ def test_a_running_child_owes_nothing_yet(tmp_path, monkeypatch):
 def test_children_carry_this_watchers_wave_tag():
     """The server counts only seats whose wave starts with the watcher's tag, so a person's own
     drain on the same key (wave `wave`) and another event's watcher are not in this window."""
-    assert watcher.child_argv(["--on", "prd-approved", "--wave", "wave"], "P")[-2:] == [
-        "--wave", "watch-prd-approved-P"]
+    assert watcher.child_argv(["--on", "prd-approved", "--wave", "wave"],
+                              "watch-prd-approved")[-2:] == [
+        "--wave", "watch-prd-approved-shared"]
     calls = []
 
     class C:
@@ -382,6 +405,174 @@ def test_clear_spend_command_unblocks_the_named_watcher(tmp_path, monkeypatch, c
     assert gate() == ""
     assert cli.main(["service", "clear-spend", "--name", "drain", "x"]) == 2
     assert "not an installed standing watcher" in capsys.readouterr().err
+
+
+def test_three_unreported_attempts_are_named_and_one_clear_starts_the_next_cycle(
+        tmp_path, monkeypatch):
+    """GRPH-2737. The notice before the clear names all three, and one `clear-spend` call —
+    the command, not the function it calls — lets the next cycle start work.
+
+    Sabotage: have `_clear_spend` pass only the first id through. This test goes red while
+    `clear_unreported` itself still accepts several ids."""
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", lambda name, kind: (
+        ["--on", "prd-approved", "--cap", "300"] if name == "watch" else None))
+    rows = [_unreported("a", "GRPH-1"), _unreported("b", "GRPH-2"), _unreported("c", "GRPH-3")]
+    notes, started, server = [], [], Server()
+    directory = tmp_path / "prd-approved"
+    gate = _gate(rows, directory, notes, server=server, strict=True)
+    record = Record()
+
+    def start(rec):
+        started.append(rec)
+
+    watcher.cycle(View(), directory=directory, start=start, log=lambda m: None,
+                  record=record, gate=gate)
+    assert started == [], "the hold let a cycle start with three unreported attempts"
+    assert len(notes) == 1 and "3 children" in notes[0]
+    for attempt in ("a", "b", "c"):
+        assert f"attempt {attempt}" in notes[0]
+    assert [c for c, _t, _a in server.posted] == ["unreported:a,b,c"]
+    assert cli.main(["service", "clear-spend", "--name", "watch", "a", "b", "c"]) == 0
+    started.clear()
+    watcher.cycle(View(), directory=directory, start=start, log=lambda m: None,
+                  record=record, gate=gate)
+    assert started == ["watch-prd-approved"]
+
+
+def _watch_unit(name, kind):
+    if name != "watch":
+        return None
+    return ["--on", "prd-approved", "--server", "http://ledger", "--project", "agentledger",
+            "--cap", "300"]
+
+
+def _freeze_list_clock(monkeypatch, cli):
+    """`clear-spend --list` reads the real clock. The rows in this file are stamped at NOW."""
+
+    class Clock:
+        @staticmethod
+        def now(tz=None):
+            return NOW
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+
+
+def test_clear_spend_list_prints_the_window_and_clears_nothing(tmp_path, monkeypatch, capsys):
+    """`--list` is a read. Sabotage: have it call `clear_unreported` — the cleared set grows
+    and this test goes red."""
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+    monkeypatch.setattr(service, "credential_path", lambda name, kind: tmp_path / "watch.env")
+    monkeypatch.setattr("gbfleet.teardown.read_key", lambda path: "k")
+    rows = [_unreported("newer", "GRPH-2", hours_ago=1), _row("ok", 1),
+            _unreported("older", "GRPH-1", hours_ago=4),
+            _unreported("gone", "GRPH-9", hours_ago=1)]
+    spend.clear_unreported(tmp_path / "prd-approved", "gone")
+    seen = {}
+
+    class Fake:
+        def __init__(self, **kwargs):
+            seen["key"] = kwargs.get("api_key")
+            seen["server"] = kwargs.get("base_url")
+            seen["project"] = kwargs.get("project_id")
+
+        def get_watcher_attempts(self, since, prefix):
+            seen["since"] = since
+            seen["prefix"] = prefix
+            return rows
+
+        def close(self):
+            seen["closed"] = True
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    _freeze_list_clock(monkeypatch, cli)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list"]) == 0
+    out = capsys.readouterr().out
+    assert "2 unreported attempts in the last 24 hours:" in out
+    assert out.index("older") < out.index("newer")
+    assert "GRPH-1" in out and "GRPH-2" in out
+    assert "gone" not in out and "ok" not in out
+    assert "clear them with: gbfleet service clear-spend --name watch older newer" in out
+    assert spend.cleared(tmp_path / "prd-approved") == {"gone"}
+    assert seen["prefix"] == watcher.wave_tag("prd-approved")
+    assert seen["server"] == "http://ledger" and seen["project"] == "agentledger"
+    assert seen["key"] == "k" and seen["closed"] is True
+
+
+def test_clear_spend_list_says_zero_when_the_window_was_read(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+    monkeypatch.setattr(service, "credential_path", lambda name, kind: tmp_path / "watch.env")
+    monkeypatch.setattr("gbfleet.teardown.read_key", lambda path: "k")
+
+    class Fake:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_watcher_attempts(self, since, prefix):
+            return [_row("ok", 1)]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    _freeze_list_clock(monkeypatch, cli)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list"]) == 0
+    assert capsys.readouterr().out.strip() == "0 unreported attempts in the last 24 hours"
+
+
+def test_clear_spend_list_refuses_a_window_it_could_not_read(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+    from gbfleet.client import ObservationRefused
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+    monkeypatch.setattr(service, "credential_path", lambda name, kind: tmp_path / "watch.env")
+    monkeypatch.setattr("gbfleet.teardown.read_key", lambda path: "k")
+
+    class Fake:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_watcher_attempts(self, since, prefix):
+            raise ObservationRefused("down")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list"]) == 1
+    err = capsys.readouterr().err
+    assert "could not be read" in err and "nothing was cleared" in err
+    assert "0 unreported" not in err
+    assert spend.cleared(tmp_path / "prd-approved") == set()
+
+
+def test_clear_spend_list_with_ids_clears_nothing(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", _watch_unit)
+
+    def refuse(**kwargs):
+        raise AssertionError("a refused --list must not open a client")
+
+    monkeypatch.setattr(cli, "Graphban", refuse)
+    assert cli.main(["service", "clear-spend", "--name", "watch", "--list", "a"]) == 2
+    assert "clears nothing" in capsys.readouterr().err
+    assert spend.cleared(tmp_path / "prd-approved") == set()
 
 
 def test_child_argv_drops_the_cap():
@@ -521,3 +712,497 @@ def test_due_reads_only_the_servers_latest_notice():
     assert not spend.due({"condition": "cap:5", "started_since": False}, "cap:5")
     assert spend.due({"condition": "cap:5", "started_since": True}, "cap:5")
     assert spend.due({"condition": "unreported:x", "started_since": False}, "cap:5")
+
+
+# ---- GRPH-2746: the deployment's fleet_spend_cap binds a watcher that named no --cap -----------
+
+NONE = {"deployment": None, "org": None, "org_basis": "the project has no org"}
+
+
+def test_the_lowest_stated_limit_binds_and_a_bool_is_not_a_ceiling():
+    assert spend.binding(800, 500, 1000) == (500, "org")
+    assert spend.binding(400, 500, None) == (400, "deployment")
+    assert spend.binding(None, None, 200) == (200, "--cap")
+    assert spend.binding(None, None, None) == (None, "")
+    assert spend.binding(True, None, None) == (None, "")
+    assert spend.binding(0, 500, None) == (0, "deployment")  # 0 stops; it is not "unset"
+    assert spend.binding(None, None, 0) == (None, "")  # --cap below 1 is unstated
+    assert spend.binding(100, 100, 100) == (100, "--cap")
+
+
+def test_a_run_without_a_cap_is_allowed_and_install_still_requires_one():
+    """Install keeps the required-cap sentence for an adapter that reports (GRPH-2750).
+    A run does not. An unknown name with no cap is still refused. A known adapter that
+    reports nothing is GRPH-2747, below."""
+    assert service.watcher_refusal(["review-ready"], None, "gbagent", cap_required=False) == ""
+    assert "--cap" in service.watcher_refusal(["review-ready"], None, "gbagent")
+    assert "no token usage" in service.watcher_refusal(
+        ["review-ready"], None, "no-such-adapter", cap_required=False)
+
+
+def test_a_silent_adapter_with_no_cap_installs_and_runs_and_a_cap_is_refused(git_repo):
+    """GRPH-2747. No limit stated: cursor-agent installs and a run is not refused.
+    `--cap` on that adapter is still refused. Sabotage: refuse every non-reporting
+    adapter again inside `watcher_refusal` and both the install and the run fail."""
+    assert service.watcher_refusal(
+        ["review-ready"], None, "cursor-agent", cap_required=False) == ""
+    assert service.watcher_refusal(["review-ready"], None, "cursor-agent") == ""
+    assert "no token usage" in service.watcher_refusal(["review-ready"], 500, "cursor-agent")
+    assert "no token usage" in service.watcher_refusal(
+        ["stuck"], 500, "cursor-agent", cap_required=False)
+    plan = service.make_plan(
+        ["--on", "stuck", "--repo", str(git_repo), "--server", "http://x",
+         "--adapter", "cursor-agent"],
+        kind="systemd", binary="/opt/fake/bin/gbfleet")
+    assert "--cap" not in plan.until_args
+    assert "--adapter" in plan.until_args and "cursor-agent" in plan.until_args
+    with pytest.raises(Refused, match="no token usage"):
+        service.make_plan(
+            ["--on", "stuck", "--cap", "500", "--repo", str(git_repo), "--server", "http://x",
+             "--adapter", "cursor-agent"],
+            kind="systemd", binary="/opt/fake/bin/gbfleet")
+    with pytest.raises(Refused, match="--cap"):
+        service.make_plan(
+            ["--on", "stuck", "--repo", str(git_repo), "--server", "http://x",
+             "--adapter", "gbagent"],
+            kind="systemd", binary="/opt/fake/bin/gbfleet")
+
+
+def test_no_ceiling_logs_unreported_attempts_and_does_not_read_them_as_zero(tmp_path):
+    """GRPH-2747. A silent adapter's attempts are unreported in the pass log, work
+    starts, and `--strict-spend` is still the hold. Sabotage: drop the no-ceiling
+    branch in `gate` and this log is empty while the start still returns ""."""
+    rows = [_unreported()]
+    logs, notes = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, notice=notes.append,
+                      log=logs.append, clock=lambda: NOW)
+    assert gate() == "" and notes == []
+    assert logs == ["spend unknown for 1 child(ren) in the last 24 hours; unreported, not zero"]
+    assert not any("counted as 0" in line for line in logs)
+    held = spend.gate(lambda since: rows, None, tmp_path, strict=True, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, log=logs.append,
+                      clock=lambda: NOW)
+    assert "no token report" in held()
+
+
+def test_review_ready_on_a_silent_adapter_starts_and_logs_unreported(tmp_path):
+    """The CALL. `watch_reviews` runs the gate, so a no-ceiling cycle with an
+    unreported attempt both starts the reviewer and logs it as unreported.
+    Drop the log from `gate` and the start still happens while this log is missing."""
+    rows = [_unreported()]
+    logs, started = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW,
+                      log=logs.append)
+
+    class View:
+        def reviews(self):
+            return [{"id": "GRPH-1", "prd_id": "P", "builder_vendor": "xai",
+                     "builder_model": ""}]
+
+        def drain_scopes(self):
+            return set()
+
+    class Proc:
+        def poll(self):
+            return 0
+
+    def start(item, code):
+        started.append(item)
+        return Proc()
+
+    watcher.watch_reviews(View(), adapter="cursor-agent", model="", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == ["GRPH-1"]
+    assert any("unreported, not zero" in line for line in logs)
+    assert any(line == "watcher: no spend cap" for line in logs)
+
+
+def test_until_on_a_silent_adapter_runs_without_a_cap_and_refuses_one(monkeypatch, tmp_path, capsys):
+    """The CALL from `until`. A cursor-agent watcher with no `--cap` reaches the loop.
+    The same adapter with `--cap` is refused before any watch starts."""
+    from gbfleet import cli
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    seen = {}
+
+    def fake_watch(args, key):
+        seen["cap"] = args.cap
+        seen["adapter"] = args.adapter
+        seen["on"] = args.on
+        return 0
+
+    monkeypatch.setattr(cli, "_watch", fake_watch)
+    rc = cli.main(["until", "--on", "review-ready", "--server", "http://x",
+                   "--adapter", "cursor-agent", "--repo", str(tmp_path)])
+    assert rc == 0, capsys.readouterr().err
+    assert seen == {"cap": None, "adapter": "cursor-agent", "on": "review-ready"}
+    seen.clear()
+    rc = cli.main(["until", "--on", "review-ready", "--cap", "500", "--server", "http://x",
+                   "--adapter", "cursor-agent", "--repo", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "no token usage" in err and seen == {}
+
+
+def test_no_limit_anywhere_starts_past_any_total_and_says_no_spend_cap(tmp_path):
+    """Acceptance. Spend in the window is still read; it just does not stop a start."""
+    rows = [_row("a", 1, tin=10_000_000, tout=10_000_000)]
+    notes, logs = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, notice=notes.append,
+                      clock=lambda: NOW)
+    watcher.open_cycle(gate, logs.append)
+    assert logs == ["watcher: no spend cap"]
+    assert gate() == "" and notes == []
+
+
+def test_the_deployment_ceiling_stops_a_watcher_that_named_no_cap(tmp_path):
+    rows = [_row("a", 1, tin=900, tout=200)]  # 1100
+    notes, logs = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path,
+                      limits=lambda: {"deployment": 1000, "org": None, "org_basis": "no org"},
+                      latest=Server().latest, post=Server().post, notice=notes.append,
+                      clock=lambda: NOW)
+    watcher.open_cycle(gate, logs.append)
+    assert logs == ["watcher: spend cap 1000 (the deployment limit)"]
+    reason = gate()
+    assert "1000" in reason and "the deployment limit binds" in reason and "100 over" in reason
+    assert notes == [reason]
+
+
+def test_the_limits_are_read_once_a_cycle_and_a_failed_read_is_not_no_cap(tmp_path):
+    """Part 6: one fetch per cycle, not one per check. A missing field is unread, the same
+    as a raise: neither may log "no spend cap"."""
+    reads = {"n": 0}
+    body = {"deployment": None, "org": None}
+
+    def limits():
+        reads["n"] += 1
+        return dict(body)
+
+    rows = [_row("a", 1)]  # 150 tokens: under nothing, over a ceiling of 5
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=limits,
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW)
+    gate.begin_cycle()
+    assert gate.start_line() == "watcher: no spend cap"
+    assert gate() == "" and gate() == "" and reads["n"] == 1
+    body["deployment"] = 5  # invisible until the next cycle
+    assert gate() == "" and reads["n"] == 1
+    gate.begin_cycle()
+    assert gate.start_line() == "" and reads["n"] == 1
+    blocked = gate()
+    assert reads["n"] == 2 and "5" in blocked and "deployment" in blocked
+
+    def down():
+        raise RuntimeError("down")
+
+    logs = []
+    broken = spend.gate(lambda since: [], None, tmp_path, limits=down,
+                        latest=Server().latest, post=Server().post, clock=lambda: NOW)
+    watcher.open_cycle(broken, logs.append)
+    assert "could not be read" in broken() and "down" in broken()
+    assert not any("no spend cap" in line for line in logs)
+
+    logs = []
+    omitted = spend.gate(lambda since: [], None, tmp_path, limits=lambda: {"org": None},
+                         latest=Server().latest, post=Server().post, clock=lambda: NOW)
+    watcher.open_cycle(omitted, logs.append)
+    assert "could not be read" in omitted()
+    assert not any("no spend cap" in line for line in logs)
+
+
+def test_strict_still_holds_when_nothing_caps_spend(tmp_path):
+    rows = [_unreported()]
+    common = dict(latest=Server().latest, post=Server().post, clock=lambda: NOW,
+                  limits=lambda: dict(NONE))
+    held = spend.gate(lambda since: rows, None, tmp_path, strict=True, **common)
+    assert "no token report" in held()
+    free = spend.gate(lambda since: rows, None, tmp_path, strict=False, **common)
+    assert free() == ""
+
+
+def test_prd_approved_reads_the_limits_once_a_cycle(tmp_path):
+    """The same call on the prd-approved loop. Drop `open_cycle` from `watch` and the
+    start line is missing and the second poll reuses the first cycle's ceiling."""
+    reads = {"n": 0}
+
+    def limits():
+        reads["n"] += 1
+        return dict(NONE)
+
+    logs, started = [], []
+    gate = spend.gate(lambda since: [], None, tmp_path, limits=limits,
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW)
+
+    class Proc:
+        def __init__(self, alive):
+            self.left = alive
+
+        def poll(self):
+            if self.left:
+                self.left -= 1
+                return None
+            return 0
+
+    def start(name):
+        started.append(name)
+        return Proc(1 if len(started) == 1 else 0)
+
+    watcher.watch(View(), directory=tmp_path, start=start, every=1, log=logs.append,
+                  sleep=lambda s: None, gate=gate, record=Record())
+    assert started[:1] == ["watch-prd-approved"]
+    assert sum(line == "watcher: no spend cap" for line in logs) == 1
+    assert reads["n"] == 2
+
+
+def test_review_ready_with_no_cap_starts_and_reads_the_limits_once_a_cycle(tmp_path):
+    """The CALL. `watch_reviews` opens a cycle before each poll, so the start line is said
+    once and the limits are fetched once per cycle that might start a child. Drop
+    `open_cycle` from `watch_reviews` and this stays silent, with one fetch for both polls.
+    """
+    reads = {"n": 0}
+
+    def limits():
+        reads["n"] += 1
+        return dict(NONE)
+
+    rows = [_row("a", 1, tin=10_000_000, tout=10_000_000)]
+    logs, started = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=limits,
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW)
+
+    class View:
+        def reviews(self):
+            return [{"id": "GRPH-1", "prd_id": "P", "builder_vendor": "xai",
+                     "builder_model": ""}]
+
+        def drain_scopes(self):
+            return set()
+
+    class Proc:
+        def __init__(self, alive):
+            self.left = alive
+
+        def poll(self):
+            if self.left:
+                self.left -= 1
+                return None
+            return 0
+
+    def start(item, code):
+        started.append(item)
+        return Proc(1 if len(started) == 1 else 0)
+
+    watcher.watch_reviews(View(), adapter="claude", model="sonnet", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == ["GRPH-1", "GRPH-1"]
+    assert sum(line == "watcher: no spend cap" for line in logs) == 1
+    assert reads["n"] == 2
+
+
+def test_until_on_review_ready_with_no_cap_is_not_refused(monkeypatch, tmp_path, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    seen = {}
+
+    def fake_watch(args, key):
+        seen["cap"] = args.cap
+        seen["on"] = args.on
+        return 0
+
+    monkeypatch.setattr(cli, "_watch", fake_watch)
+    rc = cli.main(["until", "--on", "review-ready", "--server", "http://x",
+                   "--adapter", "gbagent", "--repo", str(tmp_path)])
+    assert rc == 0, capsys.readouterr().err
+    assert seen == {"cap": None, "on": "review-ready"}
+    assert "--cap TOKENS is required" not in capsys.readouterr().err
+
+
+def test_watch_wires_the_limits_read_into_the_gate(tmp_path, monkeypatch):
+    """The CALL, not only the callee: a `limits` argument `_watch` drops leaves a run with
+    no `--cap` reading "limits were not read" and starting nothing."""
+    from gbfleet import cli
+
+    captured = {}
+
+    def fake_gate(fetch, cap, directory, **kw):
+        captured["cap"] = cap
+        captured["limits"] = kw.get("limits")
+        return lambda: ""
+
+    class C:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+
+        def get_spend_limits(self):
+            return {"deployment": None, "org": None, "org_basis": "none stated"}
+
+    monkeypatch.setattr(spend, "gate", fake_gate)
+    monkeypatch.setattr(cli, "Graphban", C)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "watch", lambda *a, **kw: None)
+    args = cli.build_parser().parse_args(
+        ["until", "--on", "prd-approved", "--server", "http://x",
+         "--adapter", "gbagent", "--repo", str(tmp_path)])
+    args.on, args._argv = "prd-approved", []
+    assert cli._watch(args, "k") == 0
+    assert captured["cap"] is None
+    got = captured["limits"]()
+    assert got["deployment"] is None and got["org"] is None
+
+
+# ---- GRPH-2748: overage from timing is tolerated; the org budget is what pauses ------------
+
+
+def _review_view():
+    class View:
+        def reviews(self):
+            return [{"id": "GRPH-1", "prd_id": "P", "builder_vendor": "xai",
+                     "builder_model": ""}]
+
+        def drain_scopes(self):
+            return set()
+
+    return View()
+
+
+def _org_limits(org):
+    return {"deployment": None, "org": org, "org_basis": "sum of 1 entitlement"}
+
+
+def test_an_org_budget_of_1000_with_no_cap_pauses_and_names_the_org(tmp_path):
+    """Acceptance. No `--cap`. The org's token_budget is 1000 and the window has
+    reached 1000, so `watch_reviews` starts nothing. The notice names the org
+    limit as the cause. Sabotage: skip the `gate()` check in `review_cycle` and
+    the child starts; drop `org` from `binding` and the start line says there
+    is no spend cap."""
+    rows = [_row("a", 1, tin=1000, tout=0)]
+    notes, logs, started, server = [], [], [], Server()
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: _org_limits(1000),
+                      latest=server.latest, post=server.post, notice=notes.append,
+                      clock=lambda: NOW)
+
+    def start(item, code):
+        started.append(item)
+
+        class Finished:
+            def poll(self):
+                return 0
+
+        return Finished()
+
+    watcher.watch_reviews(_review_view(), adapter="claude", model="sonnet", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == []
+    assert any(line == "watcher: spend cap 1000 (the org limit)" for line in logs)
+    assert notes and "the org limit binds" in notes[0] and "1000 spent" in notes[0]
+    assert " over" not in notes[0]
+    assert [c for c, _t, _a in server.posted] == ["cap:1000"]
+    assert any("GRPH-1 waiting:" in line and "the org limit binds" in line for line in logs)
+    assert not any("no spend cap" in line for line in logs)
+
+
+def test_a_child_started_under_the_org_limit_may_finish_over_it(tmp_path):
+    """Part 5. No `--cap`. The org budget is 5000 and the window holds 400, so
+    the first cycle starts a reviewer. While that child still runs the org
+    lowers the budget to 1000 and the child's tokens land, taking the window
+    to 1600. The next cycle starts nothing. The notice names the org limit and
+    states the overage (600 over). The child already running is left to finish.
+    Sabotage: stop calling `begin_cycle` and the second cycle keeps 5000 and
+    starts again; drop the overage from the notice and `600 over` is absent."""
+    body = _org_limits(5000)
+    rows = [_row("prior", 1, tin=400, tout=0)]
+    reads = {"n": 0}
+    notes, logs, started, server = [], [], [], Server()
+
+    def limits():
+        reads["n"] += 1
+        return dict(body)
+
+    gate = spend.gate(lambda since: list(rows), None, tmp_path, limits=limits,
+                      latest=server.latest, post=server.post, notice=notes.append,
+                      clock=lambda: NOW)
+
+    class Proc:
+        def __init__(self):
+            self.polls = 0
+
+        def poll(self):
+            self.polls += 1
+            if self.polls == 1:
+                # Still running. The org lowers the limit under this child, and
+                # the attempt that will put the window past that limit lands
+                # before the next cycle decides whether to start another.
+                body["org"] = 1000
+                rows.append(_row("child", 0, tin=1200, tout=0))
+                return None
+            return 0
+
+    def start(item, code):
+        started.append(item)
+        # A second start means the next cycle did not pause. That child exits
+        # immediately so the loop ends and the assertion below can fail;
+        # leaving it alive would keep the watcher up forever.
+        if len(started) > 1:
+            class Finished:
+                def poll(self):
+                    return 0
+
+            return Finished()
+        return Proc()
+
+    watcher.watch_reviews(_review_view(), adapter="claude", model="sonnet", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == ["GRPH-1"]
+    assert reads["n"] == 2, "the lowered org limit was not read on the next cycle"
+    assert notes and "600 over" in notes[-1] and "the org limit binds" in notes[-1]
+    assert "1000" in notes[-1]
+    assert [c for c, _t, _a in server.posted] == ["cap:1000:600"]
+    assert any("GRPH-1 waiting:" in line and "600 over" in line for line in logs)
+    assert not any("no spend cap" in line for line in logs)
+
+
+def test_a_further_overage_without_a_new_start_reposts_the_notice(tmp_path):
+    """The posted notice states the current overage. Reaching the org budget
+    posts once, with no overage to state. A child that then finishes further
+    over — no start in between — posts again naming the new amount. The same
+    amount posts nothing more, so a pause while still that far over is quiet.
+    Sabotage: pin the key at `cap:<N>` and the second post never happens."""
+    rows = [_row("a", 1, tin=1000, tout=0)]
+    notes, server = [], Server()
+    gate = spend.gate(lambda since: list(rows), None, tmp_path, limits=lambda: _org_limits(1000),
+                      latest=server.latest, post=server.post, notice=notes.append,
+                      clock=lambda: NOW)
+    gate.begin_cycle()
+    first = gate()
+    assert "1000 spent" in first and "the org limit binds" in first and " over" not in first
+    assert [c for c, _t, _a in server.posted] == ["cap:1000"]
+    rows.append(_row("child", 0, tin=500, tout=0))
+    second = gate()
+    assert "1500 spent" in second and "500 over" in second and "the org limit binds" in second
+    assert [c for c, _t, _a in server.posted] == ["cap:1000", "cap:1000:500"]
+    assert gate() == second
+    assert len(server.posted) == 2 and len(notes) == 2
+
+
+def test_a_limits_reply_that_omits_a_ceiling_is_refused():
+    import httpx
+
+    from gbfleet.client import Graphban, ObservationRefused
+
+    def handler(request):
+        assert request.url.path == "/api/fleet/spend-limits"
+        return httpx.Response(200, json={"org": None})
+
+    client = Graphban("http://x", "k", transport=httpx.MockTransport(handler))
+    with pytest.raises(ObservationRefused, match="deployment and org"):
+        client.get_spend_limits()

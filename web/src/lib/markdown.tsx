@@ -1,5 +1,8 @@
 import * as React from "react";
 
+import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
+import { projectPath, tagFromPath } from "@/lib/routes";
+
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
  *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
  *  ```mermaid diagrams, ```sketch scenes, `inline code`, **bold**, *italic*, --- rules,
@@ -11,7 +14,10 @@ import * as React from "react";
  *  never a blank drawing. A ```mermaid fence is drawn by mermaid in strict security
  *  mode, and only when a fence is on the page. One that does not parse, is empty,
  *  or whose renderer fails to load shows its source and the reason — never a blank
- *  diagram. React escapes text. */
+ *  diagram. A node label in either kind may carry `@code:`, `@item:`,
+ *  `@prd:<id>#<section>` and `@stack:` citations. Each one links to that thing.
+ *  A verdict of unresolved is drawn as unresolved, with its reason, and listed
+ *  above the diagram — never as a resolved link. React escapes text. */
 
 const ORDERED = /^\s*\d+[.)]\s+/;
 const BULLET = /^[-*]\s+/;
@@ -176,6 +182,234 @@ export function serialiseSketch(scene: SketchScene): string {
   return JSON.stringify({ shapes, arrows }, null, 2);
 }
 
+export type CitationKind = "code" | "item" | "prd" | "stack";
+
+export interface CitationToken {
+  /** The token as written, including the `@kind:` prefix. */
+  raw: string;
+  kind: CitationKind;
+  /** Path, item id, PRD id, or stack component id. */
+  target: string;
+  /** Heading text after `#`, only for `@prd:`. */
+  section?: string;
+}
+
+/** What a lookup already decided. Absent means not checked, which is not resolved. */
+export interface CitationVerdict {
+  resolved: boolean;
+  /** Shown when `resolved` is false. Empty falls back to the kind's own reason. */
+  reason?: string;
+}
+
+const UNRESOLVED_REASON: Record<CitationKind, string> = {
+  code: "moved file in the code graph",
+  item: "missing item",
+  prd: "renamed section",
+  stack: "removed component",
+};
+
+/**
+ * `@prd:` keeps the section heading, which may contain spaces, through the end of
+ * the label or up to the next citation. The other kinds stop at whitespace.
+ * A `%%` mermaid comment is not a node label; callers drop those lines first.
+ */
+const CITATION_RE =
+  /@(?:code|item|stack):[^\s"'[\](){}|]+|@prd:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*#(?:(?!\s+@(?:code|item|stack|prd):)[^"'[\]|\n])+/g;
+
+function tokenFromRaw(raw: string): CitationToken | null {
+  const simple = /^@(code|item|stack):(\S+)$/.exec(raw);
+  if (simple) {
+    const target = simple[2];
+    if (!target) return null;
+    return { raw, kind: simple[1] as CitationKind, target };
+  }
+  const prd = /^@prd:([^#]+)#(.+)$/.exec(raw);
+  if (!prd) return null;
+  const section = prd[2].trim();
+  if (!prd[1] || !section) return null;
+  return { raw, kind: "prd", target: prd[1], section };
+}
+
+/** Citation tokens in `text`, in order, de-duplicated by their raw spelling. */
+export function citationsIn(text: string): CitationToken[] {
+  const out: CitationToken[] = [];
+  const seen = new Set<string>();
+  const re = new RegExp(CITATION_RE.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    let raw = m[0].replace(/\s+$/g, "");
+    if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
+    const token = tokenFromRaw(raw);
+    if (!token || seen.has(token.raw)) continue;
+    seen.add(token.raw);
+    out.push(token);
+  }
+  return out;
+}
+
+type LabelPart = { text: string; token: null } | { text: null; token: CitationToken };
+
+/** Split a node label into plain runs and citation tokens. */
+export function splitLabel(text: string): LabelPart[] {
+  const parts: LabelPart[] = [];
+  const re = new RegExp(CITATION_RE.source, "g");
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    let raw = m[0].replace(/\s+$/g, "");
+    if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
+    const token = tokenFromRaw(raw);
+    if (!token) continue;
+    if (m.index > last) parts.push({ text: text.slice(last, m.index), token: null });
+    parts.push({ text: null, token });
+    last = m.index + raw.length;
+  }
+  if (last < text.length) parts.push({ text: text.slice(last), token: null });
+  if (parts.length === 0) parts.push({ text, token: null });
+  return parts;
+}
+
+/** Heading slug shared by a `@prd:` link and the heading it points at. */
+export function sectionAnchor(heading: string): string {
+  const slug = heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  return slug || "section";
+}
+
+/** App route for a citation. A `/p/:tag/` page keeps the tag; a flat route stays flat. */
+export function citationHref(token: CitationToken, pathname?: string): string {
+  const path = pathname ?? (typeof window === "undefined" ? "/" : window.location.pathname);
+  const tag = tagFromPath(path);
+  const under = (sub: string) => (tag ? projectPath(tag, sub) : `/${sub}`);
+  switch (token.kind) {
+    case "code":
+      return under(`code?sel=${encodeURIComponent(token.target)}`);
+    case "item":
+      return under(`tracker?${PALETTE_ITEM_PARAM}=${encodeURIComponent(token.target)}`);
+    case "prd":
+      return under(`prds/${encodeURIComponent(token.target)}#${sectionAnchor(token.section ?? "")}`);
+    case "stack":
+      return under(`stack?component=${encodeURIComponent(token.target)}`);
+  }
+}
+
+type DrawnVerdict =
+  | { state: "resolved" }
+  | { state: "unresolved"; reason: string }
+  | { state: "unchecked" };
+
+function verdictFor(
+  token: CitationToken,
+  verdicts: Readonly<Record<string, CitationVerdict>> | undefined,
+): DrawnVerdict {
+  const found = verdicts?.[token.raw];
+  if (!found) return { state: "unchecked" };
+  if (found.resolved) return { state: "resolved" };
+  const reason = found.reason?.trim() || UNRESOLVED_REASON[token.kind];
+  return { state: "unresolved", reason };
+}
+
+function mermaidProse(source: string): string {
+  return source
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("%%"))
+    .join("\n");
+}
+
+function UnresolvedCitations({
+  labels,
+  citationVerdicts,
+}: {
+  labels: string[];
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const rows: { raw: string; reason: string }[] = [];
+  const seen = new Set<string>();
+  for (const label of labels) {
+    for (const token of citationsIn(label)) {
+      if (seen.has(token.raw)) continue;
+      seen.add(token.raw);
+      const verdict = verdictFor(token, citationVerdicts);
+      if (verdict.state !== "unresolved") continue;
+      rows.push({ raw: token.raw, reason: verdict.reason });
+    }
+  }
+  if (rows.length === 0) return null;
+  return (
+    <ul data-testid="unresolved-citations" className="mb-2 list-disc space-y-1 pl-5 text-[13px] text-fg-2">
+      {rows.map((row) => (
+        <li key={row.raw} data-testid="unresolved-citation" data-citation={row.raw}>
+          <span className="font-mono">{row.raw}</span>
+          {" — unresolved: "}
+          {row.reason}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function CitationAnchor({
+  token,
+  citationVerdicts,
+}: {
+  token: CitationToken;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const verdict = verdictFor(token, citationVerdicts);
+  return (
+    <>
+      <a
+        href={citationHref(token)}
+        data-citation={token.raw}
+        data-citation-state={verdict.state}
+        data-reason={verdict.state === "unresolved" ? verdict.reason : undefined}
+      >
+        {token.raw}
+      </a>
+      {verdict.state === "unresolved" ? (
+        <tspan data-citation-mark="unresolved" className="fill-danger">
+          {` — unresolved: ${verdict.reason}`}
+        </tspan>
+      ) : null}
+    </>
+  );
+}
+
+function CitationText({
+  label,
+  x,
+  y,
+  citationVerdicts,
+}: {
+  label: string;
+  x: number;
+  y: number;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const parts = splitLabel(label);
+  return (
+    <text
+      x={x}
+      y={y}
+      textAnchor="middle"
+      dominantBaseline="middle"
+      fontSize={12}
+      className="fill-fg font-sans"
+    >
+      {parts.map((part, i) =>
+        part.token ? (
+          <CitationAnchor key={i} token={part.token} citationVerdicts={citationVerdicts} />
+        ) : (
+          <tspan key={i}>{part.text}</tspan>
+        ),
+      )}
+    </text>
+  );
+}
+
 function inline(text: string, keyBase: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const re = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
@@ -218,20 +452,22 @@ function borderToward(shape: SketchShape, toward: { x: number; y: number }): { x
   return { x: c.x + vx * t, y: c.y + vy * t };
 }
 
-function ShapeGlyph({ shape }: { shape: SketchShape }) {
+function ShapeGlyph({
+  shape,
+  citationVerdicts,
+}: {
+  shape: SketchShape;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
   const { x, y, w, h, kind, label } = shape;
   const labelNode =
     label === "" ? null : (
-      <text
+      <CitationText
+        label={label}
         x={x + w / 2}
         y={y + h / 2}
-        textAnchor="middle"
-        dominantBaseline="middle"
-        fontSize={12}
-        className="fill-fg font-sans"
-      >
-        {label}
-      </text>
+        citationVerdicts={citationVerdicts}
+      />
     );
   const ink = "fill-surface-3 stroke-fg-2";
   if (kind === "ellipse") {
@@ -288,7 +524,13 @@ function ShapeGlyph({ shape }: { shape: SketchShape }) {
   );
 }
 
-function SketchDrawing({ scene }: { scene: SketchScene }) {
+function SketchDrawing({
+  scene,
+  citationVerdicts,
+}: {
+  scene: SketchScene;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
   const pad = 16;
   let minX = 0;
   let minY = 0;
@@ -316,6 +558,10 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
 
   return (
     <figure data-testid="sketch-drawing" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <UnresolvedCitations
+        labels={scene.shapes.map((s) => s.label)}
+        citationVerdicts={citationVerdicts}
+      />
       <svg
         data-testid="sketch-diagram"
         role="img"
@@ -337,7 +583,7 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
           </marker>
         </defs>
         {scene.shapes.map((s) => (
-          <ShapeGlyph key={s.id} shape={s} />
+          <ShapeGlyph key={s.id} shape={s} citationVerdicts={citationVerdicts} />
         ))}
         {scene.arrows.map((a, i) => {
           const from = byId.get(a.from);
@@ -405,9 +651,113 @@ function MermaidUnrendered({ source, reason }: { source: string; reason: string 
   );
 }
 
-function MermaidDiagram({ source }: { source: string }) {
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+interface CitationMarker {
+  marker: string;
+  token: CitationToken;
+}
+
+/**
+ * Mermaid draws each word as its own positioned run and keeps no space character
+ * between them, so a section heading would no longer match the token that was
+ * written. Swap each token for a spaceless marker, then put the real link back
+ * on the marker mermaid left in the SVG.
+ */
+function withCitationMarkers(source: string): { source: string; markers: CitationMarker[] } {
+  const tokens = [...citationsIn(mermaidProse(source))].sort((a, b) => b.raw.length - a.raw.length);
+  const markers = tokens.map((token, i) => ({ marker: `GBCITE${i}X`, token }));
+  let next = source;
+  for (const { marker, token } of markers) next = next.split(token.raw).join(marker);
+  return { source: next, markers };
+}
+
+function collapsed(text: string): string {
+  return text.replace(/\s+/g, "");
+}
+
+function appendSvgCitation(
+  el: Element,
+  doc: Document,
+  token: CitationToken,
+  citationVerdicts: Readonly<Record<string, CitationVerdict>> | undefined,
+) {
+  const verdict = verdictFor(token, citationVerdicts);
+  const svgParent = el.namespaceURI === SVG_NS;
+  const a = svgParent ? doc.createElementNS(SVG_NS, "a") : doc.createElement("a");
+  a.setAttribute("href", citationHref(token));
+  a.setAttribute("data-citation", token.raw);
+  a.setAttribute("data-citation-state", verdict.state);
+  if (verdict.state === "unresolved") a.setAttribute("data-reason", verdict.reason);
+  a.textContent = token.raw;
+  el.appendChild(a);
+  if (verdict.state === "unresolved") {
+    el.appendChild(doc.createTextNode(` — unresolved: ${verdict.reason}`));
+  }
+}
+
+/** Turn citation markers mermaid left as text into links. A marker split across tspans is joined on the parent. */
+function annotateCitationSvg(
+  svg: string,
+  markers: readonly CitationMarker[],
+  citationVerdicts: Readonly<Record<string, CitationVerdict>> | undefined,
+): string {
+  if (markers.length === 0 || typeof DOMParser === "undefined") return svg;
+  let doc: Document;
+  try {
+    doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+  } catch {
+    return svg;
+  }
+  if (doc.querySelector("parsererror")) return svg;
+
+  const present = (text: string) => markers.filter((item) => collapsed(text).includes(item.marker));
+  const holds = (el: Element) => {
+    const mine = present(el.textContent ?? "");
+    if (mine.length === 0) return false;
+    for (const child of el.children) {
+      const childs = present(child.textContent ?? "");
+      if (mine.every((item) => childs.includes(item))) return false;
+    }
+    return true;
+  };
+  const holders = [...doc.querySelectorAll("text, tspan, span, p, div")].filter(holds);
+  const roots = holders.filter((el) => !holders.some((other) => other !== el && el.contains(other)));
+  for (const el of roots) {
+    let rest = collapsed(el.textContent ?? "");
+    while (el.firstChild) el.removeChild(el.firstChild);
+    while (rest.length > 0) {
+      let at = -1;
+      let found: CitationMarker | null = null;
+      for (const item of markers) {
+        const i = rest.indexOf(item.marker);
+        if (i >= 0 && (at < 0 || i < at)) {
+          at = i;
+          found = item;
+        }
+      }
+      if (!found || at < 0) {
+        el.appendChild(doc.createTextNode(rest));
+        break;
+      }
+      if (at > 0) el.appendChild(doc.createTextNode(rest.slice(0, at)));
+      appendSvgCitation(el, doc, found.token, citationVerdicts);
+      rest = rest.slice(at + found.marker.length);
+    }
+  }
+  return new XMLSerializer().serializeToString(doc.documentElement);
+}
+
+function MermaidDiagram({
+  source,
+  citationVerdicts,
+}: {
+  source: string;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
   const reactId = React.useId();
   const seq = React.useRef(0);
+  const prepared = React.useMemo(() => withCitationMarkers(source), [source]);
   const [svg, setSvg] = React.useState<string | null>(null);
   const [failure, setFailure] = React.useState<string | null>(null);
 
@@ -435,7 +785,7 @@ function MermaidDiagram({ source }: { source: string }) {
       try {
         // strict: no HTML labels, no click callbacks, no script. Diagram text cannot turn this off.
         mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
-        const { svg: out } = await mermaid.render(id, source);
+        const { svg: out } = await mermaid.render(id, prepared.source);
         if (cancelled) return;
         if (!out.includes("<svg")) {
           setFailure("did not render: the diagram renderer returned no drawing");
@@ -451,7 +801,7 @@ function MermaidDiagram({ source }: { source: string }) {
     return () => {
       cancelled = true;
     };
-  }, [source, reactId]);
+  }, [prepared.source, reactId]);
 
   if (source.trim() === "") {
     return <MermaidUnrendered source={source} reason="did not render: the diagram is empty" />;
@@ -465,16 +815,25 @@ function MermaidDiagram({ source }: { source: string }) {
     );
   }
   return (
-    <div
-      data-testid="mermaid-diagram"
-      className="my-3 overflow-x-auto"
-      // mermaid.render returns an SVG document. strict mode has refused HTML labels, click handlers and script.
-      dangerouslySetInnerHTML={{ __html: svg }}
-    />
+    <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
+      <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
+      <div
+        // mermaid.render returns an SVG document. strict mode has refused HTML labels, click handlers and script.
+        // Citation links are written into that SVG afterwards, from the label text mermaid kept.
+        dangerouslySetInnerHTML={{ __html: annotateCitationSvg(svg, prepared.markers, citationVerdicts) }}
+      />
+    </div>
   );
 }
 
-export function Markdown({ source }: { source: string }) {
+export function Markdown({
+  source,
+  citationVerdicts,
+}: {
+  source: string;
+  /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -491,14 +850,14 @@ export function Markdown({ source }: { source: string }) {
       i++; // closing fence
       const body = buf.join("\n");
       if (lang === "mermaid") {
-        blocks.push(<MermaidDiagram key={key++} source={body} />);
+        blocks.push(<MermaidDiagram key={key++} source={body} citationVerdicts={citationVerdicts} />);
         continue;
       }
       if (lang === "sketch") {
         const parsed = parseSketch(body);
         blocks.push(
           parsed.ok ? (
-            <SketchDrawing key={key++} scene={parsed.scene} />
+            <SketchDrawing key={key++} scene={parsed.scene} citationVerdicts={citationVerdicts} />
           ) : (
             <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
           ),
@@ -519,7 +878,9 @@ export function Markdown({ source }: { source: string }) {
             ? "mt-4 mb-1.5 text-[15px] font-semibold text-fg"
             : "mt-3 mb-1 text-[13px] font-semibold text-muted-2";
       const content = inline(h[2], `h${key}`);
-      blocks.push(React.createElement(`h${level}`, { key: key++, className: cls }, content));
+      blocks.push(
+        React.createElement(`h${level}`, { key: key++, id: sectionAnchor(h[2]), className: cls }, content),
+      );
       i++;
       continue;
     }

@@ -288,14 +288,21 @@ def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, st
     """The environment for a git call that may talk to `cwd`'s remote.
 
     `base` (default: this process's environment) with the shared ssh connection added
-    when `shared_ssh_command` gives one. None when there is nothing to add and no `base`,
-    so `subprocess` inherits the environment as it always has.
+    when `shared_ssh_command` gives one, and the App token's `url.insteadOf` push rewrite
+    when one is in use (GRPH-2632): a drain host pushes as the App over https, with no
+    personal SSH key or PAT. None when there is nothing to add and no `base`, so
+    `subprocess` inherits the environment as it always has.
     """
+    from . import github_token
+
     command = shared_ssh_command(cwd)
-    if command is None:
+    source = os.environ if base is None else base
+    env = github_token.overlay_env(source, cwd)
+    if command is not None:
+        env = dict(env)
+        env["GIT_SSH_COMMAND"] = command
+    if env is source:
         return base
-    env = dict(os.environ if base is None else base)
-    env["GIT_SSH_COMMAND"] = command
     return env
 
 
@@ -1608,6 +1615,19 @@ def remote_for(repo: Path | str) -> str:
     return remotes[0] if len(remotes) == 1 else ""
 
 
+def late_branch_prefix(branch: str, item: str) -> str:
+    """`<branch>--<item>--late`, the name `divert_branch` publishes a salvage under.
+
+    Empty when `item` is empty. A search with no item would match every `--late` ref,
+    including another item's. `divert_branch` itself, given no item, still uses the
+    label `late` (`<branch>--late--late`); that fallback is not a thing to resume.
+    """
+    label = re.sub(r"[^A-Za-z0-9]+", "-", (item or "").strip()).strip("-")
+    if not branch or not label:
+        return ""
+    return f"{branch}{ITEM_BRANCH_SEP}{label}--late"
+
+
 def divert_branch(repo: Path | str, branch: str, item: str = "") -> str:
     """A new branch at `branch`'s tip. `branch` itself is not moved.
 
@@ -1617,8 +1637,10 @@ def divert_branch(repo: Path | str, branch: str, item: str = "") -> str:
     commit is somebody's work, so the name grows the tip sha rather than being reset.
     """
     sha = _git(repo, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
-    label = re.sub(r"[^A-Za-z0-9]+", "-", item or "late").strip("-") or "late"
-    name = f"{branch}{ITEM_BRANCH_SEP}{label}--late"
+    # No item: the historical label is `late`, so the ref is `<branch>--late--late`.
+    # `late_branch_prefix` refuses that search on purpose (GRPH-2735).
+    name = late_branch_prefix(branch, item) or (
+        f"{branch}{ITEM_BRANCH_SEP}late--late")
     if branch_exists(repo, name):
         have = _git(repo, "rev-parse", "--verify", f"{name}^{{commit}}").strip()
         if have == sha:
@@ -2392,7 +2414,186 @@ def bounce_branch_of(row: dict | None) -> str:
     return str(row.get("branch") or "").strip()
 
 
-def prior_branch_of(repo: Path | str, row: dict | None, base: str) -> str:
+# A diverted salvage whose name grew the tip sha (`divert_branch`, when `--late` already
+# pointed somewhere else). Eight is what that function appends; longer is still a sha.
+_LATE_SHA = re.compile(r"^[0-9a-f]{8,40}$")
+
+
+@dataclass(frozen=True)
+class PriorResume:
+    """The branch a re-delegation continues, and any `--late` divert it did not take.
+
+    `why` is empty when `branch` is the item's own recorded ref. A divert that does not
+    descend from that ref is `refused`: `(name, divert tip, recorded tip, sentence)`.
+    """
+
+    branch: str
+    why: str = ""
+    refused: tuple[tuple[str, str, str, str], ...] = ()
+
+
+def _is_late_divert(name: str, prefix: str) -> bool:
+    """True for `<prefix>` and `<prefix>-<sha>`, not for a nested `--late` of that name."""
+    if name == prefix:
+        return True
+    if not name.startswith(prefix + "-"):
+        return False
+    return _LATE_SHA.fullmatch(name[len(prefix) + 1:]) is not None
+
+
+# The tail `divert_branch` appends: `--<item>--late` or `--<item>--late-<sha>`.
+# The label is what `late_branch_prefix` keeps (alnum, single hyphens). The sha
+# is the eight-or-more hex `_LATE_SHA` accepts. `--` is `ITEM_BRANCH_SEP`, so a
+# wave branch (`gb/w-4`, `gb/<wave>-<host>-<slot>`) does not match.
+_LATE_DIVERT_TAIL = re.compile(
+    r"--[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*--late(?:-[0-9a-f]{8,40})?$"
+)
+
+
+def resume_slot(branch: str) -> str:
+    """The worktree slot of a branch being resumed.
+
+    The last `-` segment of the branch the divert was cut from. A
+    `<recorded>--<item>--late[-sha]` name ends in `late` or a sha, so every
+    divert in one wave shared `<wave>-late-bounce` and the second item was
+    ResumeBlocked (GRPH-2735). A name that is not a divert keeps its own last
+    segment, which is what `gb/w-4` and `gb/w-5` already resolved to. A divert
+    of a divert is stripped until the name is the branch it was cut from.
+    """
+    name = (branch or "").strip()
+    for _ in range(8):
+        stripped = _LATE_DIVERT_TAIL.sub("", name)
+        if not stripped or stripped == name:
+            break
+        name = stripped
+    if not name:
+        return ""
+    return name.rsplit("-", 1)[-1]
+
+
+def _ref_tip(repo: Path, name: str) -> str:
+    """The commit `name` points at, locally or on the already-fetched remote."""
+    tip = _commit_sha(repo, name)
+    if tip:
+        return tip
+    remote = remote_for(repo)
+    if remote:
+        return _commit_sha(repo, f"{remote}/{name}")
+    return ""
+
+
+def _known_branch_names(repo: Path) -> list[str]:
+    """Local branch names, plus already-fetched remote ones, without the remote prefix."""
+    raw = _git(repo, "for-each-ref", "--format=%(refname)",
+               "refs/heads", "refs/remotes", check=False)
+    remote = remote_for(repo)
+    remote_prefix = f"refs/remotes/{remote}/" if remote else ""
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        ref = line.strip()
+        if ref.startswith("refs/heads/"):
+            name = ref[len("refs/heads/"):]
+        elif remote_prefix and ref.startswith(remote_prefix):
+            name = ref[len(remote_prefix):]
+        else:
+            continue
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _late_diverts(repo: Path, branch: str, item: str, recorded_tip: str) -> PriorResume:
+    """A `<branch>--<item>--late[-sha]` whose tip descends from `recorded_tip` (GRPH-2735).
+
+    `divert_branch` publishes a salvage there so the item's branch, already attested, is
+    not moved. The next delegation used to resume only the recorded ref, whose published
+    tip is that attestation, and the salvage was dropped. The divert is taken only when
+    its tip descends from the recorded tip (equal counts: that is the commit the salvage
+    was published at). One that does not is named and left. Two that both descend and
+    neither contains the other are left too: picking one would drop the other.
+    """
+    prefix = late_branch_prefix(branch, item)
+    if not prefix or not recorded_tip:
+        return PriorResume("")
+    found: list[tuple[str, str, bool]] = []
+    for name in _known_branch_names(repo):
+        if not _is_late_divert(name, prefix):
+            continue
+        tip = _ref_tip(repo, name)
+        if not tip:
+            continue
+        descends = tip == recorded_tip or is_ancestor(repo, recorded_tip, tip)
+        found.append((name, tip, descends))
+    if not found:
+        return PriorResume("")
+
+    def _contains(outer: str, inner: str) -> bool:
+        return outer == inner or is_ancestor(repo, inner, outer)
+
+    descending = [(name, tip) for name, tip, descends in found if descends]
+    refused: list[tuple[str, str, str, str]] = []
+    for name, tip, descends in found:
+        if descends:
+            continue
+        refused.append((
+            name, tip, recorded_tip,
+            f"{name} at {tip} does not descend from {branch} at {recorded_tip}; "
+            f"resuming {branch}",
+        ))
+    tops = [pair for pair in descending
+            if all(_contains(pair[1], other[1]) for other in descending)]
+    if not tops:
+        for name, tip in descending:
+            refused.append((
+                name, tip, recorded_tip,
+                f"{name} at {tip} descends from {branch} at {recorded_tip} but another "
+                f"divert also does and neither contains the other; resuming {branch}",
+            ))
+        return PriorResume("", refused=tuple(refused))
+    exact = [pair for pair in tops if pair[0] == prefix]
+    name, tip = (exact or tops)[0]
+    if tip == recorded_tip:
+        why = (f"{name} is at {tip[:12]}, the same tip as {branch}; "
+               "resuming the divert the salvage was published on")
+    else:
+        why = (f"{name} at {tip[:12]} descends from {branch} at {recorded_tip[:12]}; "
+               "resuming the divert so its salvage is not dropped")
+    return PriorResume(name, why, tuple(refused))
+
+
+def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") -> PriorResume:
+    """What a re-delegation continues from (GRPH-1390, GRPH-2735).
+
+    The recorded branch when a prior attempt left commits on it, or a `--late` divert of
+    that branch whose tip descends from its tip. See `prior_branch_of` for the cases that
+    return no branch. `item` is the id `divert_branch` encoded into the divert's name;
+    without it only the recorded branch is considered.
+    """
+    if not row or str(row.get("status") or "") in ("done", "review"):
+        return PriorResume("")
+    if "start over" in str(row.get("bounce_reason") or "").lower():
+        return PriorResume("")
+    branch = str(row.get("branch") or "").strip()
+    if not branch or not base:
+        return PriorResume("")
+    repo = Path(repo)
+    try:
+        _ensure_local_branch(repo, branch)
+    except ResumeFailed:
+        return PriorResume("")
+    recorded_tip = _commit_sha(repo, branch)
+    late = _late_diverts(repo, branch, item or str(row.get("id") or row.get("key") or ""),
+                         recorded_tip)
+    if late.branch:
+        return late
+    if commits_beyond_base(repo, branch, base) <= 0:
+        return PriorResume("", refused=late.refused)
+    return PriorResume(branch, refused=late.refused)
+
+
+def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "") -> str:
     """The item's recorded branch when a prior attempt left commits on it (GRPH-1390).
 
     A child that committed a complete build and exited without moving the item to review
@@ -2402,22 +2603,13 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str) -> str:
     remote -- is the head to continue from. Starting over is an explicit choice: a bounce
     reason saying "start over" returns "". Nothing beyond the base, or no such branch,
     returns "" (the first-spawn path).
+
+    A `<branch>--<item>--late[-sha]` divert whose tip descends from that head is returned
+    instead (GRPH-2735). The salvage was published there so the attested ref would not
+    move, and resuming the attested ref drops it. `item` is that id; a row `id` or `key`
+    is the same thing when the argument is empty.
     """
-    if not row or str(row.get("status") or "") in ("done", "review"):
-        return ""
-    if "start over" in str(row.get("bounce_reason") or "").lower():
-        return ""
-    branch = str(row.get("branch") or "").strip()
-    if not branch or not base:
-        return ""
-    repo = Path(repo)
-    try:
-        _ensure_local_branch(repo, branch)
-    except ResumeFailed:
-        return ""
-    if commits_beyond_base(repo, branch, base) <= 0:
-        return ""
-    return branch
+    return prior_resume(repo, row, base, item).branch
 
 
 def _ensure_local_branch(repo: Path, branch: str) -> None:
@@ -3199,7 +3391,7 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
     """
-    from . import github_rate, observe
+    from . import github_rate, github_token, observe
 
     observe.touch_loop()
     # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
@@ -3209,7 +3401,7 @@ def gh_logged_in(repo: Path | str) -> bool | None:
         return None
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
-                              text=True, timeout=30)
+                              text=True, timeout=30, env=github_token.env())
     except (OSError, subprocess.SubprocessError):
         return None
     github_rate.note(done, repo=repo)
@@ -3252,7 +3444,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     repo's PRs are refused (403/404). None when `gh` could not be asked: unread
     is not a capability (GRPH-2598).
     """
-    from . import github_rate, observe
+    from . import github_rate, github_token, observe
 
     observe.touch_loop()
     # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
@@ -3269,6 +3461,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         done = subprocess.run(
             ["gh", "pr", "list", "--limit", "1", "--json", "number"],
             cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+            env=github_token.env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

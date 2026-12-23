@@ -16,9 +16,15 @@ import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
 import {
   Markdown,
   SHAPE_KINDS,
+  citationHref,
+  citationsIn,
   parseSketch,
+  sectionAnchor,
   serialiseSketch,
+  splitLabel,
   stripComments,
+  type CitationToken,
+  type CitationVerdict,
   type SketchScene,
 } from "@/lib/markdown";
 import type { Item } from "@/lib/types";
@@ -421,4 +427,140 @@ describe("GRPH-2706 mermaid failure and security", () => {
     );
     expect(split).toBe(true);
   }, 180000);
+});
+
+const RESOLVED = "@code:web/src/App.tsx";
+const MISSING_CODE = "@code:web/src/missing.ts";
+const RESOLVED_ITEM = "@item:GRPH-1";
+const MISSING_ITEM = "@item:GRPH-999";
+const RESOLVED_STACK = "@stack:web";
+const MISSING_STACK = "@stack:gone";
+const RESOLVED_PRD = "@prd:PRD-2#Diagram blocks";
+const MISSING_PRD = "@prd:PRD-9#Renamed section";
+
+const CITATION_VERDICTS: Record<string, CitationVerdict> = {
+  [RESOLVED]: { resolved: true },
+  [MISSING_CODE]: { resolved: false, reason: "moved file in the code graph" },
+  [RESOLVED_ITEM]: { resolved: true },
+  [MISSING_ITEM]: { resolved: false, reason: "missing item" },
+  [RESOLVED_STACK]: { resolved: true },
+  [MISSING_STACK]: { resolved: false, reason: "removed component" },
+  [RESOLVED_PRD]: { resolved: true },
+  [MISSING_PRD]: { resolved: false, reason: "renamed section" },
+};
+
+function token(raw: string): CitationToken {
+  const found = citationsIn(raw)[0];
+  if (!found) throw new Error(`no citation in ${raw}`);
+  return found;
+}
+
+function expectCitationLink(root: ParentNode, raw: string, href: string, state: "resolved" | "unresolved") {
+  const link = root.querySelector(`a[data-citation="${raw}"]`);
+  expect(link, raw).not.toBeNull();
+  expect(link!.getAttribute("href")).toBe(href);
+  expect(link!.getAttribute("data-citation-state")).toBe(state);
+  if (state === "resolved") {
+    expect(link!.getAttribute("data-reason")).toBeNull();
+    expect(root.querySelector(`[data-testid="unresolved-citation"][data-citation="${raw}"]`)).toBeNull();
+  }
+}
+
+function expectUnresolved(root: ParentNode, raw: string, reason: string) {
+  const link = root.querySelector(`a[data-citation="${raw}"]`);
+  expect(link, raw).not.toBeNull();
+  expect(link!.getAttribute("data-citation-state")).toBe("unresolved");
+  expect(link!.getAttribute("data-citation-state")).not.toBe("resolved");
+  expect(link!.getAttribute("data-reason")).toBe(reason);
+  expect(root.textContent).toContain(`unresolved: ${reason}`);
+  const listed = root.querySelector(`[data-testid="unresolved-citation"][data-citation="${raw}"]`);
+  expect(listed).not.toBeNull();
+  expect(listed!.textContent).toContain(raw);
+  expect(listed!.textContent).toContain(reason);
+  const list = root.querySelector("[data-testid=unresolved-citations]");
+  const diagram = root.querySelector("svg");
+  expect(list).not.toBeNull();
+  expect(diagram).not.toBeNull();
+  expect(list!.compareDocumentPosition(diagram!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+}
+
+describe("GRPH-2704 diagram citations", () => {
+  it("links each citation kind to its app route, including under a project tag", () => {
+    expect(citationHref(token(RESOLVED), "/prds/PRD-2")).toBe("/code?sel=web%2Fsrc%2FApp.tsx");
+    expect(citationHref(token(RESOLVED_ITEM), "/")).toBe("/tracker?select=GRPH-1");
+    expect(citationHref(token(RESOLVED_STACK), "/stack")).toBe("/stack?component=web");
+    expect(citationHref(token(RESOLVED_PRD), "/prds/PRD-2")).toBe("/prds/PRD-2#diagram-blocks");
+    expect(sectionAnchor("Diagram blocks")).toBe("diagram-blocks");
+    expect(citationHref(token(RESOLVED), "/p/GRPH/prds/PRD-2")).toBe("/p/GRPH/code?sel=web%2Fsrc%2FApp.tsx");
+    expect(citationHref(token(MISSING_PRD), "/p/GRPH/tracker")).toBe("/p/GRPH/prds/PRD-9#renamed-section");
+    expect(splitLabel("note @item:GRPH-1 tail")[1]).toMatchObject({ token: { raw: RESOLVED_ITEM } });
+  });
+
+  it("renders resolving and missing citations of each kind on a sketch node, and lists the missing ones above it", () => {
+    const scene = {
+      shapes: [
+        {
+          id: "a",
+          kind: "rectangle",
+          x: 0,
+          y: 0,
+          w: 200,
+          h: 40,
+          label: `${RESOLVED} ${MISSING_CODE} ${RESOLVED_ITEM} ${MISSING_ITEM} ${RESOLVED_STACK} ${MISSING_STACK}`,
+          style: "",
+        },
+        { id: "b", kind: "text", x: 0, y: 60, w: 180, h: 24, label: RESOLVED_PRD, style: "" },
+        { id: "c", kind: "ellipse", x: 0, y: 100, w: 180, h: 36, label: MISSING_PRD, style: "" },
+      ],
+      arrows: [],
+    };
+    const source = [
+      "## Diagram blocks",
+      "",
+      "```sketch",
+      JSON.stringify(scene),
+      "```",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} citationVerdicts={CITATION_VERDICTS} />);
+    const drawing = container.querySelector("[data-testid=sketch-drawing]")!;
+    expect(container.querySelector("#diagram-blocks")).not.toBeNull();
+    expectCitationLink(drawing, RESOLVED, "/code?sel=web%2Fsrc%2FApp.tsx", "resolved");
+    expectCitationLink(drawing, RESOLVED_ITEM, "/tracker?select=GRPH-1", "resolved");
+    expectCitationLink(drawing, RESOLVED_STACK, "/stack?component=web", "resolved");
+    expectCitationLink(drawing, RESOLVED_PRD, "/prds/PRD-2#diagram-blocks", "resolved");
+    expectUnresolved(drawing, MISSING_CODE, "moved file in the code graph");
+    expectUnresolved(drawing, MISSING_ITEM, "missing item");
+    expectUnresolved(drawing, MISSING_STACK, "removed component");
+    expectUnresolved(drawing, MISSING_PRD, "renamed section");
+    expect(drawing.querySelectorAll("[data-testid=unresolved-citation]")).toHaveLength(4);
+    expect(drawing.querySelector(`a[data-citation="${MISSING_CODE}"]`)!.getAttribute("data-citation-state")).not.toBe(
+      "resolved",
+    );
+  });
+
+  it("renders the same resolving and missing citations inside a mermaid node label", async () => {
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      `  A["${RESOLVED} ${MISSING_CODE}"]`,
+      `  B["${RESOLVED_ITEM} ${MISSING_ITEM}"]`,
+      `  C["${RESOLVED_STACK} ${MISSING_STACK}"]`,
+      `  D["${RESOLVED_PRD}"]`,
+      `  E["${MISSING_PRD}"]`,
+      "```",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} citationVerdicts={CITATION_VERDICTS} />);
+    const diagram = await within(container).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(diagram.querySelector("svg")).not.toBeNull();
+    expectCitationLink(diagram, RESOLVED, "/code?sel=web%2Fsrc%2FApp.tsx", "resolved");
+    expectCitationLink(diagram, RESOLVED_ITEM, "/tracker?select=GRPH-1", "resolved");
+    expectCitationLink(diagram, RESOLVED_STACK, "/stack?component=web", "resolved");
+    expectCitationLink(diagram, RESOLVED_PRD, "/prds/PRD-2#diagram-blocks", "resolved");
+    expectUnresolved(diagram, MISSING_CODE, "moved file in the code graph");
+    expectUnresolved(diagram, MISSING_ITEM, "missing item");
+    expectUnresolved(diagram, MISSING_STACK, "removed component");
+    expectUnresolved(diagram, MISSING_PRD, "renamed section");
+    expect(diagram.querySelectorAll('a[data-citation-state="resolved"]')).toHaveLength(4);
+    expect(diagram.querySelectorAll('a[data-citation-state="unresolved"]')).toHaveLength(4);
+  });
 });

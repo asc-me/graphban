@@ -32,11 +32,17 @@ needs to finish a signed-off item's merge, and without the flag the client is wh
 signed-off item whose head moved goes back to its author instead of staying done.
 
 **`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
-a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge —
-as the operator's own login, which is also the honest attribution. Children are refused `gh`
-by default for exactly that reason: it reaches outside the worktree with the credentials of
-whoever started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a
-failure, and the summary says what to install.
+a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge.
+When the box has a connected GitHub App that can reach the drain's repository, every drain
+`gh` call, GitHub API call and git push uses a repository-scoped installation token the host
+asks the box for (`POST /api/fleet/github-token`, GRPH-2632); the token is refreshed before
+it expires, and the drain's start line names the App as its identity. A box with no App, or
+a repository the App cannot reach, uses the operator's own `gh` login as today, and the
+start line says which and why. On GitHub the App is the author of those PRs, merges and
+pushes; Graphban's built-by, reviewed-by and merged-by still name the agents. Children are
+refused `gh` by default: it reaches outside the worktree with the credentials of whoever
+started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a failure,
+and the summary says what to install.
 
 **The drain wants gh 2.97.0 or later.** It reads a red check's Actions log with
 `gh api .../actions/jobs/<id>/logs --allow-escape-sequences`; from 2.97.0 gh refuses a log
@@ -71,9 +77,9 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc6` | **exactly `0.18.78rc6`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc8` | **exactly `0.18.78rc8`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
-| `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
+| `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
 | `agy` | `1.3.5` | 1.3 – 2.0 | workspace `.agents/mcp_config.json`; entry must be `serverUrl` (not `url` / `httpUrl`) | stdin — do **not** pass `--print`, it swallows the next argv token as the prompt | **yes** — `.agents/mcp_config.json` |
 | `dsh` | `0.2.0-rc.2` | 0.2 – 0.3 | `--patch <path>` Cordis YAML overlay (`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `url` + `headers`); `DSH_PERMISSION_MODE=danger-full-access` | stdin | **no** — private temp file |
@@ -397,9 +403,22 @@ A child that finishes with no token report is spend **unknown**, not zero. By de
 watcher warns once per attempt (a notice naming the attempt and item), counts it as 0 toward the
 cap, reports the count of unknown-spend children in each pass as a log line (not a hook-firing
 notice), and keeps starting work;
-`--strict-spend` on `install`/`until --on` opts into blocking new starts on an unreported attempt
-until a person runs `gbfleet service clear-spend` (GRPH-2713). The measured cap blocks at `--cap`
-either way. See [the standing watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
+`--strict-spend` on `install`/`until --on` opts into blocking new starts while any attempt in the
+window has no token report (GRPH-2713). The notice names how many there are and lists every
+attempt id — the first few, and a count of the rest, when there are many (GRPH-2737). Clear them
+in one call: `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
+`gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the last 24
+hours and clears nothing. The measured cap blocks at `--cap` either way. See [the standing
+watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
+
+A `prd-approved` watcher upgraded onto the shared drain record (`watch-prd-approved`) adopts
+a PRD that an older watcher left on its own per-PRD record. That record is the one
+`until --prd X --wave watch-prd-approved-X` created: a drain named X whose only PRD scope is
+X, recognised because this watcher's state directory still has `X.pid`. On the next cycle the
+watcher moves each opted-in PRD of that shape onto the shared record and logs the move. A
+drain it did not create — a different name, a person's `until --prd`, another credential —
+is left where it is. A PRD the watcher still cannot add raises a drain notice naming the PRD
+and the drain that holds it, not only a log line (GRPH-2753).
 
 | adapter | reports tokens | read from |
 |---|---|---|
@@ -1001,19 +1020,36 @@ run on a ChatGPT account wrote a file, exited 0 in 7 s and ended with `turn.comp
 `claude` gets `--dangerously-skip-permissions`; `cursor-agent` gets `--force`,
 `--approve-mcps` and `--trust`; `codex` gets `--dangerously-bypass-approvals-and-sandbox`. There is nobody to answer a prompt in a headless run.
 
-**`grok` gets nothing, and that is correct rather than an oversight.** This section used
-to name two vendors and say nothing about the third, which reads as "grok needs
-nothing" without ever claiming it. It does need nothing, and here is the measurement:
-grok's own user guide says headless mode "accepts a single prompt, executes it with
+**`grok` before 1.0.116 gets no approval flag. From 1.0.116, and on every 2.x build, it gets `--allow`.** On 1.0.25,
+grok's own user guide said headless mode "accepts a single prompt, executes it with
 **full tool access**, and returns the result" (user-guide 14). Tested rather than taken
 on trust — a child launched with no approval flag at all, stdout to a file, stdin
 `/dev/null`, no tty, was asked to create a file. It created it and exited 0.
+`--always-approve` (alias `--yolo`, or `--permission-mode bypassPermissions`) would
+have been a no-op on that binary, which is why a banner older than 1.0.116 is still
+not handed a flag: the 1.0.25 help this adapter was verified against does not list
+`--allow`, and an unknown flag fails the launch.
 
-That control matters because the obvious-looking change is wrong. grok has
-`--always-approve` (alias `--yolo`, or `--permission-mode bypassPermissions`), and its
-docs even recommend it for "Scripts, SDKs, CI, agent servers" — so adding it looks like
-an improvement. It would be a no-op dressed as a fix, justified by a hypothesis that a
-five-minute experiment disproves.
+That stopped being true by grok 1.0.116, and on grok 2.x. A headless run refuses a
+tool call it would have to ask about, and stderr names it once: `permission required:
+graphban__register_agent was not run, as a headless run cannot ask for approval`.
+The child exits without registering. Measured on grok 2.0.21, including the unified
+banner whose public version is still 1.x (`grok 2.0.21 (…, public 1.0.112) [unified]`,
+GRPH-2613), and again on grok 1.0.116, whose help lists `--allow` and which refused
+`graphban__ping` the same way. The support range compares the public version of a
+unified banner, so that grok launches; the approval flag follows the build number.
+It follows a grok banner only (`grok <version>`). Another program's `--version`
+is not a build: GNU `true` prints `true (GNU coreutils) 9.4`, and that 9.4 is
+not grok 2.x.
+
+From 1.0.116, and from build 2.0, the adapter passes `--allow` for `Read`, `Edit`,
+`Grep`, `Bash`, and `MCPTool(<name>__*)` for `graphban` and every other server in
+the seat. `--allow` can name those tools. `--permission-mode` and `--always-approve`
+are not passed: they would also approve web search, subagents and every other tool.
+
+`gbfleet doctor --adapter grok` makes one harmless MCP call (`ping` on a local
+stdio server) with the same flags a child of that version would get, and fails
+with grok's permission sentence when the call is refused.
 
 What *can* still stop a grok child is configuration rather than a missing flag: `deny`
 rules, hooks, and `ask` rules matching a shell command's segments apply on top of any

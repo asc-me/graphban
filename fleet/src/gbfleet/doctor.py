@@ -7,9 +7,11 @@ commits `.grok/config.toml` refuses at worktree creation; a rejected api key arr
 mid-wave looking like a partition; an adapter that cannot honour `--debug` says so after
 it has already spawned.
 
-None of those needs a child running to be answerable, except one. `gbfleet doctor
+None of those needs a child running to be answerable, except two. `gbfleet doctor
 --adapter qwen-code --model <m>` runs a single minimal prompt and reads the model
-Qwen Code recorded for it (GRPH-2662). Every other check still spawns nothing.
+Qwen Code recorded for it (GRPH-2662). `gbfleet doctor --adapter grok` makes one
+harmless MCP call (`ping`) and fails with grok's own permission sentence when the
+call is refused (GRPH-2732). Every other check still spawns nothing.
 
 **Three outcomes, not two.** A check that could not run reports `UNKNOWN` with the
 reason, and `UNKNOWN` is neither counted as success nor left out of the summary. Two
@@ -39,6 +41,7 @@ from pathlib import Path
 from . import __version__, headroom, hostos, server_compat
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
+from .adapters.grok import McpProbe, probe_grok_mcp_call
 from .adapters.qwen_code import FREE_SIGN_IN_CAUSE, probe_served_model
 from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
@@ -400,7 +403,11 @@ def probe_push(root: Path, remote: str) -> PushProbe:
     up-to-date branch answers "Everything up-to-date". GitHub refuses a read-only deploy
     key at the receive-pack handshake, so a dry run is enough to hear it.
     """
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    # GRPH-2632. The drain's push probe uses the same App token as the pushes that
+    # follow it: a host with no personal SSH key still builds when the App covers
+    # the repository. `git_env` is None when there is nothing to overlay.
+    from . import worktree as wt_mod
+    env = wt_mod.git_env(root) or {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
         proc = subprocess.run(
             ["git", "push", "--dry-run", "--no-verify", remote, f"HEAD:{PROBE_REF}"],
@@ -488,6 +495,54 @@ def check_adapter(report: Report, name: str) -> None:
     detail = f"{found.binary} — {found.version}"
     compared = getattr(found, "compared", "")  # GRPH-2613: which banner token was compared
     report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
+
+
+def check_grok_headless_mcp(report: Report, *, probe=None) -> None:
+    """One harmless MCP call. FAIL carries grok's permission sentence when refused.
+
+    `probe` replaces the grok process in tests. Production leaves it unset and
+    runs `probe_grok_mcp_call`. A binary `resolve` will not run is UNKNOWN: the
+    adapter line above is already the version refusal, and a second FAIL would
+    say the call was refused when it was never made.
+    """
+    name = "adapter grok headless mcp"
+    if probe is not None:
+        binary, reported, runner = Path("grok"), "", probe
+    else:
+        try:
+            found = resolve("grok")
+        except AdapterError as exc:
+            report.add(
+                name, UNKNOWN, f"not probed: {exc}",
+                "the adapter line above is the version refusal; this check needs a binary it can run",
+            )
+            return
+        binary, reported, runner = found.binary, found.version, probe_grok_mcp_call
+    try:
+        outcome = runner(binary, reported)
+    except Exception as exc:  # noqa: BLE001 — a probe that could not run is not a pass
+        report.add(name, UNKNOWN, f"the probe could not run: {exc}",
+                   "an unreadable probe is not a pass")
+        return
+    if not isinstance(outcome, McpProbe):
+        report.add(name, UNKNOWN, "the probe returned nothing this check can read",
+                   "an unreadable probe is not a pass")
+        return
+    if outcome.permission:
+        report.add(
+            name, FAIL, outcome.permission,
+            "headless grok refuses a tool call unless the launch passes --allow "
+            "for Read, Edit, Grep, Bash and MCPTool(<server>__*); a banner older "
+            "than 1.0.116 is not handed that flag",
+        )
+        return
+    if outcome.called:
+        report.add(name, PASS, "one harmless MCP tool call was not refused")
+        return
+    report.add(
+        name, UNKNOWN, outcome.detail or "the probe did not see a tool call",
+        "a missing call is not a pass",
+    )
 
 
 def check_qwen_model(report: Report, model: str, *, probe=None) -> None:
@@ -903,12 +958,14 @@ def run(
     surface_scan=None,
     model: str = "",
     qwen_probe=None,
+    grok_probe=None,
 ) -> Report:
     """Every check that can be made without spawning anything.
 
-    Except `model` with `adapter="qwen-code"`, which runs one prompt and reads the
-    usage record. Without `model`, nothing is spawned. `qwen_probe` replaces that
-    prompt in tests; production leaves it unset and uses `probe_served_model`.
+    Except two. `model` with `adapter="qwen-code"` runs one prompt and reads the
+    usage record. `adapter="grok"` makes one harmless MCP call.
+    `qwen_probe` and `grok_probe` replace those processes in tests; production
+    leaves them unset.
 
     `out` resolves at CALL time, not as a default. `out=sys.stdout` in the signature
     binds whatever stdout was when this module was imported, so anything that redirects
@@ -941,6 +998,8 @@ def run(
             check_claude_login(report)
         if adapter == "qwen-code" and str(model or "").strip():
             check_qwen_model(report, str(model).strip(), probe=qwen_probe)
+        if adapter == "grok":
+            check_grok_headless_mcp(report, probe=grok_probe)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")

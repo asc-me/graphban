@@ -637,6 +637,51 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         raise HTTPException(404, str(exc)) from exc
 
 
+class GithubTokenIn(BaseModel):
+    """A drain host's ask for a GitHub installation token (GRPH-2632, P134).
+
+    The repository is the drain's own pinned one — a host cannot ask for a repository its
+    drain does not cover. `host` is the hostname it declares with; `host_id` the saved id,
+    when it has one. Name `drain`, or `scope` when this key cannot name the drain.
+    """
+
+    project_id: str | None = None
+    agent_id: str
+    drain: str = ""
+    scope: str = ""
+    host: str
+    host_id: str | None = None
+
+
+@router.post("/github-token")
+def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """Mint one repository-scoped installation token for this drain host.
+
+    Authenticated by the drain credential, like `/drain-host`: the supervisor's coordination
+    with the box, not an agent's act (PRD-22 §4). No credential is a 401; a project this key
+    cannot write is a 404; an agent not on this key a 422. A box with no App, or a repository
+    the App does not reach, is a 422 naming which — the host falls back to the person's token.
+    The token is returned to the asking host only and recorded encrypted until it expires.
+    """
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.grant_github_token(
+            db, project_id=pid, agent_id=agent, api_key_id=key.id,
+            drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
+            host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 class DrainCycleIn(BaseModel):
     """One finished cycle on a host of a drain (GRPH-2627).
 
@@ -889,6 +934,36 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     if row.derived_at is None:
         return JSONResponse(status_code=202, content=harness_svc.row_dict(row))
     return harness_svc.row_dict(row)
+
+
+@router.get("/spend-limits")
+def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db),
+                     who=Depends(get_user_or_agent_key)):
+    """The deployment and org ceilings a standing watcher reads once a cycle (GRPH-2746).
+
+    The same two numbers a drain's spend block is bound by (`project_spend_limits`). Null is
+    "looked, and none is stated", never "not read" — a failed call is the unread answer, and
+    the watcher starts nothing that cycle. This route reads no items: spend in the window
+    stays on `/watcher-attempts`. A drain run does not call it; drain limits still ride on
+    the drain record.
+
+    Same credential split as `GET /drain-cycles`: a person names `project_id` and needs read
+    on it; a key reads a project it can write, defaulting to its own. Either refusal is 404,
+    the same answer as a project that does not exist. API-key-only answered 401 to a session,
+    which the cross-org read sweep treats as a leak.
+    """
+    from app.services.drains import project_spend_limits
+
+    if isinstance(who, ApiKey):
+        pid = _watcher_project(db, who, project_id)
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, who.id, project_id)
+        pid = project_id
+    got = project_spend_limits(db, pid)
+    return {"project_id": pid, "deployment": got["deployment"], "org": got["org"],
+            "org_basis": got["org_basis"]}
 
 
 @router.get("/watcher-attempts")

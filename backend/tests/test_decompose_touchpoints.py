@@ -233,8 +233,13 @@ def test_no_dependency_comes_from_a_create_beside_an_existing_package(client, au
 
     # No section waits on another through a create nobody proposed: before GRPH-2247,
     # "Partial baselines" and "Quick sample" each depended on "Drain" for `bench.py`.
-    assert {p["section"]: p["depends_on"] for p in proposals} == {
-        "Drain: one task per idle tick": [], "Partial baselines": [], "Quick sample": []}
+    # A shared-file edge (GRPH-2751) is a different reason: those sections edit the
+    # same bench module, so the later one may wait on the earlier.
+    for p in proposals:
+        for dep in p["depends_on"]:
+            assert "shares files with" in (dep.get("why") or ""), (p["section"], dep)
+            assert "bench.py" not in (dep.get("matched") or "")
+            assert "create" not in (dep.get("why") or "").lower()
     assert dry["unowned_creates"] == []
 
 
@@ -1118,3 +1123,137 @@ def test_a_request_does_not_invent_client_files_the_graph_lacks(
     assert routers, proposal["touchpoint_evidence"]
     assert "web/src/lib/api.ts" not in proposal["touchpoints"], proposal["touchpoints"]
     assert "web/src/lib/queries.ts" not in proposal["touchpoints"], proposal["touchpoints"]
+
+
+# ── GRPH-2751: a read symbol places the behavior, and shared files across sections order ──
+
+_SPEND = "fleet/src/gbfleet/spend.py"
+_CONFIG = "backend/app/config.py"
+_ENTITLEMENTS = "backend/app/services/entitlements.py"
+_WORK = "backend/app/work.py"
+_OTHER = "backend/app/other.py"
+
+
+def _p139_limits_graph():
+    """Backend definitions of the limits P139 names, plus the fleet spend check."""
+    return [
+        {"path": _CONFIG, "kind": "file", "name": "config.py",
+         "summary": "deployment settings including fleet_spend_cap"},
+        {"path": f"{_CONFIG}::fleet_spend_cap", "kind": "symbol", "name": "fleet_spend_cap",
+         "summary": "the deployment spend cap"},
+        {"path": _ENTITLEMENTS, "kind": "file", "name": "entitlements.py",
+         "summary": "org entitlements and org_spend_limit"},
+        {"path": f"{_ENTITLEMENTS}::org_spend_limit", "kind": "symbol",
+         "name": "org_spend_limit", "summary": "the org spend limit drains read"},
+        {"path": "backend/tests/test_entitlements.py", "kind": "file",
+         "name": "test_entitlements.py", "summary": "entitlements tests"},
+        {"path": _SPEND, "kind": "file", "name": "spend.py",
+         "summary": ("What a wave spent, and the budget that ends it. The watcher's "
+                     "strict hold names every unreported attempt in the window.")},
+        {"path": "fleet/src/gbfleet/cli.py", "kind": "file", "name": "cli.py",
+         "summary": "the gbfleet command line"},
+    ]
+
+
+def test_a_fleet_section_that_reads_a_backend_config_field_gets_the_behavior_file(
+        client, auth, monkeypatch):
+    """P139 "Limits a watcher reads" names `fleet_spend_cap` and `org_spend_limit`.
+
+    Those are values the watcher compares against. The work is the spend check
+    in `fleet/src/gbfleet/spend.py`. Sabotage: skip `_place_behavior_of_reads`
+    in `propose_touchpoints`.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Watcher spend\n\n"
+        "## Limits a watcher reads\n\n"
+        "Each cycle, the watcher reads the org limit for its project from the "
+        "server, the same value drains read through `org_spend_limit`. It applies "
+        "the lower of that and its own `--cap`, if given. If neither is stated, "
+        "it starts work with no spend check. Spend in the window is still read "
+        "from the attempt records, so status can report what was spent.\n\n"
+        "The deployment's `fleet_spend_cap` binds both drains and watchers.\n\n"
+        "## Acceptance\n- a watcher with no cap starts past any spend total\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Watcher limits", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p139_limits_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    limits = _by_section(dry)["Limits a watcher reads"]
+    assert _SPEND in limits["touchpoints"], limits["touchpoint_evidence"]
+    assert any("reads or compares" in (e.get("evidence") or "")
+               for e in limits["touchpoint_evidence"]), limits["touchpoint_evidence"]
+
+
+def test_changing_the_config_field_still_places_its_file(client, auth, monkeypatch):
+    """The control: "Change `fleet_spend_cap`" is work on the definition."""
+    _quiet_search(monkeypatch)
+    body = (
+        "# Cap\n\n"
+        "## The setting\n\n"
+        "Change `fleet_spend_cap` so a deployment can state a default.\n\n"
+        "## Acceptance\n- the setting is stored\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Change the cap", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p139_limits_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    setting = _by_section(dry)["The setting"]
+    paths = {t.split("::", 1)[0] for t in setting["touchpoints"]}
+    assert _CONFIG in paths, setting["touchpoint_evidence"]
+
+
+def test_sections_that_share_a_file_are_ordered(client, auth, monkeypatch):
+    """Two sections editing one file, neither naming the other, are not parallel.
+
+    Sabotage: drop the `propose_shared_file_links` call from `decompose`.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Shared file\n\n"
+        "## First change\n\n"
+        f"Edit `{_WORK}` to add the flag.\n\n"
+        "## Second change\n\n"
+        f"Edit `{_WORK}` to surface the flag.\n\n"
+        "## Acceptance\n"
+        "- First change: the flag is added\n"
+        "- Second change: the flag is surfaced\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Shared file", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], [
+        {"path": _WORK, "kind": "file", "name": "work.py", "summary": "the work flag"},
+    ])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = _by_section(dry)
+    assert _WORK in by["First change"]["touchpoints"], by["First change"]
+    assert _WORK in by["Second change"]["touchpoints"], by["Second change"]
+    deps = by["Second change"]["depends_on"]
+    assert any(d["section"] == "First change" for d in deps), deps
+    assert any("shares files with" in (d.get("why") or "") for d in deps), deps
+    assert by["First change"]["depends_on"] == []
+
+
+def test_sections_that_share_no_file_stay_unordered(client, auth, monkeypatch):
+    """The control: different files, no heading mention, no shared-file edge."""
+    _quiet_search(monkeypatch)
+    body = (
+        "# Separate files\n\n"
+        "## First change\n\n"
+        f"Edit `{_WORK}` to add the flag.\n\n"
+        "## Second change\n\n"
+        f"Edit `{_OTHER}` to record the result.\n\n"
+        "## Acceptance\n"
+        "- First change: the flag is added\n"
+        "- Second change: the result is recorded\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Separate files", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], [
+        {"path": _WORK, "kind": "file", "name": "work.py", "summary": "the work flag"},
+        {"path": _OTHER, "kind": "file", "name": "other.py", "summary": "the result"},
+    ])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = _by_section(dry)
+    assert by["Second change"]["depends_on"] == [], by["Second change"]["depends_on"]
+    assert by["First change"]["depends_on"] == []

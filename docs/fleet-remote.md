@@ -181,7 +181,10 @@ Two things the install prints that are worth reading rather than scrolling past:
 ### A standing PRD watcher starts only opted-in PRDs
 
 The unit above drains whatever is ready. `gbfleet until --on prd-approved` is a different job:
-a standing watcher that starts `until --prd` for a PRD, one PRD at a time per clone.
+a standing watcher that puts every approved, opted-in PRD with tasks on ONE drain record it
+owns and starts a single `until --drain <record>` for them all (GRPH-2729). One supervisor,
+one `--max-workers` and one spend cap across the PRDs; colliding items wait on the reservation
+item by item, so a stalled or long PRD does not hold a later one back.
 
 ```bash
 gbfleet service install --name grph-prd --every 300 -- \
@@ -198,12 +201,18 @@ gbfleet service install --name grph-prd --every 300 -- \
   starting work. The count of unknown-spend children is a log line in each pass, not a
   notice — it repeats every check, so it never fires the `--on-notify` hook. One silent child
   does not stop every PRD on the watcher. Pass `--strict-spend` (beside `--cap`, after `--`) to
-  opt into the hold: an unreported attempt then blocks new starts until a person runs
-  `gbfleet service clear-spend --name <unit> <attempt>`, which is the behaviour before
-  GRPH-2713. The measured cap blocks at `--cap` either way.
-- **Each cycle starts a drain only for a PRD that is `approved`, has `watcher_opt_in` set, and
-  has tasks filed**, and only when no drain for it is already running. Every other PRD is
-  skipped, one log line each, naming why:
+  opt into the hold: every unreported attempt in the window then blocks new starts until a
+  person clears them. The notice names how many there are and lists every attempt id (the first
+  few, plus a count, when there are many). One call clears all of them:
+  `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
+  `gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the window
+  and clears nothing (GRPH-2737). The measured cap blocks at `--cap` either way.
+- **Each cycle keeps the record in step with every PRD that is `approved`, has `watcher_opt_in` set, and
+  has tasks filed**, and starts one shared drain for them when none is already running.
+  A newly eligible PRD is added to the record and seated by the running child without a restart;
+  a PRD a person turns off or that is no longer approved is taken off the record on the next
+  cycle, its in-flight children left to finish. Every other PRD is skipped, one log line each,
+  naming why:
 
   ```
   watcher: GRPH-P41 skipped: status is 'review', not approved
@@ -213,6 +222,11 @@ gbfleet service install --name grph-prd --every 300 -- \
 
   Approval does not opt a PRD in. A person sets it on the PRD, or the project's
   `watcher_opt_in_on_approval` sets it when the PRD is approved.
+- **Merging stays each PRD owner's choice.** The shared drain is started with
+  `--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle.
+  A PRD that opts in while the drain is already running is landed on the next cycle; one
+  whose owner turns merge off is not. A PRD without merge opens PRs and stops. The
+  installer's own `--merge` or `--prd-merge` does not freeze the choice.
 - **A cycle that starts nothing exits 0.** That is not a drain of every approved PRD. A log of
   nothing but `skipped` lines, followed by exit 0, means the watcher found no PRD it was allowed
   to start. Read the reasons before reading the exit code.
