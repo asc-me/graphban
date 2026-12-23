@@ -228,7 +228,7 @@ function HarnessRow({ h, cells, read }: { h: MachineHarness; cells: TierFact[]; 
       <span className="font-medium text-fg">{title}</span>
       {h.vendor ? <span className="text-fg-2">{h.vendor}</span> : null}
       <span className="font-mono text-[12px] text-fg-2">{h.version || "—"}</span>
-      <span className="font-mono text-[11px] uppercase tracking-wide text-muted">{harnessStateLabel(h)}</span>
+      <span className="font-mono text-small uppercase tracking-wide text-muted">{harnessStateLabel(h)}</span>
       {read === "ready" ? (
         <span data-testid={`served-tier-${h.name}`} className="font-mono text-[12px] text-fg-2">
           {tiers || "serves no tier on this project"}
@@ -393,7 +393,7 @@ export function MachinesPanel() {
               <article key={m.id} className="rounded-md border border-line px-4 py-3" data-testid="machine-row">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h3 className="text-[14px] font-semibold">{name}</h3>
+                    <h3 className="text-lead font-semibold">{name}</h3>
                     <p className="mt-0.5 text-[13px] text-fg-2">
                       <span>{m.os || "—"}</span>
                       <span className="px-1.5 text-faint">·</span>
