@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -256,6 +256,30 @@ describe("Preamble document", () => {
     expect(await screen.findByTestId("preamble-version")).toHaveTextContent("v2");
     expect(screen.getByTestId("preamble-stale-sets")).toHaveTextContent("DS-1 · GRPH-P9 · pinned v1 · stale (preamble)");
   });
+
+  it("opens a diagram block beside a preview and keeps the body save", async () => {
+    const scene = JSON.stringify({
+      shapes: [{ id: "a", kind: "rectangle", x: 0, y: 0, w: 10, h: 10, label: "Start", style: null }],
+      arrows: [],
+    });
+    const body = ["Intro.", "", "```sketch", scene, "```"].join("\n");
+    mocks.specPreamble.mockResolvedValue(preamble({ body }));
+    mocks.putPreamble.mockResolvedValue(preamble({ version: 2, body }));
+    show("/prds/preamble");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Open sketch" }));
+    const editor = screen.getByTestId("diagram-text-editor");
+    expect(within(editor).getByTestId("diagram-preview")).toHaveTextContent("Start");
+    fireEvent.change(within(editor).getByTestId("diagram-source"), { target: { value: "{" } });
+    expect(within(editor).getByTestId("diagram-parse-error")).toHaveTextContent(
+      "did not render: the sketch is not valid JSON",
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mocks.putPreamble).toHaveBeenCalled());
+    const sent = mocks.putPreamble.mock.calls[0][1] as string;
+    expect(sent).toBe(["Intro.", "", "```sketch", "{", "```"].join("\n"));
+  });
 });
 
 describe("Set constraints document", () => {
@@ -337,5 +361,51 @@ describe("Set constraints document", () => {
     mocks.specDesignSet.mockRejectedValue(new NotFoundError("design set not found"));
     show("/prds/constraints/DS-nope");
     expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("Design set DS-nope was not found");
+  });
+});
+
+/** GRPH-2703 — one mermaid fence and one sketch fence, drawn through the real reader. */
+function diagramBody(): string {
+  const sketch = JSON.stringify({
+    shapes: [
+      { id: "a", kind: "rectangle", x: 8, y: 8, w: 80, h: 36, label: "Retry", style: "" },
+      { id: "b", kind: "ellipse", x: 140, y: 8, w: 80, h: 36, label: "Ok", style: "" },
+    ],
+    arrows: [{ from: "a", to: "b", label: "then" }],
+  });
+  return ["```mermaid", "flowchart LR", "  Begin[Begin] --> EndNode[End]", "```", "", "```sketch", sketch, "```"].join("\n");
+}
+
+async function expectBothDiagrams(root: HTMLElement) {
+  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  expect(diagram.querySelector("svg")).not.toBeNull();
+  const sketch = within(root).getByTestId("sketch-diagram");
+  expect(sketch.tagName).toBe("svg");
+  expect(sketch.querySelector("rect")).not.toBeNull();
+  expect(sketch.textContent).toContain("Retry");
+  expect(sketch.textContent).toContain("then");
+}
+
+describe("GRPH-2703 diagram blocks on spec surfaces", () => {
+  it("draws a mermaid diagram and a sketch in a PRD body", async () => {
+    mocks.prd.mockResolvedValue({ ...prd("draft"), body: diagramBody() });
+    mocks.specPrd.mockResolvedValue(facts("draft", false));
+    show("/prds/GRPH-P9");
+    await screen.findByTestId("spec-reader-kind");
+    await expectBothDiagrams(document.body);
+  });
+
+  it("draws a mermaid diagram and a sketch in a preamble", async () => {
+    mocks.specPreamble.mockResolvedValue(preamble({ body: diagramBody() }));
+    show("/prds/preamble");
+    const reader = await screen.findByTestId("preamble-reader");
+    await expectBothDiagrams(reader);
+  });
+
+  it("draws a mermaid diagram and a sketch in set constraints", async () => {
+    mocks.specDesignSet.mockResolvedValue({ ...set(false), body: diagramBody() });
+    show("/prds/constraints/DS-1");
+    const reader = await screen.findByTestId("constraints-reader");
+    await expectBothDiagrams(reader);
   });
 });

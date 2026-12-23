@@ -28,6 +28,7 @@ from gbfleet.worktree import (
     orphans,
     paths_unchanged,
     porcelain,
+    qualify_host,
     reap,
     resume,
     resume_bounced,
@@ -957,9 +958,9 @@ def test_recover_dry_run_changes_nothing(published: Path, forge):
 
 # --- a taken slot path, and a prune that removes finished checkouts (GRPH-2679) ---
 
-#: A saved host id, so the new cut is `gb/line-<host>-N` while the old checkout
-#: of `gb/line-N` still occupies `line-N`. An empty host skips that name as
-#: BranchExists and never reaches the collision.
+#: A saved host id, so the new cut is `gb/line-<host><clone>-N` (GRPH-2776)
+#: while the old checkout of `gb/line-N` still occupies `line-N`. An empty host
+#: skips that name as BranchExists and never reaches the collision.
 HOST = "81b7ab9d21fb6412"
 
 
@@ -1015,7 +1016,7 @@ def test_a_clean_worktree_on_another_branch_is_moved_aside_and_the_build_starts(
     assert wave.failures == []
     assert len(launched) == 1
     assert launched[0].path == old
-    assert launched[0].branch == f"gb/line-{HOST}-1"
+    assert launched[0].branch == f"gb/line-{qualify_host(git_repo, HOST)}-1"
     assert _git(git_repo, "rev-parse", "gb/line-1").strip() == tip
     aside = workspace / "line-1-held-gb-line-1"
     assert (aside / "old.txt").read_text(encoding="utf-8") == "unique\n"
@@ -1034,7 +1035,7 @@ def test_a_dirty_worktree_at_the_slot_path_is_left_and_the_next_path_is_used(
 
     assert wave.failures == []
     assert [tree.path for tree in launched] == [workspace / "line-2"]
-    assert launched[0].branch == f"gb/line-{HOST}-2"
+    assert launched[0].branch == f"gb/line-{qualify_host(git_repo, HOST)}-2"
     assert (old / "dirty.txt").read_text(encoding="utf-8") == "dirty\n"
     assert _git(old, "rev-parse", "--abbrev-ref", "HEAD").strip() == "gb/line-1"
 

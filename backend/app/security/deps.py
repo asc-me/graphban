@@ -5,7 +5,8 @@ import jwt
 
 from app.db import get_db
 from app.models import ApiKey, User
-from app.security.apikey import is_api_key, verify_api_key
+from app.models import Session as SessionRow
+from app.security.apikey import is_api_key, refusal_act, verify_api_key
 from app.security.jwt import decode_token
 from app.services import handles
 
@@ -30,10 +31,21 @@ def get_current_user(
     # carries a stale `tv` and is rejected even though its signature is still valid (AL-59).
     if payload.get("tv", 0) != user.token_version:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "token revoked")
+    # One sign-in revoked (gban logout, Settings' Sign out on a row) kills that session's
+    # access tokens too, not only its refresh (GRPH-P137). A token minted before sessions
+    # existed carries no sid and keeps validating on tv alone. Idle expiry is NOT checked
+    # here: an access token lives 30 minutes against a 14-day window, and the refresh is
+    # the gate that reads key activity — one PK lookup per request is the whole cost here.
+    sid = payload.get("sid")
+    if sid:
+        ses = db.get(SessionRow, sid)
+        if ses is None or ses.user_id != user.id or ses.revoked_at is not None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session revoked")
     # So the one refusal handler can attribute a `Refused` to who asked (GRPH-1158).
     if request is not None:
         pid = request.path_params.get("project_id") if hasattr(request, "path_params") else None
         request.state.actor = ("user", user.id, handles.project_handle(db, user, pid) or user.name)
+        request.state.session_id = sid
     return user
 
 
@@ -51,6 +63,12 @@ def get_agent_key(
             raw = candidate
     key = verify_api_key(db, raw or "")
     if key is None:
+        # An idled-out key says so in a field, not only in prose (GRPH-P137): `gban` and
+        # `gbfleet` renew THAT key from the machine's session and never guess from a bare 401.
+        if refusal_act(db, raw or "") == "idle":
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, {
+                "message": "api key idled out", "revoked_act": "idle",
+                "hint": "renew it from this machine's gban session (POST /api/api-keys/renew)"})
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid api key")
     if request is not None:
         request.state.actor = ("apikey", key.id, key.name or key.id)

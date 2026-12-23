@@ -772,6 +772,59 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
     return out
 
 
+def unreported_qwen_attempts(db: Session, api_key, since: datetime) -> list[dict]:
+    """qwen-code attempts on `api_key`'s project with both token counts still null
+    (GRPH-2715), reported at or after `since`.
+
+    A key with no project returns nothing: listing every project's gaps would be a
+    read this credential was not scoped to. An attempt with no enrolment is skipped,
+    because a back-fill posts by enrolment. Two agents on the same enrolment with
+    different worktrees yield `worktree: ""` — naming one would be a guess. The
+    window is `reported_at - wall_seconds` through `reported_at`; a row with no
+    wall time has no start, and the caller says so instead of searching a point.
+    """
+    key_project = getattr(api_key, "project_id", None)
+    if not key_project:
+        return []
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = (
+        select(AttemptTelemetry, Agent.worktree)
+        .outerjoin(Agent, Agent.enrolment_id == AttemptTelemetry.enrolment_id)
+        .where(AttemptTelemetry.adapter_launched == "qwen-code",
+               AttemptTelemetry.tokens_in.is_(None),
+               AttemptTelemetry.tokens_out.is_(None),
+               AttemptTelemetry.reported_at.is_not(None),
+               AttemptTelemetry.reported_at >= since,
+               AttemptTelemetry.enrolment_id.is_not(None),
+               AttemptTelemetry.project_id == key_project)
+    )
+    grouped: dict[str, list[tuple[AttemptTelemetry, str]]] = {}
+    for row, worktree in db.execute(stmt).all():
+        grouped.setdefault(row.id, []).append((row, worktree or ""))
+    out: list[dict] = []
+    for pairs in grouped.values():
+        row = pairs[0][0]
+        trees = {tree for _row, tree in pairs if tree}
+        worktree = trees.pop() if len(trees) == 1 else ""
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        wall = row.wall_seconds if isinstance(row.wall_seconds, int) and row.wall_seconds >= 0 \
+            else None
+        started = reported - timedelta(seconds=wall) if wall is not None else None
+        out.append({
+            "id": row.id,
+            "enrolment_id": row.enrolment_id,
+            "worktree": worktree,
+            "adapter": "qwen-code",
+            "started": started.isoformat() if started is not None else None,
+            "ended": reported.isoformat(),
+        })
+    out.sort(key=lambda item: item["ended"] or "")
+    return out
+
+
 def record_launch(db: Session, *, target: Target, winner: str | None,
                   runner_up: str | None = None, source: str | None = None,
                   adapter: str | None = None,
@@ -820,7 +873,8 @@ def record_launch(db: Session, *, target: Target, winner: str | None,
     return row
 
 
-def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetry:
+def record_exit(db: Session, *, target: Target, values: dict,
+                backfill: bool = False) -> AttemptTelemetry:
     """The runtime facts only the supervisor saw, posted at child exit.
 
     Addressed by the delegation when the caller knows it and by the SEAT when it does not —
@@ -831,6 +885,13 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     Idempotent by the merge rule rather than by refusing a second post: a supervisor that
     restarts and re-reports is doing the right thing, and a route that answered it with an
     error would train it to stop.
+
+    `backfill` is `gbfleet qwen-ledger` filling tokens on an attempt that already exited
+    (GRPH-2715). That post merges the counts and leaves `reported_at` and `report_count`
+    as they were: the watcher's 24-hour spend window and `unreported_qwen_attempts` both
+    key on `reported_at`, so moving it would pull last week's spend into today's window
+    and erase when the attempt actually ended. A first post with no `reported_at` still
+    stamps one — a back-fill of a row that never exited is still the report.
     """
     delegation, seat = target.delegation, target.seat
     if delegation is None and seat is None:
@@ -856,8 +917,10 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     if seat is not None and row.enrolment_id is None:
         row.enrolment_id = seat.id
     _merge(row, values)
-    row.report_count = (row.report_count or 0) + 1
-    row.reported_at = _now()
+    # A back-fill of an already-reported row is a token merge, not a new exit.
+    if not (backfill and row.reported_at is not None):
+        row.report_count = (row.report_count or 0) + 1
+        row.reported_at = _now()
     # Diff shape arriving after the outcome must re-tag: the set at derive-time had no
     # diff, and leaving it would make criterion 1's A2 unreachable whenever the supervisor
     # posted second (the ordinary order).
@@ -1001,6 +1064,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "wall_seconds": row.wall_seconds,
         "tokens_in": row.tokens_in,
         "tokens_out": row.tokens_out,
+        "token_source": row.token_source,
         "exit_meaning": row.exit_meaning,
         "session_id": row.session_id,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()

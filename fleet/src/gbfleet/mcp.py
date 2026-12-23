@@ -48,7 +48,8 @@ from .adapters import AdapterError, Tuning
 from .tiers import TierTable
 from . import matrix as matrix_mod
 from .client import Graphban, ProtocolError, ToolFailed
-from .lock import Acquired, Holder, describe_holder
+from .hostos import pid_is_alive, who_holds_file_check
+from .lock import Acquired, Holder, RepoLocked, acquire, describe_holder, release
 from .seat import Seat
 from .spawn import Child, LaunchFailed, Reason, stop
 from .progress import NEVER_WROTE
@@ -332,6 +333,11 @@ class Fleet:
     #: Not `Child.attached`, which is per-child and says that one was adopted from a
     #: previous roster rather than spawned here.
     attached: bool = False
+    #: Set when a write call takes the lock after this process attached read-only
+    #: (GRPH-2728). `serve` releases that lock on the way out. Left false when
+    #: `hold` owns the descriptor: releasing it here would close an fd the
+    #: context manager still closes.
+    releases_lock: bool = False
     #: GRPH-1012: the ref every child this process cuts, and the rule that named it —
     #: resolved ONCE, by `cli._serve_stdio` at startup or by the first `spawn` that finds it
     #: unset, and fixed for the life of the process like `tiers` and `shared`, so "what were
@@ -534,29 +540,81 @@ def _checked_tuning(adapter: str, tuning: "Tuning") -> "Tuning":
     return checked_tuning(adapter, tuning)
 
 
+#: Calls that write into the repository as THIS supervisor. Each one re-tries
+#: the lock first (GRPH-2728). `ps`, `stop` and `orphans` are not in here: while
+#: attached they are how a planner looks at and stops the holder's children
+#: without becoming a second supervisor (GRPH-881). A new write joins this set;
+#: a check pasted only onto `spawn` is how the frozen refusal comes back.
+_WRITE_CALLS = frozenset({"spawn"})
+
+
+def _readonly_refusal(fleet: Fleet, exc: RepoLocked) -> str:
+    """Why this write cannot proceed, from the lock file as it reads NOW.
+
+    `fleet.attached_holder` is who held the lock when this process started. That
+    pid can have exited weeks ago while the file names someone else, or names
+    them and the flock is free. The refusal never consults the snapshot
+    (GRPH-2728). A dead pid with the flock still taken is not "nobody": say the
+    pid is gone and name the command that shows who has the file open.
+    """
+    h = exc.holder
+    path = exc.path
+    if h is None:
+        # holder=None is NOT "nobody holds it": the lock file was empty, which is what a
+        # gc sweep leaves behind for the seconds its pass takes, and what a supervisor
+        # leaves before `hold` writes its record (GRPH-1011). Saying "free" would invite
+        # the planner to retry into the same refusal, and saying "nobody" would invite
+        # it to delete a live lock — the two readings `RepoLocked` refuses for the same
+        # reason.
+        who = "a process that has not written its record (possibly a gc sweep)"
+        liveness = ""
+        repo = fleet.repo
+    else:
+        who = describe_holder(h)
+        repo = h.repo
+        # pid <= 0 is not a process. `kill(0, 0)` signals our own group and would
+        # report that pid as alive.
+        alive = h.pid > 0 and pid_is_alive(h.pid)
+        if alive:
+            liveness = f" pid {h.pid} is alive."
+        else:
+            liveness = (
+                f" pid {h.pid} is not alive, but the lock is still held. "
+                f"Check who has it open: {who_holds_file_check(path)}."
+            )
+    return (
+        f"this supervisor is attached read-only: {repo} is held by {who}.{liveness} "
+        f"spawn refuses while another supervisor holds the lock "
+        f"(PRD-22 D-h). Lock: {path}"
+    )
+
+
+def _claim_for_write(fleet: Fleet) -> None:
+    """Take the repository lock if this process only attached read-only.
+
+    A free flock is taken and the call proceeds as the supervisor. A held one
+    raises ValueError from the current lock file, not from the attach-time
+    snapshot. A process that already holds the lock (`attached` false) is left
+    alone — asking again would refuse our own descriptor.
+    """
+    if not fleet.attached:
+        return
+    try:
+        acquired = acquire(fleet.repo)
+    except RepoLocked as exc:
+        raise ValueError(_readonly_refusal(fleet, exc)) from None
+    fleet.lock = acquired
+    fleet.attached = False
+    fleet.attached_holder = None
+    fleet.releases_lock = True
+
+
 def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
     """Dispatch one tool. Raises nothing the caller has to translate — failures return
     a message, and `handle` wraps them in `isError`."""
+    if name in _WRITE_CALLS:
+        _claim_for_write(fleet)
     if name == "spawn":
-        if fleet.attached:
-            h = fleet.attached_holder
-            # holder=None is NOT "nobody holds it": the lock file was empty, which is what a
-            # gc sweep leaves behind for the seconds its pass takes, and what a supervisor
-            # leaves before `hold` writes its record (GRPH-1011). Saying "free" would invite
-            # the planner to retry into the same refusal, and saying "nobody" would invite
-            # it to delete a live lock — the two readings `RepoLocked` refuses for the same
-            # reason.
-            who = (
-                describe_holder(h)
-                if h is not None
-                else "a process that has not written its record (possibly a gc sweep)"
-            )
-            raise ValueError(
-                f"this supervisor is attached read-only: "
-                f"{h.repo if h is not None else fleet.repo} is held by {who}. "
-                f"spawn refuses while another supervisor holds the lock "
-                f"(PRD-22 D-h). Lock: {fleet.repo}"
-            )
         adapter = args.get("adapter") or ""
         model = args.get("model") or ""
         tier = args.get("tier") or ""
@@ -614,7 +672,11 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
         # one child's work was started under a different item (GRPH-1053).
         orphan = wt_mod.take_resume(resumes, item or None)
         if orphan is not None:
-            slot = orphan.branch.rsplit("-", 1)[-1] or slot
+            # A `--late` divert's last segment is `late` or a sha, so two items
+            # in one wave shared `<wave>-late-resume` (GRPH-2736). The slot is
+            # the branch the divert was cut from, including a divert of a divert
+            # and an 8–40 hex `--late-<sha>` (worktree.resume_slot, GRPH-2735).
+            slot = wt_mod.resume_slot(orphan.branch) or slot
             try:
                 tree = wt_mod.resume(
                     fleet.repo, fleet.workspace / f"{wave}-{slot}-resume", orphan,
@@ -938,6 +1000,13 @@ def serve(fleet: Fleet, stdin: TextIO | None = None, stdout: TextIO | None = Non
             fleet.tick()
         except Exception as exc:  # noqa: BLE001 — shutdown must not fail on the way out
             fleet.wave.failures.append(f"final reap on shutdown failed: {exc}")
+        # A write that took the lock after a read-only attach owns the descriptor
+        # (GRPH-2728). Releasing here is the clean shutdown `hold` does for a
+        # process that had the lock from the start. The final tick above still
+        # ran while we held it.
+        if fleet.releases_lock and fleet.lock is not None:
+            release(fleet.lock)
+            fleet.releases_lock = False
 
 
 def _write(sink: TextIO, message: dict) -> None:

@@ -389,18 +389,19 @@ def _take_after_reclaim(fd: int) -> bool:
             time.sleep(0.05)
 
 
-@contextmanager
-def hold(repo: Path | str, state: Path | str | None = None, *,
-         idle_after: float | None = None) -> Iterator[Acquired]:
-    """Hold this repository for the duration of the block.
+def acquire(repo: Path | str, state: Path | str | None = None, *,
+            idle_after: float | None = None) -> Acquired:
+    """Take this repository's lock and keep it.
 
-    Raises `RepoLocked` if another supervisor has it. Never blocks and never waits:
-    a supervisor that queues behind another one is a supervisor nobody asked for.
+    The same rules as `hold`: raises `RepoLocked` if another supervisor has it,
+    never blocks, and stops a holder that has been idle for `idle_after` seconds
+    (default `IDLE_TAKEOVER_AFTER`). Unlike `hold`, the caller owns `Acquired.fd`
+    until `release`. `gbfleet mcp` uses that when a write finds the flock free
+    after this process attached read-only (GRPH-2728): the lock has to outlive
+    the call that took it.
 
-    A holder whose process is gone needs nothing from this function: the kernel
-    already dropped its flock. A holder that is still alive but has been idle for
-    `idle_after` seconds (default `IDLE_TAKEOVER_AFTER`) is stopped and the lock
-    is taken, and the resulting `Takeover` says `idle` rather than `crashed`.
+    A refused attempt closes its own descriptor and does not truncate. Truncating
+    then would erase the record of the supervisor that refused us.
     """
     root = repo_root(repo)
     path = lock_path(root, state)
@@ -409,13 +410,13 @@ def hold(repo: Path | str, state: Path | str | None = None, *,
     # O_CREAT without O_TRUNC: the previous holder's record is the crash signal, and
     # opening in "w" or "a" modes would destroy it or make it unwritable respectively.
     fd = os.open(path, os.O_RDWR | os.O_CREAT, _FILE_MODE)
-    acquired = False
-    reclaimed_idle = False
+    locked = False
     try:
         # `restrict_to_owner`, not `chmod`: O_CREAT's mode is masked by the umask on
         # POSIX and means almost nothing on Windows, and this file names the process
         # holding the repository (GRPH-584).
         restrict_to_owner(path)
+        reclaimed_idle = False
         try:
             lock_exclusive(fd)
         except AlreadyLocked:
@@ -433,7 +434,7 @@ def hold(repo: Path | str, state: Path | str | None = None, *,
                 _raw, parsed = _read_holder(fd)
                 raise RepoLocked(path, parsed, idle_after=limit) from None
 
-        acquired = True
+        locked = True
         previous = read_at(fd, 4096, 0).decode("utf-8", "replace").strip()
         if previous:
             takeover = Takeover(
@@ -455,18 +456,13 @@ def hold(repo: Path | str, state: Path | str | None = None, *,
 
         taken = Acquired(path=path, holder=holder, takeover=takeover, fd=fd)
         object.__setattr__(taken, "_span", len(payload))
-        yield taken
-    finally:
-        # Empty on the way out, so the next supervisor can tell a clean shutdown from a
-        # crash. Best-effort: if this fails we are already unwinding, and a spurious
-        # takeover report is a far better failure than a lost one.
-        #
-        # ONLY if we actually acquired. Truncating unconditionally means a refused
-        # attempt erases the record of the supervisor that refused it — after which
-        # nothing can name the holder, and when that holder eventually crashes its
-        # successor finds an empty file and starts blind. Every visible symptom of that
-        # bug is a lock that works.
-        if acquired:
+        return taken
+    except BaseException:
+        # ONLY truncate when we actually acquired. Truncating a refusal erases the
+        # record of the supervisor that refused it — after which nothing can name the
+        # holder, and when that holder eventually crashes its successor finds an empty
+        # file and starts blind. Every visible symptom of that bug is a lock that works.
+        if locked:
             try:
                 os.ftruncate(fd, 0)
             except OSError:
@@ -474,6 +470,52 @@ def hold(repo: Path | str, state: Path | str | None = None, *,
         # Safe on the refused path too: flock is held per open file description, so
         # closing ours does not release theirs.
         os.close(fd)
+        raise
+
+
+def release(acquired: Acquired) -> None:
+    """Empty the holder record and close the descriptor `acquire` returned.
+
+    Empty on the way out, so the next supervisor can tell a clean shutdown from a
+    crash. Best-effort: if the truncate fails we still close, and a spurious
+    takeover report is a far better failure than a lost one. A second call is a
+    no-op — `serve` and a test can both reach this on the way out.
+    """
+    fd = acquired.fd
+    if fd < 0:
+        return
+    object.__setattr__(acquired, "fd", -1)
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@contextmanager
+def hold(repo: Path | str, state: Path | str | None = None, *,
+         idle_after: float | None = None) -> Iterator[Acquired]:
+    """Hold this repository for the duration of the block.
+
+    Raises `RepoLocked` if another supervisor has it. Never blocks and never waits:
+    a supervisor that queues behind another one is a supervisor nobody asked for.
+
+    A holder whose process is gone needs nothing from this function: the kernel
+    already dropped its flock. A holder that is still alive but has been idle for
+    `idle_after` seconds (default `IDLE_TAKEOVER_AFTER`) is stopped and the lock
+    is taken, and the resulting `Takeover` says `idle` rather than `crashed`.
+
+    The lock dies with the block. A caller that has to keep it — an `mcp` that
+    attached read-only and later finds the flock free — uses `acquire`/`release`.
+    """
+    taken = acquire(repo, state, idle_after=idle_after)
+    try:
+        yield taken
+    finally:
+        release(taken)
 
 
 def probe(repo: Path | str, state: Path | str | None = None) -> None:

@@ -48,8 +48,11 @@ def test_rotate_refusals(client, auth):
     _set(wave["id"], fleet_wave="W1")
     gone = _mint(client, auth)
     client.delete(f"/api/api-keys/{gone['id']}", headers=auth)
-    setup = _mint(client, auth, origin="gban_setup")
-    swamp = _mint(client, auth, origin="gban_swamp_setup")
+    # Setup uniqueness is per session+project: a second setup mint on the same
+    # project replaces the first, so these two refusals need two projects.
+    swamp_pid = client.post("/api/projects", json={"name": "RotS"}, headers=auth).json()["id"]
+    setup = _mint(client, auth, origin="gban_setup", project_id=pid)
+    swamp = _mint(client, auth, origin="gban_swamp_setup", project_id=swamp_pid)
     for k in (sync, wave, gone, setup, swamp):
         r = client.post(f"/api/api-keys/{k['id']}/rotate", json={}, headers=auth)
         assert r.status_code == 409, (k["id"], r.text)

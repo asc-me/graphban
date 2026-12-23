@@ -107,7 +107,8 @@ class User(Base):
     license_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     memberships: Mapped[list[Membership]] = relationship(back_populates="user")
-    api_keys: Mapped[list[ApiKey]] = relationship(back_populates="user")
+    api_keys: Mapped[list[ApiKey]] = relationship(
+        back_populates="user", foreign_keys="ApiKey.user_id")
 
 
 class UserPreference(Base):
@@ -628,6 +629,9 @@ class Machine(Base):
     os: Mapped[str] = mapped_column(String, default="")
     gban_version: Mapped[str] = mapped_column(String, default="")
     gbfleet_version: Mapped[str] = mapped_column(String, default="")
+    # Each row is one roster harness. The last test the box holds (GRPH-2761) is
+    # `test_state`, `tested_at` and `last_available_at` on that row. JSON only: no new
+    # column, and a row with no dated test is not `available`.
     harnesses: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # The harness bridge token `gban` read from `harness.json` (GRPH-2084), kept only from a
     # same-host report and only as `secrets.encrypt` output. Never returned by any read.
@@ -637,6 +641,36 @@ class Machine(Base):
     fail_count: Mapped[int] = mapped_column(Integer, default=0)
     first_reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Session(Base):
+    """One sign-in (GRPH-P137 Sessions, migration 0299).
+
+    Every `gban login` (password or `--pair`) and every browser sign-in writes one row. The
+    refresh token carries its id (`sid`), so a refresh of a revoked session is refused, and
+    `gban logout` / Settings' Sign out revoke exactly one session while `User.token_version`
+    stays the sign-out-everywhere lever (bumping it revokes every row here).
+
+    `machine_id` is the random id `gban` keeps in its home directory — the same value
+    `Machine` is keyed by — stored as the plain id, NOT a FK: a sign-in may precede the
+    machine's first report, and removing a machine row must not erase where a sign-in
+    happened. `label` is the display name captured at sign-in (the hostname for a CLI).
+
+    The idle window is the refresh lifetime (`settings.refresh_token_days`), counted from
+    the last activity by the session OR by any live key it owns (`ApiKey.session_id`), so a
+    drain that runs every day keeps its session alive without a `gban` command.
+    """
+
+    __tablename__ = "sessions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # ses_...
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String)  # cli | browser
+    machine_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    label: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Membership(Base):
@@ -2611,8 +2645,26 @@ class ApiKey(Base):
     # verify_api_key rejects a key that is past expiry or revoked.
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    # The session this key belongs to (GRPH-P137, migration 0299). NULL = no session owns
+    # it — a key minted before sessions existed, or one a later surface mints without one.
+    # Key owners (GRPH-2720) records the owner at mint; this link is what lets a session's
+    # idle window read the activity of the keys it owns, and Settings count them per session.
+    session_id: Mapped[str | None] = mapped_column(ForeignKey("sessions.id"), nullable=True, index=True)
+    # Exactly one owner after GRPH-2720 (migration 0300): `session`, `person`, or `org`.
+    # NULL = minted before owners; those keys keep working (GRPH-2722 adopts them).
+    owner_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    # The single act that revoked this key: sign_out, idle, adoption, owner_ending, or
+    # person. NULL on a live key, and on a key revoked before this column existed.
+    revoked_act: Mapped[str | None] = mapped_column(String, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set when `revoked_act` is `person`: who pressed Revoke. NULL otherwise.
+    revoked_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    # The key that replaced this one (setup replace, adoption, renewal). History: stays
+    # set even after the successor is itself revoked.
+    successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
 
-    user: Mapped[User] = relationship(back_populates="api_keys")
+    user: Mapped[User] = relationship(back_populates="api_keys", foreign_keys=[user_id])
 
 
 class SyncState(Base):
@@ -3501,7 +3553,9 @@ class Delegation(Base):
     declared_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     declared_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     note: Mapped[str] = mapped_column(String(200), default="")
-    # signed_off | bounced | blocked | released — set once, at the transition.
+    # signed_off | bounced | blocked | released | stale_base — set once, at the transition.
+    # `stale_base` is a drain that handed the child a base from before a dependency
+    # merged (GRPH-2778). It is not a failed attempt and does not escalate.
     outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # withdrawn (the owner re-delegated) | superseded (someone else claimed the item).
     closed_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -3631,6 +3685,10 @@ class AttemptTelemetry(Base):
     wall_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_out: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: GRPH-2715. Where those counts came from: `ledger` (Qwen's usage file, because the
+    #: stream had none) or `stream` (the vendor result record). NULL is unreported, or a
+    #: row from before this column. Not the launch `chosen_source`.
+    token_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 256: the gbagent budget-exhaust sentence is 76 chars and the handoff
     # refusal is longer; VARCHAR(64) truncated them on Postgres (GRPH-819).
     exit_meaning: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -5671,4 +5729,4 @@ for _child in (GrillTurn, GrillDimension, Verdict, PrdVersion, PrdRequestLink):
 
 # The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and
 # every `from app.models import ...` see it like any other table.
-from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope  # noqa: E402,F401
+from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope, DrainToken  # noqa: E402,F401

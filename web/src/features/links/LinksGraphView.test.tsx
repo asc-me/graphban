@@ -51,12 +51,23 @@ function link(id: number, a: string, b: string): GraphLink {
   return { id, a, b, type: "dependency", confidence: 1, reason: "r" };
 }
 
-/** 1,500 items: GRPH-1..200 open, GRPH-201..1500 done; each a link to its successor. */
-function bigProject() {
+/**
+ * Open versus done is a count, not a wall clock (GRPH-1536). Layout is mocked;
+ * the view still mounts a button per id, and a 1,500-node chain exceeded
+ * vitest's 5s budget on the loaded frontend job (run 51001425008) while the
+ * same test finished in 381ms alone. A short chain still proves done ids stay
+ * out of the layout until Include done. Do not grow it back into a paint of
+ * every done item, and do not raise the timeout to hide that.
+ */
+const OPEN = 4;
+const DONE = 3;
+
+function project() {
+  const total = OPEN + DONE;
   const items: Item[] = [];
-  for (let i = 1; i <= 1500; i++) items.push(item(`GRPH-${i}`, i <= 200 ? "in_progress" : "done"));
+  for (let i = 1; i <= total; i++) items.push(item(`GRPH-${i}`, i <= OPEN ? "in_progress" : "done"));
   const links: GraphLink[] = [];
-  for (let i = 1; i < 1500; i++) links.push(link(i, `GRPH-${i}`, `GRPH-${i + 1}`));
+  for (let i = 1; i < total; i++) links.push(link(i, `GRPH-${i}`, `GRPH-${i + 1}`));
   return { items, links };
 }
 
@@ -88,21 +99,23 @@ afterEach(() => {
 });
 
 describe("open work by default (GRPH-2149)", () => {
-  it("lays out only the 200 open nodes, and Include done restores the rest", async () => {
-    const { items, links } = bigProject();
+  it("lays out only the open nodes, and Include done restores the rest", async () => {
+    const { items, links } = project();
     mocked.links.mockResolvedValue(links);
     mocked.items.mockResolvedValue(items);
     show();
 
-    await graph(200);
+    await graph(OPEN);
     // Every layout run so far was over open work only — done never reached the layout.
     expect(layoutCalls.length).toBeGreaterThan(0);
-    expect(layoutCalls.every((ids) => ids.length === 200)).toBe(true);
-    expect(layoutCalls.at(-1)!.every((id) => Number(id.slice(5)) <= 200)).toBe(true);
+    expect(layoutCalls.every((ids) => ids.length === OPEN)).toBe(true);
+    expect(layoutCalls.at(-1)!.every((id) => Number(id.slice(5)) <= OPEN)).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: /include done/i }));
-    await graph(1500);
-    expect(layoutCalls.at(-1)).toHaveLength(1500);
+    await graph(OPEN + DONE);
+    const restored = layoutCalls.at(-1)!;
+    expect(restored).toHaveLength(OPEN + DONE);
+    expect(restored.some((id) => Number(id.slice(5)) > OPEN)).toBe(true);
   });
 });
 

@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -271,7 +271,9 @@ def _parser() -> argparse.ArgumentParser:
         description=("`serve` runs the bridge; `install` makes it a user-level service "
                      "(launchd / systemd) that restarts it when it cannot bind. It binds "
                      "loopback, plus the Docker bridge address on Linux — never 0.0.0.0, a "
-                     "LAN or a Wi-Fi interface — and every request needs the bridge token."))
+                     "LAN or a Wi-Fi interface — and every request needs the bridge token. "
+                     "`test <name>` runs one short prompt through that harness. "
+                     "`list` prints every roster harness on this machine."))
     hdo = hcmd.add_subparsers(dest="harness_act", required=True)
     for name, text in (("serve", "run the bridge in the foreground (what the service runs)"),
                        ("install", "mint the token, write and load the service"),
@@ -284,6 +286,14 @@ def _parser() -> argparse.ArgumentParser:
             hp.add_argument("--host", action="append", default=None, metavar="ADDR",
                             help="address to bind, repeatable; loopback or the Docker gateway "
                                  "only (default: loopback, plus the Docker gateway on Linux)")
+    test_cmd = hdo.add_parser(
+        "test", help="run one short prompt through a harness and print the reply")
+    test_cmd.add_argument("name", help="harness name, as the roster spells it")
+    list_cmd = hdo.add_parser(
+        "list", help="print every roster harness, its state, and the tier it serves")
+    list_cmd.add_argument(
+        "--rescan", action="store_true",
+        help="re-detect and send a fresh harness report")
 
     scan_cmd = sub.add_parser(
         "scan", help="run the installed code-health scanners at a sha and record them",
@@ -405,6 +415,23 @@ def _parser() -> argparse.ArgumentParser:
                               help="the default branch (default: origin's HEAD, else main)")
     rules_import.add_argument("--repo", default=None,
                               help="repository to read (default: the current directory)")
+
+    prd_cmd = sub.add_parser(
+        "prd", help="copy an approved PRD baseline into the decompose corpus")
+    prd_do = prd_cmd.add_subparsers(dest="act", required=True)
+    prd_export = prd_do.add_parser(
+        "export", help="write one approved baseline into the corpus",
+        description=("Reads GET /api/prds/{id}/baseline and writes the whole body to "
+                     "backend/tests/fixtures/prds/<id>.md with a version header. The "
+                     "file is a frozen copy: a later revision of the PRD does not "
+                     "change it. --corpus is required so a bare export cannot write "
+                     "somewhere else."))
+    prd_export.add_argument("prd_id", help="GRPH-Pnnn")
+    prd_export.add_argument(
+        "--corpus", action="store_true", required=True,
+        help="write backend/tests/fixtures/prds/<id>.md")
+    prd_export.add_argument("--repo", default=None,
+                            help="repository to write into (default: the current checkout)")
     return parser
 
 
@@ -447,7 +474,10 @@ def cmd_login(args) -> int:
         # same rule criterion 4 applies to an expired session applies to a cancelled login.
         print(f"\n{PROG}: cancelled", file=sys.stderr)
         return EXIT_REFUSED
-    return _finish_login(args, url, email, login(url, email, password))
+    ident = machine_mod.identity()
+    return _finish_login(args, url, email,
+                         login(url, email, password,
+                               machine_id=ident["machine_id"], label=ident["label"]))
 
 
 def _login_pair(args, url: str) -> int:
@@ -466,13 +496,15 @@ def _pair_wait(url: str) -> dict | None:
     print(f"{PROG}: open the quick-start dialog in {url} (step 3) and enter this code:\n\n"
           f"       {code}\n\n     waiting for approval (expires in "
           f"{int(started.get('expires_in', 0)) // 60} min)…", file=sys.stderr)
+    ident = machine_mod.identity()
     deadline = time.monotonic() + float(started.get("expires_in", 600))
     interval = max(float(started.get("interval", 3)), 0.0)
     try:
         while time.monotonic() < deadline:
             time.sleep(interval)
             try:
-                got = pair_poll(url, started.get("device_code", ""))
+                got = pair_poll(url, started.get("device_code", ""),
+                                machine_id=ident["machine_id"], label=ident["label"])
             except Refused:
                 print(f"{PROG}: the code expired or was already used. Run `{PROG} login --pair` "
                       f"again.", file=sys.stderr)
@@ -542,7 +574,16 @@ def cmd_logout(args) -> int:
     url = _server(args)
     told_server, why = False, ""
     try:
-        authenticated(url).call("POST", "/api/auth/logout")
+        client = authenticated(url)
+        try:
+            # Revoke THIS machine's session only (GRPH-P137) — not the person's other
+            # sign-ins. The server reads the session from the validated access token.
+            client.call("POST", "/api/auth/session/logout")
+        except Refused as exc:
+            if exc.status != 404:
+                raise
+            # A server from before sessions: the only lever it has is sign-out-everywhere.
+            client.call("POST", "/api/auth/logout")
         told_server = True
     except NoSession:
         # Already dead server-side. Not an error: the person asked to be logged out and they
@@ -2293,6 +2334,29 @@ def cmd_keys(args) -> int:
     return 0
 
 
+def cmd_prd(args) -> int:
+    """`prd export <id> --corpus` (GRPH-2768). One GET, then one file."""
+    if args.act != "export" or not args.corpus:
+        print(f"{PROG}: usage: {PROG} prd export GRPH-Pnnn --corpus", file=sys.stderr)
+        return EXIT_REFUSED
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    repo = playbooks.checkout(start)
+    if repo is None:
+        print(f"{PROG}: {start} is not a git checkout, so there is nowhere to write "
+              f"the corpus.", file=sys.stderr)
+        return EXIT_REFUSED
+    url = _server(args)
+    client = authenticated(url, act="prd export")
+    try:
+        path = prd_mod.export_corpus(client, repo, args.prd_id)
+    except prd_mod.ExportError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    # Path stringifies with backslashes on Windows. The line is a repo path.
+    print(f"{PROG}: wrote {path.relative_to(repo).as_posix()} from the approved baseline")
+    return 0
+
+
 def cmd_rules(args) -> int:
     repo = Path(args.repo) if args.repo else Path.cwd()
     if args.ci_template:
@@ -2322,10 +2386,20 @@ def cmd_rules(args) -> int:
 
 
 def cmd_harness(args) -> int:
-    """`harness serve|install|uninstall|status` (GRPH-P106 Bridge). Needs no session: the
-    bridge's credential is its own token."""
+    """`harness serve|install|uninstall|status|test|list` (GRPH-P106 Bridge, GRPH-2762, GRPH-2764).
+
+    `test` needs no session to run the prompt. Sending the result does, and a box that
+    cannot be reached is printed as UNKNOWN rather than failing the line that showed
+    the reply. `list` prints without a session; the tier map and `--rescan` name the
+    server when they cannot be reached."""
     h = harness_mod
     try:
+        if args.harness_act == "list":
+            return h.list_command(server=args.server, project=args.project,
+                                  rescan=args.rescan, as_json=args.as_json)
+        if args.harness_act == "test":
+            return h.test_command(args.name, server=args.server, project=args.project,
+                                  as_json=args.as_json)
         if args.harness_act == "serve":
             return h.serve(port=args.port, hosts=args.host)
         if args.harness_act == "install":
@@ -2485,7 +2559,8 @@ def cmd_update(args) -> int:
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
-            "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
+            "clean": cmd_clean, "rules": cmd_rules, "prd": cmd_prd, "harness": cmd_harness,
+            "server": cmd_server}
 
 
 def _poll(args) -> None:

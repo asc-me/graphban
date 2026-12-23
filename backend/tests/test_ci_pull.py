@@ -167,8 +167,53 @@ def test_a_completed_failure_is_suite_green_failed_and_names_the_check(db, monke
         items_svc.refuse_if_pr_cooling_down(db, item, [], commit=head)
     assert f"unit ({conclusion})" in str(exc.value)
     assert "BOUNCE" in str(exc.value)
-    ci_pull.run_once(db, now=10_000)
+
+
+def test_a_rerun_that_passes_at_the_same_head_is_pulled(db, monkeypatch):
+    """GRPH-2745. A recorded failure keeps the head on the poll gap. The later
+    green attempt is written, and sign_off's suite_green check reads that pass.
+    A pass is not polled again. A still-red re-read does not append a second
+    failure — evidence would grow once a minute for a PR that stays red."""
+    head = _sha("rerun-green")
+    item = _item(db, head=head)
+    state = {"conclusion": "failure"}
+
+    def responder(url, headers):
+        return _ok(url, headers, [_check(
+            "e2e", conclusion=state["conclusion"],
+            url="https://github.com/asc-me/graphban/actions/runs/51159757791")])
+
+    calls = _github(monkeypatch, responder)
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    assert [p["passed"] for _, preds in _suite(item) for p in preds] == [False]
+    with pytest.raises(items_svc.PRCINotGreen) as exc:
+        items_svc.refuse_if_pr_cooling_down(db, item, [], commit=head)
+    assert "e2e (failure)" in str(exc.value)
+
+    # Inside the gap the failed head is not fetched again.
+    ci_pull.run_once(db, now=59)
     assert len(calls) == 1
+    # A re-read that is still red polls, and does not write the failure twice.
+    ci_pull.run_once(db, now=60)
+    db.refresh(item)
+    assert len(calls) == 2
+    assert [p["passed"] for _, preds in _suite(item) for p in preds] == [False]
+
+    state["conclusion"] = "success"
+    ci_pull.run_once(db, now=120)
+    db.refresh(item)
+    assert len(calls) == 3
+    flags = [p["passed"] for _, preds in _suite(item) for p in preds]
+    assert flags == [False, True]
+    # The check sign_off calls. The earlier failure stays on the item; the
+    # newer pass is what the gate reads, so this does not raise.
+    assert items_svc.refuse_if_pr_cooling_down(db, item, [], commit=head) == []
+    assert items_svc.CI_PREDICATE in items_svc.attested_predicates(
+        item.evidence, commit=head)
+
+    ci_pull.run_once(db, now=10_000)
+    assert len(calls) == 3
 
 
 def test_skipped_beside_success_is_still_a_pass(db, monkeypatch):

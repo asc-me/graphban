@@ -66,11 +66,29 @@ S_TAG = "tier:s"
 #: `s` itself is here: a failed S attempt is retried on S with no cap (owner decision).
 ESCALATES_TO_S = ("frontier", "s")
 FAILED_OUTCOMES = ("bounced", "blocked", "released")
+#: GRPH-2778. The drain handed the child a base from before the dependency merged, and
+#: the child blocked asking for a re-cut. That is the drain's stale slot, not a failed
+#: attempt: it is recorded, and it does not escalate the next tier.
+STALE_BASE_OUTCOME = "stale_base"
 STATES = ("open", "claimed", "finished", "expired", "closed")
 BASES = ("none", "bounced", "blocked", "released", "previous")
 CLOSE_REASONS = ("withdrawn", "superseded")
-OUTCOMES = ("signed_off", "bounced", "blocked", "released")
+OUTCOMES = ("signed_off", "bounced", "blocked", "released", STALE_BASE_OUTCOME)
 CHECKLISTS = ("mcp_tool", "migration", "frontend", "docs")
+
+
+def stale_base_block(text: str) -> bool:
+    """True when a block says the drain handed the child a base that predates the merge.
+
+    The incident's child wrote that a person had to re-cut the branch from current main.
+    "stale base" is the same fact said in the words the acceptance uses. A block about
+    the work itself does not match, and still escalates.
+    """
+    low = " ".join((text or "").lower().split())
+    if "stale base" in low or "stale slot" in low:
+        return True
+    recut = "re-cut" in low or "recut" in low
+    return recut and ("current main" in low or "origin/main" in low)
 UNDECLARED = "undeclared"
 
 #: D17: the brief's caps. Response size never touches the manifest ceiling.
@@ -354,10 +372,13 @@ def _s_tier_basis(db: Session, item: Item) -> str:
     bounced, blocked or lost its lease; else `planner` — whoever asked for S without that history
     chose it (GRPH-P118). Rows with no outcome (withdrawn, superseded, expired, open) taught
     nothing, so a re-delegation after a withdraw still reads the failure behind it."""
-    last = db.scalars(select(Delegation).where(Delegation.item_id == item.id,
-                                               Delegation.outcome.is_not(None))
-                      .order_by(Delegation.created_at.desc(), Delegation.id.desc())
-                      .limit(1)).first()
+    last = db.scalars(select(Delegation).where(
+        Delegation.item_id == item.id,
+        Delegation.outcome.is_not(None),
+        # A stale-base block taught nothing about the work (GRPH-2778). The failure
+        # behind it, if there is one, is still what escalates.
+        Delegation.outcome != STALE_BASE_OUTCOME,
+    ).order_by(Delegation.created_at.desc(), Delegation.id.desc()).limit(1)).first()
     if (last is not None and last.requested_tier in ESCALATES_TO_S
             and last.outcome in FAILED_OUTCOMES):
         return "escalation"
@@ -397,6 +418,9 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
             if suggested is not None:
                 return suggested
         return {"value": "cheap", "basis": "none"}
+    if previous.outcome == STALE_BASE_OUTCOME:
+        # The drain's stale cut. Same tier again; nothing was learned about the work.
+        return {"value": previous.requested_tier, "basis": "previous"}
     if previous.outcome in FAILED_OUTCOMES:
         if previous.requested_tier in ESCALATES_TO_S:
             return {"value": "s", "basis": "escalation"}

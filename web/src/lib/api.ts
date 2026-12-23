@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
-import type { Machine, ConnectedRepos, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
+import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -355,6 +355,18 @@ async function requestText(path: string, retry = true): Promise<string> {
   return res.text();
 }
 
+/** One row of POST /documents/citations/resolve. `unresolved` is a finished check. */
+export interface DiagramCitation {
+  token: string;
+  status: "resolved" | "unresolved";
+  reason: string;
+}
+
+/** The whole document's citations, in the order sent. Empty means the document had none. */
+export interface DiagramCitationBatch {
+  citations: DiagramCitation[];
+}
+
 /** GRPH-1529: what `POST /items/{id}/answer` says about who answered and whether a drain is live. */
 export interface AnswerWaitResult {
   answered_by?: string;
@@ -440,8 +452,9 @@ export const api = {
     return this.me();
   },
   async logout() {
-    // Best-effort server-side revocation (AL-59): bumps token_version so this
-    // session's refresh token can't outlive the logout. Clear locally regardless.
+    // Best-effort server-side revocation (AL-59): bumps token_version and revokes every
+    // session row (GRPH-P137), so no refresh token outlives the logout. Clear locally
+    // regardless.
     try {
       await request<void>("/auth/logout", { method: "POST" }, false);
     } catch {
@@ -717,6 +730,18 @@ export const api = {
       { method: "POST" }),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** GRPH-P137 Sessions: the caller's sign-ins, newest first, with live-key counts. */
+  sessions: () => request<Session[]>("/auth/sessions"),
+  /** Sign out ONE session (a Settings row). 404 for a session that is not the caller's. */
+  revokeSession: (id: string) =>
+    request<void>(`/auth/sessions/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
+  /** GRPH-2763: one test through that machine's bridge. `reachable: false` comes back at
+   *  once and leaves the last stored result alone. */
+  testMachineHarness: (id: string, name: string) =>
+    request<HarnessTestResult>(
+      `/machines/${encodeURIComponent(id)}/harnesses/${encodeURIComponent(name)}/test`,
+      { method: "POST" },
+    ),
   tagCheck: (tag: string) =>
     request<{ tag: string; available: boolean; reason: string }>(
       `/projects/tag-check?tag=${encodeURIComponent(tag)}`,
@@ -1288,6 +1313,14 @@ export const api = {
     }),
   revokeApiKey: (id: string) => request<void>(`/api-keys/${id}`, { method: "DELETE" }),
 
+  /** One check for every diagram citation in a document (GRPH-2705). A non-2xx is
+   *  "could not check", which the caller must not read as resolved or unresolved. */
+  resolveDiagramCitations: (projectId: string, citations: string[]) =>
+    request<DiagramCitationBatch>("/documents/citations/resolve", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, citations }),
+    }),
+
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
   prd: (id: string) => request<Prd>(`/prds/${id}`),
@@ -1338,6 +1371,11 @@ export const api = {
     }),
   updatePrd: (id: string, body: { title?: string; status?: PrdStatus; body?: string }) =>
     request<Prd>(`/prds/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  requestRebaseline: (id: string, body: { reason_type: string; reason: string }) =>
+    request<Prd>(`/prds/${encodeURIComponent(id)}/rebaseline`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   prdVersions: (id: string) => request<PrdVersion[]>(`/prds/${id}/versions`),
   // The Specs library (GRPH-1318). One list. The text filter is not this call.
   specLibrary: (projectId: string) =>

@@ -252,6 +252,105 @@ def check_fix_shape(*, description: str, touchpoints) -> None:
         raise ValueError("a fix needs " + " and ".join(missing) + " before it can be filed")
 
 
+#: The one maintenance item CI files when main's unweighted shard-weight count passes 25
+#: (GRPH-2771). The title plus the `shard-weight` tag is how a call is recognised; the
+#: stored row always carries the canonical tags, body and touchpoints below.
+SHARD_WEIGHT_TITLE = "Refresh backend shard weights"
+SHARD_WEIGHT_TAGS = ("bug", "maintenance", "shard-weight")
+#: Anything except `done`. A finished refresh does not block the next time main passes 25.
+SHARD_WEIGHT_OPEN = ("backlog", "next", "in_progress", "review", "blocked")
+SHARD_WEIGHT_TOUCHPOINTS = [
+    "backend/tests/shard_weights.json",
+    "backend/tests/sharding.py",
+]
+SHARD_WEIGHT_DESCRIPTION = (
+    "Main has more than 25 backend test files with no measured shard weight "
+    "(no entry, or an entry equal to the table median). That count is main's, "
+    "so CI no longer fails a pull request for it. Measure the files as REFRESHING "
+    "in backend/tests/sharding.py describes and write them into "
+    "backend/tests/shard_weights.json.\n\n"
+    "## Acceptance\n"
+    "- The unweighted count of backend test files on main is 25 or fewer, "
+    "and each file that was missing a weight has a measured entry in "
+    "backend/tests/shard_weights.json.\n"
+)
+
+
+def shard_weight_request(args) -> bool:
+    """True when this `create_item` call is asking for the shard-weight refresh item.
+
+    Exact title, and the `shard-weight` tag. The server then ignores the caller's
+    description, tags and touchpoints and writes the canonical item.
+    """
+    if not isinstance(args, dict):
+        return False
+    title = str(args.get("title") or "").strip()
+    tags = {str(t).strip().lower() for t in (args.get("tags") or []) if isinstance(t, str)}
+    return title == SHARD_WEIGHT_TITLE and "shard-weight" in tags
+
+
+def open_shard_weight_item(db: Session, project_id: str) -> Item | None:
+    """The open refresh item on this project's maintenance line, or None.
+
+    `search_items` matches tags as an OR, so this filters the line in Python for all
+    three tags and the canonical title. A `done` item is not open: the next pass may
+    file again. No line means there is nothing open, not that the count is fine.
+    """
+    from app.services import lines as lines_svc
+
+    line = lines_svc.get_line(db, project_id)
+    if line is None:
+        return None
+    rows = db.scalars(select(Item).where(
+        Item.project_id == project_id,
+        Item.line_id == line.id,
+        Item.status.in_(SHARD_WEIGHT_OPEN),
+    )).all()
+    want = set(SHARD_WEIGHT_TAGS)
+    for it in rows:
+        tags = {str(t).strip().lower() for t in (it.tags or [])}
+        if want <= tags and it.title == SHARD_WEIGHT_TITLE:
+            return it
+    return None
+
+
+def ensure_shard_weight_refresh(db: Session, project_id: str) -> dict:
+    """Find the open refresh item, or file one on the project's maintenance line.
+
+    Status `next`, tags bug and maintenance (plus `shard-weight`, so it is not confused
+    with every other line bug), kind fix, no deadline. A second call while one is open
+    returns that row with `created` false.
+
+    `agent_create` is false on purpose. CI holds no item, and `check_duplicates` would
+    refuse the filing whenever any other open line item already touches
+    `sharding.py` or `shard_weights.json` — which is most of the time — leaving main
+    over the limit with nothing filed. The scope check still runs, because `kind` is
+    explicitly `fix` and `line_id` is the project's line.
+    """
+    from app.services import lines as lines_svc
+
+    line = lines_svc.get_line(db, project_id)
+    if line is None:
+        raise ValueError(lines_svc.NO_LINE)
+    existing = open_shard_weight_item(db, project_id)
+    if existing is not None:
+        return {"item": existing, "created": False}
+    item = create_item(
+        db,
+        title=SHARD_WEIGHT_TITLE,
+        description=SHARD_WEIGHT_DESCRIPTION,
+        tags=list(SHARD_WEIGHT_TAGS),
+        status="next",
+        kind="fix",
+        line_id=line.id,
+        project_id=project_id,
+        touchpoints=list(SHARD_WEIGHT_TOUCHPOINTS),
+        agent_create=False,
+        reporter={"name": "CI", "handle": "gate", "avatar": ""},
+    )
+    return {"item": item, "created": True}
+
+
 def _blocked_item(db: Session, blocks: str | None, prd_id: str | None) -> Item:
     """The item on `prd_id` that a blocking fix holds up (the dependency's source)."""
     if not blocks:
@@ -414,24 +513,63 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     and identity are per-project — so quietly dropping it would hide a caller's mistake
     instead of correcting it.
 
-    `resolve_prd` itself stays global on purpose. It also resolves the entity a call
-    *addresses*, and `prd_coverage("GRPH-P22")` legitimately crosses projects because the
-    caller may not hold that project as their key's default.
+    A stored id is unique per project, not per box (GRPH-2537). Console ids such as
+    ``PRD-2`` exist in more than one project. With ``project_id`` given, the reference is
+    resolved by ``keys.resolve_prd_in``: a display key is read first, and a key that names
+    another project's PRD returns None instead of the bare stored id. Looking that bare id
+    up in this project would find this project's different document and store it
+    (GRPH-2741). The call is refused only when that resolve returns None and some other
+    project holds the resolved id. A bare id this project holds is this project's row.
+
+    ``resolve_prd`` itself stays global on purpose. It also resolves the entity a call
+    *addresses*, and ``prd_coverage("GRPH-P22")`` legitimately crosses projects because the
+    caller may not hold that project as their key's default. It is not used to decide
+    which row a project-scoped write stores.
     """
     if not prd_id:
         return prd_id
+    if not project_id:
+        resolved = keys.resolve_prd(db, prd_id)
+        return resolved if resolved is not None else prd_id
+    owned = keys.resolve_prd_in(db, prd_id, project_id)
+    if owned is not None:
+        return owned
+    # None is either a dangling reference or a key that names another project's PRD.
+    # Do not db.get(Prd, (project_id, resolve_prd(...))): resolve_prd drops the project,
+    # and this project may hold the same stored id as a different document.
+    other = _prd_held_by_another_project(db, prd_id, project_id)
+    if other:
+        raise ValueError(
+            f"{prd_id} belongs to project {other!r}, not {project_id!r} — an item "
+            "cannot reference a PRD in another project. PRD numbering is per-project, "
+            "so this key means a different document here or nothing at all."
+        )
+    # A legacy key can name this project's row without being the stored id. resolve_prd_in
+    # reads a display key or the composite (project, ref), so that key came back None even
+    # though no other project holds it.
     resolved = keys.resolve_prd(db, prd_id)
-    if resolved is None:
-        return prd_id
-    if project_id:
-        owner = db.scalar(select(Prd.project_id).where(Prd.id == resolved))
-        if owner and owner != project_id:
-            raise ValueError(
-                f"{prd_id} belongs to project {owner!r}, not {project_id!r} — an item "
-                "cannot reference a PRD in another project. PRD numbering is per-project, "
-                "so this key means a different document here or nothing at all."
-            )
-    return resolved
+    if resolved is not None:
+        here = db.get(Prd, (project_id, resolved))
+        if here is not None:
+            return here.id
+    return prd_id
+
+
+def _prd_held_by_another_project(db: Session, ref: str, project_id: str) -> str | None:
+    """A project other than ``project_id`` that holds the PRD ``ref`` names, or None.
+
+    A display key names one row even when its stored id is shared, so the owner is that
+    row's project. A bare id that ``find`` will not guess (two rows) still counts when
+    some other project holds the id string.
+    """
+    row = keys.find(db, ref, "prd")
+    if row is not None and row.project_id != project_id:
+        return row.project_id
+    resolved = keys.resolve_prd(db, ref)
+    candidate = resolved if resolved is not None else ref
+    return db.scalar(
+        select(Prd.project_id).where(Prd.id == candidate, Prd.project_id != project_id)
+    )
 
 
 def list_items(db: Session, project_id: str | None = None, status: str | None = None) -> list[Item]:
@@ -571,6 +709,7 @@ def create_item(
     actor_role: str | None = None,
     submitted_by: str | None = None,
     repo: str | None = None,
+    idempotency_key: str | None = None,
 ) -> Item:
     """Create a tracked item.
 
@@ -584,6 +723,12 @@ def create_item(
     and something that references it one transaction — `accept_request` needs the item and
     its link to land together, because an item that exists while its request still sits in
     the triage queue reads as untriaged work that is already on the board.
+
+    ``idempotency_key``, when set, is written into that same transaction (GRPH-2788).
+    A decision wait keeps ``commit=False``; `attach_to_claim` commits the item and the
+    key together. Remembering the key after this returns is too late: link inference
+    runs after the commit, and a retry in that window is refused as a duplicate of the
+    row this call just made.
     """
     if status not in STATUSES:
         raise ValueError(f"invalid status: {status}")
@@ -716,6 +861,12 @@ def create_item(
         # one. A later version holds it. No contract leaves the stamp null.
         from app.services import project_links as project_links_svc
         project_links_svc.stamp_started(db, item)
+    # GRPH-2788. In this commit, before link inference. `sync_code_links` runs
+    # after the commit and can outlast a client timeout; a retry in that window
+    # must find the key rather than this row.
+    if idempotency_key:
+        from app.services.idempotency import remember as remember_idem
+        remember_idem(db, idempotency_key, "create_item", item.id, commit=False)
     if commit:
         db.commit()
         db.refresh(item)
@@ -3149,8 +3300,18 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
     if fields.get("status") == "blocked" and prev_status != "blocked":
         # PRD-35 D9: a linked delegation's attempt ended here.
+        # GRPH-2778: a block that says the drain handed over a stale base is not a
+        # failed attempt. Recording it as `blocked` escalates the next tier.
         from app.services import delegation as delegation_svc
-        delegation_svc.on_outcome(db, item, "blocked")
+        blocker_text = fields.get("blocker")
+        if blocker_text is None:
+            blocker_text = item.blocker or ""
+        outcome = (
+            delegation_svc.STALE_BASE_OUTCOME
+            if delegation_svc.stale_base_block(str(blocker_text))
+            else "blocked"
+        )
+        delegation_svc.on_outcome(db, item, outcome)
     # THE CALL (GRPH-636). Observe answers live on this write, not a helper the
     # handler might forget. Deleting this leaves PATCH 200 and siblings still waiting.
     from app.services import gitops as gitops_svc

@@ -56,6 +56,7 @@ import json
 import os
 import subprocess
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..seat import Seat
@@ -128,8 +129,9 @@ class QwenCode(Adapter):
         apart.
 
         A truncated stream — a child killed mid-write, 69 of 1567 real logs — returns {}. "We
-        could not read it" and "it used nothing" are different facts, and `{}` leaves the
-        ledger's fields NULL, which renders as "not reported" rather than as zero.
+        could not read it" and "it used nothing" are different facts, and `{}` from here is
+        not a zero. The reap fills that gap from Qwen's own usage ledger (`ledger_usage`)
+        when it can name exactly one session; this function still only sees the stream.
         """
         import json as _json
 
@@ -228,24 +230,33 @@ def substitution_notice(requested: str, served: str) -> str:
     return f"asked for {requested}, {served} served — {_NOTICE}"
 
 
-def usage_directory() -> Path | None:
-    """Where Qwen Code writes `token-usage-*.jsonl`, or None when this process must not look.
+def runtime_base() -> Path | None:
+    """Qwen's runtime directory (`~/.qwen`), or None when this process must not look.
 
-    `QWEN_RUNTIME_DIR` is the runtime base (its `usage/` child holds the ledger). Unset, a
-    real `gbfleet` process reads `~/.qwen/usage`, which is where Qwen Code writes.
+    `QWEN_RUNTIME_DIR` overrides it. Unset, a real `gbfleet` process reads `~/.qwen`,
+    which is where Qwen Code writes `usage/` and `projects/`.
 
     Under pytest, with that variable unset, this returns None. The GRPH-982 fixture's
     session id is present in a developer's real `~/.qwen/usage/token-usage-2026-09.jsonl`
     (measured 2026-12-18). Reading it would turn that fixture's control — a stream rewritten
     to the requested model — into a substitution. A test that wants a ledger sets
-    `QWEN_RUNTIME_DIR`. Production is not under pytest and still reads the home ledger.
+    `QWEN_RUNTIME_DIR`. Production is not under pytest and still reads the home directory.
     """
     override = os.environ.get("QWEN_RUNTIME_DIR", "").strip()
     if override:
-        return Path(override) / "usage"
+        return Path(override)
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
-    return Path.home() / ".qwen" / "usage"
+    return Path.home() / ".qwen"
+
+
+def usage_directory() -> Path | None:
+    """Where Qwen Code writes `token-usage-*.jsonl`, or None when this process must not look.
+
+    The `usage/` child of `runtime_base()`.
+    """
+    base = runtime_base()
+    return None if base is None else base / "usage"
 
 
 def session_id_of(stdout: str) -> str:
@@ -432,3 +443,257 @@ def probe_served_model(binary: str, model: str, *, usage: Path | None = None,
         return None
     session = session_id_of(proc.stdout or "")
     return _last_in_growth(directory, before, session)
+
+
+def project_key(worktree: str) -> str:
+    """Qwen's directory name for a worktree, the `sanitizeCwd` it writes under `projects/`.
+
+    Every character that is not ASCII `A-Z`, `a-z` or `0-9` becomes `-`. A dot does too,
+    so `/Users/alex/.grok` is `-Users-alex--grok`. Windows lowercases the path first.
+    The string the child was launched with, not a resolved symlink: Qwen keyed the
+    directory on the cwd it was given.
+    """
+    text = str(worktree)
+    if os.name == "nt":
+        text = text.lower()
+    return "".join(
+        ch if ("0" <= ch <= "9" or "A" <= ch <= "Z" or "a" <= ch <= "z") else "-"
+        for ch in text
+    )
+
+
+def _token_count(value: object) -> int | None:
+    """An integer token count, or None. `True` is an `int` in Python and is not a count."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _sessions_in_window(chats: Path, started: float, ended: float) -> list[str]:
+    """Session ids whose chat file was written in `[started, ended]`, inclusive.
+
+    A chat is `<sessionId>.jsonl`. Sidecars (`<sessionId>.ledger.jsonl`,
+    `.prompt-time.json`) are not sessions: a stem that still contains a dot is one of
+    those. Missing and unreadable files are not sessions either.
+    """
+    if started > ended or not chats.is_dir():
+        return []
+    found: list[str] = []
+    try:
+        names = list(chats.iterdir())
+    except OSError:
+        return []
+    for path in names:
+        name = path.name
+        if not name.endswith(".jsonl"):
+            continue
+        stem = name[: -len(".jsonl")]
+        if not stem or "." in stem:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if started <= mtime <= ended:
+            found.append(stem)
+    return found
+
+
+def _sum_session(directory: Path, session_id: str) -> dict:
+    """Sum every usage row for `session_id`. The latest timestamp names the model.
+
+    `inputTokens` and `outputTokens` add. `cachedTokens` and `thoughtsTokens` do not:
+    cached is a subset of input (measured, total = input + output). A session whose
+    rows carry no integer counts is not a zero — the caller records nothing.
+    """
+    if not directory.is_dir():
+        return {"reason": "ledger: no rows"}
+    tokens_in = 0
+    tokens_out = 0
+    rows = 0
+    best: tuple[str, int] | None = None
+    best_model: str | None = None
+    seq = 0
+    for path in sorted(directory.glob("token-usage-*.jsonl")):
+        try:
+            handle = path.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with handle:
+            for line in handle:
+                row = _load_row(line)
+                if row is None or str(row.get("sessionId") or "").strip() != session_id:
+                    continue
+                seq += 1
+                stamp = str(row.get("timestamp") or "")
+                if best is None or (stamp, seq) >= best:
+                    best = (stamp, seq)
+                    best_model = _record_model(row)
+                tin = _token_count(row.get("inputTokens"))
+                tout = _token_count(row.get("outputTokens"))
+                if tin is None and tout is None:
+                    continue
+                rows += 1
+                tokens_in += tin or 0
+                tokens_out += tout or 0
+    if rows == 0:
+        return {"reason": "ledger: no rows"}
+    # bandit B105: the key `token_source` matches its password-name list. The value
+    # names where the count was read.
+    out: dict = {
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "token_source": "ledger",  # nosec B105 — a measurement label, not a password
+    }
+    if best_model:
+        out["model"] = best_model
+    return out
+
+
+def ledger_usage(worktree: str, started: float, ended: float, *,
+                 runtime: Path | None = None) -> dict:
+    """The one session this worktree wrote during `[started, ended]`, summed, or a reason.
+
+    Qwen writes a chat file at `projects/<sanitizeCwd(cwd)>/chats/<sessionId>.jsonl`
+    while the child runs, and a usage row per call under `usage/token-usage-*.jsonl`.
+    A killed `-o json` stream is empty; the ledger is not. Exactly one session in the
+    window is summed into `tokens_in` / `tokens_out`, with `token_source` `ledger` and
+    `model` when the latest row names one.
+
+    Zero sessions answer `{"reason": "ledger: no session"}`. More than one answer
+    `{"reason": "ledger: N sessions match"}`. Neither carries a count: guessing, or
+    recording zero, would put a number where the truth is that the session could not
+    be named. `runtime` defaults to `runtime_base()`; under pytest with
+    `QWEN_RUNTIME_DIR` unset that is None and this answers `ledger: no session`
+    without reading a developer's real `~/.qwen`.
+    """
+    base = runtime if runtime is not None else runtime_base()
+    if base is None:
+        return {"reason": "ledger: no session"}
+    chats = base / "projects" / project_key(worktree) / "chats"
+    sessions = list(dict.fromkeys(_sessions_in_window(chats, started, ended)))
+    if not sessions:
+        return {"reason": "ledger: no session"}
+    if len(sessions) > 1:
+        return {"reason": f"ledger: {len(sessions)} sessions match"}
+    return _sum_session(base / "usage", sessions[0])
+
+
+def _as_unix(value: object) -> float | None:
+    """A unix timestamp from a number or an ISO-8601 string, or None when it is neither."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def load_attempt_lines(path: Path) -> list[dict]:
+    """One JSON object per line. A blank line is skipped. A bad line is an error, not a skip."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OSError(f"cannot read {path}: {exc}") from exc
+    out: list[dict] = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"{path}:{number}: not JSON ({exc})") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{number}: expected an object")
+        out.append(row)
+    return out
+
+
+def _attempt_label(attempt: dict) -> str:
+    return str(attempt.get("enrolment_id") or attempt.get("id") or "?")
+
+
+def backfill_qwen_attempts(attempts: list[dict], *, runtime: Path | None, post,
+                           days: int = 7, now: float | None = None) -> int:
+    """Fill unreported qwen-code attempts from the usage ledger, through `post`.
+
+    `post` is `Graphban.post_attempt`. A unique session is posted with `tokens_in`,
+    `tokens_out`, `token_source=ledger`, `backfill=true` so `reported_at` stays the
+    original exit, and `served_model` when the ledger names one.
+    Zero sessions or several are printed and not posted — a reason posted here would
+    overwrite `exit_meaning` through the merge, and a zero would say the run was free.
+
+    Returns 0 when the report printed, including the rows that could not be named.
+    Returns 1 when a post did not land (`post` answered None). Returns 2 when `days`
+    is below 1. An unreadable attempts list is the caller's, before this runs.
+    """
+    if days < 1:
+        return 2
+    clock = datetime.now(timezone.utc).timestamp() if now is None else now
+    earliest = clock - days * 86400
+    failed = False
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        label = _attempt_label(attempt)
+        adapter = str(attempt.get("adapter") or "qwen-code").strip() or "qwen-code"
+        if adapter != "qwen-code":
+            print(f"skipped {label}: not qwen-code")
+            continue
+        ended = _as_unix(attempt.get("ended"))
+        started = _as_unix(attempt.get("started"))
+        if ended is None or started is None:
+            print(f"could not {label}: no window")
+            continue
+        if ended < earliest:
+            print(f"skipped {label}: outside the last {days} days")
+            continue
+        enrolment = str(attempt.get("enrolment_id") or "").strip()
+        if not enrolment:
+            print(f"could not {label}: no enrolment")
+            continue
+        worktree = str(attempt.get("worktree") or "").strip()
+        if not worktree:
+            print(f"could not {label}: no worktree")
+            continue
+        found = ledger_usage(worktree, started, ended, runtime=runtime)
+        reason = found.get("reason")
+        if reason or "tokens_in" not in found or "tokens_out" not in found:
+            print(f"could not {label}: {reason or 'ledger: no session'}")
+            continue
+        payload: dict = {
+            "enrolment_id": enrolment,
+            "adapter": "qwen-code",
+            "tokens_in": found["tokens_in"],
+            "tokens_out": found["tokens_out"],
+            "token_source": "ledger",  # nosec B105 — a measurement label, not a password
+            # Days-later fill. The server leaves reported_at alone so the watcher's
+            # 24h spend window does not absorb last week's tokens (GRPH-2715).
+            "backfill": True,
+        }
+        model = found.get("model") or ""
+        if model:
+            payload["served_model"] = model
+        if post(**payload) is None:
+            print(f"could not {label}: the attempt post did not land")
+            failed = True
+            continue
+        print(
+            f"filled {enrolment}: tokens_in={found['tokens_in']} "
+            f"tokens_out={found['tokens_out']} model={model or 'absent'} source=ledger"
+        )
+    return 1 if failed else 0

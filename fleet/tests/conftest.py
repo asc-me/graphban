@@ -448,6 +448,17 @@ def _clean_github_budget():
 
 
 @pytest.fixture(autouse=True)
+def _clean_github_token():
+    """The App token is process state (GRPH-2632): a grant one test binds must not
+    overlay the next test's gh or git calls."""
+    from gbfleet import github_token
+
+    github_token.reset()
+    yield
+    github_token.reset()
+
+
+@pytest.fixture(autouse=True)
 def no_sweeping_your_real_state(tmp_path_factory, monkeypatch):
     """No test may reap a worktree the developer's own supervisors recorded (GRPH-1011).
 

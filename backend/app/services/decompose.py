@@ -46,7 +46,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import delete, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -213,6 +213,39 @@ def _claim(db: Session, key: str, prd_id: str,
     raise DecomposeJobFailed(f"could not claim a decompose job for {prd_id}; send the call again")
 
 
+def _sqlite_locked(exc: BaseException) -> bool:
+    """A SQLite writer already holds the file. Postgres does not say this."""
+    orig = getattr(exc, "orig", None)
+    text = f"{exc} {orig or ''}".lower()
+    return isinstance(exc, OperationalError) and "locked" in text
+
+
+def _write_outcome(job_id: str, values: dict) -> int:
+    with _session() as s:
+        wrote = s.execute(_sql(update(DecomposeJob))
+                          .where(DecomposeJob.id == job_id,
+                                 DecomposeJob.status == "running")
+                          .values(**values)).rowcount
+        s.commit()
+        return wrote
+
+
+def _store_outcome(job_id: str, values: dict) -> int:
+    """Write the outcome. A `database is locked` is the other shard's writer, not a
+    failed decompose: wait it out so the row reaches done instead of staying `running`
+    (GRPH-2789). Past `STALE_SECONDS` the lock is not a shard hiccup — raise, and the
+    row can be read as lost. Any other error still propagates."""
+    started = time.monotonic()
+    while True:
+        try:
+            return _write_outcome(job_id, values)
+        except OperationalError as exc:
+            if not _sqlite_locked(exc) or time.monotonic() - started > STALE_SECONDS:
+                raise
+            logger.warning("decompose job %s outcome is waiting on a database lock", job_id)
+            time.sleep(POLL_SECONDS)
+
+
 def _beat(job_id: str, stop: threading.Event) -> None:
     while not stop.wait(BEAT_SECONDS):
         try:
@@ -251,31 +284,41 @@ def _work(job_id: str, prd_id: str, project_id: str, kwargs: dict, local: _Local
         logger.warning("decompose job %s for %s failed", job_id, prd_id, exc_info=True)
     finally:
         db.close()
-        stop.set()
         try:
             now = _now()
             values: dict[str, Any] = {"heartbeat_at": now, "finished_at": now}
             if local.error is None:
-                # Through JSON once, so another worker reads what this one returns.
+                # GRPH-2767. The dry run's touchpoint resolution stays on the row so a
+                # later create, possibly on another worker, files what this dry run
+                # showed. The caller-facing reply does not carry it.
+                stored = dict(local.result or {})
+                if isinstance(local.result, dict):
+                    local.result.pop("touchpoint_resolution", None)
                 values |= {"status": "done",
-                           "result": json.loads(json.dumps(local.result, default=str))}
+                           "result": json.loads(json.dumps(stored, default=str))}
             else:
                 values |= {"status": "failed", "error": _error(local.error)}
-            with _session() as s:
-                wrote = s.execute(_sql(update(DecomposeJob))
-                                  .where(DecomposeJob.id == job_id,
-                                         DecomposeJob.status == "running")
-                                  .values(**values)).rowcount
-                s.commit()
+            # The beat stays up through this write. Stopping it first, then swallowing
+            # a SQLite lock, left the row `running` with a dead heartbeat (GRPH-2789).
+            wrote = _store_outcome(job_id, values)
             if not wrote:
                 logger.warning("decompose job %s finished after it was retired as lost; "
                                "its result is not stored", job_id)
         except Exception:  # noqa: BLE001 - this process still answers from `local`
             logger.warning("decompose job %s could not store its outcome", job_id,
                            exc_info=True)
-        with _LOCK:
-            _LOCAL.pop(job_id, None)
-        local.done.set()
+        finally:
+            stop.set()
+            with _LOCK:
+                _LOCAL.pop(job_id, None)
+            local.done.set()
+
+
+def _public_result(result: dict | None) -> dict:
+    """The reply a caller reads. The dry run's touchpoint resolution stays on the row."""
+    out = dict(result or {})
+    out.pop("touchpoint_resolution", None)
+    return out
 
 
 def _base(job: Job, prd_key: str) -> dict:
@@ -400,7 +443,7 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
             _consume(job.id)
             if local.error is not None:
                 raise local.error
-            return dict(local.result or {}) | {"job": job.id}
+            return _public_result(local.result) | {"job": job.id}
         if job.state == "lost":
             continue  # its process died while this call waited: claim the call again
         if job.state == "running":
@@ -408,7 +451,7 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
         _consume(job.id)
         if job.state == "failed":
             _raise_recorded(job)
-        out = dict(job.result or {}) | {"job": job.id}
+        out = _public_result(job.result) | {"job": job.id}
         if stored is not None:
             out["computed_seconds_ago"] = round(
                 max((_now() - stored).total_seconds(), 0.0), 1)
@@ -424,7 +467,7 @@ def read_job(job: Job, prd_key: str) -> dict:
     """What the job has to say now, without waiting: its result when `done`, else a reply
     whose `status` is `running` (with `pending: true`), `failed` (with `error`) or `lost`."""
     if job.state == "done":
-        return dict(job.result or {}) | {"job": job.id}
+        return _public_result(job.result) | {"job": job.id}
     if job.state == "running":
         return _pending(job, prd_key)
     if job.state == "failed":

@@ -29,7 +29,7 @@ class _Gh:
         self.reopen_ok = reopen_ok
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         self.calls.append(argv)
         verb = " ".join(argv[1:3])
         if verb == "pr view":
@@ -1511,12 +1511,12 @@ _REAL_RUN = subprocess.run
 class _GhOverGit(_Gh):
     """`_Gh` for `gh`, the real `git` for `git` — the ancestry question is asked of a repo."""
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         if argv[0] == "git":
             return _REAL_RUN(argv, cwd=cwd, capture_output=capture_output, text=text,
-                             timeout=timeout)
+                             timeout=timeout, **kw)
         return super().__call__(argv, cwd=cwd, capture_output=capture_output, text=text,
-                                timeout=timeout)
+                                timeout=timeout, **kw)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1626,14 +1626,14 @@ class _GhCompare(_GhOverGit):
         super().__init__(**kw)
         self.status = status
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         if argv[0] == "gh" and argv[1:2] == ["api"] and "/compare/" in argv[2]:
             self.calls.append(argv)
             if self.status is None:
                 return subprocess.CompletedProcess(argv, 1, "", "HTTP 404: Not Found")
             return subprocess.CompletedProcess(argv, 0, f"{self.status}\n", "")
         return super().__call__(argv, cwd=cwd, capture_output=capture_output, text=text,
-                                timeout=timeout)
+                                timeout=timeout, **kw)
 
 
 OLD_HEAD = "8ffdb5f3" + "1" * 32   # #1863's head: on the forge, not in this clone

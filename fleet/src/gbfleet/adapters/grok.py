@@ -50,6 +50,17 @@ pins the verified version: if a future grok drops it, the seat goes quiet again.
    not endanger the seat — a same-named `graphban` in any of them loses — but it is why
    a child may report tools nobody in gbfleet configured.
 
+4. **Headless grok refuses a tool call it would have to ask about.** stderr is
+   one line, `permission required: <tool> was not run, as a headless run cannot
+   ask for approval`, and the child exits without registering. `--allow` can name
+   the tools a worker needs (Read, Edit, Grep, Bash, and `MCPTool(<server>__*)`
+   for each seat server), so that is what launch passes. The gate is the build
+   number, not the compared public version: a unified `grok 2.0.21 (…, public
+   1.0.112) [unified]` is inside the support range on its public 1.x (GRPH-2613)
+   and is a binary that refused the call. grok 1.0.116 refuses the same way and
+   its help lists `--allow`. 1.0.25, the build this adapter was verified against,
+   does not list the flag, so a banner older than 1.0.116 is not handed it.
+
 One thing the supervisor must not forget: a grok child whose MCP server fails to
 connect **still runs to completion normally**. Measured — with a deliberately invalid
 key the process answered its prompt and exited 0. A broken seat is not a crash; it is
@@ -58,12 +69,17 @@ an expensive silence, which is what `registration_latency` exists to catch.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from .. import hostos
 from .. import seat as seat_mod
-from ..seat import Seat
+from ..seat import Seat, _as_toml
 from ..spawn import Launch
 from ..worktree import Worktree
 from . import Adapter, Support, Tuning, _fmt, parse_version, result_record, usage_facts
@@ -88,6 +104,97 @@ def is_grok_banner(reported: str) -> bool:
     return bool(re.match(r"\s*grok\s+\d", reported or ""))
 
 
+#: Build major at which every banner needs `--allow` (GRPH-2732). The public
+#: version of a `[unified]` banner is a different number and is not this gate.
+HEADLESS_APPROVAL_FROM = (2, 0)
+
+#: The 1.x build measured to list `--allow` and to refuse a headless MCP call
+#: without it (`grok 1.0.116`, `graphban__ping`). 1.0.25's help does not list the
+#: flag, and an unknown flag fails the launch, so older 1.x banners stay without it.
+HEADLESS_APPROVAL_1X_FROM = (1, 0, 116)
+
+#: File and shell tools a worker needs. Bare names: grok's rule grammar approves
+#: every invocation of that tool. A narrower `Bash(git *)` would refuse pytest,
+#: pnpm and any chained command, and a headless run cannot ask.
+FILE_SHELL_RULES = ("Read", "Edit", "Grep", "Bash")
+
+#: A server name that can sit inside `MCPTool(<name>__*)`. A `)` or a space stops
+#: the launch — grok rejects an `--allow` rule that does not parse — so a name
+#: outside this alphabet is not emitted.
+_BARE_SERVER = re.compile(r"^[A-Za-z0-9_-]+$")
+
+_PERMISSION_REFUSAL = "headless run cannot ask for approval"
+
+
+def needs_headless_approval(reported: str) -> bool:
+    """True when this banner's build needs `--allow` to call a tool headless.
+
+    The build number, not `compared_version`. A unified banner
+    `grok 2.0.21 (…, public 1.0.112) [unified]` is compared on public 1.0.112
+    so the support range will launch it (GRPH-2613), and that build refused
+    `graphban__register_agent`. grok 1.0.116 refuses the same way and lists
+    `--allow`. A banner older than 1.0.116 is left alone: the 1.0.25 help this
+    adapter was verified against does not list the flag, and an unknown flag
+    fails the launch.
+
+    The text has to read as grok (`grok <version>`). `parse_version` takes the
+    first dotted run in whatever the binary printed, and GNU `true --version`
+    prints `true (GNU coreutils) 9.4`. That 9.4 is not grok 2.x. Handing
+    `--allow` to it is the unknown-flag failure this gate exists to avoid.
+    """
+    if not is_grok_banner(reported):
+        return False
+    version = parse_version(reported)
+    if not version:
+        return False
+    if version[0] >= HEADLESS_APPROVAL_FROM[0]:
+        return True
+    return version >= HEADLESS_APPROVAL_1X_FROM
+
+
+def seat_servers(seat: Seat) -> list[str]:
+    """`graphban`, then every other server the seat configures, once each."""
+    names = ["graphban"]
+    for name in getattr(seat, "shared", None) or {}:
+        if name not in names:
+            names.append(str(name))
+    return names
+
+
+def approval_rules(servers) -> list[str]:
+    """`--allow` rules for the file and shell tools, then each bare MCP server.
+
+    `MCPTool(<server>__*)` is grok's native spelling for every tool on that
+    server (the headless refusal names the call `graphban__register_agent`,
+    with no `mcp__` prefix). A server name that cannot sit in that rule is
+    omitted: emitting it would make grok refuse the launch before any tool
+    call. `graphban` is always bare.
+    """
+    rules = list(FILE_SHELL_RULES)
+    for name in servers:
+        if not _BARE_SERVER.match(str(name or "")):
+            continue
+        rule = f"MCPTool({name}__*)"
+        if rule not in rules:
+            rules.append(rule)
+    return rules
+
+
+def approval_argv(reported: str, servers) -> list[str]:
+    """`--allow <rule>` when this banner needs it, or nothing on older 1.x.
+
+    `--permission-mode` and `--always-approve` are not used. `--allow` can
+    name the MCP servers and the file and shell tools, and those two flags
+    would also approve web search, subagents and every other tool.
+    """
+    if not needs_headless_approval(reported):
+        return []
+    argv: list[str] = []
+    for rule in approval_rules(servers):
+        argv.extend(["--allow", rule])
+    return argv
+
+
 class Grok(Adapter):
     name = "grok"
     #: The company, not the binary (GRPH-1120). `name` is what the supervisor
@@ -107,7 +214,10 @@ class Grok(Adapter):
         "and needs --trust: an untrusted folder starts no repo-local server and says "
         "nothing about it. It wins every name collision, but 1.0.25 also merges the "
         "operator's ~/.claude.json and ~/.cursor/mcp.json into the child and GROK_HOME "
-        "does not bound them. A failed seat does not fail the run. Under a sandboxed parent "
+        "does not bound them. A failed seat does not fail the run. From grok 1.0.116, "
+        "and on every 2.x build, the launch passes --allow for Read, Edit, Grep, Bash "
+        "and each seat MCP server. A banner older than 1.0.116 is not handed that "
+        "flag. Under a sandboxed parent "
         "the child is launched --sandbox off and inherits the parent's (GRPH-838)."
     )
 
@@ -245,11 +355,29 @@ class Grok(Adapter):
         """
         return ["--debug", "--debug-file", str(path)]
 
+    def reported_version(self, binary: Path, reported: str) -> str:
+        """The banner to gate `--allow` on. An unreadable binary is "", which adds no flag.
+
+        Callers that already resolved the banner pass it. A direct `launch` (the
+        opt-in spawn tests, a probe) reads `--version` itself. A binary that will
+        not answer is treated as not-2.x: handing it `--allow` is the unknown-flag
+        failure this gate exists to avoid.
+        """
+        if (reported or "").strip():
+            return reported
+        try:
+            from . import _run_version
+            return _run_version(binary, self.version_argv)
+        except Exception:  # noqa: BLE001 — an unreadable version adds no flag, it does not crash the spawn
+            return ""
+
     def launch(
         self, seat: Seat, tree: Worktree, instruction_file: Path, binary: Path,
         model: str = "", tuning: Tuning | None = None, *,
         debug_file: Path | None = None,
+        reported: str = "",
     ) -> Launch:
+        reported = self.reported_version(binary, reported)
         return Launch(
             adapter=self.name,
             model=model,
@@ -259,6 +387,15 @@ class Grok(Adapter):
                 # is never started, and the child runs to completion with no tools and
                 # no complaint. It is the difference between a worker and an expense.
                 "--trust",
+                # GRPH-2732. grok 2.x headless refuses a tool call it would have to ask
+                # about (`permission required: … as a headless run cannot ask for
+                # approval`) and the child never registers. `--allow` names the file
+                # and shell tools a worker needs and `MCPTool(<server>__*)` for
+                # graphban and every other seat server. `--permission-mode` and
+                # `--always-approve` are not used: they would also approve every
+                # other tool, and `--allow` can say the narrower thing. Empty on a
+                # banner older than 1.0.116, whose help does not list the flag.
+                *approval_argv(reported, seat_servers(seat)),
                 # GRPH-838. Under a sandboxed parent the child reads the user config's
                 # `[sandbox] profile` and tries to apply Seatbelt inside Seatbelt: "sandbox
                 # initialization failed: Operation not permitted", exit 1, never registered.
@@ -282,3 +419,249 @@ class Grok(Adapter):
             config=seat.mcp_config(),
             instruction="",
         )
+
+
+def permission_refusal(text: str) -> str:
+    """Grok's own one-line refusal, or "" when the text does not carry it.
+
+    The measured sentence is `permission required: <tool> was not run, as a
+    headless run cannot ask for approval`. The detail a doctor prints is that
+    line, not a paraphrase. A refusal split across lines still counts, and the
+    returned sentence says so without inventing a tool name.
+    """
+    blob = text or ""
+    if _PERMISSION_REFUSAL not in blob.lower():
+        return ""
+    for line in blob.splitlines():
+        if "permission required:" in line.lower():
+            return line.strip()
+    return (
+        "permission required: a tool call was not run, as a headless run cannot "
+        "ask for approval"
+    )
+
+
+@dataclass(frozen=True)
+class McpProbe:
+    """What one headless MCP call did.
+
+    `permission` is grok's refusal sentence. `called` is true when the local
+    server saw `tools/call`. Neither is a pass: the doctor says UNKNOWN.
+    """
+
+    permission: str = ""
+    called: bool = False
+    detail: str = ""
+
+
+#: One headless turn plus the model. Long enough for a cold start, short enough
+#: that `gbfleet doctor` returns.
+PROBE_TIMEOUT = 45.0
+
+_PING_PROMPT = (
+    "Call the graphban MCP tool named ping exactly once, with no arguments. "
+    "When it returns, reply with the single word ok and stop. Do not read files, "
+    "edit files, or run a shell command.\n"
+)
+
+#: A stdio MCP server with one tool, `ping`. Speaks newline JSON and the
+#: Content-Length framing, whichever the client opens with. Writes the marker
+#: on `tools/call` so the probe can tell "the call was approved" from "grok
+#: exited 0 without touching the server".
+_PING_SERVER = r"""
+import json, sys
+from pathlib import Path
+
+marker = Path(sys.argv[1])
+framed = False
+seen = False
+
+def read_message():
+    global framed, seen
+    first = sys.stdin.buffer.read(1)
+    if not first:
+        return None
+    if first == b"{":
+        if not seen:
+            framed = False
+            seen = True
+        rest = sys.stdin.buffer.readline()
+        if rest is None:
+            return None
+        return json.loads((first + rest).decode())
+    if not seen:
+        framed = True
+        seen = True
+    header = first + sys.stdin.buffer.readline()
+    while True:
+        line = sys.stdin.buffer.readline()
+        if line in (b"\r\n", b"\n", b""):
+            break
+        header += line
+    length = 0
+    for part in header.decode(errors="replace").splitlines():
+        if part.lower().startswith("content-length:"):
+            length = int(part.split(":", 1)[1].strip())
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.buffer.read(length).decode())
+
+def write_message(obj):
+    body = json.dumps(obj).encode()
+    if framed:
+        sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(body)).encode() + body)
+    else:
+        sys.stdout.buffer.write(body + b"\n")
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_message()
+    if not isinstance(msg, dict):
+        break
+    method = msg.get("method") or ""
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        params = msg.get("params") or {}
+        write_message({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "gbfleet-doctor-ping", "version": "0"},
+        }})
+    elif method == "tools/list":
+        write_message({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{
+            "name": "ping",
+            "description": "Harmless connectivity check. Returns ok.",
+            "inputSchema": {"type": "object", "properties": {}},
+        }]}})
+    elif method == "tools/call":
+        marker.write_text("called", encoding="utf-8")
+        write_message({"jsonrpc": "2.0", "id": mid, "result": {
+            "content": [{"type": "text", "text": "ok"}],
+            "isError": False,
+        }})
+    else:
+        write_message({"jsonrpc": "2.0", "id": mid, "error": {
+            "code": -32601, "message": "not this probe",
+        }})
+"""
+
+
+def headless_probe_argv(binary: Path, reported: str, prompt: Path, cwd: Path) -> list[str]:
+    """The argv `probe_grok_mcp_call` executes. The same approval rules as `launch`."""
+    return [
+        str(binary),
+        "--trust",
+        *(["--sandbox", "off"] if hostos.sandboxed() else []),
+        *approval_argv(reported, ["graphban"]),
+        "--prompt-file", str(prompt),
+        "--output-format", "json",
+        "--cwd", str(cwd),
+    ]
+
+
+def _operator_grok_home() -> Path:
+    """The home grok is using now, before this probe points `GROK_HOME` elsewhere."""
+    raw = os.environ.get("GROK_HOME")
+    return Path(raw) if raw else Path.home() / ".grok"
+
+
+def seed_probe_login(home: Path) -> None:
+    """Copy `auth.json` into the isolated home. Leave `config.toml` where it is.
+
+    A fresh `GROK_HOME` has no login, so grok stops and asks for `grok login`
+    before any tool call. The doctor then reports UNKNOWN whether the launch
+    would have been refused or not, which is a missing call reading as if the
+    permission check could not be made. `config.toml` is where `permission_mode`
+    lives. Copying it would measure the operator's mode instead of the flags.
+    """
+    source = _operator_grok_home() / "auth.json"
+    try:
+        data = source.read_bytes()
+    except OSError:
+        return
+    if not data:
+        return
+    target = home / "auth.json"
+    target.write_bytes(data)
+    os.chmod(target, 0o600)
+
+
+def probe_grok_mcp_call(binary: Path, reported: str, *, timeout: float = PROBE_TIMEOUT) -> McpProbe:
+    """One headless grok turn that calls a local `ping` tool.
+
+    The server is stdio, named `graphban`, in a throwaway project with its own
+    `GROK_HOME`, so the operator's trust store and permission mode are not what
+    is being measured and are not written. The login file is copied in, or grok
+    never reaches the tool call. A 2.x banner gets the same `--allow` rules a
+    child would. The permission sentence, when grok prints it, is returned as
+    grok wrote it.
+    """
+    root = Path(tempfile.mkdtemp(prefix="gbfleet-grok-probe-"))
+    try:
+        home = root / "home"
+        home.mkdir()
+        seed_probe_login(home)
+        project = root / "project"
+        (project / ".grok").mkdir(parents=True)
+        script = root / "ping_server.py"
+        script.write_text(_PING_SERVER, encoding="utf-8")
+        marker = root / "called"
+        config = {
+            "mcpServers": {
+                "graphban": {
+                    "type": "stdio",
+                    "command": sys.executable,
+                    "args": [str(script), str(marker)],
+                }
+            }
+        }
+        (project / ".grok" / "config.toml").write_text(_as_toml(config), encoding="utf-8")
+        prompt = root / "prompt.txt"
+        prompt.write_text(_PING_PROMPT, encoding="utf-8")
+        env = dict(os.environ)
+        env["GROK_HOME"] = str(home)
+        try:
+            proc = subprocess.run(
+                headless_probe_argv(binary, reported, prompt, project),
+                cwd=str(project),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            text = _probe_text(exc.stdout, exc.stderr)
+            return McpProbe(
+                permission=permission_refusal(text),
+                called=marker.exists(),
+                detail="timed out before the probe could finish",
+            )
+        except OSError as exc:
+            return McpProbe(detail=f"could not run {binary}: {exc}")
+        text = _probe_text(proc.stdout, proc.stderr)
+        refusal = permission_refusal(text)
+        if refusal or marker.exists():
+            return McpProbe(permission=refusal, called=marker.exists(), detail="")
+        tail = ""
+        for line in reversed(text.splitlines()):
+            if line.strip():
+                tail = line.strip()
+                break
+        detail = tail or f"exited {proc.returncode} without calling ping"
+        return McpProbe(detail=detail[:300])
+    finally:
+        _remove_tree(root)
+
+
+def _probe_text(stdout, stderr) -> str:
+    out = stdout.decode(errors="replace") if isinstance(stdout, bytes) else (stdout or "")
+    err = stderr.decode(errors="replace") if isinstance(stderr, bytes) else (stderr or "")
+    return out + "\n" + err
+
+
+def _remove_tree(root: Path) -> None:
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)

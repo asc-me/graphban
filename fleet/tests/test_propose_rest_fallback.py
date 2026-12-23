@@ -32,7 +32,7 @@ class _Gh:
         self.rest_stdout = rest_stdout
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         self.calls.append(list(argv))
         if argv[1] == "api" and "pulls" in " ".join(argv) and "-X" not in argv:
             # The merged listing, not the REST create. A rate-limited one still stops

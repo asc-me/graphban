@@ -93,3 +93,8 @@ export function useProjectCtx() {
   if (!ctx) throw new Error("useProjectCtx must be used within ProjectProvider");
   return ctx;
 }
+
+/** The active project id, or "" outside a provider (a shell test, or before a project exists). */
+export function useOptionalProjectId(): string {
+  return React.useContext(Ctx)?.activeId ?? "";
+}

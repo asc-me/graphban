@@ -180,10 +180,14 @@ def read_rate_limit(repo: Path | str | None) -> dict | None:
     not look like a cycle that was free.
     """
     try:
+        from . import github_token
+
+        # GRPH-2632: read the allowance of the identity the drain's calls act as.
         done = _RUN(
             ["gh", "api", "rate_limit"],
             cwd=str(repo) if repo else None,
             capture_output=True, text=True, timeout=15,
+            env=github_token.env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

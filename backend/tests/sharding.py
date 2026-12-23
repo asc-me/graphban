@@ -12,12 +12,17 @@ one shard" hold without the shards talking to each other.
 
 By file, not by test, so a module's fixtures are built once per run, not once per shard.
 
-A typed median is not a weight (GRPH-2630). `test_every_test_file_has_a_weight` counts a file
-as unweighted when it has no entry OR its entry equals the table median (rounded as the file
-stores it): `partition` already gives an unknown file the median, so typing it changes nothing
-about the split and only silences the nudge. The median of an odd-sized table is always one of
-its entries, so at least one measured file sits there too; the limit of 25 absorbs those, and
-the check calls them "possibly not measured", not guesses. Measure the file as below instead.
+A typed median is not a weight (GRPH-2630). A file is unweighted when it has no entry OR its
+entry equals the table median (rounded as the file stores it): `partition` already gives an
+unknown file the median, so typing it changes nothing about the split. The median of an
+odd-sized table is always one of its entries, so at least one measured file sits there too;
+the limit of 25 absorbs those, and the check calls them "possibly not measured", not guesses.
+Measure the file as below instead.
+
+Pytest no longer fails a pull request for that count (GRPH-2771). The count is main's, so a
+PR that adds one unweighted file while main already has 25 stays green. CI names that PR's
+own new unweighted files in the job summary. When main's count passes 25, CI files one
+maintenance item to refresh the weights and does not file a second while that item is open.
 
 REFRESHING (GRPH-1903). Time one SERIAL Postgres process over a large selection of files,
 summing `report.duration` where `report.when in ("setup", "call")`, and keep the median of
@@ -91,6 +96,84 @@ unweighted count at 26. Three serial Postgres passes beside the same 34
 reference files (committed sum 63.26), 268 passed each pass: 2.857/2.691/2.770s.
 The references ran at 0.9895x, 0.9472x and 0.9695x, so each pass divided by
 that pass's ratio is 2.888/2.842/2.857, median 2.86.
+
+On 2026-12-22 `tests/test_prd_ref_in_project.py` was the file that put the
+unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.26), 261 passed each pass: 0.678/0.838/0.571s.
+The references ran at 0.9617x, 0.9338x and 0.9399x, so each pass divided by
+that pass's ratio is 0.705/0.898/0.607, median 0.70.
+
+On 2026-12-22 `tests/test_decompose_split_dependencies.py` (GRPH-2730) was the
+file that put the unweighted count at 26. Three serial Postgres passes beside
+the same 34 reference files (committed sum 63.26), 264 passed each pass:
+1.154/1.408/1.368s. The references ran at 0.7951x, 0.7930x and 0.7732x, so each
+pass divided by that pass's ratio is 1.451/1.776/1.769, median 1.77.
+
+On 2026-12-22 `tests/test_decompose_touchpoints_existing_view.py` was the file
+that put the unweighted count at 26. Three serial Postgres passes beside 34
+reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.26):
+4.306/3.603/3.704s. The references ran at 0.9272x, 0.9170x and 0.9192x, so
+each pass divided by that pass's ratio is 4.644/3.929/4.030, median 4.03.
+
+On 2026-12-22 `tests/test_sign_off_hand_pushed_head.py` (GRPH-2739) was the
+file that put the unweighted count at 26. Three serial Postgres passes beside
+34 reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
+263 passed each pass: 1.937/1.692/1.709s. The references ran at 1.0596x,
+1.0468x and 1.0392x, so each pass divided by that pass's ratio is
+1.828/1.617/1.645, median 1.64.
+
+On 2026-12-22 `tests/test_drain_tokens.py` (GRPH-2632) was the file that put
+the unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.27), 279 passed each pass: 8.209/7.938/8.082s.
+The references ran at 0.7159x, 0.7485x and 0.7426x, so each pass divided by
+that pass's ratio is 11.467/10.605/10.884, median 10.88.
+
+On 2026-12-22 the 23 files that still had no entry were put on that same
+scale, not appended raw (GRPH-2752). One serial Postgres session held those
+23 plus the same 34 reference files (committed sum 63.27).
+`tests/test_get_prd.py` was collected first, so session setup landed on a
+reference. Three passes, 465 passed each: the references ran at 1.0101x,
+1.0695x and 1.1025x. Each new file's setup+call was divided by that pass's
+ratio, and the committed figure is the median of the three. Two pairs round
+to the same hundredth; the scaled triples are not one typed default.
+
+- `tests/test_bench_snapshot.py`: 2.632/2.711/2.730s, scaled 2.606/2.535/2.476, median 2.54.
+- `tests/test_bench_snapshot_publish.py`: 1.479/1.391/1.386s, scaled 1.464/1.301/1.257, median 1.30.
+- `tests/test_bench_snapshot_schema.py`: 1.785/1.728/1.810s, scaled 1.768/1.616/1.642, median 1.64.
+- `tests/test_bench_snapshot_terms.py`: 1.919/2.029/2.151s, scaled 1.900/1.897/1.951, median 1.90.
+- `tests/test_bench_snapshot_validity.py`: 0.666/0.793/0.776s, scaled 0.659/0.741/0.703, median 0.70.
+- `tests/test_box_channel.py`: 1.135/1.345/1.387s, scaled 1.124/1.257/1.258, median 1.26.
+- `tests/test_cycle_item_reads.py`: 1.774/1.683/1.744s, scaled 1.757/1.574/1.582, median 1.58.
+- `tests/test_decompose_new_names.py`: 1.013/0.885/1.176s, scaled 1.003/0.828/1.067, median 1.00.
+- `tests/test_delegation_brief_found_bug.py`: 0.633/0.510/0.627s, scaled 0.627/0.477/0.569, median 0.57.
+- `tests/test_drain_rate_limit_notice.py`: 0.889/1.129/1.353s, scaled 0.880/1.055/1.227, median 1.06.
+- `tests/test_drains_capability.py`: 1.379/1.455/1.779s, scaled 1.365/1.360/1.613, median 1.36.
+- `tests/test_drains_hosts.py`: 1.187/1.856/1.715s, scaled 1.175/1.735/1.555, median 1.56.
+- `tests/test_github_app.py`: 10.923/11.212/12.216s, scaled 10.814/10.483/11.081, median 10.81.
+- `tests/test_github_rate_limits.py`: 2.749/2.665/2.856s, scaled 2.722/2.492/2.590, median 2.59.
+- `tests/test_grill_cost_dimension.py`: 2.415/3.340/2.791s, scaled 2.391/3.123/2.531, median 2.53.
+- `tests/test_item_backport.py`: 1.245/1.372/1.370s, scaled 1.233/1.283/1.242, median 1.24.
+- `tests/test_item_repo.py`: 1.014/1.059/1.115s, scaled 1.004/0.990/1.011, median 1.00.
+- `tests/test_prd_link_triage.py`: 1.733/1.777/1.813s, scaled 1.716/1.662/1.644, median 1.66.
+- `tests/test_project_link_refusal_hint.py`: 3.396/4.080/3.813s, scaled 3.362/3.815/3.459, median 3.46.
+- `tests/test_project_repos.py`: 1.350/1.501/1.754s, scaled 1.337/1.404/1.591, median 1.40.
+- `tests/test_reservation_waits.py`: 1.032/1.456/1.439s, scaled 1.022/1.361/1.305, median 1.30.
+- `tests/test_review_head_commit.py`: 2.075/2.494/2.433s, scaled 2.055/2.332/2.207, median 2.21.
+- `tests/test_spec_ids.py`: 6.845/6.865/6.888s, scaled 6.777/6.419/6.248, median 6.42.
+
+On 2026-12-22 `tests/test_decompose_p138.py` (GRPH-2740) was the file that
+put the unweighted count at 26. Three serial Postgres passes beside 34
+reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
+263 passed each pass: 0.509/0.547/0.524s. The references ran at 1.0262x,
+0.9731x and 0.9545x, so each pass divided by that pass's ratio is
+0.496/0.562/0.549, median 0.55.
+
+On 2026-12-22 `tests/test_diagram_citations.py` (GRPH-2705) had no entry.
+Three serial Postgres passes beside 34 reference files in the 1.2-3.0 band
+nearest 1.88s (committed sum 63.18). `tests/test_get_prd.py` was collected
+first, so session setup landed on a reference. 263 passed each pass:
+0.703/0.764/0.756s. The references ran at 0.8503x, 0.8080x and 0.8213x, so
+each pass divided by that pass's ratio is 0.827/0.945/0.920, median 0.92.
 """
 from __future__ import annotations
 
@@ -166,3 +249,85 @@ def select(items, value: str | None):
 
 def env_value() -> str | None:
     return os.environ.get(ENV)
+
+
+#: How many unweighted files main may carry before CI files a refresh (GRPH-2771).
+#: "Passes 25" is this comparison: more than 25, the same line the old pytest used.
+LIMIT = 25
+
+
+def unweighted_split(files, weights) -> tuple[list[str], list[str], float | None]:
+    """`(missing, at_median, median)` for `files` against `weights`.
+
+    Unweighted is no entry, or an entry equal to the table median rounded the way the file
+    stores it (GRPH-2630). The median of an odd table is one of its entries, so a measured
+    file can sit in `at_median` too — callers say "possibly", not "guessed".
+    """
+    at = round(median(weights.values()), 2) if weights else None
+    missing = [f for f in files if f not in weights]
+    at_median = [
+        f for f in files
+        if f in weights and at is not None and round(float(weights[f]), 2) == at
+    ]
+    return missing, at_median, at
+
+
+def pr_weight_verdict(base_files, head_files, base_weights, head_weights, *,
+                      limit: int = LIMIT) -> dict:
+    """How a pull request stands against the shard-weight table (GRPH-2771).
+
+    New files are those on the head and not on the base, judged against the head table.
+    Main's count is the base files against the base table. A pull request is not failed
+    for either number: the count that used to fail CI is main's, and only the PR's own
+    new unweighted files are named.
+
+    `head_unweighted_count` is the old whole-tree count. Sabotage of the "does not fail"
+    claim is the one assignment below: `failed = head_count > limit`.
+    """
+    base_set = set(base_files)
+    new_files = [f for f in head_files if f not in base_set]
+    new_missing, new_median, _at = unweighted_split(new_files, head_weights)
+    base_missing, base_median, _base_at = unweighted_split(base_files, base_weights)
+    head_missing, head_median, _head_at = unweighted_split(head_files, head_weights)
+    main_count = len(base_missing) + len(base_median)
+    head_count = len(head_missing) + len(head_median)
+    failed = False
+    return {
+        "failed": failed,
+        "new_unweighted": new_missing + new_median,
+        "main_unweighted_count": main_count,
+        "main_over_limit": main_count > limit,
+        "head_unweighted_count": head_count,
+    }
+
+
+def weight_summary(verdict, *, item_key: str | None = None,
+                   file_note: str | None = None) -> str:
+    """The CI summary for `verdict`. Empty when there is nothing to say.
+
+    A main that is over the limit with neither an item key nor a note must not read as
+    "no refresh was needed": the sentence says no item was named.
+    """
+    parts: list[str] = []
+    new = list(verdict.get("new_unweighted") or [])
+    if new:
+        named = ", ".join(new)
+        parts.append(
+            f"This pull request adds unweighted backend test file(s): {named}. "
+            "The pull request is not failed for them. "
+            "Measure them as REFRESHING in backend/tests/sharding.py describes."
+        )
+    if verdict.get("main_over_limit"):
+        n = verdict.get("main_unweighted_count")
+        if item_key:
+            parts.append(
+                f"Main has {n} unweighted backend test files (limit {LIMIT}). "
+                f"Refresh item: {item_key}."
+            )
+        elif file_note:
+            parts.append(f"The refresh item was not filed: {file_note}.")
+        else:
+            parts.append("No refresh item was named.")
+    elif item_key:
+        parts.append(f"Shard-weight refresh item {item_key} is open.")
+    return "\n".join(parts)

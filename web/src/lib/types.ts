@@ -257,6 +257,49 @@ export interface ConnectedRepos {
   repos: ConnectedRepo[];
 }
 
+/**
+ * One harness on a machine report (GRPH-2760, GRPH-2761).
+ *
+ * `state` is the AI-provider lens (`not_offered`, `not_this_host`). The machines page
+ * reads `installed`, `test_state` and `freshness` instead: a harness fleet can start is
+ * not the same fact as one this box may use for its own chat.
+ */
+export interface MachineHarness {
+  name: string;
+  label?: string;
+  display_name?: string;
+  vendor?: string;
+  version?: string;
+  installed?: boolean;
+  install?: string;
+  sign_in?: string;
+  state?: string;
+  detail?: string;
+  /** Last dated test: `available` | `not_signed_in` | `error`. Absent is not a sign-in. */
+  test_state?: string;
+  /** `current` is inside 24h. `not_tested_recently` keeps the old state and is not signed in. */
+  freshness?: string;
+  tested_at?: string | null;
+  /** When the box took the result. The page shows `tested_at`, not this. */
+  received_at?: string | null;
+  /** The last result the box holds. Empty is not a pass. */
+  reply?: string;
+  same_host?: boolean;
+}
+
+/** POST /machines/{id}/harnesses/{name}/test — one web Test (GRPH-2763). */
+export interface HarnessTestResult {
+  reachable: boolean;
+  name: string;
+  state: string;
+  reply: string;
+  detail: string;
+  tested_at: string | null;
+  received_at: string | null;
+  seconds: number;
+  command: string;
+}
+
 /** GET /api/machines — a dev machine that reported from `gban setup` / `gban doctor`. */
 export interface Machine {
   id: string;
@@ -266,11 +309,41 @@ export interface Machine {
   gban_version: string;
   gbfleet_version: string;
   harnesses: string[];
+  /**
+   * Every roster row the report carried, installed or not. Absent means this payload
+   * never included the list — not the same as a report that listed nothing.
+   */
+  harness_states?: MachineHarness[];
   state: MachineReportState;
   fail_count: number;
   projects: Record<string, MachineProjectReport>;
   first_reported_at: string;
   last_reported_at: string;
+  /**
+   * The box can call this machine's bridge (GRPH-2763). True only when the report is
+   * from this host and a token is held. Absent or false is not "the bridge is up".
+   */
+  bridge_reachable?: boolean;
+}
+
+/** GET /api/auth/sessions — one sign-in (GRPH-P137 Sessions). `state` is `active`,
+ *  `revoked` (signed out) or `expired` (idle past the refresh lifetime); `last_activity_at`
+ *  includes activity by any live key the session owns, `live_keys` counts them. */
+export interface Session {
+  id: string;
+  kind: "cli" | "browser";
+  machine_id: string | null;
+  machine: string | null;
+  label: string;
+  created_at: string;
+  last_active_at: string;
+  last_activity_at: string;
+  revoked: boolean;
+  revoked_at: string | null;
+  live_keys: number;
+  state: "active" | "revoked" | "expired";
+  /** The caller's own sign-in — the session this browser tab is using. */
+  current: boolean;
 }
 
 /** GET /machines/harnesses — one offered harness's best state across the caller's machines on
@@ -1179,6 +1252,12 @@ export interface ProposedAction {
   tool: string;
   summary: string;
   status: "pending" | "applied" | "rejected" | "reverted";
+  /** Diagram proposal (GRPH-2710). Empty before means the body had no diagram. */
+  before?: string;
+  after?: string;
+  before_lang?: string;
+  after_lang?: string;
+  diff?: string;
 }
 
 export interface AssistantMessage {
