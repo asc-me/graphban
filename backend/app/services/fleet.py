@@ -7325,7 +7325,8 @@ def revoke_expired_keys(db: Session, *, project_id: str) -> int:
     from app.security.apikey import mark_revoked
 
     for r in rows:
-        mark_revoked(r, "idle")
+        # A fixed expires_at passing is not idleness: nothing measured use here (GRPH-2780).
+        mark_revoked(r, "expiry")
     db.commit()
     # GRPH-2632: a dead credential must not leave live GitHub tokens behind (owner decision 7).
     from app.services import drains as drains_svc
@@ -7448,7 +7449,8 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
     from app.security.apikey import mark_revoked
 
     for k in keys:
-        mark_revoked(k, "person")
+        # The wave ended; no person pressed Revoke on these rows (GRPH-2780).
+        mark_revoked(k, "wave_ending")
     for s in seats:
         s.revoked = True
     db.commit()

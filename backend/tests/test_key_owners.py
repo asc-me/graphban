@@ -241,3 +241,65 @@ def test_mark_revoked_keeps_the_first_act(client):
         db.commit()
         db.refresh(row)
         assert row.revoked_act == "adoption"
+
+
+# ---- the act names the cause (GRPH-2780) ----------------------------------------------------
+# End wave, a posted bench run and a fixed expiry each record their own act. None of them is
+# a person pressing Revoke, and a fixed expires_at passing is not measured idleness. Each
+# test reads the act back from the keys list endpoint — the surface the keys page shows.
+
+
+def test_end_wave_records_the_wave_ending_not_a_persons_revoke(client):
+    tok = _login(client)
+    key = client.post("/api/fleet/keys",
+                      json={"project_id": "core", "role": "worker", "wave": "wave-1"},
+                      headers=_auth(tok))
+    assert key.status_code == 201, key.text
+    ended = client.post("/api/fleet/end-wave",
+                        json={"project_id": "core", "wave": "wave-1"}, headers=_auth(tok))
+    assert ended.status_code == 200, ended.text
+    row = _listed(client, tok, key.json()["id"])
+    assert row["revoked"] is True
+    assert row["revoked_act"] == "wave_ending"
+    assert row["revoked_by_user_id"] is None
+
+
+def test_bench_post_result_records_the_bench_ending_not_a_persons_revoke(client):
+    tok = _login(client)
+    poster = _mint(client, tok, project_id="core")
+    h = {"X-API-Key": poster["plaintext"]}
+    ident = {"vendor": "anthropic", "model": "sonnet", "binary_version": "1.2.3",
+             "suite_id": "template", "suite_version": "0.1.0"}
+    run = client.post("/api/bench/runs?project_id=core", headers=h,
+                      json={**ident, "tasks": [{"id": "t1", "title": "fix a thing"}]})
+    assert run.status_code == 200, run.text
+    out = run.json()
+    posted = client.post("/api/bench/results?project_id=core", headers=h,
+                         json={**ident, "run_id": out["id"],
+                               "outcomes": [{"task_id": "t1", "outcome": "check_green"}]})
+    assert posted.status_code == 201, posted.text
+    rows = client.get("/api/api-keys", headers=_auth(tok)).json()
+    scratch = next(r for r in rows if r["name"] == f"bench run {out['id']}")
+    assert scratch["revoked"] is True
+    assert scratch["revoked_act"] == "bench_ending"
+    assert scratch["revoked_by_user_id"] is None
+
+
+def test_fixed_expiry_records_expiry_not_idle(client):
+    from datetime import timedelta
+
+    from app.models import utcnow
+
+    tok = _login(client)
+    key = _mint(client, tok, project_id="core")
+    with SessionLocal() as db:
+        row = db.get(ApiKey, key["id"])
+        row.expires_at = utcnow() - timedelta(hours=1)
+        db.commit()
+    swept = client.post("/api/fleet/keys/revoke-expired", json={"project_id": "core"},
+                        headers=_auth(tok))
+    assert swept.status_code == 200, swept.text
+    assert swept.json()["revoked"] == 1
+    row = _listed(client, tok, key["id"])
+    assert row["revoked"] is True
+    assert row["revoked_act"] == "expiry"
