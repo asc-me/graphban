@@ -99,6 +99,9 @@ DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
 GITHUB_TOKEN_PATH = "/api/fleet/github-token"  # nosec B105 — a REST path, not a credential
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
+#: The deployment and org ceilings, one read per watcher cycle (GRPH-2746). Not a drain
+#: read: a `--prd` / `--line` / `--drain` run still takes its limits from the drain record.
+SPEND_LIMITS_PATH = "/api/fleet/spend-limits"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -370,6 +373,32 @@ class Graphban:
         if not isinstance(rows, list):
             raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
         return rows
+
+    def get_spend_limits(self, *, timeout: float = 20.0) -> dict:
+        """The deployment and org ceilings for this project, one GET (GRPH-2746).
+
+        `{deployment, org, org_basis, project_id}`. Null is "looked, and none is stated",
+        never "not read". A reply that omits `deployment` or `org` is a refusal: a missing
+        field would otherwise read as no ceiling. Raises ObservationRefused on any failure.
+        """
+        url = self.base_url.rstrip("/") + SPEND_LIMITS_PATH
+        params = {"project_id": self.project_id} if self.project_id else None
+        try:
+            reply = self._client().get(url, params=params, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{SPEND_LIMITS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{SPEND_LIMITS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{SPEND_LIMITS_PATH}: reply was not JSON")
+        if not isinstance(parsed, dict) or "deployment" not in parsed or "org" not in parsed:
+            raise ObservationRefused(
+                f"{SPEND_LIMITS_PATH}: reply did not say deployment and org")
+        return parsed
 
     def get_cap_notice(self, watcher: str, *, timeout: float = 10.0) -> dict:
         """ONE watcher's latest cap notice on the server (GRPH-2289): `{condition, posted_at,

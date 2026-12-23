@@ -936,6 +936,25 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     return harness_svc.row_dict(row)
 
 
+@router.get("/spend-limits")
+def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db),
+                     key: ApiKey = Depends(get_agent_key)):
+    """The deployment and org ceilings a standing watcher reads once a cycle (GRPH-2746).
+
+    The same two numbers a drain's spend block is bound by (`project_spend_limits`). Null is
+    "looked, and none is stated", never "not read" — a failed call is the unread answer, and
+    the watcher starts nothing that cycle. This route reads no items: spend in the window
+    stays on `/watcher-attempts`. A drain run does not call it; drain limits still ride on
+    the drain record.
+    """
+    from app.services.drains import project_spend_limits
+
+    pid = _watcher_project(db, key, project_id)
+    got = project_spend_limits(db, pid)
+    return {"project_id": pid, "deployment": got["deployment"], "org": got["org"],
+            "org_basis": got["org_basis"]}
+
+
 @router.get("/watcher-attempts")
 def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depends(get_db),
                          key: ApiKey = Depends(get_agent_key)):
