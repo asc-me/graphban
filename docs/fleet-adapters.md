@@ -411,9 +411,11 @@ obvious shapes were wrong in ways the binary does not report.
   gbfleet qwen-ledger --server https://cloud.agentldgr.dev --days 7
   ```
 
-  It posts through the normal attempt path and prints each row it filled and each it
-  could not. `--attempts file.jsonl` reads that list instead of the server. `--home`
-  points at a runtime directory other than `~/.qwen`.
+  It posts through the normal attempt path with `backfill: true`, so the fill merges
+  the tokens and leaves `reported_at` as the original exit — a days-later fill must
+  not pull last week's spend into a standing watcher's 24-hour window. It prints each
+  row it filled and each it could not. `--attempts file.jsonl` reads that list instead
+  of the server. `--home` points at a runtime directory other than `~/.qwen`.
 - **Exit codes:** 0 normal; **55** `FatalBudgetExceededError` when `--max-wall-time` or
   `--max-tool-calls` is exceeded (the JSON tail names which); 1 when the run could not start.
 - **Debug:** `-d` exists but writes to stderr with no file flag, so `--debug` gets nothing from

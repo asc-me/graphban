@@ -885,6 +885,9 @@ class AttemptIn(BaseModel):
     #: GRPH-2662. What the vendor's usage record says ran. Beside the declared model,
     #: which this post does not set. Absent is not the request.
     served_model: str | None = Field(default=None, max_length=64)
+    #: GRPH-2715. `gbfleet qwen-ledger` sets this so a days-later token fill does not
+    #: move `reported_at`. Absent or false is an ordinary exit post.
+    backfill: bool | None = None
 
 
 @router.post("/attempts")
@@ -931,7 +934,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "last_turn_at": harness_svc._aware(body.last_turn_at),
             "context_full": body.context_full,
             "served_model": (body.served_model or "").strip() or None,
-        })
+        }, backfill=bool(body.backfill))
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
     # arrives before the outcome does — which a launch post always is. The runtime facts are

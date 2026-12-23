@@ -632,7 +632,8 @@ def backfill_qwen_attempts(attempts: list[dict], *, runtime: Path | None, post,
     """Fill unreported qwen-code attempts from the usage ledger, through `post`.
 
     `post` is `Graphban.post_attempt`. A unique session is posted with `tokens_in`,
-    `tokens_out`, `token_source=ledger` and `served_model` when the ledger names one.
+    `tokens_out`, `token_source=ledger`, `backfill=true` so `reported_at` stays the
+    original exit, and `served_model` when the ledger names one.
     Zero sessions or several are printed and not posted — a reason posted here would
     overwrite `exit_meaning` through the merge, and a zero would say the run was free.
 
@@ -680,6 +681,9 @@ def backfill_qwen_attempts(attempts: list[dict], *, runtime: Path | None, post,
             "tokens_in": found["tokens_in"],
             "tokens_out": found["tokens_out"],
             "token_source": "ledger",  # nosec B105 — a measurement label, not a password
+            # Days-later fill. The server leaves reported_at alone so the watcher's
+            # 24h spend window does not absorb last week's tokens (GRPH-2715).
+            "backfill": True,
         }
         model = found.get("model") or ""
         if model:

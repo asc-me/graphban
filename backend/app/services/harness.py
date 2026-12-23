@@ -873,7 +873,8 @@ def record_launch(db: Session, *, target: Target, winner: str | None,
     return row
 
 
-def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetry:
+def record_exit(db: Session, *, target: Target, values: dict,
+                backfill: bool = False) -> AttemptTelemetry:
     """The runtime facts only the supervisor saw, posted at child exit.
 
     Addressed by the delegation when the caller knows it and by the SEAT when it does not —
@@ -884,6 +885,13 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     Idempotent by the merge rule rather than by refusing a second post: a supervisor that
     restarts and re-reports is doing the right thing, and a route that answered it with an
     error would train it to stop.
+
+    `backfill` is `gbfleet qwen-ledger` filling tokens on an attempt that already exited
+    (GRPH-2715). That post merges the counts and leaves `reported_at` and `report_count`
+    as they were: the watcher's 24-hour spend window and `unreported_qwen_attempts` both
+    key on `reported_at`, so moving it would pull last week's spend into today's window
+    and erase when the attempt actually ended. A first post with no `reported_at` still
+    stamps one — a back-fill of a row that never exited is still the report.
     """
     delegation, seat = target.delegation, target.seat
     if delegation is None and seat is None:
@@ -909,8 +917,10 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     if seat is not None and row.enrolment_id is None:
         row.enrolment_id = seat.id
     _merge(row, values)
-    row.report_count = (row.report_count or 0) + 1
-    row.reported_at = _now()
+    # A back-fill of an already-reported row is a token merge, not a new exit.
+    if not (backfill and row.reported_at is not None):
+        row.report_count = (row.report_count or 0) + 1
+        row.reported_at = _now()
     # Diff shape arriving after the outcome must re-tag: the set at derive-time had no
     # diff, and leaving it would make criterion 1's A2 unreachable whenever the supervisor
     # posted second (the ordinary order).

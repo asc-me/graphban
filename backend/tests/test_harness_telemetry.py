@@ -299,6 +299,73 @@ def test_qwen_unreported_lists_null_attempts_and_does_not_guess_a_worktree(
     assert hsvc.unreported_qwen_attempts(db, SimpleNamespace(project_id=""), since) == []
 
 
+def test_a_ledger_backfill_keeps_reported_at_and_stays_out_of_the_24h_window(
+        client, key, db, proj):
+    """GRPH-2715 bounce. A fill posted days later must not look like today's spend.
+
+    Sabotage: drop the `backfill and row.reported_at` guard in `record_exit` and this
+    attempt appears in `watcher_attempts(since=now-24h)` with a fresh `reported_at`.
+    """
+    now = datetime.now(timezone.utc)
+    reported = now - timedelta(days=3)
+    watcher = _agent(client, key, "watcher")
+    seat = Enrolment(id="enr-bf", project_id=proj, code_hash="enr-bf", role="worker",
+                     expires_at=now + timedelta(hours=1),
+                     wave="watch-prd-approved-GRPH-P1", minted_by=watcher)
+    db.add(seat)
+    db.add(AttemptTelemetry(
+        id="at-backfill", project_id=proj, enrolment_id=seat.id,
+        adapter_launched="qwen-code", tokens_in=None, tokens_out=None,
+        reported_at=reported, report_count=1, wall_seconds=90))
+    db.commit()
+    db.expire_all()
+    before = db.get(AttemptTelemetry, "at-backfill").reported_at
+
+    got = _post(client, key, {
+        "enrolment_id": seat.id, "adapter": "qwen-code",
+        "tokens_in": 4638696, "tokens_out": 21787,
+        "token_source": "ledger", "backfill": True,
+    }, expect=202)
+    assert got["tokens_in"] == 4638696 and got["tokens_out"] == 21787
+    assert got["token_source"] == "ledger"
+    assert got["report_count"] == 1
+
+    db.expire_all()
+    row = db.get(AttemptTelemetry, "at-backfill")
+    assert row.reported_at == before
+    assert row.tokens_in == 4638696 and row.report_count == 1
+
+    window = client.get(
+        "/api/fleet/watcher-attempts",
+        params={"since": (now - timedelta(hours=24)).isoformat(),
+                "wave_prefix": "watch-prd-approved-"},
+        headers={"X-API-Key": key})
+    assert window.status_code == 200, window.text
+    assert "at-backfill" not in {r["id"] for r in window.json()["attempts"]}
+    # The 24h miss is the original exit, not a seat the window cannot see: a 4-day
+    # read of the same watcher still returns the filled row.
+    older = client.get(
+        "/api/fleet/watcher-attempts",
+        params={"since": (now - timedelta(days=4)).isoformat(),
+                "wave_prefix": "watch-prd-approved-"},
+        headers={"X-API-Key": key})
+    assert older.status_code == 200, older.text
+    seen = {r["id"]: r for r in older.json()["attempts"]}
+    assert "at-backfill" in seen
+    assert seen["at-backfill"]["tokens_in"] == 4638696
+
+    # An ordinary re-post still stamps a new exit time. The freeze is the flag, not
+    # `token_source=ledger`: the reap path fills from the ledger at the real exit.
+    again = _post(client, key, {
+        "enrolment_id": seat.id, "tokens_in": 4638696, "tokens_out": 21787,
+        "token_source": "ledger",
+    }, expect=202)
+    assert again["report_count"] == 2
+    db.expire_all()
+    moved = db.get(AttemptTelemetry, "at-backfill").reported_at
+    assert moved != before
+
+
 def test_an_exit_post_diff_shape_retags_and_a_null_does_not_clear_it(client, key, db):
     """PRD-41 S1 / PRD-38 D3. Null is not zero: a second post without a shape keeps the first."""
     planner = _agent(client, key, "planner")

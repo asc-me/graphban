@@ -505,6 +505,7 @@ def test_qwen_ledger_fills_a_fixture_and_names_what_it_could_not(tmp_path, monke
         "enrolment_id": "enr-one", "adapter": "qwen-code",
         "tokens_in": _LEDGER_IN, "tokens_out": _LEDGER_OUT,
         "token_source": "ledger", "served_model": "qwen4-max",
+        "backfill": True,
     }]
     assert f"filled enr-one: tokens_in={_LEDGER_IN} tokens_out={_LEDGER_OUT} model=qwen4-max source=ledger" in text
     assert "could not enr-two: ledger: 2 sessions match" in text
