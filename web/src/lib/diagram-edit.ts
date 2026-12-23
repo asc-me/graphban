@@ -488,3 +488,35 @@ export function deleteErEdge(body: string, index: number): string {
   lines.splice(edge.line, 1);
   return lines.join("\n");
 }
+
+/** Whether the visual editor can represent every line. A line it would skip is a failed parse. */
+export function visualEditorParse(body: string): { ok: true } | { ok: false; reason: string } {
+  const kind = diagramKind(body);
+  if (kind.family === "other") {
+    return { ok: false, reason: `${kind.typeName} is not supported by the visual editor. Edit the text instead.` };
+  }
+  if (firstUnparsedLine(body, kind.family) !== null) {
+    return { ok: false, reason: `The visual editor could not parse this ${kind.typeName}. Edit the text instead.` };
+  }
+  return { ok: true };
+}
+
+function firstUnparsedLine(body: string, family: DiagramFamily): string | null {
+  let headerSeen = false;
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!headerSeen && trimmed !== "" && !trimmed.startsWith("%%")) {
+      headerSeen = true;
+      continue;
+    }
+    if (trimmed === "" || trimmed.startsWith("%%")) continue;
+    const understood =
+      family === "flowchart"
+        ? OPAQUE.test(trimmed) || scanFlowLine(line) !== null
+        : family === "state"
+          ? STATE_ALIAS.test(line) || STATE_STEREO.test(line) || STATE_EDGE.test(line)
+          : ER_REL.test(line) || ER_BLOCK.test(line);
+    if (!understood) return line;
+  }
+  return null;
+}
