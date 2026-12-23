@@ -414,24 +414,63 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     and identity are per-project — so quietly dropping it would hide a caller's mistake
     instead of correcting it.
 
-    `resolve_prd` itself stays global on purpose. It also resolves the entity a call
-    *addresses*, and `prd_coverage("GRPH-P22")` legitimately crosses projects because the
-    caller may not hold that project as their key's default.
+    A stored id is unique per project, not per box (GRPH-2537). Console ids such as
+    ``PRD-2`` exist in more than one project. With ``project_id`` given, the reference is
+    resolved by ``keys.resolve_prd_in``: a display key is read first, and a key that names
+    another project's PRD returns None instead of the bare stored id. Looking that bare id
+    up in this project would find this project's different document and store it
+    (GRPH-2741). The call is refused only when that resolve returns None and some other
+    project holds the resolved id. A bare id this project holds is this project's row.
+
+    ``resolve_prd`` itself stays global on purpose. It also resolves the entity a call
+    *addresses*, and ``prd_coverage("GRPH-P22")`` legitimately crosses projects because the
+    caller may not hold that project as their key's default. It is not used to decide
+    which row a project-scoped write stores.
     """
     if not prd_id:
         return prd_id
+    if not project_id:
+        resolved = keys.resolve_prd(db, prd_id)
+        return resolved if resolved is not None else prd_id
+    owned = keys.resolve_prd_in(db, prd_id, project_id)
+    if owned is not None:
+        return owned
+    # None is either a dangling reference or a key that names another project's PRD.
+    # Do not db.get(Prd, (project_id, resolve_prd(...))): resolve_prd drops the project,
+    # and this project may hold the same stored id as a different document.
+    other = _prd_held_by_another_project(db, prd_id, project_id)
+    if other:
+        raise ValueError(
+            f"{prd_id} belongs to project {other!r}, not {project_id!r} — an item "
+            "cannot reference a PRD in another project. PRD numbering is per-project, "
+            "so this key means a different document here or nothing at all."
+        )
+    # A legacy key can name this project's row without being the stored id. resolve_prd_in
+    # reads a display key or the composite (project, ref), so that key came back None even
+    # though no other project holds it.
     resolved = keys.resolve_prd(db, prd_id)
-    if resolved is None:
-        return prd_id
-    if project_id:
-        owner = db.scalar(select(Prd.project_id).where(Prd.id == resolved))
-        if owner and owner != project_id:
-            raise ValueError(
-                f"{prd_id} belongs to project {owner!r}, not {project_id!r} — an item "
-                "cannot reference a PRD in another project. PRD numbering is per-project, "
-                "so this key means a different document here or nothing at all."
-            )
-    return resolved
+    if resolved is not None:
+        here = db.get(Prd, (project_id, resolved))
+        if here is not None:
+            return here.id
+    return prd_id
+
+
+def _prd_held_by_another_project(db: Session, ref: str, project_id: str) -> str | None:
+    """A project other than ``project_id`` that holds the PRD ``ref`` names, or None.
+
+    A display key names one row even when its stored id is shared, so the owner is that
+    row's project. A bare id that ``find`` will not guess (two rows) still counts when
+    some other project holds the id string.
+    """
+    row = keys.find(db, ref, "prd")
+    if row is not None and row.project_id != project_id:
+        return row.project_id
+    resolved = keys.resolve_prd(db, ref)
+    candidate = resolved if resolved is not None else ref
+    return db.scalar(
+        select(Prd.project_id).where(Prd.id == candidate, Prd.project_id != project_id)
+    )
 
 
 def list_items(db: Session, project_id: str | None = None, status: str | None = None) -> list[Item]:
