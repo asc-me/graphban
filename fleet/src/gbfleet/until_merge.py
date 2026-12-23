@@ -1285,11 +1285,10 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     from .supervisor import _branch_head
     if not branch or not _forge_remote(repo) or not propose.find():
         return False
-    try:
-        auth = propose._gh(repo, "auth", "status")
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if auth.returncode != 0:
+    # A confirmed login is cached for the run; a refusal or an unread probe asks
+    # again, so one blip does not refuse this opener for the rest of the drain
+    # (GRPH-2635).
+    if wt_mod.gh_logged_in(repo) is not True:
         return False
     base = (base or "").strip()
     if not base:
