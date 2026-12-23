@@ -534,6 +534,46 @@ def test_a_standalone_wait_is_not_its_own_work_and_still_reaches_done(db):
     assert wait.status == "done" and original.status == "next"
 
 
+# ---- GRPH-2775: acceptance on a decision wait is the decision, not a build -------------------
+
+_DECISION_ACCEPTANCE = (
+    "Which store the cache uses.\n\n## Acceptance\n"
+    "- The answer names which of the options the cache follows.\n"
+    "- The feature is released from this wait.\n"
+)
+
+
+def test_answering_a_wait_with_acceptance_closes_it_and_releases_the_dependent(db):
+    """A decision wait another item depends on through a `wait:decision` link is
+    closed by the answer, even when its description has an `## Acceptance` list.
+    Those clauses describe the decision. Returning the wait to `next` would hand
+    a drain a build that was only a question."""
+    feature = items_svc.create_item(db, project_id="core", title="cache feature",
+                                    status="in_progress")
+    wait = items_svc.create_item(
+        db, project_id="core", title="which store?", status="blocked",
+        description=_DECISION_ACCEPTANCE, question="Which store?",
+        options=["redis", "postgres"])
+    links_svc.create_link(db, a=feature.id, b=wait.id, type_="dependency",
+                          reason="wait:decision", project_id="core")
+    items_svc.update_item(db, feature.id, status="blocked")
+    assert not waits.carries_own_work(db, wait)
+    out = waits.answer_wait(db, wait.id, choice="redis")
+    db.refresh(wait)
+    db.refresh(feature)
+    assert wait.status == "done" and out["status"] == "done"
+    assert wait.decision["answer"]["choice"] == "redis"
+    assert feature.status == "next" and out["released"] == [feature.key]
+
+
+def test_the_module_docstring_tells_the_decision_wait_from_the_work():
+    """The two shapes are named where the next reader looks, not only in the function."""
+    text = waits.__doc__ or ""
+    assert "wait:decision" in text
+    assert "does not make the wait a build" in text
+    assert "ASKS ITS OWN QUESTION" in text
+
+
 def test_undo_of_a_self_decision_answer_puts_the_question_back(db):
     item = _self_decision(db)
     waits.answer_wait(db, item.id, choice="redis")
