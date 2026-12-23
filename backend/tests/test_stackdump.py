@@ -188,10 +188,14 @@ def test_both_backend_shard_jobs_run_pytest_under_the_watchdog(job):
     assert "scripts/stackdump_watchdog.sh" in step["run"], step["run"]
     assert "-- .venv/bin/python -m pytest" in step["run"], step["run"]
     assert stackdump.ENV_DIR in (step.get("env") or {}), step
-    # The bounds stand (the item forbids raising them): the dump is what changes, not the limit.
-    assert jobs[job]["timeout-minutes"] == 15
+    # GRPH-2757: the 15-minute bound is this step, so a hung pytest still dies here. The job
+    # ceiling is 30 so checkout and setup cannot cancel the step. The dump offsets still fire
+    # before the step bound. Sabotage: drop `timeout-minutes` from this step, or set the job
+    # back to 15, or move an offset to 900 or above.
+    assert step.get("timeout-minutes") == 15, step
+    assert jobs[job]["timeout-minutes"] == 30
     offsets = step["run"].split("stackdump_watchdog.sh", 1)[1].split()[0]
-    assert all(int(s) < 15 * 60 for s in offsets.split(",")), offsets
+    assert all(int(s) < step["timeout-minutes"] * 60 for s in offsets.split(",")), offsets
 
 
 def test_the_watchdog_dumps_a_running_pytest_and_keeps_its_exit_status(tmp_path):
