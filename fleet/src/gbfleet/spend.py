@@ -354,6 +354,21 @@ def _warn_unknown(unknown: list[dict], directory: Path,
         "counted as 0 toward the cap")
 
 
+def _silent_limit_hold(adapter: str, cap: int, source: str) -> tuple[str, str]:
+    """Pause text and its condition key (GRPH-2749).
+
+    A ceiling is in force and this adapter prints no result record, so the total in the
+    window can never reach the ceiling. Starting would spend past the limit unseen. The
+    key names the limit, so a different ceiling posts again and the same one posts once.
+    """
+    who = source or "--cap"
+    named = f"the {adapter!r} adapter" if adapter else "the adapter"
+    text = (f"{named} reports no token usage, and the {who} limit of {cap} tokens "
+            f"per 24 hours is in force, so spend past it would be unseen. Not starting "
+            f"new work")
+    return text, f"silent:{who}:{cap}"
+
+
 def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Path, *,
          latest: Callable[[], dict | None],
          post: Callable[[str, str], None],
@@ -362,6 +377,8 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
          clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
          strict: bool = False,
          limits: Callable[[], dict] | None = None,
+         reports: bool = True,
+         adapter: str = "",
          ) -> Callable[[], str]:
     """The check a watcher runs before each start: "" to go ahead, else why it must not.
 
@@ -381,11 +398,17 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
     the same attempts are logged as unreported, not as a measured zero, and they do not block
     unless `strict` is set (GRPH-2747).
 
+    `reports` is whether this watcher's adapter prints a result record (GRPH-2749). With no
+    ceiling, a silent adapter still runs. When a ceiling is in force — `--cap`, the org
+    limit, or the deployment limit — it pauses instead: counting the window as zero would
+    spend past that limit unseen. The notice names the adapter and which limit stopped it.
+    A limit that appears on a later cycle is read then, and the pause starts on that cycle.
+
     `limits`, when given, is read once per cycle (`begin_cycle` marks the cycle) and is the
     deployment and org ceilings. The lowest of those and `--cap` binds. All three unstated
     is no ceiling: the check does not stop a start, and the start line says "no spend cap".
     A limits read that fails, or a reply that omits `deployment` or `org`, starts nothing —
-    an unreadable ceiling is not "no ceiling" (GRPH-2746).
+    an unreadable ceiling is not "no ceiling" (GRPH-2746). The next cycle reads again.
     """
     state: dict = {"gen": 0, "seen": -1, "value": None, "error": None}
 
@@ -418,6 +441,22 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
 
     said = {"start": False}
 
+    def _say(text: str, key: str) -> str:
+        """Post `text` once per `key`. The return stays `text`; a notice that did not land
+        carries the suffix only on the hook, and the watcher still logs the reason."""
+        try:
+            last = latest()
+        except Exception:  # noqa: BLE001 — cannot tell whether it already said so
+            return text
+        if due(last, key):
+            shown = text
+            try:
+                post(key, text)
+            except Exception as exc:  # noqa: BLE001 — still said locally; next cycle retries
+                shown = f"{text} (the drain notice did not land: {exc})"
+            notice(shown)
+        return text
+
     def start_line() -> str:
         """The watcher's start line, once per process. Empty after the first call."""
         if said["start"]:
@@ -435,6 +474,13 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
         effective, source, unread = _current()
         if unread:
             return unread
+        # A ceiling over an adapter that prints nothing can never be reached. Counting
+        # the window as zero would start work and spend past the limit unseen (GRPH-2749).
+        # Checked before the attempt read: the pause does not depend on a total, and a
+        # failed attempt read must not become a free pass under that ceiling.
+        if effective is not None and not reports:
+            text, key = _silent_limit_hold(adapter, effective, source)
+            return _say(text, key)
         try:
             rows = fetch(now - WINDOW)
         except Exception as exc:  # noqa: BLE001 — a ceiling that cannot be counted blocks
@@ -456,18 +502,7 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
                 "unreported, not zero")
         if not got["blocked"]:
             return ""
-        try:
-            last = latest()
-        except Exception:  # noqa: BLE001 — cannot tell whether it already said so
-            return got["blocked"]
-        if due(last, got["key"]):
-            text = got["blocked"]
-            try:
-                post(got["key"], text)
-            except Exception as exc:  # noqa: BLE001 — still said locally; next cycle retries
-                text = f"{text} (the drain notice did not land: {exc})"
-            notice(text)
-        return got["blocked"]
+        return _say(got["blocked"], got["key"])
 
     check.begin_cycle = begin_cycle  # type: ignore[attr-defined]
     check.start_line = start_line  # type: ignore[attr-defined]
