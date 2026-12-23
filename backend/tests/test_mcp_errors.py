@@ -1,5 +1,6 @@
 """AL-47: the MCP dispatcher validates args and speaks a typed error taxonomy
 with repair hints — the platform's core agent-facing UX (review finding F6)."""
+import threading
 
 
 def _key(client, auth):
@@ -93,6 +94,145 @@ def test_idempotency_same_tool_returns_original(client, auth):
     a = _call(client, key, "create_item", {"title": "once", "idempotency_key": "tok-2"})["result"]
     b = _call(client, key, "create_item", {"title": "once", "idempotency_key": "tok-2"})["result"]
     assert a["structuredContent"]["id"] == b["structuredContent"]["id"]
+
+
+_FIX_BODY = "Closes the gap.\n\n## Acceptance\n- a retry returns the first item\n"
+_GAP_TOUCH = ["backend/app/idem_gap_sentinel.py"]
+
+
+def _project_key(client, auth, name):
+    proj = client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
+    made = client.post(
+        "/api/api-keys",
+        json={"name": name, "project_id": proj, "scopes": ["read", "write"]},
+        headers=auth,
+    ).json()
+    return proj, made["id"], made["plaintext"]
+
+
+def test_retry_during_link_inference_returns_the_first_item(client, auth, monkeypatch):
+    """A retry that arrives while post-commit link inference is still running gets the
+    first item, not a duplicate refusal and not a second row (GRPH-2788).
+
+    The hold rolls back the read transaction `refresh` left open. Otherwise SQLite keeps
+    that lock until the first call finishes, and the retry cannot run during the window
+    the bug lives in. Rollback does not publish a key that was only staged: the key has
+    to already be committed, in the same transaction as the item.
+    """
+    from app.db import SessionLocal
+    from app.mcp_server import _call_tool
+    from app.models import ApiKey, IdempotencyKey, Item
+    from app.services import clustering
+
+    proj, key_id, _plaintext = _project_key(client, auth, "IdemGap")
+    line = _call(client, _plaintext, "create_line", {"project_id": proj})["result"]
+    assert not line.get("isError"), line
+    args = {
+        "title": "gap retry",
+        "kind": "fix",
+        "description": _FIX_BODY,
+        "line_id": line["structuredContent"]["id"],
+        "touchpoints": list(_GAP_TOUCH),
+        "idempotency_key": "gap-key",
+        "project_id": proj,
+    }
+    entered = threading.Event()
+    release = threading.Event()
+    real = clustering.sync_code_links
+
+    def hold(db, item, project_id=None):
+        db.rollback()
+        entered.set()
+        assert release.wait(5), "link step was not released"
+        return real(db, item, project_id)
+
+    monkeypatch.setattr(clustering, "sync_code_links", hold)
+    results: dict = {}
+
+    def run(slot):
+        db = SessionLocal()
+        try:
+            call_args = {**args, "touchpoints": list(args["touchpoints"])}
+            results[slot] = _call_tool(
+                db, "create_item", call_args, db.get(ApiKey, key_id), scope_out={})
+        except Exception as exc:  # the assertion below names it
+            results[slot] = exc
+        finally:
+            db.close()
+
+    first = threading.Thread(target=run, args=("first",))
+    second = threading.Thread(target=run, args=("second",))
+    first.start()
+    try:
+        assert entered.wait(5), f"link step never started: {results.get('first')!r}"
+        with SessionLocal() as db:
+            stored = db.get(IdempotencyKey, "gap-key")
+            assert stored is not None and stored.tool == "create_item"
+            assert db.get(Item, stored.resource_id) is not None
+        second.start()
+        second.join(5)
+        assert not second.is_alive(), "retry blocked for the whole link step"
+        assert not isinstance(results["second"], Exception), results["second"]
+        assert "possible duplicate" not in str(results["second"])
+        with SessionLocal() as db:
+            assert results["second"]["id"] == db.get(Item, db.get(IdempotencyKey, "gap-key").resource_id).key
+            made = [it for it in db.query(Item).filter(Item.project_id == proj, Item.title == "gap retry")]
+        assert len(made) == 1
+    finally:
+        release.set()
+        if second.ident is not None:
+            second.join(5)
+        first.join(5)
+    assert not isinstance(results["first"], Exception), results["first"]
+    assert results["first"]["id"] == results["second"]["id"]
+
+
+def test_decision_wait_commits_the_idempotency_key_with_the_item(client, auth, monkeypatch):
+    """The wait stays uncommitted until attach_to_claim, and that commit carries the key.
+
+    Remembering the key after attach_to_claim leaves the item visible with no key.
+    """
+    from app.db import SessionLocal
+    from app.models import IdempotencyKey, Item
+    from app.services import waits as waits_svc
+
+    _proj, _key_id, plaintext = _project_key(client, auth, "IdemWait")
+    seen: dict = {}
+    real = waits_svc.attach_to_claim
+
+    def spy(db, wait, agent_id):
+        other = SessionLocal()
+        try:
+            seen["before_item"] = other.get(Item, wait.id) is not None
+            seen["before_key"] = other.get(IdempotencyKey, "wait-key") is not None
+        finally:
+            other.close()
+        out = real(db, wait, agent_id)
+        other = SessionLocal()
+        try:
+            item = other.get(Item, wait.id)
+            key = other.get(IdempotencyKey, "wait-key")
+            seen["after_item"] = item.id if item is not None else None
+            seen["after_key"] = key.resource_id if key is not None else None
+        finally:
+            other.close()
+        return out
+
+    monkeypatch.setattr(waits_svc, "attach_to_claim", spy)
+    first = _call(client, plaintext, "create_item", {
+        "title": "ask", "question": "ship it?", "idempotency_key": "wait-key",
+        "project_id": _proj,
+    })["result"]
+    assert not first.get("isError"), first
+    assert seen["before_item"] is False and seen["before_key"] is False
+    assert seen["after_item"] is not None
+    assert seen["after_key"] == seen["after_item"]
+    again = _call(client, plaintext, "create_item", {
+        "title": "ask again", "question": "ship it?", "idempotency_key": "wait-key",
+        "project_id": _proj,
+    })["result"]
+    assert not again.get("isError"), again
+    assert again["structuredContent"]["id"] == first["structuredContent"]["id"]
 
 
 # ---- stable shapes / receipts ----

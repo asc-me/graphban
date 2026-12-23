@@ -56,7 +56,8 @@ SESSION_ORIGINS = ("gban_setup", "gban_swamp_setup", "fleet")
 #: The one setup origin that must not leave two live keys for the same session+project.
 SETUP_ORIGINS = ("gban_setup", "gban_swamp_setup")
 OWNER_KINDS = ("session", "person", "org")
-REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person")
+REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person",
+               "wave_ending", "bench_ending", "expiry")
 
 #: A key minted before owners lapses after this many days unused — the same window a
 #: person-owned key gets (GRPH-2722 owner decision 2026-12-21). One in use never lapses.

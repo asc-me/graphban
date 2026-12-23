@@ -4048,9 +4048,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             through_link=filing,
             waiting_item_id=waiting,
             repo=args.get("repo"),
+            # Same transaction as the item (GRPH-2788). A decision wait stays
+            # uncommitted until attach_to_claim; the key rides that commit too.
+            idempotency_key=args.get("idempotency_key") or None,
         )
         wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
-        _idempotent_remember(db, args, "create_item", item.id)
         out = _item_dict(item)
         if item.id in db.info.get("line_defaulted", ()):
             # GRPH-1798. Reply-only, like touchpoint_warnings: the manifest has no room
