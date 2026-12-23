@@ -4232,7 +4232,7 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             continue
         try:
             remote = wt_mod.remote_name(repo, child.branch)
-        except Exception:  # noqa: BLE001 — an unread remote is not a push
+        except Exception:  # noqa: BLE001  # nosec B112 — an unread remote is not a push
             continue
         wave.push_propose_asked[child.branch] = (head, time.monotonic())
         if not remote.known or not remote.exists:
