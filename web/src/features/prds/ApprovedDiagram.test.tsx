@@ -30,7 +30,7 @@ const REFUSAL = "GRPH-P2 is approved: this diagram is part of its frozen baselin
 const mocks = vi.hoisted(() => ({
   prd: vi.fn(),
   updatePrd: vi.fn(async () => ({})),
-  apply: vi.fn(async () => ({ status: "pending", result: REFUSAL })),
+  apply: vi.fn(async (_id: string) => ({ status: "pending", result: REFUSAL })),
 }));
 
 vi.mock("@/lib/api", () => ({

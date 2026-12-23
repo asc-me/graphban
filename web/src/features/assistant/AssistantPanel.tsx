@@ -160,7 +160,8 @@ export function AssistantPanel({
   async function decide(mi: number, pi: number, approve: boolean) {
     const action = messages[mi].proposed[pi];
     const res = approve ? await api.applyAction(action.id) : await api.rejectAction(action.id);
-    const result = "result" in res ? res.result : "";
+    // `"result" in res` leaves the property unknown: rejectAction's type may still have one.
+    const result = "result" in res && typeof res.result === "string" ? res.result : "";
     // Approving a diagram edit on an approved PRD leaves the proposal pending and names
     // request_rebaseline. Showing that is the refusal; a silent pending card is not one.
     const refusal = approve && isDiagramProposal(action) && res.status !== "applied"
