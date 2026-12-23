@@ -1058,6 +1058,142 @@ def test_watch_wires_the_limits_read_into_the_gate(tmp_path, monkeypatch):
     assert got["deployment"] is None and got["org"] is None
 
 
+# ---- GRPH-2748: overage from timing is tolerated; the org budget is what pauses ------------
+
+
+def _review_view():
+    class View:
+        def reviews(self):
+            return [{"id": "GRPH-1", "prd_id": "P", "builder_vendor": "xai",
+                     "builder_model": ""}]
+
+        def drain_scopes(self):
+            return set()
+
+    return View()
+
+
+def _org_limits(org):
+    return {"deployment": None, "org": org, "org_basis": "sum of 1 entitlement"}
+
+
+def test_an_org_budget_of_1000_with_no_cap_pauses_and_names_the_org(tmp_path):
+    """Acceptance. No `--cap`. The org's token_budget is 1000 and the window has
+    reached 1000, so `watch_reviews` starts nothing. The notice names the org
+    limit as the cause. Sabotage: skip the `gate()` check in `review_cycle` and
+    the child starts; drop `org` from `binding` and the start line says there
+    is no spend cap."""
+    rows = [_row("a", 1, tin=1000, tout=0)]
+    notes, logs, started, server = [], [], [], Server()
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: _org_limits(1000),
+                      latest=server.latest, post=server.post, notice=notes.append,
+                      clock=lambda: NOW)
+
+    def start(item, code):
+        started.append(item)
+
+        class Finished:
+            def poll(self):
+                return 0
+
+        return Finished()
+
+    watcher.watch_reviews(_review_view(), adapter="claude", model="sonnet", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == []
+    assert any(line == "watcher: spend cap 1000 (the org limit)" for line in logs)
+    assert notes and "the org limit binds" in notes[0] and "1000 spent" in notes[0]
+    assert " over" not in notes[0]
+    assert [c for c, _t, _a in server.posted] == ["cap:1000"]
+    assert any("GRPH-1 waiting:" in line and "the org limit binds" in line for line in logs)
+    assert not any("no spend cap" in line for line in logs)
+
+
+def test_a_child_started_under_the_org_limit_may_finish_over_it(tmp_path):
+    """Part 5. No `--cap`. The org budget is 5000 and the window holds 400, so
+    the first cycle starts a reviewer. While that child still runs the org
+    lowers the budget to 1000 and the child's tokens land, taking the window
+    to 1600. The next cycle starts nothing. The notice names the org limit and
+    states the overage (600 over). The child already running is left to finish.
+    Sabotage: stop calling `begin_cycle` and the second cycle keeps 5000 and
+    starts again; drop the overage from the notice and `600 over` is absent."""
+    body = _org_limits(5000)
+    rows = [_row("prior", 1, tin=400, tout=0)]
+    reads = {"n": 0}
+    notes, logs, started, server = [], [], [], Server()
+
+    def limits():
+        reads["n"] += 1
+        return dict(body)
+
+    gate = spend.gate(lambda since: list(rows), None, tmp_path, limits=limits,
+                      latest=server.latest, post=server.post, notice=notes.append,
+                      clock=lambda: NOW)
+
+    class Proc:
+        def __init__(self):
+            self.polls = 0
+
+        def poll(self):
+            self.polls += 1
+            if self.polls == 1:
+                # Still running. The org lowers the limit under this child, and
+                # the attempt that will put the window past that limit lands
+                # before the next cycle decides whether to start another.
+                body["org"] = 1000
+                rows.append(_row("child", 0, tin=1200, tout=0))
+                return None
+            return 0
+
+    def start(item, code):
+        started.append(item)
+        # A second start means the next cycle did not pause. That child exits
+        # immediately so the loop ends and the assertion below can fail;
+        # leaving it alive would keep the watcher up forever.
+        if len(started) > 1:
+            class Finished:
+                def poll(self):
+                    return 0
+
+            return Finished()
+        return Proc()
+
+    watcher.watch_reviews(_review_view(), adapter="claude", model="sonnet", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == ["GRPH-1"]
+    assert reads["n"] == 2, "the lowered org limit was not read on the next cycle"
+    assert notes and "600 over" in notes[-1] and "the org limit binds" in notes[-1]
+    assert "1000" in notes[-1]
+    assert [c for c, _t, _a in server.posted] == ["cap:1000:600"]
+    assert any("GRPH-1 waiting:" in line and "600 over" in line for line in logs)
+    assert not any("no spend cap" in line for line in logs)
+
+
+def test_a_further_overage_without_a_new_start_reposts_the_notice(tmp_path):
+    """The posted notice states the current overage. Reaching the org budget
+    posts once, with no overage to state. A child that then finishes further
+    over — no start in between — posts again naming the new amount. The same
+    amount posts nothing more, so a pause while still that far over is quiet.
+    Sabotage: pin the key at `cap:<N>` and the second post never happens."""
+    rows = [_row("a", 1, tin=1000, tout=0)]
+    notes, server = [], Server()
+    gate = spend.gate(lambda since: list(rows), None, tmp_path, limits=lambda: _org_limits(1000),
+                      latest=server.latest, post=server.post, notice=notes.append,
+                      clock=lambda: NOW)
+    gate.begin_cycle()
+    first = gate()
+    assert "1000 spent" in first and "the org limit binds" in first and " over" not in first
+    assert [c for c, _t, _a in server.posted] == ["cap:1000"]
+    rows.append(_row("child", 0, tin=500, tout=0))
+    second = gate()
+    assert "1500 spent" in second and "500 over" in second and "the org limit binds" in second
+    assert [c for c, _t, _a in server.posted] == ["cap:1000", "cap:1000:500"]
+    assert gate() == second
+    assert len(server.posted) == 2 and len(notes) == 2
+
+
 def test_a_limits_reply_that_omits_a_ceiling_is_refused():
     import httpx
 

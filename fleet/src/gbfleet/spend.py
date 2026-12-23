@@ -249,6 +249,10 @@ def assess(rows: list[dict], cap: int | None, *, now: datetime, skip: set[str] =
     """`{"blocked": reason|"", "key": str, "spent": int, "unknown": [rows]}` for the window.
 
     `key` names the condition so a notice is posted once per condition, not once per cycle.
+    At the cap the key is `cap:<N>`. Past it the overage is part of the key (`cap:<N>:<over>`),
+    so a child that was started under the limit — or an org limit lowered while that child
+    still runs — and that then pushes the window further over posts a notice stating the new
+    amount, without a new start (GRPH-2748). The same amount still posts once.
     `unknown` names every attempt in the window that reported no tokens (`{"attempt", "item"}`,
     a cleared one excluded): spend that cannot be known, never folded in as a measured zero.
 
@@ -288,9 +292,14 @@ def assess(rows: list[dict], cap: int | None, *, now: datetime, skip: set[str] =
     over = used - cap
     spent_bit = f"{used} spent" + (f", {over} over" if over else "")
     who = f"; the {source} limit binds" if source else ""
+    # Exactly at the cap keeps `cap:<N>`, so a pause while the total is unchanged posts
+    # nothing. Past the cap the overage is the condition: the posted notice has to name
+    # the current amount when a running child, or a limit the org lowered under that
+    # child, pushes the window further over without a new start (GRPH-2748).
+    key = f"cap:{cap}" if over <= 0 else f"cap:{cap}:{over}"
     return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({spent_bit}{who}). Not "
                         f"starting new work; running children finish. Room opens at {when}"),
-            "key": f"cap:{cap}", "spent": used, "unknown": unknown}
+            "key": key, "spent": used, "unknown": unknown}
 
 
 def due(latest: dict | None, condition: str) -> bool:
