@@ -2338,7 +2338,8 @@ def cmd_prd(args) -> int:
     except prd_mod.ExportError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    print(f"{PROG}: wrote {path.relative_to(repo)} from the approved baseline")
+    # Path stringifies with backslashes on Windows. The line is a repo path.
+    print(f"{PROG}: wrote {path.relative_to(repo).as_posix()} from the approved baseline")
     return 0
 
 

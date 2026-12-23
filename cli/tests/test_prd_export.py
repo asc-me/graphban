@@ -52,6 +52,32 @@ def test_export_writes_the_header_and_the_whole_body(tmp_path, home, monkeypatch
     assert "backend/tests/fixtures/prds/GRPH-P138.md" in capsys.readouterr().out
 
 
+def test_the_printed_path_uses_forward_slashes_when_the_path_string_does_not(
+    tmp_path, home, monkeypatch, capsys
+):
+    """The print is what Windows CI reads. `str(Path)` there is backslashes; the
+    message has to call `as_posix`, or this assertion is the failure from run 51341930810."""
+    repo = _git(tmp_path / "r")
+
+    class _Win:
+        def relative_to(self, other):
+            return self
+
+        def as_posix(self):
+            return "backend/tests/fixtures/prds/GRPH-P138.md"
+
+        def __str__(self):
+            return "backend\\tests\\fixtures\\prds\\GRPH-P138.md"
+
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": Rec({}))
+    monkeypatch.setattr(prd, "export_corpus", lambda client, repo, prd_id: _Win())
+    code = main(["prd", "export", "GRPH-P138", "--corpus", "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "backend/tests/fixtures/prds/GRPH-P138.md" in out
+    assert "\\" not in out
+
+
 def test_a_large_body_is_written_whole(tmp_path, home, monkeypatch):
     """A corpus PRD has no size limit. Chunking it would be a different document."""
     repo = _git(tmp_path / "r")
