@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import __version__
 from . import adopt as adopt_mod
-from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, resolve
+from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, reports_tokens, resolve
 from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import doctor
@@ -489,10 +489,12 @@ def build_parser() -> argparse.ArgumentParser:
              "(GRPH-2585)")
     until.add_argument(
         "--cap", type=int, default=None, metavar="TOKENS",
-        help="a standing watcher's spend cap: tokens its children may spend in any rolling 24 "
-             "hours, read from the server's attempt records. Required with --on; there is no "
-             "default. At the cap the watcher starts nothing, posts a notice, and lets running "
-             "children finish (GRPH-P115 D2)")
+        help="optional. A standing watcher's spend cap: tokens its children may spend in any "
+             "rolling 24 hours, read from the server's attempt records. Omit it and only a "
+             "limit the org or the deployment states applies; with none stated there is no "
+             "spend cap. When both this and the org's limit are set, the lower of it and the "
+             "org's limit binds. At the cap the watcher starts nothing, posts a notice naming "
+             "which limit stopped it, and lets running children finish (GRPH-P115 D2)")
     until.add_argument(
         "--strict-spend", action="store_true",
         help="with --on: children that finish with no token report block new starts until a "
@@ -672,6 +674,32 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--item", default="", help="the item id, for the printed update_item call")
     chk.add_argument("--path", default=".", help="the checkout to measure (default: here)")
 
+    qled = sub.add_parser(
+        "qwen-ledger",
+        help="back-fill unreported qwen-code tokens from Qwen's usage ledger",
+        description=(
+            "A qwen-code child stopped before it finished `-o json` recorded no tokens,\n"
+            "while ~/.qwen/usage still has every call (GRPH-2715). This reads the last N\n"
+            "days of those attempts and posts the sums through the normal attempt path\n"
+            "when exactly one session was written for that worktree during the attempt.\n"
+            "Zero sessions, or more than one, are printed and not posted — a guess would\n"
+            "store a number, and a zero would say the run was free.\n\n"
+            "With no --attempts, the list comes from the server (attempts whose tokens are\n"
+            "still null). --attempts is a JSONL file and wins over that list. --home is\n"
+            "Qwen's runtime directory (default ~/.qwen; tests set it so a developer home\n"
+            "is not read)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    qled.add_argument("--days", type=int, default=7,
+                      help="how many days back to fill (default 7)")
+    qled.add_argument("--attempts", default="",
+                      help="JSONL of attempts; otherwise ask the server")
+    qled.add_argument("--home", default="",
+                      help="Qwen runtime directory (default ~/.qwen)")
+    qled.add_argument("--server", default="", help="Graphban base URL")
+    qled.add_argument("--project", default="", help="Graphban project id")
+
     rec = sub.add_parser(
         "recover",
         help="rebase a salvaged-but-real branch onto the trunk and propose it for one item",
@@ -793,6 +821,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     harn_grid.add_argument("--server", required=True, help="Graphban base URL")
     harn_grid.add_argument("--project", required=True, help="project id")
+
+    roster = sub.add_parser(
+        "harnesses",
+        help="print the harness roster this fleet starts",
+        description=(
+            "The list of harnesses this fleet can start: adapter name, binary, display "
+            "name, vendor line, and the install and sign-in commands. `gban` reads "
+            "`gbfleet harnesses --json` for the machine report, and this list wins over "
+            "the copy gban ships, because it is what starts the children."
+        ),
+    )
+    roster.add_argument("--json", action="store_true", help="print the roster as JSON")
 
     for name, text in (
         ("prd-coverage", "print a PRD's spec-to-task coverage (prd_coverage)"),
@@ -1153,6 +1193,24 @@ def _refusal_notice(client, args, tag: str, hook):
     return notify
 
 
+def _spend_gate(directory, gate):
+    """The spend gate, held while a finished child's attempt is not on the server.
+
+    The hold is checked first. The cycle hooks stay on this callable: `open_cycle`
+    reads `begin_cycle` and `start_line` off whatever `watch` is given, and a bare
+    lambda would keep the first limits read for the life of the process. An org
+    limit that appears later would then never pause a silent adapter (GRPH-2749).
+    """
+    def check() -> str:
+        return watcher_mod.owed_attempts(directory) or gate()
+
+    for name in ("begin_cycle", "start_line"):
+        hook = getattr(gate, name, None)
+        if hook is not None:
+            setattr(check, name, hook)
+    return check
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1164,6 +1222,8 @@ def _watch(args, api_key: str) -> int:
     gate_client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                            project_id=args.project)
     tag = watcher_mod.wave_tag(args.on)
+    # The vendor is what reports. `vendor:model` is how `--adapter` is written.
+    vendor = (args.adapter or "").partition(":")[0]
     # The cap notice is a drain notice on the server (GRPH-2289): everyone on the project sees
     # it, and the watcher reads its own latest one back instead of remembering it.
     gate = spend_mod.gate(
@@ -1178,7 +1238,10 @@ def _watch(args, api_key: str) -> int:
         # The per-pass unknown-spend count repeats every check; it is a log line, never a
         # hook push (GRPH-2713 bounce: `notice` fires --on-notify on every start check).
         log=lambda text: print(f"watcher: {text}"),
-        strict=args.strict_spend)
+        strict=args.strict_spend,
+        # A silent adapter under a ceiling pauses in the gate. Forgetting `reports`
+        # counts its window as zero and spends past the limit unseen (GRPH-2749).
+        reports=reports_tokens(vendor), adapter=vendor)
     def paused() -> bool:
         return tag in gate_client.get_paused_watchers()
 
@@ -1263,7 +1326,7 @@ def _watch(args, api_key: str) -> int:
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start, notify=_refusal_notice(client, args, tag, hook),
             # A finished child whose attempt has not landed is spend the cap cannot see yet.
-            gate=lambda: watcher_mod.owed_attempts(directory) or gate(),
+            gate=_spend_gate(directory, gate),
             settle=lambda: watcher_mod.report_attempts(directory, gate_client.post_attempt),
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
@@ -1377,7 +1440,7 @@ def _until(args) -> int:
               "spend hold, and a plain drain has none", file=sys.stderr)
         return 2
     if args.on:
-        # Install still requires --cap (make_plan). A run does not (GRPH-2746): the
+        # Neither install nor a run requires --cap (GRPH-2746, GRPH-2750): the
         # deployment and org limits bind, and with none stated there is no ceiling.
         problem = service_mod.watcher_refusal(
             args.on, args.cap, args.adapter, cap_required=False)
@@ -2888,6 +2951,48 @@ def _scripting(args: argparse.Namespace) -> int:
     return 0
 
 
+def _qwen_ledger(args: argparse.Namespace) -> int:
+    """Back-fill unreported qwen-code attempts from the usage ledger (GRPH-2715)."""
+    from datetime import datetime, timedelta, timezone
+
+    from .adapters.qwen_code import backfill_qwen_attempts, load_attempt_lines
+
+    days = int(args.days)
+    if days < 1:
+        print("gbfleet qwen-ledger: --days must be at least 1", file=sys.stderr)
+        return 2
+    runtime = Path(args.home) if args.home else None
+    if args.attempts:
+        try:
+            attempts = load_attempt_lines(Path(args.attempts))
+        except (OSError, ValueError) as exc:
+            print(f"gbfleet qwen-ledger: {exc}", file=sys.stderr)
+            return 2
+    else:
+        api_key = os.environ.get(API_KEY_ENV)
+        if not api_key:
+            print(f"gbfleet qwen-ledger: set ${API_KEY_ENV} to an agent key", file=sys.stderr)
+            return 2
+        if not args.server:
+            print("gbfleet qwen-ledger: --server is required to read attempts", file=sys.stderr)
+            return 2
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        try:
+            attempts = Graphban(
+                args.server, api_key, project_id=args.project or "",
+            ).get_unreported_qwen_attempts(since)
+        except ObservationRefused as exc:
+            print(f"gbfleet qwen-ledger: {exc}", file=sys.stderr)
+            return 2
+    api_key = os.environ.get(API_KEY_ENV)
+    if not api_key or not args.server:
+        def post(**_payload):
+            return None
+    else:
+        post = Graphban(args.server, api_key, project_id=args.project or "").post_attempt
+    return backfill_qwen_attempts(attempts, runtime=runtime, post=post, days=days)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2932,6 +3037,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "check-touchpoints":
         return _check_touchpoints(args)
 
+    if args.command == "qwen-ledger":
+        return _qwen_ledger(args)
+
     if args.command == "recover":
         return _recover(args)
 
@@ -2940,6 +3048,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "bench":
         return _bench(args)
+
+    if args.command == "harnesses":
+        from .harnesses import render
+        print(render(as_json=args.json))
+        return 0
 
     if args.command == "harness":
         return _harness(args)

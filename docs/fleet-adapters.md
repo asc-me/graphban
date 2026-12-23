@@ -10,6 +10,30 @@ because that produces a fleet whose composition nobody chose — quietly defeati
 thing the supervisor is uniquely able to enforce. Resolving the *named* vendor's binary
 on PATH is a different act; `--binary` overrides it.
 
+## One harness roster (GRPH-2760)
+
+`gbfleet` owns the list of harnesses it can start. Each entry is the adapter name,
+the binary, the display name, the vendor line a person reads, and the install and
+sign-in commands. The list is `ROSTER` in `fleet/src/gbfleet/harnesses.py`.
+`gbfleet harnesses` prints it; `gbfleet harnesses --json` is what `gban` reads for
+the machine report.
+
+`gban` ships a copy at `cli/src/gban/harness_roster.json` and uses it only when
+`gbfleet` is not installed, or when `gbfleet` is installed and `harnesses --json`
+does not answer. When both lists exist and they disagree, gbfleet's list is the
+one reported, because that is what starts the children. The report says which copy
+it used. On a machine without gbfleet the note reads `list from gban <version> —
+install gbfleet for the full list`.
+
+A binary on PATH that the roster does not name is not reported. A roster harness
+that is not on PATH is reported with `installed: false` and state `not_installed`.
+Nothing is guessed from whichever agent CLIs happen to be installed.
+
+The install and sign-in lines are the vendor's commands for macOS and Linux, the
+hosts the adapters were measured on. Windows installers differ; Qwen's is in
+[fleet-remote.md](fleet-remote.md). A harness with no vendor account says so in
+`sign_in` — an empty string would read as a command nobody wrote down.
+
 ## Getting from the Fleet view to a running supervisor (GRPH-556)
 
 The Fleet view's Wave tab mints **seats** — one per agent, each granting a role for one
@@ -31,8 +55,12 @@ needs to finish a signed-off item's merge, and without the flag the client is wh
 `until --on review-ready --merge` (GRPH-2359) the watcher's merger also holds `bounce`, so a
 signed-off item whose head moved goes back to its author instead of staying done.
 
-**`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
-a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge.
+**`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR
+when a running child pushes its own branch while it still holds the claim (GRPH-2758), so
+CI can attest `suite_green` before the child exits, and it opens the same draft for a
+reaped branch the child never pushed (GRPH-804). Under `--merge` it marks the PR ready
+and enables squash auto-merge. A migration item whose draft opened on that push is told
+on the item to wait for `suite_green` rather than rerun the full Postgres suite locally.
 When the box has a connected GitHub App that can reach the drain's repository, every drain
 `gh` call, GitHub API call and git push uses a repository-scoped installation token the host
 asks the box for (`POST /api/fleet/github-token`, GRPH-2632); the token is refreshed before
@@ -77,7 +105,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc8` | **exactly `0.18.78rc8`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc9` | **exactly `0.18.78rc9`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -367,6 +395,27 @@ obvious shapes were wrong in ways the binary does not report.
   PASS only when the usage record written by that prompt names `qwen4-max`. Anything else
   FAILs and names the model that was served: a free sign-in serves a fixed model; configure
   an API-key provider. A prompt that leaves no readable record is UNKNOWN, not a pass.
+- **A killed stream is not zero tokens.** `-o json` is one array written at exit. A child
+  stopped by the wall clock (69 of 1567 real logs, measured) leaves that file empty or
+  truncated, and the attempt stays NULL — never zero. Qwen's own ledger still has every
+  call: `~/.qwen/projects/<sanitizeCwd>/chats/<sessionId>.jsonl` names the session (mtime
+  during the attempt), and `~/.qwen/usage/token-usage-*.jsonl` sums `inputTokens` /
+  `outputTokens` for that `sessionId` (`cachedTokens` is a subset of input, not added).
+  Exactly one session in the window is stored with `token_source=ledger`, and the model
+  from the latest row when the stream named none. Zero sessions record NULL with
+  `ledger: no session`. More than one record NULL with `ledger: N sessions match`.
+  A stream that already carries usage wins and is stored as `token_source=stream`.
+  Fill attempts that were already stored as NULL, on this host, without guessing:
+
+  ```
+  gbfleet qwen-ledger --server https://cloud.agentldgr.dev --days 7
+  ```
+
+  It posts through the normal attempt path with `backfill: true`, so the fill merges
+  the tokens and leaves `reported_at` as the original exit — a days-later fill must
+  not pull last week's spend into a standing watcher's 24-hour window. It prints each
+  row it filled and each it could not. `--attempts file.jsonl` reads that list instead
+  of the server. `--home` points at a runtime directory other than `~/.qwen`.
 - **Exit codes:** 0 normal; **55** `FatalBudgetExceededError` when `--max-wall-time` or
   `--max-tool-calls` is exceeded (the JSON tail names which); 1 when the run could not start.
 - **Debug:** `-d` exists but writes to stderr with no file flag, so `--debug` gets nothing from
@@ -427,7 +476,7 @@ and the drain that holds it, not only a log line (GRPH-2753).
 | `dsh` | yes | its result record |
 | `gbagent` | yes | its `{"gbagent": ...}` line |
 | `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
-| `qwen-code` | yes (GRPH-982) | `-o json` stream |
+| `qwen-code` | yes (GRPH-982, GRPH-2715) | `-o json` stream; when that stream has no usage, the sum of `~/.qwen/usage` for the one session whose chat file was written during the attempt. A stream that has usage wins |
 | `cursor-agent` | no | — |
 | `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
 

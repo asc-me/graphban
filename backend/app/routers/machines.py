@@ -21,13 +21,31 @@ class LineIn(BaseModel):
 
 
 class HarnessIn(BaseModel):
-    """One harness as `gban` sees it (GRPH-P106 Detection). A bare name (older CLIs) still
-    reads as installed with nothing probed."""
+    """One harness as `gban` sees it (GRPH-P106 Detection, GRPH-2760). A bare name (older
+    CLIs) still reads as installed with nothing probed. `not_installed` is a roster
+    harness that is not on PATH. The display fields are what the card renders; an older
+    report that omits them leaves them blank rather than inventing a vendor line."""
     name: str
     installed: bool = True
     version: str = ""
-    state: Literal["available", "not_signed_in", "bridge_not_running", "error", "not_probed"] = "not_probed"
+    state: Literal["available", "not_signed_in", "bridge_not_running", "error", "not_probed",
+                   "not_tested", "not_installed"] = "not_probed"
+    # When this probe or test ran. Empty is not a test: the server does not stamp "now",
+    # because a result that arrives late would otherwise read as fresh (GRPH-2761).
+    tested_at: str = ""
     detail: str = ""
+    display_name: str = ""
+    vendor: str = ""
+    install: str = ""
+    sign_in: str = ""
+
+
+class RosterIn(BaseModel):
+    """Which copy of the harness list this report used (GRPH-2760)."""
+    model_config = ConfigDict(extra="ignore")
+    source: str = ""
+    version: str = ""
+    note: str = ""
 
 
 class RepoIn(BaseModel):
@@ -48,9 +66,14 @@ class ReportIn(BaseModel):
     project: str = ""
     lines: list[LineIn]
     repo: RepoIn | None = None
+    # Which roster the harness list came from (GRPH-2760). Absent on an older gban.
+    roster: RosterIn | None = None
     # The bridge token from `harness.json` (GRPH-2084). Kept, encrypted, only from a same-host
     # report; never echoed back.
     bridge_token: str = ""
+    # `gban harness test` (GRPH-2762). The harness rows are stored; doctor state and
+    # FAIL lines are left as the last doctor set them. Absent on a doctor report.
+    harness_only: bool = False
 
 
 @router.post("/report")

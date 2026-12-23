@@ -247,6 +247,32 @@ def test_the_per_test_ceiling_is_still_configured():
     )
 
 
+def test_backend_shard_jobs_keep_the_pytest_bound_on_the_step():
+    """GRPH-2757: a 15-minute job bound cancelled shards during checkout.
+
+    actions/checkout has taken 9-15 minutes on the self-hosted runner and setup-uv has
+    hit its download timeout, so the job died before pytest started and named no test
+    (GRPH-2734). The 15-minute bound stays on the pytest step. The job ceiling is 30 so
+    checkout and setup fit under it. The watchdog offsets still fire first. No retry.
+
+    Sabotage: delete `timeout-minutes` from either `pytest (this shard)` step, or set
+    either job's `timeout-minutes` back to 15.
+    """
+    jobs = _workflow()["jobs"]
+    for name in ("backend-sqlite", "backend-postgres"):
+        job = jobs[name]
+        assert job["timeout-minutes"] == 30, name
+        steps = [s for s in job["steps"] if s.get("name") == "pytest (this shard)"]
+        assert len(steps) == 1, (name, [s.get("name") for s in job["steps"]])
+        step = steps[0]
+        assert step.get("timeout-minutes") == 15, step
+        assert "uses" not in step, step
+        offsets = step["run"].split("stackdump_watchdog.sh", 1)[1].split()[0]
+        assert all(int(s) < step["timeout-minutes"] * 60 for s in offsets.split(",")), (
+            name, offsets)
+        assert not any(a.startswith("--reruns") for a in step["run"].split()), step["run"]
+
+
 def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
     """GRPH-2033: one held worker stalled a Postgres shard at 94% until the job bound.
 
@@ -272,10 +298,14 @@ def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
         f"backend-postgres runs `{runs[0]}`: without `--dist worksteal` the tests queued "
         "behind one held test wait for it while the other workers idle (GRPH-2033)."
     )
-    # Only the scheduler changed. Four workers, the 15-minute bound, and no rerun plugin flag.
+    # Only the scheduler changed. Four workers, no rerun plugin flag. GRPH-2757: the
+    # 15-minute bound is the pytest step; the job ceiling is 30 so checkout and setup
+    # cannot cancel the tests.
     assert "-n" in args and args[args.index("-n") + 1] == "auto", runs[0]
     assert job["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
-    assert job["timeout-minutes"] == 15
+    assert job["timeout-minutes"] == 30
+    step = next(s for s in job["steps"] if s.get("name") == "pytest (this shard)")
+    assert step.get("timeout-minutes") == 15, step
     assert not [a for a in args if a.startswith(("--reruns", "--maxschedchunk"))], runs[0]
 
 

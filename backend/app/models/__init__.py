@@ -628,6 +628,9 @@ class Machine(Base):
     os: Mapped[str] = mapped_column(String, default="")
     gban_version: Mapped[str] = mapped_column(String, default="")
     gbfleet_version: Mapped[str] = mapped_column(String, default="")
+    # Each row is one roster harness. The last test the box holds (GRPH-2761) is
+    # `test_state`, `tested_at` and `last_available_at` on that row. JSON only: no new
+    # column, and a row with no dated test is not `available`.
     harnesses: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # The harness bridge token `gban` read from `harness.json` (GRPH-2084), kept only from a
     # same-host report and only as `secrets.encrypt` output. Never returned by any read.
@@ -640,7 +643,7 @@ class Machine(Base):
 
 
 class Session(Base):
-    """One sign-in (GRPH-P137 Sessions, migration 0298).
+    """One sign-in (GRPH-P137 Sessions, migration 0299).
 
     Every `gban login` (password or `--pair`) and every browser sign-in writes one row. The
     refresh token carries its id (`sid`), so a refresh of a revoked session is refused, and
@@ -2641,7 +2644,7 @@ class ApiKey(Base):
     # verify_api_key rejects a key that is past expiry or revoked.
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
-    # The session this key belongs to (GRPH-P137, migration 0298). NULL = no session owns
+    # The session this key belongs to (GRPH-P137, migration 0299). NULL = no session owns
     # it — a key minted before sessions existed, or one a later surface mints without one.
     # Key owners (GRPH-2720) records the owner at mint; this link is what lets a session's
     # idle window read the activity of the keys it owns, and Settings count them per session.
@@ -3666,6 +3669,10 @@ class AttemptTelemetry(Base):
     wall_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_out: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: GRPH-2715. Where those counts came from: `ledger` (Qwen's usage file, because the
+    #: stream had none) or `stream` (the vendor result record). NULL is unreported, or a
+    #: row from before this column. Not the launch `chosen_source`.
+    token_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 256: the gbagent budget-exhaust sentence is 76 chars and the handoff
     # refusal is longer; VARCHAR(64) truncated them on Postgres (GRPH-819).
     exit_meaning: Mapped[str | None] = mapped_column(String(256), nullable=True)

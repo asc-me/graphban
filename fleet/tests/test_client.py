@@ -139,6 +139,13 @@ def test_only_the_named_doors_make_requests():
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if re.search(r"\bhttpx\b|\brequests\b|\burllib\b|\bhttp\.client\b", line):
                 offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
+            # GRPH-2551: the libraries above are not the only way out. A raw
+            # `socket.create_connection` in `matrix.py` passed this sweep while being exactly
+            # the third door it exists to refuse. The CALLS are matched, not the word:
+            # `socket.gethostname()` and a comment about unix sockets open nothing.
+            elif re.search(r"\bsocket\.(?:socket|create_connection|create_server|socketpair)\s*\("
+                           r"|\bfrom\s+socket\s+import\b|\basyncio\.open_connection\b", line):
+                offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
     assert not offenders, (
         "only these modules may talk to the network:\n"
         + "\n".join(f"  {k} -> {v}" for k, v in NETWORK_DOORS.items())
@@ -214,11 +221,13 @@ def test_the_model_door_cannot_reach_graphban():
 #: parameter: it reads one watcher's finished children for its spend cap. It claims nothing.
 #: `get_spend_limits` (GRPH-2746) is a GET of the fixed SPEND_LIMITS_PATH, no path
 #: parameter: the deployment and org ceilings, once a cycle. It claims nothing.
+#: `get_unreported_qwen_attempts` (GRPH-2715) is a GET of the fixed QWEN_UNREPORTED_PATH,
+#: no path parameter: qwen-code attempts whose token counts are still null. It claims nothing.
 #: `get_cap_notice` (GRPH-2289) is a GET of the fixed DRAIN_NOTICES_PATH + "/latest": it reads
 #: one watcher's own last cap notice so it posts once per stretch over the cap. Claims nothing.
 #: `get_paused_watchers` (GRPH-2292) is a GET of the fixed /api/fleet/watchers/paused: it reads
 #: which watchers a person paused, once per cycle. Claims nothing.
-NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "list_tools", "server_info", "post_attempt", "post_surface", "post_observation", "get_grid",
+NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
                  "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "post_drain_cycle", "post_github_token", "claim_bench_request", "bench_request_heartbeat",
@@ -255,7 +264,7 @@ def test_every_named_helper_goes_through_the_checked_call():
 def test_the_exemptions_from_the_allowlist_are_pinned():
     """`not in NOT_TOOL_CALLS` passes for every widening of NOT_TOOL_CALLS, so the set is
     pinned. The next method that skips the check should be an edit with a reason attached."""
-    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "list_tools", "server_info", "post_attempt", "post_surface", "post_observation",
+    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_surface", "post_observation",
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "post_model_inventory", "post_unstick",

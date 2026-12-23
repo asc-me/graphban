@@ -12,12 +12,17 @@ one shard" hold without the shards talking to each other.
 
 By file, not by test, so a module's fixtures are built once per run, not once per shard.
 
-A typed median is not a weight (GRPH-2630). `test_every_test_file_has_a_weight` counts a file
-as unweighted when it has no entry OR its entry equals the table median (rounded as the file
-stores it): `partition` already gives an unknown file the median, so typing it changes nothing
-about the split and only silences the nudge. The median of an odd-sized table is always one of
-its entries, so at least one measured file sits there too; the limit of 25 absorbs those, and
-the check calls them "possibly not measured", not guesses. Measure the file as below instead.
+A typed median is not a weight (GRPH-2630). A file is unweighted when it has no entry OR its
+entry equals the table median (rounded as the file stores it): `partition` already gives an
+unknown file the median, so typing it changes nothing about the split. The median of an
+odd-sized table is always one of its entries, so at least one measured file sits there too;
+the limit of 25 absorbs those, and the check calls them "possibly not measured", not guesses.
+Measure the file as below instead.
+
+Pytest no longer fails a pull request for that count (GRPH-2771). The count is main's, so a
+PR that adds one unweighted file while main already has 25 stays green. CI names that PR's
+own new unweighted files in the job summary. When main's count passes 25, CI files one
+maintenance item to refresh the weights and does not file a second while that item is open.
 
 REFRESHING (GRPH-1903). Time one SERIAL Postgres process over a large selection of files,
 summing `report.duration` where `report.when in ("setup", "call")`, and keep the median of
@@ -162,6 +167,13 @@ reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
 263 passed each pass: 0.509/0.547/0.524s. The references ran at 1.0262x,
 0.9731x and 0.9545x, so each pass divided by that pass's ratio is
 0.496/0.562/0.549, median 0.55.
+
+On 2026-12-22 `tests/test_diagram_citations.py` (GRPH-2705) had no entry.
+Three serial Postgres passes beside 34 reference files in the 1.2-3.0 band
+nearest 1.88s (committed sum 63.18). `tests/test_get_prd.py` was collected
+first, so session setup landed on a reference. 263 passed each pass:
+0.703/0.764/0.756s. The references ran at 0.8503x, 0.8080x and 0.8213x, so
+each pass divided by that pass's ratio is 0.827/0.945/0.920, median 0.92.
 """
 from __future__ import annotations
 
@@ -237,3 +249,85 @@ def select(items, value: str | None):
 
 def env_value() -> str | None:
     return os.environ.get(ENV)
+
+
+#: How many unweighted files main may carry before CI files a refresh (GRPH-2771).
+#: "Passes 25" is this comparison: more than 25, the same line the old pytest used.
+LIMIT = 25
+
+
+def unweighted_split(files, weights) -> tuple[list[str], list[str], float | None]:
+    """`(missing, at_median, median)` for `files` against `weights`.
+
+    Unweighted is no entry, or an entry equal to the table median rounded the way the file
+    stores it (GRPH-2630). The median of an odd table is one of its entries, so a measured
+    file can sit in `at_median` too — callers say "possibly", not "guessed".
+    """
+    at = round(median(weights.values()), 2) if weights else None
+    missing = [f for f in files if f not in weights]
+    at_median = [
+        f for f in files
+        if f in weights and at is not None and round(float(weights[f]), 2) == at
+    ]
+    return missing, at_median, at
+
+
+def pr_weight_verdict(base_files, head_files, base_weights, head_weights, *,
+                      limit: int = LIMIT) -> dict:
+    """How a pull request stands against the shard-weight table (GRPH-2771).
+
+    New files are those on the head and not on the base, judged against the head table.
+    Main's count is the base files against the base table. A pull request is not failed
+    for either number: the count that used to fail CI is main's, and only the PR's own
+    new unweighted files are named.
+
+    `head_unweighted_count` is the old whole-tree count. Sabotage of the "does not fail"
+    claim is the one assignment below: `failed = head_count > limit`.
+    """
+    base_set = set(base_files)
+    new_files = [f for f in head_files if f not in base_set]
+    new_missing, new_median, _at = unweighted_split(new_files, head_weights)
+    base_missing, base_median, _base_at = unweighted_split(base_files, base_weights)
+    head_missing, head_median, _head_at = unweighted_split(head_files, head_weights)
+    main_count = len(base_missing) + len(base_median)
+    head_count = len(head_missing) + len(head_median)
+    failed = False
+    return {
+        "failed": failed,
+        "new_unweighted": new_missing + new_median,
+        "main_unweighted_count": main_count,
+        "main_over_limit": main_count > limit,
+        "head_unweighted_count": head_count,
+    }
+
+
+def weight_summary(verdict, *, item_key: str | None = None,
+                   file_note: str | None = None) -> str:
+    """The CI summary for `verdict`. Empty when there is nothing to say.
+
+    A main that is over the limit with neither an item key nor a note must not read as
+    "no refresh was needed": the sentence says no item was named.
+    """
+    parts: list[str] = []
+    new = list(verdict.get("new_unweighted") or [])
+    if new:
+        named = ", ".join(new)
+        parts.append(
+            f"This pull request adds unweighted backend test file(s): {named}. "
+            "The pull request is not failed for them. "
+            "Measure them as REFRESHING in backend/tests/sharding.py describes."
+        )
+    if verdict.get("main_over_limit"):
+        n = verdict.get("main_unweighted_count")
+        if item_key:
+            parts.append(
+                f"Main has {n} unweighted backend test files (limit {LIMIT}). "
+                f"Refresh item: {item_key}."
+            )
+        elif file_note:
+            parts.append(f"The refresh item was not filed: {file_note}.")
+        else:
+            parts.append("No refresh item was named.")
+    elif item_key:
+        parts.append(f"Shard-weight refresh item {item_key} is open.")
+    return "\n".join(parts)

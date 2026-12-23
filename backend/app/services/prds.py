@@ -19,7 +19,8 @@ from collections import Counter
 from datetime import timezone
 
 from app.models import (
-    CodeNode, Event, GrillDimension, GrillTurn, Item, Prd, PrdRequestLink, PrdVersion, Request,
+    AppTopology, CodeNode, Event, GrillDimension, GrillTurn, Item, Prd, PrdRequestLink,
+    PrdVersion, Request,
     Verdict,
     WorkClassification, utcnow,
 )
@@ -6706,14 +6707,30 @@ def _whole_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", text) is not None
 
 
-def _named_things(text: str) -> list[tuple[str, str]]:
+def _blank_quoted_spans(text: str) -> str:
+    """Spaces where a double-quoted span was. The words inside are an example, not the work.
+
+    GRPH-2756. P141 states a piece's job as ("add `DrainToken` …", "test `rotate_key` …").
+    Those names illustrate the job; they are not what the section changes. `_QUOTED_SPAN`
+    already keeps a quoted verb from counting as work (GRPH-1895). A quoted symbol is the
+    same kind of text. Length is preserved so a later offset into the same string still
+    points at the same character.
+    """
+    return _QUOTED_SPAN.sub(lambda m: " " * (m.end() - m.start()), text or "")
+
+
+def _named_things(text: str, *, keep_quoted: bool = False) -> list[tuple[str, str]]:
     """`(token, kind)` for the names a section uses that the code graph may be able to place.
 
     `kind` is "command" for a backticked `gban rules import`, "name" for a backticked
     symbol, rule id or file name, and "surface" for a product page the section draws on.
-    Text inside a fenced block is code the section quotes, not a name it uses.
+    Text inside a fenced block is code the section quotes, not a name it uses. Text inside
+    a double-quoted span is an example, not a name it uses (GRPH-2756). `keep_quoted`
+    leaves those spans in, so a caller can see which names lived only there.
     """
     body = _FENCED_BLOCK.sub(" ", text or "")
+    if not keep_quoted:
+        body = _blank_quoted_spans(body)
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for span in _BACKTICK_SPAN.finditer(body):
@@ -6735,6 +6752,103 @@ def _named_things(text: str) -> list[tuple[str, str]]:
             continue
         seen.add(name.lower())
         out.append((f"{name} {match.group(2)}", "surface"))
+    return out
+
+
+def _example_only_symbols(text: str) -> list[str]:
+    """Symbol names that occur only inside a double-quoted example (GRPH-2756).
+
+    A name that also appears outside the quotes is the section's, and is not listed.
+    Order is the order the quotes name them. Empty means no symbol was only an example.
+    """
+    def symbols(keep_quoted: bool) -> list[str]:
+        return [token for token, kind in _named_things(text, keep_quoted=keep_quoted)
+                if kind == "name" and _is_symbol_name(token)]
+
+    kept = {token.lower() for token in symbols(False)}
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in symbols(True):
+        low = token.lower()
+        if low in kept or low in seen:
+            continue
+        seen.add(low)
+        out.append(token)
+    return out
+
+
+#: A function written in prose as the thing that does the work: "decompose lists".
+#: The name is not backticked, so `_named_things` never sees it (GRPH-2756).
+_PROSE_ACTOR = re.compile(
+    r"(?<![A-Za-z0-9_`])([A-Za-z_][A-Za-z0-9_]{4,})(?![A-Za-z0-9_`])"
+    r"\s+(?:also\s+|then\s+|now\s+|still\s+)?"
+    r"(lists|says|groups|maps|proposes|returns|places|files|records|checks|skips|"
+    r"refuses|creates|builds|turns|holds|names|writes|delegates)\b",
+    re.IGNORECASE,
+)
+#: English subjects of those verbs. They are not the subsystem a section changes.
+_PROSE_ACTOR_STOP = frozenset({
+    "section", "sections", "block", "blocks", "parent", "parents", "piece", "pieces",
+    "graph", "item", "items", "name", "file", "files", "path", "paths", "test",
+    "tests", "model", "models", "page", "pages", "drain", "child", "children",
+    "work", "works", "caller", "server", "client", "agent", "user", "person",
+    "owner", "reviewer", "proposal", "system", "code", "this", "that", "they",
+    "each", "every", "which", "there", "when", "where", "what", "with", "from",
+    "into", "also", "only", "then", "once", "after", "before", "other", "same",
+    "such", "both", "acceptance", "decision", "frontier", "schema", "layer",
+    "check", "brief", "token", "symbol", "symbols", "clause", "clauses",
+    "subagent", "subagents", "watcher", "nothing", "something", "anyone",
+    "someone", "everyone", "decompose_prd",
+})
+
+
+def _prose_subsystem_names(text: str) -> list[str]:
+    """Function names the section uses as the subject of the work, written in prose.
+
+    GRPH-2756. P141's "Blocks from the code graph" says "decompose lists …" and
+    "decompose says …" and never backticks the function. Quoted examples and
+    backticked names are removed first: an example is not the subsystem, and a
+    backticked name is already `_named_things`'s.
+    """
+    body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
+    body = _BACKTICK_SPAN.sub(lambda m: " " * (m.end() - m.start()), body)
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _PROSE_ACTOR.finditer(body):
+        token = match.group(1)
+        low = token.lower()
+        if low in seen or low in _PROSE_ACTOR_STOP:
+            continue
+        seen.add(low)
+        out.append(token)
+    return out
+
+
+def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
+    """`(path, evidence)` for a prose subsystem name one source file defines.
+
+    A plain word is English before it is a name when it is backticked (GRPH-2028):
+    "the agent's `heartbeat`" places nothing unless the section names its home.
+    A word the section uses as the function that does the work, defined by exactly
+    one source file, is that file. Two definers, or only a test, place nothing —
+    the section did not say which.
+    """
+    defined: dict[str, list[str]] = {}
+    for file, name in _edge_symbols(edges):
+        low = name.lower()
+        if file not in defined.setdefault(low, []):
+            defined[low].append(file)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for token in _prose_subsystem_names(text):
+        source = [p for p in defined.get(token.lower(), []) if not _definition_rank(p)]
+        uniq = list(dict.fromkeys(source))
+        if len(uniq) != 1 or uniq[0] in seen:
+            continue
+        seen.add(uniq[0])
+        out.append((uniq[0],
+                    f"the section names `{token}` in prose, a name in this file's "
+                    "symbol list"))
     return out
 
 
@@ -7703,6 +7817,13 @@ def _view_homes(nodes, text: str, gone=frozenset(),
     by_noun = _graph_view_for_noun(nodes, home, words)
     if by_noun:
         return [(by_noun, f"{why}; the code graph names `{by_noun}` for that noun", False)]
+    # GRPH-2755. Heading words name a new file ("The web page" → web/WebView.tsx)
+    # only when the body does not already name the settings screen it belongs on.
+    settings = _settings_screen(nodes, clean, gone)
+    if settings:
+        return [(settings,
+                 f"{why}; `{settings}` is the settings screen the section names",
+                 False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
     if path in gone:
@@ -7881,6 +8002,46 @@ def _settings_destination_files(nodes, text: str) -> list[tuple[str, str]]:
             out.append((path, f"the section names Settings → {match.group(1)}; this file is "
                               "that destination's API report"))
     return out
+
+
+def _settings_screen(nodes, text: str, gone=frozenset()) -> str:
+    """The settings panel a ``Settings → Name`` phrase already has (GRPH-2755).
+
+    "The web page" is a heading. The sentence that places the screen is
+    "A Harnesses section in Settings → Machines", and that panel is
+    ``MachinesPanel.tsx``. A new ``web/WebView.tsx`` from the heading words is
+    a file the repository does not have. A destination with no settings panel
+    returns "" so a screen the graph does not hold is still created.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    dests: list[str] = []
+    for match in _SETTINGS_DEST.finditer(clean):
+        word = match.group(1).lower()
+        if word and word not in dests:
+            dests.append(word)
+    if not dests:
+        return ""
+    stems = set(dests)
+    stems.update(_name_word(w) for w in dests)
+    best = ""
+    best_rank: tuple | None = None
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or path in gone or not _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path)
+                or "::" in (getattr(n, "path", "") or "")):
+            continue
+        if "settings" not in [part.lower() for part in path.split("/")]:
+            continue
+        words = _view_path_words(path)
+        folded = words | {_name_word(w) for w in words}
+        stem = _node_stem(path).lower()
+        if not (stems & folded or any(bit in stem for bit in stems)):
+            continue
+        rank = (not _screenish(path), len(path), path)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, path
+    return best
 
 
 #: "**The oversight view.**": the bold label a view's sentence sits under names the view.
@@ -8146,6 +8307,41 @@ def _inner_dirs(all_nodes) -> set[str]:
     return out
 
 
+def _top_level_directory(token: str) -> bool:
+    """Whether `token` is only a tree root: ``cli/``, ``backend/``, ``web``.
+
+    A deeper directory (``backend/alembic/versions/``) and a file are not. A rule
+    that quotes ``web/``, ``backend/`` and ``cli/`` as the layers it checks is not
+    naming those directories as the work (GRPH-2755).
+    """
+    stripped = (token or "").strip().strip("/")
+    return bool(stripped) and "/" not in stripped
+
+
+def _example_layer_roots(text: str) -> set[str]:
+    """Tree roots the section backticks only as that root, not as a file under it.
+
+    "gets a ``web/`` touchpoint" is an example of a layer. "edit
+    ``web/src/App.tsx``" is that file, so ``web`` is not an example root. A root
+    the section never backticks is absent: search may still place a file there.
+    """
+    bare: set[str] = set()
+    concrete: set[str] = set()
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+        token = span.group(1).strip().strip(".,)")
+        if (not token or "/" not in token or token.startswith(("/", "~", "."))
+                or any(c.isspace() for c in token) or "*" in token):
+            continue
+        first = token.split("/", 1)[0].lower()
+        if not first or first in {".", ".."}:
+            continue
+        if _top_level_directory(token):
+            bare.add(first)
+        else:
+            concrete.add(first)
+    return bare - concrete
+
+
 def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset()) -> list[str]:
     """Repository paths the section backticks outright, in the order it names them (GRPH-2024).
 
@@ -8155,6 +8351,9 @@ def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset())
     (`services/waits.py`) is a path written relative to somewhere, not from the root. It is
     the strongest signal a section can give, and it does not depend on the graph having
     described that file: P105's S1 names nine and got five.
+
+    A path that is only a top-level directory is not one (GRPH-2755): ``cli/`` quoted
+    as a layer names no file.
     """
     out: list[str] = []
     for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
@@ -8164,6 +8363,8 @@ def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset())
             continue
         first = token.split("/", 1)[0].lower()
         if first not in roots and (first in inner or first in {"", ".."}):
+            continue
+        if _top_level_directory(token):
             continue
         if not token.endswith("/") and not _PATH_FILE_NAME.match(token.rsplit("/", 1)[-1]):
             continue
@@ -8643,6 +8844,12 @@ def _outright_paths(raw: str, all_nodes, nodes, gone: set[str], edges):
     outright_creates: set[str] = set()
     live_files = {_node_file(n) for n in nodes} - {""}
     walked = {_dir_of(f) for f in live_files}
+    # GRPH-2772. The Files: line is already the list. A path on it is not absent and
+    # is not a former location, whatever the prose above it says.
+    for entry in _files_line_touchpoints(raw, live_files) or []:
+        outright[entry["path"]] = entry["evidence"]
+        if entry["create"]:
+            outright_creates.add(entry["path"])
     for token in [*_named_repo_paths(raw, roots, _inner_dirs(all_nodes)),
                   *_named_root_files(raw, all_nodes)]:
         path = known.get(token.rstrip("/"), token)
@@ -9233,6 +9440,110 @@ def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
     return out
 
 
+# GRPH-2767. A dry run and a later create are two calls. `search_code` and a
+# graph described in between are not arguments of either call, and `measure_size`
+# reads the touchpoints they produce, so the create can file different pieces
+# than the dry run showed. The dry run records every `propose_touchpoints`
+# result, the touchpoints `measure_size` saw, and each piece's touchpoints.
+# Create replays that record. The in-process copy is this worker; the decompose
+# job row is what another worker reads after the copy is gone.
+_REPLAY: contextvars.ContextVar[dict[str, list] | None] = contextvars.ContextVar(
+    "tp_replay", default=None)
+_RECORD: contextvars.ContextVar[dict[str, list] | None] = contextvars.ContextVar(
+    "tp_record", default=None)
+_MEASURED: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tp_measured", default=None)
+_PIECES: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tp_pieces", default=None)
+_USE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tp_use", default=None)
+# Same process, after the decompose job row has expired. Keyed by the PRD id and
+# the body hash, so an edit of the body does not replay the old resolution.
+# Capped: a worker dry-runs for as long as it stays up, and an unbounded map
+# would keep every one of those resolutions.
+_RESOLUTION_MAX = 64
+_RESOLUTION_BY_PRD: dict[tuple[str, str], dict] = {}
+
+
+def _remember_resolution(prd_id: str, body_hash: str, stored: dict) -> None:
+    key = (prd_id, body_hash)
+    if key not in _RESOLUTION_BY_PRD and len(_RESOLUTION_BY_PRD) >= _RESOLUTION_MAX:
+        _RESOLUTION_BY_PRD.pop(next(iter(_RESOLUTION_BY_PRD)))
+    _RESOLUTION_BY_PRD[key] = stored
+
+
+def _tp_resolution_key(section: str, body: str) -> str:
+    return hashlib.sha256(f"{section}\0{body}".encode()).hexdigest()
+
+
+def _jsonish(value):
+    return json.loads(json.dumps(value, default=str))
+
+
+def _body_hash(prd: Prd) -> str:
+    return hashlib.sha256((getattr(prd, "body", None) or "").encode()).hexdigest()
+
+
+def _prior_resolution(db: Session, prd: Prd) -> dict | None:
+    """The dry run's touchpoint resolution for this body, or None.
+
+    The latest finished dry-run job wins over this process's copy: another
+    worker may have dry-run the same text since. The copy is what remains
+    after that job row expires, and what a direct ``decompose`` call recorded
+    when no job was written. None means there is no dry run of this text to
+    reuse, so create resolves touchpoints itself. That is a different answer
+    from an empty resolution, which is a dry run that placed nothing.
+    """
+    body_hash = _body_hash(prd)
+    from app.models import DecomposeJob
+
+    rows = db.scalars(
+        select(DecomposeJob)
+        .where(DecomposeJob.prd_id == prd.id,
+               DecomposeJob.creates.is_(False),
+               DecomposeJob.status == "done")
+        .order_by(DecomposeJob.finished_at.desc())
+    ).all()
+    for row in rows:
+        stored = (row.result or {}).get("touchpoint_resolution") or {}
+        if stored.get("body_hash") != body_hash:
+            continue
+        found = {
+            "body_hash": body_hash,
+            "by_section": stored.get("by_section") or {},
+            "measured": stored.get("measured") or {},
+            "pieces": stored.get("pieces") or {},
+        }
+        _remember_resolution(prd.id, body_hash, found)
+        return found
+    return _RESOLUTION_BY_PRD.get((prd.id, body_hash))
+
+
+def _publish_resolution(prd: Prd, by_section: dict, measured: dict, pieces: dict) -> dict:
+    stored = {
+        "body_hash": _body_hash(prd),
+        "by_section": _jsonish(by_section),
+        "measured": _jsonish(measured),
+        "pieces": _jsonish(pieces),
+    }
+    _remember_resolution(prd.id, stored["body_hash"], stored)
+    return stored
+
+
+def _saved_measured(section: str) -> dict | None:
+    used = _USE.get()
+    if not used:
+        return None
+    return (used.get("measured") or {}).get(section)
+
+
+def _saved_piece(section: str, heading: str) -> dict | None:
+    used = _USE.get()
+    if not used:
+        return None
+    return ((used.get("pieces") or {}).get(section) or {}).get(heading)
+
+
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                         absent: list[str] | None = None) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
@@ -9261,7 +9572,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     storage") is not a touchpoint. A symbol named only as something the section
     reads or compares against (`fleet_spend_cap` under "Limits a watcher reads")
     places the files in another tree where that behavior lives, not only the
-    file that defines the symbol (GRPH-2751). A section that names a new library also gets that
+    file that defines the symbol (GRPH-2751). A symbol that appears only inside a
+    double-quoted example is not evidence (GRPH-2756); the proposal lists it as
+    skipped because it is an example. A function the section names in prose as the
+    thing that does the work, defined by one source file, places that file.
+    A section that names a new library also gets that
     area's manifest and lockfile when the project's graph has them; one that says the
     box answers, resolves or serves a request gets the router directory the graph's
     own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
@@ -9277,14 +9592,35 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
 
     A path the section names that the graph shows is not in this repository, and that the
     section does not say to create, is not proposed (GRPH-2529); `absent` collects it.
+
+    A `Files:` line is the section's list, not one more sentence (GRPH-2772). Every path
+    on it is proposed as written — a file the graph does not have, a `scripts/` file, a
+    path that starts with a dot — and a path the prose or the code search would add is
+    not. `backend/tests/shard_weights.json` is the one exception, added when the line
+    names a backend test file the graph does not have.
     """
+    replay = _REPLAY.get()
+    key = _tp_resolution_key(section, body or "")
+    if replay is not None and key in replay:
+        return _jsonish(replay[key])
     from app.services import code_graph
 
     raw = f"{section}\n{body}"
     text = raw.lower()
+    # GRPH-2755. `web/` quoted as a layer is not a request for every web file
+    # search can associate with the section. A concrete `web/…` path, or a
+    # section that describes a screen, still places its web file.
+    example_layers = _example_layer_roots(raw)
+    describes_ui = _section_describes_ui(raw)
     graph_clock = time.perf_counter()
     all_nodes, edges = _graph_for(db, prd.project_id)
     nodes, gone = _live_nodes(all_nodes)
+    # GRPH-2772. Before search and before the "no longer" cue can mark a later path as
+    # somewhere a thing used to live. The line is a list.
+    listed = _files_line_touchpoints(raw, _graph_files(nodes))
+    if listed is not None:
+        _lap("graph", graph_clock)
+        return listed
     roots = _path_roots(all_nodes)
     bare_text = _without_rooted_paths(text, roots)
     found: dict[str, dict] = {}
@@ -9292,6 +9628,9 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     creates: dict[str, str] = {}
 
     def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
+        if (not create and not outright and "web" in example_layers and not describes_ui
+                and touchpoint_area(path).lower() == "web"):
+            return
         if not path or path in found or _is_read_only_path(raw, path, outright=outright):
             return
         if not create and not outright and path in gone:
@@ -9362,6 +9701,12 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         if _order == 5:
             surface_paths.add(target)
         add(target, evidence, create)
+    # GRPH-2756. After the backticked names, so a name the section backticks still
+    # wins its own evidence. This is the call that places a subsystem written only
+    # in prose; dropping it leaves the section with the quoted examples or with
+    # nothing.
+    for path, evidence in _prose_subsystem_files(raw, edges):
+        add(path, evidence)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
     # GRPH-2634. "the hosts view (GRPH-2600)" names an open item that builds that view.
@@ -9462,7 +9807,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # must not be what crowds the lockfile or the sibling test off the item.
     # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
     out = _place_behavior_of_reads(out, nodes, raw, section)
-    return _augment_touchpoints(out, raw, nodes)
+    out = _augment_touchpoints(out, raw, nodes)
+    record = _RECORD.get()
+    if record is not None:
+        record[key] = _jsonish(out)
+    return out
 
 
 # GRPH-1691. One section became one item, including sections that are more than
@@ -10106,6 +10455,45 @@ _FILES_LINE = re.compile(
 _FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
 
 
+#: A backend test module. `decompose_rules.py` is a module the section is adding;
+#: only `test_*.py` is a test file whose weight has to be recorded (GRPH-2772).
+_BACKEND_TEST_FILE = re.compile(r"^backend/tests/(?:[^/]+/)*test_[^/]+\.py$")
+_SHARD_WEIGHTS = "backend/tests/shard_weights.json"
+
+
+def _files_line_touchpoints(text: str, live_files: set[str]) -> list[dict] | None:
+    """Touchpoints a `Files:` line names, or None when the text has none (GRPH-2772).
+
+    The line is the section's list. Each path is proposed as written, including a
+    file the graph does not have and a path that starts with a dot. Nothing inferred
+    from the surrounding prose is added. The one exception is the shard-weight file,
+    and only when the line names a backend test file the graph does not have: that
+    file has to be weighed, and the line often leaves the weight file to the harness.
+    """
+    listed = piece_files(text)
+    if not listed:
+        return None
+    paths = list(listed)
+    new_test = any(
+        _BACKEND_TEST_FILE.match(path.rstrip("/")) and path.rstrip("/") not in live_files
+        for path in paths)
+    if new_test and _SHARD_WEIGHTS not in paths:
+        paths.append(_SHARD_WEIGHTS)
+    out: list[dict] = []
+    for path in paths:
+        bare = path.rstrip("/")
+        create = not path.endswith("/") and bare not in live_files
+        if path == _SHARD_WEIGHTS and path not in listed:
+            evidence = ("the Files: line names a new backend test file, so "
+                        f"`{_SHARD_WEIGHTS}` changes")
+        else:
+            evidence = f"path `{path}` named on the section's Files: line"
+            if create:
+                evidence += "; the code graph does not describe it"
+        out.append({"path": path, "evidence": evidence, "create": create})
+    return out
+
+
 def piece_files(text: str) -> list[str]:
     """The paths a piece's `Files:` line names, in the order it names them (GRPH-2268).
 
@@ -10368,6 +10756,53 @@ _HEADING_JOIN = r"[\s\-_/\u2010-\u2015]*"
 _ROUTE_DEF = re.compile(r"`((?:GET|POST|PUT|PATCH|DELETE)\s+/[^`\n]+)`", re.IGNORECASE)
 
 
+#: A one-word heading that is ordinary English. "Test" matched every "test" and
+#: "Test or Rescan" on GRPH-P138, so "Signed-in state" waited on Test even though
+#: the state section is what stores the result (GRPH-2767). These headings link
+#: only when the other section names them as a heading.
+_COMMON_HEADING_WORDS = frozenset({
+    "button", "buttons", "check", "checks", "close", "data", "error", "errors",
+    "file", "files", "filter", "hide", "item", "items", "list", "lists", "load",
+    "login", "mode", "modes", "name", "names", "open", "page", "pages", "read",
+    "report", "reports", "result", "results", "run", "runs", "save", "search",
+    "setup", "show", "start", "state", "states", "status", "stop", "test",
+    "tests", "type", "types", "user", "users", "view", "views", "write",
+})
+
+
+def _heading_words(title: str) -> list[str]:
+    """The heading's words after the same cleaning `_heading_matcher` uses."""
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    return [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+
+
+def _common_word_heading(title: str) -> bool:
+    """True when the heading is one ordinary English word, such as "Test"."""
+    words = _heading_words(title)
+    return len(words) == 1 and words[0].lower() in _COMMON_HEADING_WORDS
+
+
+def _cited_as_heading(text: str, title: str) -> re.Match[str] | None:
+    """The match when `text` names `title` as a heading, else None.
+
+    Quotes (`"Test"`, `'Test'`, `` `Test` ``) or "the Test section". A bare use of
+    the word is ordinary prose, not a dependency on that section (GRPH-2767).
+    The match is on `text`, so its span can take part in longest-heading-wins.
+    """
+    words = _heading_words(title)
+    if not words:
+        return None
+    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
+    quoted = re.search(
+        rf"""(?<![A-Za-z0-9])["'`\u201c\u2018]({inner})["'`\u201d\u2019](?![A-Za-z0-9])""",
+        text or "", re.IGNORECASE)
+    if quoted:
+        return quoted
+    return re.search(
+        rf"(?<![A-Za-z0-9])the\s+({inner})\s+section(?![A-Za-z0-9])",
+        text or "", re.IGNORECASE)
+
+
 def _heading_matcher(title: str) -> re.Pattern[str] | None:
     """A pattern for `title` as another section's body would write it, or None if too short.
 
@@ -10533,7 +10968,13 @@ def propose_section_links(
             matcher = matchers[other]
             if matcher is None:
                 continue
-            found = list(matcher.finditer(text))
+            # GRPH-2767. A one-word common heading ("Test") is ordinary prose
+            # unless the body names it as a heading.
+            if _common_word_heading(other):
+                cited = _cited_as_heading(text, other)
+                found = [cited] if cited else []
+            else:
+                found = list(matcher.finditer(text))
             if found:
                 matches[other] = found
                 spans.extend((m.start(), m.end()) for m in found)
@@ -11032,8 +11473,12 @@ def _page_touchpoint(nodes, title: str, body: str) -> dict:
     """One `web/src/` path for a section whose work is the page.
 
     The view tier places a screen the section says shows something. A heading
-    that names the page is given that shape, so the same tier places it. With
-    no web screens in the graph the path is still under `web/src/`.
+    that names the page is given that shape, so the same tier places it. The
+    body has to be the section's, including when a piece of it is what asked:
+    a later paragraph does not repeat "Settings → Machines", and naming the
+    view from the heading again is the file the repository does not have
+    (GRPH-2755). With no web screens in the graph the path is still under
+    `web/src/`.
     """
     sentence = f"{title} shows the work.\n{body}"
     for path, evidence, create in _view_homes(nodes, sentence, prd_body=body or ""):
@@ -11104,10 +11549,14 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
     """
     nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
     rows = [dict(e) for e in evidence]
+    # The section's own text, not the piece that asked. A paragraph split off
+    # the page does not repeat the settings destination the heading would
+    # otherwise turn into a new file (GRPH-2755).
+    section_text = section_bodies(getattr(prd, "body", "") or "").get(section) or body
     if _ui_work(section, body, clauses):
         rows = [e for e in rows if not e["path"].split("::", 1)[0].startswith("cli/")]
         if not any(e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
-            rows.append(_page_touchpoint(nodes, section, body))
+            rows.append(_page_touchpoint(nodes, section, section_text))
     else:
         api = _stored_api_name(clauses)
         if not api:
@@ -11120,6 +11569,69 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
                 have.add(entry["path"])
         rows = _augment_touchpoints(rows, "\n".join(clauses), nodes)
         rows = [e for e in rows if not _is_web_touchpoint(e["path"])]
+    return rows
+
+
+#: A split piece that names a control the page draws. "button" is not a view
+#: cue, so `_ui_work` never sees "The web Test button" (GRPH-2767).
+_WEB_CONTROL = re.compile(
+    r"\b(?:web\s+)?(?:[\w'-]+\s+){0,3}buttons?\b"
+    r"|\b(?:settings\s+)?panels?\b"
+    r"|\bfrontend tests?\b",
+    re.IGNORECASE,
+)
+#: A piece that talks to the box: the machines API, or the harness bridge.
+_API_OR_BRIDGE = re.compile(r"\b(?:API|bridge)\b", re.IGNORECASE)
+
+
+def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
+                        evidence: list[dict]) -> list[dict]:
+    """Give a split piece the layers its own text names (GRPH-2767).
+
+    A piece cut out of "Test" inherited only `cli/src/gban/harness.py`. Its text
+    is the web Test button, the harness bridge and the last result the box
+    stores, so it needs `web/src/` and `backend/` as well. The section's
+    inherited list is what it keeps when its text names none of those.
+    """
+    text = "\n".join([heading or "", body or "", *(clauses or [])])
+    rows = [dict(e) for e in evidence]
+    have = {e["path"] for e in rows}
+    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    if _WEB_CONTROL.search(text) and not any(
+            e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
+        page = _page_touchpoint(nodes, heading, body)
+        if page["path"] not in have:
+            rows.append(page)
+            have.add(page["path"])
+    if _API_OR_BRIDGE.search(text) and not any(
+            e["path"].split("::", 1)[0].startswith("backend/") for e in rows):
+        added = False
+        for n in nodes:
+            path = _node_file(n)
+            if (not path or not path.startswith("backend/")
+                    or _TESTISH_PATH.search(path) or "::" in path):
+                continue
+            stem = _node_stem(path).lower()
+            summary = (getattr(n, "summary", "") or "").lower()
+            if not any(token in stem or token in summary or token in path.lower()
+                       for token in ("machine", "harness", "bridge")):
+                continue
+            if path not in have:
+                rows.append({
+                    "path": path,
+                    "evidence": ("the piece names the bridge or the API; "
+                                 f"`{path}` is that store"),
+                    "create": False,
+                })
+                have.add(path)
+                added = True
+        if not added and "backend/app/" not in have:
+            rows.append({
+                "path": "backend/app/",
+                "evidence": ("the piece names the bridge or the API and the "
+                             "code graph proposed no backend file"),
+                "create": False,
+            })
     return rows
 
 
@@ -11721,6 +12233,26 @@ def _timed_decompose(fn):
     def timed(db: Session, prd: Prd, create: bool = False, *args, **kwargs) -> dict:
         run = _DecomposeRun()
         token = _DECOMPOSE_RUN.set(run)
+        # GRPH-2767. Record on a dry run; a create of the same body replays it.
+        # The resolution rides on the result until the job row stores it and the
+        # caller-facing reply drops it (decompose.py).
+        record: dict[str, list] = {}
+        measured: dict = {}
+        pieces: dict = {}
+        rec_token = _RECORD.set(None if create else record)
+        measured_token = _MEASURED.set(None if create else measured)
+        pieces_token = _PIECES.set(None if create else pieces)
+        replay_token = None
+        use_token = None
+        # A caller list is a correction of the dry run, not a resend of it.
+        # Replaying over that list would file the paths the dry run showed
+        # and drop the ones this call named.
+        if create and not kwargs.get("touchpoints"):
+            prior = _prior_resolution(db, prd)
+            if prior:
+                use_token = _USE.set(prior)
+                if prior.get("by_section"):
+                    replay_token = _REPLAY.set(prior["by_section"])
         started = time.perf_counter()
         outcome = "error"
         out: dict | None = None
@@ -11729,6 +12261,16 @@ def _timed_decompose(fn):
             outcome = "ok"
             return out
         finally:
+            if out is not None and not create:
+                out["touchpoint_resolution"] = _publish_resolution(
+                    prd, record, measured, pieces)
+            _RECORD.reset(rec_token)
+            _MEASURED.reset(measured_token)
+            _PIECES.reset(pieces_token)
+            if replay_token is not None:
+                _REPLAY.reset(replay_token)
+            if use_token is not None:
+                _USE.reset(use_token)
             _DECOMPOSE_RUN.reset(token)
             total_ms = (time.perf_counter() - started) * 1000.0
             proposals = (out or {}).get("proposals") or []
@@ -12024,7 +12566,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # web/src/ and drops the CLI commands it tells a person to run. A section the
         # API stores drops the view directory "the page shows" reserved. A list the
         # caller typed, rather than extras on top of a placed file, stays as typed.
-        if not (given and not add_mode):
+        # GRPH-2772. The layer pass adds files the clauses suggest. A Files: line
+        # already named the section's paths, and that pass is what puts prds.py on
+        # a section whose line does not.
+        if not (given and not add_mode) and not piece_files(body):
             tp_evidence = _layer_touchpoints(
                 db, prd, p["section"], body, clauses, tp_evidence)
             tps = [e["path"] for e in tp_evidence]
@@ -12038,6 +12583,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if split_ui:
             tps = other_tps
             tp_evidence = [e for e in tp_evidence if not _is_web_touchpoint(e["path"])]
+        # GRPH-2767. The touchpoints the dry run measured, not a search hit or a
+        # graph node that appeared before create. Create files what the dry run showed.
+        saved = _saved_measured(p["section"])
+        if saved is not None:
+            tp_evidence = _jsonish(saved["evidence"])
+            tps = list(saved["paths"])
+        else:
+            sink = _MEASURED.get()
+            if sink is not None:
+                sink[p["section"]] = {
+                    "paths": list(tps),
+                    "evidence": _jsonish(tp_evidence),
+                }
         no_tp = not tps
         if no_tp:
             no_touchpoints.append(p["section"])
@@ -12152,6 +12710,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                             for t in _piece_given(f"{h2}\n{b2}", given)}
                         sub_tps = ([t for t in given if t not in named_elsewhere]
                                    or list(given))
+                elif piece_files(body):
+                    # GRPH-2772. The section's Files: line already named the paths.
+                    # A single ### Acceptance beside that line is split into a lead,
+                    # which keeps the line, and the acceptance, whose own text does
+                    # not repeat it. Searching that piece added files the line does
+                    # not name. It carries the section's list instead.
+                    sub_tps = list(tps)
+                    inherited = True
                 else:
                     with _phase("touchpoints"):
                         piece_ev = propose_touchpoints(
@@ -12161,6 +12727,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         # Otherwise "The web page" splits into CLI commands again.
                         piece_ev = _layer_touchpoints(
                             db, prd, p["section"], gbody, own or clauses, piece_ev)
+                        # GRPH-2767. The layer pass above is the section's: "Test"
+                        # is not the page, so a piece whose own text is the web
+                        # button kept only the CLI path the section placed.
+                        piece_ev = _piece_named_layers(
+                            db, prd, heading, gbody, own or clauses, piece_ev)
                         sub_tps = [e["path"] for e in piece_ev]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
@@ -12170,6 +12741,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     inherited = not sub_tps
                     if inherited:
                         sub_tps = list(tps)
+                # GRPH-2767. The piece touchpoints the dry run filed. A search hit
+                # create sees, or a file described in between, does not replace them.
+                saved_piece = _saved_piece(p["section"], heading)
+                if saved_piece is not None:
+                    sub_tps = list(saved_piece["paths"])
+                    inherited = bool(saved_piece["inherited"])
+                else:
+                    sink = _PIECES.get()
+                    if sink is not None:
+                        sink.setdefault(p["section"], {})[heading] = {
+                            "paths": list(sub_tps),
+                            "inherited": bool(inherited),
+                        }
                 # Clauses the piece's own text lists (`Acceptance:` inline) are its own
                 # too — `parse_acceptance` reads them at filing time.
                 inline = list(parse_acceptance(gbody)[0])
@@ -12412,6 +12996,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
+            # GRPH-2756. Symbols that occurred only inside a quoted example. They are
+            # not touchpoints. Empty means the section named no symbol only as an
+            # example — looked, not "nobody checked".
+            "skipped_examples": [
+                {"name": name, "why": "skipped because it is an example"}
+                for name in _example_only_symbols(f"{p['section']}\n{body}")
+            ],
             # "" means this proposal was read and is not a command-only thin one.
             "thin": thin_why,
             # GRPH-2105. What the section names that the graph placed nowhere, so the
@@ -12771,3 +13362,140 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
             "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
             "walk_clauses": walks, "walk_item": walk_item, "superseded": superseded}
+
+
+# Diagram citations (GRPH-P2 Citations, GRPH-2705).
+#
+# A rendered document asks once, with every token it found. There is no per-page
+# budget and no per-diagram call: the caller sends the whole list and every token
+# comes back. A token that does not name a real thing is `unresolved` with a reason.
+# That is a successful check. A request that fails never reaches this function, and
+# this function never returns a status a caller could read as "we did not look".
+
+# Boxes `stack.topology` always draws, even when nothing has posted an app record.
+_STACK_INSTANCE = frozenset({"api", "web", "db", "fleet", "gbagent", "cli", "email"})
+
+_CITATION_KINDS = frozenset({"code", "item", "prd", "stack"})
+
+
+def parse_diagram_citation(token: str) -> tuple[str, str, str] | None:
+    """`(kind, ref, heading)` for one citation token, or None when it is not one.
+
+    `heading` is empty except for `@prd:<id>#<section heading>`. The heading may
+    contain spaces; the id may not. A miss is None, never a guess at a kind.
+    """
+    text = (token or "").strip()
+    if not text.startswith("@"):
+        return None
+    kind, sep, rest = text[1:].partition(":")
+    if sep != ":" or kind not in _CITATION_KINDS or not rest:
+        return None
+    if kind != "prd":
+        if any(ch.isspace() for ch in rest):
+            return None
+        return kind, rest, ""
+    prd_id, hash_sep, heading = rest.partition("#")
+    heading = heading.strip()
+    if hash_sep != "#" or not prd_id or any(ch.isspace() for ch in prd_id) or not heading:
+        return None
+    return "prd", prd_id, heading
+
+
+def _citation(token: str, status: str, reason: str) -> dict:
+    return {"token": token, "status": status, "reason": reason}
+
+
+def _resolve_code(db: Session, project_id: str, path: str) -> tuple[str, str]:
+    node = db.scalars(
+        select(CodeNode).where(CodeNode.project_id == project_id, CodeNode.path == path)
+    ).first()
+    if node is None:
+        return "unresolved", "not in the code graph"
+    if not node.fresh:
+        return "unresolved", "moved file"
+    return "resolved", ""
+
+
+def _resolve_item(db: Session, project_id: str, item_id: str) -> tuple[str, str]:
+    item = items_svc.get_item(db, item_id)
+    if item is None or item.project_id != project_id:
+        return "unresolved", "no such item"
+    return "resolved", ""
+
+
+def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tuple[str, str]:
+    prd = keys.prd_for_ref(db, prd_id, [project_id])
+    if prd is None:
+        return "unresolved", "no such PRD"
+    want = _section_key(heading)
+    hits = [title for title in parse_sections(prd.body or "") if _section_key(title) == want]
+    if not hits:
+        return "unresolved", "renamed section"
+    if len(hits) > 1:
+        return "unresolved", "ambiguous section"
+    return "resolved", ""
+
+
+def _stack_names(record) -> set[str]:
+    names: set[str] = set()
+    groups = (
+        list(record.components or []),
+        list(record.infrastructure or []),
+        list(record.external_services or []),
+    )
+    for group in groups:
+        for entry in group:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("id", "label"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    names.add(value.strip().casefold())
+    return names
+
+
+def _resolve_stack(db: Session, project_id: str, name: str) -> tuple[str, str]:
+    folded = name.casefold()
+    if folded in _STACK_INSTANCE:
+        return "resolved", ""
+    record = db.get(AppTopology, project_id)
+    if record is None:
+        return "unresolved", "no such component"
+    if folded in _stack_names(record):
+        return "resolved", ""
+    return "unresolved", "removed component"
+
+
+def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -> dict:
+    """Resolve every diagram citation token in one call.
+
+    One row per input token, in the order given, including duplicates. A token
+    that does not parse or does not name anything in this project is
+    `unresolved` with a reason — never dropped, and never reported as resolved.
+    An item or a code path that exists only in another project is `no such item`
+    / `not in the code graph`, the same as one that does not exist.
+    """
+    cache: dict[str, tuple[str, str]] = {}
+    rows: list[dict] = []
+    for raw in tokens:
+        token = raw.strip() if isinstance(raw, str) else ""
+        if token in cache:
+            status, reason = cache[token]
+            rows.append(_citation(token, status, reason))
+            continue
+        parsed = parse_diagram_citation(token)
+        if parsed is None:
+            status, reason = "unresolved", "not a citation"
+        else:
+            kind, ref, heading = parsed
+            if kind == "code":
+                status, reason = _resolve_code(db, project_id, ref)
+            elif kind == "item":
+                status, reason = _resolve_item(db, project_id, ref)
+            elif kind == "prd":
+                status, reason = _resolve_prd(db, project_id, ref, heading)
+            else:
+                status, reason = _resolve_stack(db, project_id, ref)
+        cache[token] = (status, reason)
+        rows.append(_citation(token, status, reason))
+    return {"citations": rows}

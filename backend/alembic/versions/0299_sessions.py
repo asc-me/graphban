@@ -8,16 +8,16 @@ the session idle window reads (activity by any live key it owns) and Settings co
 live keys per session; NULL = no session owns the key, which is every key that existed
 before this ships — they keep working untouched.
 
-Revision ID: 0298
-Revises: 0297
+Revision ID: 0299
+Revises: 0298
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0298"
-down_revision: Union[str, None] = "0297"
+revision: str = "0299"
+down_revision: Union[str, None] = "0298"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -58,6 +58,46 @@ def test_an_empty_report_proves_nothing_and_a_bad_status_is_refused(client, auth
     assert _report(client, auth, lines=[{"status": "MAYBE", "name": "a"}]).status_code == 422
 
 
+def _harness_test_report(client, auth, **extra):
+    """What `gban harness test` posts: no doctor lines, and the flag that says so."""
+    return _report(client, auth, lines=[], harness_only=True, harnesses=[{
+        "name": "claude", "installed": True, "version": "1", "state": "available",
+        "detail": "pong", "tested_at": "2026-12-23T00:00:00+00:00"}], **extra)
+
+
+def test_a_clean_machine_stays_clean_after_a_harness_test_is_published(client, auth):
+    """Empty lines without the flag are `unknown`. A harness test must not do that."""
+    assert _report(client, auth).json()["state"] == "clean"
+    assert _step3(client, auth)["status"] == "done"
+    second = _harness_test_report(client, auth)
+    assert second.status_code == 200
+    body = second.json()
+    assert body["state"] == "clean" and body["fail_count"] == 0
+    project = body["projects"]["core"]
+    assert project["state"] == "clean" and project["fails"] == 0 and project["failing"] == []
+    assert _step3(client, auth)["status"] == "done"
+    row = next(h for h in body["harness_states"] if h["name"] == "claude")
+    # `detail` on the offer lens is "not this host" from the test client. The dated
+    # test is what the report stored.
+    assert row["test_state"] == "available" and row["tested_at"]
+
+
+def test_fail_lines_stay_listed_after_a_harness_test_is_published(client, auth):
+    _report(client, auth, lines=[{"status": "FAIL", "name": "gbfleet", "detail": "missing"}])
+    body = _harness_test_report(client, auth).json()
+    assert body["state"] == "failed" and body["fail_count"] == 1
+    assert body["projects"]["core"]["failing"][0]["name"] == "gbfleet"
+    assert _step3(client, auth)["status"] == "pending"
+
+
+def test_a_harness_test_with_no_doctor_is_not_a_clean_proof(client, auth):
+    """The machine column defaults to `clean`. A first harness test is not that."""
+    body = _harness_test_report(client, auth).json()
+    assert body["state"] == "unknown" and body["fail_count"] == 0
+    assert body["projects"]["core"]["state"] == "unknown"
+    assert _step3(client, auth)["status"] == "pending"
+
+
 def test_the_step_lists_each_machine_separately_and_one_clean_is_enough(client, auth):
     _report(client, auth, machine_id="a", label="ubuntu", lines=[{"status": "FAIL", "name": "x"}])
     _report(client, auth, machine_id="b", label="alex-mbp")
@@ -176,6 +216,121 @@ def test_a_bare_name_from_an_older_cli_is_installed_but_unprobed(client, auth, s
 
 def test_an_unknown_probe_state_is_refused(client, auth):
     assert _report(client, auth, harnesses=[_h("claude", "signed_in_maybe")]).status_code == 422
+
+
+def test_a_roster_report_keeps_not_installed_and_says_which_list(client, auth):
+    """GRPH-2760: the stored report carries every roster row and which copy it came from.
+    Settings → Machines still lists only what is installed."""
+    install = ("curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/"
+               "installation/install-qwen-standalone.sh | bash")
+    harnesses = [
+        {"name": "claude", "installed": True, "version": "2.1.0", "state": "available",
+         "detail": "", "display_name": "Claude Code", "vendor": "Anthropic",
+         "install": "curl claude", "sign_in": "run `claude` and type `/login`"},
+        {"name": "qwen-code", "installed": False, "version": "", "state": "not_installed",
+         "detail": "", "display_name": "Qwen Code", "vendor": "Alibaba",
+         "install": install, "sign_in": "run `qwen`, then `/auth`"},
+    ]
+    note = "list from gbfleet 9.9.9"
+    r = _report(client, auth, harnesses=harnesses,
+                roster={"source": "gbfleet", "version": "9.9.9", "note": note})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["harnesses"] == ["claude"]
+    assert body["roster"] == {"source": "gbfleet", "version": "9.9.9", "note": note}
+    rows = {h["name"]: h for h in body["harness_states"]}
+    assert rows["qwen-code"]["state"] == "not_installed"
+    assert rows["qwen-code"]["installed"] is False
+    assert rows["qwen-code"]["install"] == install
+    assert rows["qwen-code"]["display_name"] == "Qwen Code"
+    assert _offer(client, auth) == {}  # not installed, and not the server's own host
+
+
+def _ago(**delta):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(**delta)).isoformat()
+
+
+def test_an_installed_harness_with_no_test_reports_not_tested(client, auth):
+    """GRPH-2761: installed is not `available`. A probe word with no time is not a test
+    either — stamping 'now' on the server would make a late result look fresh.
+
+    Sabotage: return `available` for an installed harness that has no dated test."""
+    r = _report(client, auth, harnesses=[
+        _h("qwen-code", "not_tested"),
+        _h("codex", "not_probed"),  # an older report's word for the same absence
+        {"name": "agy", "installed": True, "version": "1.0", "state": "available", "detail": ""},
+        _h("dsh", "not_installed", installed=False, version=""),
+    ])
+    assert r.status_code == 200, r.text
+    rows = {h["name"]: h for h in r.json()["harness_states"]}
+    for name in ("qwen-code", "codex", "agy"):
+        assert rows[name]["test_state"] == "not_tested", rows[name]
+        assert rows[name]["test_state"] != "available"
+        assert rows[name]["tested_at"] is None
+        assert rows[name]["freshness"] == "not_tested"
+    assert rows["dsh"]["test_state"] == "not_installed"
+    assert rows["codex"]["state"] == "not_offered"  # the AI-provider lens is unchanged
+    again = client.get("/api/machines", headers=auth).json()[0]
+    stored = {h["name"]: h for h in again["harness_states"]}
+    assert stored["qwen-code"]["test_state"] == "not_tested"
+    assert stored["agy"]["test_state"] == "not_tested"
+
+
+def test_the_last_test_is_stored_and_a_later_error_keeps_the_previous_good_time(client, auth, same_host):
+    """The state and the time travel through the machines API, and the latest test wins.
+    An older result posted afterwards does not replace it. The offer still reads the probe."""
+    first = _ago(hours=2)
+    r = _report(client, auth, harnesses=[_h("claude", "available") | {"tested_at": first},
+                                         _h("grok", "not_signed_in") | {"tested_at": first}])
+    assert r.status_code == 200, r.text
+    claude = {h["name"]: h for h in r.json()["harness_states"]}["claude"]
+    good = claude["tested_at"]
+    assert claude["test_state"] == "available" and claude["freshness"] == "current"
+    assert good == claude["last_available_at"] and good
+    assert claude["state"] == "available"
+    offer = _offer(client, auth)
+    assert offer["claude"]["available"] is True and offer["grok"]["state"] == "not_signed_in"
+
+    later = _ago(minutes=5)
+    r = _report(client, auth, harnesses=[_h("claude", "error") | {"tested_at": later, "detail": "boom"}])
+    stored = {h["name"]: h for h in client.get("/api/machines", headers=auth).json()[0]["harness_states"]}
+    claude = stored["claude"]
+    assert claude["test_state"] == "error" and claude["freshness"] == "current"
+    assert claude["last_available_at"] == good and claude["tested_at"] != good
+
+    older = _ago(hours=3)
+    r = _report(client, auth, harnesses=[_h("claude", "not_signed_in") | {"tested_at": older}])
+    claude = {h["name"]: h for h in r.json()["harness_states"]}["claude"]
+    assert claude["test_state"] == "error"  # the later test still wins
+    assert claude["last_available_at"] == good
+
+
+def test_a_day_old_test_is_not_tested_recently_and_a_quiet_report_keeps_it(client, auth):
+    """After 24 hours the state stays what the test said, and freshness says not to trust it.
+    A later report that did not test does not wipe it and does not make it fresh."""
+    old = _ago(hours=24)
+    r = _report(client, auth, harnesses=[_h("qwen-code", "available") | {"tested_at": old}])
+    row = {h["name"]: h for h in r.json()["harness_states"]}["qwen-code"]
+    assert row["test_state"] == "available" and row["freshness"] == "not_tested_recently"
+    assert row["tested_at"] is not None
+
+    r = _report(client, auth, harnesses=[_h("qwen-code", "not_tested")])
+    row = {h["name"]: h for h in r.json()["harness_states"]}["qwen-code"]
+    assert row["test_state"] == "available" and row["freshness"] == "not_tested_recently"
+    fresh = _ago(minutes=1)
+    r = _report(client, auth, harnesses=[_h("qwen-code", "available") | {"tested_at": fresh}])
+    row = {h["name"]: h for h in r.json()["harness_states"]}["qwen-code"]
+    assert row["freshness"] == "current" and row["test_state"] == "available"
+
+
+def test_eleven_harness_rows_are_all_kept(client, auth):
+    """The old cap of 10 would drop the last roster entry and report a shorter list."""
+    harnesses = [_h(f"h{i}", "not_installed", installed=False, version="") for i in range(11)]
+    r = _report(client, auth, harnesses=harnesses)
+    assert r.status_code == 200, r.text
+    assert [h["name"] for h in r.json()["harness_states"]] == [f"h{i}" for i in range(11)]
+    assert r.json()["harnesses"] == []
 
 
 def test_same_host_is_loopback_or_the_container_gateway(monkeypatch):

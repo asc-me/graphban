@@ -5,18 +5,28 @@ It files a small item tagged `wait:merge` (or decision / secret / access /
 deploy), blocks the original on that item, and leaves. Free-text `blocker`
 without a type is not a wait — "please look" is stuck, not a human act.
 
-A wait comes in two shapes, and answering a decision treats them differently (GRPH-1714):
+A wait comes in two shapes, and answering a decision treats them differently
+(GRPH-1714, GRPH-2775):
 
-- A STANDALONE wait is a small item that other items depend on and that carries no build
-  acceptance of its own. Answering it marks it `done` and releases its dependents.
-- An item that ASKS ITS OWN QUESTION (`create_item(question=…)` on the work itself) is the
-  work. It is that shape when it carries build acceptance (`## Acceptance` or any shape
-  `fleet.parse_acceptance` reads, readable or not) or when nothing depends on it. Answering it
-  records the answer, removes `wait:decision`, clears the blocker and returns it to `next`
-  (`in_progress` while its lease is live). It never reaches `done`: an answer is not proof the
-  work was built, and `done` without an attestation is the "absence reads as clean" class.
-  Its holder is also its asker, so that holder is named in `notify` directly — and because the
-  item never reaches `done`, `pending_answers` reads the stored answer rather than the status.
+- A STANDALONE wait is an item another item depends on in order to hear the
+  decision. That dependence is a `dependency` link whose reason is `wait:decision`
+  (how a child files the wait, and how `attach_to_claim` writes it). An
+  `## Acceptance` list on that wait describes the decision — what the answer must
+  settle — and does not make the wait a build. Answering it marks the wait `done`
+  and releases the dependent. The older shape is the same outcome: a dependency
+  target with no acceptance of its own, whatever the link's reason.
+- An item that ASKS ITS OWN QUESTION (`create_item(question=…)` on the work itself)
+  is the work. It is that shape when no `wait:decision` dependency points at it, and
+  it carries build acceptance (`## Acceptance` or any shape `fleet.parse_acceptance`
+  reads, readable or not) or nothing depends on it. A plain build dependency (any
+  other reason) does not turn it into a standalone wait: those dependents stay
+  blocked, because the answer is not the build. Answering it records the answer,
+  removes `wait:decision`, clears the blocker and returns it to `next`
+  (`in_progress` while its lease is live). It never reaches `done`: an answer is not
+  proof the work was built, and `done` without an attestation is the "absence reads
+  as clean" class. Its holder is also its asker, so that holder is named in `notify`
+  directly — and because the item never reaches `done`, `pending_answers` reads the
+  stored answer rather than the status.
 
 `carries_own_work` is the one rule that tells them apart.
 
@@ -548,18 +558,30 @@ def sweep_questions(db: Session, *, grace_seconds: int | None = None, now=None) 
 
 
 def carries_own_work(db: Session, item: Item) -> bool:
-    """True when a decision item is itself the work, not a standalone wait (GRPH-1714).
+    """True when a decision item is itself the work, not a standalone wait.
 
-    It is the work when its description carries build acceptance (a clause `parse_acceptance`
-    reads, or acceptance text it cannot read: written acceptance is work either way), or when
-    no item depends on it, since a wait nothing waits on releases nothing by being `done`.
-    Only a dependency target with no acceptance of its own is a standalone wait.
+    A `dependency` whose reason is `wait:decision` means another item is waiting on
+    this decision (GRPH-2775). Acceptance text on that item describes the decision,
+    so the item is a standalone wait even when `parse_acceptance` finds clauses.
+    Answering marks it `done` and releases that dependent.
+
+    Otherwise it is the work when its description carries build acceptance (a clause
+    `parse_acceptance` reads, or acceptance text it cannot read), or when no item
+    depends on it, since a wait nothing waits on releases nothing by being `done`
+    (GRPH-1714). A plain dependency plus build acceptance is still the work:
+    answering does not finish the build, and those dependents stay blocked.
     """
     from sqlalchemy import select
 
     from app.models import Link
     from app.services.fleet import parse_acceptance
 
+    # Reason written by `attach_to_claim` and by `link_items` when a child files the wait.
+    waited_on = db.scalar(select(Link.a).where(
+        Link.type == "dependency", Link.b == item.id,
+        Link.reason == "wait:decision").limit(1))
+    if waited_on is not None:
+        return False
     clauses, unreadable = parse_acceptance(item.description or "")
     if clauses or unreadable:
         return True

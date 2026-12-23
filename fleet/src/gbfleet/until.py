@@ -2138,7 +2138,9 @@ def _loop(
             wave.capabilities = cap_cache.current(
                 _offer_names([c for c in children if getattr(c, "running", False)]))
         # GRPH-869: planner, not supervisor. `watch_tick` → `_reap_exited` → `_publish`
-        # → `propose_branch` → `update_item`. The supervisor allowlist is two reads;
+        # → `propose_branch` → `update_item`. The same tick also proposes a draft when a
+        # running child pushes its own branch (GRPH-2758), so CI can attest `suite_green`
+        # while the claim is still held. The supervisor allowlist is two reads;
         # `update_item` is on the planner. Passing supervisor here opened the PR and
         # then logged "PR opened but not recorded" on every item.
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
@@ -2364,8 +2366,14 @@ def _loop(
             if live or busy:
                 sleep(poll)
                 continue
+            # GRPH-2759. Nothing is live, so this is not `--max-children`. A restart
+            # that answers 502 (or refuses the connection) on `search_items` used to
+            # exit `cap`, and the no-progress counter counts a `cap` exit as a pass
+            # (GRPH-2428). Name the unread call and keep the error. `cap` stays the
+            # exit where spawned reached the operator's own limit.
+            wave.reason = "server_unreachable"
             raise CapError(
-                "cap",
+                "server_unreachable",
                 f"search_items unreachable; leftover review is unknown, not empty ({exc})",
             ) from exc
         wd.progress("review/waits read")

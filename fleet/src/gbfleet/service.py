@@ -777,10 +777,11 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
                     cap_required: bool = True) -> str:
     """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
 
-    One event per watcher. Install still requires `--cap` for an adapter that reports
-    tokens (`cap_required`, the default). `gbfleet until --on` passes `cap_required=False`
-    (GRPH-2746): with no `--cap` the deployment and org limits bind, and with none stated
-    there is no ceiling.
+    One event per watcher. `cap_required` (the default) is the old install refusal: an
+    adapter that reports tokens had to name `--cap`. `make_plan` passes `cap_required=False`
+    (GRPH-2750), and `gbfleet until --on` does the same (GRPH-2746). With no `--cap` the
+    deployment and org limits bind, and with none stated there is no ceiling. Deleting
+    that argument from `make_plan` puts the required-cap sentence back.
 
     A known adapter that does not report tokens, with no `--cap`, installs and runs
     (GRPH-2747). There is no ceiling to pretend to enforce, and its attempts stay
@@ -788,8 +789,11 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
     a cap over a vendor that prints no result record can never be reached. An unknown
     name is not that case — it is still refused, with or without a cap.
 
-    A limit that appears later (an org or deployment ceiling on a silent adapter) is
-    not decided here. The limits are read each cycle, and that pause is a later item.
+    An org or deployment ceiling is not known here. The spend gate reads it each cycle.
+    While one is in force on this adapter, the gate pauses and posts a notice naming
+    the limit, instead of counting the window as zero and spending past it unseen
+    (GRPH-2749). A limit that was absent when the process started and appears on a
+    later cycle is that pause, not a second refusal at argv time.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
@@ -864,7 +868,8 @@ def make_plan(
         cap = _value_of(until_args, "--cap")
         problem = watcher_refusal(
             ons, int(cap) if cap and cap.isdigit() else None,
-            _value_of(until_args, "--adapter") or "")
+            _value_of(until_args, "--adapter") or "",
+            cap_required=False)
         if problem:
             raise Refused(problem)
     if "--strict-spend" in until_args and not ons:

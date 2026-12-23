@@ -135,47 +135,221 @@ def test_a_bridge_that_went_away_is_not_a_remembered_sign_in(home, monkeypatch):
     assert machine.probe("grok", now=2)["state"] == "available"  # "down" was not cached
 
 
+def test_a_probe_keeps_the_time_it_ran(home, monkeypatch):
+    """The bridge probe is a test. A cache hit repeats that time; it does not start another."""
+    _bridge(home)
+    monkeypatch.setattr("urllib.request.urlopen",
+                        lambda req, timeout: _Resp(b'{"state": "available", "detail": "ok"}'))
+    first = machine.probe("claude", now=1_700_000_000)
+    assert first["state"] == "available" and first["tested_at"].startswith("2023-11-14T22:13:20")
+    second = machine.probe("claude", now=1_700_000_030)
+    assert second["tested_at"] == first["tested_at"] and second["state"] == "available"
+
+
 def test_an_unknown_bridge_answer_is_an_error_not_a_sign_in_state(home, monkeypatch):
     _bridge(home)
     monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout: _Resp(b'{"state": "maybe"}'))
     assert machine.probe("claude")["state"] == "error"
 
 
-def test_report_lists_each_harness_installed_version_and_state(home, monkeypatch):
-    monkeypatch.setattr("gban.machine.shutil.which",
-                        lambda b: f"/bin/{b}" if b in ("claude", "codex") else None)
+def _no_gbfleet(monkeypatch):
+    monkeypatch.setattr("gban.machine._read_gbfleet_roster",
+                        lambda: {"ok": False, "installed": False})
+
+
+def _on_path(*names):
+    found = set(names)
+
+    def which(binary):
+        return f"/bin/{binary}" if binary in found else None
+
+    return which
+
+
+def test_a_path_holding_two_binaries_lists_every_roster_harness(home, monkeypatch):
+    """GRPH-2760: two of the eight binaries are on PATH. The other six are reported
+    not installed, not left out."""
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine._version", lambda dist: "")
+    monkeypatch.setattr("gban.machine.shutil.which", _on_path("claude", "codex"))
     monkeypatch.setattr("gban.machine._binary_version", lambda exe: "2.1.0")
-    monkeypatch.setattr("gban.machine.probe", lambda name: {"state": "available", "detail": ""})
+    probed = []
+    monkeypatch.setattr("gban.machine.probe",
+                        lambda name: probed.append(name) or {"state": "available", "detail": ""})
     got = {h["name"]: h for h in machine._harnesses()}
-    assert got["claude"] == {"name": "claude", "installed": True, "version": "2.1.0",
-                             "state": "available", "detail": ""}
-    assert "grok" not in got  # not on PATH: not reported (GRPH-2547)
-    assert got["codex"]["installed"] is True and got["codex"]["state"] == "not_probed"  # D6
+    assert len(got) == 8
+    assert set(got) == {name for name, _binary, _offered in machine.HARNESSES}
+    assert got["claude"]["installed"] is True and got["claude"]["version"] == "2.1.0"
+    assert got["claude"]["state"] == "available" and got["claude"]["detail"] == ""
+    assert got["codex"]["installed"] is True and got["codex"]["state"] == "not_tested"  # not offered, and not tested
+    assert probed == ["claude"]  # grok is not on PATH, so nothing asks the bridge about it
+    for name, row in got.items():
+        if name in ("claude", "codex"):
+            continue
+        assert row["installed"] is False and row["state"] == "not_installed" and row["version"] == ""
+    body = machine.payload("graphban", [])
+    assert [h["name"] for h in body["harnesses"]] == [h["name"] for h in machine._harnesses()]
+    assert body["roster"] == {
+        "source": "gban", "version": "0.8.x",
+        "note": "list from gban 0.8.x — install gbfleet for the full list",
+    }
 
 
-def test_report_lists_gbagent_and_qwen_when_on_path_never_probed(home, monkeypatch):
-    monkeypatch.setattr("gban.machine.shutil.which",
-                        lambda b: f"/bin/{b}" if b in ("gbagent", "qwen") else None)
+def test_report_lists_gbagent_and_qwen_code_when_on_path_never_probed(home, monkeypatch):
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine.shutil.which", _on_path("gbagent", "qwen"))
     monkeypatch.setattr("gban.machine._binary_version", lambda exe: "0.4.0")
     monkeypatch.setattr("gban.machine.probe", lambda name: pytest.fail(f"probed {name}"))
     got = {h["name"]: h for h in machine._harnesses()}
-    assert set(got) == {"gbagent", "qwen"}
-    for name in ("gbagent", "qwen"):
-        assert got[name] == {"name": name, "installed": True, "version": "0.4.0",
-                             "state": "not_probed", "detail": ""}
+    assert set(got) == {name for name, _binary, _offered in machine.HARNESSES}
+    for name in ("gbagent", "qwen-code"):
+        assert got[name]["installed"] is True and got[name]["version"] == "0.4.0"
+        assert got[name]["state"] == "not_tested" and got[name]["detail"] == ""
+        assert "tested_at" not in got[name]  # the binary is not a test
+    assert got["claude"]["state"] == "not_installed"
 
 
-def test_a_path_with_no_harness_reports_an_empty_list(home, monkeypatch):
+def test_a_path_with_no_harness_reports_each_one_not_installed(home, monkeypatch):
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine._version", lambda dist: "")
     monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
     monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
+    got = machine._harnesses()
+    assert len(got) == 8
+    assert all(h["installed"] is False and h["state"] == "not_installed" for h in got)
+    body = machine.payload("graphban", [])
+    assert [h["name"] for h in body["harnesses"]] == [h["name"] for h in got]
+
+
+def test_gbfleet_roster_wins_when_it_disagrees_with_the_shipped_copy(home, monkeypatch):
+    monkeypatch.setattr("gban.machine._read_gbfleet_roster", lambda: {
+        "ok": True, "installed": True, "version": "9.9.9",
+        "entries": [{
+            "name": "agy", "binary": "agy", "display_name": "Antigravity",
+            "vendor": "Google", "install": "install-agy-from-gbfleet", "sign_in": "agy",
+        }],
+    })
+    monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
+    monkeypatch.setattr("gban.machine.probe", lambda name: pytest.fail(f"probed {name}"))
+    got = machine._harnesses()
+    assert [h["name"] for h in got] == ["agy"]
+    assert got[0]["installed"] is False and got[0]["state"] == "not_installed"
+    assert got[0]["install"] == "install-agy-from-gbfleet"
+    meta = machine.roster()
+    assert meta["source"] == "gbfleet" and meta["note"] == "list from gbfleet 9.9.9"
+
+
+def test_an_empty_answer_from_gbfleet_is_not_filled_from_the_shipped_copy(home, monkeypatch):
+    monkeypatch.setattr("gban.machine._read_gbfleet_roster", lambda: {
+        "ok": True, "installed": True, "version": "9", "entries": []})
     assert machine._harnesses() == []
-    assert machine.payload("graphban", [])["harnesses"] == []
+    assert machine.roster()["source"] == "gbfleet"
+
+
+def test_a_binary_the_roster_does_not_name_is_not_reported(home, monkeypatch):
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine.shutil.which", _on_path("claude", "made-up-agent"))
+    monkeypatch.setattr("gban.machine._binary_version", lambda exe: "1")
+    monkeypatch.setattr("gban.machine.probe", lambda name: {"state": "available", "detail": ""})
+    names = [h["name"] for h in machine._harnesses()]
+    assert names.count("claude") == 1 and "made-up-agent" not in names and len(names) == 8
+
+
+def test_a_gbfleet_that_does_not_answer_is_not_reported_as_missing(home, monkeypatch):
+    monkeypatch.setattr("gban.machine._read_gbfleet_roster",
+                        lambda: {"ok": False, "installed": True})
+    monkeypatch.setattr("gban.machine._version", lambda dist: "0.8.45rc4")
+    monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
+    meta = machine.roster()
+    assert meta["note"] == ("list from gban 0.8.45rc4 — gbfleet is installed but "
+                            "`gbfleet harnesses --json` did not answer")
+    assert len(machine._harnesses()) == 8
+
+
+def test_gbfleet_not_on_path_is_not_executed(monkeypatch):
+    monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
+
+    def boom(*_a, **_k):
+        raise AssertionError("ran gbfleet")
+
+    monkeypatch.setattr("gban.machine.subprocess.run", boom)
+    assert machine._read_gbfleet_roster() == {"ok": False, "installed": False}
+
+
+def test_a_gbfleet_that_prints_garbage_is_not_a_roster(monkeypatch):
+    monkeypatch.setattr("gban.machine.shutil.which",
+                        lambda b: "/bin/gbfleet" if b == "gbfleet" else None)
+
+    class _Done:
+        returncode = 0
+        stdout = "not-json"
+
+    monkeypatch.setattr("gban.machine.subprocess.run", lambda *_a, **_k: _Done())
+    assert machine._read_gbfleet_roster() == {"ok": False, "installed": True}
+
+
+def test_a_gbfleet_list_with_a_hole_is_not_used_in_part(monkeypatch):
+    monkeypatch.setattr("gban.machine.shutil.which",
+                        lambda b: "/bin/gbfleet" if b == "gbfleet" else None)
+
+    class _Done:
+        returncode = 0
+        stdout = '{"version": "1", "harnesses": [{"name": "agy"}, {"binary": "claude"}]}'
+
+    monkeypatch.setattr("gban.machine.subprocess.run", lambda *_a, **_k: _Done())
+    assert machine._read_gbfleet_roster()["ok"] is False
+
+
+def test_the_report_uses_the_shipped_copy_when_gbfleet_is_absent(home, monkeypatch):
+    """A hardcoded list that drifted from harness_roster.json would still be eight names."""
+    import json
+    from pathlib import Path
+
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
+    raw = json.loads(Path(machine.__file__).with_name("harness_roster.json").read_text())
+    assert [h["name"] for h in machine._harnesses()] == [e["name"] for e in raw["harnesses"]]
+    assert [name for name, _binary, offered in machine.HARNESSES if offered] == ["claude", "grok"]
+
+
+def test_an_older_server_that_refuses_not_installed_still_gets_the_report(home, monkeypatch):
+    import json
+
+    from gban.client import Refused
+
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
+    monkeypatch.setattr("gban.machine._version", lambda dist: "")
+    monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
+    sent = []
+
+    class _Old:
+        def call(self, method, path, body=None):
+            sent.append(json.loads(json.dumps(body)))
+            if any(isinstance(h, dict) and h.get("state") == "not_installed"
+                   for h in body.get("harnesses") or []):
+                raise Refused(422, "state: Input should be 'not_probed' or 'not_installed'")
+            if "roster" in body:
+                raise Refused(422, "body.roster: Extra inputs are not permitted")
+            return {}
+
+    monkeypatch.setattr("gban.machine.authenticated", lambda url, act: _Old())
+    assert machine.send("http://gb.invalid", "core", []) == []
+    assert len(sent) == 3
+    last = sent[-1]
+    assert last["harnesses"] and "roster" not in last
+    assert all(h["state"] == "not_probed" and h["installed"] is False for h in last["harnesses"])
 
 
 # --- The bridge token rides on the report (GRPH-2084) ------------------------------------------
 
 def _quiet_payload(monkeypatch):
-    monkeypatch.setattr("gban.machine._harnesses", lambda: [])
+    # payload forwards probe_offered. This double stands in for "no rows", so it
+    # has to take the keyword or the token and repo assertions never reach the body.
+    monkeypatch.setattr("gban.machine._harnesses", lambda chosen=None, **_kw: [])
+    monkeypatch.setattr("gban.machine.roster", lambda: {
+        "entries": [], "source": "gban", "version": "0.8.x",
+        "note": "list from gban 0.8.x — install gbfleet for the full list"})
     monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
 
 
@@ -190,6 +364,44 @@ def test_payload_omits_the_bridge_token_when_there_is_none(home, monkeypatch):
     assert "bridge_token" not in machine.payload("core", [])
     config._write(home / machine.BRIDGE_FILE, {"port": 18999})
     assert "bridge_token" not in machine.payload("core", [])
+
+
+def test_an_older_server_that_refuses_not_tested_still_gets_the_report(home, monkeypatch):
+    """`not_tested` and `tested_at` are new. A server that names them in a 422 gets the
+    report without those words, and the harness stays installed."""
+    import json
+
+    from gban.client import Refused
+
+    _no_gbfleet(monkeypatch)
+    monkeypatch.setattr("gban.machine.shutil.which", _on_path("qwen"))
+    monkeypatch.setattr("gban.machine._binary_version", lambda exe: "0.4.0")
+    monkeypatch.setattr("gban.machine._version", lambda dist: "")
+    monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
+    monkeypatch.setattr("gban.machine.probe", lambda name: pytest.fail(f"probed {name}"))
+    sent = []
+
+    class _Old:
+        def call(self, method, path, body=None):
+            sent.append(json.loads(json.dumps(body)))
+            detail = []
+            for h in body.get("harnesses") or []:
+                if isinstance(h, dict) and h.get("tested_at"):
+                    detail.append("tested_at: Extra inputs are not permitted")
+                if isinstance(h, dict) and h.get("state") == "not_tested":
+                    detail.append("input_value='not_tested'")
+            if detail:
+                raise Refused(422, " ".join(detail))
+            if "roster" in body:
+                raise Refused(422, "body.roster: Extra inputs are not permitted")
+            return {}
+
+    monkeypatch.setattr("gban.machine.authenticated", lambda url, act: _Old())
+    assert machine.send("http://gb.invalid", "core", []) == []
+    last = sent[-1]
+    qwen = next(h for h in last["harnesses"] if h["name"] == "qwen-code")
+    assert qwen["installed"] is True and qwen["state"] == "not_probed"
+    assert "tested_at" not in qwen and "roster" not in last
 
 
 def test_an_older_server_that_refuses_the_field_still_gets_the_report(home, monkeypatch):

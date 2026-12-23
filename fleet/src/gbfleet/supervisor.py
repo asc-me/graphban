@@ -39,7 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from .adapters import explain_exit
-from .adapters.qwen_code import served_model_of, substitution_notice
+from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import drain_outcome as outcome_mod
@@ -529,6 +529,18 @@ class Wave:
     #: the loop everything else waits on. One attempt per REVISION: the reap pushes again at the
     #: end of the wave, so a transient refusal costs the early publish and not the work.
     review_publish_tried: dict[str, str] = field(default_factory=dict)
+    #: branch -> the head a draft PR was opened for while its child was STILL RUNNING and
+    #: still held the claim, because the child pushed that head itself (GRPH-2758). Kept apart
+    #: from `proposed`, which is the reap's: this is the proposal that lets CI attest
+    #: `suite_green` before the child exits, so a migration item waits on a run that can
+    #: actually start instead of spending the wall clock or rerunning the full suite locally.
+    #: Empty means no child pushed ahead of its reap, which is the ordinary case.
+    proposed_on_push: dict[str, str] = field(default_factory=dict)
+    #: branch -> (head, monotonic time) of the last `ls-remote` ask while a running child had
+    #: committed but not yet pushed (GRPH-2758). A push moves no local ref, so the ask cannot
+    #: be gated on the head alone; this bounds the polling to one ask per revision per
+    #: `PUSH_PROPOSE_RECHECK_SECONDS` instead of one per tick.
+    push_propose_asked: dict[str, tuple] = field(default_factory=dict)
     #: branch -> the undeclared files an item on it was last held from review for
     #: (GRPH-1591). A key, not a dedupe on its own: a hold is posted once per REVIEW EPISODE.
     #: The server takes the item out of review when it records the hold, so seeing it in
@@ -2173,6 +2185,12 @@ def _prd_arg_refused(exc: BaseException) -> bool:
     return "prd_id" in text or "does not take" in text
 
 
+def _scope_arg_refused(exc: BaseException) -> bool:
+    """An old server that has not heard of a scoped `search_items` argument."""
+    text = f"{exc} {getattr(exc, 'hint', '')}".lower()
+    return (_prd_arg_refused(exc) or "line_id" in text or "scopes" in text)
+
+
 def blocker_left_alone(text: str, tags: list | None) -> bool:
     """A person, a decision, a typed wait, a blocking-fix filing, or a fleet hold.
 
@@ -2803,6 +2821,12 @@ def watch_tick(
     # a child to die mid-tick and be taken by the wrong one of the two. A child that exits
     # during this tick belongs to the reap.
     _publish_in_review(wave, children, client)
+    # And propose for the children that pushed their OWN branch while still holding the claim
+    # (GRPH-2758). The publish above pushes on the transition to review; this opens the draft on
+    # the child's push, so CI can attest suite_green before the child exits instead of the child
+    # waiting on a run the reap had not started yet. After the reap and the publish, so a child
+    # that exits during this tick is still the reap's.
+    _propose_on_push(wave, children, client, base_branch=base_branch)
     _report_exits(children, client, wave)
     # GRPH-1530. Each drain pass, not a separate command: a blocker that names
     # only done items is cleared here, and one that names a person or a decision
@@ -4155,6 +4179,159 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+
+
+#: How long a running child's committed-but-unpushed head is left before `ls-remote` is asked
+#: again (GRPH-2758). A push moves no local ref, so the ask cannot be gated on the head alone;
+#: this bounds the polling to one ask per revision per interval instead of one per watch tick.
+#: CI takes minutes, so a few seconds of detection latency costs nothing beside the run.
+PUSH_PROPOSE_RECHECK_SECONDS = 10.0
+
+#: The default `build.engine_evidence` trigger path. An item whose touchpoints name it is the
+#: migration item that cannot move to review without a full Postgres receipt or `suite_green`
+#: on its head — the item class the push-proposal exists for (GRPH-2758).
+_MIGRATION_TOUCHPOINT = "alembic/versions/"
+
+
+def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | None,
+                     *, base_branch: str = "") -> None:
+    """Open a draft PR the moment a RUNNING child's own push lands (GRPH-2758).
+
+    The loop this breaks: a migration item cannot move to review without `suite_green` at its
+    head or a full local Postgres receipt; CI runs only on a pull request; and the reap opened
+    the PR only when the child EXITED. So a child that pushed and waited watched a CI run that
+    could not start until its wall clock, or reran the ~38-minute full suite locally that CI
+    would run again on the PR. Each rule was right alone; nothing applied them in order to a
+    child still holding its claim.
+
+    Here the child's push is the signal — the branch is on the remote at the child's own head —
+    and the draft is opened while the claim is still held, so CI can attest `suite_green` while
+    the child waits. Undeclared files are measured before that draft opens, so a branch the
+    reap gate would withhold does not start CI. Behind-ness is still classified at reap, and
+    the merge gates still guard the landing. The reap path is untouched: a child that never
+    pushed is proposed there as before, and a branch this already proposed reads "already
+    proposed" at reap rather than opening a sibling.
+
+    Cheap by construction: the remote is not asked until a running child has a commit beyond
+    its base that has not been push-proposed, and then at most once per revision per
+    `PUSH_PROPOSE_RECHECK_SECONDS`. The ledger is asked only for children whose push landed.
+    """
+    pending = [c for c in children
+               if c.running and c.base and c.branch and c.worktree is not None]
+    if not pending:
+        return
+    landed = []
+    for child in pending:
+        try:
+            repo = _repo_of(child)
+            if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
+                continue
+            head = _branch_head(repo, child.branch)
+        except Exception as exc:  # noqa: BLE001 — reported, never fatal to the watch loop
+            _note_once(wave, f"{child.branch}: could not resolve its tree ({exc})")
+            continue
+        if not head or wave.proposed_on_push.get(child.branch) == head:
+            continue
+        asked = wave.push_propose_asked.get(child.branch)
+        if (asked and asked[0] == head
+                and time.monotonic() - asked[1] < PUSH_PROPOSE_RECHECK_SECONDS):
+            continue
+        try:
+            remote = wt_mod.remote_name(repo, child.branch)
+        except Exception:  # noqa: BLE001  # nosec B112 — an unread remote is not a push
+            continue
+        wave.push_propose_asked[child.branch] = (head, time.monotonic())
+        if not remote.known or not remote.exists:
+            continue  # committed but not pushed yet; ask again after the interval
+        if not propose_mod.same_commit(remote.sha, head):
+            continue  # the remote carries a different head; not this child's push to propose
+        landed.append((child, repo, head))
+    if not landed:
+        return
+    in_progress = _ids_with_status(client, "in_progress")
+    if in_progress is None:
+        # A client that cannot read items cannot tell a held claim from a handed-over one.
+        # The reap still proposes; nothing here reads an unread board as an empty one.
+        return
+    for child, repo, head in landed:
+        items = [i for i in (child.held_items or []) if i and i in in_progress]
+        if not items:
+            continue
+        if not propose_mod.opens_prs(wave.capabilities):
+            wave.pr_handoff[child.branch] = propose_mod.NO_GH_HANDOFF
+            continue
+        if _undeclared_before_push_propose(wave, child, repo, client):
+            # The child is still building and may still declare. Opening the draft now
+            # would hand CI a branch the reap gate would have withheld (GRPH-949).
+            continue
+        base = proposal_base(child.branch, base_branch)
+        propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
+        got = wave.proposed.get(child.branch)
+        if got is not None and got.url:
+            first = wave.proposed_on_push.get(child.branch) != head
+            wave.proposed_on_push[child.branch] = head
+            if first:
+                _note_push_ci_wait(wave, client, items, child.branch, head)
+
+
+def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
+                                    client: Graphban | None) -> bool:
+    """Whether a running child's pushed branch changed a file nobody declared (GRPH-2758).
+
+    Measured here, against the declaration as it stands now, because `propose_branch`
+    only refuses undeclared files that a prior measurement recorded. Opening the draft
+    without that measurement would start CI on a branch the reap gate exists to withhold.
+    A live worktree is not merged with the trunk here: the child is still writing it.
+    """
+    tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
+    try:
+        measured = tp_mod.measure(tree)
+    except (ValueError, OSError) as exc:
+        _note_once(wave, f"{child.branch}: touchpoints not measured before push-propose ({exc})")
+        return True  # unread is not a clean declaration
+    wave.touched[child.branch] = tp_mod.including_stream(
+        child.adapter, measured, child.stdout_text())
+    wave.undeclared.pop(child.branch, None)
+    _note_touchpoints(wave, child, client)
+    missing = wave.undeclared.get(child.branch) or []
+    if not missing:
+        return False
+    return _undeclared_mode(client) != "warn"
+
+
+def _note_push_ci_wait(wave: Wave, client: Graphban | None, items: list[str],
+                       branch: str, head: str) -> None:
+    """Tell a migration item's builder that CI is running on its pushed head (GRPH-2758).
+
+    The child that pushed is waiting on `suite_green`; without this it cannot tell a run that
+    is coming from one that will never start, and the observed failure was rerunning the full
+    suite locally to satisfy `build.engine_evidence`. The note says the draft is open, CI is
+    running on this head, and the wait is the receipt — not a local rerun.
+
+    Posted through `update_item` where the client holds it (the drain's planner); a pure
+    supervisor client still records the `pr_opened` receipt via `propose_branch`, and the
+    delegation brief already names CI's `suite_green` as the Postgres proof. Only migration
+    items are told to wait: they are the class `build.engine_evidence` gates, and the advice
+    would be wrong for an `agent_full` item whose proof is its own local runs.
+    """
+    if client is None or "update_item" not in getattr(client, "allowed", ()):
+        return
+    for item_id in items:
+        try:
+            row = client.call("get_item_details", id=item_id)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            continue
+        touchpoints = (row or {}).get("touchpoints") or []
+        if not any(_MIGRATION_TOUCHPOINT in (t or "") for t in touchpoints):
+            continue
+        note = (f"gbfleet: draft PR opened for `{branch}` at {head[:12]} while you hold the "
+                "claim; CI is running on this head. Wait for suite_green here rather than "
+                "running the full suite locally — the claim is kept while CI reports.")
+        try:
+            client.call("update_item", id=item_id,
+                        evidence=[{"kind": "note", "detail": note}])
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            wave.failures.append(f"{branch}: CI-wait note not recorded on {item_id} ({exc})")
 
 
 def _batch_mates(child) -> set[str]:
@@ -5744,27 +5921,29 @@ class Merger:
         if not self.enabled or self.disabled_because:
             return
         self._load_verified()
-        kwargs: dict = {"status": "done", "fields": "full", "limit": 10_000}
-        if self.prd_id:
-            kwargs["prd_id"] = self.prd_id
-        try:
-            payload = self.client.call("search_items", **kwargs)
-        except NotPermitted as exc:
-            self._disable(f"cannot read done items: {exc}")
+        rows = self._done_rows_in_scope()
+        if rows is None:
             return
-        except ToolFailed as exc:
-            if not (self.prd_id and _prd_arg_refused(exc)):
-                return
-            try:
-                payload = self.client.call(
-                    "search_items", status="done", fields="full", limit=10_000)
-            except (ToolFailed, ServerUnreachable, NotPermitted):
-                return
-        except ServerUnreachable:
-            return
-        rows = payload.get("results") if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            return
+        listed = {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)}
+        # A scoped listing does not return a watched item whose scope left the
+        # merge set. `_drop_outside_merge_set` needs that row: unread is not a
+        # withdrawal, so without the read a turned-off opt-in would keep landing.
+        if self.scopes is not None:
+            for item_id in list(self.watching):
+                if item_id in listed:
+                    continue
+                # An unread row stays out of `listed`. `_drop_outside_merge_set`
+                # leaves a watching id it was not given, so a failed read is not
+                # a withdrawal. The skip stays outside the handler: `except:
+                # continue` is bandit B112.
+                got = None
+                try:
+                    got = self.client.call("get_item_details", id=item_id) or {}
+                except Exception:  # noqa: BLE001 — unread is not a withdrawal
+                    got = None
+                if isinstance(got, dict) and got.get("id"):
+                    listed[item_id] = got
+                    rows.append(got)
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -5830,8 +6009,79 @@ class Merger:
                 continue
             self._seen.add(item_id)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
-        self._drop_outside_merge_set(
-            {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)})
+        self._drop_outside_merge_set(listed)
+
+    def _done_search_args(self) -> dict | None:
+        """`search_items` kwargs for this merger's done listing, or None for no search.
+
+        GRPH-2754. A `--line` run used to ask for every done item in the project and
+        filter in Python (GRPH-1719). On this board that full read is tens of
+        megabytes and outlasts the client's 30s deadline, so discovery returned as
+        if nothing were done and a signed-off PR opened by an earlier run stayed a
+        draft. The wait pass already asks with `line_id` / `scopes`; this is the
+        same filter, applied before the read.
+        """
+        args: dict = {"status": "done", "fields": "full", "limit": 10_000}
+        if self.prd_id:
+            args["prd_id"] = self.prd_id
+            return args
+        if self.line_id:
+            args["line_id"] = self.line_id
+            return args
+        if self.scopes is not None:
+            prds, lines = self.scopes
+            payload = (
+                [{"kind": "prd", "scope": key} for key in sorted(prds)]
+                + [{"kind": "line", "scope": key} for key in sorted(lines)]
+            )
+            if not payload:
+                return None
+            args["scopes"] = payload
+        return args
+
+    def _done_rows_in_scope(self) -> list[dict] | None:
+        """Done rows this merger may land, or None when the listing was not read.
+
+        None is unread, not empty: a timeout must not look like a board with
+        nothing to merge. An empty merge set is a search that is not made.
+        """
+        kwargs = self._done_search_args()
+        if kwargs is None:
+            return []
+        rows: list[dict] = []
+        offset = 0
+        limit = int(kwargs.get("limit") or 10_000)
+        scoped = bool(kwargs.get("prd_id") or kwargs.get("line_id") or "scopes" in kwargs)
+        unscoped = False
+        while offset <= 10_000:
+            page_args = dict(kwargs)
+            page_args["offset"] = offset
+            page_args["limit"] = limit
+            if unscoped:
+                page_args = {"status": "done", "fields": "full",
+                             "limit": limit, "offset": offset}
+            try:
+                payload = self.client.call("search_items", **page_args)
+            except NotPermitted as exc:
+                self._disable(f"cannot read done items: {exc}")
+                return None
+            except ToolFailed as exc:
+                if unscoped or not (scoped and _scope_arg_refused(exc)):
+                    return None
+                unscoped = True
+                continue
+            except ServerUnreachable as exc:
+                observe.emit("merge_unread",
+                             detail=f"done items unread: {exc}")
+                return None
+            page = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(page, list):
+                return None
+            rows.extend(row for row in page if isinstance(row, dict))
+            if not (isinstance(payload, dict) and payload.get("has_more")):
+                break
+            offset += limit
+        return rows
 
     def _drop_outside_merge_set(self, rows: dict[str, dict]) -> None:
         """Stop landing an item whose scope left this cycle's merge set (GRPH-2729).
@@ -6513,6 +6763,18 @@ def substitution(asked: str | None, answered: str | None,
     return asked, answered
 
 
+def _attempt_window(child: Child) -> tuple[float, float]:
+    """Unix seconds `[start, end]` of this child's life.
+
+    `started_at` is monotonic, taken when the child was spawned (`spawn._started_wall`).
+    The end is this reading; the start is that many wall seconds earlier. Chat files
+    Qwen wrote during the attempt fall inside it. A reversed span matches nothing.
+    """
+    end = time.time()
+    elapsed = max(0.0, time.monotonic() - child.started_at)
+    return end - elapsed, end
+
+
 def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" = None,
                   *, ledger: Graphban | None = None) -> None:
     """PRD-38 D3, the exit report: what only this process saw about a child that has ended.
@@ -6526,10 +6788,14 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
     registered has no seat id and is skipped — there is no attempt to report, and that
     silence is already the load-bearing signal `registration_latency` exists to carry.
 
-    **Turns and tokens are deliberately absent.** They live in each vendor's own result
-    record, in a shape this repository has not measured for any vendor but one, and a parser
-    written from memory would put invented numbers in a table whose whole purpose is to be
-    checkable. The columns exist and stay null, which the page renders as "not reported".
+    **Turns and tokens come from the vendor's own result record**, parsed by
+    `adapters.result_facts`. A vendor with no reader, or a record that could not be read,
+    leaves the columns null, which the page renders as "not reported" — never as zero.
+    For qwen-code, an empty stream is filled from Qwen's usage ledger when exactly one
+    session was written for that worktree during the attempt (GRPH-2715). The attempt
+    then says `token_source` `ledger`. Zero sessions, or more than one, stay null and
+    the reason is appended to `exit_meaning`. A stream that already carries usage wins,
+    and says `stream`.
     """
     for child in children:
         if child.running or child.reported:
@@ -6549,9 +6815,36 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
         # it can be read and the stream stays the fallback when it cannot. Never copy the
         # request into this field: a missing file is an absent served model, not a match.
         served = ""
+        ledger_reason = ""
         if child.adapter == "qwen-code":
             found = served_model_of(stdout)
             served = found or ""
+            # GRPH-2715. A stream that carries usage is the measurement. A stream that
+            # carries none — a child killed before it finished the JSON array — is filled
+            # from the usage ledger only when exactly one chat session was written for
+            # this worktree during the attempt. Any other count stays null.
+            if "tokens_in" in facts or "tokens_out" in facts:
+                # bandit B105: the key `token_source` matches its password-name list.
+                facts = {
+                    **facts,
+                    "token_source": "stream",  # nosec B105 — a measurement label, not a password
+                }
+            else:
+                start, end = _attempt_window(child)
+                usage = ledger_usage(str(child.worktree), start, end)
+                if "tokens_in" in usage and "tokens_out" in usage:
+                    extra = {
+                        "tokens_in": usage["tokens_in"],
+                        "tokens_out": usage["tokens_out"],
+                        "token_source": "ledger",  # nosec B105 — a measurement label, not a password
+                    }
+                    if "model" not in facts and usage.get("model"):
+                        extra["model"] = usage["model"]
+                    if not served and usage.get("model"):
+                        served = str(usage["model"])
+                    facts = {**facts, **extra}
+                else:
+                    ledger_reason = str(usage.get("reason") or "ledger: no session")
         if served:
             facts = {**facts, "served_model": served}
         if wave is not None and (facts or served):
@@ -6594,16 +6887,23 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             # posting, so a child whose registration never landed spent tokens that nothing
             # counted.
             continue
+        meaning = _exit_meaning(
+            child, code,
+            unreadable=(wave.review_unreadable.get(child.branch)
+                        if wave is not None else None))
+        if ledger_reason:
+            # Keep the reason: `_exit_meaning` already fills the column, and appending
+            # after a 256-character note would truncate the only fact this gap has.
+            note = f"; {ledger_reason}" if meaning else ledger_reason
+            room = 256 - len(note)
+            meaning = f"{meaning[:room]}{note}" if room > 0 else ledger_reason[:256]
         client.post_attempt(
             enrolment_id=child.seat_id,
             adapter=child.adapter,
             binary_version=child.binary_version or None,
             wall_seconds=int(time.monotonic() - child.started_at),
             turn_budget=child.turn_budget,
-            exit_meaning=_exit_meaning(
-                child, code,
-                unreadable=(wave.review_unreadable.get(child.branch)
-                            if wave is not None else None)),
+            exit_meaning=meaning,
             diff_shape=child.diff_shape,
             **facts,
             **_session_post(child),
