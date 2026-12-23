@@ -267,15 +267,6 @@ def test_p138_dry_run_and_create_propose_the_same_items(client, auth, monkeypatc
     made_shapes = [_shape(p) for p in made["proposals"]]
     assert dry_shapes == made_shapes, (dry_shapes, made_shapes)
     made_roster = next(p for p in made["proposals"] if p["section"] == "One harness roster")
-    print("LIVE roster dry subs", [s["heading"] for s in roster.get("sub_items") or []])
-    print("LIVE roster create subs", [s["heading"] for s in made_roster.get("sub_items") or []])
-    print("LIVE roster oversized", roster.get("oversized"), made_roster.get("oversized"), roster.get("size"))
-    testp = next(p for p in dry["proposals"] if p["section"] == "Test")
-    part5 = next(s for s in testp["sub_items"] if s["heading"].startswith("part 5:"))
-    print("LIVE test subs", [s["heading"] for s in testp["sub_items"]])
-    print("LIVE part5", part5["touchpoints"], "inherited", part5.get("touchpoints_inherited"))
-    signed = next(p for p in dry["proposals"] if p["section"] == "Signed-in state for every harness")
-    print("LIVE signed deps", [d["section"] for d in signed["depends_on"]])
     assert made_roster.get("sub_items") in ([], None), made_roster.get("sub_items")
     made_paths = [t for p in made["proposals"] for t in _all_touchpoints(p)]
     assert not any(path in made_paths for path in _SEARCH_NOISE), made_paths
@@ -292,6 +283,37 @@ def test_p138_dry_run_and_create_propose_the_same_items(client, auth, monkeypatc
     finally:
         db.close()
     assert sorted(filed) == sorted(s["title"] for s in (test.get("sub_items") or []))
+
+
+_CALLER_PATH = "backend/app/services/roster_override.py"
+
+
+def test_p138_caller_touchpoints_are_not_replaced_by_the_dry_run(client, auth, monkeypatch):
+    """A create that names paths files those paths, not the dry run's list.
+
+    The dry run's resolution is what a create with no touchpoint argument
+    reuses. A caller list is a correction. Replaying the dry run over it would
+    drop the path this call named.
+
+    Sabotage: reuse the resolution even when ``touchpoints`` is set. The roster
+    item does not carry ``roster_override.py`` and this test fails.
+    """
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "Harnesses", "body": _P138},
+                      headers=auth).json()
+    _describe(prd["id"], _NODES)
+    approve_id(prd["id"])
+    client.post(f"/api/prds/{prd['id']}/decompose", headers=auth)
+    from app.db import SessionLocal
+    db = SessionLocal()
+    try:
+        made = prd_svc.decompose(
+            db, prd_svc.get_prd(db, prd["id"]), create=True,
+            touchpoints={_ROSTER: [_CALLER_PATH]})
+    finally:
+        db.close()
+    roster = next(p for p in made["proposals"] if p["section"] == _ROSTER)
+    assert _CALLER_PATH in _paths(roster), roster.get("touchpoints")
 
 
 def test_p138_test_part_5_gets_web_and_backend_paths(client, auth, monkeypatch):

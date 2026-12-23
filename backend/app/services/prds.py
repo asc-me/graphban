@@ -9452,7 +9452,17 @@ _USE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "tp_use", default=None)
 # Same process, after the decompose job row has expired. Keyed by the PRD id and
 # the body hash, so an edit of the body does not replay the old resolution.
+# Capped: a worker dry-runs for as long as it stays up, and an unbounded map
+# would keep every one of those resolutions.
+_RESOLUTION_MAX = 64
 _RESOLUTION_BY_PRD: dict[tuple[str, str], dict] = {}
+
+
+def _remember_resolution(prd_id: str, body_hash: str, stored: dict) -> None:
+    key = (prd_id, body_hash)
+    if key not in _RESOLUTION_BY_PRD and len(_RESOLUTION_BY_PRD) >= _RESOLUTION_MAX:
+        _RESOLUTION_BY_PRD.pop(next(iter(_RESOLUTION_BY_PRD)))
+    _RESOLUTION_BY_PRD[key] = stored
 
 
 def _tp_resolution_key(section: str, body: str) -> str:
@@ -9470,14 +9480,14 @@ def _body_hash(prd: Prd) -> str:
 def _prior_resolution(db: Session, prd: Prd) -> dict | None:
     """The dry run's touchpoint resolution for this body, or None.
 
-    None means there is no dry run of this text to reuse, so create resolves
-    touchpoints itself. That is a different answer from an empty resolution,
-    which is a dry run that placed nothing.
+    The latest finished dry-run job wins over this process's copy: another
+    worker may have dry-run the same text since. The copy is what remains
+    after that job row expires, and what a direct ``decompose`` call recorded
+    when no job was written. None means there is no dry run of this text to
+    reuse, so create resolves touchpoints itself. That is a different answer
+    from an empty resolution, which is a dry run that placed nothing.
     """
     body_hash = _body_hash(prd)
-    cached = _RESOLUTION_BY_PRD.get((prd.id, body_hash))
-    if cached:
-        return cached
     from app.models import DecomposeJob
 
     rows = db.scalars(
@@ -9497,9 +9507,9 @@ def _prior_resolution(db: Session, prd: Prd) -> dict | None:
             "measured": stored.get("measured") or {},
             "pieces": stored.get("pieces") or {},
         }
-        _RESOLUTION_BY_PRD[(prd.id, body_hash)] = found
+        _remember_resolution(prd.id, body_hash, found)
         return found
-    return None
+    return _RESOLUTION_BY_PRD.get((prd.id, body_hash))
 
 
 def _publish_resolution(prd: Prd, by_section: dict, measured: dict, pieces: dict) -> dict:
@@ -9509,7 +9519,7 @@ def _publish_resolution(prd: Prd, by_section: dict, measured: dict, pieces: dict
         "measured": _jsonish(measured),
         "pieces": _jsonish(pieces),
     }
-    _RESOLUTION_BY_PRD[(prd.id, stored["body_hash"])] = stored
+    _remember_resolution(prd.id, stored["body_hash"], stored)
     return stored
 
 
@@ -12176,7 +12186,10 @@ def _timed_decompose(fn):
         pieces_token = _PIECES.set(None if create else pieces)
         replay_token = None
         use_token = None
-        if create:
+        # A caller list is a correction of the dry run, not a resend of it.
+        # Replaying over that list would file the paths the dry run showed
+        # and drop the ones this call named.
+        if create and not kwargs.get("touchpoints"):
             prior = _prior_resolution(db, prd)
             if prior:
                 use_token = _USE.set(prior)

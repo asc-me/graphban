@@ -412,7 +412,7 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
             _consume(job.id)
             if local.error is not None:
                 raise local.error
-            return dict(local.result or {}) | {"job": job.id}
+            return _public_result(local.result) | {"job": job.id}
         if job.state == "lost":
             continue  # its process died while this call waited: claim the call again
         if job.state == "running":
