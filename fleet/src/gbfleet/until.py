@@ -43,8 +43,8 @@ from . import observe
 from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import (
-    ALLOWED_TOOLS, Graphban, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
-    ServerUnreachable, ToolFailed,
+    ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
+    ServerUnreachable, ToolFailed, current_key,
 )
 from .lock import hold
 from .state import repo_key, repo_root, state_root
@@ -408,6 +408,11 @@ def cross_project_covers(wave, unfinished: dict) -> bool:
     return all(item in waiting for item in unfinished)
 
 
+#: GRPH-2721. The run's key idled out and this machine has no session that can renew it
+#: (sysexits EX_NOPERM). The fix is `gban login` on this machine, which the line names.
+EXIT_KEY_DEAD = 77
+
+
 def run(
     repo: Path,
     launch_factory: LaunchFactory,
@@ -497,6 +502,12 @@ def run(
         raise ConfigError("until needs a planner client, not the supervisor allowlist")
 
     repo, workspace = _rooted(repo, workspace)
+    # GRPH-2721 (P137 Idle expiry and renewal). A key that idled out between runs is renewed
+    # from this machine's gban session on the first call the box refuses, and written where
+    # it was; children are handed `current_key(api_key)`, never the dead one. A key that
+    # cannot be renewed ends the run on one line (`key_dead`) instead of retrying it.
+    planner.renew_on_idle = True
+    supervisor.renew_on_idle = True
     # GRPH-2690. Never a previous run's repository: set again below once the record is read.
     set_wave_repo("")
     pool = list(seats or [])
@@ -831,7 +842,7 @@ def run(
               cycles += 1
               got = _loop(
                 wave, children, occupied, persist,
-                repo, workspace, wave_name, api_key, server,
+                repo, workspace, wave_name, current_key(api_key), server,
                 launch_factory, planner, supervisor, identity, pool,
                 limits, poll, sleep, debug,
                 empty_ticks=empty_ticks,
@@ -955,6 +966,12 @@ def run(
             detail = _spend_cap_final(view, planner, detail)
         return _stamp(Report(ok=False, reason=exc.reason, exit=1, detail=detail, wave=wave,
                       minted=minted, spawned=len(wave.spawned)))
+    except KeyDead as exc:
+        # GRPH-2721. The key idled out and this machine cannot renew it: one line naming why
+        # and `gban login`, and an exit no restart will cure until a person signs in.
+        wave.reason = "key_dead"
+        return _stamp(Report(ok=False, reason="key_dead", exit=EXIT_KEY_DEAD, detail=str(exc),
+                      wave=wave, minted=minted, spawned=len(wave.spawned)))
     except ToolFailed as exc:
         # GRPH-1669. One FAILED line naming the tool and the server's message, not a
         # traceback. Recorded here too for an error raised before the loop had children.
@@ -2036,6 +2053,8 @@ def _loop(
                         retry.discard(seed)
                         _note_left(seed, exc)
                     return "failed"
+                except KeyDead:
+                    raise  # GRPH-2721: a dead key ends the run, not one item's spawn
                 except Exception as exc:
                     # GRPH-1753. One item's spawn failure is not the wave's death.
                     # Withdraw the delegation this pass opened and cool the item so
@@ -2641,7 +2660,8 @@ def _loop(
             elif code:
                 empty = 0
                 seat = Seat(shared=dict(shared or {}),
-                            code=code, server_url=server, api_key=api_key, role="worker",
+                            code=code, server_url=server, api_key=current_key(api_key),
+                            role="worker",
                             item=seed, bound_only=bool(flags.get("bound_only")),
                             batch=tuple(tuple(pair) for pair in flags.get("batch") or ()))
                 minted += 1
@@ -2721,7 +2741,7 @@ def _loop(
             else:
                 empty = 0
                 seat, minted_one = _take_seat(
-                    pool, planner, agent_id, wave_name, server, api_key,
+                    pool, planner, agent_id, wave_name, server, current_key(api_key),
                     mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
                     role="worker", prd=seat_prd, line=seat_line,
                 )
@@ -2892,7 +2912,7 @@ def _loop(
                 # the record. The next scope's rows get the next reviewer.
                 review_prd, review_line = drain.bind(unheld_review[0])
             seat, minted_one = _take_seat(
-                pool, planner, agent_id, wave_name, server, api_key,
+                pool, planner, agent_id, wave_name, server, current_key(api_key),
                 mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
                 role="worker", prd=None if staff_all else review_prd, review_only=True,
                 line=review_line,
@@ -3004,7 +3024,8 @@ def _loop(
                                          refused=wave.delegate_refused)
         if (_line_idle_for_bench(line=line, prd=prd, need=bench_need, live=live, rows=rows)
                 and _bench_request_tick(planner, agent_id=agent_id, line_id=line or "",
-                                        matrix=matrix, server=server, api_key=api_key,
+                                        matrix=matrix, server=server,
+                                        api_key=current_key(api_key),
                                         repo=repo)):
             empty = 0
             # Sleep even after a bench tick: a request the box hands back to this same agent
