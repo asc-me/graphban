@@ -1358,6 +1358,11 @@ export const api = {
     }),
   updatePrd: (id: string, body: { title?: string; status?: PrdStatus; body?: string }) =>
     request<Prd>(`/prds/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  requestRebaseline: (id: string, body: { reason_type: string; reason: string }) =>
+    request<Prd>(`/prds/${encodeURIComponent(id)}/rebaseline`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   prdVersions: (id: string) => request<PrdVersion[]>(`/prds/${id}/versions`),
   // The Specs library (GRPH-1318). One list. The text filter is not this call.
   specLibrary: (projectId: string) =>

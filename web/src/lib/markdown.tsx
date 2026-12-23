@@ -31,6 +31,7 @@ import {
 import { useLocation } from "react-router-dom";
 
 import type { DiagramCitationBatch } from "@/lib/api";
+import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { useDiagramCitations, useProjects } from "@/lib/queries";
 import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
@@ -1410,6 +1411,7 @@ function MarkdownBody({
   citationVerdicts,
   byToken,
   onChange,
+  diagramLocked,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
@@ -1417,6 +1419,8 @@ function MarkdownBody({
   /** Per-token check from the one document request. Absent means the caller supplied verdicts. */
   byToken?: ReadonlyMap<string, CitationView>;
   onChange?: (next: string) => void;
+  /** An approved PRD: the visual editor names the rebaseline action and does not write. */
+  diagramLocked?: { prdId: string };
 }) {
   const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
@@ -1435,56 +1439,43 @@ function MarkdownBody({
       while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
       i++; // closing fence
       const body = buf.join("\n");
+      // A locked diagram still offers the editor so the refusal is visible on the
+      // control the person used. The write is dropped; the body stays the baseline.
       const writeBody = onChange
-        ? (next: string) => onChange(replaceDiagramFence(source, thisFence, next))
+        ? (next: string) => {
+            if (diagramLocked) return;
+            onChange(replaceDiagramFence(source, thisFence, next));
+          }
         : undefined;
+      const refusal = diagramLocked && writeBody
+        ? <DiagramBaselineRefusal prdId={diagramLocked.prdId} />
+        : null;
       const fenceCitations = byToken ? viewsFor(fenceCitationTokens(lang, body), byToken) : undefined;
-      if (lang === "mermaid") {
+      const place = (node: React.ReactNode) => {
         blocks.push(
-          writeBody ? (
-            <MermaidBlock
-              key={key++}
-              body={body}
-              onBody={writeBody}
-              citationVerdicts={citationVerdicts}
-              citations={fenceCitations}
-            />
-          ) : (
-            <MermaidDiagram
-              key={key++}
-              source={body}
-              citationVerdicts={citationVerdicts}
-              citations={fenceCitations}
-            />
-          ),
+          refusal
+            ? <div key={key++}>{refusal}{node}</div>
+            : <React.Fragment key={key++}>{node}</React.Fragment>,
         );
+      };
+      if (lang === "mermaid") {
+        place(writeBody ? (
+          <MermaidBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+        ) : (
+          <MermaidDiagram source={body} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+        ));
         continue;
       }
       if (lang === "sketch") {
         if (writeBody) {
-          blocks.push(
-            <SketchBlock
-              key={key++}
-              body={body}
-              onBody={writeBody}
-              citationVerdicts={citationVerdicts}
-              citations={fenceCitations}
-            />,
-          );
+          place(<SketchBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} citations={fenceCitations} />);
         } else {
           const parsed = parseSketch(body);
-          blocks.push(
-            parsed.ok ? (
-              <SketchDrawing
-                key={key++}
-                scene={parsed.scene}
-                citationVerdicts={citationVerdicts}
-                citations={fenceCitations}
-              />
-            ) : (
-              <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
-            ),
-          );
+          place(parsed.ok ? (
+            <SketchDrawing scene={parsed.scene} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+          ) : (
+            <SketchUnrendered source={body} reason={parsed.reason} />
+          ));
         }
         continue;
       }
@@ -1624,10 +1615,12 @@ function MarkdownResolving({
   source,
   tokens,
   onChange,
+  diagramLocked,
 }: {
   source: string;
   tokens: readonly string[];
   onChange?: (next: string) => void;
+  diagramLocked?: { prdId: string };
 }) {
   const { projectId, pending } = useCitationProjectId();
   const query = useDiagramCitations(projectId, tokens);
@@ -1641,6 +1634,7 @@ function MarkdownResolving({
       citationVerdicts={verdictsFromViews(byToken)}
       byToken={byToken}
       onChange={onChange}
+      diagramLocked={diagramLocked}
     />
   );
 }
@@ -1649,17 +1643,34 @@ export function Markdown({
   source,
   citationVerdicts,
   onChange,
+  diagramLocked,
 }: {
   source: string;
   /** Keyed by the token as written. When set, the caller already checked; no request is made. */
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   onChange?: (next: string) => void;
+  /** An approved PRD: the visual editor names the rebaseline action and does not write. */
+  diagramLocked?: { prdId: string };
 }) {
   const tokens = React.useMemo(() => diagramCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
   // without a request and without looking up the project.
   if (citationVerdicts || tokens.length === 0) {
-    return <MarkdownBody source={source} citationVerdicts={citationVerdicts} onChange={onChange} />;
+    return (
+      <MarkdownBody
+        source={source}
+        citationVerdicts={citationVerdicts}
+        onChange={onChange}
+        diagramLocked={diagramLocked}
+      />
+    );
   }
-  return <MarkdownResolving source={source} tokens={tokens} onChange={onChange} />;
+  return (
+    <MarkdownResolving
+      source={source}
+      tokens={tokens}
+      onChange={onChange}
+      diagramLocked={diagramLocked}
+    />
+  );
 }
