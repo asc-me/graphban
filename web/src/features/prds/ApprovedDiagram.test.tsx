@@ -136,7 +136,8 @@ describe("approved diagrams", () => {
 
     fireEvent.click(screen.getByTestId("diagram-add-node"));
     expect(source()).toHaveValue(FLOW);
-    const visualLink = screen.getAllByTestId("diagram-rebaseline")[0];
+    const visual = screen.getByTestId("diagram-block").parentElement as HTMLElement;
+    const visualLink = within(visual).getByTestId("diagram-rebaseline");
     expect(visualLink.textContent).toBe("rebaseline");
     expect(visualLink.getAttribute("href")).toBe("/prds/GRPH-P2#request-rebaseline");
 
