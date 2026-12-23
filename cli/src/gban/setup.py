@@ -1219,6 +1219,105 @@ def stale_drain_lines(stored: str, project: str) -> list[dict]:
     return out
 
 
+#: A failed adoption is retried on a later run, but not on every keystroke: once an hour per
+#: key, the cadence the playbook poll already rides (GRPH-2722).
+ADOPTION_RETRY_S = 3600
+
+
+def _other_copies(project: str, key: str) -> list[str]:
+    """Where else on this machine `key` is written: harness configs in the repositories setup
+    recorded for `project`, and installed drains' env files. Swapping only `supervisor.json`
+    would revoke the key those still hold, so adoption leaves such a key to `gban setup`."""
+    found: list[str] = []
+    row = config.supervisor_projects().get(project) or {}
+    for repo in row.get("repos") or []:
+        path = Path(str(repo))
+        if path.is_dir():
+            try:
+                if key in doctor_mod._harness_supervisor_keys(path):
+                    found.append(f"a harness config for {path}")
+            except Exception:  # noqa: BLE001 — an unreadable config is a copy we cannot rule out
+                found.append(f"a harness config for {path} (unreadable)")
+    config_dir = Path.home() / ".config" / "gbfleet"
+    for name in _installed_drains():
+        if _env_file_key(config_dir / f"{name}.env") == key:
+            found.append(f"drain {name}")
+    return found
+
+
+def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
+    """Swap each key `supervisor.json` holds that was minted before owners for one owned by
+    this machine's session (GRPH-2722 owner decision 2026-12-21). Returns lines to print.
+
+    Order: mint the successor, make its first call (which revokes the old key on the box),
+    and only then write it into `supervisor.json`. A failure keeps the old key, is recorded
+    on the box ("adoption failing" on the keys page), and is tried again on a later run —
+    never a retry loop, never a refusal of the command the person typed. No session here
+    means nothing is tried: the next run after `gban login` does it."""
+    from gban.client import NoSession, authenticated
+
+    now = time.time() if now is None else now
+    pending = {p: k for p, k in config.stored_supervisor_keys().items()
+               if not config.key_settled(k)
+               and now - config.adoption_tried_at(k) >= ADOPTION_RETRY_S}
+    if not pending or not config.session().get("refresh_token"):
+        return []
+    try:
+        session = authenticated(url)
+    except (NoSession, Unreachable, Refused):
+        return []
+    out: list[str] = []
+    for project, key in pending.items():
+        try:
+            reply = session.call("POST", "/api/api-keys/adopt", {"key": key}, timeout=15)
+        except Unreachable:
+            return out
+        except Refused as exc:
+            if exc.status in (404, 410):
+                config.settle_key(key)  # dead on the box: nothing to adopt
+            else:
+                config.note_adoption_tried(key, now)
+                out.append(f"key adoption failed for {project}: {exc.detail}")
+            continue
+        if reply.get("state") != "minted" or not reply.get("plaintext"):
+            config.settle_key(key)
+            continue
+        new = str(reply["plaintext"])
+        copies = _other_copies(project, key)
+        error = ""
+        if copies:
+            error = (f"this key is also written into {', '.join(copies)}; run `gban setup` "
+                     "there to replace it, then reload the drains")
+        else:
+            try:
+                Client(url, api_key=new).call("POST", "/api/api-keys/adopt/confirm", timeout=15)
+            except (Refused, Unreachable) as exc:
+                error = f"the new key's first call failed: {exc}"
+        if error:
+            config.note_adoption_tried(key, now)
+            try:
+                session.call("POST", "/api/api-keys/adopt/failed",
+                             {"key": key, "error": error}, timeout=15)
+            except (Refused, Unreachable):
+                pass  # the command carries on regardless; a later run tries again
+            out.append(f"key adoption failed for {project}: {error}")
+            continue
+        try:
+            swapped = config.replace_supervisor_key(project, key, new)
+        except OSError as exc:
+            swapped = False
+            out.append(f"key adoption for {project}: the old key is revoked but the new one "
+                       f"could not be written ({exc}); run `gban setup`")
+            continue
+        if swapped:
+            out.append(f"adopted the {project} key (minted before owners) for this machine's "
+                       "session; supervisor.json now holds the new key")
+        else:
+            out.append(f"key adoption for {project}: supervisor.json changed meanwhile and was "
+                       "left as it is; run `gban setup` if its key no longer works")
+    return out
+
+
 FLEET_GRANT = "Bash(gban fleet:*)"
 SETTINGS_REL = ".claude/settings.local.json"
 
