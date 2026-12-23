@@ -159,6 +159,11 @@ jobs:
   # history was readable either), and a number that is not measured says so instead of
   # implying one. Where the measured work is smaller than the checkout + setup + install a
   # job pays before it starts, the bound is a stated 10-minute floor rather than 2x nothing.
+  #
+  # backend-sqlite and backend-postgres (GRPH-1928 / GRPH-2757): the 15-minute bound is on
+  # the pytest step, and the 30-minute job ceiling covers checkout and setup, so a slow
+  # runner setup cannot cancel the tests. The stackdump watchdog (GRPH-2384) still fires
+  # before that step's 15-minute bound.
   backend-sqlite:
     name: Backend tests (SQLite) (${{ matrix.shard }}/3)
     needs: changes
@@ -171,13 +176,15 @@ jobs:
     # 15.1-15.3 min with pytest at 99% — red with no FAILED line (runs 45907109154 and
     # 45910684910 on gb/line-535 were the same). The quiet-seat figure the old bound was set
     # from (190.36s for `pytest -q -n auto`, 4 workers, 2026-11-25 on darwin) is ~4x under
-    # what these runners take, so that measurement is not what sizes this one. A third of the
-    # files by measured weight (tests/sharding.py) puts each leg's pytest near 4 min of the
-    # lone 13.2, plus the ~1 min checkout+install every leg pays: ~5 min, a third of the
-    # 15-minute bound, leaving the overlap that took the whole job past 15 a ~3x margin
-    # before a leg nears it. Those per-leg figures are derived from the 13.2-min run, not
-    # yet measured per leg; the first runs of this shape are the measurement to check.
-    timeout-minutes: 15
+    # what these runners take, so that measurement is not what sizes the pytest bound. A
+    # third of the files by measured weight (tests/sharding.py) puts each leg's pytest near
+    # 4 min of the lone 13.2. GRPH-1928 / GRPH-2757: that 15-minute bound is on the pytest
+    # step, so a hung pytest still cannot hold a runner. The job ceiling is 30 minutes and
+    # covers checkout and setup — actions/checkout has taken 9-15 minutes here and setup-uv
+    # has hit its download timeout, and a 15-minute job cancelled the shard before pytest
+    # started (GRPH-2734). The stackdump watchdog (GRPH-2384) still fires at 9 and 11.5 min,
+    # before the step's 15-minute bound.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -217,9 +224,12 @@ jobs:
       # GB_SCHEMA_PROBE_DIR is a known path so the every-tool ratchet's observations (and the
       # manifest this shard ran against) can leave the job: see backend-sqlite-ratchet.
       # GRPH-2384: the watchdog makes every pytest process print its running test and every
-      # thread's stack at 9 and 11.5 min of this step, before the job's 15-minute bound
-      # cancels it with no FAILED line (see scripts/stackdump_watchdog.sh, tests/stackdump.py).
+      # thread's stack at 9 and 11.5 min of this step, before this step's 15-minute bound
+      # (GRPH-1928, on the step since GRPH-2757) cancels it with no FAILED line. The job's
+      # 30-minute ceiling covers checkout and setup (see scripts/stackdump_watchdog.sh,
+      # tests/stackdump.py).
       - name: pytest (this shard)
+        timeout-minutes: 15
         env:
           GB_SCHEMA_PROBE_DIR: ${{ runner.temp }}/schema-probe
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
@@ -269,10 +279,13 @@ jobs:
     # in-progress. Measured 215.00s (3.6 min) for `GRAPHBAN_TEST_SHARD=1/3 pytest -q -n auto`
     # against pgvector/pgvector:pg16 — 2593 passed, slowest single test 6.22s against the
     # 300s per-test ceiling — plus ~4s for the container to accept connections. 2x is ~7.3
-    # min; the bound is 15 because the job also pays checkout, venv, install and the service
-    # container's health checks, none of which are in that measurement, on hosts that run up
-    # to six jobs at once. Per matrix leg, so one wedged shard cannot spend another's budget.
-    timeout-minutes: 15
+    # min. GRPH-1928 / GRPH-2757: the 15-minute bound is on the pytest step, so a hung
+    # pytest still cannot hold a runner. The job ceiling is 30 minutes and covers checkout,
+    # venv, install and the service container's health checks, on hosts that run up to six
+    # jobs at once — a 15-minute job let a slow checkout cancel the tests (GRPH-2734). Per
+    # matrix leg, so one wedged shard cannot spend another's budget. The stackdump watchdog
+    # (GRPH-2384) still fires at 9 and 11.5 min, before the step's 15-minute bound.
+    timeout-minutes: 30
     # Three runners, one third of the test FILES each (tests/sharding.py packs them by measured
     # time). The three shards run in parallel on separate self-hosted runners. A
     # shard is not a full run, so the every-tool ratchet (GRPH-495) is left to
@@ -332,7 +345,9 @@ jobs:
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       # -n auto: one worker per core, each with its own database (see tests/conftest.py).
       # The suite is serial otherwise and the runner has cores going spare.
-      # The same stack-dump watchdog as backend-sqlite (GRPH-2384).
+      # The same stack-dump watchdog as backend-sqlite (GRPH-2384). It fires at 9 and 11.5
+      # min, before this step's 15-minute bound (GRPH-1928, on the step since GRPH-2757).
+      # The job's 30-minute ceiling covers checkout and setup.
       # --dist worksteal (GRPH-2033). xdist's default `load` hands each worker its tests in
       # chunks and never moves them again, so every test queued behind a slow or wedged one
       # waits for it while the other workers sit idle. That is the shape run 48500483335 died
@@ -346,8 +361,9 @@ jobs:
       # at 246s and 187s with the containers swapped. Total wall was the same within 6%, so
       # this does not make a loaded host faster, and it does not name what held the worker on
       # that run — the watchdog's dump does that. It makes one held worker cost the job that
-      # one test and not the queue behind it. Same four workers, same bounds, no retry.
+      # one test and not the queue behind it. Same four workers, no retry.
       - name: pytest (this shard)
+        timeout-minutes: 15
         run: scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto --dist worksteal
         env:
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
