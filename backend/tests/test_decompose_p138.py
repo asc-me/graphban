@@ -134,6 +134,37 @@ def test_a_cycle_cut_names_the_reverse_link_that_stayed():
     assert [(e["section"], e["depends_on"]) for e in kept] == [("Beta", "Alpha")]
 
 
+_MACHINES_PANEL = "web/src/features/settings/MachinesPanel.tsx"
+
+
+def test_p138_web_page_is_the_settings_panel_the_body_names(client, auth, monkeypatch):
+    """"The web page" is MachinesPanel, the screen the body names (GRPH-2755).
+
+    The heading's words would fabricate ``web/src/features/web/WebView.tsx``.
+    The body says the page is a Harnesses section in Settings → Machines, and
+    that panel already exists.
+
+    Sabotage: drop the ``_settings_screen`` call in ``_view_homes`` so the
+    heading names the view again. This proposes ``WebView.tsx`` and fails.
+    """
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "Harnesses", "body": _P138},
+                      headers=auth).json()
+    _describe(prd["id"], [
+        *_NODES,
+        {"path": _MACHINES_PANEL, "kind": "file", "name": "Machines",
+         "summary": "Settings → Machines: one card per machine."},
+    ])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    page = _paths(by[_PAGE])
+    assert any(t.split("::", 1)[0].startswith("web/src/features/settings/")
+               for t in page), page
+    assert _MACHINES_PANEL in page, by[_PAGE]["touchpoint_evidence"]
+    assert not any(t.split("::", 1)[0].startswith("web/src/features/web/")
+                   for t in page), page
+
+
 def test_a_cycle_cut_with_no_reverse_says_none_was_kept():
     """A cut that has no opposite edge says none was kept in its place."""
     kept, cycles = prd_svc.break_link_cycles(
