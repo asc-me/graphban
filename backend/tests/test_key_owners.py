@@ -11,9 +11,16 @@ Acceptance:
 - `gban setup` twice on one machine for one project leaves one live key.
 - Every revoked key names the act; a successor link stays after the successor is revoked.
 """
+from datetime import timedelta
+
+from sqlalchemy import event
+
+from app.config import settings
 from app.db import SessionLocal
 from app.models import ApiKey, OrgMembership, Organization, Project, User
+from app.models import Session as SessionRow, utcnow
 from app.security.apikey import generate_api_key, mark_revoked, verify_api_key
+from app.security.deps import get_agent_key
 from app.security.jwt import decode_token
 from app.services import orgs as orgs_svc
 
@@ -351,3 +358,96 @@ def test_fixed_expiry_records_expiry_not_idle(client):
     row = _listed(client, tok, key["id"])
     assert row["revoked"] is True
     assert row["revoked_act"] == "expiry"
+
+
+# ---- one joined read per verification (GRPH-2781) -------------------------------------------
+
+def _auth_selects(db, raw):
+    """The SELECTs one authenticated request's auth dependency issues for a key.
+
+    `get_agent_key` is what every agent request resolves through and it calls
+    `verify_api_key` and nothing else, so this is the lookup's own statement count —
+    the boundary, not just the function. SELECTs only: the `last_used` stamp is a
+    deliberately separate, throttled WRITE, not one of the reads being counted.
+    A fresh session matters: `db.get` serves from the identity map, which would hide
+    the very round-trips being counted.
+    """
+    engine = db.get_bind()
+    seen = []
+
+    def hit(conn, cursor, statement, *a, **k):
+        if statement.lstrip().upper().startswith("SELECT"):
+            seen.append(" ".join(statement.split())[:120])
+
+    event.listen(engine, "before_cursor_execute", hit)
+    try:
+        key = get_agent_key(x_api_key=raw, db=db)
+    finally:
+        event.remove(engine, "before_cursor_execute", hit)
+    return key, seen
+
+
+def test_a_session_owned_key_authenticates_in_one_query(client):
+    """Sabotage: put back the separate session read in the lookup — this fails."""
+    tok = _login(client)
+    key = _mint(client, tok, origin="gban_setup", project_id="core")
+    with SessionLocal() as db:
+        row, selects = _auth_selects(db, key["plaintext"])
+    assert row is not None and row.id == key["id"]
+    assert len(selects) == 1, selects
+
+
+def test_a_person_owned_key_authenticates_in_one_query(client):
+    """Both person paths: a project membership and a global key with no project."""
+    tok = _login(client)
+    scoped = _mint(client, tok, origin="web", project_id="core")
+    global_key = _mint(client, tok, origin="web")
+    for minted in (scoped, global_key):
+        with SessionLocal() as db:
+            row, selects = _auth_selects(db, minted["plaintext"])
+        assert row is not None and row.id == minted["id"]
+        assert len(selects) == 1, selects
+
+
+def test_an_org_owned_key_authenticates_in_one_query(client):
+    """The org owner and a person seated through the org's project, each in one read."""
+    _seed_org_with_kate(client)
+    tok = _login(client)
+    org_key = _mint(client, tok, origin="web", project_id="core", owner="org")
+    person_key = _mint(client, tok, origin="web", project_id="core")
+    for minted in (org_key, person_key):
+        with SessionLocal() as db:
+            row, selects = _auth_selects(db, minted["plaintext"])
+        assert row is not None and row.id == minted["id"]
+        assert len(selects) == 1, selects
+
+
+def test_an_idle_session_refuses_its_key_but_live_key_activity_keeps_it_alive(client):
+    """The joined read must carry the session's idle facts: its own last activity and
+    the freshest `last_used` of its LIVE keys. Sabotage: drop the key-activity subquery
+    (or count revoked keys in it) — this fails."""
+    tok = _login(client)
+    sid = _sid(tok)
+    key = _mint(client, tok, origin="fleet", project_id="core")
+    old = utcnow() - timedelta(days=settings.refresh_token_days + 1)
+    with SessionLocal() as db:
+        db.get(SessionRow, sid).last_active_at = old
+        db.get(ApiKey, key["id"]).last_used = utcnow()
+        db.commit()
+    # The session's own activity is past the window; the key's recent use keeps it alive.
+    with SessionLocal() as db:
+        assert verify_api_key(db, key["plaintext"]) is not None
+    # Age the key too. A revoked sister key's recent use must NOT rescue the session.
+    with SessionLocal() as db:
+        db.get(ApiKey, key["id"]).last_used = old
+        dead, _raw = generate_api_key(
+            db, _user_id(), "dead sister", project_id="core",
+            owner_kind="session", owner_id=sid, session_id=sid)
+        dead.revoked = True
+        dead.last_used = utcnow()
+        db.commit()
+    with SessionLocal() as db:
+        assert verify_api_key(db, key["plaintext"]) is None
+        row = db.get(ApiKey, key["id"])
+        assert row.revoked is True
+        assert row.revoked_act == "idle"
