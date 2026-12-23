@@ -1,0 +1,391 @@
+"""Decompose corpus (GRPH-2768).
+
+Every file under ``fixtures/prds`` is one frozen approved baseline, written by
+``gban prd export --corpus``. The first line records the baseline version. A
+later revision of the PRD does not change the file. A file without that header
+is a paste, and this test refuses it.
+
+The dry-run uses the repository's own code graph: one file node per path
+``git ls-files`` reports, with no embedding. Summaries are not in the repo, so
+none are invented. ``check_corpus_file`` (GRPH-2769) is the checker. A failure
+names the PRD, the section and the rule.
+
+The whole dry-run has a 120-second budget. Over that, the failure names the
+slowest PRD.
+
+Sabotage: in ``decompose``, pass section bodies to ``propose_section_links``
+without their acceptance clauses (the GRPH-2731 caller, ``link_texts``).
+GRPH-P138 "Test" loses the link to "One harness roster" and rule 4 names that
+section. These six baselines contain no gerund-subject edge, so dropping only
+``_reference``'s subject branch leaves the dry-run green. The next decompose
+bug adds a corpus file. It does not add another one-PRD test.
+"""
+from __future__ import annotations
+
+import ast
+import fnmatch
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.decompose_rules import Finding, check_corpus_file
+
+REPO = Path(__file__).resolve().parents[2]
+CORPUS = Path(__file__).resolve().parent / "fixtures" / "prds"
+WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
+PRDS_PY = REPO / "backend" / "app" / "services" / "prds.py"
+
+# The same line `gban prd export --corpus` writes. The CLI package cannot be
+# imported from this suite, so the literal is pinned here too.
+_HEADER = re.compile(
+    r"\A<!-- graphban-corpus (GRPH-P\d+) baseline (v\d+(?:\.\d+)*) -->\n\n(.*)\Z",
+    re.DOTALL,
+)
+
+REQUIRED = (
+    "GRPH-P104",
+    "GRPH-P114",
+    "GRPH-P122",
+    "GRPH-P127",
+    "GRPH-P134",
+    "GRPH-P138",
+)
+
+BUDGET_S = 120.0
+
+# One-PRD decompose tests that already exist. A new file whose name matches
+# ``test_decompose_.*p<digits>`` is the thing this corpus replaced.
+_ONE_PRD = re.compile(r"test_decompose_.*p\d+", re.IGNORECASE)
+_ONE_PRD_ALLOWED = frozenset({
+    "test_decompose_clause_placement_p122.py",
+    "test_decompose_p138.py",
+})
+
+
+class CorpusFileError(Exception):
+    """The file is not an export. The message says what is wrong with it."""
+
+
+def read_corpus(path: Path) -> tuple[str, str, str]:
+    """``(prd_id, version, body)`` from one export. The body is the baseline, header removed.
+
+    The header is not a section. Decompose reads the body the baseline carried.
+    """
+    text = path.read_text(encoding="utf-8")
+    matched = _HEADER.fullmatch(text)
+    if matched is None:
+        raise CorpusFileError(
+            f"{path.name} has no `gban prd export --corpus` header "
+            "(<!-- graphban-corpus GRPH-Pnnn baseline vN -->). "
+            "A pasted or partial copy is not a corpus file.")
+    prd_id, version, body = matched.group(1), matched.group(2), matched.group(3)
+    if path.stem != prd_id:
+        raise CorpusFileError(
+            f"{path.name} is named {path.stem} but the header records {prd_id}")
+    if not body.strip():
+        raise CorpusFileError(f"{path.name} has a header and an empty body")
+    return prd_id, version, body
+
+
+def corpus_files() -> list[Path]:
+    """Every frozen PRD, and a refusal when one of the required six is absent."""
+    if not CORPUS.is_dir():
+        raise CorpusFileError(
+            f"{CORPUS} does not exist; `gban prd export --corpus` writes it")
+    found = sorted(p for p in CORPUS.glob("GRPH-P*.md") if p.is_file())
+    have = {p.stem for p in found}
+    missing = [prd_id for prd_id in REQUIRED if prd_id not in have]
+    if missing:
+        raise CorpusFileError(
+            "corpus is missing "
+            + ", ".join(missing)
+            + "; write each with `gban prd export <id> --corpus`")
+    return found
+
+
+def _tracked_paths() -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "-z"],
+        capture_output=True, check=True)
+    return [raw.decode() for raw in proc.stdout.split(b"\0") if raw]
+
+
+def seed_repo_graph(project_id: str) -> int:
+    """File nodes for the checkout, embeddings left null.
+
+    ``describe_code`` embeds every node. On this tree that is thousands of stub
+    embeddings and it spends the corpus budget before decompose runs. Semantic
+    search skips a null embedding, so the seed invents no touchpoint from a
+    summary that was never written. Path existence is what the graph can say.
+    """
+    from sqlalchemy import delete
+
+    from app.db import SessionLocal
+    from app.models import CodeNode, utcnow
+
+    now = utcnow()
+    rows = [
+        {
+            "id": f"cn_c{i:05d}",
+            "project_id": project_id,
+            "path": path,
+            "kind": "file",
+            "name": Path(path).name,
+            "lang": "",
+            "summary": "",
+            "content_hash": "",
+            "revision": "",
+            "producer": "",
+            "fresh": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for i, path in enumerate(_tracked_paths())
+    ]
+    db = SessionLocal()
+    try:
+        db.execute(delete(CodeNode).where(CodeNode.project_id == project_id))
+        # SQLite's variable limit is 32766. One row is eleven columns, so a
+        # single insert of the whole tree goes over it.
+        for start in range(0, len(rows), 400):
+            db.bulk_insert_mappings(CodeNode, rows[start:start + 400])
+        db.commit()
+    finally:
+        db.close()
+    return len(rows)
+
+
+def _dry_run(client, auth, prd_key: str, corpus_id: str, deadline: float,
+             slowest: tuple[str, float]) -> dict:
+    """The decompose result, waiting out a ``pending`` reply.
+
+    A pending reply carries ``proposals: []``. Handing that to the rules reports
+    a clean pass for a decompose that has not finished.
+    """
+    response = client.post(f"/api/prds/{prd_key}/decompose", headers=auth)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    while body.get("pending") or body.get("status") == "running":
+        if time.perf_counter() > deadline:
+            name = slowest[0] or corpus_id
+            pytest.fail(
+                f"corpus dry-run exceeded the {BUDGET_S:.0f}s budget while "
+                f"{corpus_id} was still running; slowest was {name} at {slowest[1]:.1f}s")
+        job = body.get("job")
+        assert job, body
+        time.sleep(0.25)
+        response = client.get(
+            f"/api/prds/{prd_key}/decompose/jobs/{job}", headers=auth)
+        assert response.status_code == 200, response.text
+        body = response.json()
+    assert not body.get("pending"), body
+    status = body.get("status")
+    assert status not in {"failed", "lost"}, body
+    proposals = body.get("proposals")
+    assert isinstance(proposals, list) and proposals, (
+        f"{prd_key} decompose returned no proposals, so the rules were not applied")
+    return body
+
+
+def test_a_file_without_the_export_header_is_refused(tmp_path):
+    pasted = tmp_path / "GRPH-P104.md"
+    pasted.write_text("## Problem\n\nA body with no version header.\n", encoding="utf-8")
+    with pytest.raises(CorpusFileError, match="no `gban prd export --corpus` header"):
+        read_corpus(pasted)
+
+
+def test_a_header_without_a_body_is_refused(tmp_path):
+    empty = tmp_path / "GRPH-P104.md"
+    empty.write_text(
+        "<!-- graphban-corpus GRPH-P104 baseline v1.1 -->\n\n\n", encoding="utf-8")
+    with pytest.raises(CorpusFileError, match="empty body"):
+        read_corpus(empty)
+
+
+def test_a_version_the_header_cannot_record_is_refused(tmp_path):
+    bad = tmp_path / "GRPH-P104.md"
+    bad.write_text(
+        "<!-- graphban-corpus GRPH-P104 baseline 1.1 -->\n\n## Problem\n\nx\n",
+        encoding="utf-8")
+    with pytest.raises(CorpusFileError, match="header"):
+        read_corpus(bad)
+
+
+def test_the_filename_must_be_the_prd_the_header_names(tmp_path):
+    swapped = tmp_path / "GRPH-P104.md"
+    swapped.write_text(
+        "<!-- graphban-corpus GRPH-P138 baseline v1.0 -->\n\n## Problem\n\nx\n",
+        encoding="utf-8")
+    with pytest.raises(CorpusFileError, match="header records GRPH-P138"):
+        read_corpus(swapped)
+
+
+def test_a_rule_failure_names_the_prd_the_section_and_the_rule():
+    finding = Finding("4", "Chat editing", "expected link is missing")
+    line = f"GRPH-P138 {finding}"
+    assert "GRPH-P138" in line
+    assert "Chat editing" in line
+    assert "rule 4" in line
+    assert "defined_name" in line
+
+
+def test_a_missing_result_is_unread_not_a_clean_pass(tmp_path):
+    path = tmp_path / "GRPH-P104.md"
+    path.write_text(
+        "<!-- graphban-corpus GRPH-P104 baseline v1.1 -->\n\n## Problem\n\nx\n",
+        encoding="utf-8")
+    findings = check_corpus_file(path, {})
+    assert findings and findings[0].rule == "unread"
+    assert findings[0].rule != "stale_exception"
+
+
+def test_no_new_one_prd_decompose_file():
+    """A decompose bug adds a corpus file. It does not add another one-PRD test."""
+    names = sorted(
+        path.name for path in Path(__file__).resolve().parent.glob("test_decompose_*.py")
+        if _ONE_PRD.search(path.name))
+    extra = set(names) - _ONE_PRD_ALLOWED
+    assert not extra, (
+        "add a file under backend/tests/fixtures/prds/ instead of a new one-PRD "
+        f"decompose test: {sorted(extra)}")
+
+
+def _backend_patterns() -> list[str]:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for step in workflow["jobs"]["changes"]["steps"]:
+        uses = step.get("uses") or ""
+        if step.get("id") == "filter" or uses.startswith("dorny/paths-filter"):
+            parsed = yaml.safe_load(step["with"]["filters"])
+            patterns = parsed["backend"]
+            assert isinstance(patterns, list) and patterns
+            return [str(item) for item in patterns]
+    raise AssertionError("ci.yml has no backend paths-filter")
+
+
+def _glob_match(pattern: str, path: str) -> bool:
+    """One dorny/paths-filter glob. ``**`` crosses directories; ``*`` does not."""
+    pat = pattern.split("/")
+    parts = path.split("/")
+
+    def walk(i: int, j: int) -> bool:
+        if i == len(pat):
+            return j == len(parts)
+        token = pat[i]
+        if token == "**":
+            return walk(i + 1, j) or (j < len(parts) and walk(i, j + 1))
+        if j == len(parts):
+            return False
+        if fnmatch.fnmatchcase(parts[j], token):
+            return walk(i + 1, j + 1)
+        return False
+
+    return walk(0, 0)
+
+
+def _imported_app_modules(path: Path) -> set[str]:
+    """Every ``app.*`` module ``path`` imports, including imports inside functions."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "app" or alias.name.startswith("app."):
+                    found.add(alias.name)
+            continue
+        if not isinstance(node, ast.ImportFrom) or not isinstance(node.module, str):
+            continue
+        if node.module != "app" and not node.module.startswith("app."):
+            continue
+        found.add(node.module)
+        for alias in node.names:
+            if alias.name != "*":
+                found.add(f"{node.module}.{alias.name}")
+    return found
+
+
+def _module_files(module: str) -> list[str]:
+    relative = Path("backend") / Path(*module.split("."))
+    return [relative.with_suffix(".py").as_posix(), (relative / "__init__.py").as_posix()]
+
+
+def test_the_backend_filter_covers_decompose_and_the_corpus():
+    """The corpus runs when ``prds.py``, anything it imports, or a corpus file changes.
+
+    ``backend/**`` covers these today. The pin is the match, so a narrower filter
+    that drops either path fails here instead of skipping the suite.
+    """
+    patterns = _backend_patterns()
+    required = [
+        "backend/app/services/prds.py",
+        "backend/tests/fixtures/prds/GRPH-P138.md",
+    ]
+    for path in required:
+        assert any(_glob_match(pattern, path) for pattern in patterns), (
+            f"{path} matches none of the backend paths-filter globs")
+    uncovered: list[str] = []
+    for module in sorted(_imported_app_modules(PRDS_PY)):
+        existing = [path for path in _module_files(module) if (REPO / path).is_file()]
+        if not existing:
+            continue
+        for path in existing:
+            if not any(_glob_match(pattern, path) for pattern in patterns):
+                uncovered.append(f"{module} -> {path}")
+    assert not uncovered, (
+        "decompose imports a module the backend paths-filter does not run: "
+        + ", ".join(uncovered))
+
+
+def _over_budget(total: float, slowest: tuple[str, float], seed_s: float) -> str:
+    return (
+        f"corpus dry-run took {total:.1f}s, over the {BUDGET_S:.0f}s budget; "
+        f"slowest was {slowest[0]} at {slowest[1]:.1f}s"
+        + (f" (seeding the graph took {seed_s:.1f}s)" if seed_s else "")
+    )
+
+
+def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
+    loaded = []
+    for path in corpus_files():
+        prd_id, _version, body = read_corpus(path)
+        loaded.append((prd_id, path, body))
+    have = {prd_id for prd_id, _path, _body in loaded}
+    missing = [prd_id for prd_id in REQUIRED if prd_id not in have]
+    assert not missing, missing
+    started = time.perf_counter()
+    deadline = started + BUDGET_S
+    slowest = ("", 0.0)
+    seed_s = 0.0
+    failures: list[str] = []
+    seeded = False
+    for prd_id, path, body in loaded:
+        one = time.perf_counter()
+        created = client.post(
+            "/api/prds",
+            json={"title": prd_id, "body": body},
+            headers=auth,
+        )
+        assert created.status_code == 201, created.text
+        prd = created.json()
+        if not seeded:
+            seed_started = time.perf_counter()
+            count = seed_repo_graph(prd["project_id"])
+            seed_s = time.perf_counter() - seed_started
+            assert count > 100, f"repo graph seeded {count} files; that is not this checkout"
+            seeded = True
+            one = time.perf_counter()
+        result = _dry_run(client, auth, prd["id"], prd_id, deadline, slowest)
+        for finding in check_corpus_file(path, result):
+            failures.append(f"{prd_id} {finding}")
+        elapsed = time.perf_counter() - one
+        if elapsed > slowest[1]:
+            slowest = (prd_id, elapsed)
+        total = time.perf_counter() - started
+        if total > BUDGET_S:
+            pytest.fail(_over_budget(total, slowest, seed_s))
+    total = time.perf_counter() - started
+    assert total <= BUDGET_S, _over_budget(total, slowest, seed_s)
+    assert not failures, "\n".join(failures)
