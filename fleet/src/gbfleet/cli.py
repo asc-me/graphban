@@ -794,6 +794,18 @@ def build_parser() -> argparse.ArgumentParser:
     harn_grid.add_argument("--server", required=True, help="Graphban base URL")
     harn_grid.add_argument("--project", required=True, help="project id")
 
+    roster = sub.add_parser(
+        "harnesses",
+        help="print the harness roster this fleet starts",
+        description=(
+            "The list of harnesses this fleet can start: adapter name, binary, display "
+            "name, vendor line, and the install and sign-in commands. `gban` reads "
+            "`gbfleet harnesses --json` for the machine report, and this list wins over "
+            "the copy gban ships, because it is what starts the children."
+        ),
+    )
+    roster.add_argument("--json", action="store_true", help="print the roster as JSON")
+
     for name, text in (
         ("prd-coverage", "print a PRD's spec-to-task coverage (prd_coverage)"),
         ("fleet-status", "print who is working this project (fleet_status)"),
@@ -2963,6 +2975,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "bench":
         return _bench(args)
+
+    if args.command == "harnesses":
+        from .harnesses import render
+        print(render(as_json=args.json))
+        return 0
 
     if args.command == "harness":
         return _harness(args)

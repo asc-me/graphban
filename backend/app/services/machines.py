@@ -32,7 +32,8 @@ def _clip(value, n: int = _FIELD_MAX) -> str:
 def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
            gban_version: str = "", gbfleet_version: str = "", harnesses: list | None = None,
            project: str = "", lines: list[dict], same_host: bool = False,
-           bridge_token: str = "", repo: dict | None = None) -> Machine:
+           bridge_token: str = "", repo: dict | None = None,
+           roster: dict | None = None) -> Machine:
     """Upsert the machine and record this report against `project` ('' = no project).
 
     `bridge_token` is kept only when the report is `same_host`; from anywhere else it is
@@ -64,7 +65,10 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
         db.add(m)
     m.label = _clip(label, 80) or m.label or ""
     m.os, m.gban_version, m.gbfleet_version = _clip(os, 80), _clip(gban_version, 40), _clip(gbfleet_version, 40)
-    m.harnesses = [_harness(h, same_host) for h in (harnesses or [])][:10]
+    # The whole roster, installed or not (GRPH-2760). 10 was enough when a report
+    # listed only binaries on PATH; dropping the tail would make a supported harness
+    # look like one this fleet does not start.
+    m.harnesses = [_harness(h, same_host, roster) for h in (harnesses or [])][:MAX_HARNESSES_KEPT]
     if same_host:
         _keep_bridge_token(db, m, bridge_token)
     projects = dict(m.projects or {})
@@ -138,7 +142,11 @@ def project_repos(db: Session, project_id: str) -> dict:
 #: Offered as a built-in AI provider in v1 (D6): Codex is detected and reported, never offered.
 OFFERED_HARNESSES = {"claude": "Claude Code", "grok": "Grok CLI"}
 BRIDGE_START_COMMAND = "gban harness serve"
-_PROBE_STATES = {"available", "not_signed_in", "bridge_not_running", "error", "not_probed"}
+_PROBE_STATES = {"available", "not_signed_in", "bridge_not_running", "error", "not_probed",
+                 "not_installed"}
+#: How many harness rows one report keeps. The roster is eight today; the cap is
+#: above that so adding an adapter does not silently drop the last one.
+MAX_HARNESSES_KEPT = 64
 #: Best first: the state shown for a harness reported by several same-host machines.
 _RANK = ("available", "not_signed_in", "bridge_not_running", "error", "not_offered", "not_installed")
 
@@ -174,15 +182,38 @@ def _keep_bridge_token(db: Session, m: Machine, token: str) -> None:
             cred.api_key = secrets.encrypt(token)
 
 
-def _harness(h, same_host: bool) -> dict:
-    """One stored harness entry. A bare string is an older CLI's 'on PATH, nothing probed'."""
+def _harness(h, same_host: bool, roster: dict | None = None) -> dict:
+    """One stored harness entry. A bare string is an older CLI's 'on PATH, nothing probed'.
+
+    Display fields and the roster note are kept when the report carried them, so a card
+    can render the list the machine actually used. An older report that omitted them
+    does not grow blank vendor lines."""
     if isinstance(h, str):
         h = {"name": h}
     state = str(h.get("state") or "not_probed")
-    return {"name": _clip(h.get("name"), 40), "installed": bool(h.get("installed", True)),
-            "version": _clip(h.get("version"), 40),
-            "state": state if state in _PROBE_STATES else "error",
-            "detail": _clip(h.get("detail")), "same_host": bool(same_host)}
+    out = {"name": _clip(h.get("name"), 40), "installed": bool(h.get("installed", True)),
+           "version": _clip(h.get("version"), 40),
+           "state": state if state in _PROBE_STATES else "error",
+           "detail": _clip(h.get("detail")), "same_host": bool(same_host)}
+    for key, limit in (("display_name", 80), ("vendor", 40), ("install", 400), ("sign_in", 400)):
+        text = _clip(h.get(key), limit)
+        if text:
+            out[key] = text
+    if isinstance(roster, dict) and (roster.get("source") or roster.get("note")):
+        out["roster_source"] = _clip(roster.get("source"), 20)
+        out["roster_version"] = _clip(roster.get("version"), 40)
+        out["roster_note"] = _clip(roster.get("note"), 200)
+    return out
+
+
+def _roster_view(rows: list[dict]) -> dict | None:
+    """Which copy the report used, once. Absent when the report never said — an older
+    machine is not shown as 'list from gban'."""
+    for h in rows:
+        if h.get("roster_source") or h.get("roster_note"):
+            return {"source": h.get("roster_source", ""), "version": h.get("roster_version", ""),
+                    "note": h.get("roster_note", "")}
+    return None
 
 
 def _harness_rows(m: Machine) -> list[dict]:
@@ -197,6 +228,9 @@ def _harness_view(h: dict) -> dict:
     name, label = h["name"], OFFERED_HARNESSES.get(h["name"], h["name"])
     out = {"name": name, "label": label, "installed": h["installed"], "version": h["version"],
            "same_host": h["same_host"], "available": False, "command": "", "detail": h["detail"]}
+    for key in ("display_name", "vendor", "install", "sign_in"):
+        if h.get(key):
+            out[key] = h[key]
     if not h["installed"]:
         return {**out, "state": "not_installed"}
     if name not in OFFERED_HARNESSES:
@@ -312,13 +346,18 @@ def _state(lines: list[dict]) -> str:
 
 
 def view(m: Machine) -> dict:
-    return {"id": m.id, "machine_id": m.machine_id, "label": m.label, "os": m.os,
-            "gban_version": m.gban_version, "gbfleet_version": m.gbfleet_version,
-            "harnesses": [h["name"] for h in _harness_rows(m) if h["installed"]],
-            "harness_states": [_harness_view(h) for h in _harness_rows(m)], "state": m.state, "fail_count": m.fail_count,
-            "projects": m.projects or {},
-            "first_reported_at": m.first_reported_at.isoformat(),
-            "last_reported_at": m.last_reported_at.isoformat()}
+    rows = _harness_rows(m)
+    out = {"id": m.id, "machine_id": m.machine_id, "label": m.label, "os": m.os,
+           "gban_version": m.gban_version, "gbfleet_version": m.gbfleet_version,
+           "harnesses": [h["name"] for h in rows if h["installed"]],
+           "harness_states": [_harness_view(h) for h in rows], "state": m.state,
+           "fail_count": m.fail_count, "projects": m.projects or {},
+           "first_reported_at": m.first_reported_at.isoformat(),
+           "last_reported_at": m.last_reported_at.isoformat()}
+    roster = _roster_view(rows)
+    if roster is not None:
+        out["roster"] = roster
+    return out
 
 
 def list_for(db: Session, user) -> list[dict]:
