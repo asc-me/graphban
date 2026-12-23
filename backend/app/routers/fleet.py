@@ -859,6 +859,9 @@ class AttemptIn(BaseModel):
     wall_seconds: int | None = None
     tokens_in: int | None = None
     tokens_out: int | None = None
+    #: GRPH-2715. `ledger` or `stream`. Anything else is stored as null, so a typo
+    #: cannot become a third source. Absent does not clear a value already stored.
+    token_source: str | None = Field(default=None, max_length=16)
     exit_meaning: str | None = None
     #: The supervisor put this attempt's branch on the remote (GRPH-754). Until it does, the
     #: server withholds the item from `claim_review` — an item is not reviewable until its
@@ -882,6 +885,9 @@ class AttemptIn(BaseModel):
     #: GRPH-2662. What the vendor's usage record says ran. Beside the declared model,
     #: which this post does not set. Absent is not the request.
     served_model: str | None = Field(default=None, max_length=64)
+    #: GRPH-2715. `gbfleet qwen-ledger` sets this so a days-later token fill does not
+    #: move `reported_at`. Absent or false is an ordinary exit post.
+    backfill: bool | None = None
 
 
 @router.post("/attempts")
@@ -917,6 +923,9 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "binary_version": body.binary_version, "turns_used": body.turns_used,
             "turn_budget": body.turn_budget, "wall_seconds": body.wall_seconds,
             "tokens_in": body.tokens_in, "tokens_out": body.tokens_out,
+            "token_source": ((body.token_source or "").strip()
+                             if (body.token_source or "").strip() in {"ledger", "stream"}
+                             else None),
             "exit_meaning": body.exit_meaning, "adapter_launched": body.adapter,
             "branch_published_at": (harness_svc.published_now()
                                     if body.branch_published else None),
@@ -925,7 +934,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "last_turn_at": harness_svc._aware(body.last_turn_at),
             "context_full": body.context_full,
             "served_model": (body.served_model or "").strip() or None,
-        })
+        }, backfill=bool(body.backfill))
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
     # arrives before the outcome does — which a launch post always is. The runtime facts are
@@ -984,6 +993,22 @@ def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depend
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     return {"attempts": harness_svc.watcher_attempts(db, key, since, wave_prefix)}
+
+
+@router.get("/qwen-unreported")
+def get_qwen_unreported(since: datetime, db: Session = Depends(get_db),
+                        key: ApiKey = Depends(get_agent_key)):
+    """qwen-code attempts on this key's project whose token counts are still null,
+    reported at or after `since` (GRPH-2715).
+
+    `gbfleet qwen-ledger` reads this and posts the sums through `POST /attempts`.
+    A key with no project gets an empty list: this looked, and that key is not
+    scoped to a project, which is a different answer from "nothing was unreported"
+    only in that nothing is listed. Null tokens stay null here.
+    """
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return {"attempts": harness_svc.unreported_qwen_attempts(db, key, since)}
 
 
 class ObservationIn(BaseModel):
