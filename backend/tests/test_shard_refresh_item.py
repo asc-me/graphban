@@ -153,6 +153,7 @@ def test_the_ci_gate_key_cannot_file_anything_else(client, auth):
     key = _gate(client, auth, proj)
     err = _error(_rpc(client, key, "create_item", {"title": "a planner item"}))
     assert err and err.get("code") == "unauthorized", err
+    assert err.get("rule_id") == "gate.shard_weight_refresh"
     assert "shard-weight" in (err.get("message") or "")
     # Registering does not widen the key: a pull request can call register_agent.
     agent = _ok(_rpc(client, key, "register_agent",
@@ -160,6 +161,7 @@ def test_the_ci_gate_key_cannot_file_anything_else(client, auth):
     again = _error(_rpc(client, key, "create_item",
                         {"title": "a planner item", "agent_id": agent["agent_id"]}))
     assert again and again.get("code") == "unauthorized", again
+    assert again.get("rule_id") == "gate.shard_weight_refresh"
 
 
 def test_the_swamp_name_is_boxed_even_without_the_origin(client, auth):
@@ -170,6 +172,7 @@ def test_the_swamp_name_is_boxed_even_without_the_origin(client, auth):
                 name=f"{proj} swamp gate")
     err = _error(_rpc(client, key, "create_item", {"title": "ordinary"}))
     assert err and err.get("code") == "unauthorized", err
+    assert err.get("rule_id") == "gate.shard_weight_refresh"
 
 
 def test_a_worker_gate_key_can_still_create_an_ordinary_item(client, auth):
@@ -190,6 +193,7 @@ def test_a_write_key_cannot_file_the_refresh_item(client, auth):
     key = _mint(client, auth, proj, scopes=["read", "write"])
     err = _error(_rpc(client, key, "create_item", dict(SENTINEL)))
     assert err and err.get("code") == "unauthorized", err
+    assert err.get("rule_id") == "gate.shard_weight_refresh"
     assert "gate" in (err.get("message") or "").lower()
     ordinary = _ok(_rpc(client, key, "create_item", {"title": "still ordinary"}))
     assert ordinary["title"] == "still ordinary"

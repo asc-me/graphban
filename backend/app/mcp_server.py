@@ -3953,9 +3953,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
         if items_svc.shard_weight_request(args):
             if "gate" not in (key.scopes or []):
-                raise authz.Forbidden(
+                raise errors.Refused(
+                    403,
                     "filing the shard-weight refresh item needs the gate scope; "
                     "CI uses GRAPHBAN_GATE_KEY",
+                    rule_id="gate.shard_weight_refresh",
                     hint="mint a key with the gate scope, or send a different title",
                 )
             result = items_svc.ensure_shard_weight_refresh(db, pid)
@@ -3965,8 +3967,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             out["created"] = result["created"]
             return out
         if _ci_gate_key(key):
-            raise authz.Forbidden(
+            raise errors.Refused(
+                403,
                 "the CI gate key may only find or file the shard-weight refresh item",
+                rule_id="gate.shard_weight_refresh",
                 hint="send create_item with title 'Refresh backend shard weights' and "
                      "tags bug, maintenance, shard-weight; other item writes need a "
                      "planner key, which does not belong in GitHub",
