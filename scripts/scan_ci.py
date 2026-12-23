@@ -26,13 +26,15 @@ are different strings because they ask different people for different things:
 `scans_clean` passes only when every required tool on every touched component is clean. It is
 posted on its OWN receipt (`attest_ci.receipt`), never beside `suite_green`, and with
 `head_commit` on every run, pass or fail, so an older pass stops covering a head that failed.
-A read timeout, a connection reset, or an HTTP 502/503/504 on that post is retried, then
-reported as an attestation failure. It is not an uncaught traceback, and it is not a scan
-finding. A timeout whose receipt is already on the item — the write committed and the
-response never arrived — is not a failure (GRPH-1784). A timeout when the item has no such
-receipt still fails, and the message says the scans were clean. Each 502/503/504 answer is
-followed by that same receipt read before any retry, so a write the gateway committed is
-not posted twice; every other HTTP status stays fatal (GRPH-2676).
+A read timeout, a connection reset, a connect-time URLError (connection refused,
+GRPH-2783), or an HTTP 502/503/504 on that post is retried, then reported as an
+attestation failure. It is not an uncaught traceback, and it is not a scan finding. A
+timeout whose receipt is already on the item — the write committed and the response never
+arrived — is not a failure (GRPH-1784). A timeout when the item has no such receipt still
+fails, and the message says the scans were clean. A connection refused never reached the
+box, so it is not confirmed that way: the job stays red once the attempts are spent. Each
+502/503/504 answer is followed by that same receipt read before any retry, so a write the
+gateway committed is not posted twice; every other HTTP status stays fatal (GRPH-2676).
 
 The scan rows are also recorded (`record_scan`, explicit `category`) so the Stack overlay can
 show them. The attestation never depends on those rows: a failed post is logged and changes
@@ -443,12 +445,15 @@ def _scan_rows(verdict: Verdict, head: str) -> list[dict]:
             for r in verdict.results if r.tool and r.state in (CLEAN, FAILED)]
 
 
-#: A read timeout or a connection reset while the response is being read. urllib wraps
-#: OSError as URLError only around `h.request`; `getresponse` (where `_read_status` calls
-#: `recv_into`) sits outside that handler, so these two are not URLError (GRPH-1731).
-#: Named here, not inherited from OSError: an except that only lists URLError lets a
-#: read-phase TimeoutError kill the job after the scans have already passed.
-ATTEST_TRANSIENT = (TimeoutError, ConnectionResetError)
+#: A read timeout or a connection reset while the response is being read, or a connect-time
+#: URLError such as connection refused (GRPH-2783). urllib wraps OSError as URLError only
+#: around `h.request`; `getresponse` (where `_read_status` calls `recv_into`) sits outside
+#: that handler, so the first two are not URLError (GRPH-1731). Named here, not inherited
+#: from OSError: an except that only lists URLError lets a read-phase TimeoutError kill the
+#: job after the scans have already passed. HTTPError subclasses URLError, so every catch of
+#: this tuple comes after an HTTPError handler — a 4xx or a non-retry 5xx must not retry
+#: just because it is a URLError.
+ATTEST_TRANSIENT = (TimeoutError, ConnectionResetError, urllib.error.URLError)
 
 #: HTTP statuses on the attestation write that retry like the transient errors (GRPH-2676,
 #: the project owner's decision 2026-12-21): a bad gateway, an unavailable service, a
@@ -519,19 +524,22 @@ def _receipt_landed(url: str, key: str, item_key: str, receipt: dict) -> bool:
 
 
 def _write_attestation(url: str, key: str, item_key: str, head: str, receipt: dict) -> None:
-    """Post one item's receipt. Retry a read timeout, reset or HTTP 502/503/504; re-raise.
+    """Post one item's receipt. Retry a read timeout, reset, URLError or HTTP 502/503/504.
 
     Not `attest_ci.with_retry`: that treats every OSError and every 5xx as transient, and
-    this catch has to name TimeoutError so dropping it from `ATTEST_TRANSIENT` is a visible
-    failure — and only 502/503/504 retry, not every 5xx (GRPH-2676).
+    this catch has to name TimeoutError and URLError so dropping either from
+    `ATTEST_TRANSIENT` is a visible failure — and only 502/503/504 retry, not every 5xx
+    (GRPH-2676).
 
     After the retries, a `TimeoutError` whose receipt is already on the item returns.
     The response was lost; the write was not. A timeout with no such receipt still
-    raises, and so does a connection reset — that one is not this confirmation.
+    raises, and so does a connection reset or a connection refused — neither is this
+    confirmation. A refused connection never reached the box (GRPH-2783).
 
     A 502/503/504 is confirmed with `_receipt_landed` after EVERY failed attempt, before
     any retry: the gateway can answer 503 for a write that committed, and posting it twice
-    is what the confirmation exists to prevent (GRPH-2676). Any other HTTP status raises
+    is what the confirmation exists to prevent (GRPH-2676). HTTPError is caught before
+    `ATTEST_TRANSIENT` because it subclasses URLError. Any other HTTP status raises
     at once — a bad key or a refused payload is not something backoff fixes.
     """
     last: BaseException | None = None
@@ -540,14 +548,14 @@ def _write_attestation(url: str, key: str, item_key: str, head: str, receipt: di
             attest_ci.call_tool(url, key, "update_item",
                                 {"id": item_key, "head_commit": head, "evidence": [receipt]})
             return
-        except ATTEST_TRANSIENT as exc:
-            last = exc
         except urllib.error.HTTPError as exc:
             if exc.code not in ATTEST_RETRY_HTTP:
                 raise
             last = exc
             if _receipt_landed(url, key, item_key, receipt):
                 return
+        except ATTEST_TRANSIENT as exc:
+            last = exc
         if n == attest_ci.LEDGER_ATTEMPTS - 1:
             break
         _retry_backoff(attest_ci.LEDGER_BACKOFF * (2 ** n))
@@ -563,6 +571,8 @@ def _attest_error(item_key: str, exc: BaseException, *, scans_passed: bool) -> s
         what = f"answered HTTP {exc.code}"
     elif isinstance(exc, TimeoutError):
         what = "timed out"
+    elif isinstance(exc, urllib.error.URLError):
+        what = "failed"
     else:
         what = "hit a connection reset"
     clean = "scans were clean; " if scans_passed else ""
@@ -663,15 +673,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"::warning title=scans_clean not attested::{e}")
             except attest_ci.OutOfScope as e:
                 refused.append(str(e))
-            except ATTEST_TRANSIENT as e:
-                errors.append(_attest_error(item_key, e, scans_passed=verdict.passed))
             except urllib.error.HTTPError as e:
-                # Only the retried statuses read as a retry; any other status was fatal on
-                # the first answer and must not claim attempts that never happened.
+                # Before ATTEST_TRANSIENT: HTTPError subclasses URLError, and only the
+                # retried statuses read as a retry. Any other status was fatal on the
+                # first answer and must not claim attempts that never happened.
                 if e.code in ATTEST_RETRY_HTTP:
                     errors.append(_attest_error(item_key, e, scans_passed=verdict.passed))
                 else:
                     errors.append(f"{item_key}: {e}")
+            except ATTEST_TRANSIENT as e:
+                errors.append(_attest_error(item_key, e, scans_passed=verdict.passed))
             except (urllib.error.URLError, RuntimeError, ValueError) as e:
                 errors.append(f"{item_key}: {e}")
         for message in refused:
