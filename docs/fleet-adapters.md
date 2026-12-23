@@ -411,6 +411,15 @@ in one call: `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...
 hours and clears nothing. The measured cap blocks at `--cap` either way. See [the standing
 watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
 
+A `prd-approved` watcher upgraded onto the shared drain record (`watch-prd-approved`) adopts
+a PRD that an older watcher left on its own per-PRD record. That record is the one
+`until --prd X --wave watch-prd-approved-X` created: a drain named X whose only PRD scope is
+X, recognised because this watcher's state directory still has `X.pid`. On the next cycle the
+watcher moves each opted-in PRD of that shape onto the shared record and logs the move. A
+drain it did not create — a different name, a person's `until --prd`, another credential —
+is left where it is. A PRD the watcher still cannot add raises a drain notice naming the PRD
+and the drain that holds it, not only a log line (GRPH-2753).
+
 | adapter | reports tokens | read from |
 |---|---|---|
 | `agy` | yes | `--output-format json` |
