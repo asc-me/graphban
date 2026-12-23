@@ -3539,7 +3539,9 @@ class Delegation(Base):
     declared_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     declared_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     note: Mapped[str] = mapped_column(String(200), default="")
-    # signed_off | bounced | blocked | released — set once, at the transition.
+    # signed_off | bounced | blocked | released | stale_base — set once, at the transition.
+    # `stale_base` is a drain that handed the child a base from before a dependency
+    # merged (GRPH-2778). It is not a failed attempt and does not escalate.
     outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # withdrawn (the owner re-delegated) | superseded (someone else claimed the item).
     closed_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
