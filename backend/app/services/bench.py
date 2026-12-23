@@ -152,7 +152,8 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
     from app.security import apikey as apikey_svc
     _row, api_key = apikey_svc.generate_api_key(
         db, user_id, f"bench run {run.id}", scopes=["read", "write"], project_id=scratch.id,
-        expires_in_days=1, origin="bench", commit=False)
+        expires_in_days=1, origin="bench", commit=False,
+        owner_kind="person", owner_id=user_id)
     return {"id": run.id, "project_id": scratch.id, "source_project_id": project_id,
             **ident, "seats": [{k: v for k, v in s.items() if k != "_seat_id"} for s in seats],
             "api_key": api_key}
@@ -388,8 +389,10 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         from app.models import ApiKey
         scratch_keys = list(db.scalars(select(ApiKey).where(
             ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
+        from app.security.apikey import mark_revoked
+
         for k in scratch_keys:
-            k.revoked = True
+            mark_revoked(k, "person")
         # A run posts once. Completeness is the baseline row later posts join, not
         # this post's outcome count (GRPH-2656).
         _archive_scratch(db, run)

@@ -10,7 +10,7 @@ how to spend a fleet, not an agent working inside one.
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -115,7 +115,7 @@ def fleet_presence(project_id: str | None = None, db: Session = Depends(get_db),
 
 
 @router.post("/keys", status_code=201)
-def mint_fleet_key(body: FleetKeyIn, db: Session = Depends(get_db),
+def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     """A credential narrowed to a role — or, with `also`, to several — and tagged to this wave.
 
@@ -126,7 +126,8 @@ def mint_fleet_key(body: FleetKeyIn, db: Session = Depends(get_db),
     try:
         row, plaintext = fleet_svc.mint_fleet_key(
             db, user_id=user.id, project_id=body.project_id, role=body.role,
-            wave=body.wave, label=body.label, also=body.also)
+            wave=body.wave, label=body.label, also=body.also,
+            session_id=getattr(request.state, "session_id", None))
     except ValueError as e:
         raise HTTPException(422, str(e))
     events_svc.record_user(db, user, action="mint_fleet_key", target_type="apikey",

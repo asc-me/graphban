@@ -45,6 +45,7 @@ def get_current_user(
     if request is not None:
         pid = request.path_params.get("project_id") if hasattr(request, "path_params") else None
         request.state.actor = ("user", user.id, handles.project_handle(db, user, pid) or user.name)
+        request.state.session_id = sid
     return user
 
 

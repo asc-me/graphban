@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -53,9 +55,22 @@ def _no_gbfleet(monkeypatch):
     monkeypatch.setattr(machine, "_read_gbfleet_roster", lambda: {"ok": False, "installed": False})
 
 
+def _claude_on_path(monkeypatch):
+    """`gban harness test` stops when `which` cannot see a roster binary.
+
+    These three commands are about a harness that started. The runner's PATH is
+    not that fact: Windows CI has no `claude`, so the real lookup takes the
+    not-installed exit before the adapter runs."""
+    monkeypatch.setattr(
+        harness.shutil, "which",
+        lambda binary: "/bin/claude" if binary == "claude" else None,
+    )
+
+
 def test_a_reply_prints_available_the_reply_and_the_time(home, monkeypatch, capsys):
     """Acceptance: a fake adapter that replies. The command prints all three."""
     reply = _Reply("pong from the fake\nand a second line")
+    _claude_on_path(monkeypatch)
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: reply)
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
@@ -69,6 +84,7 @@ def test_a_reply_prints_available_the_reply_and_the_time(home, monkeypatch, caps
 def test_no_reply_prints_error_after_the_time_limit(home, monkeypatch, capsys):
     """Acceptance: a fake that never replies. The limit wins, and the line says no reply."""
     hang = _Hang()
+    _claude_on_path(monkeypatch)
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: hang)
     monkeypatch.setattr(harness, "TEST_TIMEOUT", 0.2)
     code = main(["harness", "test", "claude"])
@@ -90,6 +106,7 @@ def test_a_spawn_refusal_is_could_not_start_not_a_harness_failure(home, monkeypa
         def run(self, prompt, home, timeout):
             raise OSError("spawn refused")
 
+    _claude_on_path(monkeypatch)
     monkeypatch.setattr(harness, "adapter_for_test", lambda name: Refused())
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
@@ -423,3 +440,54 @@ def test_an_unreachable_box_names_the_server_and_the_next_report_still_has_the_r
     assert "no stored session" in out
     stored = {row["name"]: row for row in machine._harnesses()}["claude"]
     assert stored["state"] == "available" and stored["detail"] == "pong"
+
+
+def test_an_uninstalled_harness_exits_nonzero_names_the_install_and_runs_nothing(
+        home, monkeypatch, capsys):
+    """Acceptance: a roster harness that is not on PATH. The install command is named,
+    and nothing starts — no home, no lock, no process, no report."""
+    _no_gbfleet(monkeypatch)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the test ran")
+
+    monkeypatch.setattr(harness, "run_harness_test", boom)
+    monkeypatch.setattr(machine, "publish_test", boom)
+    monkeypatch.setattr(harness.shutil, "which", lambda binary: None)
+    code = main(["harness", "test", "qwen-code"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "qwen-code is not installed" in out
+    assert ("curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/"
+            "installation/install-qwen-standalone.sh | bash") in out
+    assert not (home / "harness-tests").exists()
+
+
+def test_the_bridge_test_route_runs_the_same_test(home, monkeypatch):
+    """The web Test asks this route. The server, not only the function: a POST through
+    the handler the bridge serves. Dropping the entry from `chat_routes` is a 404."""
+    monkeypatch.setattr(
+        harness, "run_harness_test",
+        lambda name: harness._result("available", "pong", 0.2, "pong"))
+    status, body = harness.handle_harness_test({"name": "claude"})
+    assert status == 200
+    assert body["name"] == "claude" and body["reply"] == "pong"
+    assert str(body["tested_at"]).endswith("Z")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    token = "bridge-token"
+    server = harness.bind(
+        "127.0.0.1", port, harness.make_handler(token, harness.chat_routes()))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/harnesses/claude/test",
+            data=b"{}", method="POST",
+            headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            served = json.loads(resp.read().decode())
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert served["name"] == "claude" and served["reply"] == "pong"
