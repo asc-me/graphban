@@ -190,7 +190,9 @@ function InviteRow({
     setTimeout(() => setCopied(false), 1500);
   }
 
-  React.useEffect(() => {
+  // The URL mounts only after a failed copy. Select it before paint so the
+  // hint and the selected URL appear together.
+  React.useLayoutEffect(() => {
     if (manual && urlRef.current) selectText(urlRef.current);
   }, [manual]);
 

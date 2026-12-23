@@ -5,7 +5,7 @@
  * for a manual ⌘C / Ctrl+C — never a false "Copied".
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -158,6 +158,8 @@ describe("OrganizationView invite-URL Copy in a non-secure context", () => {
     expect(screen.getByTestId("invite-url")).toHaveTextContent(invite.accept_url);
     expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
     expect(screen.getByTitle("Copy invite link")).toHaveTextContent("Link");
-    expect(window.getSelection()?.toString()).toBe(invite.accept_url);
+    await waitFor(() => {
+      expect(window.getSelection()?.toString()).toBe(invite.accept_url);
+    });
   });
 });
