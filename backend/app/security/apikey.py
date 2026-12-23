@@ -23,10 +23,19 @@ import time
 import uuid
 from datetime import timedelta, timezone
 
-from sqlalchemy import update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.models import ApiKey, utcnow
+from app.models import (
+    ApiKey,
+    Membership,
+    Organization,
+    OrgMembership,
+    Project,
+    User,
+    utcnow,
+)
+from app.models import Session as SessionRow
 
 # Every prefix this product has ever issued. NOTHING is ever removed from this tuple:
 # keys are long-lived, stored only as a hash, and cannot be rewritten in place.
@@ -39,6 +48,13 @@ MINT_PREFIX = "gb_sk_"
 
 # Back-compat alias: `KEY_PREFIX` was the single source of truth before the rename.
 KEY_PREFIX = MINT_PREFIX
+
+#: Surfaces whose mint is owned by the sign-in that made it (GRPH-P137 Key owners §1).
+SESSION_ORIGINS = ("gban_setup", "gban_swamp_setup", "fleet")
+#: The one setup origin that must not leave two live keys for the same session+project.
+SETUP_ORIGINS = ("gban_setup", "gban_swamp_setup")
+OWNER_KINDS = ("session", "person", "org")
+REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person")
 
 
 def is_api_key(raw: str) -> bool:
@@ -62,6 +78,9 @@ def generate_api_key(
     roles: list[str] | None = None,
     posture: str | None = None,
     commit: bool = True,
+    owner_kind: str | None = None,
+    owner_id: str | None = None,
+    session_id: str | None = None,
 ) -> tuple[ApiKey, str]:
     """Create a key row and return (row, plaintext). Plaintext is not persisted.
 
@@ -69,7 +88,16 @@ def generate_api_key(
     None makes a global key. `expires_in_days` sets an optional lifetime; None =
     non-expiring. `origin` records which surface minted it (NULL = unknown). `commit=False`
     flushes instead, so a caller (the rotate route) can finish a larger transaction.
+
+    `owner_kind` / `owner_id` record who the key belongs to (GRPH-2720). Direct callers
+    that omit them mint an unowned key, which still authenticates — those are the keys
+    GRPH-2722 adopts. HTTP mint paths always pass an owner.
     """
+    if owner_kind is not None and owner_kind not in OWNER_KINDS:
+        raise ValueError(f"owner_kind must be one of: {', '.join(OWNER_KINDS)}")
+    if owner_kind == "session":
+        session_id = session_id or owner_id
+        owner_id = owner_id or session_id
     raw = MINT_PREFIX + secrets.token_hex(20)
     row = ApiKey(
         id=str(uuid.uuid4()),
@@ -85,6 +113,9 @@ def generate_api_key(
         expires_at=utcnow() + timedelta(days=expires_in_days) if expires_in_days else None,
         origin=origin,
         posture=posture,
+        owner_kind=owner_kind,
+        owner_id=owner_id,
+        session_id=session_id,
     )
     if roles is not None:
         row.roles = list(roles)
@@ -97,10 +128,164 @@ def generate_api_key(
     return row, raw
 
 
+def mark_revoked(row: ApiKey, act: str, *, user_id: str | None = None,
+                 successor_id: str | None = None) -> None:
+    """Record the single act that revoked this key. The first act wins: a later
+    revoke of an already-dead key does not rewrite history."""
+    if act not in REVOKE_ACTS:
+        raise ValueError(f"revoked_act must be one of: {', '.join(REVOKE_ACTS)}")
+    if row.revoked:
+        if successor_id and not row.successor_id:
+            row.successor_id = successor_id
+        return
+    row.revoked = True
+    row.revoked_act = act
+    row.revoked_at = utcnow()
+    if act == "person":
+        row.revoked_by_user_id = user_id
+    if successor_id:
+        row.successor_id = successor_id
+
+
+def _session_owner_id(row: ApiKey) -> str | None:
+    if row.owner_kind == "session":
+        return row.owner_id or row.session_id
+    if row.owner_kind is None and row.session_id:
+        # GRPH-2719 linked keys to sessions before owners shipped; that link is
+        # ownership for the lookup even when owner_kind was never written.
+        return row.session_id
+    return None
+
+
+def owner_alive(db: Session, row: ApiKey) -> tuple[bool, str | None]:
+    """Whether this key's owner still holds. `(True, None)` or `(False, act)`.
+
+    Unowned keys (minted before owners) stay alive here; GRPH-2722 is their idle
+    window. A session owner is one join away on `session_id`.
+    """
+    sid = _session_owner_id(row)
+    if sid:
+        from app.services import sessions as sessions_svc
+
+        ses = db.get(SessionRow, sid)
+        if ses is None or ses.revoked_at is not None:
+            return False, "sign_out"
+        if sessions_svc._state(ses, sessions_svc.last_activity(db, ses), utcnow()) == "expired":
+            return False, "idle"
+        return True, None
+    if row.owner_kind == "person":
+        uid = row.owner_id or row.user_id
+        if db.get(User, uid) is None:
+            return False, "owner_ending"
+        if row.project_id:
+            project = db.get(Project, row.project_id)
+            if project is not None and project.org_id:
+                seat = db.scalar(select(OrgMembership.id).where(
+                    OrgMembership.org_id == project.org_id,
+                    OrgMembership.user_id == uid))
+                if seat is None:
+                    return False, "owner_ending"
+            else:
+                membership = db.scalar(select(Membership.id).where(
+                    Membership.project_id == row.project_id,
+                    Membership.user_id == uid,
+                    Membership.access != "none"))
+                if membership is None:
+                    return False, "owner_ending"
+        return True, None
+    if row.owner_kind == "org":
+        if not row.owner_id or db.get(Organization, row.owner_id) is None:
+            return False, "owner_ending"
+        return True, None
+    return True, None
+
+
+def revoke_matching(db: Session, keys: list[ApiKey], act: str, *,
+                    user_id: str | None = None, commit: bool = True) -> int:
+    n = 0
+    for key in keys:
+        if not key.revoked:
+            mark_revoked(key, act, user_id=user_id)
+            n += 1
+    if commit and n:
+        db.commit()
+    return n
+
+
+def revoke_keys_of_session(db: Session, session_id: str, *, act: str = "sign_out",
+                           commit: bool = False) -> int:
+    keys = list(db.scalars(select(ApiKey).where(
+        ApiKey.revoked.is_(False),
+        or_(ApiKey.owner_kind == "session", ApiKey.owner_kind.is_(None)),
+        or_(ApiKey.session_id == session_id, ApiKey.owner_id == session_id),
+    )).all())
+    return revoke_matching(db, keys, act, commit=commit)
+
+
+def revoke_keys_of_sessions(db: Session, session_ids: list[str], *,
+                            act: str = "sign_out", commit: bool = False) -> int:
+    if not session_ids:
+        return 0
+    keys = list(db.scalars(select(ApiKey).where(
+        ApiKey.revoked.is_(False),
+        or_(ApiKey.owner_kind == "session", ApiKey.owner_kind.is_(None)),
+        or_(ApiKey.session_id.in_(session_ids), ApiKey.owner_id.in_(session_ids)),
+    )).all())
+    return revoke_matching(db, keys, act, commit=commit)
+
+
+def revoke_person_keys(db: Session, user_id: str, *, org_id: str | None = None,
+                       commit: bool = False) -> int:
+    """Person-owned keys of this user. When `org_id` is set, only keys whose
+    project belongs to that org (plus global person keys of theirs)."""
+    stmt = select(ApiKey).where(
+        ApiKey.revoked.is_(False),
+        ApiKey.owner_kind == "person",
+        ApiKey.owner_id == user_id,
+    )
+    keys = list(db.scalars(stmt).all())
+    if org_id is not None:
+        project_ids = {p.id for p in db.scalars(
+            select(Project).where(Project.org_id == org_id))}
+        keys = [k for k in keys if k.project_id is None or k.project_id in project_ids]
+    return revoke_matching(db, keys, "owner_ending", commit=commit)
+
+
+def revoke_org_keys(db: Session, org_id: str, *, commit: bool = False) -> int:
+    keys = list(db.scalars(select(ApiKey).where(
+        ApiKey.revoked.is_(False),
+        ApiKey.owner_kind == "org",
+        ApiKey.owner_id == org_id,
+    )).all())
+    return revoke_matching(db, keys, "owner_ending", commit=commit)
+
+
+def live_setup_key(db: Session, session_id: str, project_id: str | None) -> ApiKey | None:
+    """The live setup key this session already owns for the project, if any."""
+    stmt = select(ApiKey).where(
+        ApiKey.revoked.is_(False),
+        ApiKey.origin.in_(SETUP_ORIGINS),
+        or_(ApiKey.session_id == session_id,
+            and_(ApiKey.owner_kind == "session", ApiKey.owner_id == session_id)),
+    )
+    if project_id is None:
+        stmt = stmt.where(ApiKey.project_id.is_(None))
+    else:
+        stmt = stmt.where(ApiKey.project_id == project_id)
+    return db.scalars(stmt.order_by(ApiKey.created_at.desc())).first()
+
+
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     if not is_api_key(raw):
         return None
-    row = db.query(ApiKey).filter(ApiKey.hashed_key == _hash_key(raw)).one_or_none()
+    # One join: the key row with its owning session, so a revoked or idle-expired
+    # session refuses the key on this lookup rather than a later round-trip.
+    row = (
+        db.query(ApiKey)
+        .outerjoin(SessionRow, ApiKey.session_id == SessionRow.id)
+        .filter(ApiKey.hashed_key == _hash_key(raw))
+        .one_or_none()
+    )
     if row is None:
         return None
     # Lifecycle gate (AL-72): a revoked or expired key authenticates no one.
@@ -110,6 +295,11 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
         expires_at = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
         if expires_at <= utcnow():
             return None
+    alive, act = owner_alive(db, row)
+    if not alive:
+        mark_revoked(row, act or "owner_ending")
+        db.commit()
+        return None
     _touch_last_used(db, row)
     return row
 

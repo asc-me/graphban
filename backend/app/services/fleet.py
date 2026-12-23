@@ -6807,7 +6807,8 @@ FLEET_KEY_DAYS = 1
 
 
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
-                   wave: str, label: str = "", also: Sequence[str] = ()) -> tuple:
+                   wave: str, label: str = "", also: Sequence[str] = (),
+                   session_id: str | None = None) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `roles` is the ceiling from D2, so an agent on this key cannot register into a role
@@ -6879,9 +6880,11 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # which reads as them not existing rather than as a missing grant — the same argument the
     # single-role case makes, applied to the ceiling instead of to the role.
     tiers = ["fleet", "prd"] if any(r in ("planner", ALL_IN_ONE) for r in wanted) else []
+    owner_kind = "session" if session_id else None
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
-        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet")
+        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet",
+        owner_kind=owner_kind, owner_id=session_id, session_id=session_id)
     # `all-in-one` mints an UNNARROWED credential — all three roles — which is what makes an
     # agent registering on it unrestricted. It is still wave-tagged, so "End wave" sweeps it
     # like any other: the posture differs, the lifecycle does not.
@@ -7319,8 +7322,10 @@ def revoke_expired_keys(db: Session, *, project_id: str) -> int:
                              ApiKey.expires_at.isnot(None))).all()
         if r.expires_at and (r.expires_at.replace(tzinfo=timezone.utc)
                              if r.expires_at.tzinfo is None else r.expires_at) <= now]
+    from app.security.apikey import mark_revoked
+
     for r in rows:
-        r.revoked = True
+        mark_revoked(r, "idle")
     db.commit()
     # GRPH-2632: a dead credential must not leave live GitHub tokens behind (owner decision 7).
     from app.services import drains as drains_svc
@@ -7440,8 +7445,10 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
         # role it named is moot now. The session_expired directive needs no seeding here — it
         # is derived from the seat, so revoking the seat below IS the notification.
         a.role_acked_at = a.role_assigned_at
+    from app.security.apikey import mark_revoked
+
     for k in keys:
-        k.revoked = True
+        mark_revoked(k, "person")
     for s in seats:
         s.revoked = True
     db.commit()

@@ -1213,6 +1213,10 @@ class ApiKeyCreate(BaseModel):
     # Limit the key to one PRD (GRPH-1973): its id or key, in the caller's project. The key
     # is pinned to that PRD's project and may claim only that PRD's items. None = unlimited.
     prd_id: str | None = None
+    # Who owns a web-minted key (GRPH-2720). `person` = the caller; `org` = the project's
+    # org, and only an org admin may mint one. Session-owned mints ignore this: origin
+    # decides (`gban_setup`, `gban_swamp_setup`, `fleet`).
+    owner: Literal["person", "org"] = "person"
 
     @field_validator("tool_tiers")
     @classmethod
@@ -1262,6 +1266,13 @@ class ApiKeyOut(ORMModel):
     origin: str | None = None
     # The PRD this key is limited to (GRPH-1973). Null = unlimited.
     prd_id: str | None = None
+    session_id: str | None = None
+    owner_kind: str | None = None
+    owner_id: str | None = None
+    revoked_act: str | None = None
+    revoked_at: datetime | None = None
+    revoked_by_user_id: str | None = None
+    successor_id: str | None = None
 
 
 class ApiKeyRotate(BaseModel):
