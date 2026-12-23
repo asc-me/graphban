@@ -61,7 +61,7 @@ class Server:
 
     def __init__(self, *, writable=("core",), missing=(), refuse=None, issued=(),
                  missing_for=None, scope_for=None, unscoped=(), roles_for=None,
-                 wave_for=None):
+                 wave_for=None, unowned=()):
         self.scope_for = dict(scope_for or {})
         self.writable, self.missing, self.refuse = list(writable), list(missing), refuse
         self.missing_for = dict(missing_for or {})
@@ -72,11 +72,16 @@ class Server:
         self.roles_for = dict(roles_for or {})
         #: Per-key `fleet_wave`. Absent means the field is sent as null: not a wave key.
         self.wave_for = dict(wave_for or {})
+        #: Keys minted before owners. Setup must not reuse these (GRPH-2722).
+        self.unowned = set(unowned)
         self.minted = []
         #: Every key this deployment knows. Anything else 401s, as a real one does.
         self.issued = set(issued)
 
     def call(self, method, path, body=None):
+        if method == "GET" and path == "/api/api-keys":
+            return [{"prefix": key[:10], "unowned": key in self.unowned, "revoked": False}
+                    for key in sorted(self.issued)]
         if path == "/api/api-keys":
             if self.refuse is not None:
                 raise self.refuse
@@ -2091,6 +2096,81 @@ def test_project_scoped_configured_key_is_still_reused(tmp_path, wired):
     lines, code, made = _run(server, repo, home, wired=wired)
     assert code == 0, lines
     assert server.minted == [] and made.get("reused")
+
+
+def test_an_unowned_configured_key_is_replaced_not_reused(tmp_path, wired):
+    """GRPH-2722 bounce: a key minted before owners still verifies, so setup used to
+    reuse it. The copies guard then told the person to run `gban setup`, which kept
+    the same key. An unowned candidate is not reusable.
+
+    Sabotage: drop the `_key_ownership(...) != "owned"` check. This goes red —
+    nothing is minted and the harness keeps `gb_sk_old`.
+    """
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {"mcpServers": {
+        "graphban": {"type": "http", "url": URL, "headers": {"X-API-Key": "gb_sk_old"}}}}}}))
+    server = Server(issued={"gb_sk_old"}, unowned={"gb_sk_old"})
+
+    lines, code, made = _run(server, repo, home, wired=wired)
+
+    assert code == 0, lines
+    assert made.get("reused") is not True
+    assert len(server.minted) == 1
+    assert not any(l["status"] == "PASS" and "already configured" in l["detail"]
+                   for l in lines)
+    said = " ".join(l["detail"] for l in lines if l["name"] == "credential")
+    assert "no owner" in said
+    written = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    new_key = written["graphban"]["headers"]["X-API-Key"]
+    assert new_key != "gb_sk_old" and new_key.startswith("gb_sk_")
+    assert config.stored_supervisor_key("core") == new_key
+
+
+def test_the_standard_layout_replaces_an_unowned_key_through_setup(
+        tmp_path, wired, monkeypatch):
+    """GRPH-2722 bounce: the same unowned key in supervisor.json, `.mcp.json` and a
+    drain env is the normal machine. Adoption refuses because copies exist and tells
+    the person to run `gban setup`. Setup must mint a session-owned key, write every
+    dest and supervisor.json, and name the drain reload. After that reload the three
+    copies hold the new key.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    _git_init(repo)
+    old = "gb_sk_oldoldoldold1111"
+    (repo / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "graphban": {"type": "http", "url": URL, "headers": {"X-API-Key": old}}}}))
+    config.save_supervisor_key("core", old, repo=str(repo.resolve()))
+    units = tmp_path / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    (units / "gbfleet-core.service").write_text(
+        "[Service]\nExecStart=/usr/bin/gbfleet until --repo "
+        f"{repo} --server {URL} --project core --interval 60\n")
+    drains = tmp_path / ".config" / "gbfleet"
+    drains.mkdir(parents=True)
+    (drains / "core.env").write_text(f"{doctor_mod.SUPERVISOR_KEY_ENV}={old}\n")
+
+    server = Server(issued={old}, unowned={old})
+    lines, code, made = _run(server, repo, home, scope="project", wired=wired)
+
+    assert code == 0, lines
+    assert made.get("reused") is not True
+    assert len(server.minted) == 1
+    new_key = config.stored_supervisor_key("core")
+    assert new_key and new_key != old
+    written = json.loads((repo / ".mcp.json").read_text())
+    assert written["mcpServers"]["graphban"]["headers"]["X-API-Key"] == new_key
+    assert setup_mod._env_file_key(drains / "core.env") == old, (
+        "setup writes dests and supervisor.json; the drain keeps the old key until reload")
+    stale = " ".join(l["detail"] for l in lines if l["name"] == "stale drain")
+    assert "gban fleet service install --name core" in stale
+    # The advised reload: the env file now holds the key setup stored.
+    (drains / "core.env").write_text(f"{doctor_mod.SUPERVISOR_KEY_ENV}={new_key}\n")
+    assert setup_mod._env_file_key(drains / "core.env") == new_key
+    listed = server.call("GET", "/api/api-keys")
+    owned = [row for row in listed if row["prefix"] == new_key[:10]]
+    assert owned and owned[0]["unowned"] is False
 
 
 def test_an_unscoped_key_that_can_write_is_minted_over_every_harness(

@@ -36,16 +36,20 @@ def home(tmp_path, monkeypatch):
 class Box:
     """A fake server: records each call as (method, path, credential, body)."""
 
-    def __init__(self, *, adopt=(200, None), confirm=(200, {"id": "k2", "adopted": "k1"})):
+    def __init__(self, *, adopt=(200, None), confirm=(200, {"id": "k2", "adopted": "k1"}),
+                 owned=False):
         self.calls: list[tuple] = []
         self.adopt = adopt
         self.confirm = confirm
+        self.owned = owned
 
     def __call__(self, client, method, path, body, headers, timeout=None):
         cred = headers.get("Authorization") or headers.get("X-API-Key") or ""
         self.calls.append((method, path, cred, body))
         if path == "/api/auth/refresh":
             return 200, {"access_token": "AT"}
+        if method == "GET" and path == "/api/api-keys":
+            return 200, [{"prefix": OLD[:10], "unowned": not self.owned, "revoked": False}]
         if path == "/api/api-keys/adopt":
             status, payload = self.adopt
             return status, payload or {"state": "minted", "id": "k2", "adopts_key_id": "k1",
@@ -126,10 +130,25 @@ def test_a_key_with_another_copy_on_the_machine_is_not_swapped(home, monkeypatch
     monkeypatch.setattr(setup_mod, "_installed_drains", lambda: {"grph-p1": drains / "u"})
     lines = setup_mod.adopt_stored_keys(URL)
     assert config.stored_supervisor_key("core") == OLD
+    assert "/api/api-keys/adopt" not in box.paths(), "minted a successor before checking copies"
     assert "/api/api-keys/adopt/confirm" not in box.paths()
     failed = [c for c in box.calls if c[1] == "/api/api-keys/adopt/failed"]
     assert "drain grph-p1" in failed[0][3]["error"]
     assert any("gban setup" in line for line in lines)
+
+
+def test_an_owned_key_with_another_copy_is_settled_without_a_mint(home, monkeypatch):
+    """Copies of a key that already has an owner are not an adoption failure."""
+    box = _box(monkeypatch, owned=True)
+    drains = home / ".config" / "gbfleet"
+    drains.mkdir(parents=True)
+    (drains / "grph-p1.env").write_text(f"GBFLEET_API_KEY={OLD}\n")
+    monkeypatch.setattr(setup_mod, "_installed_drains", lambda: {"grph-p1": drains / "u"})
+    assert setup_mod.adopt_stored_keys(URL) == []
+    assert config.stored_supervisor_key("core") == OLD
+    assert config.key_settled(OLD)
+    assert "/api/api-keys/adopt" not in box.paths()
+    assert "/api/api-keys/adopt/failed" not in box.paths()
 
 
 def test_every_gban_command_rides_adoption_but_login_does_not(home, monkeypatch):
