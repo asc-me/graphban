@@ -7,7 +7,10 @@ import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { api } from "@/lib/api";
 import type { Machine } from "@/lib/types";
 
-vi.mock("@/lib/api", () => ({ api: { machines: vi.fn(), removeMachine: vi.fn() }, hasSession: () => true }));
+vi.mock("@/lib/api", () => ({
+  api: { machines: vi.fn(), removeMachine: vi.fn(), sessions: vi.fn(), revokeSession: vi.fn() },
+  hasSession: () => true,
+}));
 
 const base: Machine = {
   id: "mch_1", machine_id: "gbm_1", label: "laptop", os: "Darwin 25", gban_version: "0.1.0",
@@ -18,6 +21,7 @@ const base: Machine = {
 function renderPanel(rows: Machine[]) {
   vi.mocked(api.machines).mockResolvedValue(rows);
   vi.mocked(api.removeMachine).mockResolvedValue(undefined as never);
+  vi.mocked(api.sessions).mockResolvedValue([]);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={qc}><MachinesPanel /></QueryClientProvider>);
 }

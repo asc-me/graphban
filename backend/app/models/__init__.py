@@ -639,6 +639,36 @@ class Machine(Base):
     last_reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class Session(Base):
+    """One sign-in (GRPH-P137 Sessions, migration 0298).
+
+    Every `gban login` (password or `--pair`) and every browser sign-in writes one row. The
+    refresh token carries its id (`sid`), so a refresh of a revoked session is refused, and
+    `gban logout` / Settings' Sign out revoke exactly one session while `User.token_version`
+    stays the sign-out-everywhere lever (bumping it revokes every row here).
+
+    `machine_id` is the random id `gban` keeps in its home directory — the same value
+    `Machine` is keyed by — stored as the plain id, NOT a FK: a sign-in may precede the
+    machine's first report, and removing a machine row must not erase where a sign-in
+    happened. `label` is the display name captured at sign-in (the hostname for a CLI).
+
+    The idle window is the refresh lifetime (`settings.refresh_token_days`), counted from
+    the last activity by the session OR by any live key it owns (`ApiKey.session_id`), so a
+    drain that runs every day keeps its session alive without a `gban` command.
+    """
+
+    __tablename__ = "sessions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # ses_...
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String)  # cli | browser
+    machine_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    label: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Membership(Base):
     __tablename__ = "memberships"
 
@@ -2611,6 +2641,11 @@ class ApiKey(Base):
     # verify_api_key rejects a key that is past expiry or revoked.
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    # The session this key belongs to (GRPH-P137, migration 0298). NULL = no session owns
+    # it — a key minted before sessions existed, or one a later surface mints without one.
+    # Key owners (GRPH-2720) records the owner at mint; this link is what lets a session's
+    # idle window read the activity of the keys it owns, and Settings count them per session.
+    session_id: Mapped[str | None] = mapped_column(ForeignKey("sessions.id"), nullable=True, index=True)
 
     user: Mapped[User] = relationship(back_populates="api_keys")
 
