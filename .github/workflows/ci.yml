@@ -863,6 +863,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # `git rev-list base..head` for the receipt's range (GRPH-1411)
+      # GRPH-2771. A step, not a job: a new job would have to join `ci.needs` to satisfy
+      # `test_ci_gate_covers_every_job`. Main's unweighted count must not fail the suite,
+      # so the script exits 0 and this step continues on error. Values cross through env,
+      # never through `${{ }}` inside `run` — same reason as the attest step below.
+      - name: Warn when shard weights are stale
+        if: always()
+        continue-on-error: true
+        env:
+          GRAPHBAN_URL: ${{ vars.GRAPHBAN_URL }}
+          GRAPHBAN_GATE_KEY: ${{ secrets.GRAPHBAN_GATE_KEY }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/shard_weight_refresh.py --base "$BASE_SHA" --head "$HEAD_SHA"
       # BEFORE the attestation and unconditionally, which is the whole point (GRPH-555).
       # A failing run writes no receipt — but it must still move the head, or the last
       # PASSING attestation goes on opening the gate for code that has since broken. That is
