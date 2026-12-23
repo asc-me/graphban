@@ -69,9 +69,34 @@ describe("Settings → Machines (GRPH-1442)", () => {
     expect(rows[1]).toHaveTextContent("✓ CLEAN");
   });
 
-  it("an empty list says never reported", async () => {
+  it("an empty page names gban setup and gban doctor (GRPH-2766)", async () => {
     renderPanel([]);
-    expect(await screen.findByTestId("machines-empty")).toHaveTextContent("NEVER REPORTED");
+    const empty = await screen.findByTestId("machines-empty");
+    expect(empty).toHaveTextContent("NEVER REPORTED");
+    expect(empty).toHaveTextContent("gban setup");
+    expect(empty).toHaveTextContent("gban doctor");
+    expect(screen.queryByTestId("machine-row")).toBeNull();
+  });
+
+  it("only never-reported rows read as the empty page, not a blank list (GRPH-2766)", async () => {
+    renderPanel([{ ...base, id: "mch_never", label: "ghost", last_reported_at: "" }]);
+    const empty = await screen.findByTestId("machines-empty");
+    expect(empty).toHaveTextContent("gban setup");
+    expect(empty).toHaveTextContent("gban doctor");
+    expect(screen.queryByText("ghost")).toBeNull();
+    expect(screen.queryByTestId("machine-row")).toBeNull();
+  });
+
+  it("a machine that has never reported is not listed (GRPH-2766)", async () => {
+    renderPanel([
+      base,
+      { ...base, id: "mch_never", label: "ghost", last_reported_at: "" },
+    ]);
+    const rows = await screen.findAllByTestId("machine-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("laptop");
+    expect(screen.queryByText("ghost")).toBeNull();
+    expect(screen.queryByTestId("machines-empty")).toBeNull();
   });
 
   it("two machines with the same label are two rows, and Remove calls the API", async () => {
