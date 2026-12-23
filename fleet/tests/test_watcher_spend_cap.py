@@ -712,3 +712,254 @@ def test_due_reads_only_the_servers_latest_notice():
     assert not spend.due({"condition": "cap:5", "started_since": False}, "cap:5")
     assert spend.due({"condition": "cap:5", "started_since": True}, "cap:5")
     assert spend.due({"condition": "unreported:x", "started_since": False}, "cap:5")
+
+
+# ---- GRPH-2746: the deployment's fleet_spend_cap binds a watcher that named no --cap -----------
+
+NONE = {"deployment": None, "org": None, "org_basis": "the project has no org"}
+
+
+def test_the_lowest_stated_limit_binds_and_a_bool_is_not_a_ceiling():
+    assert spend.binding(800, 500, 1000) == (500, "org")
+    assert spend.binding(400, 500, None) == (400, "deployment")
+    assert spend.binding(None, None, 200) == (200, "--cap")
+    assert spend.binding(None, None, None) == (None, "")
+    assert spend.binding(True, None, None) == (None, "")
+    assert spend.binding(0, 500, None) == (0, "deployment")  # 0 stops; it is not "unset"
+    assert spend.binding(None, None, 0) == (None, "")  # --cap below 1 is unstated
+    assert spend.binding(100, 100, 100) == (100, "--cap")
+
+
+def test_a_run_without_a_cap_is_allowed_and_install_still_requires_one():
+    """Install keeps the required-cap sentence (GRPH-2750). A run does not. The adapter
+    check still fires with no cap: dropping it is GRPH-2749."""
+    assert service.watcher_refusal(["review-ready"], None, "gbagent", cap_required=False) == ""
+    assert "--cap" in service.watcher_refusal(["review-ready"], None, "gbagent")
+    assert "no token usage" in service.watcher_refusal(
+        ["review-ready"], None, "no-such-adapter", cap_required=False)
+
+
+def test_no_limit_anywhere_starts_past_any_total_and_says_no_spend_cap(tmp_path):
+    """Acceptance. Spend in the window is still read; it just does not stop a start."""
+    rows = [_row("a", 1, tin=10_000_000, tout=10_000_000)]
+    notes, logs = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=lambda: dict(NONE),
+                      latest=Server().latest, post=Server().post, notice=notes.append,
+                      clock=lambda: NOW)
+    watcher.open_cycle(gate, logs.append)
+    assert logs == ["watcher: no spend cap"]
+    assert gate() == "" and notes == []
+
+
+def test_the_deployment_ceiling_stops_a_watcher_that_named_no_cap(tmp_path):
+    rows = [_row("a", 1, tin=900, tout=200)]  # 1100
+    notes, logs = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path,
+                      limits=lambda: {"deployment": 1000, "org": None, "org_basis": "no org"},
+                      latest=Server().latest, post=Server().post, notice=notes.append,
+                      clock=lambda: NOW)
+    watcher.open_cycle(gate, logs.append)
+    assert logs == ["watcher: spend cap 1000 (the deployment limit)"]
+    reason = gate()
+    assert "1000" in reason and "the deployment limit binds" in reason and "100 over" in reason
+    assert notes == [reason]
+
+
+def test_the_limits_are_read_once_a_cycle_and_a_failed_read_is_not_no_cap(tmp_path):
+    """Part 6: one fetch per cycle, not one per check. A missing field is unread, the same
+    as a raise: neither may log "no spend cap"."""
+    reads = {"n": 0}
+    body = {"deployment": None, "org": None}
+
+    def limits():
+        reads["n"] += 1
+        return dict(body)
+
+    rows = [_row("a", 1)]  # 150 tokens: under nothing, over a ceiling of 5
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=limits,
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW)
+    gate.begin_cycle()
+    assert gate.start_line() == "watcher: no spend cap"
+    assert gate() == "" and gate() == "" and reads["n"] == 1
+    body["deployment"] = 5  # invisible until the next cycle
+    assert gate() == "" and reads["n"] == 1
+    gate.begin_cycle()
+    assert gate.start_line() == "" and reads["n"] == 1
+    blocked = gate()
+    assert reads["n"] == 2 and "5" in blocked and "deployment" in blocked
+
+    def down():
+        raise RuntimeError("down")
+
+    logs = []
+    broken = spend.gate(lambda since: [], None, tmp_path, limits=down,
+                        latest=Server().latest, post=Server().post, clock=lambda: NOW)
+    watcher.open_cycle(broken, logs.append)
+    assert "could not be read" in broken() and "down" in broken()
+    assert not any("no spend cap" in line for line in logs)
+
+    logs = []
+    omitted = spend.gate(lambda since: [], None, tmp_path, limits=lambda: {"org": None},
+                         latest=Server().latest, post=Server().post, clock=lambda: NOW)
+    watcher.open_cycle(omitted, logs.append)
+    assert "could not be read" in omitted()
+    assert not any("no spend cap" in line for line in logs)
+
+
+def test_strict_still_holds_when_nothing_caps_spend(tmp_path):
+    rows = [_unreported()]
+    common = dict(latest=Server().latest, post=Server().post, clock=lambda: NOW,
+                  limits=lambda: dict(NONE))
+    held = spend.gate(lambda since: rows, None, tmp_path, strict=True, **common)
+    assert "no token report" in held()
+    free = spend.gate(lambda since: rows, None, tmp_path, strict=False, **common)
+    assert free() == ""
+
+
+def test_prd_approved_reads_the_limits_once_a_cycle(tmp_path):
+    """The same call on the prd-approved loop. Drop `open_cycle` from `watch` and the
+    start line is missing and the second poll reuses the first cycle's ceiling."""
+    reads = {"n": 0}
+
+    def limits():
+        reads["n"] += 1
+        return dict(NONE)
+
+    logs, started = [], []
+    gate = spend.gate(lambda since: [], None, tmp_path, limits=limits,
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW)
+
+    class Proc:
+        def __init__(self, alive):
+            self.left = alive
+
+        def poll(self):
+            if self.left:
+                self.left -= 1
+                return None
+            return 0
+
+    def start(name):
+        started.append(name)
+        return Proc(1 if len(started) == 1 else 0)
+
+    watcher.watch(View(), directory=tmp_path, start=start, every=1, log=logs.append,
+                  sleep=lambda s: None, gate=gate, record=Record())
+    assert started[:1] == ["watch-prd-approved"]
+    assert sum(line == "watcher: no spend cap" for line in logs) == 1
+    assert reads["n"] == 2
+
+
+def test_review_ready_with_no_cap_starts_and_reads_the_limits_once_a_cycle(tmp_path):
+    """The CALL. `watch_reviews` opens a cycle before each poll, so the start line is said
+    once and the limits are fetched once per cycle that might start a child. Drop
+    `open_cycle` from `watch_reviews` and this stays silent, with one fetch for both polls.
+    """
+    reads = {"n": 0}
+
+    def limits():
+        reads["n"] += 1
+        return dict(NONE)
+
+    rows = [_row("a", 1, tin=10_000_000, tout=10_000_000)]
+    logs, started = [], []
+    gate = spend.gate(lambda since: rows, None, tmp_path, limits=limits,
+                      latest=Server().latest, post=Server().post, clock=lambda: NOW)
+
+    class View:
+        def reviews(self):
+            return [{"id": "GRPH-1", "prd_id": "P", "builder_vendor": "xai",
+                     "builder_model": ""}]
+
+        def drain_scopes(self):
+            return set()
+
+    class Proc:
+        def __init__(self, alive):
+            self.left = alive
+
+        def poll(self):
+            if self.left:
+                self.left -= 1
+                return None
+            return 0
+
+    def start(item, code):
+        started.append(item)
+        return Proc(1 if len(started) == 1 else 0)
+
+    watcher.watch_reviews(View(), adapter="claude", model="sonnet", directory=tmp_path,
+                          mint=lambda row: "CODE", start=start, every=1, log=logs.append,
+                          sleep=lambda s: None, gate=gate)
+    assert started == ["GRPH-1", "GRPH-1"]
+    assert sum(line == "watcher: no spend cap" for line in logs) == 1
+    assert reads["n"] == 2
+
+
+def test_until_on_review_ready_with_no_cap_is_not_refused(monkeypatch, tmp_path, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    seen = {}
+
+    def fake_watch(args, key):
+        seen["cap"] = args.cap
+        seen["on"] = args.on
+        return 0
+
+    monkeypatch.setattr(cli, "_watch", fake_watch)
+    rc = cli.main(["until", "--on", "review-ready", "--server", "http://x",
+                   "--adapter", "gbagent", "--repo", str(tmp_path)])
+    assert rc == 0, capsys.readouterr().err
+    assert seen == {"cap": None, "on": "review-ready"}
+    assert "--cap TOKENS is required" not in capsys.readouterr().err
+
+
+def test_watch_wires_the_limits_read_into_the_gate(tmp_path, monkeypatch):
+    """The CALL, not only the callee: a `limits` argument `_watch` drops leaves a run with
+    no `--cap` reading "limits were not read" and starting nothing."""
+    from gbfleet import cli
+
+    captured = {}
+
+    def fake_gate(fetch, cap, directory, **kw):
+        captured["cap"] = cap
+        captured["limits"] = kw.get("limits")
+        return lambda: ""
+
+    class C:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+
+        def get_spend_limits(self):
+            return {"deployment": None, "org": None, "org_basis": "none stated"}
+
+    monkeypatch.setattr(spend, "gate", fake_gate)
+    monkeypatch.setattr(cli, "Graphban", C)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "watch", lambda *a, **kw: None)
+    args = cli.build_parser().parse_args(
+        ["until", "--on", "prd-approved", "--server", "http://x",
+         "--adapter", "gbagent", "--repo", str(tmp_path)])
+    args.on, args._argv = "prd-approved", []
+    assert cli._watch(args, "k") == 0
+    assert captured["cap"] is None
+    got = captured["limits"]()
+    assert got["deployment"] is None and got["org"] is None
+
+
+def test_a_limits_reply_that_omits_a_ceiling_is_refused():
+    import httpx
+
+    from gbfleet.client import Graphban, ObservationRefused
+
+    def handler(request):
+        assert request.url.path == "/api/fleet/spend-limits"
+        return httpx.Response(200, json={"org": None})
+
+    client = Graphban("http://x", "k", transport=httpx.MockTransport(handler))
+    with pytest.raises(ObservationRefused, match="deployment and org"):
+        client.get_spend_limits()

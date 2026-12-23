@@ -1321,6 +1321,23 @@ def paused_now(paused: Callable[[], bool], log: Callable[[str], None]) -> bool:
     return stop
 
 
+def open_cycle(gate: Callable[[], str], log: Callable[[str], None] = print) -> None:
+    """One poll: drop the cached spend ceiling, then say the start line once.
+
+    The ceiling is fetched inside the gate, once per `begin_cycle`. A gate that is a plain
+    callable (tests, a watcher with no spend gate) has neither hook and this does nothing.
+    The start line is empty after the first cycle, so a later poll does not repeat it.
+    """
+    begin = getattr(gate, "begin_cycle", None)
+    if begin:
+        begin()
+    say = getattr(gate, "start_line", None)
+    if say:
+        text = say()
+        if text:
+            log(text)
+
+
 def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen],
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
@@ -1364,6 +1381,7 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
         settled()
         stop = paused_now(paused, log)
         if not stop:
+            open_cycle(gate, log)
             try:
                 report()
             except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
@@ -2187,6 +2205,7 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
 
     while True:
         if not paused_now(paused, log):
+            open_cycle(gate, log)
             review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
                          busy=busy, log=log, gate=gate, start=begin)
         running = []
