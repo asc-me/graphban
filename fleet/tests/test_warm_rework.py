@@ -26,6 +26,7 @@ import pytest
 from gbfleet import adapters, observe, supervisor, until as until_mod, until_delegate, warm
 from gbfleet.adapters.claude import POINTER, ClaudeCode
 from gbfleet.adapters.codex import Codex
+from gbfleet.adapters.grok import Grok
 from gbfleet.seat import Seat
 from gbfleet.spawn import Launch
 from gbfleet.supervisor import Limits, Wave, _report_exits
@@ -484,6 +485,36 @@ def test_codex_keeps_its_session_and_resumes_it_in_the_new_worktree(tmp_path):
     assert str(old) not in resumed.argv
     assert codex.resume(_launch(["/bin/codex", "review"], tmp_path), SESSION, new) is None
     assert codex.resume(resumed, SESSION, new) is None
+
+
+def test_grok_reports_its_session_and_resumes_it_in_the_new_worktree(tmp_path):
+    """GRPH-2787. Measured on 1.0.116: `--resume <id>` with `--prompt-file` continues a
+    session started in another directory and reports the same `session_id`. The session id is
+    read from the real exit record, which a grok child prints even when it exits 1."""
+    grok = Grok()
+    assert grok.resumes and adapters.supports_resume("grok")
+    fixtures = Path(__file__).parent / "fixtures"
+    record = (fixtures / "grok_1_0_116_result_exit1.json").read_text(encoding="utf-8")
+    assert adapters.session_facts("grok", record) == {
+        "session_id": "01a2a415-6568-7bc3-b0ee-133cf2979e8a"}
+    # A failed run's error object carries no session id: nothing to resume, start fresh.
+    error = (fixtures / "grok_1_0_116_error_exit1.json").read_text(encoding="utf-8")
+    assert adapters.session_facts("grok", error) == {}
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    launch = _launch(["/bin/grok", "--trust", "--allow", "Read", "--prompt-file",
+                      str(tmp_path / "instruction"), "--output-format", "json",
+                      "--cwd", str(old), "-m", "grok-4.7"], tmp_path)
+    resumed = grok.resume(launch, SESSION, new)
+    assert resumed.argv == ["/bin/grok", "--trust", "--resume", SESSION, "--allow", "Read",
+                            "--prompt-file", str(tmp_path / "instruction"),
+                            "--output-format", "json", "--cwd", str(new), "-m", "grok-4.7"]
+    assert str(old) not in resumed.argv
+    assert "--fork-session" not in resumed.argv
+    assert adapters.resume_launch("grok", launch, SESSION, new).argv == resumed.argv
+    # An argv this adapter did not build is not resumed on a guess, nor resumed twice.
+    assert grok.resume(_launch(["/bin/grok", "models"], tmp_path), SESSION, new) is None
+    assert grok.resume(resumed, SESSION, new) is None
 
 
 def test_an_adapter_that_cannot_resume_is_asked_nothing(tmp_path, fake):
