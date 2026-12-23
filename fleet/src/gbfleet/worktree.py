@@ -415,6 +415,100 @@ def branch_name(wave: str, agent_id: str, host: str = "") -> str:
     return f"{wave_prefix(wave)}{_host_slug(host)}-{slot}"
 
 
+def git_common_dir(repo: Path | str) -> Path | None:
+    """The clone's common git directory, or None when `repo` is not a checkout.
+
+    Worktrees of one clone share it. Two clones do not, which is what a per-clone
+    id has to be keyed on (GRPH-2776).
+    """
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    text = (done.stdout or "").strip()
+    if not text:
+        return None
+    common = Path(text)
+    if not common.is_absolute():
+        common = Path(repo) / common
+    return common.resolve()
+
+
+def clone_id(repo: Path | str) -> str:
+    """An id for this clone, stable across restarts, different in another clone.
+
+    The machine host id is one file for every drain on the box (GRPH-2596). Two
+    clones then counted `gb/<wave>-<host>-<n>` on their own and both reached the
+    same `<n>` (GRPH-2776). The id lives in the common git directory, next to the
+    clone, not in the machine state directory. A clone that cannot write one still
+    gets a digest of that directory, so the name still differs.
+    """
+    from . import host_id as host_id_mod
+
+    common = git_common_dir(repo)
+    if common is None:
+        return ""
+    try:
+        return host_id_mod.load_or_create(common)
+    except OSError:
+        import hashlib
+        return hashlib.sha256(str(common).encode()).hexdigest()[: host_id_mod.ID_BYTES * 2]
+
+
+def qualify_host(repo: Path | str, host: str) -> str:
+    """The host id plus this clone's id, or `host` unchanged when it is empty.
+
+    A new cut passes the result to `branch_name`. Two clones on one machine then
+    cannot mint the same `gb/<wave>-<host>-<n>` (GRPH-2776). Already qualified
+    (this clone's id is the tail) is returned as-is, so a second call does not
+    grow the name. A token that is not a host id is returned unchanged:
+    `branch_name` is what refuses it.
+    """
+    text = (host or "").strip().lower()
+    if not text:
+        return ""
+    clone = clone_id(repo)
+    if not clone:
+        return text
+    if text.endswith(clone) and len(text) > len(clone):
+        return text
+    try:
+        _host_slug(text)
+    except ValueError:
+        return text
+    return text + clone
+
+
+def planned_branches(repo: Path | str, wave: str, host: str, count: int) -> list[str]:
+    """The next `count` branch names this clone would cut for `wave`.
+
+    Read-only: a dry-run plan must not claim a slot on the remote. The clone id
+    in the host is what makes two clones' plans disjoint before either cuts
+    (GRPH-2776). Names this clone already has are skipped, the same way a cut
+    skips `branch_exists`.
+    """
+    if count <= 0:
+        return []
+    qualified = qualify_host(repo, host) if host else ""
+    names: list[str] = []
+    slot = 1
+    while len(names) < count and slot <= 1000:
+        try:
+            name = branch_name(wave, str(slot), qualified)
+        except ValueError:
+            return names
+        slot += 1
+        if branch_exists(Path(repo), name):
+            continue
+        names.append(name)
+    return names
+
+
 def is_wave_slot(name: str, wave: str) -> bool:
     """True for this wave's legacy `gb/<wave>-<n>` slot or a host-qualified one.
 

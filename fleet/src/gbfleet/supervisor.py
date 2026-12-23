@@ -1694,6 +1694,10 @@ def _start(
     boundary where the question is actually asked.
     """
     workspace.mkdir(parents=True, exist_ok=True)
+    # GRPH-2776. The saved host id is one per machine. Two clones on that machine
+    # counted slots on their own and both cut `gb/<wave>-<host>-<n>`. The clone id
+    # is part of the name from here on, including the taken-name check below.
+    host = wt_mod.qualify_host(repo, host)
     started: list[Child] = into if into is not None else []
     planned = len(seats)
     taken = set(occupied or ())

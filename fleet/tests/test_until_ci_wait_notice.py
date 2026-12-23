@@ -34,6 +34,7 @@ MISSING_2 = ("All acceptance met. Cannot sign: suite_green is still missing on t
 def _row(*reasons: str, evidence: list[dict] | None = None) -> dict:
     return {"id": "GRPH-2442", "status": "review", "claimed_by": "GRPH-A0",
             "review_claimed_by": "", "branch": "gb/x", "head_commit": OLD, "tags": [],
+            "pr": "https://github.com/o/r/pull/2442",
             "evidence": [_note(f"GRPH-A{i + 1}", r) for i, r in enumerate(reasons)]
             + list(evidence or []),
             "review_needs_person": _why(last=reasons[-1])}

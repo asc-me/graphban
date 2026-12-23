@@ -459,6 +459,23 @@ def ci_held_line(row: dict) -> str:
             f"until suite_green lands on {head})")
 
 
+#: GRPH-2776. Distinct from CI_HELD_MARK so a CI hold and a missing pull request
+#: are dropped on their own when the row moves on.
+MISSING_PR_MARK = "missing pull request"
+
+
+def missing_pr_line(row: dict) -> str:
+    """The wait line for a review row that has no pull request (GRPH-2776).
+
+    Not a CI wait. Nothing attests ``suite_green`` until a pull request exists,
+    and reporting the row as waiting on CI is how GRPH-2768 sat for hours with
+    ``pr`` null. The branch is in the line: that is the pull request that is missing.
+    """
+    branch = str(row.get("branch") or "").strip() or "its branch"
+    return (f"{row.get('id')}: review_waits_on_pr ({MISSING_PR_MARK} for {branch}; "
+            f"not waiting on CI)")
+
+
 def _ci_attestations(row: dict) -> list[dict]:
     """The row's CI attestations: a commit, and a `suite_green` or `ci_in_progress`
     predicate. A sign-off receipt is the reviewer's, not CI's."""
