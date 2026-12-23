@@ -353,6 +353,19 @@ def _quiet_payload(monkeypatch):
     monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
 
 
+def test_report_gban_version_is_the_installed_graphban_cli(home, monkeypatch):
+    """The report's gban_version is this environment's graphban-cli, and it is not empty.
+
+    Looking the version up as distribution "gban" raises PackageNotFoundError and the
+    field is always "". Settings then renders "—"."""
+    from importlib.metadata import version
+
+    _quiet_payload(monkeypatch)
+    installed = version("graphban-cli")
+    assert installed
+    assert machine.payload("core", [])["gban_version"] == installed
+
+
 def test_payload_carries_the_bridge_token_when_harness_json_has_one(home, monkeypatch):
     _quiet_payload(monkeypatch)
     _bridge(home, token="gbh_secret")

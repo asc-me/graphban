@@ -393,7 +393,9 @@ def payload(project: str, lines: list[dict], repo=None, *, probe_offered: bool =
     out = {
         "machine_id": machine_id(), "label": socket.gethostname().split(".")[0],
         "os": f"{platform.system()} {platform.release()}".strip(),
-        "gban_version": _version("gban"), "gbfleet_version": _gbfleet_version(),
+        # `gban_version` is the wire name. The distribution is graphban-cli
+        # (cli/pyproject.toml); "gban" is not a package, so version() was always "".
+        "gban_version": _version("graphban-cli"), "gbfleet_version": _gbfleet_version(),
         "harnesses": _harnesses(chosen, probe_offered=probe_offered), "project": project,
         "roster": {"source": chosen["source"], "version": chosen["version"], "note": chosen["note"]},
         "lines": [{"status": l["status"], "name": l["name"], "detail": l.get("detail", "")}
