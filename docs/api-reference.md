@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 484 of the 484. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 487 of the 487. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -832,8 +832,11 @@ Two response fields carry a distinction the UI depends on:
 
 | Method | Path | Auth |
 | --- | --- | --- |
-| GET | `/api/api-keys` | JWT |
+| GET | `/api/api-keys` | JWT — each row carries `unowned` (minted before owners: listed under "No owner") and `adoption_error` / `adoption_failed_at` ("adoption failing"). Revokes, with act `idle`, the caller's keys that lapsed before listing them: an unowned key unused 30 days, an adoption successor unused 24 hours (GRPH-2722) |
 | POST | `/api/api-keys` | JWT (plaintext returned once). Optional `origin`: `web`, `gban_setup`, `gban_swamp_setup`, `fleet` or `quickstart` (anything else is 422); omitted stores NULL (unknown), and the key is returned with `origin` on every read |
+| POST | `/api/api-keys/adopt` | JWT with a session (`gban login`) — body `{key}`, the plaintext of a key minted before owners (GRPH-2722). Mints a successor owned by the caller's session (same name, scopes, roles, tiers, project, PRD, origin, fixed expiry) and returns `{state: "minted", id, adopts_key_id, plaintext}` once; the old key stays live until the successor's first successful call. `{state: "owned", id}` when the key already has an owner (nothing minted). 404 for a missing or another person's key, 410 for a revoked, expired or lapsed one, 422 for a token with no session id, 401 for a signed-out session; the last two also mark the old key "adoption failing" |
+| POST | `/api/api-keys/adopt/failed` | JWT — body `{key, error}`; records the last error on the old unowned key (`adoption_error`, `adoption_failed_at`) so the keys page marks it "adoption failing". Nothing retries; the next gban/gbfleet run tries again. 404 for a key the caller does not hold, 409 for an owned key |
+| POST | `/api/api-keys/adopt/confirm` | `X-API-Key` = the successor — its first successful call, which revokes the key it adopts (`revoked_act: adoption`, `successor_id` set). Returns `{id, adopted}`; gban writes the new key into its key file only after this answers |
 | POST | `/api/api-keys/{id}/rotate` | JWT — body `{expires_in_days}`; mints an identical replacement (name, scopes, roles, tool_tiers, posture, project, origin) and revokes the old row in ONE transaction; plaintext returned once. 404 for another user's or a missing row; 409 for a revoked row, a `sync` row, a fleet-wave row, or a `gban_setup` / `gban_swamp_setup` row (rerun the command instead) |
 | DELETE | `/api/api-keys/{id}` | JWT — **revokes**; the row stays, marked `revoked`, and authenticates no one |
 
