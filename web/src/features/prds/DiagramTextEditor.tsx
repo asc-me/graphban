@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import { cn } from "@/lib/cn";
+import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { Markdown, parseSketch } from "@/lib/markdown";
 
 /** A fenced diagram in a document body. Offsets cover the fence's inner text only,
@@ -69,6 +70,11 @@ export function diagramBlocks(body: string): DiagramBlock[] {
  *  An empty fence has innerEnd === innerStart, so the closer is the next character.
  *  A non-empty splice then needs a trailing newline, or the closer no longer starts
  *  a line, the fence is unclosed, and the editor drops the rest of the document. */
+/** The diagram fences in document order. Prose edits leave this alone; a diagram edit does not. */
+export function diagramFenceSignature(body: string): string {
+  return diagramBlocks(body).map((block) => `${block.lang}\n${block.text}`).join("\n\n");
+}
+
 export function replaceDiagramText(body: string, index: number, text: string): string {
   const block = diagramBlocks(body)[index];
   if (!block) return body;
@@ -174,15 +180,22 @@ function DiagramTextEditor({
   inset,
   onText,
   onClose,
+  diagramLocked,
 }: {
   block: DiagramBlock;
   readOnly?: boolean;
   inset?: boolean;
   onText: (text: string) => void;
   onClose: () => void;
+  diagramLocked?: { prdId: string };
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="diagram-text-editor">
+      {diagramLocked && (
+        <div className={cn("flex-none", inset ? "" : "px-5")}>
+          <DiagramBaselineRefusal prdId={diagramLocked.prdId} />
+        </div>
+      )}
       <div className={cn("flex flex-none items-center gap-2 py-2", inset ? "" : "border-b border-line px-5")}>
         <button
           type="button"
@@ -203,7 +216,7 @@ function DiagramTextEditor({
           aria-label="Diagram source"
           data-testid="diagram-source"
           spellCheck={false}
-          onChange={readOnly ? undefined : (e) => onText(e.target.value)}
+          onChange={(e) => onText(e.target.value)}
           className={cn(
             "min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none",
             readOnly && "cursor-default text-muted",
@@ -225,6 +238,7 @@ export function DiagramTextSlot({
   onBody,
   readOnly,
   inset,
+  diagramLocked,
   children,
 }: {
   body: string;
@@ -232,6 +246,8 @@ export function DiagramTextSlot({
   readOnly?: boolean;
   /** Set when the slot sits inside a padded, scrolling document rather than the PRD split. */
   inset?: boolean;
+  /** An approved PRD: opening a diagram as text names the rebaseline action and does not write. */
+  diagramLocked?: { prdId: string };
   children: React.ReactNode;
 }) {
   const blocks = diagramBlocks(body);
@@ -278,7 +294,11 @@ export function DiagramTextSlot({
           block={open}
           readOnly={readOnly}
           inset={inset}
-          onText={(text) => onBody(replaceDiagramText(body, open.index, text))}
+          diagramLocked={diagramLocked}
+          onText={(text) => {
+            if (readOnly || diagramLocked) return;
+            onBody(replaceDiagramText(body, open.index, text));
+          }}
           onClose={() => setOpenIndex(null)}
         />
       ) : (

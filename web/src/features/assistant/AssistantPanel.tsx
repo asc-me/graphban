@@ -2,13 +2,15 @@ import { ArrowUp, Check, Sparkles, User as UserIcon, X } from "lucide-react";
 import * as React from "react";
 
 import { api } from "@/lib/api";
+import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { Markdown } from "@/lib/markdown";
 import type { AssistantProvider, ProposedAction } from "@/lib/types";
 
 /** AL-175: the in-app assistant, scoped to one item or PRD. Streams a turn over SSE and
  *  surfaces the writes it proposes as approve/reject cards — nothing mutates until you
  *  approve (the AL-177 propose-then-approve guarantee). */
-type Msg = { role: "user" | "assistant"; content: string; proposed: ProposedAction[] };
+type ShownAction = ProposedAction & { refusal?: string };
+type Msg = { role: "user" | "assistant"; content: string; proposed: ShownAction[] };
 
 // Per-surface one-tap prompts that seed the conversation (AL-178) — preset opening
 // messages, not new backend logic. Items split by whether they're tagged a bug.
@@ -158,9 +160,20 @@ export function AssistantPanel({
   async function decide(mi: number, pi: number, approve: boolean) {
     const action = messages[mi].proposed[pi];
     const res = approve ? await api.applyAction(action.id) : await api.rejectAction(action.id);
+    const result = "result" in res ? res.result : "";
+    // Approving a diagram edit on an approved PRD leaves the proposal pending and names
+    // request_rebaseline. Showing that is the refusal; a silent pending card is not one.
+    const refusal = approve && isDiagramProposal(action) && res.status !== "applied"
+      && result.includes("request_rebaseline")
+      ? result
+      : "";
     setMessages((m) => m.map((msg, i) => i !== mi ? msg : {
       ...msg,
-      proposed: msg.proposed.map((p, j) => j !== pi ? p : { ...p, status: res.status as ProposedAction["status"] }),
+      proposed: msg.proposed.map((p, j) => j !== pi ? p : {
+        ...p,
+        status: res.status as ProposedAction["status"],
+        refusal,
+      }),
     }));
   }
 
@@ -231,6 +244,12 @@ export function AssistantPanel({
                   </div>
                   {isDiagramProposal(a) && <DiagramProposal action={a} />}
                   <p className="text-[12px] text-fg-2">{a.summary}</p>
+                  {a.refusal && (
+                    <div className="mt-2">
+                      <p data-testid="diagram-proposal-refusal" className="text-[12px] text-fg-2">{a.refusal}</p>
+                      {entityType === "prd" && <DiagramBaselineRefusal prdId={entityId} />}
+                    </div>
+                  )}
                   {a.status === "pending" ? (
                     <div className="mt-2 flex items-center gap-2">
                       <button onClick={() => decide(mi, pi, true)} data-testid="proposal-approve"
