@@ -8721,6 +8721,194 @@ def _unchanged_read_path(raw: str, token: str) -> bool:
     return True
 
 
+# GRPH-2751. "The watcher reads `fleet_spend_cap`" names a setting the behavior is
+# compared against. The file that defines the setting is not the work; the work is
+# the file whose summary states the behavior the section is changing, in another tree.
+_READ_OR_COMPARE = re.compile(
+    r"\b(?:reads?|reading|compares?|comparing|compared)\b",
+    re.IGNORECASE,
+)
+_BEHAVIOR_WORD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def _norm_words(text: str) -> list[str]:
+    """Lowercased words, possessives folded (`watcher's` and `watcher` are one word)."""
+    flat = (text or "").lower().replace("\u2019", "'")
+    flat = re.sub(r"'s\b", "", flat)
+    return _BEHAVIOR_WORD.findall(_FENCED_BLOCK.sub(" ", flat))
+
+
+def _nearest_governing_verb(before: str) -> str:
+    """`read` or `write` for the verb closest to the end of `before`, else ""."""
+    last_at = -1
+    kind = ""
+    for pattern, name in ((_READ_OR_COMPARE, "read"), (_CHANGES_THE_NAME, "write")):
+        for match in pattern.finditer(before or ""):
+            if match.start() >= last_at:
+                last_at = match.start()
+                kind = name
+    return kind
+
+
+def _symbols_only_read_or_compared(raw: str, heading: str = "") -> set[str]:
+    """Backticked symbols whose every mention is the object of read or compare.
+
+    "`load_key` reads the key" is the subject doing the reading: the file that
+    defines it is the work. "The watcher reads `fleet_spend_cap`" is the object,
+    a value the behavior is compared against. One mention the section changes
+    keeps the symbol out of this set.
+
+    A heading that itself says the work reads ("Limits a watcher reads") governs
+    a mention whose own sentence has no verb: P139 names `fleet_spend_cap` as
+    what "binds" both drains and watchers, with the read in the heading.
+    """
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    heading_reads = bool(_READ_OR_COMPARE.search(heading or ""))
+    if not heading_reads:
+        heading_reads = bool(_READ_OR_COMPARE.search((raw or "").split("\n", 1)[0]))
+    mentions: dict[str, list[str]] = {}
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = " ".join(span.group(1).split())
+        if not _is_symbol_name(token):
+            continue
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
+        start = ends[-1] if ends else 0
+        mentions.setdefault(token, []).append(body[start:span.start()])
+
+    def mention_is_read(before: str) -> bool:
+        verb = _nearest_governing_verb(before)
+        if verb == "write":
+            return False
+        if verb == "read":
+            return True
+        return heading_reads
+
+    return {token for token, befores in mentions.items()
+            if befores and all(mention_is_read(b) for b in befores)}
+
+
+def _behavior_of_reads(nodes, text: str, symbols: set[str],
+                       definitions: set[str]) -> list[tuple[str, str]]:
+    """Files in another tree where a read-only symbol's behavior lives (GRPH-2751).
+
+    `symbols` are names the section only reads or compares against. `definitions`
+    are the files that define them. A file qualifies when it sits in a different
+    tree from every definition and either its summary repeats four words the
+    section writes, or its file name is a word of the section and the summary
+    shares two longer words with it. Tests are not the behavior. At most
+    `_TP_MAX` files, phrase matches first.
+    """
+    if not symbols or not definitions:
+        return []
+    section_words = _norm_words(text)
+    section = " ".join(section_words)
+    section_set = set(section_words)
+    section_long = {w for w in section_set if len(w) >= 5}
+    def_areas = {touchpoint_area(p) for p in definitions if touchpoint_area(p)}
+    named = ", ".join(f"`{s}`" for s in sorted(symbols))
+    phrase_hits: list[tuple[str, str]] = []
+    stem_hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for n in nodes:
+        raw_path = getattr(n, "path", "") or ""
+        if "::" in raw_path:
+            continue
+        path = _node_file(n)
+        if not path or path in seen or path in definitions or _definition_rank(path):
+            continue
+        area = touchpoint_area(path)
+        if not area or area in def_areas:
+            continue
+        summary = getattr(n, "summary", "") or ""
+        words = _norm_words(summary)
+        phrase = ""
+        for i in range(0, max(len(words) - 3, 0)):
+            cand = " ".join(words[i:i + 4])
+            long = [w for w in cand.split() if len(w) >= 5]
+            if len(long) >= 3 and cand in section:
+                phrase = cand
+                break
+        stem = _node_stem(path).lower()
+        shared = {w for w in words if len(w) >= 5} & section_long
+        if phrase:
+            why = (f"the section reads or compares {named}; this file's summary "
+                   f"says \"{phrase}\"")
+            phrase_hits.append((path, why))
+        elif len(stem) >= 4 and stem in section_set and len(shared) >= 2:
+            why = (f"the section reads or compares {named}; `{stem}` is the behavior "
+                   "it changes and this file's summary describes it")
+            stem_hits.append((path, why))
+        else:
+            continue
+        seen.add(path)
+    return (phrase_hits + stem_hits)[:_TP_MAX]
+
+
+def _files_defining_symbols(nodes, symbols: set[str], entries: list[dict]) -> set[str]:
+    """Files that define `symbols`, from graph nodes and from placement evidence."""
+    want = {s.lower() for s in symbols}
+    found: set[str] = set()
+    for entry in entries:
+        match = _NAMES_BACKTICK.search(entry.get("evidence") or "")
+        if match and match.group(1).lower() in want:
+            found.add(entry["path"].split("::", 1)[0])
+    for n in nodes:
+        raw_path = getattr(n, "path", "") or ""
+        name = (getattr(n, "name", "") or "").strip().lower()
+        file, sep, member = raw_path.partition("::")
+        if not file:
+            continue
+        if sep and (member.lower() in want or name in want):
+            found.add(file)
+        elif name in want:
+            found.add(file)
+    return found
+
+
+def _place_behavior_of_reads(out: list[dict], nodes, raw: str, section: str) -> list[dict]:
+    """Swap definition files of read-only symbols for the behavior those reads serve.
+
+    GRPH-2751. P139's "Limits a watcher reads" named `fleet_spend_cap` and
+    `org_spend_limit` and was given only the backend files that define them.
+    The work is the watcher spend check in `fleet/`. Runs after `_TP_MAX` so a
+    weak search hit cannot crowd the behavior file off the item. Definition
+    files stay when the graph places no behavior file, so a section is not
+    left with nothing.
+    """
+    read_syms = _symbols_only_read_or_compared(raw, heading=section)
+    if not read_syms:
+        return out
+    defs = _files_defining_symbols(nodes, read_syms, out)
+    # Only when those definition files are the proposal: P92 D1's heading says
+    # "reads" and names guidance files the section does not change, and those
+    # files are already absent. Replacing an empty proposal would put them back.
+    if not defs or not any(e["path"].split("::", 1)[0] in defs for e in out):
+        return out
+    behavior = _behavior_of_reads(nodes, raw, read_syms, defs)
+    if not behavior:
+        return out
+    named_defs = {e["path"].split("::", 1)[0] for e in out
+                  if _text_names_path(raw, e["path"].split("::", 1)[0])}
+    drop = defs - named_defs
+    kept = [e for e in out if e["path"].split("::", 1)[0] not in drop]
+    have = {e["path"] for e in kept}
+    have_areas = {touchpoint_area(p) for p in have}
+    def_areas = {touchpoint_area(p) for p in defs}
+    for path, why in behavior:
+        if path in have or _is_read_only_path(raw, path):
+            continue
+        area = touchpoint_area(path)
+        # A tree the proposal already holds, other than the definition tree we
+        # just left, already has the work: do not pile extra files onto it.
+        if area and area in have_areas and area not in def_areas:
+            continue
+        kept.append({"path": path, "evidence": why, "create": False})
+        have.add(path)
+        if area:
+            have_areas.add(area)
+    return kept
+
+
 #: A component phrase: "the PRD editor", "shared Markdown component", "in-app assistant".
 _UI_PHRASE = re.compile(
     r"\b((?:[A-Za-z][\w'-]*\s+){0,4}?)(components?|editors?|renderers?|assistants?|"
@@ -9070,7 +9258,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     Markdown component"), and onto a UI section the graph left with no `web/` file, so a
     web-only PRD is not blocked for no touchpoints (GRPH-2680). A tool named only as an
     existing read path that does not change ("read through `get_prd`, with no new
-    storage") is not a touchpoint. A section that names a new library also gets that
+    storage") is not a touchpoint. A symbol named only as something the section
+    reads or compares against (`fleet_spend_cap` under "Limits a watcher reads")
+    places the files in another tree where that behavior lives, not only the
+    file that defines the symbol (GRPH-2751). A section that names a new library also gets that
     area's manifest and lockfile when the project's graph has them; one that says the
     box answers, resolves or serves a request gets the router directory the graph's
     own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
@@ -9270,6 +9461,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # After the cap. These are consequences of a path already placed; a weak hit
     # must not be what crowds the lockfile or the sibling test off the item.
     # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
+    out = _place_behavior_of_reads(out, nodes, raw, section)
     return _augment_touchpoints(out, raw, nodes)
 
 
@@ -10721,6 +10913,67 @@ def propose_introduced_links(
     return edges
 
 
+def propose_shared_file_links(
+    order: list[str], touchpoints: dict[str, list[str]], existing: list[dict],
+    no_acceptance=frozenset(),
+) -> list[dict]:
+    """Later section depends on an earlier one when they share a file (GRPH-2751).
+
+    GRPH-P139's "Adapter check" and "Install and docs" shared `service.py` with
+    the Limits chain and got only `code` links, so a drain built them in
+    parallel and they collided. A `code` link does not hold an item out of the
+    ready set. When two proposed sections share a touchpoint and neither
+    already depends on the other, the later one in document order depends on
+    the earlier. Pairs already ordered, in either direction, are left alone.
+    A clause-less section is never a target.
+    """
+    adj: dict[str, set[str]] = {}
+    for edge in existing:
+        adj.setdefault(edge["section"], set()).add(edge["depends_on"])
+
+    def reaches(src: str, dst: str) -> bool:
+        seen: set[str] = set()
+        stack = [src]
+        while stack:
+            node = stack.pop()
+            if node == dst:
+                return True
+            if node in seen:
+                continue
+            seen.add(node)
+            stack.extend(adj.get(node, ()))
+        return False
+
+    files = {
+        section: {path.split("::", 1)[0] for path in paths if path}
+        for section, paths in touchpoints.items()
+    }
+    sections = [s for s in order if s in files]
+    seen = {(e["section"], e["depends_on"]) for e in existing}
+    edges: list[dict] = []
+    for i, earlier in enumerate(sections):
+        if earlier in no_acceptance:
+            continue
+        for later in sections[i + 1:]:
+            if later in no_acceptance or (later, earlier) in seen:
+                continue
+            shared = files[later] & files[earlier]
+            if not shared:
+                continue
+            if reaches(later, earlier) or reaches(earlier, later):
+                continue
+            named = ", ".join(sorted(shared)[:3])
+            seen.add((later, earlier))
+            adj.setdefault(later, set()).add(earlier)
+            edges.append({
+                "section": later, "depends_on": earlier,
+                "why": (f"shares files with {earlier} ({named}), "
+                        "so it builds after it"),
+                "matched": named, "inferred": True,
+            })
+    return edges
+
+
 # GRPH-2740. A page the section IS, against a page it only mentions. "The web page"
 # is accepted entirely by frontend tests. "Signed-in state" says "the page shows"
 # and is accepted by the machines API: the page is where that state is read.
@@ -11546,7 +11799,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     the one before it, in piece order, so a drain never builds two pieces editing one
     file at the same time (GRPH-2730). Each piece's ``depends_on_piece`` names that
     heading in the dry run, and ``create=True`` writes it as a dependency link; pieces
-    that share no touchpoint keep only the semantic split link."""
+    that share no touchpoint keep only the semantic split link. Two sections whose
+    proposed items share a touchpoint and that no other edge already orders get the
+    same treatment: the later section depends on the earlier, in document order
+    (GRPH-2751)."""
     from app.services import design_sets as design_svc
     from app.services import links as links_svc
 
@@ -12279,6 +12535,29 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if design_svc.mentions_ui(f"{title}\n{text}") and design_svc.named_design(
                 db, prd.id, title, text) is None:
             ui_without_design.append(title)
+    # GRPH-2751. After overrides and the UI split, so the files compared are the
+    # ones about to be filed. Dry-run `depends_on` is rewritten to match.
+    tps_by_section: dict[str, list[str]] = {}
+    for pr in proposals:
+        paths = list(pr.get("touchpoints") or [])
+        for sub in pr.get("sub_items") or []:
+            paths.extend(sub.get("touchpoints") or [])
+        tps_by_section[pr["section"]] = paths
+    shared_edges = propose_shared_file_links(
+        universe, tps_by_section, edges, clauseless)
+    if shared_edges:
+        edges = [*edges, *shared_edges]
+        edges, shared_cycles = break_link_cycles(edges, universe)
+        link_cycles = [*link_cycles, *shared_cycles]
+        depends_by_section = {}
+        for edge in edges:
+            entry = {"section": edge["depends_on"], "why": edge["why"],
+                     "matched": edge["matched"]}
+            if edge.get("existing"):
+                entry["items"] = [key for _iid, key in covering.get(edge["depends_on"], [])]
+            depends_by_section.setdefault(edge["section"], []).append(entry)
+        for pr in proposals:
+            pr["depends_on"] = depends_by_section.get(pr["section"], [])
     created = []
     links: list[dict] = []
     # section -> the items this call filed for it. A split files several; a dependency of
