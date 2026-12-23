@@ -7,7 +7,6 @@ import subprocess
 import sys
 import textwrap
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -51,21 +50,40 @@ def test_a_plan_past_the_deadline_exits_non_zero_and_says_so(quiet_cli, monkeypa
     on the timeout and the exit-code assert fails."""
     cli, until_mod = quiet_cli
     release = threading.Event()
+    plan_started = threading.Event()
+    plan_finished = threading.Event()
     calls: list[str] = []
 
     def stuck_plan(*_a, **_k):
         calls.append("plan")
+        plan_started.set()
         release.wait(30)
+        plan_finished.set()
         return dict(_PLAN)
 
     monkeypatch.setattr(until_mod, "plan", stuck_plan)
     monkeypatch.setattr(cli, "DRY_RUN_DEADLINE_S", 0.3)
-    started = time.monotonic()
+    # GRPH-2774: the 0.3s budget times the plan, not the setup before it. On a loaded
+    # Windows runner the git remote/base-ref reads spent the whole budget before plan()
+    # ran, so `calls` stayed empty. Stub those reads, and start the join's clock only
+    # once plan() has actually started, so no runner load can fail this test before the
+    # behaviour it names (a started plan missing the deadline) is exercised.
+    monkeypatch.setattr(cli, "remote_for", lambda _repo: "origin")
+    monkeypatch.setattr(cli, "default_ref", lambda _repo, _remote: "origin/main")
+    real_join = threading.Thread.join
+
+    def join_after_plan_start(self, timeout=None):
+        if self.name == "gbfleet-dry-run-plan":
+            assert plan_started.wait(30), "the dry-run reader never reached plan()"
+        return real_join(self, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", join_after_plan_start)
     try:
         code = cli.main(_argv(git_repo))
+        abandoned_while_stuck = not plan_finished.is_set()
     finally:
         release.set()
-    assert time.monotonic() - started < 10
+    assert abandoned_while_stuck, "the deadline waited for the plan instead of abandoning it"
     assert code != 0
     assert calls == ["plan"]
     captured = capsys.readouterr()
