@@ -155,6 +155,13 @@ to the same hundredth; the scaled triples are not one typed default.
 - `tests/test_reservation_waits.py`: 1.032/1.456/1.439s, scaled 1.022/1.361/1.305, median 1.30.
 - `tests/test_review_head_commit.py`: 2.075/2.494/2.433s, scaled 2.055/2.332/2.207, median 2.21.
 - `tests/test_spec_ids.py`: 6.845/6.865/6.888s, scaled 6.777/6.419/6.248, median 6.42.
+
+On 2026-12-22 `tests/test_decompose_p138.py` (GRPH-2740) was the file that
+put the unweighted count at 26. Three serial Postgres passes beside 34
+reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.27),
+263 passed each pass: 0.509/0.547/0.524s. The references ran at 1.0262x,
+0.9731x and 0.9545x, so each pass divided by that pass's ratio is
+0.496/0.562/0.549, median 0.55.
 """
 from __future__ import annotations
 
