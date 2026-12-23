@@ -132,6 +132,7 @@
 "tests/test_decompose_context.py": 2.23,
 "tests/test_decompose_fixture_dirs.py": 0.74,
 "tests/test_decompose_held_clauses.py": 2.81,
+"tests/test_decompose_layer_examples.py": 0.67,
 "tests/test_decompose_links.py": 3.31,
 "tests/test_decompose_named_paths.py": 1.51,
 "tests/test_decompose_new_names.py": 1.0,

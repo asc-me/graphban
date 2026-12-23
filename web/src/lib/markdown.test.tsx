@@ -2,6 +2,11 @@
  * GRPH-2142 — the shared markdown renderer drops HTML comments, renders an ordered list that
  * follows a blank line or a heading, and is what the item drawer's description renders through.
  */
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
@@ -348,6 +353,89 @@ describe("GRPH-2702 sketch fences", () => {
     expect(parsed.scene.arrows[0].label).toBeUndefined();
     expect(serialiseSketch(parsed.scene)).toBe(text);
   });
+});
+
+describe("GRPH-2706 mermaid failure and security", () => {
+  it("renders a mermaid block that does not parse as its source plus the parser reason, never an empty diagram", async () => {
+    const body = "not a diagram at all";
+    const { container } = render(<Markdown source={"```mermaid\n" + body + "\n```"} />);
+    const figure = await screen.findByTestId("mermaid-unrendered", {}, { timeout: 15000 });
+    expect(figure.querySelector("[data-testid=mermaid-reason]")!.textContent).toBe(
+      "did not render: No diagram type detected matching given configuration for text: not a diagram at all\n" +
+        "To use a plugin's diagram, register it with registerPlugins or @mermaid-js/plugin-autoload.",
+    );
+    expect(figure.querySelector("[data-testid=mermaid-source]")!.textContent).toBe(body);
+    expect(figure.querySelector("svg")).toBeNull();
+    expect(container.querySelector("[data-testid=mermaid-diagram]")).toBeNull();
+    expect(figure.textContent?.trim()).not.toBe("");
+  });
+
+  it("says an empty mermaid block is empty and draws nothing", () => {
+    const { container } = render(<Markdown source={"```mermaid\n\n```"} />);
+    expect(screen.getByTestId("mermaid-reason").textContent).toBe("did not render: the diagram is empty");
+    expect(screen.getByTestId("mermaid-source").textContent).toBe("");
+    expect(container.querySelector("svg")).toBeNull();
+    expect(container.querySelector("[data-testid=mermaid-diagram]")).toBeNull();
+  });
+
+  it("does not load mermaid on a page with no mermaid block", async () => {
+    const mermaid = (await import("mermaid")).default;
+    const spy = vi.spyOn(mermaid, "initialize");
+    render(<Markdown source={"# Hello\n\nNo diagram here."} />);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("runs mermaid in strict mode and renders no HTML label, click callback or script tag", async () => {
+    const callback = vi.fn();
+    (window as unknown as { callback: () => void }).callback = callback;
+    const mermaid = (await import("mermaid")).default;
+    const spy = vi.spyOn(mermaid, "initialize");
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      '  A["<b>Hi</b><script>alert(1)</script>"]',
+      "  click A callback",
+      "```",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} />);
+    const diagram = await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(diagram.querySelector("svg")).not.toBeNull();
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ securityLevel: "strict" }));
+    expect(diagram.querySelector("script")).toBeNull();
+    expect(diagram.querySelector("b")).toBeNull();
+    expect(diagram.innerHTML).not.toContain("<script");
+    expect(diagram.innerHTML).not.toContain("<b>");
+    expect(diagram.innerHTML.toLowerCase()).not.toContain("onclick");
+    expect(diagram.innerHTML.toLowerCase()).not.toContain("javascript:");
+    expect(callback).not.toHaveBeenCalled();
+    expect(container.querySelector("script")).toBeNull();
+    spy.mockRestore();
+    delete (window as unknown as { callback?: unknown }).callback;
+  });
+
+  it("keeps the mermaid renderer out of the main bundle", () => {
+    // The public entry (mermaid/dist/index.js) statically imports @mermaid-js/mermaid-base,
+    // the module that defines render and initialize. registry.js there throws this text
+    // from detect(), which render calls. CALLBACK_IGNORED lives only in diagram packages
+    // that registry.gen.js lazy-loads, so it stays out of main even when mermaid core does not.
+    const coreMarker = "No diagram type detected matching given configuration";
+    const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    execFileSync("pnpm", ["exec", "vite", "build"], { cwd: webRoot, stdio: "pipe", timeout: 180000 });
+    const html = readFileSync(path.join(webRoot, "dist/index.html"), "utf8");
+    const mainRef = html.match(/assets\/main-[^"]+\.js/)?.[0];
+    expect(mainRef, html).toBeTruthy();
+    const main = readFileSync(path.join(webRoot, "dist", mainRef!), "utf8");
+    expect(main).not.toContain(coreMarker);
+    const others = readdirSync(path.join(webRoot, "dist/assets")).filter(
+      (name) => name.endsWith(".js") && name !== path.basename(mainRef!),
+    );
+    const split = others.some((name) =>
+      readFileSync(path.join(webRoot, "dist/assets", name), "utf8").includes(coreMarker),
+    );
+    expect(split).toBe(true);
+  }, 180000);
 });
 
 const RESOLVED = "@code:web/src/App.tsx";
@@ -759,5 +847,91 @@ describe("GRPH-2705 citation checks", () => {
     expect(screen.getByTestId("sketch-diagram")).toBeTruthy();
     expect(screen.queryByTestId("citation-state")).toBeNull();
     expect(resolve).not.toHaveBeenCalled();
+  });
+});
+
+describe("GRPH-2709 diagram modes", () => {
+  it("opens a mermaid block the visual editor cannot parse in the text editor with a note", () => {
+    const source = ["```mermaid", "flowchart TD", "  A[Start] -->", "```"].join("\n");
+    render(<EditorHarness initial={source} />);
+    const note = screen.getByTestId("diagram-editor-note");
+    expect(note.textContent).toContain("could not parse");
+    expect(screen.getByTestId("diagram-text-editor")).toBeTruthy();
+    expect((screen.getByTestId("diagram-source") as HTMLTextAreaElement).value).toContain("A[Start] -->");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("text");
+  });
+
+  it("keeps one mode open, and switching from text to visual shows the edited text", () => {
+    render(<EditorHarness initial={"```mermaid\nflowchart TD\n  A[Start]\n```"} />);
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.queryByTestId("diagram-text-editor")).toBeNull();
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Start");
+
+    fireEvent.click(screen.getByTestId("diagram-mode-text"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("text");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    const area = screen.getByTestId("diagram-source") as HTMLTextAreaElement;
+    expect(area.value).toContain("A[Start]");
+
+    fireEvent.change(area, { target: { value: "flowchart TD\n  A[Ready]" } });
+    fireEvent.click(screen.getByTestId("diagram-mode-visual"));
+
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.queryByTestId("diagram-text-editor")).toBeNull();
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Ready");
+    expect(editedBody()).toBe("```mermaid\nflowchart TD\n  A[Ready]\n```");
+  });
+
+  it("re-parses on the way back to visual and stays in text when that edit does not parse", () => {
+    render(<EditorHarness initial={"```mermaid\nflowchart TD\n  A[Start]\n```"} />);
+    fireEvent.click(screen.getByTestId("diagram-mode-text"));
+    const area = screen.getByTestId("diagram-source") as HTMLTextAreaElement;
+    fireEvent.change(area, { target: { value: "flowchart TD\n  A[Start] -->" } });
+    fireEvent.click(screen.getByTestId("diagram-mode-visual"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("text");
+    expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    expect((screen.getByTestId("diagram-source") as HTMLTextAreaElement).value).toContain("A[Start] -->");
+    expect(editedBody()).toBe("```mermaid\nflowchart TD\n  A[Start] -->\n```");
+  });
+
+  it("keeps node ids and leaves untouched lines byte for byte after a mode round-trip", () => {
+    const source = ["```mermaid", "flowchart TD", "    A[Start]", "    B[End]", "%% keep", "```"].join("\n");
+    render(<EditorHarness initial={source} />);
+    fireEvent.click(screen.getByTestId("diagram-mode-text"));
+    fireEvent.click(screen.getByTestId("diagram-mode-visual"));
+    expect(editedBody()).toBe(source);
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Start");
+    fireEvent.change(screen.getByLabelText("Label for A"), { target: { value: "Ready" } });
+    expect(screen.getByLabelText("Label for A")).toHaveValue("Ready");
+    expect(screen.getByLabelText("Label for B")).toHaveValue("End");
+    expect(editedBody()).toBe(
+      ["```mermaid", "flowchart TD", "    A[Ready]", "    B[End]", "%% keep", "```"].join("\n"),
+    );
+  });
+
+  it("keeps an ER entity block in the visual editor, including a node the editor just added", () => {
+    const body = ["erDiagram", "  CUSTOMER ||--o{ ORDER : places", "  CUSTOMER {", "    string name", "  }"].join("\n");
+    render(<EditorHarness initial={["```mermaid", body, "```"].join("\n")} />);
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.queryByTestId("diagram-editor-note")).toBeNull();
+    expect(screen.getByTestId("diagram-editor").getAttribute("data-diagram-kind")).toBe("er");
+    fireEvent.click(screen.getByTestId("diagram-add-node"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("visual");
+    expect(screen.getByLabelText("Label for E1")).toHaveValue("E1");
+    expect(editedBody()).toBe(["```mermaid", body, "  E1 {", "  }", "```"].join("\n"));
+  });
+
+  it("opens an ER line outside an entity block, and an unclosed block, in the text editor", () => {
+    const stray = ["```mermaid", "erDiagram", "  CUSTOMER ||--o{ ORDER : places", "  nope", "```"].join("\n");
+    const { unmount } = render(<EditorHarness initial={stray} />);
+    expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
+    unmount();
+    const unclosed = ["```mermaid", "erDiagram", "  CUSTOMER {", "    string name", "```"].join("\n");
+    render(<EditorHarness initial={unclosed} />);
+    expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
+    expect(screen.queryByTestId("diagram-editor")).toBeNull();
   });
 });
