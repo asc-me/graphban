@@ -4200,10 +4200,11 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
 
     Here the child's push is the signal — the branch is on the remote at the child's own head —
     and the draft is opened while the claim is still held, so CI can attest `suite_green` while
-    the child waits. A draft proposes without demanding (see `propose`): the undeclared/behind
-    refusals are still measured at reap, and the merge gates still guard the landing. The reap
-    path is untouched: a child that never pushed is proposed there as before, and a branch this
-    already proposed reads "already proposed" at reap rather than opening a sibling.
+    the child waits. Undeclared files are measured before that draft opens, so a branch the
+    reap gate would withhold does not start CI. Behind-ness is still classified at reap, and
+    the merge gates still guard the landing. The reap path is untouched: a child that never
+    pushed is proposed there as before, and a branch this already proposed reads "already
+    proposed" at reap rather than opening a sibling.
 
     Cheap by construction: the remote is not asked until a running child has a commit beyond
     its base that has not been push-proposed, and then at most once per revision per
@@ -4213,7 +4214,7 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
                if c.running and c.base and c.branch and c.worktree is not None]
     if not pending:
         return
-    candidates = []
+    landed = []
     for child in pending:
         try:
             repo = _repo_of(child)
@@ -4229,18 +4230,6 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
         if (asked and asked[0] == head
                 and time.monotonic() - asked[1] < PUSH_PROPOSE_RECHECK_SECONDS):
             continue
-        candidates.append((child, repo, head))
-    if not candidates:
-        return
-    in_progress = _ids_with_status(client, "in_progress")
-    if in_progress is None:
-        # A client that cannot read items cannot tell a held claim from a handed-over one.
-        # The reap still proposes; nothing here reads an unread board as an empty one.
-        return
-    for child, repo, head in candidates:
-        items = [i for i in (child.held_items or []) if i and i in in_progress]
-        if not items:
-            continue
         try:
             remote = wt_mod.remote_name(repo, child.branch)
         except Exception:  # noqa: BLE001 — an unread remote is not a push
@@ -4250,8 +4239,24 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             continue  # committed but not pushed yet; ask again after the interval
         if not propose_mod.same_commit(remote.sha, head):
             continue  # the remote carries a different head; not this child's push to propose
+        landed.append((child, repo, head))
+    if not landed:
+        return
+    in_progress = _ids_with_status(client, "in_progress")
+    if in_progress is None:
+        # A client that cannot read items cannot tell a held claim from a handed-over one.
+        # The reap still proposes; nothing here reads an unread board as an empty one.
+        return
+    for child, repo, head in landed:
+        items = [i for i in (child.held_items or []) if i and i in in_progress]
+        if not items:
+            continue
         if not propose_mod.opens_prs(wave.capabilities):
             wave.pr_handoff[child.branch] = propose_mod.NO_GH_HANDOFF
+            continue
+        if _undeclared_before_push_propose(wave, child, repo, client):
+            # The child is still building and may still declare. Opening the draft now
+            # would hand CI a branch the reap gate would have withheld (GRPH-949).
             continue
         base = proposal_base(child.branch, base_branch)
         propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
@@ -4261,6 +4266,31 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             wave.proposed_on_push[child.branch] = head
             if first:
                 _note_push_ci_wait(wave, client, items, child.branch, head)
+
+
+def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
+                                    client: Graphban | None) -> bool:
+    """Whether a running child's pushed branch changed a file nobody declared (GRPH-2758).
+
+    Measured here, against the declaration as it stands now, because `propose_branch`
+    only refuses undeclared files that a prior measurement recorded. Opening the draft
+    without that measurement would start CI on a branch the reap gate exists to withhold.
+    A live worktree is not merged with the trunk here: the child is still writing it.
+    """
+    tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
+    try:
+        measured = tp_mod.measure(tree)
+    except (ValueError, OSError) as exc:
+        _note_once(wave, f"{child.branch}: touchpoints not measured before push-propose ({exc})")
+        return True  # unread is not a clean declaration
+    wave.touched[child.branch] = tp_mod.including_stream(
+        child.adapter, measured, child.stdout_text())
+    wave.undeclared.pop(child.branch, None)
+    _note_touchpoints(wave, child, client)
+    missing = wave.undeclared.get(child.branch) or []
+    if not missing:
+        return False
+    return _undeclared_mode(client) != "warn"
 
 
 def _note_push_ci_wait(wave: Wave, client: Graphban | None, items: list[str],
