@@ -2173,6 +2173,12 @@ def _prd_arg_refused(exc: BaseException) -> bool:
     return "prd_id" in text or "does not take" in text
 
 
+def _scope_arg_refused(exc: BaseException) -> bool:
+    """An old server that has not heard of a scoped `search_items` argument."""
+    text = f"{exc} {getattr(exc, 'hint', '')}".lower()
+    return (_prd_arg_refused(exc) or "line_id" in text or "scopes" in text)
+
+
 def blocker_left_alone(text: str, tags: list | None) -> bool:
     """A person, a decision, a typed wait, a blocking-fix filing, or a fleet hold.
 
@@ -5744,27 +5750,29 @@ class Merger:
         if not self.enabled or self.disabled_because:
             return
         self._load_verified()
-        kwargs: dict = {"status": "done", "fields": "full", "limit": 10_000}
-        if self.prd_id:
-            kwargs["prd_id"] = self.prd_id
-        try:
-            payload = self.client.call("search_items", **kwargs)
-        except NotPermitted as exc:
-            self._disable(f"cannot read done items: {exc}")
+        rows = self._done_rows_in_scope()
+        if rows is None:
             return
-        except ToolFailed as exc:
-            if not (self.prd_id and _prd_arg_refused(exc)):
-                return
-            try:
-                payload = self.client.call(
-                    "search_items", status="done", fields="full", limit=10_000)
-            except (ToolFailed, ServerUnreachable, NotPermitted):
-                return
-        except ServerUnreachable:
-            return
-        rows = payload.get("results") if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            return
+        listed = {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)}
+        # A scoped listing does not return a watched item whose scope left the
+        # merge set. `_drop_outside_merge_set` needs that row: unread is not a
+        # withdrawal, so without the read a turned-off opt-in would keep landing.
+        if self.scopes is not None:
+            for item_id in list(self.watching):
+                if item_id in listed:
+                    continue
+                # An unread row stays out of `listed`. `_drop_outside_merge_set`
+                # leaves a watching id it was not given, so a failed read is not
+                # a withdrawal. The skip stays outside the handler: `except:
+                # continue` is bandit B112.
+                got = None
+                try:
+                    got = self.client.call("get_item_details", id=item_id) or {}
+                except Exception:  # noqa: BLE001 — unread is not a withdrawal
+                    got = None
+                if isinstance(got, dict) and got.get("id"):
+                    listed[item_id] = got
+                    rows.append(got)
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -5830,8 +5838,79 @@ class Merger:
                 continue
             self._seen.add(item_id)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
-        self._drop_outside_merge_set(
-            {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)})
+        self._drop_outside_merge_set(listed)
+
+    def _done_search_args(self) -> dict | None:
+        """`search_items` kwargs for this merger's done listing, or None for no search.
+
+        GRPH-2754. A `--line` run used to ask for every done item in the project and
+        filter in Python (GRPH-1719). On this board that full read is tens of
+        megabytes and outlasts the client's 30s deadline, so discovery returned as
+        if nothing were done and a signed-off PR opened by an earlier run stayed a
+        draft. The wait pass already asks with `line_id` / `scopes`; this is the
+        same filter, applied before the read.
+        """
+        args: dict = {"status": "done", "fields": "full", "limit": 10_000}
+        if self.prd_id:
+            args["prd_id"] = self.prd_id
+            return args
+        if self.line_id:
+            args["line_id"] = self.line_id
+            return args
+        if self.scopes is not None:
+            prds, lines = self.scopes
+            payload = (
+                [{"kind": "prd", "scope": key} for key in sorted(prds)]
+                + [{"kind": "line", "scope": key} for key in sorted(lines)]
+            )
+            if not payload:
+                return None
+            args["scopes"] = payload
+        return args
+
+    def _done_rows_in_scope(self) -> list[dict] | None:
+        """Done rows this merger may land, or None when the listing was not read.
+
+        None is unread, not empty: a timeout must not look like a board with
+        nothing to merge. An empty merge set is a search that is not made.
+        """
+        kwargs = self._done_search_args()
+        if kwargs is None:
+            return []
+        rows: list[dict] = []
+        offset = 0
+        limit = int(kwargs.get("limit") or 10_000)
+        scoped = bool(kwargs.get("prd_id") or kwargs.get("line_id") or "scopes" in kwargs)
+        unscoped = False
+        while offset <= 10_000:
+            page_args = dict(kwargs)
+            page_args["offset"] = offset
+            page_args["limit"] = limit
+            if unscoped:
+                page_args = {"status": "done", "fields": "full",
+                             "limit": limit, "offset": offset}
+            try:
+                payload = self.client.call("search_items", **page_args)
+            except NotPermitted as exc:
+                self._disable(f"cannot read done items: {exc}")
+                return None
+            except ToolFailed as exc:
+                if unscoped or not (scoped and _scope_arg_refused(exc)):
+                    return None
+                unscoped = True
+                continue
+            except ServerUnreachable as exc:
+                observe.emit("merge_unread",
+                             detail=f"done items unread: {exc}")
+                return None
+            page = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(page, list):
+                return None
+            rows.extend(row for row in page if isinstance(row, dict))
+            if not (isinstance(payload, dict) and payload.get("has_more")):
+                break
+            offset += limit
+        return rows
 
     def _drop_outside_merge_set(self, rows: dict[str, dict]) -> None:
         """Stop landing an item whose scope left this cycle's merge set (GRPH-2729).
