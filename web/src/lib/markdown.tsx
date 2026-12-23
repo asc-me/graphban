@@ -39,8 +39,10 @@ import { projectPath, tagFromPath } from "@/lib/routes";
  *  A ```sketch fence is a freeform scene — shapes and arrows — drawn as SVG this module
  *  generates. The scene text is what is stored; raw SVG is not editable by those fields and
  *  is not safe to render as-is. A scene that does not parse is the source plus the reason,
- *  never a blank drawing. A ```mermaid fence is drawn by mermaid; one that cannot be drawn
- *  shows its source. A node label in either kind may carry `@code:`, `@item:`,
+ *  never a blank drawing. A ```mermaid fence is drawn by mermaid in strict security
+ *  mode, and only when a fence is on the page. One that does not parse, is empty,
+ *  or whose renderer fails to load shows its source and the reason — never a blank
+ *  diagram. A node label in either kind may carry `@code:`, `@item:`,
  *  `@prd:<id>#<section>` and `@stack:` citations. Each one links to that thing.
  *  A verdict of unresolved is drawn as unresolved, with its reason, and listed
  *  above the diagram — never as a resolved link. React escapes text. */
@@ -746,6 +748,19 @@ function CodeFence({ text }: { text: string }) {
   return <pre className={CODE_FENCE}>{text}</pre>;
 }
 
+function MermaidUnrendered({ source, reason }: { source: string; reason: string }) {
+  return (
+    <figure data-testid="mermaid-unrendered" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <figcaption data-testid="mermaid-reason" className="mb-2 text-[13px] text-fg-2">
+        {reason}
+      </figcaption>
+      <pre data-testid="mermaid-source" className="overflow-x-auto font-mono text-[12px] text-muted">
+        {source}
+      </pre>
+    </figure>
+  );
+}
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 interface CitationMarker {
@@ -854,28 +869,43 @@ function MermaidDiagram({
   const seq = React.useRef(0);
   const prepared = React.useMemo(() => withCitationMarkers(source), [source]);
   const [svg, setSvg] = React.useState<string | null>(null);
-  const [failed, setFailed] = React.useState(false);
+  const [failure, setFailure] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    if (source.trim() === "") return;
     let cancelled = false;
     const n = ++seq.current;
     const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
     setSvg(null);
-    setFailed(false);
+    setFailure(null);
     (async () => {
+      let mermaid: typeof import("mermaid").default;
       try {
         // A dynamic import keeps mermaid out of the main bundle until a fence is on the page.
-        const { default: mermaid } = await import("mermaid");
+        ({ default: mermaid } = await import("mermaid"));
+      } catch {
+        if (!cancelled) setFailure("did not render: the diagram renderer failed to load");
+        return;
+      }
+      if (cancelled) return;
+      if (!mermaid || typeof mermaid.render !== "function") {
+        setFailure("did not render: the diagram renderer failed to load");
+        return;
+      }
+      try {
+        // strict: no HTML labels, no click callbacks, no script. Diagram text cannot turn this off.
         mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
         const { svg: out } = await mermaid.render(id, prepared.source);
         if (cancelled) return;
         if (!out.includes("<svg")) {
-          setFailed(true);
+          setFailure("did not render: the diagram renderer returned no drawing");
           return;
         }
         setSvg(out);
-      } catch {
-        if (!cancelled) setFailed(true);
+      } catch (err) {
+        if (cancelled) return;
+        const message = err instanceof Error && err.message ? err.message : String(err);
+        setFailure(`did not render: ${message}`);
       }
     })();
     return () => {
@@ -883,7 +913,10 @@ function MermaidDiagram({
     };
   }, [prepared.source, reactId]);
 
-  if (failed) return <CodeFence text={source} />;
+  if (source.trim() === "") {
+    return <MermaidUnrendered source={source} reason="did not render: the diagram is empty" />;
+  }
+  if (failure) return <MermaidUnrendered source={source} reason={failure} />;
   if (!svg) {
     return (
       <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
@@ -895,7 +928,7 @@ function MermaidDiagram({
     <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
       <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
       <div
-        // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
+        // mermaid.render returns an SVG document. strict mode has refused HTML labels, click handlers and script.
         // Citation links are written into that SVG afterwards, from the label text mermaid kept.
         dangerouslySetInnerHTML={{ __html: annotateCitationSvg(svg, prepared.markers, citationVerdicts) }}
       />
