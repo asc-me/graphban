@@ -527,17 +527,21 @@ _P2_LATER = ["Citations", "Rendering and failure states", "Editing as text",
 #: "the text diff" and depend on Editing as text.
 _P2_EXPECTED = {
     "Citations": ["Diagram blocks"],
-    "Rendering and failure states": ["Diagram blocks"],
-    "Editing as text": ["Diagram blocks"],
+    # GRPH-2751. Rendering shares `web/src/lib/markdown.tsx` with Citations and
+    # neither already depended on the other, so the later section waits.
+    "Rendering and failure states": ["Diagram blocks", "Citations"],
+    "Editing as text": ["Diagram blocks", "Citations", "Rendering and failure states"],
     "Visual editor": ["Editing as text", "Diagram blocks"],
-    "Chat editing": ["Editing as text", "Diagram blocks"],
+    "Chat editing": ["Editing as text", "Diagram blocks", "Visual editor"],
     "Approved specs": ["Editing as text", "Visual editor", "Chat editing", "Diagram blocks"],
 }
 
 
 def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypatch):
     """Replay GRPH-P2: each section acting on a diagram block depends on Diagram blocks,
-    and Approved specs also depends on the three editor sections it builds on."""
+    and Approved specs also depends on the three editor sections it builds on.
+    Sections that share a file and were otherwise unordered also wait on the earlier
+    one (GRPH-2751)."""
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "Diagrams in specs", "body": _P2_BODY},
                       headers=auth).json()

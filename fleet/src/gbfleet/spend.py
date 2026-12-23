@@ -226,11 +226,33 @@ def _strict_hold(rows: list[dict]) -> tuple[str, str]:
     return text, key
 
 
-def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozenset(),
-           strict: bool = False) -> dict:
+def binding(deployment, org, own) -> tuple[int | None, str]:
+    """The lowest stated ceiling and which one it is (GRPH-2746).
+
+    `(None, "")` when deployment, org and `--cap` are all unstated: that is no spend
+    ceiling, and it is a reading of the three values, not of a missing read. A caller
+    that could not read the server limits must not call this with Nones it invented.
+    `0` is a ceiling that stops, the same as a drain's. A bool is not an int here.
+    """
+    stated: list[tuple[int, str]] = []
+    for value, name, floor in ((deployment, "deployment", 0), (org, "org", 0), (own, "--cap", 1)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < floor:
+            continue
+        stated.append((value, name))
+    if not stated:
+        return None, ""
+    return min(stated)
+
+
+def assess(rows: list[dict], cap: int | None, *, now: datetime, skip: set[str] = frozenset(),
+           strict: bool = False, source: str = "") -> dict:
     """`{"blocked": reason|"", "key": str, "spent": int, "unknown": [rows]}` for the window.
 
     `key` names the condition so a notice is posted once per condition, not once per cycle.
+    At the cap the key is `cap:<N>`. Past it the overage is part of the key (`cap:<N>:<over>`),
+    so a child that was started under the limit — or an org limit lowered while that child
+    still runs — and that then pushes the window further over posts a notice stating the new
+    amount, without a new start (GRPH-2748). The same amount still posts once.
     `unknown` names every attempt in the window that reported no tokens (`{"attempt", "item"}`,
     a cleared one excluded): spend that cannot be known, never folded in as a measured zero.
 
@@ -248,7 +270,10 @@ def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozen
         return {"blocked": text, "key": key, "spent": 0, "unknown": unknown}
     counted = sorted((_when(r), _tokens(r) or 0) for r in inside)
     used = sum(t for _, t in counted)
-    if used < cap:
+    # No ceiling: the window was still read, so a caller can say what was spent, and
+    # nothing is blocked on the total. `strict` already returned above when an
+    # unreported attempt holds the start.
+    if cap is None or used < cap:
         return {"blocked": "", "key": "", "spent": used, "unknown": unknown}
     # Room opens when enough of the oldest spend leaves the window to drop below the cap.
     running, opens = used, None
@@ -264,9 +289,17 @@ def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozen
         when = opens.isoformat(timespec="minutes")
     else:
         when = "unknown"
-    return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({used} spent). Not "
+    over = used - cap
+    spent_bit = f"{used} spent" + (f", {over} over" if over else "")
+    who = f"; the {source} limit binds" if source else ""
+    # Exactly at the cap keeps `cap:<N>`, so a pause while the total is unchanged posts
+    # nothing. Past the cap the overage is the condition: the posted notice has to name
+    # the current amount when a running child, or a limit the org lowered under that
+    # child, pushes the window further over without a new start (GRPH-2748).
+    key = f"cap:{cap}" if over <= 0 else f"cap:{cap}:{over}"
+    return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({spent_bit}{who}). Not "
                         f"starting new work; running children finish. Room opens at {when}"),
-            "key": f"cap:{cap}", "spent": used, "unknown": unknown}
+            "key": key, "spent": used, "unknown": unknown}
 
 
 def due(latest: dict | None, condition: str) -> bool:
@@ -321,13 +354,31 @@ def _warn_unknown(unknown: list[dict], directory: Path,
         "counted as 0 toward the cap")
 
 
-def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
+def _silent_limit_hold(adapter: str, cap: int, source: str) -> tuple[str, str]:
+    """Pause text and its condition key (GRPH-2749).
+
+    A ceiling is in force and this adapter prints no result record, so the total in the
+    window can never reach the ceiling. Starting would spend past the limit unseen. The
+    key names the limit, so a different ceiling posts again and the same one posts once.
+    """
+    who = source or "--cap"
+    named = f"the {adapter!r} adapter" if adapter else "the adapter"
+    text = (f"{named} reports no token usage, and the {who} limit of {cap} tokens "
+            f"per 24 hours is in force, so spend past it would be unseen. Not starting "
+            f"new work")
+    return text, f"silent:{who}:{cap}"
+
+
+def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Path, *,
          latest: Callable[[], dict | None],
          post: Callable[[str, str], None],
          notice: Callable[[str], None] = lambda text: None,
          log: Callable[[str], None] = lambda text: None,
          clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
          strict: bool = False,
+         limits: Callable[[], dict] | None = None,
+         reports: bool = True,
+         adapter: str = "",
          ) -> Callable[[], str]:
     """The check a watcher runs before each start: "" to go ahead, else why it must not.
 
@@ -343,31 +394,118 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
     An attempt that reported no tokens is spend unknown: by default it warns once per attempt
     and counts as 0 toward the cap, and work starts (GRPH-2713). `strict` (`--strict-spend`)
     is the owner's opt-in to the old hold — every unreported attempt in the window blocks
-    until a person clears them, posted once per set like the cap (GRPH-2737).
+    until a person clears them, posted once per set like the cap (GRPH-2737). With no ceiling
+    the same attempts are logged as unreported, not as a measured zero, and they do not block
+    unless `strict` is set (GRPH-2747).
+
+    `reports` is whether this watcher's adapter prints a result record (GRPH-2749). With no
+    ceiling, a silent adapter still runs. When a ceiling is in force — `--cap`, the org
+    limit, or the deployment limit — it pauses instead: counting the window as zero would
+    spend past that limit unseen. The notice names the adapter and which limit stopped it.
+    A limit that appears on a later cycle is read then, and the pause starts on that cycle.
+
+    `limits`, when given, is read once per cycle (`begin_cycle` marks the cycle) and is the
+    deployment and org ceilings. The lowest of those and `--cap` binds. All three unstated
+    is no ceiling: the check does not stop a start, and the start line says "no spend cap".
+    A limits read that fails, or a reply that omits `deployment` or `org`, starts nothing —
+    an unreadable ceiling is not "no ceiling" (GRPH-2746). The next cycle reads again.
     """
-    def check() -> str:
-        now = clock()
-        try:
-            rows = fetch(now - WINDOW)
-        except Exception as exc:  # noqa: BLE001 — any read failure blocks, never starts
-            return f"spend cap could not be checked ({exc}); not starting new work"
-        got = assess(rows, cap, now=now, skip=cleared(directory), strict=strict)
-        if not strict:
-            _warn_unknown(got["unknown"], directory, post, notice, log)
-        if not got["blocked"]:
-            return ""
+    state: dict = {"gen": 0, "seen": -1, "value": None, "error": None}
+
+    def begin_cycle() -> None:
+        state["gen"] += 1
+
+    def _current() -> tuple[int | None, str, str]:
+        """`(cap, source, unread)`. `unread` is why nothing may start; empty when the
+        ceiling was read (including the reading "nothing is stated")."""
+        if limits is None:
+            if cap is None:
+                return None, "", "spend limits were not read; not starting new work"
+            return cap, "", ""
+        if state["seen"] != state["gen"]:
+            state["seen"] = state["gen"]
+            try:
+                got = limits()
+                if not isinstance(got, dict) or "deployment" not in got or "org" not in got:
+                    raise ValueError("spend limits reply did not say deployment and org")
+                state["value"] = got
+                state["error"] = None
+            except Exception as exc:  # noqa: BLE001 — an unreadable ceiling blocks, never starts
+                state["value"] = None
+                state["error"] = exc
+        if state["error"] is not None:
+            return None, "", (f"spend limits could not be read ({state['error']}); "
+                              "not starting new work")
+        effective, source = binding(state["value"].get("deployment"), state["value"].get("org"), cap)
+        return effective, source, ""
+
+    said = {"start": False}
+
+    def _say(text: str, key: str) -> str:
+        """Post `text` once per `key`. The return stays `text`; a notice that did not land
+        carries the suffix only on the hook, and the watcher still logs the reason."""
         try:
             last = latest()
         except Exception:  # noqa: BLE001 — cannot tell whether it already said so
-            return got["blocked"]
-        if due(last, got["key"]):
-            text = got["blocked"]
+            return text
+        if due(last, key):
+            shown = text
             try:
-                post(got["key"], text)
+                post(key, text)
             except Exception as exc:  # noqa: BLE001 — still said locally; next cycle retries
-                text = f"{text} (the drain notice did not land: {exc})"
-            notice(text)
-        return got["blocked"]
+                shown = f"{text} (the drain notice did not land: {exc})"
+            notice(shown)
+        return text
+
+    def start_line() -> str:
+        """The watcher's start line, once per process. Empty after the first call."""
+        if said["start"]:
+            return ""
+        said["start"] = True
+        effective, source, unread = _current()
+        if unread:
+            return f"watcher: {unread}"
+        if effective is None:
+            return "watcher: no spend cap"
+        return f"watcher: spend cap {effective} (the {source or '--cap'} limit)"
+
+    def check() -> str:
+        now = clock()
+        effective, source, unread = _current()
+        if unread:
+            return unread
+        # A ceiling over an adapter that prints nothing can never be reached. Counting
+        # the window as zero would start work and spend past the limit unseen (GRPH-2749).
+        # Checked before the attempt read: the pause does not depend on a total, and a
+        # failed attempt read must not become a free pass under that ceiling.
+        if effective is not None and not reports:
+            text, key = _silent_limit_hold(adapter, effective, source)
+            return _say(text, key)
+        try:
+            rows = fetch(now - WINDOW)
+        except Exception as exc:  # noqa: BLE001 — a ceiling that cannot be counted blocks
+            if effective is None and not strict:
+                # No ceiling to protect. The attempt read is how status reports spend;
+                # failing it must not invent a ceiling.
+                return ""
+            return f"spend cap could not be checked ({exc}); not starting new work"
+        got = assess(rows, effective, now=now, skip=cleared(directory), strict=strict,
+                     source=source)
+        if effective is not None and not strict:
+            _warn_unknown(got["unknown"], directory, post, notice, log)
+        elif effective is None and not strict and got["unknown"]:
+            # No ceiling (GRPH-2747). Say the attempts are unreported. "counted as 0
+            # toward the cap" would read the spend as zero, which is the absence this
+            # line exists to not produce. The count is a log line, like the capped path:
+            # a notice would fire --on-notify on every check.
+            log(f"spend unknown for {len(got['unknown'])} child(ren) in the last 24 hours; "
+                "unreported, not zero")
+        if not got["blocked"]:
+            return ""
+        return _say(got["blocked"], got["key"])
+
+    check.begin_cycle = begin_cycle  # type: ignore[attr-defined]
+    check.start_line = start_line  # type: ignore[attr-defined]
     return check
 
 

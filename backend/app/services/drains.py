@@ -132,13 +132,25 @@ SPEND_WINDOW = timedelta(hours=24)
 
 def _spend_limits(db: Session, project_id: str) -> dict:
     """The deployment's and the org's limits — the same for every drain in the project."""
+    return project_spend_limits(db, project_id)
+
+
+def project_spend_limits(db: Session, project_id: str) -> dict:
+    """The deployment's and the org's ceilings for one project (GRPH-2746).
+
+    `{deployment, org, org_basis}`. Null is "looked, and none is stated", never "not read":
+    a caller that could not load this is the unread answer, and must not treat a missing
+    call as no ceiling. Reads no items — spend in the window is a different route. Drains
+    and watchers both bind to this, so a watcher cannot see a deployment ceiling a drain
+    does not, or the other way around.
+    """
     from app.services import entitlements as entitlements_svc
 
     project = db.get(Project, project_id)
     org = entitlements_svc.org_spend_limit(db, project.org_id if project is not None else None)
     deployment = app_settings.fleet_spend_cap
-    return {"deployment": deployment if isinstance(deployment, int) and deployment >= 0
-            else None,
+    return {"deployment": deployment if isinstance(deployment, int) and not isinstance(deployment, bool)
+            and deployment >= 0 else None,
             "org": org["limit"], "org_basis": org["basis"]}
 
 
