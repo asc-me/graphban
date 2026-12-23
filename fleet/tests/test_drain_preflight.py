@@ -262,5 +262,6 @@ def test_the_session_reads_coverage_with_a_get_and_its_bearer(tmp_path, monkeypa
                                             transport=httpx.MockTransport(server))
     assert session.prd_coverage(PRD)["status"] == "approved"
     assert seen[1] == ("GET", f"/api/prds/{PRD}/coverage", "Bearer at_fake")
-    assert client_mod.SESSION_PATHS == {"/api/auth/refresh", "/api/api-keys"}, \
+    assert client_mod.SESSION_PATHS == {"/api/auth/refresh", "/api/api-keys", "/api/api-keys/adopt",
+                                    "/api/api-keys/adopt/failed"}, \
         "the coverage read must not widen what the session may POST"

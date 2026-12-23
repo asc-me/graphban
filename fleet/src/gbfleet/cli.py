@@ -1428,12 +1428,89 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
 DRY_RUN_DEADLINE_S = 120.0
 
 
+#: Fingerprints of service keys that need no adoption (already owned, or dead on the server),
+#: so a service restarting every few minutes asks once per key, not once per run (GRPH-2722).
+SETTLED_KEYS_FILE = "settled-keys.json"
+
+
+def _key_print(key: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _settled_keys() -> list[str]:
+    try:
+        loaded = json.loads((service_mod.CONFIG_DIR / SETTLED_KEYS_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [str(x) for x in loaded] if isinstance(loaded, list) else []
+
+
+def _settle_key(key: str) -> None:
+    have = _settled_keys()
+    mark = _key_print(key)
+    if mark in have:
+        return
+    try:
+        service_mod.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        (service_mod.CONFIG_DIR / SETTLED_KEYS_FILE).write_text(
+            json.dumps((have + [mark])[-200:]), "utf-8")
+    except OSError:
+        pass  # only a cache: the next run asks the server again
+
+
+def _adopt_service_key(args, api_key: str) -> str:
+    """GRPH-2722: a service's key minted before owners is swapped for one owned by this
+    machine's `gban` session, in place, as `until` starts.
+
+    Only when this run is an installed service whose env file holds the key it was started
+    with — the file decides which key is used, so a key exported by hand is left alone.
+    The successor is written into that file only after its first successful call, and this
+    run continues on it; a failed swap keeps the old key and is retried on the next start.
+    Never fails the run."""
+    name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
+    server = (getattr(args, "server", "") or "").strip()
+    if not name or not server or _key_print(api_key) in _settled_keys():
+        return api_key
+    try:
+        kind = service_mod.host().kind
+        path = (service_mod.credential_path(name, kind) if kind
+                else service_mod.env_path_for(name))
+    except Exception:  # noqa: BLE001 — a host we cannot read is a run without adoption
+        return api_key
+    if drain_mod._read_key(path) != api_key:
+        return api_key
+
+    from types import SimpleNamespace
+
+    from .client import adopt_in_place
+
+    def write(new_key: str) -> None:
+        for warning in service_mod.write_env(SimpleNamespace(env_path=path), new_key):
+            print(f"WARNING {warning}", file=sys.stderr)
+
+    result = adopt_in_place(server, api_key, write)
+    if result.state in ("owned", "dead"):
+        _settle_key(api_key)
+    elif result.state == "adopted":
+        _settle_key(result.key)
+        print(f"gbfleet until: adopted this service's key (minted before owners) for this "
+              f"machine's session; {path} now holds the new key", file=sys.stderr)
+    elif result.state in ("failed", "unsaved"):
+        print(f"gbfleet until: key adoption {result.state}: {result.detail}", file=sys.stderr)
+    if result.key != api_key:
+        os.environ[API_KEY_ENV] = result.key
+    return result.key
+
+
 def _until(args) -> int:
     """Planner loop. Two clients, one key: minting never goes through ALLOWED_TOOLS."""
     api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
+    api_key = _adopt_service_key(args, api_key)
 
     if args.strict_spend and not args.on:
         print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
