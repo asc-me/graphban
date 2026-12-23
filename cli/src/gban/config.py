@@ -221,6 +221,24 @@ def save_supervisor_key(project: str, key: str, *, remotes: list[str] | None = N
     return _write(home() / SUPERVISOR_KEYS_FILE, {**blob, "keys": keys, "projects": where})
 
 
+def replace_agent_key(old: str, new: str) -> list[str]:
+    """Write a renewed key where the idled-out one was (GRPH-P137): every project whose
+    stored key is `old` now holds `new`. Returns those projects; empty when `old` was not
+    stored here (it came from the environment), and then nothing is written."""
+    old, new = _agent_key(old), _agent_key(new)
+    if not old or not new:
+        return []
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
+    hit = [project for project, value in keys.items() if value == old]
+    if not hit:
+        return []
+    for project in hit:
+        keys[project] = new
+    _write(home() / SUPERVISOR_KEYS_FILE, {**blob, "keys": keys})
+    return hit
+
+
 def supervisor_projects() -> dict[str, dict]:
     """`{project: {remotes, names, repos}}` for every project setup stored a key for."""
     blob = _read(home() / SUPERVISOR_KEYS_FILE)

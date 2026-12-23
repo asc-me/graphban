@@ -36,6 +36,18 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 30
     refresh_token_days: int = 14
+    # How long a session-owned agent key may go unused before it is revoked (GRPH-P137
+    # "Idle expiry and renewal"). 12 or 24 hours and nothing else; `gban` and `gbfleet`
+    # renew an idled-out key from the machine's session. Person- and org-owned keys are
+    # not on this window: theirs is 30 days (`security/apikey.OWNER_IDLE_DAYS`).
+    agent_key_idle_hours: int = 24
+
+    @field_validator("agent_key_idle_hours")
+    @classmethod
+    def _agent_key_idle_hours(cls, v: int) -> int:
+        if v not in (12, 24):
+            raise ValueError("AGENT_KEY_IDLE_HOURS accepts 12 or 24")
+        return v
 
     # How long after a PR is linked an item must wait before it can be completed
     # (GRPH-567, PRD-26 §PR cooldown). Long enough that CI has had time to run, so an

@@ -396,6 +396,17 @@ def _question_sweep_pass() -> None:
         waits_svc.sweep_questions(db)
     finally:
         db.close()
+    # GRPH-P137: idle keys ride the same leader-only timer, in their own session — revoke
+    # what lapsed and tell a person- or org-key's owner 7 days ahead. A failure is logged.
+    from app.security import apikey as apikey_sec
+
+    db = SessionLocal()
+    try:
+        apikey_sec.sweep_idle(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("idle key sweep failed", exc_info=True)
+    finally:
+        db.close()
     # GRPH-P104 S5: the PRD-link stale alert rides the same leader-only timer, in its own
     # session; its failure is logged and never stops the question sweep.
     from app.services import oversight as oversight_svc

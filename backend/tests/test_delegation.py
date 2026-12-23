@@ -896,6 +896,34 @@ def test_a_failed_frontier_attempt_escalates_to_s_and_a_cheap_one_to_frontier(ou
     assert dsvc.tier_for(cheap) == {"value": "frontier", "basis": outcome}
 
 
+def test_a_stale_base_block_does_not_escalate_the_next_tier(client, key, db):
+    """GRPH-2778. The child blocked because the drain's slot was cut before the
+    dependency merged. That attempt is not a failure: the next tier stays the one
+    that was asked, basis `previous`, not `s` / `escalation`.
+
+    Sabotage: record this block as `blocked` in `update_item` (drop the
+    `stale_base_block` branch). The brief then reads `s` / `escalation` and this fails.
+    """
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "stale cut")
+    _ok(_delegate(client, key, item, planner, tier="frontier"))
+    child = _child(client, key, planner, label="child-stale", instance="stale",
+                   model="opus", tier="frontier")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": child, "status": "blocked",
+        "blocker": "needs a person/supervisor to re-cut this item's branch from current main",
+    }))
+    row = [r for r in _rows(db) if r.item_id == _stored(db, item).id][-1]
+    assert row.outcome == dsvc.STALE_BASE_OUTCOME
+    assert dsvc.tier_for(row) == {"value": "frontier", "basis": "previous"}
+    assert _details(client, key, item)["brief"]["tier"] == {
+        "value": "frontier", "basis": "previous"}
+    # A real block still escalates. The stale-base wording is the whole difference.
+    assert dsvc.tier_for(Delegation(requested_tier="frontier", outcome="blocked")) == {
+        "value": "s", "basis": "escalation"}
+
+
 def test_a_failed_s_attempt_is_retried_on_s_with_no_cap():
     """Owner decision: a failed S attempt suggests `s` again, basis `escalation`."""
     for outcome in ("bounced", "blocked", "released"):

@@ -24,6 +24,7 @@ reach for no reason but sharing a transport.
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import logging
@@ -173,6 +174,17 @@ class ProtocolError(RuntimeError):
     """A reply that was not the JSON-RPC exchange we asked for."""
 
 
+class KeyIdled(ProtocolError):
+    """The box refused this key as idled out (`revoked_act: idle`, GRPH-P137). A
+    `ProtocolError`, so a holder that does not renew sees the same failure as before."""
+
+
+class KeyDead(RuntimeError):
+    """An idled-out key this machine cannot renew: no gban session here, a session the box
+    will not refresh, or a renewal it refused. `str()` is the one line a drain stops on,
+    naming why and `gban login`."""
+
+
 class ToolFailed(RuntimeError):
     """The server ran the tool and reported a failure (`isError`)."""
 
@@ -215,6 +227,10 @@ class Graphban:
     #: call and does not count. A `--line` cycle reports this before its first delegation
     #: (GRPH-2639).
     server_s: float = 0.0
+    #: Renew this key from the machine's gban session when the box refuses it as idled out
+    #: (GRPH-P137), then retry the call once. Off unless the holder opts in: `until.run`
+    #: does, for its planner and supervisor. A key that cannot be renewed raises `KeyDead`.
+    renew_on_idle: bool = False
     _ids: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False)
     _http: httpx.Client | None = field(default=None, repr=False)
 
@@ -884,8 +900,12 @@ class Graphban:
         info = result.get("serverInfo")
         return dict(info) if isinstance(info, dict) else {}
 
-    def _rpc(self, method: str, params: dict, *, label: str) -> dict:
-        """The single outbound request. `call` checks the allowlist before reaching here."""
+    def _rpc(self, method: str, params: dict, *, label: str, renew: bool = True) -> dict:
+        """The single outbound request. `call` checks the allowlist before reaching here.
+
+        `renew` is whether an idled-out key may still be renewed on this call: once, then the
+        retry with the new key runs with it off, so a box that keeps refusing is not looped on.
+        """
         request_id = next(self._ids)
         body = {
             "jsonrpc": "2.0",
@@ -909,6 +929,14 @@ class Graphban:
             # spawning is not. A 4xx is an answer — a bad credential does not become
             # true by waiting — so it stays a ProtocolError below.
             raise ServerUnreachable(f"{self.endpoint}: HTTP {response.status_code}", tool=label)
+        if response.status_code == 401 and _revoked_act(response) == "idle":
+            if self.renew_on_idle and renew:
+                self.api_key = renew_idle_key(self.base_url, self.api_key,
+                                              transport=self.transport)
+                self.close()  # the pooled client carries the old key in its default headers
+                return self._rpc(method, params, label=label, renew=False)
+            raise KeyIdled(
+                f"{self.endpoint}: HTTP 401: the agent key idled out ({response.text[:200]})")
         if response.status_code != 200:
             raise ProtocolError(
                 f"{self.endpoint}: HTTP {response.status_code}: {response.text[:200]}"
@@ -1314,8 +1342,12 @@ SESSION_API_KEYS_PATH = "/api/api-keys"
 #: caller proves it holds by sending it.
 SESSION_ADOPT_PATH = "/api/api-keys/adopt"
 SESSION_ADOPT_FAILED_PATH = "/api/api-keys/adopt/failed"
+#: Renews an idled-out agent key from the session (GRPH-P137). The box refuses a live key,
+#: so this cannot rotate a key something is using.
+SESSION_RENEW_PATH = "/api/api-keys/renew"
 SESSION_PATHS: frozenset[str] = frozenset({
-    SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_ADOPT_PATH, SESSION_ADOPT_FAILED_PATH})
+    SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_ADOPT_PATH,
+    SESSION_ADOPT_FAILED_PATH, SESSION_RENEW_PATH})
 #: The successor's first call, made WITH the successor key (not the session). Answering it is
 #: what revokes the adopted key on the server.
 ADOPT_CONFIRM_PATH = "/api/api-keys/adopt/confirm"
@@ -1549,3 +1581,150 @@ def adopt_in_place(base_url: str, key: str, write, *,
                         f"the old key is revoked but the new one could not be written ({exc}); "
                         "this run uses the new key, and `gban setup` mints a fresh one")
     return Adoption("adopted", successor, str(out.get("id") or ""))
+
+
+# ---- Idle expiry and renewal (GRPH-P137, GRPH-2721) ------------------------------------------
+#
+# An agent key a session owns is revoked once nothing has used it for the box's idle window
+# (12 or 24 hours). The box says so in a field (`detail.revoked_act == "idle"`), and the holder
+# renews it from this machine's gban session: one refresh, one `POST /api/api-keys/renew`, the
+# new key written where the old one was. A live key is never rotated — the box refuses — so a
+# process cannot be caught holding a key that changed under it.
+
+#: old key -> its successor, for this process. The planner and the supervisor share one key;
+#: whichever is refused first renews it, and the other reads the successor from here rather
+#: than asking the box to renew a key that already has one.
+_renewed: dict[str, str] = {}
+_renew_lock = threading.Lock()
+
+#: `gbfleet service install` writes the key to `<name>.env`, which a unit names this way.
+_SERVICE_NAME_ENV = "GBFLEET_SERVICE_NAME"
+_SERVICE_CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+_FLEET_KEY_ENV = "GBFLEET_API_KEY"
+
+
+def _revoked_act(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return ""
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    return str(detail.get("revoked_act") or "") if isinstance(detail, dict) else ""
+
+
+def current_key(key: str) -> str:
+    """The key to hand on now: `key`, or what it was renewed to in this process (followed
+    along the chain). A child spawned after a renewal must not be given the dead key."""
+    seen = set()
+    while key in _renewed and key not in seen:
+        seen.add(key)
+        key = _renewed[key]
+    return key
+
+
+def _session_sid() -> str:
+    stored = str(_gban_file("session.json").get("refresh_token") or "")
+    try:
+        part = stored.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError):
+        return ""
+    return str(claims.get("sid") or "") if isinstance(claims, dict) else ""
+
+
+def renew_idle_key(base_url: str, old_key: str, *,
+                   transport: httpx.BaseTransport | None = None) -> str:
+    """The successor of an idled-out key, minted from this machine's gban session.
+
+    Raises `KeyDead` with one line naming why and `gban login` when it cannot be renewed.
+    """
+    with _renew_lock:
+        if old_key in _renewed:
+            return current_key(old_key)
+        sid = _session_sid()
+        named = f"gban session {sid}" if sid else "gban session"
+        try:
+            session = LedgerSession.open(base_url, transport=transport)
+        except NoSession as exc:
+            if not _gban_file("session.json").get("refresh_token"):
+                raise KeyDead("gbfleet: the agent key idled out and this machine has no gban "
+                              "session to renew it from; run `gban login` on this machine") \
+                    from exc
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} on this machine "
+                          "is signed out; run `gban login` on this machine") from exc
+        except ToolFailed as exc:
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} could not be "
+                          f"refreshed ({exc}); run `gban login` on this machine") from exc
+        try:
+            got = session._post(SESSION_RENEW_PATH, {"key": old_key})
+        except ToolFailed as exc:
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} could not renew "
+                          f"it ({exc}); run `gban login` on this machine") from exc
+        new_key = str(got.get("plaintext") or "")
+        if not new_key:
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} returned no key; "
+                          "run `gban login` on this machine")
+        _renewed[old_key] = new_key
+        write_renewed_key(old_key, new_key)
+        logging.getLogger(__name__).warning(
+            "gbfleet: the agent key idled out and was renewed from the %s", named)
+        return new_key
+
+
+def write_renewed_key(old_key: str, new_key: str) -> list[str]:
+    """Put the new key where the old one was. Returns the places written.
+
+    - this process's `$GBFLEET_API_KEY`, which every child it spawns inherits;
+    - the service's `<name>.env` (or the one it borrows) when it holds the old key;
+    - `$GRAPHBAN_HOME/supervisor.json`, for every project `gban setup` stored it under.
+    A place that does not hold the old key is left alone.
+    """
+    written: list[str] = []
+    if os.environ.get(_FLEET_KEY_ENV) == old_key:
+        os.environ[_FLEET_KEY_ENV] = new_key
+        written.append(f"${_FLEET_KEY_ENV}")
+    name = os.environ.get(_SERVICE_CREDENTIAL_ENV) or os.environ.get(_SERVICE_NAME_ENV) or ""
+    if name and not any(c in name for c in "/\\") and not name.startswith("."):
+        from . import service as service_mod
+
+        env_path = service_mod.env_path_for(name)
+        try:
+            held = env_path.read_text(encoding="utf-8")
+        except OSError:
+            held = ""
+        if f"{_FLEET_KEY_ENV}={old_key}" in held.splitlines():
+            from types import SimpleNamespace
+
+            service_mod.write_env(SimpleNamespace(env_path=env_path), new_key)  # type: ignore[arg-type]
+            written.append(str(env_path))
+    path = gban_home() / "supervisor.json"
+    blob = _gban_file("supervisor.json")
+    keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
+    hit = [project for project, value in keys.items() if value == old_key]
+    if hit:
+        for project in hit:
+            keys[project] = new_key
+        _write_private_json(path, {**blob, "keys": keys})
+        written.append(str(path))
+    return written
+
+
+def _write_private_json(path: Path, payload: dict) -> None:
+    """Atomic and owner-only, the way `gban` writes this file (fleet cannot import gban)."""
+    from .hostos import restrict_to_owner
+
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        restrict_to_owner(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    restrict_to_owner(path)

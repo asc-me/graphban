@@ -15,6 +15,7 @@ manufacture the race that does not otherwise exist.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import urllib.error
@@ -71,6 +72,18 @@ class NoSession(Exception):
         return f"session expired, run `{prog} login`"
 
 
+class KeyDead(NoSession):
+    """An agent key that idled out and cannot be renewed (GRPH-P137 Idle expiry).
+
+    No session on this machine, a session the box will no longer refresh, or a renewal the
+    box refused. The tool stops with ONE line naming why and the command that fixes it,
+    instead of retrying with a dead key.
+    """
+
+    def advice(self, prog: str) -> str:
+        return f"{self.why}; run `{prog} login` on this machine"
+
+
 class Refused(Exception):
     """The server said no, in its own words (D8).
 
@@ -78,20 +91,27 @@ class Refused(Exception):
     copy of a rule in the client, and the server's phrasing is the one under test.
     """
 
-    def __init__(self, status: int, detail: str, hint: str = "") -> None:
+    def __init__(self, status: int, detail: str, hint: str = "", *,
+                 revoked_act: str = "") -> None:
         super().__init__(detail)
         self.status = status
         self.detail = detail
         self.hint = hint
+        #: The box's `revoked_act` field on a refused key (GRPH-P137). `idle` is the one
+        #: answer a tool renews; a field, so no message is parsed to decide it.
+        self.revoked_act = revoked_act
 
 
 class Client:
     """A server, and the credential this invocation is using."""
 
-    def __init__(self, url: str, *, token: str = "", api_key: str = "") -> None:
+    def __init__(self, url: str, *, token: str = "", api_key: str = "",
+                 renew: bool = True) -> None:
         self.url = url.rstrip("/")
         self.token = token
         self.api_key = api_key
+        #: Renew an idled-out agent key from this machine's session and retry once.
+        self.renew = renew
 
     # ---- transport ---------------------------------------------------------------------
     def _open(self, method: str, path: str, body: dict | None, headers: dict,
@@ -124,7 +144,23 @@ class Client:
 
     def call(self, method: str, path: str, body: dict | None = None, *,
              timeout: float | None = None) -> dict:
-        """`timeout` overrides the interactive default for this one call."""
+        """`timeout` overrides the interactive default for this one call.
+
+        An agent key the box refuses as idled out (`revoked_act: idle`) is renewed from this
+        machine's session, written where the old one was, and the call is made once more
+        with the new key (GRPH-P137). Any other refusal is the caller's, unchanged.
+        """
+        try:
+            return self._call_once(method, path, body, timeout)
+        except Refused as exc:
+            if not (exc.status == 401 and exc.revoked_act == "idle" and self.renew
+                    and self.api_key and not self.token):
+                raise
+        self.api_key = renew_key(self.url, self.api_key)
+        return self._call_once(method, path, body, timeout)
+
+    def _call_once(self, method: str, path: str, body: dict | None,
+                   timeout: float | None) -> dict:
         headers = {}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -133,7 +169,9 @@ class Client:
         status, payload = self._open(method, path, body, headers, timeout)
         if status >= 400:
             detail = payload.get("detail") or payload.get("message") or f"HTTP {status}"
+            act = ""
             if isinstance(detail, dict):
+                act = str(detail.get("revoked_act") or "")
                 detail, hint = (detail.get("message") or str(detail)), detail.get("hint", "")
             elif isinstance(detail, list):
                 # A list of reasons (e.g. `{path, reason}` from a refused app map) stays JSON,
@@ -141,8 +179,54 @@ class Client:
                 detail, hint = json.dumps(detail), payload.get("hint", "")
             else:
                 hint = payload.get("hint", "")
-            raise Refused(status, str(detail), str(hint))
+            raise Refused(status, str(detail), str(hint), revoked_act=act)
         return payload
+
+
+def session_id_of(refresh_token: str) -> str:
+    """The sign-in a stored refresh token names (`sid`), read without verifying it — only to
+    name the session in a message. Empty when the token carries none."""
+    try:
+        part = refresh_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError):
+        return ""
+    return str(claims.get("sid") or "") if isinstance(claims, dict) else ""
+
+
+def renew_key(url: str, old_key: str) -> str:
+    """Renew an idled-out agent key from this machine's session; return the new key.
+
+    One refresh exchange, then `POST /api/api-keys/renew`. The new key replaces the old one
+    wherever `gban setup` stored it. Raises `KeyDead` — one line, never a retry — when this
+    machine has no session, the session is signed out or expired, or the box refuses.
+    """
+    stored = str(config.session().get("refresh_token") or "")
+    if not stored:
+        raise KeyDead("the agent key idled out and this machine has no gban session to "
+                      "renew it from")
+    sid = session_id_of(stored)
+    named = f"gban session {sid}" if sid else "gban session"
+    try:
+        pair = Client(url, renew=False).call("POST", "/api/auth/refresh",
+                                             {"refresh_token": stored})
+    except Refused as exc:
+        raise KeyDead(f"the agent key idled out and the {named} on this machine is "
+                      f"signed out ({exc.detail})") from exc
+    token = str(pair.get("access_token") or "")
+    if not token:
+        raise KeyDead(f"the agent key idled out and the {named} returned no access token")
+    try:
+        got = Client(url, token=token, renew=False).call(
+            "POST", "/api/api-keys/renew", {"key": old_key})
+    except Refused as exc:
+        raise KeyDead(f"the agent key idled out and the {named} could not renew it "
+                      f"({exc.detail})") from exc
+    new_key = str(got.get("plaintext") or "")
+    if not new_key:
+        raise KeyDead(f"the agent key idled out and the {named} returned no key")
+    config.replace_agent_key(old_key, new_key)
+    return new_key
 
 
 def login(url: str, email: str, password: str, *, machine_id: str = "", label: str = "") -> dict:

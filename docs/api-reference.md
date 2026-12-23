@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 487 of the 487. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 489 of the 489. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -642,6 +642,14 @@ through `security.secrets.encrypt`, and no route returns it — only its fingerp
 | POST | `/api/settings/github-app/reach` | JWT | Ask GitHub, once per distinct repository, whether the App's installation reaches it (`GET /repos/{owner}/{repo}/installation` as the App's own JWT). Always `200` with the panel view: a failed ask is `unknown` with its reason, never `not_installed`. `409` only when no App is connected — there is nothing to ask as. A key the box can no longer decrypt sets `reach_problem` rather than reporting every repository unreachable |
 | DELETE | `/api/settings/github-app` | JWT | Forget the App and its key on this box. The App keeps existing in the org — deleting it there is a person's act on GitHub. Returns the panel view, `not_connected` |
 
+### Key idle windows (GRPH-P137)
+
+Read-only. Any signed-in person may call it, hosted included: it is how long THEIR keys live. The agent window is the deployment's `AGENT_KEY_IDLE_HOURS` (12 or 24), set where the box is run.
+
+| Method | Path | Auth | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/settings/key-idle` | JWT | `agent_key_idle_hours`, `agent_key_idle_hours_choices` (`[12, 24]`), `owner_key_idle_days` (30) and `owner_key_notice_days` (7). A session-owned agent key lapses after the agent window without use; a person's or the org's key after 30 days, with a notice 7 days before |
+
 ## Galaxy (hosted only, PRD-21 D3)
 
 Repo-level dependencies inside one org. Every edge names the file that proves it — the
@@ -838,6 +846,7 @@ Two response fields carry a distinction the UI depends on:
 | POST | `/api/api-keys/adopt/failed` | JWT — body `{key, error}`; records the last error on the old unowned key (`adoption_error`, `adoption_failed_at`) so the keys page marks it "adoption failing". Nothing retries; the next gban/gbfleet run tries again. 404 for a key the caller does not hold, 409 for an owned key |
 | POST | `/api/api-keys/adopt/confirm` | `X-API-Key` = the successor — its first successful call, which revokes the key it adopts (`revoked_act: adoption`, `successor_id` set). Returns `{id, adopted}`; gban writes the new key into its key file only after this answers |
 | POST | `/api/api-keys/{id}/rotate` | JWT — body `{expires_in_days}`; mints an identical replacement (name, scopes, roles, tool_tiers, posture, project, origin) and revokes the old row in ONE transaction; plaintext returned once. 404 for another user's or a missing row; 409 for a revoked row, a `sync` row, a fleet-wave row, or a `gban_setup` / `gban_swamp_setup` row (rerun the command instead) |
+| POST | `/api/api-keys/renew` | JWT (the machine's session) — body `{key}` the idled-out plaintext. Mints a successor from this session, writes `successor_id` on the old row, and returns the new plaintext once. 404 for another user's or a missing key; 409 for a live key, a key revoked by anything but idling out, a person's or the org's key, or a key already renewed (`keys.renew_only_an_idled_out_key`); 422 without a session |
 | DELETE | `/api/api-keys/{id}` | JWT — **revokes**; the row stays, marked `revoked`, and authenticates no one |
 
 ## Reports (upstream feedback)

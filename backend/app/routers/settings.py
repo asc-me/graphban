@@ -148,6 +148,25 @@ def get_log_export_sample(redact_summaries: bool | None = None,
     return {"sample": logexport.sample_record(db, red), "redaction": red.dict()}
 
 
+# ---- Key idle windows (GRPH-P137 "Idle expiry and renewal") --------------------------------
+
+
+@router.get("/key-idle")
+def get_key_idle(user: User = Depends(get_current_user)):
+    """The box's idle windows: how long an agent key and a person's or the org's key may go
+    unused before they are revoked, and when the owner is told. Read-only here — the agent
+    window is the deployment's `AGENT_KEY_IDLE_HOURS` (12 or 24), set where the box is run.
+
+    Any signed-in person may read it, hosted included: it is how long THEIR keys live."""
+    del user
+    from app.security import apikey
+
+    return {"agent_key_idle_hours": settings.agent_key_idle_hours,
+            "agent_key_idle_hours_choices": [12, 24],
+            "owner_key_idle_days": apikey.OWNER_IDLE_DAYS,
+            "owner_key_notice_days": apikey.OWNER_NOTICE_DAYS}
+
+
 # ---- The org's GitHub App (GRPH-2631, PRD-134) ----------------------------------------------
 
 APP_HOSTED_REFUSED = ("This is a hosted instance: its operator connects the box's GitHub App, "

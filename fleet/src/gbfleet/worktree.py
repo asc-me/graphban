@@ -748,6 +748,101 @@ def prepare_slot_path(repo: Path, path: Path) -> str:
     return str(dest)
 
 
+def slots_strictly_behind(repo: Path | str, prefix: str, base: str) -> set[str]:
+    """Local `prefix*` branches whose tip is an ancestor of `base` and not `base` itself.
+
+    One `for-each-ref`. A slot cut before a dependency merged sits here: no commits
+    of its own, tip older than the trunk the cycle just fetched (GRPH-2778). A tip
+    equal to `base` is not behind — a full slot space of leftovers at the trunk still
+    stalls until the prune (GRPH-2234). A branch with its own commits is not merged
+    into `base` and is not listed.
+    """
+    prefix = (prefix or "").strip()
+    base = (base or "").strip()
+    if not prefix or not base:
+        return set()
+    base_sha = _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}",
+                    check=False).strip()
+    if not base_sha:
+        return set()
+    out = _git(
+        repo, "for-each-ref", f"--merged={base}",
+        "--format=%(refname:short) %(objectname)", f"refs/heads/{prefix}*",
+        check=False,
+    )
+    names: set[str] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        name, sha = parts
+        if sha != base_sha and name.startswith(prefix):
+            names.add(name)
+    return names
+
+
+def fast_forward_slot(repo: Path | str, path: Path, branch: str, base: str) -> Worktree:
+    """Move an empty local slot onto `base` and check it out.
+
+    The ref moves only as a fast-forward, compare-and-swap on its current tip, and
+    only when nothing has it checked out. A slot with its own commits is not a
+    fast-forward and raises. The child then starts at the origin/main the cycle
+    just fetched, on the slot it already had, instead of on that slot's old tip
+    (GRPH-2778).
+    """
+    repo = Path(repo)
+    path = Path(path)
+    branch = (branch or "").strip()
+    base = (base or "").strip()
+    if not branch or not base:
+        raise GitError("no branch or base to fast-forward a slot onto")
+    if worktree_holding(repo, branch) is not None:
+        raise GitError(f"{branch} is checked out; not moving it")
+    base_sha = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+    old = _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+    if old == base_sha:
+        raise GitError(f"{branch} is already at {base_sha[:12]}")
+    if not is_ancestor(repo, old, base_sha):
+        raise GitError(f"{branch} at {old[:12]} is not a fast-forward onto {base_sha[:12]}")
+    tracked = _tracked_at(repo, base_sha, SEAT_FILES)
+    if tracked:
+        raise SeatPathIsTracked(
+            f"{repo} commits {tracked} at {base_sha[:12]}, and the supervisor has to "
+            f"write a child's seat to that path. Not checking {branch} out there."
+        )
+    # The remote claim happens before the ref moves. A name the remote already has
+    # is an earlier run's branch; moving the local slot and then refusing would
+    # leave it at a tip nobody checked out.
+    try:
+        reserve_remote_name(repo, branch, base_sha)
+        named = _read_remote_name(repo, branch)
+        if not named.known:
+            raise GitError(
+                f"could not ask {named.remote} whether {branch} already exists "
+                f"({named.reason}); not checking out a name that might be published"
+            )
+        if named.exists:
+            raise RemoteBranchTaken(
+                f"{branch} exists on {named.remote} at {named.sha[:12]}; not checking "
+                "a local slot out onto a branch the remote already has"
+            )
+        proc = subprocess.run(
+            ["git", "update-ref", f"refs/heads/{branch}", base_sha, old],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            raise GitError(
+                f"{branch}: could not fast-forward onto {base_sha[:12]} "
+                f"({(proc.stderr or proc.stdout).strip()})"
+            )
+        prepare_slot_path(repo, path)
+        _git(repo, "worktree", "add", "-q", str(path), branch)
+    except BaseException:
+        release_remote_name(repo, branch)
+        raise
+    return Worktree(path=path, branch=branch, repo=repo, base=base_sha)
+
+
 def create(
     repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
     listed: TakenNames | None = None, host: str = "",

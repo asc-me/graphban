@@ -21,12 +21,14 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import (
+    Alert,
     ApiKey,
     Membership,
     Organization,
@@ -64,6 +66,15 @@ UNOWNED_IDLE_DAYS = 30
 ADOPTION_PENDING_HOURS = 24
 #: The stored adoption error is one line on a keys page, not a log.
 _ADOPTION_ERROR_MAX = 300
+#: Idle windows (GRPH-P137 "Idle expiry and renewal"). A session-owned agent key lapses
+#: after `settings.agent_key_idle_hours` (12 or 24) without use; a person's or the org's
+#: key after 30 days, with a notice to its owner 7 days before. An unowned key (minted
+#: before owners) is on neither window: GRPH-2722 adopts those.
+OWNER_IDLE_DAYS = 30
+OWNER_NOTICE_DAYS = 7
+#: The alert kind the 7-day notice writes; `item_id` is the key's id. Dedup is per idle
+#: period (`created_at >= idle_since`), so a later unused stretch can notify again.
+IDLE_NOTICE_KIND = "key_idle_notice"
 
 
 def is_api_key(raw: str) -> bool:
@@ -208,6 +219,165 @@ def owner_alive(db: Session, row: ApiKey) -> tuple[bool, str | None]:
             return False, "owner_ending"
         return True, None
     return True, None
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def idle_window(row: ApiKey) -> timedelta | None:
+    """How long this key may go unused, or None when no idle window applies to it.
+
+    A key a session owns is an agent's: the box's 12- or 24-hour window. A key a person
+    or the org owns sits in somebody's secret store: 30 days. Unowned keys: None.
+    """
+    if _session_owner_id(row):
+        return timedelta(hours=settings.agent_key_idle_hours)
+    if row.owner_kind in ("person", "org"):
+        return timedelta(days=OWNER_IDLE_DAYS)
+    return None
+
+
+def idle_since(row: ApiKey) -> datetime:
+    """The last use, or the mint for a key that was never used."""
+    return _aware(row.last_used or row.created_at or utcnow())
+
+
+def idle_lapses_at(row: ApiKey) -> datetime | None:
+    window = idle_window(row)
+    return None if window is None else idle_since(row) + window
+
+
+def idle_lapsed(row: ApiKey, now: datetime | None = None) -> bool:
+    lapses = idle_lapses_at(row)
+    return lapses is not None and lapses <= (now or utcnow())
+
+
+def renewable(row: ApiKey) -> bool:
+    """Only an agent key renews itself: one a session owns. A person's or the org's key was
+    pasted into a store by a person, and a person mints its replacement."""
+    return _session_owner_id(row) is not None
+
+
+def sweep_idle(db: Session, now: datetime | None = None) -> dict:
+    """Revoke every live owned key past its idle window, and write the 7-day notice for a
+    person- or org-owned key about to lapse. Commits. Idempotent: a revoked key is not
+    revisited and a key already noticed in this idle period is not noticed again.
+
+    The key lookup revokes a lapsed key on its next call anyway; this is what makes the
+    keys page say so before anyone tries the key, and what gives the owner the notice.
+    """
+    now = now or utcnow()
+    owned = list(db.scalars(select(ApiKey).where(
+        ApiKey.revoked.is_(False),
+        or_(ApiKey.owner_kind.in_(OWNER_KINDS), ApiKey.session_id.is_not(None)),
+    )).all())
+    revoked = 0
+    noticed = 0
+    for row in owned:
+        if idle_lapsed(row, now):
+            mark_revoked(row, "idle")
+            revoked += 1
+            continue
+        if row.owner_kind in ("person", "org"):
+            lapses = idle_lapses_at(row)
+            if lapses is not None and lapses - timedelta(days=OWNER_NOTICE_DAYS) <= now:
+                noticed += _notice_idle(db, row, lapses)
+    db.commit()
+    return {"revoked": revoked, "noticed": noticed}
+
+
+def _notice_idle(db: Session, row: ApiKey, lapses: datetime) -> int:
+    """One alert per owner, once per idle period. The person for a person's key; the org's
+    owners for the org's. A notice written before the last use belongs to the previous
+    period, so using the key (as the notice asks) lets a later unused stretch notify again.
+    Returns how many were written."""
+    since = idle_since(row)
+    prior = list(db.scalars(select(Alert).where(
+        Alert.kind == IDLE_NOTICE_KIND, Alert.item_id == row.id)))
+    if any(_aware(alert.created_at) >= since for alert in prior):
+        return 0
+    if row.owner_kind == "org":
+        recipients = list(db.scalars(select(OrgMembership.user_id).where(
+            OrgMembership.org_id == row.owner_id, OrgMembership.role == "owner")))
+    else:
+        recipients = [row.owner_id or row.user_id]
+    title = (f"API key {row.name or row.prefix} lapses on {lapses.date().isoformat()} "
+             f"unless it is used")
+    body = (f"{row.prefix}… has not been used since {idle_since(row).date().isoformat()}. "
+            f"A key nobody uses for {OWNER_IDLE_DAYS} days is revoked; use it, or mint a "
+            "new one when you need it again.")
+    n = 0
+    for uid in dict.fromkeys(r for r in recipients if r):
+        db.add(Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid,
+                     project_id=row.project_id or "", kind=IDLE_NOTICE_KIND, item_id=row.id,
+                     title=title, body=body))
+        n += 1
+    return n
+
+
+class RenewRefused(Exception):
+    """A renewal the box will not make. `status` is the HTTP answer, `message` the one line."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def renew_idle_key(db: Session, user: User, session_id: str | None,
+                   raw: str) -> tuple[ApiKey, ApiKey, str]:
+    """Mint the successor of an idled-out agent key from the caller's session.
+
+    `(old, new, plaintext)`. Flushes, does not commit. Refuses (`RenewRefused`):
+    - without a session: renewal is a mint from a session, like any other agent key;
+    - a key that is not the caller's, or does not exist (404, indistinguishable);
+    - a key still live — a key in use is never rotated (owner decision 2026-12-21);
+    - a key revoked by anything but idling out (sign-out, owner ending, a person);
+    - a person's or the org's key, which a person replaces;
+    - a key already renewed: its successor is the key to use.
+
+    A refresh of a revoked session never reaches here (`get_current_user` refuses its
+    access token), so a sign-out racing a renewal loses or wins by which lands second.
+    """
+    if not session_id:
+        raise RenewRefused(422, "renewal is a mint from a gban session; sign in with "
+                                "`gban login` on this machine")
+    row = db.query(ApiKey).filter(ApiKey.hashed_key == _hash_key(raw)).one_or_none() \
+        if is_api_key(raw) else None
+    if row is None or row.user_id != user.id:
+        raise RenewRefused(404, "key not found")
+    if not renewable(row):
+        raise RenewRefused(409, "only a session's agent key renews itself; a person's or "
+                                "the org's key is replaced by a person")
+    if not row.revoked:
+        alive, act = owner_alive(db, row)
+        if not alive:
+            mark_revoked(row, act or "owner_ending")
+        elif idle_lapsed(row):
+            mark_revoked(row, "idle")
+        else:
+            raise RenewRefused(409, "this key is live; a key in use is never rotated")
+    if row.revoked_act != "idle":
+        why = row.revoked_act or "revoke"
+        raise RenewRefused(409, f"this key was revoked by {why}, not by idling out; "
+                                "only an idled-out key is renewed")
+    if row.successor_id:
+        raise RenewRefused(409, f"this key was already renewed as {row.successor_id}")
+    new, plaintext = generate_api_key(
+        db, row.user_id, row.name, list(row.scopes or []), row.project_id,
+        tool_tiers=list(row.tool_tiers) if row.tool_tiers else None, origin=row.origin,
+        roles=list(row.roles or []), posture=row.posture, commit=False,
+        owner_kind="session", owner_id=session_id, session_id=session_id)
+    new.prd_id = row.prd_id
+    new.fleet_wave = row.fleet_wave
+    new.base_url = row.base_url
+    if row.expires_at is not None:
+        new.expires_at = row.expires_at
+    # The chain is the audit trail: old -> new, kept whatever later happens to `new`.
+    row.successor_id = new.id
+    db.flush()
+    return row, new, plaintext
 
 
 def revoke_matching(db: Session, keys: list[ApiKey], act: str, *,
@@ -494,10 +664,26 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
         mark_revoked(row, "idle")
         db.commit()
         return None
+    # Idle expiry (GRPH-P137): owner and idle window both apply, whichever ends the key
+    # first. Revoked here on the call that finds it lapsed, so the act is `idle` and the
+    # holder can renew it from its session. Unowned keys have no window here.
+    if idle_lapsed(row):
+        mark_revoked(row, "idle")
+        db.commit()
+        return None
     if row.adopts_key_id and row.last_used is None:
         _complete_adoption(db, row)
     _touch_last_used(db, row)
     return row
+
+
+def refusal_act(db: Session, raw: str) -> str | None:
+    """Why a key the lookup just refused is dead: its `revoked_act`, or None for a key the
+    box does not know. Only the holder of the plaintext can ask, and the answer is what
+    lets `gban` / `gbfleet` tell a renewable key from one that needs a person."""
+    if not is_api_key(raw):
+        return None
+    return db.scalar(select(ApiKey.revoked_act).where(ApiKey.hashed_key == _hash_key(raw)))
 
 
 # `last_used` is the first-call proof for quick-start step ③ (GRPH-1362, G13), so it has two

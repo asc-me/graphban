@@ -1704,9 +1704,16 @@ def _recheck_holds(planner: Graphban, held: dict[str, list[str]], delegated: set
     Still missing stays held. A dependency that is not done stays held too
     (GRPH-1605): reopen_on_red drops it out of the done-but-unmerged set, and that
     absence used to read as "in origin/main".
+
+    GRPH-2778. The forge can say MERGED while this clone's `origin/main` is still the
+    commit from wave start. Fetch that ref before the check, so "in origin/main" is the
+    commit the cut will rev-parse, not a stale tracking ref the PR state papered over.
     """
     if not base or repo is None:
         return
+    remote = wt_mod.remote_for(repo)
+    if remote and base.startswith(f"{remote}/"):
+        wt_mod.refresh_ref(repo, remote, base)
     for item_id in list(held):
         rework = _dependencies_not_done(planner, item_id)
         if rework:
