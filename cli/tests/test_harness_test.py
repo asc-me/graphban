@@ -360,6 +360,68 @@ def test_a_lock_whose_holder_is_gone_can_be_taken(home):
     assert (lock / "token").read_text(encoding="utf-8").strip() == "tok-new"
 
 
+def test_a_fresh_pidless_lock_is_not_taken(home):
+    """No pid file, and the directory is new: that is the teardown window.
+
+    Stealing it now races a holder that unlinked the pid and has not removed
+    the token. The missing pid is not dead on its own, so the joiner waits.
+    """
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "token").write_text("old", encoding="utf-8")
+    assert harness._pid_text_dead(None) is False
+    assert harness._lock_holder_dead(lock) is False
+    assert harness._try_lock(lock, "tok-new") is False
+    assert not (lock / "pid").exists()
+    assert (lock / "token").read_text(encoding="utf-8") == "old"
+
+
+def test_a_pidless_lock_older_than_the_grace_is_taken(home):
+    """A pidless directory older than the grace is a leftover, and it is taken.
+
+    A holder interrupted mid-rmtree, or a lock the old mkdir-first code left
+    behind, used to stay forever: the steal refused a missing pid, the joiner
+    saw that missing pid as a dead holder and returned nothing, and every later
+    test of that harness reported that it could not take the lock.
+    """
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "token").write_text("old", encoding="utf-8")
+    stale = time.time() - harness._PIDLESS_GRACE_S - 5
+    os.utime(lock, (stale, stale))
+    assert harness._lock_holder_dead(lock) is True
+    assert harness._try_lock(lock, "tok-new") is True
+    assert (lock / "pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (lock / "token").read_text(encoding="utf-8").strip() == "tok-new"
+
+
+def test_a_stale_pidless_lock_does_not_block_the_next_harness_test(home, monkeypatch):
+    """The leftover is the state run_harness_test used to refuse forever."""
+    calls = []
+
+    class Once:
+        def run(self, prompt, home, timeout):
+            calls.append(prompt)
+            return "after-leftover"
+
+    monkeypatch.setattr(harness, "adapter_for_test", lambda name: Once())
+    root = config.home() / harness._TEST_DIR
+    root.mkdir(parents=True)
+    lock = root / "claude.lock"
+    lock.mkdir()
+    (lock / "token").write_text("old", encoding="utf-8")
+    stale = time.time() - harness._PIDLESS_GRACE_S - 5
+    os.utime(lock, (stale, stale))
+    got = harness.run_harness_test("claude", timeout=3)
+    assert got["state"] == "available"
+    assert got["reply"] == "after-leftover"
+    assert len(calls) == 1
+
+
 def test_the_next_report_carries_a_test_the_probe_never_ran(home, monkeypatch):
     _no_gbfleet(monkeypatch)
     monkeypatch.setattr(machine, "_version", lambda dist: "")

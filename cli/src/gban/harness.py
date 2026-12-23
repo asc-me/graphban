@@ -1306,20 +1306,32 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+# A visible lock with no pid file is a holder interrupted mid-rmtree (the pid
+# is already unlinked, the token is not) or a directory the old mkdir-first
+# code left behind. Stealing it in that first moment races the holder still
+# deleting the token. After this many seconds nobody is coming back for it.
+_PIDLESS_GRACE_S = 3.0
+
+
 def _lock_holder_dead(lock: Path) -> bool:
-    try:
-        pid = int((lock / "pid").read_text(encoding="utf-8").strip() or "0")
-    except (OSError, ValueError):
+    """True when nobody is still running this test.
+
+    A missing pid file counts only once the directory is older than
+    `_PIDLESS_GRACE_S`. Before that it is the teardown window. Treating it
+    as dead makes the joiner give up while the steal still refuses, and the
+    test reports that it could not take the lock."""
+    if not lock.exists():
         return True
-    return not _pid_alive(pid)
+    return _pid_observed_dead(lock, _read_pid_text(lock))
 
 
 def _pid_text_dead(text: str | None) -> bool:
     """True when `text` names a pid that is not running.
 
-    None is not dead. A missing read is how a second caller used to steal a
-    live holder: the lock directory existed, the pid file did not yet, and
-    the caller started its own probe."""
+    None is not dead. The text has no age, and a missing read is how a second
+    caller used to steal a live holder whose pid file was not written yet.
+    A pidless lock becomes dead through `_pidless_stale`, which can see the
+    directory's mtime."""
     if text is None:
         return False
     try:
@@ -1327,6 +1339,22 @@ def _pid_text_dead(text: str | None) -> bool:
     except ValueError:
         return True
     return not _pid_alive(pid)
+
+
+def _pidless_stale(lock: Path) -> bool:
+    """True when `lock` has sat without a pid file longer than the grace."""
+    try:
+        age = time.time() - lock.stat().st_mtime
+    except OSError:
+        return False
+    return age > _PIDLESS_GRACE_S
+
+
+def _pid_observed_dead(lock: Path, text: str | None) -> bool:
+    """The holder named by `text` is gone. A missing pid needs the grace."""
+    if text is None:
+        return _pidless_stale(lock)
+    return _pid_text_dead(text)
 
 
 def _read_pid_text(lock: Path) -> str | None:
@@ -1390,11 +1418,13 @@ def _take_dead(lock: Path) -> bool:
 
     The directory is renamed aside and deleted only when its pid is still the
     dead one that was read. A lock a new holder claimed in between is put back.
+    A directory with no pid file is dead only after `_PIDLESS_GRACE_S`: the
+    publish and teardown window stays, and a leftover older than that is taken.
     """
     if not lock.exists():
         return True
     pid_text = _read_pid_text(lock)
-    if not _pid_text_dead(pid_text):
+    if not _pid_observed_dead(lock, pid_text):
         return False
     grave = lock.with_name(f".{lock.name}.{os.getpid()}.{uuid.uuid4().hex}.dead")
     try:
@@ -1402,7 +1432,7 @@ def _take_dead(lock: Path) -> bool:
     except OSError:
         return False
     grave_pid = _read_pid_text(grave)
-    if grave_pid != pid_text or not _pid_text_dead(grave_pid):
+    if grave_pid != pid_text or not _pid_observed_dead(grave, grave_pid):
         _restore_lock(grave, lock)
         return False
     shutil.rmtree(grave, ignore_errors=True)
