@@ -938,7 +938,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
 
 @router.get("/spend-limits")
 def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db),
-                     key: ApiKey = Depends(get_agent_key)):
+                     who=Depends(get_user_or_agent_key)):
     """The deployment and org ceilings a standing watcher reads once a cycle (GRPH-2746).
 
     The same two numbers a drain's spend block is bound by (`project_spend_limits`). Null is
@@ -946,10 +946,21 @@ def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db
     the watcher starts nothing that cycle. This route reads no items: spend in the window
     stays on `/watcher-attempts`. A drain run does not call it; drain limits still ride on
     the drain record.
+
+    Same credential split as `GET /drain-cycles`: a person names `project_id` and needs read
+    on it; a key reads a project it can write, defaulting to its own. Either refusal is 404,
+    the same answer as a project that does not exist. API-key-only answered 401 to a session,
+    which the cross-org read sweep treats as a leak.
     """
     from app.services.drains import project_spend_limits
 
-    pid = _watcher_project(db, key, project_id)
+    if isinstance(who, ApiKey):
+        pid = _watcher_project(db, who, project_id)
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, who.id, project_id)
+        pid = project_id
     got = project_spend_limits(db, pid)
     return {"project_id": pid, "deployment": got["deployment"], "org": got["org"],
             "org_basis": got["org_basis"]}

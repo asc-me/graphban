@@ -220,3 +220,18 @@ def test_spend_limits_are_the_deployment_and_the_org_and_name_neither_as_unread(
     assert missing.status_code == 404
     blank = fetch(project_id="")
     assert blank.status_code == 200 and blank.json()["project_id"] == proj
+
+    # A session is a person, not an API key. API-key-only answered 401, and the
+    # cross-org read sweep does not count 401 as a block. The session reads the
+    # same deployment ceiling the key does.
+    monkeypatch.setattr(settings, "fleet_spend_cap", 400)
+    own = client.get("/api/fleet/spend-limits", params={"project_id": proj}, headers=auth)
+    assert own.status_code == 200, own.text
+    assert own.json()["project_id"] == proj
+    assert own.json()["deployment"] == 400
+    assert own.json()["org"] == 1000
+    denied = client.get(
+        "/api/fleet/spend-limits", params={"project_id": "no-such-project"}, headers=auth)
+    assert denied.status_code == 404, denied.text
+    unnamed = client.get("/api/fleet/spend-limits", headers=auth)
+    assert unnamed.status_code == 422, unnamed.text
