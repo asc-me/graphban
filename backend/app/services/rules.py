@@ -161,6 +161,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Tasks are filed from a PRD only once it has earned approval.",
          "enforced", _src("app/services/prds.py", "DecomposeRequiresApproval"), "code",
          risk="standard"),
+    Rule("gate.shard_weight_refresh", "build",
+         "The CI gate key files only the shard-weight refresh",
+         "Filing the shard-weight refresh item needs the gate scope, and the swamp CI "
+         "gate key may find or file only that item. A planner key stays out of GitHub "
+         "(GRPH-2771).",
+         "enforced", _src("app/mcp_server.py", "Refused"), "code", risk="standard"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",

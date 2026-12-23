@@ -252,6 +252,105 @@ def check_fix_shape(*, description: str, touchpoints) -> None:
         raise ValueError("a fix needs " + " and ".join(missing) + " before it can be filed")
 
 
+#: The one maintenance item CI files when main's unweighted shard-weight count passes 25
+#: (GRPH-2771). The title plus the `shard-weight` tag is how a call is recognised; the
+#: stored row always carries the canonical tags, body and touchpoints below.
+SHARD_WEIGHT_TITLE = "Refresh backend shard weights"
+SHARD_WEIGHT_TAGS = ("bug", "maintenance", "shard-weight")
+#: Anything except `done`. A finished refresh does not block the next time main passes 25.
+SHARD_WEIGHT_OPEN = ("backlog", "next", "in_progress", "review", "blocked")
+SHARD_WEIGHT_TOUCHPOINTS = [
+    "backend/tests/shard_weights.json",
+    "backend/tests/sharding.py",
+]
+SHARD_WEIGHT_DESCRIPTION = (
+    "Main has more than 25 backend test files with no measured shard weight "
+    "(no entry, or an entry equal to the table median). That count is main's, "
+    "so CI no longer fails a pull request for it. Measure the files as REFRESHING "
+    "in backend/tests/sharding.py describes and write them into "
+    "backend/tests/shard_weights.json.\n\n"
+    "## Acceptance\n"
+    "- The unweighted count of backend test files on main is 25 or fewer, "
+    "and each file that was missing a weight has a measured entry in "
+    "backend/tests/shard_weights.json.\n"
+)
+
+
+def shard_weight_request(args) -> bool:
+    """True when this `create_item` call is asking for the shard-weight refresh item.
+
+    Exact title, and the `shard-weight` tag. The server then ignores the caller's
+    description, tags and touchpoints and writes the canonical item.
+    """
+    if not isinstance(args, dict):
+        return False
+    title = str(args.get("title") or "").strip()
+    tags = {str(t).strip().lower() for t in (args.get("tags") or []) if isinstance(t, str)}
+    return title == SHARD_WEIGHT_TITLE and "shard-weight" in tags
+
+
+def open_shard_weight_item(db: Session, project_id: str) -> Item | None:
+    """The open refresh item on this project's maintenance line, or None.
+
+    `search_items` matches tags as an OR, so this filters the line in Python for all
+    three tags and the canonical title. A `done` item is not open: the next pass may
+    file again. No line means there is nothing open, not that the count is fine.
+    """
+    from app.services import lines as lines_svc
+
+    line = lines_svc.get_line(db, project_id)
+    if line is None:
+        return None
+    rows = db.scalars(select(Item).where(
+        Item.project_id == project_id,
+        Item.line_id == line.id,
+        Item.status.in_(SHARD_WEIGHT_OPEN),
+    )).all()
+    want = set(SHARD_WEIGHT_TAGS)
+    for it in rows:
+        tags = {str(t).strip().lower() for t in (it.tags or [])}
+        if want <= tags and it.title == SHARD_WEIGHT_TITLE:
+            return it
+    return None
+
+
+def ensure_shard_weight_refresh(db: Session, project_id: str) -> dict:
+    """Find the open refresh item, or file one on the project's maintenance line.
+
+    Status `next`, tags bug and maintenance (plus `shard-weight`, so it is not confused
+    with every other line bug), kind fix, no deadline. A second call while one is open
+    returns that row with `created` false.
+
+    `agent_create` is false on purpose. CI holds no item, and `check_duplicates` would
+    refuse the filing whenever any other open line item already touches
+    `sharding.py` or `shard_weights.json` — which is most of the time — leaving main
+    over the limit with nothing filed. The scope check still runs, because `kind` is
+    explicitly `fix` and `line_id` is the project's line.
+    """
+    from app.services import lines as lines_svc
+
+    line = lines_svc.get_line(db, project_id)
+    if line is None:
+        raise ValueError(lines_svc.NO_LINE)
+    existing = open_shard_weight_item(db, project_id)
+    if existing is not None:
+        return {"item": existing, "created": False}
+    item = create_item(
+        db,
+        title=SHARD_WEIGHT_TITLE,
+        description=SHARD_WEIGHT_DESCRIPTION,
+        tags=list(SHARD_WEIGHT_TAGS),
+        status="next",
+        kind="fix",
+        line_id=line.id,
+        project_id=project_id,
+        touchpoints=list(SHARD_WEIGHT_TOUCHPOINTS),
+        agent_create=False,
+        reporter={"name": "CI", "handle": "gate", "avatar": ""},
+    )
+    return {"item": item, "created": True}
+
+
 def _blocked_item(db: Session, blocks: str | None, prd_id: str | None) -> Item:
     """The item on `prd_id` that a blocking fix holds up (the dependency's source)."""
     if not blocks:
