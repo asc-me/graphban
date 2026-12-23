@@ -1168,6 +1168,7 @@ def _watch(args, api_key: str) -> int:
     # it, and the watcher reads its own latest one back instead of remembering it.
     gate = spend_mod.gate(
         lambda since: gate_client.get_watcher_attempts(since, tag), args.cap, directory,
+        limits=lambda: gate_client.get_spend_limits(),
         latest=lambda: gate_client.get_cap_notice(tag),
         post=lambda condition, text: gate_client.post_drain_notice(
             outcome="cap", watcher=tag, condition=condition, text=text,
@@ -1376,7 +1377,10 @@ def _until(args) -> int:
               "spend hold, and a plain drain has none", file=sys.stderr)
         return 2
     if args.on:
-        problem = service_mod.watcher_refusal(args.on, args.cap, args.adapter)
+        # Install still requires --cap (make_plan). A run does not (GRPH-2746): the
+        # deployment and org limits bind, and with none stated there is no ceiling.
+        problem = service_mod.watcher_refusal(
+            args.on, args.cap, args.adapter, cap_required=False)
         if problem:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2

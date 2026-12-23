@@ -619,6 +619,10 @@ def test_main_drains_two_approved_prds_on_one_record_each_reported_under_its_own
             # The cap reads only THIS watcher's children (GRPH-2288).
             assert request.url.params["wave_prefix"] == "watch-prd-approved-"
             return httpx.Response(200, json={"attempts": []})
+        if request.url.path == "/api/fleet/spend-limits":
+            # GRPH-2746. Null is "none stated", so this test's --cap is what binds.
+            return httpx.Response(200, json={"deployment": None, "org": None,
+                                             "org_basis": "none stated"})
         body = json.loads(request.content)
         if body.get("method") != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
@@ -822,6 +826,9 @@ def test_main_wait_decision_mints_one_seat_and_posts_the_childs_attempt(
             if request.url.path == "/api/fleet/watcher-attempts":
                 calls.append(("watcher-attempts", dict(request.url.params)))
                 return httpx.Response(200, json={"attempts": []})
+            if request.url.path == "/api/fleet/spend-limits":
+                return httpx.Response(200, json={"deployment": None, "org": None,
+                                                 "org_basis": "none stated"})
             return httpx.Response(200, json={})
         body = json.loads(request.content)
         if request.url.path == "/api/fleet/attempts":
@@ -997,6 +1004,9 @@ def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/fleet/watcher-attempts":
             return httpx.Response(200, json={"attempts": []})
+        if request.url.path == "/api/fleet/spend-limits":
+            return httpx.Response(200, json={"deployment": None, "org": None,
+                                             "org_basis": "none stated"})
         if request.url.path == "/api/fleet/drain-notices/latest":
             return httpx.Response(200, json={"condition": None, "started_since": False})
         if request.url.path == "/api/fleet/drain-notices":

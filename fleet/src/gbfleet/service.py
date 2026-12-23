@@ -767,12 +767,15 @@ _NOTHING_TO_RUN = (
 )
 
 
-def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
+                    cap_required: bool = True) -> str:
     """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
 
-    One event per watcher, a spend cap chosen by the person installing it (no default, so
-    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
-    cap over a vendor that prints no result record can never be reached.
+    One event per watcher, and an adapter that reports tokens, because a cap over a vendor
+    that prints no result record can never be reached. Install still requires `--cap`
+    (`cap_required`, the default): a unit written down has to name a number. `gbfleet until
+    --on` passes `cap_required=False` (GRPH-2746): with no `--cap` the deployment and org
+    limits bind, and with none stated there is no ceiling.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
@@ -783,7 +786,7 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
-    if not cap or cap < 1:
+    if cap_required and (not cap or cap < 1):
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")
     # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
