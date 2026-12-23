@@ -911,7 +911,7 @@ function MermaidDiagram({
     return () => {
       cancelled = true;
     };
-  }, [prepared.source, reactId]);
+  }, [prepared.source, reactId, source]);
 
   if (source.trim() === "") {
     return <MermaidUnrendered source={source} reason="did not render: the diagram is empty" />;

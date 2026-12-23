@@ -413,18 +413,23 @@ describe("GRPH-2706 mermaid failure and security", () => {
   });
 
   it("keeps the mermaid renderer out of the main bundle", () => {
+    // The public entry (mermaid/dist/index.js) statically imports @mermaid-js/mermaid-base,
+    // the module that defines render and initialize. registry.js there throws this text
+    // from detect(), which render calls. CALLBACK_IGNORED lives only in diagram packages
+    // that registry.gen.js lazy-loads, so it stays out of main even when mermaid core does not.
+    const coreMarker = "No diagram type detected matching given configuration";
     const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
     execFileSync("pnpm", ["exec", "vite", "build"], { cwd: webRoot, stdio: "pipe", timeout: 180000 });
     const html = readFileSync(path.join(webRoot, "dist/index.html"), "utf8");
     const mainRef = html.match(/assets\/main-[^"]+\.js/)?.[0];
     expect(mainRef, html).toBeTruthy();
     const main = readFileSync(path.join(webRoot, "dist", mainRef!), "utf8");
-    expect(main).not.toContain("CALLBACK_IGNORED");
+    expect(main).not.toContain(coreMarker);
     const others = readdirSync(path.join(webRoot, "dist/assets")).filter(
       (name) => name.endsWith(".js") && name !== path.basename(mainRef!),
     );
     const split = others.some((name) =>
-      readFileSync(path.join(webRoot, "dist/assets", name), "utf8").includes("CALLBACK_IGNORED"),
+      readFileSync(path.join(webRoot, "dist/assets", name), "utf8").includes(coreMarker),
     );
     expect(split).toBe(true);
   }, 180000);
