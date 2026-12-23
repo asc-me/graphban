@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -11,9 +12,11 @@ from app.security import authz
 from app.security.apikey import (
     SESSION_ORIGINS,
     SETUP_ORIGINS,
+    RenewRefused,
     generate_api_key,
     live_setup_key,
     mark_revoked,
+    renew_idle_key,
 )
 from app.security.deps import get_current_user
 from app.services import events as events_svc
@@ -123,6 +126,41 @@ def create_key(body: ApiKeyCreate, request: Request, db: Session = Depends(get_d
                                  "tool_tiers": row.tool_tiers, "prd_id": row.prd_id})
     out = ApiKeyCreated.model_validate({**_out(row).model_dump(), "plaintext": plaintext})
     return out
+
+
+class ApiKeyRenew(BaseModel):
+    """The idled-out key's plaintext. The holder has nothing else: it never knew the id."""
+
+    key: str
+
+
+RENEW_RULE = "keys.renew_only_an_idled_out_key"
+
+
+@router.post("/renew", response_model=ApiKeyCreated, status_code=201)
+def renew_key(body: ApiKeyRenew, request: Request, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Renew an idled-out agent key from this machine's session (GRPH-P137).
+
+    `gban` and `gbfleet` call this when a call is refused with `revoked_act: idle`, write
+    the new key where the old one was, and carry on. The box links the old key to the new
+    (`successor_id`), so the chain is the audit trail. Never rotates a live key.
+    """
+    try:
+        old, row, plaintext = renew_idle_key(
+            db, user, getattr(request.state, "session_id", None), body.key)
+    except RenewRefused as exc:
+        db.rollback()
+        if exc.status == 409:
+            raise Refused(409, exc.message, rule_id=RENEW_RULE) from None
+        raise HTTPException(exc.status, exc.message) from None
+    db.commit()
+    db.refresh(row)
+    events_svc.record_user(db, user, action="renew_api_key", target_type="api_key",
+                           target_id=old.id, project_id=row.project_id,
+                           meta={"name": row.name, "new_id": row.id,
+                                 "session_id": row.session_id})
+    return ApiKeyCreated.model_validate({**_out(row).model_dump(), "plaintext": plaintext})
 
 
 @router.delete("/{key_id}", status_code=204)

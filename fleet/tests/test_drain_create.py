@@ -539,7 +539,8 @@ def test_the_session_mints_a_prd_limited_key_on_its_two_paths_only(tmp_path, mon
     assert path == "/api/api-keys" and auth == "Bearer at_fake"
     assert body["prd_id"] == PRD and body["name"] == "grph-p96@box"
     assert body["project_id"] == "proj" and body["expires_in_days"] is None
-    assert client_mod.SESSION_PATHS == {"/api/auth/refresh", "/api/api-keys"}
+    assert client_mod.SESSION_PATHS == {"/api/auth/refresh", "/api/api-keys",
+                                       "/api/api-keys/renew"}
     with pytest.raises(client_mod.NotPermitted):
         session._post("/api/items", {})
 

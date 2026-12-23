@@ -1306,56 +1306,184 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+# A visible lock with no pid file is a holder interrupted mid-rmtree (the pid
+# is already unlinked, the token is not) or a directory the old mkdir-first
+# code left behind. Stealing it in that first moment races the holder still
+# deleting the token. After this many seconds nobody is coming back for it.
+_PIDLESS_GRACE_S = 3.0
+
+
 def _lock_holder_dead(lock: Path) -> bool:
+    """True when nobody is still running this test.
+
+    A missing pid file counts only once the directory is older than
+    `_PIDLESS_GRACE_S`. Before that it is the teardown window. Treating it
+    as dead makes the joiner give up while the steal still refuses, and the
+    test reports that it could not take the lock."""
+    if not lock.exists():
+        return True
+    return _pid_observed_dead(lock, _read_pid_text(lock))
+
+
+def _pid_text_dead(text: str | None) -> bool:
+    """True when `text` names a pid that is not running.
+
+    None is not dead. The text has no age, and a missing read is how a second
+    caller used to steal a live holder whose pid file was not written yet.
+    A pidless lock becomes dead through `_pidless_stale`, which can see the
+    directory's mtime."""
+    if text is None:
+        return False
     try:
-        pid = int((lock / "pid").read_text(encoding="utf-8").strip() or "0")
-    except (OSError, ValueError):
+        pid = int(text.strip() or "0")
+    except ValueError:
         return True
     return not _pid_alive(pid)
 
 
-def _try_lock(lock: Path) -> bool:
-    """Take `lock`, or steal it when the holder is gone. False means a live holder."""
-    if lock.exists():
-        if not _lock_holder_dead(lock):
-            return False
-        shutil.rmtree(lock, ignore_errors=True)
+def _pidless_stale(lock: Path) -> bool:
+    """True when `lock` has sat without a pid file longer than the grace."""
     try:
-        lock.mkdir()
-    except FileExistsError:
-        return False
-    try:
-        (lock / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        age = time.time() - lock.stat().st_mtime
     except OSError:
-        shutil.rmtree(lock, ignore_errors=True)
         return False
+    return age > _PIDLESS_GRACE_S
+
+
+def _pid_observed_dead(lock: Path, text: str | None) -> bool:
+    """The holder named by `text` is gone. A missing pid needs the grace."""
+    if text is None:
+        return _pidless_stale(lock)
+    return _pid_text_dead(text)
+
+
+def _read_pid_text(lock: Path) -> str | None:
+    try:
+        return (lock / "pid").read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _lock_token(lock: Path) -> str | None:
+    try:
+        text = (lock / "token").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    # None, not "": bandit B105 reads `token = ""` as a hardcoded password.
+    return text or None
+
+
+def _result_token(path: Path) -> str | None:
+    text = str(config._read(path).get("token") or "").strip()
+    return text or None
+
+
+def _result_for_token(path: Path, token: str | None) -> dict | None:
+    if not token:
+        return None
+    got = config._read(path)
+    if got.get("token") != token or not got.get("state"):
+        return None
+    return _public(got)
+
+
+def _claim(lock: Path, token: str) -> bool:
+    """Publish `lock` with its pid and token already inside. False if the name is taken.
+
+    Renaming a private directory into place is what makes the lock visible.
+    mkdir of the lock path itself left a window with no pid file, and a
+    concurrent test treated that window as a dead holder."""
+    staging = lock.with_name(f".{lock.name}.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        staging.mkdir()
+        (staging / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        (staging / "token").write_text(token, encoding="utf-8")
+        os.rename(staging, lock)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _restore_lock(grave: Path, lock: Path) -> None:
+    try:
+        os.rename(grave, lock)
+    except OSError:
+        shutil.rmtree(grave, ignore_errors=True)
+
+
+def _take_dead(lock: Path) -> bool:
+    """Remove a dead holder's lock. False if a live holder has the name.
+
+    The directory is renamed aside and deleted only when its pid is still the
+    dead one that was read. A lock a new holder claimed in between is put back.
+    A directory with no pid file is dead only after `_PIDLESS_GRACE_S`: the
+    publish and teardown window stays, and a leftover older than that is taken.
+    """
+    if not lock.exists():
+        return True
+    pid_text = _read_pid_text(lock)
+    if not _pid_observed_dead(lock, pid_text):
+        return False
+    grave = lock.with_name(f".{lock.name}.{os.getpid()}.{uuid.uuid4().hex}.dead")
+    try:
+        os.rename(lock, grave)
+    except OSError:
+        return False
+    grave_pid = _read_pid_text(grave)
+    if grave_pid != pid_text or not _pid_observed_dead(grave, grave_pid):
+        _restore_lock(grave, lock)
+        return False
+    shutil.rmtree(grave, ignore_errors=True)
     return True
+
+
+def _try_lock(lock: Path, token: str) -> bool:
+    """Take `lock`, or steal it when the holder is gone. False means a live holder."""
+    if _claim(lock, token):
+        return True
+    if not _take_dead(lock):
+        return False
+    return _claim(lock, token)
 
 
 def _join_running(lock: Path, result_path: Path, timeout: float) -> dict | None:
     """The result of the test that holds `lock`, or None when that holder is gone
     and wrote nothing — the caller then starts its own. A holder that outlives
-    `timeout` is `no reply`, not a second spawn."""
+    `timeout` is `no reply`, not a second spawn.
+
+    The token is read into a local as soon as the lock publishes it. The holder
+    writes the result before it removes the lock, so a joiner that has the token
+    still returns that result after the directory is gone. A joiner that never
+    saw the token returns a result only when the file's token changed after it
+    arrived — that is the run it just missed, not the previous one left on disk.
+    """
     deadline = time.monotonic() + timeout + 1.0
+    token = _lock_token(lock)
     # None, not "": bandit B105 reads `token = ""` as a hardcoded password.
-    token = None
+    prior = None if token else _result_token(result_path)
     while time.monotonic() < deadline:
         if not token:
-            try:
-                token = (lock / "token").read_text(encoding="utf-8").strip() or None
-            except OSError:
-                token = None
-        got = config._read(result_path)
-        if token and got.get("token") == token:
-            return _public(got)
+            token = _lock_token(lock)
+        done = _result_for_token(result_path, token)
+        if done is not None:
+            return done
         if not lock.exists() or _lock_holder_dead(lock):
-            if token and config._read(result_path).get("token") == token:
-                return _public(got if got.get("token") == token else config._read(result_path))
+            if not token:
+                token = _lock_token(lock)
+            done = _result_for_token(result_path, token)
+            if done is not None:
+                return done
+            if not token:
+                appeared = _result_token(result_path)
+                if appeared and appeared != prior:
+                    return _result_for_token(result_path, appeared)
             return None
         time.sleep(0.02)
-    got = config._read(result_path)
-    if token and got.get("token") == token:
-        return _public(got)
+    done = _result_for_token(result_path, token)
+    if done is not None:
+        return done
     return _result("error", "", timeout, no_reply_reason(timeout))
 
 
@@ -1431,14 +1559,13 @@ def run_harness_test(name: str, *, adapter=None, timeout: float | None = None) -
     lock = root / f"{safe}.lock"
     result_path = root / f"{safe}.json"
     for _ in range(2):
-        if not _try_lock(lock):
+        token = uuid.uuid4().hex
+        if not _try_lock(lock, token):
             joined = _join_running(lock, result_path, timeout)
             if joined is not None:
                 return joined
             continue
-        token = uuid.uuid4().hex
         try:
-            (lock / "token").write_text(token, encoding="utf-8")
             outcome = _run_once(safe, adapter, timeout)
             try:
                 config._write(result_path, {**outcome, "token": token})

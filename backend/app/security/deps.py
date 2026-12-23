@@ -6,7 +6,7 @@ import jwt
 from app.db import get_db
 from app.models import ApiKey, User
 from app.models import Session as SessionRow
-from app.security.apikey import is_api_key, verify_api_key
+from app.security.apikey import is_api_key, refusal_act, verify_api_key
 from app.security.jwt import decode_token
 from app.services import handles
 
@@ -63,6 +63,12 @@ def get_agent_key(
             raw = candidate
     key = verify_api_key(db, raw or "")
     if key is None:
+        # An idled-out key says so in a field, not only in prose (GRPH-P137): `gban` and
+        # `gbfleet` renew THAT key from the machine's session and never guess from a bare 401.
+        if refusal_act(db, raw or "") == "idle":
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, {
+                "message": "api key idled out", "revoked_act": "idle",
+                "hint": "renew it from this machine's gban session (POST /api/api-keys/renew)"})
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid api key")
     if request is not None:
         request.state.actor = ("apikey", key.id, key.name or key.id)
