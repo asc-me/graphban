@@ -32,11 +32,17 @@ needs to finish a signed-off item's merge, and without the flag the client is wh
 signed-off item whose head moved goes back to its author instead of staying done.
 
 **`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
-a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge —
-as the operator's own login, which is also the honest attribution. Children are refused `gh`
-by default for exactly that reason: it reaches outside the worktree with the credentials of
-whoever started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a
-failure, and the summary says what to install.
+a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge.
+When the box has a connected GitHub App that can reach the drain's repository, every drain
+`gh` call, GitHub API call and git push uses a repository-scoped installation token the host
+asks the box for (`POST /api/fleet/github-token`, GRPH-2632); the token is refreshed before
+it expires, and the drain's start line names the App as its identity. A box with no App, or
+a repository the App cannot reach, uses the operator's own `gh` login as today, and the
+start line says which and why. On GitHub the App is the author of those PRs, merges and
+pushes; Graphban's built-by, reviewed-by and merged-by still name the agents. Children are
+refused `gh` by default: it reaches outside the worktree with the credentials of whoever
+started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a failure,
+and the summary says what to install.
 
 **The drain wants gh 2.97.0 or later.** It reads a red check's Actions log with
 `gh api .../actions/jobs/<id>/logs --allow-escape-sequences`; from 2.97.0 gh refuses a log
@@ -71,7 +77,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc7` | **exactly `0.18.78rc7`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc8` | **exactly `0.18.78rc8`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |

@@ -291,7 +291,7 @@ def _repository(project: Project) -> tuple[str, str, str] | None:
     return match.group(1), match.group(2), match.group(3)
 
 
-def _ask_installation(jwt_token: str, owner: str, repo: str) -> dict:
+def ask_installation(jwt_token: str, owner: str, repo: str) -> dict:
     """One repository, one call: `GET /repos/{owner}/{repo}/installation`.
 
     200 is an installation the App can act through; 404 is GitHub saying the App is not
@@ -362,7 +362,7 @@ def check_reach(db: Session) -> dict:
             continue
         key = f"{owner}/{name}"
         if key not in answers:
-            answers[key] = _ask_installation(token, owner, name)
+            answers[key] = ask_installation(token, owner, name)
     row.reach = answers
     row.reach_problem = ""
     row.reach_checked_at = utcnow()

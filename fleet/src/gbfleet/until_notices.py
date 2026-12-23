@@ -433,7 +433,7 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     None is "unknown", and the prune then deletes nothing: an unread listing is not
     "no open PR".
     """
-    from . import github_rate
+    from . import github_rate, github_token
     # GRPH-2633. A spent GraphQL budget is not asked again before the reset (the pr
     # lookups speak GraphQL, GRPH-1752's rule). The gate's answer reads as the same limit,
     # so this is an unread listing — the prune deletes nothing.
@@ -444,6 +444,7 @@ def _wave_prs(repo: Path) -> list[dict] | None:
             ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
              "--json", "state,headRefName,headRefOid"],
             cwd=str(repo), capture_output=True, text=True, timeout=120,
+            env=github_token.env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

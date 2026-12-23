@@ -203,6 +203,37 @@ class DrainHost(Base):
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
+class DrainToken(Base):
+    """One GitHub installation token the box minted for a drain host (GRPH-2632, P134).
+
+    The token is stored ENCRYPTED (`app.security.secrets`), never shown on any read
+    surface, and kept until it expires: that is what lets revoking the host's drain
+    credential revoke the token on GitHub at once (owner decision 2026-12-17). A row
+    past `expires_at` is dead on GitHub's side and is swept; `revoked_at` records a
+    revocation GitHub confirmed, and `revoke_problem` names one it could not — an
+    unrevoked token must not read as revoked.
+    """
+
+    __tablename__ = "drain_tokens"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
+                                          index=True)
+    # The credential that asked. No FK: keys are soft-revoked, and the sweep reads by id.
+    api_key_id: Mapped[str] = mapped_column(String, index=True)
+    agent_id: Mapped[str] = mapped_column(String)
+    host: Mapped[str] = mapped_column(String)
+    host_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # `owner/name`, the repository the token is scoped to.
+    repository: Mapped[str] = mapped_column(String)
+    installation_id: Mapped[str] = mapped_column(String)
+    token: Mapped[str] = mapped_column(String)
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoke_problem: Mapped[str] = mapped_column(String, default="")
+
+
 class DrainCycle(Base):
     """One finished drain cycle on one host (GRPH-2627).
 

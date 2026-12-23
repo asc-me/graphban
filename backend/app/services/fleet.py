@@ -7322,6 +7322,11 @@ def revoke_expired_keys(db: Session, *, project_id: str) -> int:
     for r in rows:
         r.revoked = True
     db.commit()
+    # GRPH-2632: a dead credential must not leave live GitHub tokens behind (owner decision 7).
+    from app.services import drains as drains_svc
+
+    for r in rows:
+        drains_svc.revoke_github_tokens_for_key(db, r.id)
     return len(rows)
 
 
@@ -7440,9 +7445,16 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
     for s in seats:
         s.revoked = True
     db.commit()
+    # GRPH-2632: revoke every GitHub token minted on the wave's credentials, so a lost host's
+    # token dies with the credential rather than living out its hour (owner decision 7).
+    from app.services import drains as drains_svc
+
+    github_tokens_revoked = sum(
+        drains_svc.revoke_github_tokens_for_key(db, k.id)["revoked"] for k in keys)
     _record_claim_release_events(db, cleared, "end_wave")
     return {"keys_revoked": len(keys), "seats_revoked": len(seats), "agents": len(agents),
-            "leases_released": len(released), "reservations_released": reservations}
+            "leases_released": len(released), "reservations_released": reservations,
+            "github_tokens_revoked": github_tokens_revoked}
 
 
 def retire_wave(db: Session, *, minter_id: str, project_id: str | None,
