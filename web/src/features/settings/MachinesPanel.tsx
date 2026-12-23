@@ -68,6 +68,14 @@ export function isStale(m: Machine, now = Date.now()): boolean {
   return isStaleAt(m.last_reported_at, now);
 }
 
+/**
+ * A row with no report time has never reported. The machines API leaves those out;
+ * a blank here is the same fact and must not become a card (GRPH-2766).
+ */
+export function hasReported(m: { last_reported_at?: string | null }): boolean {
+  return Boolean(m.last_reported_at);
+}
+
 /** What a person runs on the machine for a new scan. This box only stores the last report. */
 export const RESCAN_COMMAND = "gban harness list --rescan";
 
@@ -340,7 +348,7 @@ export function MachinesPanel() {
   const tierMap = useFleetTierMap(activeId || undefined);
   const [rescanned, setRescanned] = useState<Record<string, boolean>>({});
   const [rescanning, setRescanning] = useState<string | null>(null);
-  const rows = q.data ?? [];
+  const rows = (q.data ?? []).filter(hasReported);
   const read: TierRead = !activeId
     ? "no-project"
     : tierMap.isError
@@ -380,8 +388,12 @@ export function MachinesPanel() {
         <p className="text-[13px] text-muted">Loading…</p>
       ) : rows.length === 0 ? (
         <p className="text-[13px] text-muted" data-testid="machines-empty">
-          <span className="font-mono text-small text-faint">○ NEVER REPORTED</span> — run{" "}
-          <code>gban doctor</code> on a dev machine and it appears here.
+          <span className="font-mono text-small text-faint">○ NEVER REPORTED</span>
+          {" — no machine has reported yet. Run "}
+          <code>gban setup</code>
+          {" or "}
+          <code>gban doctor</code>
+          {" on a dev machine and it appears here."}
         </p>
       ) : (
         <div className="space-y-3">
