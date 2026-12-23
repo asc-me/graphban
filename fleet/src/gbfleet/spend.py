@@ -368,7 +368,9 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
     An attempt that reported no tokens is spend unknown: by default it warns once per attempt
     and counts as 0 toward the cap, and work starts (GRPH-2713). `strict` (`--strict-spend`)
     is the owner's opt-in to the old hold — every unreported attempt in the window blocks
-    until a person clears them, posted once per set like the cap (GRPH-2737).
+    until a person clears them, posted once per set like the cap (GRPH-2737). With no ceiling
+    the same attempts are logged as unreported, not as a measured zero, and they do not block
+    unless `strict` is set (GRPH-2747).
 
     `limits`, when given, is read once per cycle (`begin_cycle` marks the cycle) and is the
     deployment and org ceilings. The lowest of those and `--cap` binds. All three unstated
@@ -436,6 +438,13 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int | None, directory: Pa
                      source=source)
         if effective is not None and not strict:
             _warn_unknown(got["unknown"], directory, post, notice, log)
+        elif effective is None and not strict and got["unknown"]:
+            # No ceiling (GRPH-2747). Say the attempts are unreported. "counted as 0
+            # toward the cap" would read the spend as zero, which is the absence this
+            # line exists to not produce. The count is a log line, like the capped path:
+            # a notice would fire --on-notify on every check.
+            log(f"spend unknown for {len(got['unknown'])} child(ren) in the last 24 hours; "
+                "unreported, not zero")
         if not got["blocked"]:
             return ""
         try:

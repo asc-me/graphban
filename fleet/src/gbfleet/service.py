@@ -767,15 +767,29 @@ _NOTHING_TO_RUN = (
 )
 
 
+def _silent_cap_refusal(adapter: str, able: list[str]) -> str:
+    return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+            "reached and would only look like protection. "
+            + (f"Adapters that report: {', '.join(able)}" if able else ""))
+
+
 def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
                     cap_required: bool = True) -> str:
     """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
 
-    One event per watcher, and an adapter that reports tokens, because a cap over a vendor
-    that prints no result record can never be reached. Install still requires `--cap`
-    (`cap_required`, the default): a unit written down has to name a number. `gbfleet until
-    --on` passes `cap_required=False` (GRPH-2746): with no `--cap` the deployment and org
-    limits bind, and with none stated there is no ceiling.
+    One event per watcher. Install still requires `--cap` for an adapter that reports
+    tokens (`cap_required`, the default). `gbfleet until --on` passes `cap_required=False`
+    (GRPH-2746): with no `--cap` the deployment and org limits bind, and with none stated
+    there is no ceiling.
+
+    A known adapter that does not report tokens, with no `--cap`, installs and runs
+    (GRPH-2747). There is no ceiling to pretend to enforce, and its attempts stay
+    unreported rather than a measured zero. `--cap` on that adapter is still refused:
+    a cap over a vendor that prints no result record can never be reached. An unknown
+    name is not that case — it is still refused, with or without a cap.
+
+    A limit that appears later (an org or deployment ceiling on a silent adapter) is
+    not decided here. The limits are read each cycle, and that pause is a later item.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
@@ -786,15 +800,19 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
-    if cap_required and (not cap or cap < 1):
+    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
+    vendor = adapter.partition(":")[0]
+    reports = reports_tokens(vendor)
+    silent = vendor in ADAPTERS and not reports
+    stated = bool(cap) and cap >= 1
+    able = sorted(n for n in ADAPTERS if reports_tokens(n))
+    if stated and not reports:
+        return _silent_cap_refusal(adapter, able)
+    if cap_required and not stated and not silent:
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")
-    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
-    if not reports_tokens(adapter.partition(":")[0]):
-        able = sorted(n for n in ADAPTERS if reports_tokens(n))
-        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
-                "reached and would only look like protection. "
-                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    if not reports and not silent:
+        return _silent_cap_refusal(adapter, able)
     return ""
 
 
