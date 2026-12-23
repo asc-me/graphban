@@ -411,6 +411,11 @@ in one call: `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...
 hours and clears nothing. The measured cap blocks at `--cap` either way. See [the standing
 watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
 
+That watcher keeps ONE shared drain record. Upgrading from a release that ran one `until --prd`
+per PRD does not strand those PRDs: on its first cycle the watcher moves every opted-in PRD left
+on one of its own old per-PRD records onto the shared record, and a PRD it still cannot add
+raises a drain notice naming the PRD and the record that holds it (GRPH-2753).
+
 | adapter | reports tokens | read from |
 |---|---|---|
 | `agy` | yes | `--output-format json` |

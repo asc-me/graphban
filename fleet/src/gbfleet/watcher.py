@@ -31,6 +31,11 @@ re-reads the record every cycle, so an added PRD is seated without a restart and
 seated no more, its in-flight children left to finish. The child is started with
 `--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle, so a
 PRD that opts in or withdraws while the drain is running is landed or not on the next cycle.
+A PRD left on one of the watcher's own old per-PRD records — from before GRPH-2729, when it
+started `until --prd X --wave watch-<event>-X` — is adopted onto the shared record (GRPH-2753):
+`add_to_drain` refuses a scope already on another drain, so the watcher takes it off that old
+record first and logs the move. A record it did not create is never touched; a PRD it still
+cannot add raises a drain notice naming the PRD and the record that holds it.
 It starts nothing while another supervisor holds this clone.
 """
 from __future__ import annotations
@@ -867,7 +872,12 @@ class RecordView(Protocol):
 
     `prds()` is the record's PRD scope keys now, or None when the record could not be read (an
     unread record is not an empty one: nothing is taken off it on a guess). `add`/`remove` raise
-    the client's refusal (`ToolFailed`/`ProtocolError`) for the cycle to report."""
+    the client's refusal (`ToolFailed`/`ProtocolError`) for the cycle to report.
+
+    An implementation MAY also offer `adopt(prd) -> str | None` (GRPH-2753): take `prd` off one
+    of the watcher's own old per-PRD records and return that record's name, or None when there
+    is nothing of the watcher's to move. `cycle` calls it before `add` when present; a record
+    without it keeps the plain add behaviour."""
 
     name: str
 
@@ -927,6 +937,79 @@ class ServerRecord:
     def remove(self, prd: str) -> None:
         self.client.call("remove_from_drain", drain=self.name, scope=prd,
                          agent_id=self._identity())
+
+    def adopt(self, prd: str) -> str | None:
+        """Take `prd` off one of this watcher's OWN old per-PRD drain records (GRPH-2753).
+
+        Before GRPH-2729 the watcher started `until --prd X --wave watch-<event>-X`, and that
+        run recorded a one-scope drain named X (`ensure_scope_record`). The shared record's
+        `add_to_drain` refuses a PRD already on another drain, so after an upgrade such a PRD
+        would sit on a record whose `until` no longer runs and silently stop draining. Here the
+        watcher removes it from that old record so the `add` that follows lands it on the shared
+        one. Returns the old record's name when it removed `prd` from one of its own old records;
+        None when `prd` is on no record, already on the shared one, or on a record this watcher
+        did not create — which is left untouched. Raises the client's refusal for the cycle to
+        report."""
+        old = self._own_old_record(prd)
+        if old is None:
+            return None
+        self.client.call("remove_from_drain", drain=old, scope=prd,
+                         agent_id=self._identity())
+        return old
+
+    def _own_old_record(self, prd: str) -> str | None:
+        """The watcher's own old per-PRD record holding `prd`, or None. Read-only.
+
+        The old record is named after its one PRD scope and holds nothing else. The shared
+        record, a differently-named drain, and a multi-scope drain are not it. A record that
+        matches the shape is only adopted when a child on THIS credential carrying this
+        watcher's wave tag drained it (`_drained_by_my_wave`) — a person's own `until --prd`
+        (wave `wave`) or another credential's record is not the watcher's to move."""
+        try:
+            got = self.client.call("fleet_status")
+        except (ToolFailed, ProtocolError):
+            return None
+        drains = got.get("drains") if isinstance(got, dict) else None
+        if not isinstance(drains, list):
+            return None
+        for row in drains:
+            if not isinstance(row, dict):
+                continue
+            scopes = [s for s in row.get("scopes") or []
+                      if isinstance(s, dict) and s.get("scope")]
+            keys = [str(s["scope"]) for s in scopes]
+            if prd not in keys:
+                continue
+            name = str(row.get("name") or "")
+            if name == self.name or name != prd or keys != [prd]:
+                return None
+            if not self._drained_by_my_wave(row):
+                return None
+            return name
+        return None
+
+    def _drained_by_my_wave(self, row: dict) -> bool:
+        """Whether a child on this credential carrying this watcher's wave tag drained `row`.
+
+        The wave lives on the seats the old drain minted (`watch-<event>-X`), not on the record.
+        Their minter is read from the record's host/lease rows; the server lists only seats
+        minted on the calling credential, so another credential's record answers with a refusal
+        and is not adopted. `self.name` is `drain_record_name(event)` — the wave tag without its
+        trailing dash — so the tag is `self.name + "-"`."""
+        agents = {str(h["agent_id"]) for h in row.get("hosts") or []
+                  if isinstance(h, dict) and h.get("agent_id")}
+        agents |= {str(l["agent_id"]) for l in row.get("leases") or []
+                   if isinstance(l, dict) and l.get("agent_id")}
+        prefix = self.name + "-"
+        for aid in sorted(agents):
+            try:
+                got = self.client.call("fleet_status", agent_id=aid)
+            except (ToolFailed, ProtocolError):
+                continue
+            for seat in got.get("seats") or []:
+                if isinstance(seat, dict) and str(seat.get("wave") or "").startswith(prefix):
+                    return True
+        return False
 
 
 #: Vendors whose headless one-shot prompt the watcher knows how to start without a template:
@@ -1241,10 +1324,20 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
     current = record.prds()
     if current is None:
         log(f"watcher: could not read its drain record {record.name!r}; taking nothing off it")
+    # GRPH-2753. A record may offer `adopt` to take a PRD off one of the watcher's own old
+    # per-PRD records before the add; one that does not (the plain RecordView) is unaffected.
+    adopt = getattr(record, "adopt", None)
     for prd in eligible:
         pid = prd["id"]
         if current is not None and pid in current:
             continue
+        moved_from = None
+        if adopt is not None:
+            try:
+                moved_from = adopt(pid)
+            except (ToolFailed, ProtocolError) as exc:
+                refuse(pid, str(exc), notify, log)
+                continue
         try:
             record.add(pid)
         except (ToolFailed, ProtocolError) as exc:
@@ -1252,7 +1345,10 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
             # never silent, and asked again next cycle (the same path as a refused get_prd).
             refuse(pid, str(exc), notify, log)
             continue
-        log(f"watcher: {pid} added to drain {record.name}")
+        if moved_from:
+            log(f"watcher: {pid} moved off its old drain {moved_from} onto drain {record.name}")
+        else:
+            log(f"watcher: {pid} added to drain {record.name}")
         added.append(pid)
     if current is not None:
         for pid in current:

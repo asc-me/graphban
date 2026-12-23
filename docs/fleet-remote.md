@@ -222,6 +222,16 @@ gbfleet service install --name grph-prd --every 300 -- \
 
   Approval does not opt a PRD in. A person sets it on the PRD, or the project's
   `watcher_opt_in_on_approval` sets it when the PRD is approved.
+- **Upgrading does not strand a PRD on its old per-PRD record (GRPH-2753).** Before the shared
+  record, the watcher started one `until --prd X --wave watch-prd-approved-X` per PRD, and each
+  run recorded a one-scope drain named `X`. `add_to_drain` refuses a PRD already on another
+  drain, so on its first cycle the watcher moves every opted-in PRD it finds on one of its OWN
+  old per-PRD records onto the shared record and logs the move
+  (`watcher: GRPH-P134 moved off its old drain GRPH-P134 onto drain watch-prd-approved`). It
+  recognises its own by the wave on the seats that drain minted, read through its own
+  credential: a person's own `until --prd` (wave `wave`) or another credential's record is left
+  untouched. A PRD it still cannot add, for any reason, raises a drain notice naming the PRD
+  and the record that holds it — not only a log line among the `skipped:` lines.
 - **Merging stays each PRD owner's choice.** The shared drain is started with
   `--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle.
   A PRD that opts in while the drain is already running is landed on the next cycle; one
