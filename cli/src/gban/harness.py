@@ -48,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1238,3 +1239,375 @@ def handle_probe(body: dict, timeout: float | None = None, run=_exec) -> tuple[i
 
 def chat_routes() -> dict:
     return {("POST", COMPLETIONS_PATH): handle_completion, ("GET", PROBE_PATH): handle_probe}
+
+
+# --------------------------------------------------------------------------- `gban harness test` (GRPH-2762)
+
+
+#: The bridge already gives up at 30s. A test that runs longer is `error`, never `available`.
+TEST_TIMEOUT = PROBE_TIMEOUT
+#: One short round trip. Not a seated child instruction and not a bench.
+TEST_PROMPT = "Reply with the single word: ok. Do not use tools."
+_TEST_DIR = "harness-tests"
+_NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+class TestCouldNotStart(Exception):
+    """The test never reached the harness: no home, or the spawn was refused."""
+
+
+def no_reply_reason(timeout: float) -> str:
+    """Part 6. The default limit is the bridge's 30s, and the sentence says so."""
+    shown = int(timeout) if float(timeout).is_integer() else timeout
+    return f"no reply in {shown:g} s"
+
+
+def _result(state: str, reply: str, seconds: float, detail: str) -> dict:
+    return {"state": state, "reply": reply, "seconds": round(seconds, 3),
+            "detail": detail[:300]}
+
+
+def _first_line(text: str) -> str:
+    for line in (text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def format_test_result(result: dict) -> str:
+    """The line a person reads: state, the reply's first line, and the time — or the error."""
+    if result.get("state") == "available":
+        return f"available  {result.get('reply') or ''}  {float(result.get('seconds') or 0):.2f}s"
+    return f"{result.get('state') or 'error'}  {result.get('detail') or ''}".rstrip()
+
+
+def _public(stored: dict) -> dict:
+    return _result(str(stored.get("state") or "error"), str(stored.get("reply") or ""),
+                   float(stored.get("seconds") or 0), str(stored.get("detail") or ""))
+
+
+def _safe_name(name: str) -> str | None:
+    text = str(name or "").strip()
+    if not text or len(text) > 64 or any(ch not in _NAME_OK for ch in text):
+        return None
+    return text
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _lock_holder_dead(lock: Path) -> bool:
+    try:
+        pid = int((lock / "pid").read_text(encoding="utf-8").strip() or "0")
+    except (OSError, ValueError):
+        return True
+    return not _pid_alive(pid)
+
+
+def _try_lock(lock: Path) -> bool:
+    """Take `lock`, or steal it when the holder is gone. False means a live holder."""
+    if lock.exists():
+        if not _lock_holder_dead(lock):
+            return False
+        shutil.rmtree(lock, ignore_errors=True)
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        return False
+    try:
+        (lock / "pid").write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        shutil.rmtree(lock, ignore_errors=True)
+        return False
+    return True
+
+
+def _join_running(lock: Path, result_path: Path, timeout: float) -> dict | None:
+    """The result of the test that holds `lock`, or None when that holder is gone
+    and wrote nothing — the caller then starts its own. A holder that outlives
+    `timeout` is `no reply`, not a second spawn."""
+    deadline = time.monotonic() + timeout + 1.0
+    token = ""
+    while time.monotonic() < deadline:
+        if not token:
+            try:
+                token = (lock / "token").read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+        got = config._read(result_path)
+        if token and got.get("token") == token:
+            return _public(got)
+        if not lock.exists() or _lock_holder_dead(lock):
+            if token and config._read(result_path).get("token") == token:
+                return _public(got if got.get("token") == token else config._read(result_path))
+            return None
+        time.sleep(0.02)
+    got = config._read(result_path)
+    if token and got.get("token") == token:
+        return _public(got)
+    return _result("error", "", timeout, no_reply_reason(timeout))
+
+
+def _wait_run(adapter, prompt: str, home: Path, timeout: float) -> str:
+    """`adapter.run` or TimeoutExpired when it is still going at `timeout`.
+
+    A fake that never returns, and a real process that ignores its own deadline,
+    both end here. The caller turns that into `no reply`, never `available`."""
+    box: dict = {}
+
+    def target() -> None:
+        try:
+            box["text"] = adapter.run(prompt, home, timeout)
+        except BaseException as exc:  # noqa: BLE001 — handed back to the caller
+            box["exc"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise subprocess.TimeoutExpired(getattr(adapter, "name", "harness"), timeout)
+    if "exc" in box:
+        raise box["exc"]
+    return str(box.get("text") or "")
+
+
+def _run_once(name: str, adapter, timeout: float) -> dict:
+    started = time.monotonic()
+    try:
+        home_cm = tempfile.TemporaryDirectory(prefix="gban-harness-test-")
+    except OSError as exc:
+        return _result("error", "", 0.0, f"test could not start: {exc}")
+    try:
+        with home_cm as home:
+            if adapter is None:
+                adapter = adapter_for_test(name)
+            text = _wait_run(adapter, TEST_PROMPT, Path(home), timeout)
+    except TestCouldNotStart as exc:
+        reason = str(exc).strip() or "spawn refused"
+        if not reason.startswith("test could not start:"):
+            reason = f"test could not start: {reason}"
+        return _result("error", "", time.monotonic() - started, reason)
+    except subprocess.TimeoutExpired:
+        return _result("error", "", time.monotonic() - started, no_reply_reason(timeout))
+    except OSError as exc:
+        return _result("error", "", time.monotonic() - started, f"test could not start: {exc}")
+    except HarnessError as exc:
+        state = "not_signed_in" if exc.kind == NOT_SIGNED_IN else "error"
+        return _result(state, "", time.monotonic() - started, str(exc))
+    elapsed = time.monotonic() - started
+    reply = _first_line(text)
+    if not reply:
+        return _result("error", "", elapsed, f"{name} returned no text answer")
+    return _result("available", reply, elapsed, reply)
+
+
+def run_harness_test(name: str, *, adapter=None, timeout: float | None = None) -> dict:
+    """One short prompt through `name`, in a fresh temporary home.
+
+    A second call for the same name, while the first is still running, prints that
+    run's result instead of starting another. Different names run side by side:
+    each has its own home and its own lock. `adapter` is what a test substitutes.
+    The default is `adapter_for_test` — the fleet adapter, in this home."""
+    timeout = TEST_TIMEOUT if timeout is None else float(timeout)
+    safe = _safe_name(name)
+    if safe is None:
+        return _result("error", "", 0.0, f"test could not start: bad harness name {name!r}")
+    root = config.home() / _TEST_DIR
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _result("error", "", 0.0, f"test could not start: {exc}")
+    lock = root / f"{safe}.lock"
+    result_path = root / f"{safe}.json"
+    for _ in range(2):
+        if not _try_lock(lock):
+            joined = _join_running(lock, result_path, timeout)
+            if joined is not None:
+                return joined
+            continue
+        token = uuid.uuid4().hex
+        try:
+            (lock / "token").write_text(token, encoding="utf-8")
+            outcome = _run_once(safe, adapter, timeout)
+            try:
+                config._write(result_path, {**outcome, "token": token})
+            except OSError:
+                pass
+            return outcome
+        finally:
+            shutil.rmtree(lock, ignore_errors=True)
+    return _result("error", "", 0.0, "test could not start: could not take the test lock")
+
+
+def _answer_text(stdout: str) -> str:
+    """The reply a one-shot printed: a JSON result's text when that is what came
+    back, otherwise the raw output. Empty stays empty — it is not an answer."""
+    raw = (stdout or "").strip()
+    if not raw:
+        return ""
+    try:
+        got = json.loads(raw)
+    except ValueError:
+        got = None
+    if isinstance(got, dict):
+        for key in ("result", "text", "content", "response"):
+            value = got.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return raw
+
+
+def _discard_seat(path: Path, home: Path) -> None:
+    """Remove the seat file this test wrote. Never a path outside the test home
+    or the temp directory — a vendor config in the operator's home is not ours."""
+    try:
+        resolved = path.resolve()
+        roots = {home.resolve(), Path(tempfile.gettempdir()).resolve()}
+    except OSError:
+        return
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _run_prompt_in_home(adapter: HarnessAdapter, prompt: str, home: Path,
+                        timeout: float) -> str:
+    """The bridge's one-shot, with `home` as its working directory.
+
+    Used only when gbfleet is not installed, so there is no fleet adapter to ask.
+    Grok still gets an empty HOME (it loads the operator's skills from HOME); every
+    other harness keeps the caller's environment, which is where its login lives."""
+    binary = adapter.find()
+    text = adapter.prompt("", prompt)
+    prompt_file = home / ".prompt"
+    prompt_file.write_text(text, encoding="utf-8")
+    env = adapter.env(home) if adapter.isolate_home else None
+    try:
+        # Looked up at call time so a test can replace `_exec`.
+        code, out, err = _exec(adapter.argv(binary, "", prompt_file), adapter.stdin(text),
+                               str(home), timeout, env)
+    except subprocess.TimeoutExpired:
+        raise
+    except OSError as exc:
+        raise TestCouldNotStart(str(exc)) from exc
+    if code != 0:
+        raise adapter.classify(code, out, err)
+    parsed, _usage = adapter.parse(out)
+    return parsed
+
+
+def _load_fleet():
+    """The fleet pieces a child is started with, or ImportError when gbfleet is absent.
+
+    Absent is not "no harnesses": claude and grok still have the bridge one-shot.
+    It is "this machine cannot start a child", which the other names report as such."""
+    from gbfleet.adapters import ADAPTERS, AdapterError  # type: ignore[import-not-found]
+    from gbfleet.seat import Seat  # type: ignore[import-not-found]
+    from gbfleet import seat as seat_mod  # type: ignore[import-not-found]
+    from gbfleet.spawn import inherited_environment  # type: ignore[import-not-found]
+    from gbfleet.worktree import Worktree  # type: ignore[import-not-found]
+    return ADAPTERS, AdapterError, Seat, seat_mod.write, inherited_environment, Worktree
+
+
+class ChildPrompt:
+    """One short prompt the way a fleet child of `name` is started.
+
+    Same adapter: `launch` builds the argv. Same isolated home: a fresh directory
+    is the worktree, and the environment is the one `inherited_environment` would
+    hand that launch — the operator's login stays, the bridge's directory and any
+    running child's worktree are not this cwd."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def run(self, prompt: str, home: Path, timeout: float) -> str:
+        try:
+            adapters, adapter_error, seat_cls, write_seat, environment, worktree_cls = _load_fleet()
+        except ImportError:
+            bridge = HARNESS_ADAPTERS.get(self.name)
+            if bridge is None:
+                raise TestCouldNotStart(
+                    "gbfleet is not installed, so this harness cannot be started "
+                    "the way a child is") from None
+            return _run_prompt_in_home(bridge, prompt, home, timeout)
+        impl = adapters.get(self.name)
+        if impl is None:
+            raise TestCouldNotStart(f"no adapter named {self.name!r}")
+        binary_name = getattr(impl, "binary", "") or self.name
+        binary = shutil.which(binary_name)
+        if not binary:
+            raise TestCouldNotStart(f"{binary_name!r} is not on PATH")
+        prompt_path = home / "prompt.txt"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        seat = seat_cls(code="harness-test", server_url="http://127.0.0.1:9", api_key="harness-test")
+        tree = worktree_cls(path=home, branch="harness-test", repo=home)
+        try:
+            launch = impl.launch(seat, tree, prompt_path, Path(binary))
+        except adapter_error as exc:
+            raise TestCouldNotStart(str(exc)) from exc
+        except OSError as exc:
+            raise TestCouldNotStart(str(exc)) from exc
+        seat_path = Path(getattr(launch, "seat_path", home / "seat"))
+        try:
+            try:
+                write_seat(seat_path, getattr(launch, "config", {}) or {},
+                           getattr(launch, "seat_format", "json"))
+            except OSError as exc:
+                raise TestCouldNotStart(str(exc)) from exc
+            stdin = None
+            stdin_file = getattr(launch, "stdin_file", None)
+            if stdin_file is not None:
+                try:
+                    stdin = Path(stdin_file).read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise TestCouldNotStart(str(exc)) from exc
+            try:
+                env = environment(launch)
+            except OSError as exc:
+                raise TestCouldNotStart(str(exc)) from exc
+            try:
+                code, out, err = _exec(list(launch.argv), stdin, str(home), timeout, env)
+            except subprocess.TimeoutExpired:
+                raise
+            except OSError as exc:
+                raise TestCouldNotStart(str(exc)) from exc
+        finally:
+            _discard_seat(seat_path, home)
+        if code != 0:
+            detail = _first_line(err) or _first_line(out) or f"exited {code}"
+            raise HarnessError(HARNESS_ERROR, f"{self.name} exited {code}: {detail[:300]}")
+        text = _answer_text(out)
+        if not text.strip():
+            raise HarnessError(HARNESS_ERROR, f"{self.name} returned no text answer")
+        return text
+
+
+def adapter_for_test(name: str) -> ChildPrompt:
+    """The adapter `gban harness test` runs. A test replaces this."""
+    return ChildPrompt(name)
+
+
+def test_command(name: str, *, server: str | None = None, project: str | None = None,
+                 as_json: bool = False) -> int:
+    """Print the test, remember it, and send it. A box that cannot be reached is an
+    UNKNOWN line naming that server; the result stays for the next machine report."""
+    from gban import doctor, machine
+
+    result = run_harness_test(name)
+    if as_json:
+        print(json.dumps({k: result[k] for k in ("state", "reply", "seconds", "detail")}))
+    else:
+        print(format_test_result(result))
+    for line in machine.publish_test(name, result, server=server, project=project):
+        print(doctor.render([line]))
+    return 0 if result["state"] == "available" else 1

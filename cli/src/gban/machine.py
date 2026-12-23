@@ -36,6 +36,9 @@ MACHINE_FILE = "machine.json"
 BRIDGE_FILE = "harness.json"
 BRIDGE_DEFAULT_PORT = 18765
 PROBE_CACHE_FILE = "harness_probe.json"
+#: The last `gban harness test` per harness (GRPH-2762). The next machine report
+#: carries it when the box could not be reached at the time the test finished.
+HELD_TESTS_FILE = "harness_tests.json"
 PROBE_TTL_SECONDS = 60  # display only: a real request never waits on a probe
 # The bridge runs one real one-shot answer per probe (it gives up at 30 s); wait past that.
 PROBE_TIMEOUT_SECONDS = 40
@@ -269,15 +272,63 @@ def roster() -> dict:
     return {"entries": shipped, "source": "gban", "version": label, "note": note}
 
 
-def _harnesses(chosen: dict | None = None) -> list[dict]:
+def _held_tests() -> dict:
+    raw = config._read(config.home() / HELD_TESTS_FILE)
+    return raw if isinstance(raw, dict) else {}
+
+
+def remember_test(name: str, result: dict, now: float | None = None) -> None:
+    """Keep one test so a later machine report can carry it. A result with no
+    state is not a test and is not stored — an empty file must not read as a pass."""
+    state = result.get("state") if isinstance(result, dict) else None
+    if state not in _PROBE_TEST_STATES or not isinstance(name, str) or not name:
+        return
+    now = time.time() if now is None else now
+    blob = _held_tests()
+    blob[name] = {
+        "state": state,
+        "detail": str(result.get("detail") or "")[:200],
+        "reply": str(result.get("reply") or "")[:200],
+        "tested_at": _tested_at(now),
+    }
+    try:
+        config._write(config.home() / HELD_TESTS_FILE, blob)
+    except OSError:
+        pass
+
+
+def _with_held_test(row: dict, held: dict) -> dict:
+    """The newer of the bridge probe and the last explicit test. A missing binary
+    stays `not_installed`: an old reply is not evidence the harness is still there."""
+    if not row.get("installed"):
+        return row
+    remembered = held.get(row.get("name"))
+    if not isinstance(remembered, dict):
+        return row
+    state = remembered.get("state")
+    tested_at = remembered.get("tested_at")
+    if state not in _PROBE_TEST_STATES or not isinstance(tested_at, str) or not tested_at:
+        return row
+    current = row.get("tested_at")
+    if isinstance(current, str) and current > tested_at:
+        return row
+    detail = str(remembered.get("detail") or "")
+    if state == "available":
+        detail = str(remembered.get("reply") or detail)
+    return {**row, "state": state, "detail": detail[:200], "tested_at": tested_at}
+
+
+def _harnesses(chosen: dict | None = None, *, probe_offered: bool = True) -> list[dict]:
     """Every harness on the roster this report used.
 
     One that is not on PATH is `installed: false` with state `not_installed`. It is not
     left out, and it is not probed: sign-in is known only from a bridge that answered,
     and a missing binary has no bridge to ask. Claude and grok, when installed, are
     still probed (P106 D6), and that probe is the test. Every other installed harness
-    is `not_tested`: finding the binary is not `available`."""
+    is `not_tested`: finding the binary is not `available`. A `gban harness test` that
+    finished later than the probe replaces that row, including one the probe never ran."""
     chosen = roster() if chosen is None else chosen
+    held = _held_tests()
     out = []
     for entry in chosen["entries"]:
         exe = shutil.which(entry["binary"])
@@ -288,12 +339,26 @@ def _harnesses(chosen: dict | None = None) -> list[dict]:
         }
         if not exe:
             row.update({"state": "not_installed", "detail": ""})
-        elif entry["name"] in OFFERED:
+        elif probe_offered and entry["name"] in OFFERED:
             row.update(probe(entry["name"]))
         else:
             row.update({"state": "not_tested", "detail": ""})
-        out.append(row)
+        out.append(_with_held_test(row, held))
     return out
+
+
+def publish_test(name: str, result: dict, *, server: str | None = None,
+                 project: str | None = None) -> list[dict]:
+    """Tell the box now. When it cannot be reached, the UNKNOWN line names the server
+    and the reason, and `remember_test` has already kept the result for the next report."""
+    remember_test(name, result)
+    url = config.resolve(server, config.URL_ENV, "url")
+    project_id = config.resolve(project, config.PROJECT_ENV, "project")
+    if not url:
+        return [_unreported("(no server configured)", "no server configured")]
+    # The test already ran. Probing again here would start a second one-shot and,
+    # being newer, would replace the result this send exists to deliver.
+    return send(url, project_id, [], probe_offered=False)
 
 
 def repo_info(repo) -> dict:
@@ -309,7 +374,7 @@ def repo_info(repo) -> dict:
     return {"path": str(path), "remote": remotes[0] if remotes else ""}
 
 
-def payload(project: str, lines: list[dict], repo=None) -> dict:
+def payload(project: str, lines: list[dict], repo=None, *, probe_offered: bool = True) -> dict:
     """The report. It carries the bridge token when `harness.json` has one (GRPH-2084), so a
     person can use a local harness in one click: the server keeps it only from a report made on
     its own host, encrypted, and never shows it back. `repo` is the checkout `gban setup` /
@@ -319,7 +384,7 @@ def payload(project: str, lines: list[dict], repo=None) -> dict:
         "machine_id": machine_id(), "label": socket.gethostname().split(".")[0],
         "os": f"{platform.system()} {platform.release()}".strip(),
         "gban_version": _version("gban"), "gbfleet_version": _gbfleet_version(),
-        "harnesses": _harnesses(chosen), "project": project,
+        "harnesses": _harnesses(chosen, probe_offered=probe_offered), "project": project,
         "roster": {"source": chosen["source"], "version": chosen["version"], "note": chosen["note"]},
         "lines": [{"status": l["status"], "name": l["name"], "detail": l.get("detail", "")}
                   for l in lines],
@@ -373,7 +438,8 @@ def _reconcile_older_server(body: dict, detail: str) -> bool:
     return changed
 
 
-def send(url: str, project: str, lines: list[dict], repo=None) -> list[dict]:
+def send(url: str, project: str, lines: list[dict], repo=None, *,
+         probe_offered: bool = True) -> list[dict]:
     """Deliver the report. Returns the line to append when it could not be delivered, else []."""
     try:
         # The session first: without one there is nothing to send, so nothing is probed.
