@@ -1234,9 +1234,10 @@ def test_a_silent_adapter_is_handed_to_the_gate_as_not_reporting(tmp_path, monke
 
 
 def test_the_spend_gate_wrapper_reads_a_limit_that_appears_on_the_next_cycle(tmp_path):
-    """The CALL from `watch`. A bare `lambda: owed or gate()` drops `begin_cycle`,
+    """`_spend_gate` itself. A bare `lambda: owed or gate()` drops `begin_cycle`,
     so the first "no ceiling" read stays cached and a later org limit never pauses.
-    Sabotage: stop copying the hooks in `_spend_gate` and this second check is ""."""
+    The call from `_watch` is the next test. Sabotage: stop copying the hooks in
+    `_spend_gate` and this second check is ""."""
     from gbfleet import cli
 
     body = {"deployment": None, "org": None}
@@ -1260,6 +1261,65 @@ def test_the_spend_gate_wrapper_reads_a_limit_that_appears_on_the_next_cycle(tmp
     assert reads["n"] == 2
     assert "cursor-agent" in reason and "the org limit" in reason and "unseen" in reason
     assert wrapped() == reason  # the same ceiling posts once
+
+
+def test_watch_hands_watch_a_gate_that_pauses_when_an_org_limit_appears(tmp_path, monkeypatch):
+    """The CALL from `_watch` into `watch`. The gate `watch` receives is run
+    through `open_cycle` twice: no org limit, then org=1000. The second check
+    pauses the silent adapter and the first cycle's start line says there is
+    no spend cap. Sabotage: pass `gate=lambda: owed_attempts(directory) or gate()`
+    and the start line is missing, the limits are read once, and the second
+    check is ""."""
+    from gbfleet import cli
+
+    body = {"deployment": None, "org": None}
+    reads = {"n": 0}
+    captured = {}
+
+    class C:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+
+        def get_spend_limits(self):
+            reads["n"] += 1
+            return dict(body)
+
+        def get_watcher_attempts(self, since, tag):
+            return []
+
+        def get_cap_notice(self, tag):
+            return {"condition": None, "posted_at": None, "started_since": False}
+
+        def post_drain_notice(self, **kw):
+            return None
+
+    def fake_watch(*a, **kw):
+        captured["gate"] = kw.get("gate")
+
+    monkeypatch.setattr(cli, "Graphban", C)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "watch", fake_watch)
+    args = cli.build_parser().parse_args(
+        ["until", "--on", "prd-approved", "--server", "http://x",
+         "--adapter", "cursor-agent", "--repo", str(tmp_path)])
+    args.on, args._argv = "prd-approved", []
+    assert cli._watch(args, "k") == 0
+    gate = captured["gate"]
+    assert callable(getattr(gate, "begin_cycle", None))
+    assert callable(getattr(gate, "start_line", None))
+    logs = []
+    watcher.open_cycle(gate, logs.append)
+    assert gate() == ""
+    assert logs == ["watcher: no spend cap"]
+    body["org"] = 1000
+    watcher.open_cycle(gate, logs.append)
+    reason = gate()
+    assert reads["n"] == 2
+    assert "cursor-agent" in reason and "the org limit" in reason and "unseen" in reason
+    assert gate() == reason  # the same ceiling posts once
 
 
 def _run_reviews(tmp_path, rows, *, cap, limits, reports=True, adapter_name="claude"):
