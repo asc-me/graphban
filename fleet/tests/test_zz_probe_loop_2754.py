@@ -44,10 +44,8 @@ def _box(tmp_path, items, calls, delegations, related, lease_mode="grant"):
     declared = {"gh": False}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        ack = telemetry_ack(request)
-        if ack is not None:
-            return ack
-        # REST surfaces (merger lease / drain host).
+        # REST surfaces (merger lease / drain host) before the generic ack, which
+        # answers every non-MCP path with `{"ok": true}` and would hide `held`.
         if request.url.path == "/api/fleet/drain-host":
             payload = json.loads(request.content)
             caps = payload.get("capabilities")
@@ -64,6 +62,9 @@ def _box(tmp_path, items, calls, delegations, related, lease_mode="grant"):
             return httpx.Response(200, json={"held": False, "in_drain": True, "drain": "drain",
                                              "holder": None, "expires_at": None, "released": False,
                                              "reason": "merger lease refused: this host's declaration lacks gh"})
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
         body = json.loads(request.content)
         tool = body["params"]["name"]
         args = body["params"].get("arguments") or {}
