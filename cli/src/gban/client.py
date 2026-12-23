@@ -6,10 +6,12 @@ happens before any verb runs.
 
 **The session model, and why it needs no machinery.** `POST /api/auth/refresh` issues a new
 pair but does not consume the token presented — validity is keyed on `user.token_version`,
-which moves only on logout or a password change (AL-59). So an invocation exchanges once, holds
-the access token in memory, makes its call, and exits; two `gban` processes at once cannot
-disturb each other; and `session.json` is written only by `gban login`, never per call. Writing
-it every time would manufacture the race that does not otherwise exist.
+which moves only on sign-out-everywhere or a password change (AL-59), and on the sign-in
+session the token names (GRPH-P137), which a refresh keeps and `gban logout` revokes for
+this machine only. So an invocation exchanges once, holds the access token in memory, makes
+its call, and exits; two `gban` processes at once cannot disturb each other; and
+`session.json` is written only by `gban login`, never per call. Writing it every time would
+manufacture the race that does not otherwise exist.
 """
 from __future__ import annotations
 
@@ -143,10 +145,17 @@ class Client:
         return payload
 
 
-def login(url: str, email: str, password: str) -> dict:
-    """Exchange credentials for a token pair. The only call that sends a password."""
-    return Client(url).call("POST", "/api/auth/login",
-                            {"email": email, "password": password})
+def login(url: str, email: str, password: str, *, machine_id: str = "", label: str = "") -> dict:
+    """Exchange credentials for a token pair. The only call that sends a password.
+
+    `machine_id`/`label` name this machine so the sign-in is recorded as a CLI session
+    naming it (GRPH-P137). An older server ignores the extra fields and still signs in."""
+    body: dict = {"email": email, "password": password}
+    if machine_id:
+        body["machine_id"] = machine_id
+    if label:
+        body["label"] = label
+    return Client(url).call("POST", "/api/auth/login", body)
 
 
 def pair_start(url: str) -> dict:
@@ -154,8 +163,13 @@ def pair_start(url: str) -> dict:
     return Client(url).call("POST", "/api/cli/pair")
 
 
-def pair_poll(url: str, device_code: str) -> dict:
-    return Client(url).call("POST", "/api/cli/pair/token", {"device_code": device_code})
+def pair_poll(url: str, device_code: str, *, machine_id: str = "", label: str = "") -> dict:
+    body: dict = {"device_code": device_code}
+    if machine_id:
+        body["machine_id"] = machine_id
+    if label:
+        body["label"] = label
+    return Client(url).call("POST", "/api/cli/pair/token", body)
 
 
 def authenticated(url: str, *, act: str = "") -> Client:
@@ -180,6 +194,8 @@ def authenticated(url: str, *, act: str = "") -> Client:
     if not token:
         raise NoSession("the server returned no access token")
     # The new refresh token is NOT written back. The presented one stays valid (the server
-    # keys on `token_version`), so rewriting the file on every call would buy nothing and
-    # create a race between concurrent invocations.
+    # keys on `token_version` and the session, neither of which a refresh moves; a
+    # sid-bearing refresh token has no JWT exp, so the idle window is the session's), so
+    # rewriting the file on every call would buy nothing and create a race between
+    # concurrent invocations.
     return Client(url, token=token)

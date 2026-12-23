@@ -304,6 +304,26 @@ export interface Machine {
   last_reported_at: string;
 }
 
+/** GET /api/auth/sessions — one sign-in (GRPH-P137 Sessions). `state` is `active`,
+ *  `revoked` (signed out) or `expired` (idle past the refresh lifetime); `last_activity_at`
+ *  includes activity by any live key the session owns, `live_keys` counts them. */
+export interface Session {
+  id: string;
+  kind: "cli" | "browser";
+  machine_id: string | null;
+  machine: string | null;
+  label: string;
+  created_at: string;
+  last_active_at: string;
+  last_activity_at: string;
+  revoked: boolean;
+  revoked_at: string | null;
+  live_keys: number;
+  state: "active" | "revoked" | "expired";
+  /** The caller's own sign-in — the session this browser tab is using. */
+  current: boolean;
+}
+
 /** GET /machines/harnesses — one offered harness's best state across the caller's machines on
  *  the server's own host (GRPH-P106 Detection). Selectable only when `available`. */
 export interface HarnessOffer {

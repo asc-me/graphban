@@ -34,7 +34,7 @@ def home(tmp_path, monkeypatch):
 def test_login_stores_only_the_refresh_token_and_stores_it_privately(home, tty, monkeypatch, capsys):
     """2. Sabotage: store the access token too and this fails — a file that outlives its own
     expiry is a credential nobody remembers leaving there."""
-    monkeypatch.setattr("gban.cli.login", lambda url, email, password: {
+    monkeypatch.setattr("gban.cli.login", lambda url, email, password, **_k: {
         "access_token": "ACCESS-DO-NOT-STORE", "refresh_token": "REFRESH-1"})
     monkeypatch.setattr("gban.cli.getpass.getpass", lambda *_: "hunter2")
 
@@ -51,7 +51,7 @@ def test_login_stores_only_the_refresh_token_and_stores_it_privately(home, tty, 
 
 def test_the_settings_file_is_written_and_the_second_run_needs_no_flags(home, tty, monkeypatch):
     """2. A person types `--server` once."""
-    monkeypatch.setattr("gban.cli.login", lambda url, email, password: {"refresh_token": "R"})
+    monkeypatch.setattr("gban.cli.login", lambda url, email, password, **_k: {"refresh_token": "R"})
     monkeypatch.setattr("gban.cli.getpass.getpass", lambda *_: "pw")
     main(["--server", "http://gb.invalid", "--project", "core", "login", "--email", "a@b.c"])
 
@@ -91,8 +91,71 @@ def test_logout_tells_the_server_and_removes_the_file(home, monkeypatch, capsys)
 
     monkeypatch.setattr("gban.cli.authenticated", lambda url: Fake())
     assert main(["logout"]) == 0
-    assert called == [("POST", "/api/auth/logout")]
+    assert called == [("POST", "/api/auth/session/logout")]
     assert not (home / config.SESSION_FILE).exists()
+
+
+def test_logout_falls_back_to_sign_out_everywhere_on_a_pre_sessions_server(home, monkeypatch):
+    """A server from before sessions has no `/auth/session/logout` (404). The only lever
+    that server has is the token_version bump, so logout uses it rather than leaving the
+    refresh token live."""
+    config.save_session("R")
+    config.save_settings(url="http://gb.invalid")
+    called: list[tuple] = []
+
+    class Fake:
+        def call(self, method, path, body=None):
+            called.append((method, path))
+            if path == "/api/auth/session/logout":
+                raise Refused(404, "not found")
+            return {}
+
+    monkeypatch.setattr("gban.cli.authenticated", lambda url: Fake())
+    assert main(["logout"]) == 0
+    assert called == [("POST", "/api/auth/session/logout"), ("POST", "/api/auth/logout")]
+    assert not (home / config.SESSION_FILE).exists()
+
+
+def test_password_login_names_this_machine(home, tty, monkeypatch):
+    """GRPH-P137: a `gban login` is a CLI session naming the machine_id gban keeps."""
+    seen: dict = {}
+
+    def fake_login(url, email, password, **kw):
+        seen.update(kw)
+        return {"refresh_token": "R"}
+
+    monkeypatch.setattr("gban.cli.login", fake_login)
+    monkeypatch.setattr("gban.cli.getpass.getpass", lambda *_: "pw")
+    monkeypatch.setattr("gban.cli.authenticated",
+                        lambda url, act="": type("C", (), {"call": lambda *a, **k: []})())
+    assert main(["--server", "http://gb.invalid", "login", "--email", "a@b.c"]) == 0
+    from gban import machine as machine_mod
+    ident = machine_mod.identity()
+    assert seen["machine_id"] == ident["machine_id"]
+    assert seen["label"] == ident["label"]
+
+
+def test_client_login_and_pair_poll_send_the_machine_when_named(monkeypatch):
+    """The HTTP body is where the session learns which machine signed in. An older
+    server ignores the extra fields; a current one records a cli session."""
+    from gban import client as client_mod
+    posted: list[tuple] = []
+
+    def call(self, method, path, body=None):
+        posted.append((method, path, body or {}))
+        return {"refresh_token": "R", "status": "approved"}
+
+    monkeypatch.setattr(client_mod.Client, "call", call)
+    client_mod.login("http://gb.invalid", "a@b.c", "pw",
+                     machine_id="gbm_laptop1", label="laptop")
+    client_mod.pair_poll("http://gb.invalid", "dev",
+                         machine_id="gbm_laptop1", label="laptop")
+    assert posted[0] == ("POST", "/api/auth/login",
+                         {"email": "a@b.c", "password": "pw",
+                          "machine_id": "gbm_laptop1", "label": "laptop"})
+    assert posted[1] == ("POST", "/api/cli/pair/token",
+                         {"device_code": "dev",
+                          "machine_id": "gbm_laptop1", "label": "laptop"})
 
 
 def test_logout_with_no_network_still_removes_the_file_and_says_what_it_did_not_do(
@@ -297,7 +360,7 @@ def test_whoami_warns_when_a_named_project_differs_from_the_directory(
 def test_json_output_is_parsed_and_carries_no_human_rendering(home, tty, monkeypatch, capsys):
     """10. No automated assertion reads the human format anywhere, which is what keeps it free
     to improve."""
-    monkeypatch.setattr("gban.cli.login", lambda url, email, password: {"refresh_token": "R"})
+    monkeypatch.setattr("gban.cli.login", lambda url, email, password, **_k: {"refresh_token": "R"})
     monkeypatch.setattr("gban.cli.getpass.getpass", lambda *_: "pw")
     main(["--server", "http://gb.invalid", "--json", "login", "--email", "a@b.c"])
 
@@ -310,7 +373,7 @@ def test_json_output_is_parsed_and_carries_no_human_rendering(home, tty, monkeyp
 
 def test_no_command_prints_a_token(home, monkeypatch, capsys):
     """11. Sabotage: echo the session on login and this fails."""
-    monkeypatch.setattr("gban.cli.login", lambda url, email, password: {
+    monkeypatch.setattr("gban.cli.login", lambda url, email, password, **_k: {
         "access_token": "AAA-SECRET", "refresh_token": "RRR-SECRET"})
     monkeypatch.setattr("gban.cli.getpass.getpass", lambda *_: "pw")
     main(["--server", "http://gb.invalid", "login", "--email", "a@b.c"])

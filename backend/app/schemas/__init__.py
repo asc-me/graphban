@@ -37,6 +37,12 @@ def _key(alias: str, **kw):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+    # The machine `gban` keeps in its home directory (GRPH-P137 Sessions). Present = a CLI
+    # sign-in, and the session names that machine; absent = a browser sign-in (the web
+    # login form sends neither, and an older gban's password login reads as one until it
+    # upgrades — the row still exists, only the kind is the quieter guess).
+    machine_id: str = ""
+    label: str = ""
 
 
 class PasswordChangeIn(BaseModel):

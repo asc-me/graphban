@@ -67,6 +67,13 @@ def machine_id() -> str:
     return fresh
 
 
+def identity() -> dict:
+    """What a sign-in tells the server about this machine (GRPH-P137 Sessions): the stored
+    id and the display label, the same pair a report carries. The session names the machine
+    even before `gban setup` / `gban doctor` has ever reported from it."""
+    return {"machine_id": machine_id(), "label": socket.gethostname().split(".")[0]}
+
+
 def _version(dist: str) -> str:
     try:
         return metadata.version(dist)

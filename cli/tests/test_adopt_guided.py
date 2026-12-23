@@ -57,7 +57,7 @@ def guided(fresh, monkeypatch, capsys):
     monkeypatch.setattr(server_mod, "install", install)
     monkeypatch.setattr(cli_mod, "pair_start", lambda url: state["pairs"].append(url) or {
         "user_code": "ABCD-EFGH", "device_code": "dev", "expires_in": 600, "interval": 0})
-    monkeypatch.setattr(cli_mod, "pair_poll", lambda url, dev: (
+    monkeypatch.setattr(cli_mod, "pair_poll", lambda url, dev, **_k: (
         {"status": "approved", "refresh_token": "rt", "email": "a@e.invalid"}
         if state["approve"] else {"status": "pending"}))
     monkeypatch.setattr(cli_mod.time, "sleep", lambda s: None)

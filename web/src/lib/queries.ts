@@ -185,6 +185,23 @@ export function useRemoveMachine() {
   });
 }
 
+/** Settings → Machines: the caller's sign-ins (GRPH-P137 Sessions). User-scoped like
+ *  `machines` — no project id belongs in the key. */
+export function useSessions() {
+  return useQuery({ queryKey: ["sessions"], queryFn: () => api.sessions() });
+}
+
+/** Sign out one session row. Invalidates the list so the row reads revoked at once. */
+export function useRevokeSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.revokeSession(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sessions"] });
+    },
+  });
+}
+
 export function useConfirmSetup() {
   const qc = useQueryClient();
   return useMutation({

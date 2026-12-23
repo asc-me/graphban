@@ -18,13 +18,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider, useProjectCtx } from "@/features/ProjectContext";
 import { RESCAN_COMMAND, MachinesPanel } from "@/features/settings/MachinesPanel";
-import type { FleetTierCell, FleetTierMap, Machine, MachineHarness, Project } from "@/lib/types";
+import type { FleetTierCell, FleetTierMap, Machine, MachineHarness, Project, Session } from "@/lib/types";
 
 const api = vi.hoisted(() => ({
   machines: vi.fn(),
   removeMachine: vi.fn(),
   projects: vi.fn(),
   fleetTierMap: vi.fn(),
+  sessions: vi.fn(),
+  revokeSession: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({ api, hasSession: () => true, setActiveProjectId: vi.fn() }));
 
@@ -108,6 +110,10 @@ beforeEach(() => {
   api.machines.mockReset();
   api.fleetTierMap.mockReset();
   api.projects.mockReset();
+  api.sessions.mockReset();
+  api.revokeSession.mockReset();
+  api.sessions.mockResolvedValue([]);
+  api.revokeSession.mockResolvedValue(undefined);
   api.projects.mockResolvedValue([proj("core", "CORE"), proj("othr", "OTHR")]);
   api.fleetTierMap.mockImplementation(async (projectId?: string) => {
     if (projectId === "othr") {
@@ -290,5 +296,66 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     expect(await screen.findByTestId("harnesses-unknown")).toHaveTextContent("did not include a harness list");
     expect(screen.queryByText(/Installed harnesses/)).toBeNull();
     expect(screen.queryByTestId("tier-warning")).toBeNull();
+  });
+});
+
+const now = new Date().toISOString();
+
+const cli: Session = {
+  id: "ses_cli", kind: "cli", machine_id: "gbm_1", machine: "laptop", label: "laptop",
+  created_at: now, last_active_at: now, last_activity_at: now,
+  revoked: false, revoked_at: null, live_keys: 2, state: "active", current: false,
+};
+
+const browser: Session = {
+  ...cli, id: "ses_web", kind: "browser", machine_id: null, machine: null, label: "",
+  live_keys: 0, current: true,
+};
+
+function renderSessions(rows: Session[]) {
+  api.machines.mockResolvedValue([]);
+  api.sessions.mockResolvedValue(rows);
+  api.revokeSession.mockResolvedValue(undefined);
+  return show();
+}
+
+describe("Settings → Sessions (GRPH-P137, GRPH-2719)", () => {
+  it("lists each sign-in with machine, kind and the live keys under it", async () => {
+    renderSessions([cli, browser]);
+    const rows = await screen.findAllByTestId("session-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("laptop");
+    expect(rows[0]).toHaveTextContent("cli");
+    expect(rows[0]).toHaveTextContent("2");
+    expect(rows[1]).toHaveTextContent("Browser");
+    expect(rows[1]).toHaveTextContent("browser");
+    expect(rows[1]).toHaveTextContent("(this device)");
+    expect(rows[0].textContent).not.toContain("(this device)");
+  });
+
+  it("Sign out on a row revokes exactly that session", async () => {
+    renderSessions([cli, browser]);
+    await screen.findAllByTestId("session-row");
+    await userEvent.click(screen.getByRole("button", { name: "Sign out laptop" }));
+    await waitFor(() => expect(api.revokeSession).toHaveBeenCalledWith("ses_cli"));
+    expect(api.revokeSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("a revoked or idle-expired session reads its own state and cannot be signed out again", async () => {
+    renderSessions([
+      { ...cli, id: "ses_out", state: "revoked", revoked: true, revoked_at: now },
+      { ...cli, id: "ses_idle", state: "expired" },
+    ]);
+    const rows = await screen.findAllByTestId("session-row");
+    expect(rows[0]).toHaveTextContent("SIGNED OUT");
+    expect(rows[1]).toHaveTextContent("EXPIRED · IDLE");
+    const buttons = screen.getAllByRole("button", { name: "Sign out laptop" });
+    expect(buttons[0]).toBeDisabled();
+    expect(buttons[1]).toBeDisabled();
+  });
+
+  it("an empty list says no sign-ins recorded yet — not that everything is signed out", async () => {
+    renderSessions([]);
+    expect(await screen.findByTestId("sessions-empty")).toHaveTextContent("No sign-ins recorded yet");
   });
 });

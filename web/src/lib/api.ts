@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
-import type { Machine, ConnectedRepos, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
+import type { Machine, Session, ConnectedRepos, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -452,8 +452,9 @@ export const api = {
     return this.me();
   },
   async logout() {
-    // Best-effort server-side revocation (AL-59): bumps token_version so this
-    // session's refresh token can't outlive the logout. Clear locally regardless.
+    // Best-effort server-side revocation (AL-59): bumps token_version and revokes every
+    // session row (GRPH-P137), so no refresh token outlives the logout. Clear locally
+    // regardless.
     try {
       await request<void>("/auth/logout", { method: "POST" }, false);
     } catch {
@@ -729,6 +730,11 @@ export const api = {
       { method: "POST" }),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** GRPH-P137 Sessions: the caller's sign-ins, newest first, with live-key counts. */
+  sessions: () => request<Session[]>("/auth/sessions"),
+  /** Sign out ONE session (a Settings row). 404 for a session that is not the caller's. */
+  revokeSession: (id: string) =>
+    request<void>(`/auth/sessions/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
   tagCheck: (tag: string) =>
     request<{ tag: string; available: boolean; reason: string }>(
       `/projects/tag-check?tag=${encodeURIComponent(tag)}`,

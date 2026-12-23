@@ -474,7 +474,10 @@ def cmd_login(args) -> int:
         # same rule criterion 4 applies to an expired session applies to a cancelled login.
         print(f"\n{PROG}: cancelled", file=sys.stderr)
         return EXIT_REFUSED
-    return _finish_login(args, url, email, login(url, email, password))
+    ident = machine_mod.identity()
+    return _finish_login(args, url, email,
+                         login(url, email, password,
+                               machine_id=ident["machine_id"], label=ident["label"]))
 
 
 def _login_pair(args, url: str) -> int:
@@ -493,13 +496,15 @@ def _pair_wait(url: str) -> dict | None:
     print(f"{PROG}: open the quick-start dialog in {url} (step 3) and enter this code:\n\n"
           f"       {code}\n\n     waiting for approval (expires in "
           f"{int(started.get('expires_in', 0)) // 60} min)…", file=sys.stderr)
+    ident = machine_mod.identity()
     deadline = time.monotonic() + float(started.get("expires_in", 600))
     interval = max(float(started.get("interval", 3)), 0.0)
     try:
         while time.monotonic() < deadline:
             time.sleep(interval)
             try:
-                got = pair_poll(url, started.get("device_code", ""))
+                got = pair_poll(url, started.get("device_code", ""),
+                                machine_id=ident["machine_id"], label=ident["label"])
             except Refused:
                 print(f"{PROG}: the code expired or was already used. Run `{PROG} login --pair` "
                       f"again.", file=sys.stderr)
@@ -569,7 +574,16 @@ def cmd_logout(args) -> int:
     url = _server(args)
     told_server, why = False, ""
     try:
-        authenticated(url).call("POST", "/api/auth/logout")
+        client = authenticated(url)
+        try:
+            # Revoke THIS machine's session only (GRPH-P137) — not the person's other
+            # sign-ins. The server reads the session from the validated access token.
+            client.call("POST", "/api/auth/session/logout")
+        except Refused as exc:
+            if exc.status != 404:
+                raise
+            # A server from before sessions: the only lever it has is sign-out-everywhere.
+            client.call("POST", "/api/auth/logout")
         told_server = True
     except NoSession:
         # Already dead server-side. Not an error: the person asked to be logged out and they

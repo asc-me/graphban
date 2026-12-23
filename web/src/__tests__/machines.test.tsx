@@ -15,6 +15,8 @@ vi.mock("@/lib/api", () => ({
     removeMachine: vi.fn(),
     projects: vi.fn(async () => []),
     fleetTierMap: vi.fn(),
+    sessions: vi.fn(),
+    revokeSession: vi.fn(),
   },
   hasSession: () => true,
   setActiveProjectId: vi.fn(),
@@ -29,6 +31,7 @@ const base: Machine = {
 function renderPanel(rows: Machine[]) {
   vi.mocked(api.machines).mockResolvedValue(rows);
   vi.mocked(api.removeMachine).mockResolvedValue(undefined as never);
+  vi.mocked(api.sessions).mockResolvedValue([]);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
