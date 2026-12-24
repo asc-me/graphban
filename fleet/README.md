@@ -299,6 +299,75 @@ The commit that finishes a piece ends with `Block-Piece: <item>/<piece>`. A pare
 stopped is salvaged like any child, and the next one resumes the branch and is told which pieces
 those lines mark done. A `block` section that cannot be read is refused, not built as a plain item.
 
+A block gets one PR and one review, when every piece is done. A push before that opens no draft.
+A block moved to review with a piece unfinished goes back to `in_progress` with the pieces named
+(`block_held`). When the PR opens, the item and the PR body name the commits behind each piece.
+
+A reviewer's bounce of a block names the pieces to rework on a line of its reason, such as
+`Pieces: P2, P4`; the server refuses one that names none. Before the next parent starts, the
+supervisor puts an empty commit on the branch with a `Block-Reopen: <item>/<piece>` line for each,
+so those pieces read `to do` again and every other piece stays done. A send-back that names no
+piece (red CI, a conflict with the trunk) reopens none.
+
+#### Subagents
+
+The parent hands pieces out from its worktree with `gbfleet piece run [PIECE ...]`; `gbfleet
+piece plan` prints the order first and starts nothing. With no ids it takes every piece whose
+`owner` is `subagent` and that the branch does not record as done. Each piece gets one subagent:
+a vendor process of its own, in the block's worktree, with no seat, so it cannot register, claim
+or sign anything.
+
+- **What it is told.** Its job, its `file::symbol` paths, its check, the block's acceptance
+  clauses its job names (all of them when it names none), the parent's `--note PIECE=TEXT`, and
+  the piece's code-graph neighbours as files to read and not to change.
+- **Order.** Pieces whose touchpoints do not collide run at the same time; pieces that collide
+  run one after another, in the block's order. The check is the one that keeps items apart
+  (`collision_clusters`): two symbols of one file do not collide, a symbol and its file do. At
+  most `--subagents` run at once, or three when the drain set none.
+- **Tier.** `cheap`, unless the piece's record has `"tier": "frontier"` (or `"s"`) or the parent
+  passes `--tier PIECE=TIER`. The lane is the drain's `--tier` for that tier, or what the matrix
+  resolves for it. A tier with no lane is refused by name; the piece is not run on another tier.
+- **The gate.** A file changed outside the running pieces' paths stops the subagents running
+  then, and each stopped piece is returned to the parent with the file named. It is the PR
+  touchpoint gate's comparison, by file, with generated files let through as that gate lets
+  them. The parent widens the piece (`--widen PIECE=PATH`, and declares the path on the item) or
+  makes the change itself. A subagent that needs a neighbour changed is told to report
+  `stopped: <file>` instead of editing it, and its piece is returned the same way. A new file
+  counts unless `.gitignore` covers it, so a check that leaves artefacts the repository does not
+  ignore (bytecode, a test cache) returns the piece, naming them.
+- **Done.** A piece is done when its subagent reported `done`, exited 0, changed at least one of
+  its own files and changed nothing else. The command then commits the piece's files, and only
+  those, with the `Block-Piece: <item>/<piece>` line. Anything else returns the piece with its
+  edits left uncommitted in the worktree. Edits already uncommitted in a piece's own files when
+  its subagent starts, from an earlier attempt or from the parent, are that piece's and go into
+  its commit.
+
+`gbfleet piece run` exits 0 when every piece it was asked for is done, 1 when any was returned
+or not started, and 2 when it could not run (no block in this checkout, an unreadable branch).
+
+Limits:
+
+- One worktree is shared, so a change is attributed by path, not by process. With several
+  subagents running, a file outside all of their pieces stops all of them: nothing says which
+  one changed it. The same holds for the parent, which must not edit while the command runs.
+- The branch is not gated between pieces. A file two pieces share goes into the commit of the
+  first one to finish, as the file is then. Only the block's final head is checked, by CI and
+  review.
+- A subagent runs on `claude` or `qwen-code`. The other adapters need a seat of their own
+  inside the worktree or on the ledger, and a lane on one of them is refused by name.
+- The command reads no ledger. The supervisor writes the block, the lanes and the cap to
+  `gbfleet-pieces/block.json` under the worktree's git directory when it starts the parent, and
+  each subagent's brief, logs and one-line report go in `gbfleet-pieces/pieces/<piece>/` beside
+  it. None of it is in the working tree, so none of it is staged, salvaged or measured. A
+  piece whose brief cannot be written there is not started, and the others still run.
+- A slot's worktree is used again for the next item. When the supervisor starts a child that
+  is not a block parent there, it removes `block.json`, so that child cannot hand out the last
+  block's pieces. If the file cannot be removed, the event `block_pieces_left` says so. The
+  earlier pieces' logs stay.
+- A piece id starts with a letter, a digit or `_`. A record with an id such as `..` or `-x`
+  cannot be read, and is refused as any unreadable `block` section is. Decompose writes `P1`,
+  `P2` and so on.
+
 ### Worktrees nobody is supervising any more
 
 Adoption only reaches the trees of the lock it takes. `reap` runs inside the supervisor that

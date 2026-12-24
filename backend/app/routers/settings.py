@@ -31,7 +31,8 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import github_app, logexport
+from app.services import github_app, installation_sync, logexport
+from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -292,3 +293,70 @@ def disconnect_github_app(db: Session = Depends(get_db), user: User = Depends(_o
                            target_id=github_app.SINGLETON_ID, meta={})
     db.commit()
     return github_app.view(db)
+
+
+# ---- installations (GRPH-2846 / GRPH-P136 "The installation") ------------------------------
+
+@router.get("/installations")
+def get_installations(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """The installations on this box by shelf, with what the box knows about the org's catalog.
+
+    Reads the cache; it does not call the console. `catalog.state` is `unknown` until a pull
+    succeeds and after one fails, with the reason, and the cached rows are still listed."""
+    del user
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/pull")
+def pull_installations(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Pull the org's catalog once.
+
+    Always 200 with the same view: a pull that failed is `unknown` with its reason and the
+    installations that were there before, never an error page and never an empty shelf."""
+    out = installation_sync.pull_catalog(db)
+    events_svc.record_user(db, user, action="installations_pulled", target_type="deployment",
+                           target_id=installation_sync.CATALOG_ID,
+                           meta={"state": out["catalog"]["state"],
+                                 "reason": out["catalog"]["reason"]})
+    db.commit()
+    return out
+
+
+class InstallationIn(BaseModel):
+    """A local save of one installation (GRPH-2848). `installation_id` edits an existing row."""
+
+    connector: str
+    shelf: str
+    account_label: str = ""
+    permissions: list[str] = []
+    holder: str = "box"
+    local_copy: bool = False
+    grants: list[dict] = []
+    installation_id: str | None = None
+
+
+@router.post("/installations")
+def save_installation(body: InstallationIn, db: Session = Depends(get_db),
+                      user: User = Depends(_operator)):
+    """Save one installation on this box and return the installations view.
+
+    A connector this box does not know is refused with 422 and the refusal names it; nothing
+    is written. A cached catalog row whose connector this box does not know is read-only:
+    saving over it is refused with 409, naming the connector."""
+    try:
+        inst = projects_svc.save_installation(
+            db, connector=body.connector, shelf=body.shelf, account_label=body.account_label,
+            permissions=body.permissions, holder=body.holder, local_copy=body.local_copy,
+            grants=body.grants, installation_id=body.installation_id)
+    except projects_svc.ReadOnlyInstallation as exc:
+        db.rollback()
+        raise errors.Refused(409, str(exc),
+                             rule_id="installation.unsupported_read_only") from None
+    except ValueError as exc:  # UnknownConnector names the connector in its message
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="installation_saved", target_type="installation",
+                           target_id=inst.id,
+                           meta={"connector": inst.connector, "shelf": inst.shelf})
+    db.commit()
+    return installation_sync.catalog_view(db)

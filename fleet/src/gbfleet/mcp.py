@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import block as block_mod
+from . import pieces as pieces_mod
 from . import worktree as wt_mod
 from .adapters import AdapterError, Tuning
 from .tiers import TierTable
@@ -529,7 +530,8 @@ def _block_for(fleet: "Fleet", item_id: str | None) -> "block_mod.Block | None":
         details = fleet.client.call("get_item_details", id=item_id)
     except Exception:  # noqa: BLE001
         return None
-    return block_mod.block_of(details if isinstance(details, dict) else None)
+    details = details if isinstance(details, dict) else None
+    return block_mod.with_bounce(block_mod.block_of(details), details)
 
 
 def _runner_up(resolution: dict | None, matrix=None) -> str:
@@ -686,11 +688,52 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
         tree = None
         slot = str(fleet.started + 1)
         item = str(args.get("item") or "").strip()
-        resumes = list(wt_mod.choose_resume(wt_mod.orphans(fleet.repo), item_status(fleet.client)))
+        statuses = item_status(fleet.client)
+        resumes = list(wt_mod.choose_resume(wt_mod.orphans(fleet.repo), statuses))
+        # GRPH-2905. A bounced item resumes its recorded branch merged with the fetched
+        # base, as `supervisor._start` does. A "start over" bounce is a fresh cut.
+        row = statuses.get(item) if item else None
+        bounced = ""
+        merge_ref = ""
+        resume_note = ""
+        restart = "start over" in str((row or {}).get("bounce_reason") or "").lower()
+        if row and not restart:
+            if fleet.base is None:
+                fleet.base = resolve_wave_base(fleet.repo, fleet.client)
+            merge_ref = fleet.base.ref or "HEAD"
+            fetched = True
+            if fleet.base.ref:
+                fetched = wt_mod.refresh_ref(
+                    fleet.repo, wt_mod.remote_for(fleet.repo), fleet.base.ref)
+            bounced = wt_mod.bounce_branch_of(row) or wt_mod.prior_resume(
+                fleet.repo, row, merge_ref, item).branch
+        if bounced:
+            bounce_slot = wt_mod.resume_slot(bounced) or slot
+            try:
+                tree = wt_mod.resume_bounced(
+                    fleet.repo, fleet.workspace / f"{wave}-{bounce_slot}-bounce", bounced,
+                    base=merge_ref)
+                slot = bounce_slot
+                fleet.wave.resumed.append(bounced)
+                resume_note = (
+                    f"resumed {bounced} at its bounced head; {merge_ref} was not merged in, "
+                    f"it conflicts in {', '.join(tree.behind_conflicts)}"
+                    if tree.behind_conflicts else
+                    f"resumed {bounced} with {merge_ref} merged in")
+                if not fetched:
+                    resume_note += (f" — THE FETCH FAILED for this spawn, so {merge_ref} is as "
+                                    "of the last successful fetch, not as of now")
+            except wt_mod.ResumeFailed as exc:
+                # Never fall through to a cut from the base: that rebuilds reviewed work.
+                raise ValueError(
+                    f"{item} is bounced with branch {bounced}, which could not be "
+                    f"resumed: {exc}") from exc
         # Bound spawn resumes only the salvage that names its item. An unbound spawn
         # still takes the next eligible one (P30 D9). The nearest other salvage is how
         # one child's work was started under a different item (GRPH-1053).
-        orphan = wt_mod.take_resume(resumes, item or None)
+        # A "start over" bounce rejects the salvage of that attempt too.
+        orphan = (wt_mod.take_resume(resumes, item or None)
+                  if tree is None and not restart else None)
         if orphan is not None:
             # A `--late` divert's last segment is `late` or a sha, so two items
             # in one wave shared `<wave>-late-resume` (GRPH-2736). The slot is
@@ -746,7 +789,10 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                                          fleet.matrix, effort=effort)
         seat = Seat(shared=dict(fleet.shared or {}),
                     code=code, server_url=fleet.client.base_url, api_key=fleet.client.api_key,
-                    item=(args.get("item") or None), declare=declare, block=block)
+                    item=(args.get("item") or None), declare=declare, block=block,
+                    # GRPH-2838. The `--tier` lanes only: a spawn by hand resolves no
+                    # other tier than the one it was asked for.
+                    lanes=pieces_mod.lanes_for(fleet.tiers) if block is not None else ())
         # PRD-38 D3, the launch post: what this supervisor resolved, sent BEFORE the child
         # starts and keyed by the seat, because no delegation is linked yet. Fire-and-forget
         # inside the client — a measurement that could fail a spawn would be a bad bargain,
@@ -848,7 +894,7 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
              "source": fleet.base.source, "note": base_note}
             if fleet.base is not None and not resumed else
             {"ref": "resumed branch", "commit": tree.base, "source": "resume",
-             "note": f"resumed {tree.branch}, so it keeps the base that branch was cut "
+             "note": resume_note or f"resumed {tree.branch}, so it keeps the base that branch was cut "
                      "from; this child was not cut from the ref this process resolves"}
         )
         # Said once, at spawn, for the same reason the wave summary says it: an operator

@@ -156,6 +156,10 @@ class Seat:
     #: byte-identical. Last fields, so a seat built positionally anywhere keeps its meaning.
     block: "block_mod.Block | None" = None
     block_done: tuple | None = ()
+    #: `(tier, adapter, model, effort)` for each tier this run can start a piece's subagent
+    #: on (GRPH-2838). Set by the drain beside `block`; empty when it mapped none, and the
+    #: parent is then told its pieces cannot be handed out. Last field, as above.
+    lanes: tuple = ()
 
     def mcp_config(self, name: str = "graphban") -> dict:
         """The vendor-neutral core of every adapter's config file.
@@ -269,6 +273,16 @@ CI_RECEIPT = (
     "and hand off. Do not rerun both full suites in parallel before handing off.\n"
 )
 
+#: GRPH-2906. A child's context grew from 71k tokens on the first turn to 80k-220k by the end
+#: of a run, and every later turn reads it all again. The growth was tool output: pytest printed
+#: in full, unbounded `git log` and `git diff`, the same file read whole again.
+OUTPUT_BUDGET = (
+    "Tool output stays in your context for the rest of the run, so keep it small. Run pytest "
+    "with `-q --tb=short`, keep only the failure summary (pipe it through `tail -n 30`), and "
+    "rerun only the failing node ids. Bound `git log` with `-n`, run `git diff --stat` before "
+    "opening the diff of one file, and read files by line range instead of whole or twice.\n"
+)
+
 #: GRPH-1025. The supervisor withholds a PR from a branch that changed a file outside every
 #: declared touchpoint (GRPH-949), and nothing ever told a child to declare. A planner files
 #: the source path; the acceptance then asks for a test, a migration or a regenerated README,
@@ -284,6 +298,17 @@ DECLARE = (
     "file. Run `gbfleet check-touchpoints --item <id> --declared <the item's touchpoints>` "
     "first: it names the files the gate would refuse and prints the `update_item` call that "
     "declares them.\n"
+)
+
+#: GRPH-2903. Three of four failed passes on 2026-12-24 were visible before review: a branch
+#: that conflicted with the trunk, and a bandit finding CI's `scans_clean` failed. Each cost a
+#: review cycle and an attempt. The check runs here, while the child is alive, so it fixes them
+#: in the same pass; a gate after the child exits can only send the item back to `next`.
+PREREVIEW = (
+    "Then run `gbfleet prereview` in your worktree: it checks your branch merges into the "
+    "fresh trunk and runs CI's bandit scan on the files you changed. Exit 1 names conflicted "
+    "files or findings: fix them, commit and rerun — do NOT move to review until it passes. "
+    "Exit 2 means a check could not run: say which in the item's evidence.\n"
 )
 
 
@@ -316,6 +341,14 @@ NOT_YET = (
     "and take the next one.\n"
 )
 
+#: GRPH-2839 (GRPH-P141 "Review and merge"). In every template that reviews: a block reaches
+#: whichever reviewer claims it. Short, because every seat pays for it (GRPH-2906): the
+#: commits behind each piece are on the item's `block pieces` note, and the server's refusal
+#: of a bounce that names no piece lists the block's ids and the line to write.
+BLOCK_REVIEW = (
+    "Review a `block` item by the block's clauses; to bounce, add `Pieces: P2, P4`.\n"
+)
+
 
 INSTRUCTION = (
     "Register with `register_agent` using enrolment_code={code!r}, worktree={worktree!r} "
@@ -323,7 +356,8 @@ INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE
+    + PREREVIEW + NOT_YET + BLOCK_REVIEW +
     "Call claim_review with wait_seconds=0. If there is nothing to review, call "
     "claim_cluster with wait_seconds=0 to take the next ready non-colliding cluster. "
     "EXIT when both are empty — exiting on an empty queue is the normal end of your "
@@ -341,7 +375,8 @@ BOUND_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE
+    + PREREVIEW + NOT_YET + BLOCK_REVIEW +
     "This seat is BOUND to {item}: registering on it claims that item for you. Read the "
     "reply's `assigned`. If `assigned.state` is `claimed`, you HOLD {item} — read it with "
     "get_item_details, build it, COMMIT it, then move it to review with evidence. Then, "
@@ -370,7 +405,7 @@ REVIEW_ONLY_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + BLOCK_REVIEW +
     "This seat is REVIEW-ONLY: you may hold review work and you may NOT take build work. "
     "Do NOT call claim_cluster or claim_next — the server refuses both on this seat, and "
     "that refusal is the seat working, not an empty board. Call claim_review with "
@@ -393,7 +428,8 @@ BOUND_ONLY_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE
+    + PREREVIEW + NOT_YET +
     "This seat is BOUND to {item} and it is bound-only. Read the reply's `assigned`. If "
     "`assigned.state` is `claimed`, you HOLD {item} — read it with get_item_details, build "
     "it, COMMIT it, then move it to review with evidence. Then EXIT. Do NOT call "
@@ -447,7 +483,8 @@ BATCH_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id on any "
     "registration — you have no parent. Declaring one would make you and your reviewer "
     "count as one call tree, and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE
+    + PREREVIEW + NOT_YET + BLOCK_REVIEW +
     "This seat is a BATCH of {count} items that share files, to build in this order: "
     "{items}. Each item has its own bound seat, and registering on a seat claims its item "
     "for you. The registration above is for {item}; the `agent_id` in its reply is your "
@@ -606,7 +643,8 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                  f"`git merge {behind_ref or 'main'}` (no rebase, no force-push), resolve "
                  "keeping both sides, and commit. Your copy of AGENTS.md may be stale until you do.")
     if seat.block is not None and seat.item:
-        text += "\n\n" + block_mod.clause(seat.block, seat.item, seat.block_done, subagents)
+        text += "\n\n" + block_mod.clause(seat.block, seat.item, seat.block_done, subagents,
+                                           seat.lanes)
     clause = subagent_clause(subagents, batch=bool(batch))
     if clause:
         text += "\n\n" + clause

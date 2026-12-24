@@ -17,6 +17,7 @@ the tool this PRD refused, running slower.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -2662,16 +2663,56 @@ def resume(repo: Path, path: Path, orphan: Orphan) -> Worktree:
     return Worktree(path=path, branch=orphan.branch, repo=repo, base=sha)
 
 
-def bounce_branch_of(row: dict | None) -> str:
+def _restart_key(branch: str) -> str:
+    return f"branch.{branch}.gbfleetstartover"
+
+
+def _reason_digest(row: dict) -> str:
+    reason = str(row.get("bounce_reason") or "").strip()
+    return hashlib.sha256(reason.encode("utf-8")).hexdigest()[:16]
+
+
+def starts_over(row: dict | None, repo: Path | str | None = None) -> bool:
+    """Does this item's bounce ask for a fresh branch, and has it not had one yet?
+
+    A bounce reason saying "start over" is the explicit choice to drop the recorded
+    branch. The ledger never clears `bounce_reason` (GRPH-378), so the words are still
+    there once the fresh branch has been cut and built on. `mark_restarted` records on
+    that branch which reason it answered; with `repo`, a recorded branch that already
+    answered this reason is continued like any other. The mark is in this clone's git
+    config, so another host that picks the item up cuts once more; no commit is deleted.
+    """
+    if not row or "start over" not in str(row.get("bounce_reason") or "").lower():
+        return False
+    branch = str(row.get("branch") or "").strip()
+    if repo is None or not branch:
+        return True
+    marked = _git(repo, "config", "--get", _restart_key(branch), check=False).strip()
+    return marked != _reason_digest(row)
+
+
+def mark_restarted(repo: Path | str, branch: str, row: dict) -> None:
+    """Record that `branch` is the fresh cut `row`'s "start over" bounce asked for.
+
+    Deleting the branch deletes the mark with it. Best effort: without the mark the next
+    delegation cuts fresh again.
+    """
+    _git(repo, "config", _restart_key(branch), _reason_digest(row), check=False)
+
+
+def bounce_branch_of(row: dict | None, repo: Path | str | None = None) -> str:
     """The recorded branch of a bounced item, or "".
 
     A bounce of a pushed PR is not a salvage: `bounce_reason` is what `was_bounced`
     reads, and `branch` is the head the next spawn must resume. Either missing is
-    not a bounce-resume — cutting from the base is then the first-spawn path.
+    not a bounce-resume — cutting from the base is then the first-spawn path. So is a
+    bounce that says "start over" (`starts_over`, GRPH-2904).
     """
     if not row:
         return ""
     if not str(row.get("bounce_reason") or "").strip():
+        return ""
+    if starts_over(row, repo):
         return ""
     return str(row.get("branch") or "").strip()
 
@@ -2835,7 +2876,7 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
     """
     if not row or str(row.get("status") or "") in ("done", "review"):
         return PriorResume("")
-    if "start over" in str(row.get("bounce_reason") or "").lower():
+    if starts_over(row, repo):
         return PriorResume("")
     branch = str(row.get("branch") or "").strip()
     if not branch or not base:
@@ -2983,9 +3024,10 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
     `next`, and `create` would cut a sibling from main — which is how reviewed work
     was rebuilt and regressed. Never force, never auto-suffix, never rebase.
 
-    Merge conflicts stay in the tree. The history is this item's own work; the child
-    is told so and resolves them. Aborting to a fresh cut from `base` is the defect
-    this exists to close.
+    A merge that would conflict is not left half done: the worktree stays at the bounced
+    head and `behind_conflicts` names the files, which the child's brief repeats. The
+    history is this item's own work, so the child merges and resolves. Falling back to a
+    fresh cut from `base` is the defect this exists to close.
     """
     repo = Path(repo)
     path = Path(path)
@@ -3040,8 +3082,18 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
             subprocess.run(["git", "merge", "--abort"], cwd=str(path),
                            capture_output=True, text=True)
             raise ResumeFailed(f"regeneration failed: {reason}")
-        subprocess.run(["git", "merge", "--abort"], cwd=str(path),
-                       capture_output=True, text=True)
+        # GRPH-2904. `conflicts` is None when merge-tree could not be asked (a git older
+        # than 2.38), so the merge itself is what finds the conflict. Read the files before
+        # the abort: the child is told them, the same as when merge-tree named them.
+        clashed = sorted({ln.strip() for ln in _git(
+            path, "diff", "--name-only", "--diff-filter=U", check=False).splitlines()
+            if ln.strip()})
+        aborted = subprocess.run(["git", "merge", "--abort"], cwd=str(path),
+                                 capture_output=True, text=True)
+        if clashed and aborted.returncode == 0:
+            return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
+                            behind_ref=merge_from, behind_conflicts=clashed,
+                            resumed_head=head)
         raise ResumeFailed(
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
@@ -4141,3 +4193,164 @@ def _merged_into(repo: Path | str, wave: str, trunk: str) -> set[str]:
         # Unknown is not "in trunk": every branch then needs a PR head to go.
         return set()
     return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+# GRPH-2903: two things a builder can see before review that each cost a whole review
+# cycle when it does not — a branch that conflicts with the trunk, and a bandit finding
+# CI's `scans_clean` would fail. `gbfleet prereview` runs both from the child's checkout,
+# while the child is alive and before its own `update_item status=review`.
+
+
+@dataclass
+class Prereview:
+    """What `prereview` found. `not_run` is a check that could not run — never clean."""
+
+    ref: str = ""
+    conflicts: list[str] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
+    not_run: list[str] = field(default_factory=list)
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.conflicts or self.findings)
+
+
+def bandit_argv() -> list[str] | None:
+    """How to run bandit here: on PATH, else in this interpreter's environment, else None."""
+    import importlib.util
+    import shutil
+    import sys
+
+    found = shutil.which("bandit")
+    if found:
+        return [found]
+    if importlib.util.find_spec("bandit") is not None:
+        return [sys.executable, "-m", "bandit"]
+    return None
+
+
+def _bandit_config(comp: Path) -> dict | None:
+    """The `[tool.bandit]` table of `comp/pyproject.toml`, or None when it has none."""
+    import tomllib
+
+    cfg = comp / "pyproject.toml"
+    if not cfg.is_file():
+        return None
+    try:
+        doc = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    table = (doc.get("tool") or {}).get("bandit")
+    return table if isinstance(table, dict) else None
+
+
+def _bandit_component(root: Path, rel: str) -> tuple[Path, dict] | None:
+    """The nearest directory above `rel` (inside `root`) whose pyproject configures bandit."""
+    parts = PurePosixPath(rel).parts[:-1]
+    for depth in range(len(parts), -1, -1):
+        comp = root.joinpath(*parts[:depth])
+        table = _bandit_config(comp)
+        if table is not None:
+            return comp, table
+    return None
+
+
+def _excluded(rel_in_comp: str, exclude_dirs: list[str]) -> bool:
+    """Does the component's `exclude_dirs` cover this path, as bandit would read it?"""
+    parts = PurePosixPath(rel_in_comp).parts
+    for raw in exclude_dirs or []:
+        want = PurePosixPath(str(raw).strip("./").rstrip("/")).parts
+        if not want:
+            continue
+        if parts[:len(want)] == want:
+            return True
+        # bandit matches a bare name as any path segment (`migrations` anywhere).
+        if len(want) == 1 and want[0] in parts[:-1]:
+            return True
+    return False
+
+
+def bandit_findings(worktree: Path | str, base: str, *,
+                    bandit: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """Bandit on the python files changed since `base`: (findings, not_run).
+
+    A finding reads `path:line RULE text`. Runs each component at its own config (the
+    nearest `pyproject.toml` with `[tool.bandit]`, as `scripts/scan_ci.py` does) and drops
+    files that config's `exclude_dirs` covers, so it raises what CI would. No bandit, output
+    that cannot be read, or files bandit could not scan land in `not_run` — not read as clean.
+    """
+    import json
+
+    root = Path(worktree).resolve()
+    changed = changed_paths(root, base, "HEAD")
+    if changed is None:
+        return [], [f"bandit: could not list the files changed since {base}"]
+    groups: dict[Path, list[str]] = {}
+    for rel in changed:
+        if not rel.endswith(".py") or not (root / rel).is_file():
+            continue
+        got = _bandit_component(root, rel)
+        if got is None:
+            continue
+        comp, table = got
+        inner = PurePosixPath(rel).relative_to(PurePosixPath(*comp.relative_to(root).parts)) \
+            if comp != root else PurePosixPath(rel)
+        if _excluded(str(inner), list(table.get("exclude_dirs") or [])):
+            continue
+        groups.setdefault(comp, []).append(str(inner))
+    if not groups:
+        return [], []
+    argv = bandit if bandit is not None else bandit_argv()
+    if not argv:
+        return [], ["bandit: not installed here (not on PATH, not importable); "
+                    "the scan CI runs was NOT checked"]
+    findings: list[str] = []
+    not_run: list[str] = []
+    for comp, files in groups.items():
+        where = comp.relative_to(root).as_posix() if comp != root else "."
+        try:
+            proc = subprocess.run([*argv, "-c", "pyproject.toml", "-f", "json", "-q", *files],
+                                  cwd=str(comp), capture_output=True, text=True, timeout=300)
+            data = json.loads(proc.stdout)
+            results = data["results"]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+            not_run.append(f"bandit in {where}: output unreadable ({type(exc).__name__})")
+            continue
+        for r in results:
+            name = str(r.get("filename") or "").removeprefix("./")
+            shown = (PurePosixPath(where) / name).as_posix() if where != "." else name
+            findings.append(f"{shown}:{r.get('line_number')} {r.get('test_id')} "
+                            f"{r.get('issue_text')}")
+        for err in data.get("errors") or []:
+            name = str((err or {}).get("filename") or "?").removeprefix("./")
+            not_run.append(f"bandit in {where} could not scan {name}: "
+                           f"{(err or {}).get('reason', '')}".rstrip(": "))
+    return findings, not_run
+
+
+def prereview(checkout: Path | str, base_ref: str = "", *,
+              bandit: list[str] | None = None) -> Prereview:
+    """Fetch the trunk, merge-tree HEAD against it, and bandit the changed files (GRPH-2903)."""
+    root = Path(checkout)
+    out = Prereview()
+    remote = remote_for(root)
+    ref = base_ref or default_ref(root, remote)
+    out.ref = ref
+    if not ref:
+        out.not_run.append("trunk conflict check: no remote default branch; pass --base")
+        return out
+    if not refresh_ref(root, remote, ref):
+        out.not_run.append(f"trunk conflict check: could not fetch {ref}")
+    else:
+        files = conflicted_paths(root, ref, "HEAD")
+        if files is None:
+            out.not_run.append(f"trunk conflict check: merge-tree against {ref} could not run")
+        else:
+            out.conflicts = files
+    base = _git(root, "merge-base", "HEAD", ref, check=False).strip()
+    if not base:
+        out.not_run.append(f"bandit: no merge base between HEAD and {ref}")
+        return out
+    out.findings, more = bandit_findings(root, base, bandit=bandit)
+    out.not_run.extend(more)
+    return out
