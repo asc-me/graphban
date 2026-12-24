@@ -2634,6 +2634,11 @@ _FLEET_ONLY_ARGS = {
         # 193 and took it to 6.8%. What each kind means is in the review skill and the
         # reviewer prompt, and `fleet.bounce` refuses any other value.
         "enum": list(rules_svc.BOUNCE_KINDS),
+    }, "failure_class": {
+        # GRPH-2786. `delivery` when gbfleet bounced for CI red, a conflict with the
+        # base, or no PR / no commits. Omitted stores `work`. Fleet-only: the ceiling
+        # cannot carry another bounce argument, and only the drain sends this.
+        "enum": list(delegation_svc.FAILURE_CLASSES),
     }},
     # GRPH-1645. Fleet-only for the reason every entry here is: the ceiling is measured
     # on the base manifest, and only a drain sends this. The dispatcher still filters,
@@ -4960,7 +4965,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             item = fleet_svc.bounce(
                 db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
                 agent_id=agent, reason=args["reason"], needs_tier=args.get("needs_tier"),
-                kind=args.get("kind"))
+                kind=args.get("kind"), failure_class=args.get("failure_class"))
         except fleet_svc.NotInReview as e:
             raise errors.Conflict(str(e), hint=(
                 "a bounce is a review verdict; an item still being worked on is released with "

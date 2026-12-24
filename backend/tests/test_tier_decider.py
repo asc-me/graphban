@@ -86,9 +86,12 @@ def test_needs_tier_and_previous_failure_outrank_the_decider(db, wire):
     fake = wire(FakeDecider(p=0.1))
     item = _item(db, held_out=False)
     assert dsvc.tier_for(None, "cheap", db=db, item=item)["basis"] == "needs_tier"
-    for outcome in ("bounced", "blocked", "released"):
+    for outcome in ("bounced", "blocked"):
         prev = Delegation(requested_tier="cheap", outcome=outcome)
         assert dsvc.tier_for(prev, db=db, item=item)["basis"] == outcome
+    released = Delegation(requested_tier="cheap", outcome="released")
+    assert dsvc.tier_for(released, db=db, item=item) == {
+        "value": "cheap", "basis": "previous"}
     assert fake.calls == 0
 
 

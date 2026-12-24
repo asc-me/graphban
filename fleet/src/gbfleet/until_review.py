@@ -401,7 +401,7 @@ def _release_empty_review(planner, row: dict, reason: str, agent_id: str) -> boo
         }
         call = "update_item"
     else:
-        args = {"id": item, "reason": detail}
+        args = {"id": item, "reason": detail, "failure_class": "delivery"}
         call = "bounce"
     if agent_id:
         args["agent_id"] = agent_id

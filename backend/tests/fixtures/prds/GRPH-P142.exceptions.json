@@ -1,0 +1,34 @@
+{
+  "exceptions": [
+    {
+      "section": "Citations in every body",
+      "rule": "3",
+      "reason": "`no link to that project` is a resolver reason in backticks, not a CLI command. The checker reads any backticked lowercase phrase in an acceptance clause as a command. Listed until rule 3 tells a quoted value from a command (GRPH-2811)."
+    },
+    {
+      "section": "Stored layout",
+      "rule": "3",
+      "reason": "`changed in the store, not imported` is a status the storage panel reports, not a CLI command. Same checker reading as the Citations exception (GRPH-2811)."
+    },
+    {
+      "section": "Stored citations",
+      "rule": "2",
+      "reason": "The section adds a citations table and its migration. The corpus graph is file nodes with no summaries and no `owns` edges, so nothing names a model, a migration directory or a service for it. Listed until a new table places its record homes on a file-only graph."
+    },
+    {
+      "section": "Contracts for people",
+      "rule": "2",
+      "reason": "`/project-links/{link_id}/contract` is a router the repository does not have yet: no `routers/project_links.py` exists for the route to place (GRPH-2811 places only a router the graph holds). Listed until a route with no router creates one."
+    },
+    {
+      "section": "Contracts for people",
+      "rule": "5",
+      "reason": "The contract reader piece is placed only on the directory `web/src/features/`. Same gap as the rule 2 exception: the backend half has no file yet."
+    },
+    {
+      "section": "Stored layout",
+      "rule": "5",
+      "reason": "With the `.grok` hook no longer placed from `manifest.json` (GRPH-2811), the export layout is written by `drive_sync.py` and `sync_storage.py`, which the section never names. Only the storage panel's `web/src/features/` directory is left. Listed until the section's store layout places the sync writers."
+    }
+  ]
+}

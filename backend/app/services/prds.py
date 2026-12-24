@@ -7485,6 +7485,39 @@ def _data_file_owner(token: str, described: list[tuple[str, str]], edges) -> str
     return next(iter(owners)) if len(owners) == 1 else ""
 
 
+#: GRPH-2811. A name this short (`s3`, `id`, `ui`) is placed through another file's
+#: graph entry only by accident: a two-letter token is in many summaries.
+_SHORT_MENTION = 3
+
+#: A data file the section lays out or makes: a list item that opens with the name and
+#: says what the file holds ("- `manifest.json`, one entry per document"), or the name
+#: after a verb that makes it with an article ("writes … a `manifest.json`").
+_LAYOUT_ITEM = re.compile(r"^\s*[-*+]\s+`([^`\n]+)`\s*[,:\u2014-]", re.MULTILINE)
+_MAKES_DATA_FILE = re.compile(
+    r"\b(?:writes?|writing|creates?|creating|exports?|exporting|renders?|rendering|"
+    r"adds?|adding)\b(?:[^.;\n]|\.(?!\s)){0,200}?\b(?:a|an|new|one)\s+`([^`\n]+)`",
+    re.IGNORECASE)
+
+
+def _section_creates_data_file(text: str, token: str) -> bool:
+    """Whether the section makes the data file `token` rather than reading an existing one.
+
+    GRPH-2811. P142's "Stored layout" lists "`manifest.json`, one entry per document" under
+    "Under the project's root in the store", and its acceptance says a sync run "writes …
+    a `manifest.json`". The graph's `.grok/hooks/graphban-claim-manifest.json` is not
+    that file, and neither is the one source file whose entry happens to name it. A
+    layout list needs a second item that also opens with a backticked name: one bullet
+    that starts with a file is not yet a layout. P127's "stores nothing new in
+    `supervisor.json`" names an existing file and is not read this way.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    low = token.lower()
+    items = [m.group(1).strip().lower() for m in _LAYOUT_ITEM.finditer(body)]
+    if low in items and len(items) >= 2:
+        return True
+    return any(m.group(1).strip().lower() == low for m in _MAKES_DATA_FILE.finditer(body))
+
+
 #: A name a section uses as code, not English: `resolve_project`, `repoUrl`, `Project.repo_url`.
 _SYMBOL_NAME = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$")
 
@@ -7772,7 +7805,11 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 # GRPH-2513. `supervisor.json` is a file a program writes at run time: the
                 # graph has no node for it, and the one source file whose entry names it
                 # is its owner. Not `supervisor.py` through `_MODULE_SYMBOL`.
-                owner = _data_file_owner(token, described, edges)
+                # GRPH-2811. P142's "Stored layout" lists the `manifest.json` it writes in
+                # the store. A file the section makes is not an existing file somebody
+                # else reads: the one source file that names the same name is unrelated.
+                owner = ("" if _section_creates_data_file(text, token)
+                         else _data_file_owner(token, described, edges))
                 if owner:
                     out.append((1, owner, f"the section names `{token}`; the code graph shows "
                                           "this file, and no other source file, reading or "
@@ -7803,6 +7840,11 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     # either: a test whose entry names `delegation.tier` depends on
                     # `delegation.py`, and the section said nothing about that module. A
                     # rule id (`merge.done_predicates`) is not a plain word after the dot.
+                    continue
+                if len(low) <= _SHORT_MENTION:
+                    # GRPH-2811. P142 names `s3`; a test's graph entry names it too, and
+                    # that test depends on `rule_toggles.py`. Two characters in another
+                    # file's entry say nothing about which file the section changes.
                     continue
                 mentioners = sorted({p for p, entry in described if _whole_token(entry, low)})
                 if depends is None:
@@ -8293,6 +8335,101 @@ def _settings_destination_files(nodes, text: str) -> list[tuple[str, str]]:
             seen.add(path)
             out.append((path, f"the section names Settings → {match.group(1)}; this file is "
                               "that destination's API report"))
+    return out
+
+
+#: A route a section says the box serves: "`GET /specs/library` returns one more list".
+_SERVED_ROUTE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[A-Za-z0-9_{}<>:./-]+)")
+
+
+def _served_route_files(nodes, edges, text: str) -> list[tuple[str, str]]:
+    """`(path, evidence)` for the router that serves a route the section names, and its service.
+
+    GRPH-2811. P142's "One library" opens with "`GET /specs/library` returns one more
+    list" and was given `hashing.py` and the models package. `/specs/…` is served by
+    `backend/app/routers/specs.py`, which calls `backend/app/services/specs.py`. The
+    router is the one file under the graph's `routers/` (or `routes/`) directory whose stem
+    is the route's first segment (`project-links` reads as `project_links`). The service is
+    the `services/` file that router depends on with the same stem, or, on a graph with no
+    edges, the one `services/` file of that stem. A route whose segment no router has
+    places nothing: the section may be adding that router.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    routers: dict[str, list[str]] = {}
+    services: dict[str, list[str]] = {}
+    for path in sorted(_graph_files(nodes)):
+        if (_is_web_touchpoint(path) or _TESTISH_PATH.search(path)
+                or not path.endswith(".py")):
+            continue
+        home = _dir_of(path).rsplit("/", 1)[-1]
+        stem = _node_stem(path).lower()
+        if home in {"routers", "routes"}:
+            routers.setdefault(stem, []).append(path)
+        elif home == "services":
+            services.setdefault(stem, []).append(path)
+    depends: dict[str, set[str]] | None = None
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in _SERVED_ROUTE.finditer(clean):
+        method, route = match.group(1), match.group(2).rstrip(".,)")
+        segments = [seg for seg in route.split("?", 1)[0].split("/")
+                    if seg and not seg.startswith(("{", "<", ":"))]
+        if segments and segments[0].lower() == "api":
+            segments = segments[1:]
+        if not segments:
+            continue
+        segment = segments[0].lower().replace("-", "_")
+        hits = routers.get(segment, [])
+        if len(hits) != 1 or hits[0] in seen:
+            continue
+        router = hits[0]
+        seen.add(router)
+        said = f"`{method} {route}`"
+        out.append((router, f"the section names the route {said}; this router serves it"))
+        if depends is None:
+            depends = _dependency_map(edges)
+        called = [p for p in services.get(segment, []) if p in depends.get(router, set())]
+        candidates = called or services.get(segment, [])
+        if len(candidates) == 1 and candidates[0] not in seen:
+            seen.add(candidates[0])
+            out.append((candidates[0], f"the section names the route {said}; `{router}` "
+                                       "serves it from this service"))
+    return out
+
+
+#: The component nouns a file is named for. A page, view or panel is a surface whose
+#: home is a directory, placed by the view tier.
+_COMPONENT_NOUNS = frozenset({"component", "components", "renderer", "renderers"})
+
+
+def _named_component_files(nodes, text: str) -> list[tuple[str, str]]:
+    """`(path, evidence)` for the web file a "the X component" phrase names by its stem.
+
+    GRPH-2811. P142's "Citations in every body" opens with "The shared Markdown component"
+    and names no path, and its framing never wrote `web/src/lib/markdown.tsx`. The word
+    before the noun is the file's stem. Exactly one non-test `web/` file of that stem
+    places; two leave the section unsaid.
+    """
+    stems: dict[str, list[str]] = {}
+    for path in _graph_files(nodes):
+        if _is_web_touchpoint(path) and not _TESTISH_PATH.search(path) and "." in path:
+            stems.setdefault(_node_stem(path).lower(), []).append(path)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for phrase in _ui_phrases(text):
+        words = phrase.split()
+        if len(words) < 2 or words[-1].lower() not in _COMPONENT_NOUNS:
+            continue
+        word = words[-2].strip("'\"").lower()
+        if len(word) < 4 or word in _UI_NOUN_WORDS or word in _PHRASE_DETERMINER:
+            continue
+        hits = sorted(set(stems.get(word, [])))
+        if len(hits) != 1 or hits[0] in seen:
+            continue
+        seen.add(hits[0])
+        said = f"{words[-2]} {words[-1]}"
+        out.append((hits[0], f"the section describes the {said}, and `{hits[0]}` is the one "
+                             f"web file named `{word}`"))
     return out
 
 
@@ -10105,6 +10242,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     for path, evidence in _settings_destination_files(nodes, raw):
         surface_paths.add(path)
         add(path, evidence)
+    # GRPH-2811. "`GET /specs/library` returns one more list" places the router that
+    # serves `/specs` and the service it calls, not the router directory.
+    for path, evidence in _served_route_files(nodes, edges, raw):
+        surface_paths.add(path)
+        add(path, evidence)
     # GRPH-2680. Prose that names a component the graph already describes ("the PRD
     # editor", "the in-app assistant"), and a framing `web/` path the section refers to
     # ("the shared Markdown component" after Problem named the shared renderer).
@@ -10113,6 +10255,9 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         described_web.add(path)
         add(path, evidence)
     for path, evidence in _anchored_web_files(nodes, raw, anchors):
+        described_web.add(path)
+        add(path, evidence)
+    for path, evidence in _named_component_files(nodes, raw):
         described_web.add(path)
         add(path, evidence)
     for path, evidence, create in _mcp_home(nodes, raw):
@@ -11789,9 +11934,21 @@ def _heading_subject(title: str) -> str | None:
     return " ".join(kept).lower()
 
 
+#: Framing sections that say what exists today. A name used there already exists.
+_CURRENT_STATE_KEYS = frozenset({"problem", "background", "context", "currentstate"})
+
+#: A URL path written in a body: `/project-links/{link_id}/contract`, `/specs/library`.
+_ROUTE_PATH = re.compile(r"(?<![\w./-])/[A-Za-z0-9_{}<>:-]+(?:/[A-Za-z0-9_{}<>:.-]*)*")
+
+
+def _blank_route_paths(text: str) -> str:
+    """`text` with every URL path replaced by spaces of the same length (GRPH-2811)."""
+    return _ROUTE_PATH.sub(lambda m: " " * (m.end() - m.start()), text or "")
+
+
 def propose_introduced_links(
     order: list[str], bodies: dict[str, str], proposed: set[str],
-    existing: list[dict], no_acceptance=frozenset(),
+    existing: list[dict], no_acceptance=frozenset(), framing: str = "",
 ) -> list[dict]:
     """Edges to the section that INTRODUCES a named thing a later section acts on (GRPH-2681).
 
@@ -11814,12 +11971,24 @@ def propose_introduced_links(
     route) is left to `propose_section_links`. A clause-less section is never a target, and
     a pair already in `existing` is not repeated. Edges point from the later section to the
     earlier definer, so a first section every later one builds on yields no cycle.
+
+    A name an earlier section, or the Problem (`framing`: what exists today), already uses
+    is not introduced by a later definition: it describes a thing that already exists
+    (GRPH-2811). Goals are not read for this: P2's Goals say "Mermaid diagrams" before
+    "Diagram blocks" defines one. A route path in the later body
+    (`/project-links/{link_id}/contract`) is an address, not a use of the name.
     """
     rank = {s: i for i, s in enumerate(order)}
     seen = {(e["section"], e["depends_on"]) for e in existing}
     introduced: dict[str, list[str]] = {}
+    before = framing or ""
     for section in order:
         body = bodies.get(section, "")
+        # GRPH-2811. A name an earlier section already uses is not this one's to
+        # introduce. P142's Problem says "the one live project link"; the grill note
+        # under "Citations in every body" ("A project link is a row on the same box")
+        # describes that existing thing, so "the project links panel" does not wait on it.
+        earlier, before = before, f"{before}\n{body}"
         if not body:
             continue
         owned = {name.lower() for name, _kind in _defined_names(body)}
@@ -11836,6 +12005,8 @@ def propose_introduced_links(
             # phrase. A denoting modifier ("retry", "Mermaid") still introduces one.
             if words[0].lower() in _GENERIC_MODIFIERS:
                 continue
+            if earlier.strip() and _name_pattern(subject).search(earlier):
+                continue
             if subject.lower() not in {n.lower() for n in names}:
                 names.append(subject)
         if names:
@@ -11844,8 +12015,10 @@ def propose_introduced_links(
     for dep in order:
         if dep not in proposed:
             continue
-        text = bodies.get(dep, "")
-        if not text:
+        # GRPH-2811. A route path is an address, not a use of a noun: P142's
+        # `/project-links/{link_id}/contract` is not "project link".
+        text = _blank_route_paths(bodies.get(dep, ""))
+        if not text.strip():
             continue
         for target in order:
             if target == dep or rank[target] >= rank[dep] or target in no_acceptance:
@@ -11904,8 +12077,12 @@ def propose_shared_file_links(
             stack.extend(adj.get(node, ()))
         return False
 
+    # GRPH-2811. A bare directory (`web/src/features/`) is where a file will go, not a
+    # file two sections both edit. P142's "Stored layout", "Storage port" and "Contracts
+    # for people" were chained on `web/src/features/` alone.
     files = {
-        section: {path.split("::", 1)[0] for path in paths if path}
+        section: {path.split("::", 1)[0] for path in paths
+                  if path and not path.split("::", 1)[0].endswith("/")}
         for section, paths in touchpoints.items()
     }
     sections = [s for s in order if s in files]
@@ -12991,7 +13168,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # ("A Mermaid diagram is a fenced block") is what those sections depend on, even when
     # none names its heading or a record it defines.
     edges = [*edges, *propose_introduced_links(
-        universe, bodies, set(wanted), edges, clauseless)]
+        universe, bodies, set(wanted), edges, clauseless,
+        framing="\n".join(text for s, text in bodies.items()
+                           if s not in universe and _section_key(s) in _CURRENT_STATE_KEYS))]
     # GRPH-2740. A later section that uses a state value or the install command an
     # earlier section defines depends on that section. The heading and a record
     # definition both miss `installed` true or false.

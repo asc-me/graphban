@@ -3605,6 +3605,15 @@ class Delegation(Base):
     # `stale_base` is a drain that handed the child a base from before a dependency
     # merged (GRPH-2778). It is not a failed attempt and does not escalate.
     outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: GRPH-2786. `work` (a reviewer's bounce or a block on the work) or `delivery`
+    #: (gbfleet CI red, conflict with the base, no PR / no commits). NULL on a bounce
+    #: is unread as delivery: `tier_for` escalates it, the same as a work bounce.
+    #: Released and stale-base rows leave this NULL; those outcomes already keep the tier.
+    failure_class: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The bounce reason copied at the outcome, so a later bounce cannot rewrite this
+    #: attempt's listing (the S-attempt cap names each attempt's reason). Empty when
+    #: the attempt did not bounce.
+    bounce_reason: Mapped[str] = mapped_column(String, default="")
     # withdrawn (the owner re-delegated) | superseded (someone else claimed the item).
     closed_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
     closed_by: Mapped[str | None] = mapped_column(String, nullable=True)

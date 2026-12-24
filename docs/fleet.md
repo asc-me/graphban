@@ -472,6 +472,12 @@ second host that is the unit you just installed.
 - **Catalog**: the harness × model × tier table is the committed matrix and is read-only here.
 - **Mix**: your share of recent spawns. Off means the scorer always picks the winner.
   Unregistered harnesses cannot take a share. Performance and rankings are on [harness.md](harness.md).
+- **S retries** (GRPH-2786): a work failure at `frontier` or `s` suggests `s` next. A
+  lost lease, a gbfleet delivery bounce (CI red, conflict with the base, no PR / no
+  commits), and a stale-base block keep the tier that was asked. Two finished `s`
+  attempts that were not signed off cap further delegation: the server refuses, parks
+  the item on a `wait:decision`, and `until` exits `idle-with-waits` rather than
+  retrying the spawn. Answering the wait allows two more S attempts.
 
 ## gbfleet bench
 

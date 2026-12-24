@@ -657,8 +657,9 @@ def test_redelegation_after_a_bounce_carries_the_history(client, key, db):
     assert [a["requested_tier"] for a in brief["attempts"]] == ["cheap", "frontier"]
     assert [a["outcome"] for a in brief["attempts"]] == ["bounced", "released"]
     assert brief["previous"]["declared_model"] == "opus-5"
-    # GRPH-2339: the last attempt was a FRONTIER one that lost its lease, so it escalates.
-    assert brief["tier"] == {"value": "s", "basis": "escalation"}
+    # GRPH-2786: the last attempt was a FRONTIER one that lost its lease, so the
+    # next suggestion stays frontier, basis `previous`.
+    assert brief["tier"] == {"value": "frontier", "basis": "previous"}
 
 
 def test_the_suggestion_is_not_a_default(client, key, db):
@@ -840,12 +841,31 @@ def test_an_s_delegation_after_a_failed_frontier_attempt_reads_escalation(client
     child = _child(client, key, planner, label="child-f", instance="f", model="opus",
                    tier="frontier")
     assert items_svc.claim_item(db, item, child) is not None
-    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "review", "agent_id": child}))
+    reviewer = _agent(client, key, "reviewer-f", capabilities={"instance": "rev-f"})
+    _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer,
+                                      "reason": "frontier work missed the case"}))
+    _clear_pin(db, item)
     d = _ok(_delegate(client, key, item, planner, tier="s"))
     assert db.get(Delegation, d["delegation_id"]).tier_basis == "escalation"
     # A withdraw-and-redelegate taught nothing: the failure behind it still escalates.
     d2 = _ok(_delegate(client, key, item, planner, tier="s"))
     assert db.get(Delegation, d2["delegation_id"]).tier_basis == "escalation"
+
+
+def test_an_s_delegation_after_a_released_frontier_attempt_reads_planner(client, key, db):
+    """GRPH-2786. A lost lease is not a work failure, so asking for S is a planner choice."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "frontier released")
+    _ok(_delegate(client, key, item, planner, tier="frontier"))
+    child = _child(client, key, planner, label="child-fr", instance="fr", model="opus",
+                   tier="frontier")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    assert _details(client, key, item)["brief"]["tier"] == {
+        "value": "frontier", "basis": "previous"}
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d["delegation_id"]).tier_basis == "planner"
 
 
 def test_a_failed_cheap_attempt_does_not_make_s_an_escalation(client, key, db):
@@ -886,7 +906,7 @@ def test_the_tier_map_serves_an_s_cell(db, proj, monkeypatch):
 
 # ---- GRPH-2339: routing to S ----------------------------------------------------------------
 
-@pytest.mark.parametrize("outcome", ["bounced", "blocked", "released"])
+@pytest.mark.parametrize("outcome", ["bounced", "blocked"])
 def test_a_failed_frontier_attempt_escalates_to_s_and_a_cheap_one_to_frontier(outcome):
     """Escalation. Sabotage: drop the `ESCALATES_TO_S` branch from `tier_for` — the frontier
     case reads `frontier` and this fails."""
@@ -894,6 +914,48 @@ def test_a_failed_frontier_attempt_escalates_to_s_and_a_cheap_one_to_frontier(ou
     assert dsvc.tier_for(frontier) == {"value": "s", "basis": "escalation"}
     cheap = Delegation(requested_tier="cheap", outcome=outcome)
     assert dsvc.tier_for(cheap) == {"value": "frontier", "basis": outcome}
+
+
+@pytest.mark.parametrize("tier", ["cheap", "frontier", "s"])
+def test_a_released_attempt_suggests_the_same_tier(tier):
+    """GRPH-2786. A lost lease is not a work failure.
+
+    Sabotage: restore `released` to the escalating outcomes in `tier_for`. This
+    fails: cheap reads frontier, frontier and s read s / escalation.
+    """
+    assert dsvc.tier_for(Delegation(requested_tier=tier, outcome="released")) == {
+        "value": tier, "basis": "previous"}
+
+
+@pytest.mark.parametrize("reason_class", [
+    "ci_red", "conflict", "no_pr", "no_commits",
+])
+def test_a_delivery_bounce_suggests_the_same_tier(reason_class):
+    """GRPH-2786. Keyed on `failure_class`, not on the bounce prose.
+
+    Each class stores `delivery`. The reason text is deliberately unrelated so a
+    prose match cannot pass this test.
+    """
+    row = Delegation(requested_tier="frontier", outcome="bounced",
+                     failure_class="delivery",
+                     bounce_reason=f"stored-class-{reason_class}")
+    assert dsvc.tier_for(row) == {"value": "frontier", "basis": "previous"}
+    cheap = Delegation(requested_tier="cheap", outcome="bounced",
+                       failure_class="delivery")
+    assert dsvc.tier_for(cheap) == {"value": "cheap", "basis": "previous"}
+
+
+def test_a_reviewer_bounce_and_a_work_block_still_escalate():
+    """GRPH-2786. Work failures still escalate; a missing class is not delivery."""
+    assert dsvc.tier_for(Delegation(requested_tier="frontier", outcome="bounced",
+                                    failure_class="work")) == {
+        "value": "s", "basis": "escalation"}
+    assert dsvc.tier_for(Delegation(requested_tier="cheap", outcome="bounced")) == {
+        "value": "frontier", "basis": "bounced"}
+    assert dsvc.tier_for(Delegation(requested_tier="frontier", outcome="blocked")) == {
+        "value": "s", "basis": "escalation"}
+    assert dsvc.tier_for(Delegation(requested_tier="cheap", outcome="blocked")) == {
+        "value": "frontier", "basis": "blocked"}
 
 
 def test_a_stale_base_block_does_not_escalate_the_next_tier(client, key, db):
@@ -950,11 +1012,13 @@ def test_a_push_hold_does_not_end_the_attempt_as_a_failure(client, key, db):
         "value": "frontier", "basis": "previous"}
 
 
-def test_a_failed_s_attempt_is_retried_on_s_with_no_cap():
-    """Owner decision: a failed S attempt suggests `s` again, basis `escalation`."""
-    for outcome in ("bounced", "blocked", "released"):
+def test_a_failed_s_attempt_is_retried_on_s():
+    """A work failure on S suggests `s` again, basis `escalation`. Cap is on `delegate`."""
+    for outcome in ("bounced", "blocked"):
         assert dsvc.tier_for(Delegation(requested_tier="s", outcome=outcome)) == {
             "value": "s", "basis": "escalation"}
+    assert dsvc.tier_for(Delegation(requested_tier="s", outcome="released")) == {
+        "value": "s", "basis": "previous"}
     # A withdrawn/superseded S row taught nothing: S again, basis `previous`.
     assert dsvc.tier_for(Delegation(requested_tier="s", outcome=None)) == {
         "value": "s", "basis": "previous"}
@@ -974,14 +1038,175 @@ def test_a_frontier_bounce_briefs_s_and_its_delegation_records_escalation(client
 
 def test_a_failed_s_attempt_records_escalation_on_the_next_s_delegation(client, key, db):
     planner = _agent(client, key, "planner")
-    item = _item(client, key, "s released")
-    _ok(_delegate(client, key, item, planner, tier="s"))
+    item = _item(client, key, "s bounced")
+    d0 = _ok(_delegate(client, key, item, planner, tier="s"))
     child = _child(client, key, planner, label="child-s2", instance="s2", model="fable", tier="s")
     assert items_svc.claim_item(db, item, child) is not None
-    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "review", "agent_id": child}))
+    reviewer = _agent(client, key, "reviewer-s2", capabilities={"instance": "rev-s2"})
+    stored = _stored(db, item)
+    stored.bounce_pinned_until = None; stored.bounce_pinned_to = None
+    db.commit()
+    _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer, "reason": "work is wrong"}))
+    stored = _stored(db, item)
+    stored.bounce_pinned_until = None; stored.bounce_pinned_to = None
+    db.commit()
     assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "escalation"}
     d = _ok(_delegate(client, key, item, planner, tier="s"))
     assert db.get(Delegation, d["delegation_id"]).tier_basis == "escalation"
+    assert d0["delegation_id"]
+
+
+def _clear_pin(db, item):
+    stored = _stored(db, item)
+    stored.bounce_pinned_until = None
+    stored.bounce_pinned_to = None
+    db.commit()
+
+
+def _finish_s(client, key, db, planner, item, *, n, bounce_reason, failure_class=None):
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    child = _child(client, key, planner, label=f"child-s-{n}", instance=f"s-{n}",
+                   model="fable", tier="s")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "review", "agent_id": child}))
+    reviewer = _agent(client, key, f"reviewer-s-{n}", capabilities={"instance": f"rev-s-{n}"})
+    args = {"id": item, "agent_id": reviewer, "reason": bounce_reason}
+    if failure_class:
+        args["failure_class"] = failure_class
+    _ok(_mcp(client, key, "bounce", args))
+    _clear_pin(db, item)
+    return d["delegation_id"]
+
+
+def test_a_delivery_bounce_is_stored_and_does_not_escalate(client, key, db):
+    """The CALL: bounce with failure_class=delivery writes the field `tier_for` reads."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "ci red")
+    _ok(_delegate(client, key, item, planner, tier="frontier"))
+    child = _child(client, key, planner, label="child-ci", instance="ci",
+                   model="opus", tier="frontier")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "review", "agent_id": child}))
+    reviewer = _agent(client, key, "reviewer-ci", capabilities={"instance": "rev-ci"})
+    _ok(_mcp(client, key, "bounce", {
+        "id": item, "agent_id": reviewer, "reason": "gbfleet CI red: suite",
+        "failure_class": "delivery"}))
+    row = [r for r in _rows(db) if r.item_id == _stored(db, item).id][-1]
+    assert row.outcome == "bounced" and row.failure_class == "delivery"
+    assert row.bounce_reason.startswith("gbfleet CI red:")
+    _clear_pin(db, item)
+    assert _details(client, key, item)["brief"]["tier"] == {
+        "value": "frontier", "basis": "previous"}
+
+
+def test_two_unsigned_s_attempts_refuse_a_third_delegation_and_file_a_wait(client, key, db):
+    """GRPH-2786. Cap of 2. Sabotage: drop `_refuse_s_attempt_cap` from `delegate` —
+    the third call writes a row and this fails."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s cap")
+    _finish_s(client, key, db, planner, item, n=1, bounce_reason="first S miss")
+    _finish_s(client, key, db, planner, item, n=2, bounce_reason="second S miss")
+    err = _err(_delegate(client, key, item, planner, tier="s"))
+    assert err["code"] == "conflict"
+    assert "S attempt cap of 2" in err["message"]
+    assert "s_attempt_cap=2" in err["message"]
+    assert "first S miss" in err["message"] and "second S miss" in err["message"]
+    stored = _stored(db, item)
+    assert stored.status == "blocked" and stored.blocker
+    wait = items_svc.get_item(db, stored.blocker)
+    assert wait is not None
+    assert "wait:decision" in (wait.tags or [])
+    assert "first S miss" in (wait.description or "")
+    assert "second S miss" in (wait.description or "")
+    assert "fable" in (wait.description or "")
+    assert wait.decision["options"] == [dsvc.S_CAP_ALLOW]
+
+
+def test_answering_the_s_cap_wait_allows_two_more_s_attempts(client, key, db):
+    """GRPH-2786. The answer lifts the cap for the attempts the wait listed, and only those.
+
+    Sabotage: drop the `allowed` filter from `_unsigned_s_attempts`. The delegation after
+    the answer is refused and a second wait is filed, so the answer changed nothing.
+    """
+    from app.services import waits as waits_svc
+
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s cap answered")
+    _finish_s(client, key, db, planner, item, n=1, bounce_reason="first S miss")
+    _finish_s(client, key, db, planner, item, n=2, bounce_reason="second S miss")
+    _err(_delegate(client, key, item, planner, tier="s"))
+    first = items_svc.get_item(db, _stored(db, item).blocker)
+    got = waits_svc.answer_wait(db, first.id, choice=dsvc.S_CAP_ALLOW)
+    assert got["released"] == [item]
+    stored = _stored(db, item)
+    assert stored.status == "next" and not stored.blocker
+    # Two more S attempts are delegated, and the brief carries the answer.
+    answered = _details(client, key, item)["brief"]["answered_decisions"]
+    assert [a["wait"] for a in answered] == [first.key]
+    _finish_s(client, key, db, planner, item, n=3, bounce_reason="third S miss")
+    _finish_s(client, key, db, planner, item, n=4, bounce_reason="fourth S miss")
+    # The cap is back, on the two attempts made since the answer.
+    err = _err(_delegate(client, key, item, planner, tier="s"))
+    assert "S attempt cap of 2" in err["message"]
+    assert "third S miss" in err["message"] and "fourth S miss" in err["message"]
+    assert "first S miss" not in err["message"]
+    second = items_svc.get_item(db, _stored(db, item).blocker)
+    assert second.id != first.id
+    assert "third S miss" in second.description and "first S miss" not in second.description
+
+
+def test_an_open_s_cap_wait_is_reused_and_not_filed_twice(client, key, db):
+    """An item moved back to `next` by hand, its cap wait unanswered, is blocked on the
+    same wait. Sabotage: always file in `_file_s_cap_wait` — a second wait appears."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s cap reopened")
+    _finish_s(client, key, db, planner, item, n=1, bounce_reason="first S miss")
+    _finish_s(client, key, db, planner, item, n=2, bounce_reason="second S miss")
+    _err(_delegate(client, key, item, planner, tier="s"))
+    stored = _stored(db, item)
+    wait_id = stored.blocker
+    stored.status, stored.blocker = "next", ""
+    db.commit()
+    err = _err(_delegate(client, key, item, planner, tier="frontier"))
+    assert "s_attempt_cap=2" in err["message"]
+    stored = _stored(db, item)
+    assert stored.status == "blocked" and stored.blocker == wait_id
+    assert len(dsvc._s_cap_waits(db, stored)) == 1
+
+
+def test_a_held_item_past_the_s_cap_is_refused_as_held_and_not_parked(client, key, db):
+    """The cap parks an item nobody holds. One a worker took by a direct claim is refused
+    as not ready and stays `in_progress`. Sabotage: run `_refuse_s_attempt_cap` before the
+    `claimable` check in `delegate` — the held item is moved to `blocked`."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s cap held")
+    _finish_s(client, key, db, planner, item, n=1, bounce_reason="first S miss")
+    _finish_s(client, key, db, planner, item, n=2, bounce_reason="second S miss")
+    worker = _agent(client, key, "direct-worker", capabilities={"instance": "direct"})
+    assert items_svc.claim_item(db, item, worker) is not None
+    err = _err(_delegate(client, key, item, planner, tier="s"))
+    assert "is not ready: status in_progress" in err["message"]
+    stored = _stored(db, item)
+    assert stored.status == "in_progress" and not stored.blocker
+    assert dsvc._s_cap_waits(db, stored) == []
+
+
+def test_a_released_s_attempt_counts_toward_the_s_cap(client, key, db):
+    """The cap is on finished S delegations that were not signed off, whatever ended them:
+    a lost lease keeps the tier (`tier_for`) and still spent an S attempt."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s released twice")
+    for n in (1, 2):
+        _ok(_delegate(client, key, item, planner, tier="s"))
+        child = _child(client, key, planner, label=f"child-rel-{n}", instance=f"rel-{n}",
+                       model="fable", tier="s")
+        assert items_svc.claim_item(db, item, child) is not None
+        _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "previous"}
+    err = _err(_delegate(client, key, item, planner, tier="s"))
+    assert "S attempt cap of 2" in err["message"]
+    assert err["message"].count("s / fable / released") == 2
 
 
 def test_a_needs_tier_s_bounce_sends_the_next_attempt_to_s(client, key, db):
