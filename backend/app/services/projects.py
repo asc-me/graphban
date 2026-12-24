@@ -844,6 +844,9 @@ _UNLINKED_PROJECT_REFS = (
     ("alerts", "project_id"),
     ("code_sync_state", "project_id"),
     ("document_chunks", "project_id"),
+    # A grant onto a project that is gone grants nothing; the installation itself stays, it is
+    # the org's (GRPH-2845). No foreign key: a pulled catalog can name a project this box lacks.
+    ("installation_grants", "project_id"),
     ("prd_link_messages", "project_id"),
     # No foreign key at all: the append-only old→new map would outlive its project.
     ("prd_renumbers", "project_id"),
@@ -1014,9 +1017,23 @@ def _clean_grants(grants: list[dict] | None, *, strict: bool) -> list[dict]:
 
 
 def _apply_installation(db: Session, inst: Installation, fields: dict, grants: list[dict]) -> None:
+    """Write the fields and bring the grants to `grants`, in place.
+
+    A grant that is still there keeps its row and takes the new reach; one that is gone is
+    deleted; a new one is added. Replacing the whole list would insert the kept grants before
+    deleting their old rows, and the unique constraint refuses that on the second pull.
+    """
     for key, value in fields.items():
         setattr(inst, key, value)
-    inst.grants = [InstallationGrant(**g) for g in grants]
+    wanted = {(g["project_id"], g["repo_url"]): g for g in grants}
+    for grant in list(inst.grants):
+        keep = wanted.pop((grant.project_id, grant.repo_url), None)
+        if keep is None:
+            inst.grants.remove(grant)
+        else:
+            grant.reach = keep["reach"]
+    for g in wanted.values():
+        inst.grants.append(InstallationGrant(**g))
     db.flush()
 
 
@@ -1064,7 +1081,7 @@ def installation_fields_from_catalog(row: dict) -> tuple[dict, list[dict]]:
 
     An omitted `shelf` or `holder` is stored NULL and reads as `unknown` — never `forge`. A
     connector this box does not know is kept as given (the console is newer than this box).
-    Omitted reach is `unknown`. Raises `ValueError` only for a row with no id or no connector,
+    Omitted reach is `unknown`. An omitted `local_copy` is None, not false. Raises `ValueError` only for a row with no id or no connector,
     which cannot name an installation at all.
     """
     ins_id = str(row.get("id") or "").strip()
@@ -1083,7 +1100,9 @@ def installation_fields_from_catalog(row: dict) -> tuple[dict, list[dict]]:
         "holder": str(holder) if holder else None,
         "holder_deployment_id": (row.get("holder_deployment_id") or None)
         if holder == "box" else None,
-        "local_copy": bool(row.get("local_copy")),
+        # None = the row did not say. The copy is this box's own fact, so a pull that is
+        # silent about it leaves what the box has (`cache_catalog_row`).
+        "local_copy": bool(row["local_copy"]) if row.get("local_copy") is not None else None,
     }
     return fields, _clean_grants(row.get("grants"), strict=False)
 
@@ -1096,6 +1115,10 @@ def cache_catalog_row(db: Session, row: dict) -> Installation:
     if inst is None:
         inst = Installation(id=fields["id"])
         db.add(inst)
+    if fields["local_copy"] is None:
+        fields["local_copy"] = bool(inst.local_copy)
+    # A copy is one kept after the org became the holder; under any other holder it is not one.
+    fields["local_copy"] = fields["local_copy"] and fields["holder"] == "org"
     _apply_installation(db, inst, {k: v for k, v in fields.items() if k != "id"}, grants)
     return inst
 

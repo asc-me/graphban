@@ -1,7 +1,9 @@
 """The installation record: one connector on one shelf, granted onto projects (GRPH-2845, P136).
 
 `installations.connector` is a plain string; the known list lives in code, so an unknown value
-from the console needs no migration. `shelf` NULL is `unknown`, never `forge` by default.
+from the console needs no migration. `connector`, `shelf` and `holder` carry no length, so a
+value this box has never heard of cannot be refused by the column either. `shelf` NULL is
+`unknown`, never `forge` by default.
 `installation_grants.reach` is `reachable`, `unreachable` or `unknown`.
 
 Revision ID: 0305
@@ -22,12 +24,12 @@ def upgrade() -> None:
     op.create_table(
         "installations",
         sa.Column("id", sa.String(), primary_key=True),
-        sa.Column("shelf", sa.String(length=32), nullable=True),
-        sa.Column("connector", sa.String(length=64), nullable=False),
+        sa.Column("shelf", sa.String(), nullable=True),
+        sa.Column("connector", sa.String(), nullable=False),
         sa.Column("account_label", sa.String(), nullable=False, server_default=""),
         sa.Column("permissions", sa.JSON(), nullable=False),
         sa.Column("key_fingerprint", sa.String(), nullable=True),
-        sa.Column("holder", sa.String(length=16), nullable=True),
+        sa.Column("holder", sa.String(), nullable=True),
         sa.Column("holder_deployment_id", sa.String(), nullable=True),
         sa.Column("local_copy", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

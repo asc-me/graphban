@@ -5617,12 +5617,12 @@ class Installation(Base):
     __tablename__ = "installations"
 
     id: Mapped[str] = mapped_column(String, primary_key=True)  # ins_... or the console's id
-    shelf: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    connector: Mapped[str] = mapped_column(String(64))
+    shelf: Mapped[str | None] = mapped_column(String, nullable=True)
+    connector: Mapped[str] = mapped_column(String)
     account_label: Mapped[str] = mapped_column(String, default="", server_default="")
     permissions: Mapped[list] = mapped_column(JSON, default=list)
     key_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
-    holder: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    holder: Mapped[str | None] = mapped_column(String, nullable=True)
     holder_deployment_id: Mapped[str | None] = mapped_column(String, nullable=True)
     local_copy: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

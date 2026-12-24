@@ -95,3 +95,53 @@ def test_a_bad_reach_on_a_pulled_grant_reads_unknown():
     _fields, grants = svc.installation_fields_from_catalog(
         {"id": "x", "connector": "github", "grants": [{"project_id": "p", "reach": "maybe"}]})
     assert grants == [{"project_id": "p", "repo_url": "", "reach": "unknown"}]
+
+
+def test_pulling_the_same_row_again_replaces_it_and_keeps_one_grant():
+    iid = _id()
+    row = {"id": iid, "connector": "github", "shelf": "forge", "holder": "org",
+           "grants": [{"project_id": "p1", "repo_url": "github.com/acme/app"},
+                      {"project_id": "p2", "repo_url": "github.com/acme/web"}]}
+    with SessionLocal() as db:
+        svc.cache_catalog_row(db, row)
+        db.commit()
+    with SessionLocal() as db:
+        svc.cache_catalog_row(db, {**row, "grants": [
+            {"project_id": "p1", "repo_url": "github.com/acme/app", "reach": "reachable"}]})
+        db.commit()
+    with SessionLocal() as db:
+        view = svc.installation_view(db.get(Installation, iid))
+    assert view["grants"] == [{"project_id": "p1", "repo_url": "github.com/acme/app",
+                               "reach": "reachable"}]
+
+
+def test_a_pull_silent_about_the_local_copy_leaves_the_box_its_own():
+    with SessionLocal() as db:
+        inst = svc.save_installation(db, connector="github", shelf="forge", holder="org",
+                                     local_copy=True)
+        db.commit()
+        iid = inst.id
+    with SessionLocal() as db:
+        svc.cache_catalog_row(db, {"id": iid, "connector": "github", "shelf": "forge",
+                                   "holder": "org"})
+        db.commit()
+        assert svc.installation_view(db.get(Installation, iid))["holders"] == ["org", "box"]
+        # the org is no longer the holder: what the box kept is not "a copy" any more
+        svc.cache_catalog_row(db, {"id": iid, "connector": "github", "shelf": "forge",
+                                   "holder": "box", "holder_deployment_id": "dep_other",
+                                   "local_copy": True})
+        db.commit()
+        view = svc.installation_view(db.get(Installation, iid))
+    assert view["local_copy"] is False and view["holders"] == ["box"]
+    assert view["holder_deployment_id"] == "dep_other"
+
+
+def test_a_connector_name_longer_than_any_known_one_is_still_stored():
+    iid = _id()
+    name = "some-connector-a-newer-console-knows-" + "x" * 80
+    with SessionLocal() as db:
+        svc.cache_catalog_row(db, {"id": iid, "connector": name, "shelf": "destination"})
+        db.commit()
+        view = svc.installation_view(db.get(Installation, iid))
+    assert view["connector"] == name and view["supported"] is False
+    assert Installation.__table__.c.connector.type.length is None
