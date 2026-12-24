@@ -100,6 +100,7 @@ def test_an_unwritable_key_file_still_runs_on_the_new_key(tmp_path, monkeypatch)
     out = client_mod.adopt_in_place("http://box", OLD, write, transport=_server([]))
     assert out.state == "unsaved" and out.key == NEW
     assert "gban setup" in out.detail
+    assert "revoked" not in out.detail  # the file's old key still works (GRPH-2812)
 
 
 def test_until_start_adopts_the_services_env_file_key(tmp_path, monkeypatch):
@@ -148,7 +149,7 @@ def test_until_start_leaves_a_hand_exported_key_alone(tmp_path, monkeypatch):
 
 def test_until_start_does_not_swap_a_key_copied_elsewhere(tmp_path, monkeypatch):
     """The drain env key is normally the same key supervisor.json and sibling drains hold.
-    Swapping only this env file would revoke the copies those callers still use."""
+    Swapping only this env file would leave those callers on a superseded key."""
     _home(tmp_path, monkeypatch)
     monkeypatch.setattr(service_mod, "CONFIG_DIR", tmp_path / "cfg")
     monkeypatch.setattr(service_mod, "env_path_for", lambda n: tmp_path / "cfg" / f"{n}.env")

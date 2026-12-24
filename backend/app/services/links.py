@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import Select, delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Refused
@@ -182,6 +182,77 @@ def _touching(project_id: str):
     return or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine))
 
 
+class Endpoints:
+    """Link endpoints read together, rendered as `items.render_ref` renders one (GRPH-2796).
+
+    `ids` is a collection of stored ids or a one-column select of them. The items and the
+    requests are read in one statement each, plus one for their projects, and held here: the
+    identity map is weak and would drop a row between two uses. Accepted PRD links are read
+    once, and only when an endpoint is outside `readable`. `readable=None` means the caller
+    decided the viewer may see everything. `items` is rows the caller already read for `ids`."""
+
+    def __init__(self, db: Session, ids, readable: list[str] | None, *,
+                 items: dict[str, Item] | None = None) -> None:
+        from sqlalchemy.orm import selectinload
+
+        from app.models import Request
+
+        self._readable = None if readable is None else set(readable)
+        self.items: dict[str, Item] = {}
+        self.requests: dict[str, Request] = {}
+        self._visible_prds: set[str] = set()
+        named = not isinstance(ids, Select)
+        if named:
+            ids = set(ids)
+            if not ids:
+                return
+        self.items = items if items is not None else {i.id: i for i in db.scalars(
+            select(Item).options(selectinload(Item.project)).where(Item.id.in_(ids)))}
+        wanted = ids - self.items.keys() if named else ids
+        if not named or wanted:
+            self.requests = {r.id: r for r in db.scalars(
+                select(Request).options(selectinload(Request.project))
+                .where(Request.id.in_(wanted)))}
+        if self._readable is None:
+            return
+        far = {i.prd_id for i in self.items.values()
+               if i.prd_id and i.project_id not in self._readable}
+        if far:
+            for link in db.scalars(select(PrdLink).where(
+                    PrdLink.status == "accepted",
+                    or_(PrdLink.prd_a_id.in_(far), PrdLink.prd_b_id.in_(far)))):
+                if link.project_b_id in self._readable:
+                    self._visible_prds.add(link.prd_a_id)
+                if link.project_a_id in self._readable:
+                    self._visible_prds.add(link.prd_b_id)
+
+    def _in_scope(self, row) -> bool:
+        return self._readable is None or row.project_id in self._readable
+
+    def ref(self, stored_id: str) -> str:
+        from app.services import items as items_svc
+
+        row = self.items.get(stored_id) or self.requests.get(stored_id)
+        if row is None:
+            return stored_id
+        if self._in_scope(row) or self.far(stored_id) is not None:
+            return row.key
+        return items_svc.HIDDEN_REF
+
+    def far(self, stored_id: str) -> Item | None:
+        """The item when it is outside `readable` and an accepted PRD link shows its id, title
+        and status (GRPH-1993, `prd_link_visible`); else None."""
+        item = self.items.get(stored_id)
+        if item is None or self._in_scope(item) or item.prd_id not in self._visible_prds:
+            return None
+        return item
+
+    def status(self, stored_id: str) -> str | None:
+        """An item's status when its project is in scope, else None."""
+        item = self.items.get(stored_id)
+        return item.status if item is not None and self._in_scope(item) else None
+
+
 def list_links_rendered(db: Session, project_id: str | None, readable: list[str]) -> list[dict]:
     """`list_links` as the Links page renders it: each endpoint under its project's current
     tag, or `items.HIDDEN_REF` outside the viewer's `readable` scope, and `b_status` — the far
@@ -189,14 +260,7 @@ def list_links_rendered(db: Session, project_id: str | None, readable: list[str]
 
     Batched (GRPH-2212). It rendered each endpoint with `items.render_ref`, a `db.get` per
     endpoint plus a lazy load of its project, and a third read for `b_status`: 5,004
-    statements for 1,000 links, 15.8 s on the box. The endpoints are now read in two
-    statements — the items and the requests the listed links name, each with its project —
-    and held in a dict, so the identity map (weak) cannot drop one between uses."""
-    from sqlalchemy.orm import selectinload
-
-    from app.models import Request
-    from app.services import items as items_svc
-
+    statements for 1,000 links, 15.8 s on the box. `Endpoints` reads them together."""
     rows = list_links(db, project_id)
     if not rows:
         return []
@@ -205,38 +269,10 @@ def list_links_rendered(db: Session, project_id: str | None, readable: list[str]
         ends = select(Link.a).where(_touching(project_id)).union(
             select(Link.b).where(_touching(project_id)))
     ends = ends.subquery()
-    items = {i.id: i for i in db.scalars(
-        select(Item).options(selectinload(Item.project)).where(Item.id.in_(select(ends.c[0]))))}
-    reqs_by_id = {r.id: r for r in db.scalars(
-        select(Request).options(selectinload(Request.project))
-        .where(Request.id.in_(select(ends.c[0]))))}
-    readable_set = set(readable)
-    rendered: dict[str, str] = {}
-
-    def ref(stored_id: str) -> str:
-        """`items.render_ref`, from the rows read above — same order (item, then request),
-        same hidden and PRD-link rules."""
-        if stored_id in rendered:
-            return rendered[stored_id]
-        row = items.get(stored_id) or reqs_by_id.get(stored_id)
-        if row is None:
-            out = stored_id
-        elif row.project_id in readable_set:
-            out = row.key
-        elif stored_id in items and prd_link_visible(db, row, readable):
-            out = row.key  # GRPH-1993: an accepted PRD link grants id/title/status
-        else:
-            out = items_svc.HIDDEN_REF
-        rendered[stored_id] = out
-        return out
-
-    def status(stored_id: str) -> str | None:
-        item = items.get(stored_id)
-        return item.status if item is not None and item.project_id in readable_set else None
-
+    seen = Endpoints(db, select(ends.c[0]), readable)
     return [
-        {"id": l.id, "a": ref(l.a), "b": ref(l.b), "type": l.type,
-         "confidence": l.confidence, "reason": l.reason, "b_status": status(l.b)}
+        {"id": l.id, "a": seen.ref(l.a), "b": seen.ref(l.b), "type": l.type,
+         "confidence": l.confidence, "reason": l.reason, "b_status": seen.status(l.b)}
         for l in rows
     ]
 

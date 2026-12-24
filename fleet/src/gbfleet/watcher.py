@@ -258,7 +258,7 @@ class ServiceStuckView:
 
     def _held_live(self) -> set[str]:
         """Item ids a live agent holds right now, build lease or review claim."""
-        got = self.client.call("fleet_status", view="full")
+        got = self.client.call("fleet_status")
         held: set[str] = set()
         for agent in got.get("agents") or []:
             if not isinstance(agent, dict) or agent.get("retired") \
@@ -1839,6 +1839,9 @@ class ReviewServerView:
 
     def _agents(self) -> list[dict]:
         if self._roster is None:
+            # Not the `roster` view (GRPH-2791): that one drops `capabilities`, which is
+            # where the builder's vendor and the drain's scope are, and retired agents, who
+            # are most builders by review time. Once per watcher cycle.
             got = self.client.call("fleet_status", view="full")
             self._roster = [a for a in (got.get("agents") or []) if isinstance(a, dict)]
             drains = got.get("drains")

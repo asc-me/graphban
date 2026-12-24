@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -85,6 +85,8 @@ const m = vi.hoisted(() => ({
   answerBlockerText: vi.fn(async () => ({})),
   decideCollision: vi.fn(async () => ({ id: 7 })),
   undoCollisionDecision: vi.fn(async () => ({})),
+  acceptPrdLink: vi.fn(async () => ({ status: "accepted" })),
+  declinePrdLink: vi.fn(async () => ({ status: "declined" })),
   requestComments: vi.fn(),
   createRequestComment: vi.fn(async () => ({ id: "rcom_new", body: "", visibility: "public", created_at: "" })),
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
@@ -887,6 +889,7 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     id: "plk_abc123", kind: "prd_link", title: "PRD link request: need the contract",
     age_seconds: 600, paths: [], by: "agent-a (Ann)", reason: "need the contract",
     from: { id: "PAA-P1" }, to: { id: "PBB-P2", title: "B two" },
+    can_decide: true,
   };
   const linkFeed: TriageFeed = {
     rows: [prdLink],
@@ -906,8 +909,75 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(screen.getByText(/Asked by agent-a \(Ann\)/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Decide in Link oversight" }))
       .toHaveAttribute("href", "/p/CORE/oversight");
-    // The decision lives in Link oversight; the inbox row carries no inline action.
+  });
+
+  const heading = () => screen.findByRole("heading", { name: "PRD link request: need the contract" });
+  const empty: TriageFeed = {
+    rows: [], counts: { all: 0, bugs: 0, requests: 0, blockers: 0, collisions: 0 }, failed_sources: [],
+  };
+
+  it("a person who can decide accepts here, and the row leaves Triage (GRPH-2810)", async () => {
+    m.projectTriage.mockResolvedValueOnce(linkFeed).mockResolvedValue(empty);
+    const user = userEvent.setup();
+    renderTriage();
+    await user.click(await screen.findByRole("button", { name: /Accept/ }));
+    // Accepting can't be undone, so nothing is sent before the confirm.
+    expect(m.acceptPrdLink).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Confirm Accept" });
+    await user.click(within(dialog).getByRole("button", { name: /Accept/ }));
+    expect(m.acceptPrdLink).toHaveBeenCalledWith("plk_abc123");
+    expect(await screen.findByText("Triage clear")).toBeInTheDocument();
+    expect(screen.queryByRole("option")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("link-cannot-decide")).not.toBeInTheDocument();
+  });
+
+  it("decline asks for a reason, sends none without one, and passes it on (GRPH-2810)", async () => {
+    m.projectTriage.mockResolvedValueOnce(linkFeed).mockResolvedValue(empty);
+    const user = userEvent.setup();
+    renderTriage();
+    await user.click(await screen.findByRole("button", { name: /Decline/ }));
+    const dialog = screen.getByRole("dialog", { name: "Confirm Decline" });
+    await user.click(within(dialog).getByRole("button", { name: /Decline/ }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(/Type a reason first/);
+    expect(m.declinePrdLink).not.toHaveBeenCalled();
+    await user.type(within(dialog).getByLabelText("Reason"), " wrong project ");
+    await user.click(within(dialog).getByRole("button", { name: /Decline/ }));
+    expect(m.declinePrdLink).toHaveBeenCalledWith("plk_abc123", "wrong project");
+    expect(await screen.findByText("Triage clear")).toBeInTheDocument();
+  });
+
+  it("Escape in the reason box closes it and sends nothing (GRPH-2810)", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    const user = userEvent.setup();
+    renderTriage();
+    await heading();
+    await user.keyboard("d");
+    await user.type(screen.getByLabelText("Reason"), "a{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(m.declinePrdLink).not.toHaveBeenCalled();
+    await heading();
+  });
+
+  it("a refused accept keeps the row and says why (GRPH-2810)", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    m.acceptPrdLink.mockRejectedValueOnce(new Error("already_decided"));
+    const user = userEvent.setup();
+    renderTriage();
+    await heading();
+    await user.keyboard("a{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Accept failed — already_decided");
+    await heading();
+    await waitFor(() => expect(m.projectTriage).toHaveBeenCalledTimes(2));
+  });
+
+  it("a person who cannot decide gets no buttons and is told who can (GRPH-2810)", async () => {
+    m.projectTriage.mockResolvedValue({ ...linkFeed, rows: [{ ...prdLink, can_decide: false }] });
+    renderTriage();
+    await heading();
     expect(screen.getByRole("toolbar", { name: "Actions" }).children).toHaveLength(0);
+    expect(screen.getByTestId("link-cannot-decide"))
+      .toHaveTextContent("Only a person with write access to this project can accept or decline this request.");
+    expect(screen.getByRole("link", { name: "Decide in Link oversight" })).toBeInTheDocument();
   });
 
   it("sits under the Requests tab", async () => {

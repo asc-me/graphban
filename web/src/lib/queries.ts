@@ -199,13 +199,16 @@ export function useSessions() {
   return useQuery({ queryKey: ["sessions"], queryFn: () => api.sessions() });
 }
 
-/** Sign out one session row. Invalidates the list so the row reads revoked at once. */
+/** Sign out one session row. Invalidates the list so the row reads revoked at once —
+ *  and the key registry, because signing out revokes every key the session owns
+ *  (GRPH-2724): a Keys tab left on the pre-sign-out list would count dead keys as live. */
 export function useRevokeSession() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api.revokeSession(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["sessions"] });
+      qc.invalidateQueries({ queryKey: keys.apiKeys });
     },
   });
 }

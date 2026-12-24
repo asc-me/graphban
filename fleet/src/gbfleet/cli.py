@@ -314,7 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
             "reloads the unit already written for X — the command `status` prints when "
             "that unit is installed but not loaded — and refuses when no such unit exists.\n\n"
             "`restart <name>` reloads that unit with bootout and bootstrap and returns "
-            "in a few seconds. `launchctl kickstart -k` on a job in \"spawn scheduled\" "
+            "in a few seconds, or once a busy drain has stopped its children (it waits up to "
+            f"{service_mod.UNLOAD_WINDOW:.0f}s, then exits 1 and says the unit is not loaded). "
+            "`launchctl kickstart -k` on a job in \"spawn scheduled\" "
             "hangs until ThrottleInterval (the poll) elapses, with no `until` process; "
             "do not use it.\n\n"
             "The API key is read from $" + API_KEY_ENV + " at install time and written to an "
@@ -645,7 +647,9 @@ def build_parser() -> argparse.ArgumentParser:
             "work, a process has the clone open, or the repository lock is held. Unknown is a\n"
             "refusal too. `.gbfleet/servers` and uv.lock drift do not block.\n\n"
             "There is no --force: push or discard, then run it again.\n\n"
-            "Then, in order: uninstall the service (unit + key file), retire the wave's seats,\n"
+            "Then, in order: retire the wave's seats, revoke the key minted for this drain (a\n"
+            "borrowed key, or one gbfleet has no record of minting, is never revoked),\n"
+            "uninstall the service (unit + key file; the file is kept if the revoke fails),\n"
             "reap every registered worktree, delete <clone>-gbfleet/ and the clone."
         ),
     )
@@ -1497,8 +1501,9 @@ def _harness_config_paths(repo: Path | None) -> list[Path]:
 
 def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
     """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
-    `*.env` files, and harness configs. Swapping only this service's env file would revoke
-    the key those still hold (GRPH-2722)."""
+    `*.env` files, and harness configs. Swapping only this service's env file would leave
+    those on a superseded key (GRPH-2722). Copies on OTHER machines are not visible from
+    here: the server keeps the old key valid while anything still calls with it (GRPH-2812)."""
     from .client import gban_home
 
     found: list[str] = []
@@ -1555,7 +1560,8 @@ def _adopt_service_key(args, api_key: str) -> str:
     The successor is written into that file only after its first successful call, and this
     run continues on it; a failed swap keeps the old key and is retried on the next start.
     A key that is also written into `supervisor.json`, another drain env, or a harness
-    config is not swapped: confirming would revoke the copies those callers still use.
+    config is not swapped: the copies would be left on a superseded key. One held by another
+    machine is safe to swap: the server revokes it only once it goes unused (GRPH-2812).
     Never fails the run."""
     name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
     server = (getattr(args, "server", "") or "").strip()
@@ -2325,6 +2331,11 @@ def _service(args) -> int:
         # Not idle, and not a crash either: say which, and do not fail the install.
         print(f"{done.state.line()}. Next run in {plan.every}s")
         return 0
+    if done.state is not None and done.state.not_loaded:
+        # GRPH-2790. No job at all, so there is no last exit and no log to send anyone to.
+        print(service_mod.not_loaded_line(plan.name, plan.kind, plan.unit_path, done.detail),
+              file=sys.stderr)
+        return 1
     code = "unknown" if done.state is None or done.state.last_exit is None \
         else done.state.last_exit
     # GRPH-1312: the err log's last line is the drain's own reason; the loader's output
@@ -3117,7 +3128,7 @@ def _scripting(args: argparse.Namespace) -> int:
         if name == "prd-coverage":
             result = client.prd_coverage(args.prd_id)
         elif name == "fleet-status":
-            result = client.fleet_status()
+            result = client.fleet_status(view="lean")
         else:
             result = client.decompose_preview(args.prd_id)
     except ToolFailed as exc:

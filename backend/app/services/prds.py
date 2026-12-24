@@ -1605,6 +1605,12 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
     # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
     because, followups = folded_completion(dimensions["open_decisions"]["note"])
+    # Named, not left for someone to find in the database (GRPH-2802). When
+    # `open_decisions` is all that is left, the exits that close it need every answer in
+    # the body word for word; an answer folded as a paraphrase holds them shut while
+    # `body_absorbed` (an edit-ordering check) reads true. Say which, and what is missing.
+    unfolded = (unfolded_answers(db, prd)
+                if prd is not None and answered and outstanding == ["open_decisions"] else [])
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
@@ -1617,6 +1623,11 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         "complete": complete,
         "completed_because": because if complete else "",
         "optional_followups": followups if complete else [],
+        # Answers not in the body word for word while `open_decisions` is the only
+        # outstanding dimension: each `{answer, seq, missing_sentences}`. Non-empty means
+        # the folded-answers exit cannot fire until those sentences are in the body.
+        "answers_not_in_body": len(unfolded),
+        "unfolded_answers": unfolded,
         # FALSE means the outcomes above are stale — the grader could not be asked this
         # round, so nothing was re-judged. A caller that cannot tell this from a thin
         # answer will keep answering into a void (GRPH-485).
@@ -4365,11 +4376,44 @@ def answer_in_body(answer: str | None, body_words: str) -> bool:
     body could be checked for, so it is skipped; an answer made only of those is matched
     whole. An empty answer is never absorbed.
     """
+    if not _words(answer):
+        return False
+    return not missing_sentences(answer, body_words)
+
+
+def missing_sentences(answer: str | None, body_words: str) -> list[str]:
+    """The sentences of `answer` that are not in the body word for word, as the author
+    wrote them: what `answer_in_body` fails on (GRPH-2802). Empty when it holds. An
+    empty answer is reported whole, since it can never be absorbed."""
     whole = _words(answer)
     if not whole:
-        return False
-    parts = [w for w in (_words(p) for p in _SENTENCE_END.split(answer or "")) if " " in w]
-    return all(f" {p} " in body_words for p in (parts or [whole]))
+        return [(answer or "").strip()]
+    parts = [(raw.strip(), w) for raw, w in
+             ((raw, _words(raw)) for raw in _SENTENCE_END.split(answer or "")) if " " in w]
+    if not parts:
+        parts = [((answer or "").strip(), whole)]
+    return [raw for raw, w in parts if f" {w} " not in body_words]
+
+
+def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
+    """This interrogation's answers that fail `answer_in_body`, numbered as the grader
+    numbers them, each with the sentences the body is missing (GRPH-2802).
+
+    These are what hold the folded-answers exit (GRPH-2245) and the rebaseline exit
+    (GRPH-2131) shut. `grill_absorption` only orders edits against answers, so a body
+    edited after a paraphrased answer reads as absorbed while this list is not empty."""
+    turns = [
+        t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id, project_id=prd.project_id),
+                               project_id=prd.project_id)
+        if t.role == "user" and (t.text or "").strip()
+    ]
+    body_words = f" {_words(prd.body)} "
+    out = []
+    for n, t in enumerate(turns, 1):
+        missing = missing_sentences(t.text, body_words)
+        if missing:
+            out.append({"answer": n, "seq": t.seq, "missing_sentences": missing})
+    return out
 
 
 def grill_absorption(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:

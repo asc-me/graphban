@@ -4,10 +4,10 @@ import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { errorDetail } from "@/lib/errors";
-import { useFleetTierMap, useMachines, useRemoveMachine, useRevokeSession, useSessions, useTestMachineHarness } from "@/lib/queries";
+import { useApiKeys, useFleetTierMap, useMachines, useRemoveMachine, useRevokeSession, useSessions, useTestMachineHarness } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import { projectPath } from "@/lib/routes";
-import type { FleetTierCell, Machine, MachineHarness, Session } from "@/lib/types";
+import type { ApiKey, FleetTierCell, Machine, MachineHarness, Session } from "@/lib/types";
 
 /**
  * A report older than this is history, not current status (GRPH-1442, GRPH-2150): the machine
@@ -85,12 +85,68 @@ function SessionState({ session }: { session: Session }) {
   return <span data-state="active" className="font-mono text-small text-accent">✓ ACTIVE</span>;
 }
 
+/** How many keys signing out a session revokes: every UNREVOKED key it owns, expired
+ *  ones included — the server's `revoke_keys_of_session` marks those too, so the live
+ *  count alone would understate the act. Mirrors that filter (owner session-or-unrecorded,
+ *  matched on session_id or owner_id) over the caller's full key list. */
+export function keysSignOutRevokes(keys: readonly ApiKey[], sessionId: string): number {
+  return keys.filter((k) =>
+    !k.revoked
+    && (k.owner_kind === "session" || k.owner_kind == null)
+    && (k.session_id === sessionId || k.owner_id === sessionId)).length;
+}
+
+/** Sign out with the count stated BEFORE it runs (GRPH-2724). `revokeCount` is null when
+ *  the key list could not be loaded — an unknown count says so, never reads as zero.
+ *  While the list is still loading the confirm waits, rather than calling the count unknown. */
+export function SignOutSessionDialog({ session, revokeCount, countPending = false, onClose }: {
+  session: Session; revokeCount: number | null; countPending?: boolean; onClose: () => void;
+}) {
+  const revoke = useRevokeSession();
+  const name = sessionName(session);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div role="dialog" aria-modal="true" aria-label={`Sign out ${name}?`}
+           className="w-full max-w-md rounded-[14px] border border-line-2 bg-surface p-4">
+        <div className="mb-2 text-lead font-semibold">Sign out “{name}”?</div>
+        <p className="text-[13px] text-fg-2" data-testid="sign-out-count">
+          {countPending
+            ? "Counting the keys this session owns…"
+            : revokeCount === null
+              ? "The key list could not be loaded, so how many keys this revokes is unknown. Every unrevoked key this session owns stops working."
+              : revokeCount === 0
+                ? "This session owns no unrevoked keys — 0 keys will be revoked. The sign-in itself ends."
+                : `This revokes ${revokeCount} ${revokeCount === 1 ? "key" : "keys"} it owns — every agent on them stops on its next call.`}
+        </p>
+        <p className="mt-1 text-[12px] text-muted">
+          The sign-in cannot renew afterwards; that machine signs in again with <code className="font-mono">gban login</code>.
+        </p>
+        {revoke.isError ? (
+          <p role="alert" className="mt-2 text-[12px] text-danger">
+            Could not sign out: {errorDetail(revoke.error, "request failed")}
+          </p>
+        ) : null}
+        <div className="mt-3 flex justify-end gap-2">
+          <Button variant="ghost" size="sm" onClick={onClose}>Cancel</Button>
+          <Button
+            variant="danger" size="sm" disabled={revoke.isPending || countPending}
+            onClick={() => revoke.mutate(session.id, { onSuccess: onClose })}
+          >
+            Sign out
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** The caller's sign-ins (GRPH-P137 Sessions): one row per `gban login` / browser sign-in,
  *  with the machine, kind, last activity (key use included), live keys under it, and a
- *  Sign out that revokes exactly that session. */
+ *  Sign out that revokes exactly that session — after stating how many keys that takes. */
 export function SessionsSection() {
   const q = useSessions();
-  const revoke = useRevokeSession();
+  const keysQ = useApiKeys();
+  const [signOut, setSignOut] = useState<Session | null>(null);
   const rows = q.data ?? [];
   return (
     <div className="space-y-3" data-testid="sessions-section">
@@ -137,9 +193,9 @@ export function SessionsSection() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    disabled={s.state !== "active" || revoke.isPending}
+                    disabled={s.state !== "active"}
                     aria-label={`Sign out ${sessionName(s)}`}
-                    onClick={() => revoke.mutate(s.id)}
+                    onClick={() => setSignOut(s)}
                   >
                     Sign out
                   </Button>
@@ -149,8 +205,13 @@ export function SessionsSection() {
           </tbody>
         </table>
       )}
-      {revoke.isError ? (
-        <p role="alert" className="text-[13px] text-danger">Could not sign out: {errorDetail(revoke.error, "request failed")}</p>
+      {signOut ? (
+        <SignOutSessionDialog
+          session={signOut}
+          revokeCount={keysQ.data ? keysSignOutRevokes(keysQ.data, signOut.id) : null}
+          countPending={keysQ.isPending}
+          onClose={() => setSignOut(null)}
+        />
       ) : null}
     </div>
   );

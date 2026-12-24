@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import timezone
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models import Item, Link, Request, utcnow
 from app.services import items as items_svc
@@ -76,6 +76,27 @@ def context(db: Session, project_id: str | None) -> Context:
     for req in db.scalars(req_q).all():
         if req.linked_to in by_id:
             ctx.votes[req.linked_to] = ctx.votes.get(req.linked_to, 0) + (req.votes or 0)
+    return ctx
+
+
+def context_for_item(db: Session, item: Item) -> Context:
+    """`context` narrowed to what answers `blocked_by`, `cross_project_waits` and `ready` for
+    ONE item (GRPH-2796). `context` loads every item of the project, bodies and evidence
+    included, which was most of what a brief cost on a project with thousands of them.
+
+    `items` holds only this item, and `dependents` and `votes` are not read: do not `score` or
+    count `unblocks` from it, an empty map there means nobody looked."""
+    ctx = Context(items=[item], by_id={item.id: item}, now=utcnow())
+    deps = list(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id).order_by(Link.id)))
+    if not deps:
+        return ctx
+    ctx.deps[item.id] = deps
+    ctx.external = {it.id: it for it in db.scalars(
+        select(Item).options(selectinload(Item.project)).where(Item.id.in_(set(deps))))
+        if it.id != item.id}
+    from app.services import project_links as project_links_svc
+    ctx.linked = set(project_links_svc.reaches(db, item.project_id))
     return ctx
 
 
