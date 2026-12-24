@@ -7,9 +7,10 @@ this clone's `origin/main` is stale until the drain fetches it.
 Sabotage, each against this file:
 
 (a) `_start` drops `base = _fetched_base(repo, base)`: the retry is merged with the stale
-    `origin/main`, and both trunk tests fail.
-(b) `resume_bounced` drops the conflict return before `git merge`: the clash is then found by
-    the merge itself; also drop the `clashed` return and the conflict test fails.
+    `origin/main`, and every test that moves the trunk through the drain fails.
+(b) `resume_bounced` drops both the conflict return before `git merge` and the `clashed`
+    return after it: both conflict tests fail. (Dropping only the first changes nothing:
+    the merge then finds the same files.)
 (c) `resume_bounced` drops only the `clashed` return: the merge-tree test fails.
 (d) `bounce_branch_of` drops its `starts_over` test: the retry resumes `gb/w-3`.
 (e) `_start` drops `mark_restarted`: the second retry throws the restarted work away.
