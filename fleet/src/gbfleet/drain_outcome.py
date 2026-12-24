@@ -143,11 +143,20 @@ def _ci_wait(item: OpenItem, review_waits: list[str]) -> str:
     return ""
 
 
+#: GRPH-2912. The item tag that declares a touchpoint is a file the item creates:
+#: `creates:fleet/src/gbfleet/newpkg/mod.py`. A drain delegates an item whose only
+#: touchpoints are such files. A tag, not a touchpoint prefix: the touchpoint gate compares
+#: touchpoints with the changed files, and a prefixed path would match none of them.
+CREATES_TAG = "creates:"
+
+
 def touchpoints_name_no_file(paths: list[str]) -> str:
     """The sentence when a touchpoint's top-level directory is in this repo and the path
     itself is not (GRPH-2701). The paths are in the sentence: a notice that only said a
-    path was missing would send a planner looking for which one."""
-    return f"touchpoints name no file in this repo ({', '.join(str(p) for p in paths)})"
+    path was missing would send a planner looking for which one. The fix is in it too
+    (GRPH-2912): a wrong path is corrected, a file the item creates is declared."""
+    return (f"touchpoints name no file in this repo ({', '.join(str(p) for p in paths)}); "
+            f"correct the path, or tag a file the item creates `{CREATES_TAG}<path>`")
 
 
 def _missing_touchpoint_ids(rows: list[dict] | None) -> set[str]:

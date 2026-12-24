@@ -1817,6 +1817,19 @@ def _normalise_touchpoint(tp: str) -> str:
     return path.lstrip("/").rstrip("/")
 
 
+def _created_paths(details: dict) -> set[str]:
+    """The touchpoints this item declares it creates: each `creates:<path>` tag (GRPH-2912)."""
+    tag = outcome_mod.CREATES_TAG
+    out: set[str] = set()
+    for raw in details.get("tags") or []:
+        text = str(raw).strip()
+        if text.startswith(tag):
+            path = _normalise_touchpoint(text[len(tag):])
+            if path:
+                out.add(path)
+    return out
+
+
 def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
     """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
     path = _normalise_touchpoint(tp)
@@ -1879,6 +1892,13 @@ def _classify_touchpoints(details: dict,
         return "here", []
     files, dirs = tree
     if any(_touchpoint_present(tp, files, dirs) for tp in tps):
+        return "here", []
+    # GRPH-2912. A touchpoint the item declares it creates (`creates:<path>`) names a file
+    # that does not exist yet, by design: a new module with its test, under a new directory.
+    # It belongs here when its top-level directory does. Only the paths the tag names are
+    # excused, so a mistyped path to a file that should exist is still `no_file`.
+    created = _created_paths(details)
+    if any(_normalise_touchpoint(tp) in created and _top_level_here(tp, dirs) for tp in tps):
         return "here", []
     if all(not _top_level_here(tp, dirs) for tp in tps):
         return "outside", tps
@@ -2017,7 +2037,7 @@ def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.B
     if missing:
         planner.call("update_item", id=item_id, touchpoints=missing)
         details["touchpoints"] = [*declared, *missing]
-    return block
+    return block_mod.with_bounce(block, details)
 
 
 def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
