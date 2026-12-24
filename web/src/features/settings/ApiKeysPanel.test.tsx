@@ -22,7 +22,7 @@ import { docFor } from "@/features/docs/content";
 import { ApiKeysPanel } from "@/features/settings/ApiKeysPanel";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { settingsPath } from "@/lib/routes";
-import type { ApiKey, Project } from "@/lib/types";
+import type { ApiKey, Project, Session } from "@/lib/types";
 
 const key = (over: Partial<ApiKey> = {}): ApiKey => ({
   id: "key_a", name: "a key", prefix: "gb_abc", scopes: ["read", "write"],
@@ -38,8 +38,23 @@ const proj = (id: string): Project => ({
   credential_id: null, model_override: "",
 });
 
+const sess = (over: Partial<Session> = {}): Session => ({
+  id: "ses_1", kind: "cli", machine_id: "gbm_1", machine: "laptop", label: "laptop",
+  created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-01T00:00:00Z",
+  last_activity_at: new Date().toISOString(), revoked: false, revoked_at: null,
+  live_keys: 0, state: "active", current: false, ...over,
+});
+
 let keyList: ApiKey[] = [];
 let listFails: string | null = null;
+let sessionList: Session[] = [];
+let sessionsFail: string | null = null;
+
+const listSessions = vi.fn(async () => {
+  if (sessionsFail) throw new Error(JSON.stringify({ detail: sessionsFail }));
+  return [...sessionList];
+});
+const revokeSession = vi.fn(async (_id: string) => undefined);
 
 const revokeApiKey = vi.fn(async (_id: string) => undefined);
 const rotateApiKey = vi.fn(async (_id: string, _days: number | null) => ({
@@ -66,6 +81,8 @@ vi.mock("@/lib/api", () => ({
     createApiKey: (...a: Parameters<typeof createApiKey>) => createApiKey(...a),
     rotateApiKey: (...a: Parameters<typeof rotateApiKey>) => rotateApiKey(...a),
     revokeApiKey: (...a: Parameters<typeof revokeApiKey>) => revokeApiKey(...a),
+    sessions: () => listSessions(),
+    revokeSession: (...a: Parameters<typeof revokeSession>) => revokeSession(...a),
     syncLinks: vi.fn(async () => []),
   },
 }));
@@ -107,10 +124,15 @@ async function mint(kind: "Agent key" | "Link key" | "Gate key", name = "github-
 beforeEach(() => {
   keyList = [];
   listFails = null;
+  sessionList = [];
+  sessionsFail = null;
   listKeys.mockImplementation(async () => {
     if (listFails) throw new Error(JSON.stringify({ detail: listFails }));
     return [...keyList];
   });
+  listSessions.mockClear();
+  revokeSession.mockReset();
+  revokeSession.mockResolvedValue(undefined);
   createApiKey.mockClear();
   rotateApiKey.mockClear();
   revokeApiKey.mockReset();
@@ -242,11 +264,11 @@ describe("visual pass (design audit 2026-11-04)", () => {
     }
   });
 
-  it("writes a group heading in sentence case and a row expiry as a short date", async () => {
-    keyList = [key({ id: "x", name: "soon", expires_at: "2099-11-10T12:00:00Z" })];
+  it("writes an owner heading in sentence case and a row expiry as a short date", async () => {
+    keyList = [key({ id: "x", name: "soon", owner_kind: "person", owner_id: "usr_1", expires_at: "2099-11-10T12:00:00Z" })];
     view();
     await keysTab();
-    const h = await screen.findByRole("heading", { name: "Agent keys" });
+    const h = await screen.findByRole("heading", { name: "You" });
     expect(h.className).not.toMatch(/uppercase/);
     expect(await screen.findByText(/expires Nov 10, 2099/i)).toBeInTheDocument();
   });
@@ -339,23 +361,11 @@ describe("minting", () => {
 });
 
 describe("Keys tab", () => {
-  it("shows three groups with counts, and NONE for an empty one", async () => {
-    keyList = [
-      key({ id: "a1", name: "agent-one" }),
-      key({ id: "a2", name: "agent-two" }),
-      key({ id: "g1", name: "gate-one", scopes: ["read", "write", "gate"] }),
-    ];
+  it("an empty registry says no keys yet, not a set of empty owners", async () => {
     view();
     await keysTab();
-    await screen.findByText("agent-one");
-    expect(screen.getByRole("region", { name: "Agent keys" })).toHaveTextContent(/Agent keys\s*2/);
-    expect(screen.getByRole("region", { name: "Gate keys" })).toHaveTextContent(/Gate keys\s*1/);
-    const link = screen.getByRole("region", { name: "Link keys" });
-    expect(within(link).getByText("None")).toBeInTheDocument();
-    expect(link).toHaveTextContent(/No deployment is linked/);
-    // a gate key is in its own group, not also listed as an agent key
-    expect(screen.getAllByText("gate-one")).toHaveLength(1);
-    expect(within(screen.getByRole("region", { name: "Gate keys" })).getByText("gate-one")).toBeInTheDocument();
+    expect(await screen.findByTestId("keys-empty")).toHaveTextContent("No keys yet");
+    expect(screen.queryByRole("region")).toBeNull();
   });
 
   it("shows loading, then NOT LOADED with the reason, and Retry refetches", async () => {
@@ -457,6 +467,149 @@ describe("Keys tab", () => {
     expect(within(table).getByText(/the key starting gb_sk_zz/)).toBeInTheDocument();
     expect(within(table).queryByLabelText("Copy GRAPHBAN_GATE_KEY value")).toBeNull();
     expect(within(table).getByLabelText("Copy GRAPHBAN_URL value")).toBeInTheDocument();
+  });
+});
+
+describe("owner grouping (GRPH-2724)", () => {
+  const owned = (id: string, over: Partial<ApiKey> = {}): ApiKey =>
+    key({ id, name: id, owner_kind: "session", owner_id: "ses_1", session_id: "ses_1", ...over });
+
+  it("groups live keys by owner: session, person, org — and never guesses an unrecorded owner", async () => {
+    sessionList = [sess()];
+    keyList = [
+      owned("session-key"),
+      key({ id: "p1", name: "person-key", owner_kind: "person", owner_id: "usr_1" }),
+      key({ id: "o1", name: "org-key", owner_kind: "org", owner_id: "org_1" }),
+      key({ id: "u1", name: "legacy-key" }),
+    ];
+    view();
+    await keysTab();
+    await screen.findByText("session-key");
+    expect(within(screen.getByRole("region", { name: "laptop" })).getByText("session-key")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "You" })).getByText("person-key")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Org" })).getByText("org-key")).toBeInTheDocument();
+    const unknown = screen.getByRole("region", { name: "No owner recorded" });
+    expect(within(unknown).getByText("legacy-key")).toBeInTheDocument();
+    expect(unknown).toHaveTextContent(/Nothing here says whose they are/);
+    // each key listed exactly once, under its own owner
+    expect(screen.getAllByText("session-key")).toHaveLength(1);
+  });
+
+  it("revoked and expired keys collapse under their owner and are not counted as live", async () => {
+    sessionList = [sess()];
+    keyList = [
+      owned("live-one"),
+      owned("expired-one", { expires_at: "2020-01-01T00:00:00Z" }),
+      owned("revoked-one", { revoked: true }),
+    ];
+    view();
+    await keysTab();
+    const g = await screen.findByRole("region", { name: "laptop" });
+    expect(within(g).getByLabelText("laptop live keys")).toHaveTextContent("1");
+    const dead = within(g).getByTestId("owner-dead-keys");
+    expect(dead).toHaveTextContent("Revoked / expired (2)");
+    expect(dead).not.toHaveAttribute("open");
+    expect(within(dead).getByText("expired-one")).toBeInTheDocument();
+    expect(within(dead).getByText("revoked-one")).toBeInTheDocument();
+    // the live row is NOT inside the collapsed history
+    expect(within(dead).queryByText("live-one")).toBeNull();
+  });
+
+  it("an owner whose every key is dead says None live, with the history collapsed", async () => {
+    keyList = [key({ id: "r", name: "dead-only", owner_kind: "person", owner_id: "usr_1", revoked: true })];
+    view();
+    await keysTab();
+    const g = await screen.findByRole("region", { name: "You" });
+    expect(within(g).getByLabelText("You live keys")).toHaveTextContent("0");
+    expect(within(g).getByText("None live")).toBeInTheDocument();
+    expect(within(g).getByTestId("owner-dead-keys")).toHaveTextContent("Revoked / expired (1)");
+  });
+
+  it("a session group shows its kind, person and last activity", async () => {
+    sessionList = [sess()];
+    keyList = [owned("k")];
+    view();
+    await keysTab();
+    const g = await screen.findByRole("region", { name: "laptop" });
+    expect(g).toHaveTextContent(/cli · you · active/);
+  });
+
+  it("a legacy key with a session_id groups under that session", async () => {
+    sessionList = [sess()];
+    keyList = [key({ id: "old", name: "old-setup-key", session_id: "ses_1" })];
+    view();
+    await keysTab();
+    expect(within(await screen.findByRole("region", { name: "laptop" })).getByText("old-setup-key")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "No owner recorded" })).toBeNull();
+  });
+
+  it("Sign out on a session states the revoke count before it runs, across every project", async () => {
+    sessionList = [sess()];
+    keyList = [
+      owned("a"),
+      // expired but unrevoked: sign-out marks it revoked too, so it counts
+      owned("b", { expires_at: "2020-01-01T00:00:00Z" }),
+      owned("c", { revoked: true }),
+      // another project's key: not shown in this project's rows, but sign-out takes it
+      owned("d", { project_id: "other" }),
+    ];
+    view();
+    const user = await keysTab();
+    await user.click(await screen.findByRole("button", { name: "Sign out laptop" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByTestId("sign-out-count")).toHaveTextContent("This revokes 3 keys it owns");
+    expect(revokeSession).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(revokeSession).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Sign out laptop" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(revokeSession).toHaveBeenCalledWith("ses_1"));
+    expect(revokeSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("a session with no unrevoked keys says 0 keys will be revoked", async () => {
+    sessionList = [sess()];
+    keyList = [owned("gone", { revoked: true })];
+    view();
+    const user = await keysTab();
+    await user.click(await screen.findByRole("button", { name: "Sign out laptop" }));
+    expect(screen.getByTestId("sign-out-count")).toHaveTextContent("0 keys will be revoked");
+  });
+
+  it("a signed-out or idle session's group says its state and offers no Sign out", async () => {
+    sessionList = [sess({ state: "revoked", revoked: true, revoked_at: new Date().toISOString() })];
+    keyList = [owned("k", { revoked: true })];
+    view();
+    await keysTab();
+    const g = await screen.findByRole("region", { name: "laptop" });
+    expect(g).toHaveTextContent("SIGNED OUT");
+    expect(screen.queryByRole("button", { name: /Sign out/ })).toBeNull();
+  });
+
+  it("a failed sessions read still groups keys, and says labels and Sign out are unavailable", async () => {
+    sessionsFail = "sessions table is down";
+    keyList = [owned("orphan-key")];
+    view();
+    await keysTab();
+    expect(await screen.findByTestId("sessions-unavailable")).toHaveTextContent("Sessions could not be loaded");
+    expect(within(screen.getByRole("region", { name: "Session ses_1" })).getByText("orphan-key")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Sign out/ })).toBeNull();
+  });
+
+  it("the Revoke dialog says it revokes 1 key — on a plain row and on a gban-setup row", async () => {
+    keyList = [
+      key({ id: "w", name: "web-agent", origin: "web" }),
+      key({ id: "s", name: "setup-agent", origin: "gban_setup" }),
+    ];
+    view();
+    const user = await keysTab();
+    const revokes = await screen.findAllByRole("button", { name: "Revoke" });
+    await user.click(revokes[0]);
+    expect(within(screen.getByRole("dialog")).getByTestId("revoke-count")).toHaveTextContent("This revokes 1 key.");
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await user.click((await screen.findAllByRole("button", { name: "Revoke" }))[1]);
+    expect(within(screen.getByRole("dialog")).getByTestId("revoke-count")).toHaveTextContent("This revokes 1 key.");
   });
 });
 

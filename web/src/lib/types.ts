@@ -1577,6 +1577,12 @@ export interface ApiKey {
   fleet_wave?: string | null;
   /** Which surface minted it. Null/absent = unknown (an older gban), NOT `web`. */
   origin?: ApiKeyOrigin | null;
+  /** GRPH-2720 owners: the session that minted the key, the person, or the org.
+   *  Absent/null = minted before owners were recorded — shown as "no owner recorded",
+   *  never guessed into a person. */
+  session_id?: string | null;
+  owner_kind?: "session" | "person" | "org" | null;
+  owner_id?: string | null;
 }
 
 export type ApiKeyOrigin = "web" | "gban_setup" | "gban_swamp_setup" | "fleet" | "quickstart";

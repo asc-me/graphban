@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider, useProjectCtx } from "@/features/ProjectContext";
 import { RESCAN_COMMAND, MachinesPanel } from "@/features/settings/MachinesPanel";
-import type { FleetTierCell, FleetTierMap, HarnessTestResult, Machine, MachineHarness, Project, Session } from "@/lib/types";
+import type { ApiKey, FleetTierCell, FleetTierMap, HarnessTestResult, Machine, MachineHarness, Project, Session } from "@/lib/types";
 
 const api = vi.hoisted(() => ({
   machines: vi.fn(),
@@ -30,6 +30,7 @@ const api = vi.hoisted(() => ({
   fleetTierMap: vi.fn(),
   sessions: vi.fn(),
   revokeSession: vi.fn(),
+  apiKeys: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({ api, hasSession: () => true, setActiveProjectId: vi.fn() }));
 
@@ -117,8 +118,10 @@ beforeEach(() => {
   api.projects.mockReset();
   api.sessions.mockReset();
   api.revokeSession.mockReset();
+  api.apiKeys.mockReset();
   api.sessions.mockResolvedValue([]);
   api.revokeSession.mockResolvedValue(undefined);
+  api.apiKeys.mockResolvedValue([]);
   api.projects.mockResolvedValue([proj("core", "CORE"), proj("othr", "OTHR")]);
   api.fleetTierMap.mockImplementation(async (projectId?: string) => {
     if (projectId === "othr") {
@@ -411,6 +414,12 @@ const browser: Session = {
   live_keys: 0, current: true,
 };
 
+const ownedKey = (over: Partial<ApiKey> = {}): ApiKey => ({
+  id: "key_1", name: "drain key", prefix: "gb_sk_x", scopes: ["read", "write"],
+  project_id: "core", last_used: null, created_at: now, expires_at: null, revoked: false,
+  owner_kind: "session", owner_id: "ses_cli", session_id: "ses_cli", ...over,
+});
+
 function renderSessions(rows: Session[]) {
   api.machines.mockResolvedValue([]);
   api.sessions.mockResolvedValue(rows);
@@ -432,12 +441,51 @@ describe("Settings → Sessions (GRPH-P137, GRPH-2719)", () => {
     expect(rows[0].textContent).not.toContain("(this device)");
   });
 
-  it("Sign out on a row revokes exactly that session", async () => {
+  it("Sign out states the revoke count before it runs, then revokes exactly that session", async () => {
+    api.apiKeys.mockResolvedValue([
+      ownedKey({ id: "k1" }),
+      // expired but unrevoked: the sign-out sweep marks it revoked too, so it counts
+      ownedKey({ id: "k2", expires_at: "2020-01-01T00:00:00Z" }),
+      ownedKey({ id: "k3", revoked: true }),
+      ownedKey({ id: "k4", owner_kind: "person", owner_id: "usr_1", session_id: null }),
+    ]);
     renderSessions([cli, browser]);
     await screen.findAllByTestId("session-row");
     await userEvent.click(screen.getByRole("button", { name: "Sign out laptop" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByTestId("sign-out-count")).toHaveTextContent("This revokes 2 keys it owns");
+    expect(api.revokeSession).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(api.revokeSession).toHaveBeenCalledWith("ses_cli"));
     expect(api.revokeSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("Cancel on the sign-out dialog revokes nothing", async () => {
+    renderSessions([cli]);
+    await screen.findAllByTestId("session-row");
+    await userEvent.click(screen.getByRole("button", { name: "Sign out laptop" }));
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.revokeSession).not.toHaveBeenCalled();
+  });
+
+  it("a session with no unrevoked keys says 0 keys will be revoked, not a missing count", async () => {
+    api.apiKeys.mockResolvedValue([ownedKey({ id: "k1", revoked: true })]);
+    renderSessions([cli]);
+    await screen.findAllByTestId("session-row");
+    await userEvent.click(screen.getByRole("button", { name: "Sign out laptop" }));
+    expect(screen.getByTestId("sign-out-count")).toHaveTextContent("0 keys will be revoked");
+  });
+
+  it("an unloadable key list says the revoke count is unknown — never zero — and sign-out still works", async () => {
+    api.apiKeys.mockRejectedValue(new Error("keys table is down"));
+    renderSessions([cli]);
+    await screen.findAllByTestId("session-row");
+    await userEvent.click(screen.getByRole("button", { name: "Sign out laptop" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByTestId("sign-out-count")).toHaveTextContent("how many keys this revokes is unknown");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(api.revokeSession).toHaveBeenCalledWith("ses_cli"));
   });
 
   it("a revoked or idle-expired session reads its own state and cannot be signed out again", async () => {
