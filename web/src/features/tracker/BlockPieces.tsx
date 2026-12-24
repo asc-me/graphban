@@ -48,8 +48,8 @@ export function BlockPieces({ itemId }: { itemId: string }) {
               <span className={STATE_TONE[p.state]}>{p.state}</span>
             </div>
             <p className="mt-1 break-words text-[12px] leading-relaxed text-fg-2">{p.job}</p>
-            {facts.length > 0 && <p className="mt-1 text-[11px] text-muted">{facts.join(" · ")}</p>}
-            {p.returned && <p className="mt-1 break-words text-[11px] text-[#e0b34a]">Came back: {p.returned}</p>}
+            {facts.length > 0 && <p className="mt-1 text-small text-muted">{facts.join(" · ")}</p>}
+            {p.returned && <p className="mt-1 break-words text-small text-[#e0b34a]">Came back: {p.returned}</p>}
           </div>
         );
       })}
