@@ -463,15 +463,27 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     # (GRPH-2568). Wait for the entry; it is the work.
     assert _until(lambda: calls == [False, True])
 
+    # Either outcome write can lock SQLite against a read of either row
+    # (GRPH-2962). Capture both events before opening the gate. A worker
+    # leaves _LOCAL only after its outcome write has finished.
+    jobs = ((dry["job"], 0), (created["job"], 2))
+    with decompose_svc._LOCK:
+        workers = [(job, decompose_svc._LOCAL.get(job)) for job, _ in jobs]
     gate.set()
-    # The row, not a 20s poll of the reply. Under a shard the done UPDATE can sit
-    # on `database is locked` past that poll; subscripting the false wait was the
-    # TypeError (GRPH-2789). A timeout from `_await_job` names the job status.
-    _await_job(created["job"], "create")
+    deadline = time.monotonic() + decompose_svc.STALE_SECONDS
+    for job, worker in workers:
+        if worker is not None:
+            assert worker.done.wait(deadline - time.monotonic()), f"job {job} did not finish"
+
+    # A worker also signals completion on failure. Check both durable results
+    # before a resend can consume either job.
+    for job, expected in jobs:
+        row = _job_row(job)
+        assert row.status == "done", (job, row.status, row.error)
+        assert len(row.result["created"]) == expected
     done = client.post(create_url, headers=auth).json()
     assert done.get("pending") is not True, done
     assert done["job"] == created["job"] and len(done["created"]) == 2
-    _await_job(dry["job"], "dry run")
     dry_done = client.post(dry_url, headers=auth).json()
     assert dry_done.get("pending") is not True, dry_done
     assert dry_done["job"] == dry["job"] and not dry_done.get("created")
