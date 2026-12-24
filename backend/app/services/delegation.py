@@ -713,11 +713,7 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
     # planner note was ignored.
     bounced_on = (item.branch or "").strip()
     if (item.bounce_reason or "").strip() and bounced_on:
-        lines.append(
-            f"Standing: `{bounced_on}` is this item's own prior work after a bounce. "
-            "Resume from that head (merged with the base). Do not refuse to merge it "
-            "and do not rebuild from the base."
-        )
+        lines.append(_standing(item, bounced_on))
     for a in answered or []:
         if a.get("unanswered"):
             lines.append(f"Open question: {a['wait']} ({a['question']}) was closed with no "
@@ -750,6 +746,31 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
     return "\n".join(lines)
+
+
+def _standing(item: Item, branch: str) -> str:
+    """Where a bounced item's own prior work is (GRPH-1031, GRPH-2959).
+
+    The item's `branch` is the last one a child registered. A rework cut from the base
+    registers an empty one, and calling that the prior work sent the child to build on
+    nothing. When the supervisor's own notes say the branch is empty, the branch and the
+    commit an earlier attempt left are named instead.
+    """
+    from app.services import items as items_svc
+
+    earlier = [(b, sha) for _i, b, sha in items_svc.branch_heads(item.evidence) if b != branch]
+    if not earlier or not items_svc.cut_without_work(item.evidence, branch):
+        return (f"Standing: `{branch}` is this item's own prior work after a bounce. "
+                "Resume from that head (merged with the base). Do not refuse to merge it "
+                "and do not rebuild from the base.")
+    if "start over" in (item.bounce_reason or "").lower():
+        return (f"Standing: `{branch}` was cut fresh from the base because the bounce says "
+                "to start over. It carries none of the earlier attempt.")
+    name, sha = earlier[-1]
+    return (f"Standing: `{branch}` was cut from the base and holds none of this item's work. "
+            f"The item's own prior work after a bounce is `{name}` at {sha}. Merge that "
+            "commit into your branch first. Do not refuse to merge it and do not rebuild "
+            "from the base.")
 
 
 _SOURCE_QUOTE_MAX = 120

@@ -8443,7 +8443,7 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
             )}
         return {"kind": "note", "detail": (
             f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base, which "
-            "carries none of this item's work"
+            f"{items_svc.CUT_EMPTY}"
         )}
     if kind == "pr_opened":
         link = (url or "").strip()

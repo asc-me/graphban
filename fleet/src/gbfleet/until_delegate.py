@@ -715,7 +715,12 @@ def _spawn_one(
         # a seat minted into a full machine is a consumed enrolment nothing registers on.
         # Passing one here would gate the same spawn twice and count the refusal as a
         # reviewer failure.
-        rows = _declared_into(wave, item_status(planner))
+        rows = item_status(planner)
+        if rework is not None and rework.item == seat.item:
+            # GRPH-2959. A failed board read, or a branch an unproductive child registered,
+            # used to cut a sent-back item from the base with its work sitting in the clone.
+            rows = warm_mod.seat_rows(repo, base, rows, rework)
+        rows = _declared_into(wave, rows)
         # GRPH-2563. The item's own branch, left in `occupied` by a child that has exited,
         # is the branch its PR is on: free it so `_start` resumes it.
         release_own_branch(occupied, children, seat.item, rows)
