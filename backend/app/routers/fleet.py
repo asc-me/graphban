@@ -1084,6 +1084,9 @@ class ObservationIn(BaseModel):
     outcome: str | None = None
     #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
     diff: ReservationDiff | None = None
+    #: `kind="pieces"` (GRPH-2840): attempts at a block's pieces, as `services/pieces.py`
+    #: documents them. Idempotent by attempt id.
+    pieces: list[dict] | None = None
 
 
 @router.post("/observations")
@@ -1104,6 +1107,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
             diff=body.diff.model_dump() if body.diff is not None else None,
+            pieces=body.pieces,
         )
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

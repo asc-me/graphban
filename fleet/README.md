@@ -345,6 +345,21 @@ or sign anything.
 `gbfleet piece run` exits 0 when every piece it was asked for is done, 1 when any was returned
 or not started, and 2 when it could not run (no block in this checkout, an unreadable branch).
 
+**What is recorded.** Each start and end of a subagent is one line in the checkout's git
+directory (`gbfleet-pieces/attempts.jsonl`), with its tier, lane, tokens and, when it came back,
+why. The supervisor reads that file and the `Block-Piece` commits once per lease interval and a
+last time before it reaps the parent. On a change it logs `block_pieces`, for example
+`GRPH-7: pieces 1 done (P1), 1 running (P3), 1 waiting (P2)`, and posts the attempts, which the
+item page and `get_item_details` show per piece. A piece the parent builds itself reads `waiting`
+until its commit lands, and has no token count of its own: its tokens are the parent's. A piece a
+bounce sends back reads `waiting` until it is built again.
+
+The tier scorer's measured cells come from these attempts, not from the block. An attempt counts
+as signed off when it finished its piece and the block is signed off, and as not when it came back,
+a bounce named its piece, or its piece was built again. One that ended for a reason not about its model (its parent stopped,
+several subagents were running when a stray file changed, git failed) is in no cell; its tokens
+still count as spend. An older server refuses the report: the drain says so once and carries on.
+
 Limits:
 
 - One worktree is shared, so a change is attributed by path, not by process. With several
