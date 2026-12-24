@@ -564,6 +564,7 @@ LIBRARY_RISK: dict[str, str] = {
     "review.sign_off_before_done": "high",    # done without review
     "build.undeclared_files": "high",         # a change outside declared files
     "plan.exclusive_areas": "high",           # two items on one single-writer path
+    "plan.review_holds": "high",              # a path git cannot merge, built under a review
     # standard: the record was incomplete, or the rule shapes process.
     "review.evidence_attached": "standard",   # missing evidence
     "review.distinct_vendor": "standard",
