@@ -975,6 +975,10 @@ REACH_STATES = ("reachable", "unreachable", "unknown")
 UNKNOWN = "unknown"
 
 
+#: The label a row carries while its connector is not in `KNOWN_CONNECTORS` (GRPH-2848).
+UNSUPPORTED_LABEL = "a connector this version does not support"
+
+
 class UnknownConnector(ValueError):
     """A local save named a connector this box does not know. The message names it."""
 
@@ -982,6 +986,19 @@ class UnknownConnector(ValueError):
         self.connector = connector
         super().__init__(f"unknown connector {connector!r}: this box knows "
                          f"{', '.join(KNOWN_CONNECTORS)}")
+
+
+class ReadOnlyInstallation(ValueError):
+    """A local save named a cached row whose connector this box does not know (GRPH-2848).
+
+    The row is the console's and is shown read-only: the box neither edits it nor turns it
+    into an installation of a connector it does know. The message names the connector."""
+
+    def __init__(self, installation_id: str, connector: str):
+        self.installation_id, self.connector = installation_id, connector
+        super().__init__(f"installation {installation_id!r} is {connector!r}, "
+                         f"{UNSUPPORTED_LABEL}: it is shown read-only and this box does not "
+                         f"save over it")
 
 
 def _clean_grants(grants: list[dict] | None, *, strict: bool) -> list[dict]:
@@ -1047,7 +1064,9 @@ def save_installation(db: Session, *, connector: str, shelf: str, account_label:
     """A local save of one installation. Refuses what this box does not know, naming it.
 
     A connector outside `KNOWN_CONNECTORS` raises `UnknownConnector` and nothing is written —
-    it is not stored as a forge. A box holder records the deployment that holds the key (this
+    it is not stored as a forge. An `installation_id` naming a cached row whose own connector
+    this box does not know raises `ReadOnlyInstallation`: that row is read-only here, whatever
+    connector the save names. A box holder records the deployment that holds the key (this
     box when none is named). `local_copy` is only meaningful once the org is the holder.
     Flushes; the caller commits.
     """
@@ -1065,6 +1084,8 @@ def save_installation(db: Session, *, connector: str, shelf: str, account_label:
         holder_deployment_id = deployment_id(db)
     clean = _clean_grants(grants, strict=True)
     inst = db.get(Installation, installation_id) if installation_id else None
+    if inst is not None and inst.connector not in KNOWN_CONNECTORS:
+        raise ReadOnlyInstallation(inst.id, inst.connector)
     if inst is None:
         inst = Installation(id=installation_id or "ins_" + uuid.uuid4().hex[:12])
         db.add(inst)
@@ -1165,7 +1186,10 @@ def installation_view(inst: Installation) -> dict:
     """The installation as a reader sees it. `supported` is worked out here from the known
     list and never stored, so an upgrade that learns the connector needs no change to the row.
     `holders` names both the org and this box when a person kept a local copy. `token_stop` is
-    set once the org answered a token pull with `org_secret_missing` or `unknown_installation`."""
+    set once the org answered a token pull with `org_secret_missing` or `unknown_installation`.
+    An unsupported row is `read_only` and carries `unsupported_label`: the box shows it, and
+    never mints, calls or saves for it (GRPH-2848)."""
+    supported = inst.connector in KNOWN_CONNECTORS
     holder = inst.holder or UNKNOWN
     holders = [holder]
     if holder == "org" and inst.local_copy:
@@ -1174,7 +1198,9 @@ def installation_view(inst: Installation) -> dict:
         "id": inst.id,
         "shelf": inst.shelf or UNKNOWN,
         "connector": inst.connector,
-        "supported": inst.connector in KNOWN_CONNECTORS,
+        "supported": supported,
+        "read_only": not supported,
+        "unsupported_label": None if supported else UNSUPPORTED_LABEL,
         "account_label": inst.account_label or "",
         "permissions": list(inst.permissions or []),
         "key_fingerprint": inst.key_fingerprint,

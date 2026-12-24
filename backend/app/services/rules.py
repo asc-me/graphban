@@ -224,6 +224,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "first; a repository GitHub could not be asked about is `unknown`, not this refusal.",
          "enforced", _src("app/routers/settings.py", "check_github_app_reach"), "code",
          scope="org", risk="standard"),
+    Rule("installation.unsupported_read_only", "build",
+         "A connector this version does not know is read-only",
+         "A cached catalog row whose connector this box does not know is shown read-only and "
+         "labelled as unsupported. A local save over it is refused, naming the connector, "
+         "even one that names a connector the box does know: the box never turns the "
+         "console's row into one it can mint for.",
+         "enforced", _src("app/routers/settings.py", "save_installation"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
