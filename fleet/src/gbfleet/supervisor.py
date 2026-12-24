@@ -1395,6 +1395,8 @@ def start_one(
         # one is told which pieces that one finished.
         seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
         seat = _hand_block_to(tree, seat, limits.subagents)
+    else:
+        _take_block_from(tree, seat)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1457,6 +1459,20 @@ def _hand_block_to(tree: Worktree, seat: Seat, subagents: int | None) -> Seat:
                      detail=f"{seat.item}: its pieces cannot be handed to subagents: {exc}")
         return replace(seat, lanes=())
     return seat
+
+
+def _take_block_from(tree: Worktree, seat: Seat) -> None:
+    """Remove the block an earlier item left beside this checkout (GRPH-2838).
+
+    A slot's worktree is used again, and `gbfleet piece` reads whatever is there: without
+    this the next child in the slot could hand out the last block's pieces.
+    """
+    try:
+        pieces_mod.clear(tree.path)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_left", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item or tree.branch}: an earlier block is still beside "
+                            f"this checkout, and `gbfleet piece` would read it: {exc}")
 
 
 def registration_window(limits: Limits, launch: Launch) -> float:

@@ -87,7 +87,9 @@ def _piece(raw: object) -> Piece:
     if not isinstance(raw, dict):
         raise BlockUnreadable("a piece is not an object")
     pid, job = raw.get("id"), raw.get("job")
-    if not isinstance(pid, str) or not re.fullmatch(r"[\w.-]+", pid):
+    # It starts with a letter, digit or underscore: an id is typed as a command argument and
+    # names a directory, so `-x` and `..` are not ids.
+    if not isinstance(pid, str) or not re.fullmatch(r"\w[\w.-]*", pid):
         raise BlockUnreadable(f"a piece has no usable id ({pid!r})")
     if not isinstance(job, str) or not job.strip():
         raise BlockUnreadable(f"piece {pid} states no job")

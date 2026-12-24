@@ -347,8 +347,16 @@ Limits:
   inside the worktree or on the ledger, and a lane on one of them is refused by name.
 - The command reads no ledger. The supervisor writes the block, the lanes and the cap to
   `gbfleet-pieces/block.json` under the worktree's git directory when it starts the parent, and
-  each subagent's brief, logs and one-line report go in a directory beside it. None of it is
-  in the working tree, so none of it is staged, salvaged or measured.
+  each subagent's brief, logs and one-line report go in `gbfleet-pieces/pieces/<piece>/` beside
+  it. None of it is in the working tree, so none of it is staged, salvaged or measured. A
+  piece whose brief cannot be written there is not started, and the others still run.
+- A slot's worktree is used again for the next item. When the supervisor starts a child that
+  is not a block parent there, it removes `block.json`, so that child cannot hand out the last
+  block's pieces. If the file cannot be removed, the event `block_pieces_left` says so. The
+  earlier pieces' logs stay.
+- A piece id starts with a letter, a digit or `_`. A record with an id such as `..` or `-x`
+  cannot be read, and is refused as any unreadable `block` section is. Decompose writes `P1`,
+  `P2` and so on.
 
 ### Worktrees nobody is supervising any more
 

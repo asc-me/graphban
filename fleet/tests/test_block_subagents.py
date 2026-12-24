@@ -23,6 +23,13 @@ Sabotage, each run against this file (every one turned at least one test red):
   hand-spawn test fail. `until._loop.piece_lane`: answer None -> the matrix test fails.
 - `seat.instruction_for`: do not pass `seat.lanes` -> the handout and drain tests fail.
 - `cli._piece`: drop `select`'s refusals, or `--widen` -> the command test fails.
+- `supervisor.start_one`: drop the `_take_block_from` call -> the plain-start test fails.
+  `pieces.clear`: leave the file -> the next-item test fails.
+- `pieces.run.begin`: keep a piece's logs beside the handout -> the id and brief tests fail;
+  let the `OSError` out -> the brief test fails. `block._piece`: accept `..` -> the id test
+  fails.
+- `pieces.adapter_start`: start the subagent in its own session, or leave the adapter's own
+  seat config -> the launch test fails (the session half on POSIX only).
 """
 from __future__ import annotations
 
@@ -489,6 +496,87 @@ def test_a_handout_that_is_missing_or_unreadable_is_not_an_empty_block(git_repo)
         pieces.read(git_repo.parent)
 
 
+def test_the_next_item_in_the_slot_does_not_read_the_last_items_block(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """A slot's worktree is used again. The handout is beside it, so the start removes it."""
+    from gbfleet import supervisor
+    from gbfleet.worktree import Worktree
+
+    seat = Seat(code="C-1", server_url="http://gb.invalid", api_key=KEY, item=ITEM,
+                block=BLOCK, lanes=(("cheap", "fake", "small", ""),))
+    parent, _text = _start_parent(git_repo, tmp_path, scripts, seat)
+    parent.process.wait(timeout=60)
+    assert pieces.read(parent.worktree).item == ITEM
+    # The same checkout, as the next child in the slot finds it: started on a plain item.
+    tree = Worktree(path=parent.worktree, branch=parent.branch, repo=git_repo)
+    plain = Seat(code="C-2", server_url="http://gb.invalid", api_key=KEY, item="GRPH-8")
+    events: list = []
+    monkeypatch.setattr(observe, "emit", lambda kind, **f: events.append((kind, f)))
+    real = pieces.clear
+
+    def stuck(_worktree):
+        raise pieces.PiecesError("could not remove it: in use")
+
+    # One that cannot be removed is said, by name: the next child would read it.
+    monkeypatch.setattr(pieces, "clear", stuck)
+    supervisor._take_block_from(tree, plain)
+    assert [f["detail"] for k, f in events if k == "block_pieces_left"] == [
+        "GRPH-8: an earlier block is still beside this checkout, and `gbfleet piece` would "
+        "read it: could not remove it: in use"]
+    assert pieces.read(parent.worktree).item == ITEM
+    monkeypatch.setattr(pieces, "clear", real)
+    supervisor._take_block_from(tree, plain)
+    with pytest.raises(pieces.PiecesError, match="no block was handed"):
+        pieces.read(parent.worktree)
+    assert len([k for k, _f in events if k == "block_pieces_left"]) == 1
+    assert pieces.clear(parent.worktree) is False
+    assert pieces.clear(tmp_path) is False, "no checkout, so no handout to read either"
+
+
+def test_a_plain_start_takes_an_earlier_block_away(git_repo, tmp_path, scripts, state,
+                                                   monkeypatch):
+    """The call in `start_one`, not only the helper."""
+    cleared: list = []
+    real = pieces.clear
+    monkeypatch.setattr(pieces, "clear", lambda w: cleared.append(Path(w)) or real(w))
+    plain = Seat(code="C-2", server_url="http://gb.invalid", api_key=KEY, item="GRPH-8")
+    child, _text = _start_parent(git_repo, tmp_path, scripts, plain)
+    child.process.wait(timeout=60)
+    assert cleared == [Path(child.worktree)]
+    seat = Seat(code="C-1", server_url="http://gb.invalid", api_key=KEY, item=ITEM,
+                block=BLOCK, lanes=(("cheap", "fake", "small", ""),))
+    parent, _text = _start_parent(git_repo, tmp_path / "block", scripts, seat)
+    parent.process.wait(timeout=60)
+    assert cleared == [Path(child.worktree)], "a block parent's handout is written, not removed"
+
+
+def test_a_piece_id_cannot_name_another_directory_or_the_handout(git_repo, tmp_path):
+    for bad in ("..", ".", "-x", ".hidden"):
+        with pytest.raises(BlockUnreadable, match="no usable id"):
+            _block([PIECES[0], {**PIECES[1], "id": bad}])
+    # An id that is the handout's own file name is an id like any other.
+    block = _block([PIECES[0], {**PIECES[1], "id": pieces.HANDOUT}])
+    pieces.write(git_repo, ITEM, block, [("cheap", "fake", "small", "")])
+    handout = pieces.read(git_repo)
+    subs = Subagents(tmp_path, {pieces.HANDOUT: {"write": {"app/api.py": "a\n"}}})
+    got = _run(git_repo, subs, [pieces.HANDOUT], handout=handout)
+    assert got[pieces.HANDOUT].state == DONE, got
+    assert pieces.read(git_repo) == handout
+    assert done_pieces(git_repo, ITEM, block) == (pieces.HANDOUT,)
+
+
+def test_a_piece_whose_brief_cannot_be_written_is_not_started_and_the_rest_run(
+        git_repo, tmp_path):
+    logs = pieces.state_dir(git_repo) / pieces.LOGS
+    logs.mkdir(parents=True)
+    (logs / "P2").write_text("a file where the piece's directory goes", encoding="utf-8")
+    subs = Subagents(tmp_path, {"P3": {"write": {"web/client.ts": "c\n"}}})
+    got = _run(git_repo, subs, ["P2", "P3"])
+    assert (got["P2"].state, got["P3"].state) == (REFUSED, DONE), got
+    assert "its brief could not be written" in got["P2"].reason
+    assert "P2" not in subs.processes
+
+
 def test_the_lanes_come_from_the_tier_flags_then_from_what_resolves():
     tiers = TierTable(lanes={"cheap": TierLane("qwen-code", "q3"),
                              "frontier": TierLane("claude", "opus", "high"),
@@ -625,34 +713,61 @@ def test_the_command_is_on_the_parser():
 
 # ---- a real vendor launch ------------------------------------------------------------------
 
+#: A vendor CLI stand-in: it writes down how it was started. No `getpgid` on Windows.
+FAKE_VENDOR = r"""
+import json, os, sys
+argv = sys.argv[1:]
+with open(argv[argv.index("--mcp-config") + 1], encoding="utf-8") as seat:
+    said = {"argv": argv, "stdin": sys.stdin.read(), "seat": json.load(seat),
+            "cwd": os.getcwd(), "pgid": os.getpgid(0) if hasattr(os, "getpgid") else None}
+with open(os.environ["FAKE_VENDOR_SEEN"], "w", encoding="utf-8") as out:
+    json.dump(said, out)
+"""
+
+
+def _fake_vendor(path: Path) -> Path:
+    """A vendor binary the launch executes BY PATH, with its arguments. Returns the path to
+    invoke, which on Windows is not `path`.
+
+    A `#!` file is not a program on Windows (WinError 193), so there it is a `.cmd` that
+    runs this interpreter, as `conftest.make_stub_binary` and `test_qwen_model_check` do.
+    Unlike those it forwards its arguments: the launch's are flags, paths and one fixed
+    sentence, with nothing `cmd` reads as its own. On POSIX it is a shell line and not
+    `#!<python>`, so the interpreter's path may be any length and hold a space.
+    """
+    script = path.with_suffix(".py")
+    script.write_text(FAKE_VENDOR, encoding="utf-8")
+    if os.name == "nt":
+        target = path.with_suffix(".cmd")
+        target.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n',
+                          encoding="utf-8")
+        return target
+    path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 def test_a_subagent_starts_with_no_seat_and_in_the_parents_process_group(
         git_repo, tmp_path, monkeypatch):
     from gbfleet import adapters
 
     seen = tmp_path / "seen.json"
-    binary = tmp_path / "claude"
-    binary.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        "argv = sys.argv[1:]\n"
-        "seat = argv[argv.index('--mcp-config') + 1]\n"
-        f"json.dump({{'argv': argv, 'stdin': sys.stdin.read(), 'seat': json.load(open(seat)),"
-        f" 'cwd': os.getcwd(), 'pgid': os.getpgid(0)}}, open({str(seen)!r}, 'w'))\n")
-    binary.chmod(0o755)
+    monkeypatch.setenv("FAKE_VENDOR_SEEN", str(seen))
+    binary = _fake_vendor(tmp_path / "claude")
     monkeypatch.setattr(adapters, "resolve", lambda name, **kw: adapters.Resolved(
         adapter=adapters.ADAPTERS[name], binary=binary, version="9.9"))
     start = pieces.adapter_start(git_repo, "gb/x")
     logs = tmp_path / "P2"
     logs.mkdir()
-    (logs / "instruction.md").write_text("build P2\n")
+    (logs / "instruction.md").write_text("build P2\n", encoding="utf-8")
     process = start(Lane("cheap", "claude", "haiku"), logs / "instruction.md", logs)
     assert process.wait(timeout=60) == 0, (logs / "stderr.log").read_text()
-    said = json.loads(seen.read_text())
+    said = json.loads(seen.read_text(encoding="utf-8"))
     assert said["stdin"] == "build P2\n"
     assert said["argv"][said["argv"].index("--model") + 1] == "haiku"
     assert said["seat"] == {"mcpServers": {}}, "no ledger, so nothing to register on"
-    assert os.path.realpath(said["cwd"]) == os.path.realpath(git_repo)
-    if os.name != "nt":
+    assert os.path.samefile(said["cwd"], git_repo)
+    if hasattr(os, "getpgid"):
         assert said["pgid"] == os.getpgid(0), "whatever stops the parent's group stops it"
     with pytest.raises(pieces.PiecesError, match="cannot run on 'gbagent'"):
         start(Lane("cheap", "gbagent", "q"), logs / "instruction.md", logs)

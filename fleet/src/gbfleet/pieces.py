@@ -50,6 +50,9 @@ from .block import Block, Piece
 #: The directory under the worktree's git directory, and the file `write` leaves in it.
 STATE = "gbfleet-pieces"
 HANDOUT = "block.json"
+#: Under the state directory: one directory per piece, for its brief, logs and report. Its
+#: own directory, so a piece whose id is the handout's name does not land on the handout.
+LOGS = "pieces"
 #: Every tier a piece's subagent can run at, lowest first.
 TIERS = (block_mod.PIECE_TIER, *block_mod.PARENT_TIERS)
 #: The adapters a subagent can run on. Each writes its MCP config to a private temp file
@@ -160,6 +163,26 @@ def write(worktree: Path | str, item: str, block: Block, lanes=(),
     except OSError as exc:
         raise PiecesError(f"could not write {where / HANDOUT}: {exc}") from exc
     return where / HANDOUT
+
+
+def clear(worktree: Path | str) -> bool:
+    """Take away a handout left in this checkout by an earlier item. True when one was there.
+
+    A slot's worktree is used again for the next item, and the handout is beside the
+    checkout, not in it, so nothing else removes it. Raises `PiecesError` when it is there
+    and cannot be removed. A directory that is no git checkout has none to read either.
+    """
+    try:
+        path = state_dir(worktree) / HANDOUT
+    except PiecesError:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise PiecesError(f"could not remove {path}: {exc}") from exc
+    return True
 
 
 def read(worktree: Path | str) -> Handout:
@@ -423,19 +446,24 @@ def adapter_start(worktree: Path, branch: str) -> Start:
             seat_mod.Seat(code="", server_url="", api_key=""),
             Worktree(path=worktree, branch=branch, repo=worktree),
             instruction, found.binary, lane.model, tuning)
-        # No server at all: the adapter's own config would name the ledger with no key.
-        seat_mod.write(launch.seat_path, {"mcpServers": {}}, launch.seat_format)
-        stdin = open(launch.stdin_file, "rb") if launch.stdin_file else subprocess.DEVNULL
+        opened: list = []
         try:
+            # No server at all: the adapter's own config would name the ledger with no key.
+            seat_mod.write(launch.seat_path, {"mcpServers": {}}, launch.seat_format)
+            stdin = subprocess.DEVNULL
+            if launch.stdin_file:
+                stdin = open(launch.stdin_file, "rb")
+                opened.append(stdin)
+            opened += [open(logs / "stdout.log", "wb"), open(logs / "stderr.log", "wb")]
             return subprocess.Popen(
                 launch.argv, cwd=str(worktree), env=inherited_environment(launch),
-                stdin=stdin, stdout=open(logs / "stdout.log", "wb"),
-                stderr=open(logs / "stderr.log", "wb"))
+                stdin=stdin, stdout=opened[-2], stderr=opened[-1])
         except OSError as exc:
             raise PiecesError(f"could not start {launch.argv[0]!r}: {exc}") from exc
         finally:
-            if stdin is not subprocess.DEVNULL:
-                stdin.close()
+            # The subagent has its own copies. This command keeps none open.
+            for handle in opened:
+                handle.close()
 
     return start
 
@@ -563,15 +591,18 @@ def run(handout: Handout, worktree: Path | str, pieces: list[Piece], *, start: S
                 f"no lane at tier {tier} on this run (the drain maps one with "
                 f"--tier {tier}=<adapter>[:<model>]); the piece is the parent's")))
             return
-        logs = state / piece.id
-        logs.mkdir(parents=True, exist_ok=True)
+        logs = state / LOGS / piece.id
         result = logs / "result"
-        result.unlink(missing_ok=True)
         instruction = logs / "instruction.md"
-        instruction.write_text(
-            brief(handout, piece, result=result, notes=(notes or {}).get(piece.id, "")),
-            encoding="utf-8")
         try:
+            try:
+                logs.mkdir(parents=True, exist_ok=True)
+                result.unlink(missing_ok=True)
+                instruction.write_text(
+                    brief(handout, piece, result=result,
+                          notes=(notes or {}).get(piece.id, "")), encoding="utf-8")
+            except OSError as exc:
+                raise PiecesError(f"its brief could not be written in {logs}: {exc}") from exc
             process = start(lane, instruction, logs)
         except PiecesError as exc:
             results.append(Result(piece.id, REFUSED, tier=tier, lane=lane.said(),
