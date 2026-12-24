@@ -105,7 +105,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc11` | **exactly `0.18.78rc11`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc12` | **exactly `0.18.78rc12`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -985,6 +985,12 @@ plus the unit's `ThrottleInterval`, which is the wait `kickstart -k` would have
 blocked on). A `launchctl print` that does not say which is reported as unknown, not
 as running.
 
+A drain with children running stops them before it exits, and launchd refuses to load the
+unit again until it has. The restart waits for that, up to 90 seconds. If launchd still
+does not have the job then, the command prints `installed but NOT loaded`, exits 1, and
+names `gbfleet service install --name <name>`, which loads the unit already on disk. Run
+it: nothing else will start that drain (GRPH-2790).
+
 ## After the drain: `gbfleet teardown` (GRPH-1296)
 
 When a PRD drain is finished, `gbfleet teardown --name <service> [--prd <id>] [--dry-run]
@@ -1015,7 +1021,13 @@ prints the same plan and refusals and changes nothing.
 Remotes are fetched without `--prune` before the check, so a squash-merged branch whose remote
 branch was deleted still counts as pushed. Seats are retired through every planner agent the
 drain registered from this clone on the same credential, because `retire_wave` reaches only
-the seats its caller minted and a drain registers a new planner every cycle. If a worktree
+the seats its caller minted and a drain registers a new planner every cycle.
+
+After the seats, the key `gbfleet drain create` minted for this drain (the id recorded in
+`<name>.key-id`) is revoked through your `gban login` session, before its key file is deleted.
+A borrowed key (`--credential`), or one with no `.key-id` record, is never revoked. If the
+revoke fails, the rest of the teardown still runs, but the key file is kept, the output names
+the key id as still live, and the exit code is 1: revoke it in Settings > API keys. If a worktree
 cannot be reaped, the clone and workspace are left in place and the exit code is 1.
 
 `gban fleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
