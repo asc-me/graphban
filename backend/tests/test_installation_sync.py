@@ -451,6 +451,19 @@ def test_a_connector_this_box_does_not_know_makes_no_call(db, console, linked):
     assert "jira" in out.detail and console.token_calls() == []
 
 
+def test_a_pulled_jira_row_is_read_only_and_unsupported_and_asks_for_no_token(db, console, linked):
+    """GRPH-2849 acceptance: the console validates a publish, so a connector this box does not
+    know came from a newer console. The pull keeps it, shows it read-only, and mints nothing."""
+    console.put("ins_j", connector="jira", shelf="tracker")
+    view = _pull(db, console)
+
+    row = next(r for r in view["shelves"]["tracker"] if r["id"] == "ins_j")
+    assert row["connector"] == "jira" and row["supported"] is False
+    assert row["read_only"] is True and row["unsupported_label"] == svc.UNSUPPORTED_LABEL
+    assert _token(db, console, "ins_j").reason == "unsupported_connector"
+    assert console.token_calls() == []
+
+
 @pytest.mark.parametrize("code,detail", [(409, "org_secret_missing"),
                                          (404, "unknown_installation")])
 def test_a_lost_org_secret_stops_further_pulls_and_says_so(db, console, linked, code, detail):
