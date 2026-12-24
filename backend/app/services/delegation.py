@@ -42,9 +42,9 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.errors import Refused
@@ -52,6 +52,10 @@ from app.models import Agent, Delegation, Enrolment, Item, MemoryShard, Project
 from app.security import authz
 from app.services import harness as harness_svc
 from app.services.harness import WINDOW_DAYS
+
+if TYPE_CHECKING:
+    from app.services import prioritization
+
 logger = logging.getLogger(__name__)
 
 LANES = ("frontend", "backend", "mixed")
@@ -268,9 +272,7 @@ def in_holdout(item_key: str) -> bool:
 def _cheap_models(db: Session, project_id: str | None) -> set[str]:
     from app.services import fleet_matrix
 
-    return {f"{c['harness']}:{c['effective_model']}"
-            for c in fleet_matrix.payload(db, project_id).get("cells", [])
-            if c.get("tier") == "cheap" and c.get("effective_model")}
+    return fleet_matrix.models_for_tier(db, project_id, "cheap")
 
 
 #: Seconds spent in the named phases of the brief currently being built.
@@ -298,6 +300,14 @@ class _brief_phase:
         return False
 
 
+#: GRPH-2796. How long a brief goes without asking again after the decider failed on this
+#: item in this state. `decide_stored` keeps every ANSWER, abstentions included, for good, keyed
+#: on the head and the item's state; a failure stores nothing, so each brief of the item
+#: waited out the same timeout. Short, because a decider that comes back should be used.
+DECIDER_FAILURE_HOLD_S = 60.0
+_decider_failures: dict[tuple[str, str, str], float] = {}
+
+
 def _decider_tier(db: Session, item: Item) -> dict | None:
     """The `delegation.tier` decider's suggestion for a first delegation, or None.
 
@@ -323,13 +333,21 @@ def _decider_tier(db: Session, item: Item) -> dict | None:
         state = _tier_state(
             db, item, scorer_cheap_model=calibrated if resolved.provider_id == "tier_scorer"
             else None)
-        with llm_meter.llm_context(feature=TIER_JOB, project_id=item.project_id or ""):
-            row, reused = platform_svc.decide_stored(
-                db, resolved, TIER_JOB, state, _tier_questions(),
-                abstains=lambda a: not (
-                    a.get(TIER_QUESTION_KEY, {}).get("value") is not None
-                    and (float(a[TIER_QUESTION_KEY]["value"]) >= accept
-                         or float(a[TIER_QUESTION_KEY]["value"]) <= reject)))
+        asked = (item.id, resolved.model or "", platform_svc.decider_state_hash(state))
+        if _decider_failed_recently(asked):
+            return None
+        try:
+            with llm_meter.llm_context(feature=TIER_JOB, project_id=item.project_id or ""):
+                row, reused = platform_svc.decide_stored(
+                    db, resolved, TIER_JOB, state, _tier_questions(),
+                    abstains=lambda a: not (
+                        a.get(TIER_QUESTION_KEY, {}).get("value") is not None
+                        and (float(a[TIER_QUESTION_KEY]["value"]) >= accept
+                             or float(a[TIER_QUESTION_KEY]["value"]) <= reject)))
+        except Exception:
+            with _measured_cache_lock:
+                _decider_failures[asked] = _cache_clock()
+            raise
         if not reused:
             db.commit()
         if row.abstained:
@@ -344,6 +362,17 @@ def _decider_tier(db: Session, item: Item) -> dict | None:
     if in_holdout(item.key):
         return {"value": "cheap", "basis": "holdout", "probability": p, "head": head}
     return {"value": "frontier", "basis": "decider", "probability": p, "head": head}
+
+
+def _decider_failed_recently(asked: tuple[str, str, str]) -> bool:
+    """Whether the decider failed on `asked` inside the hold. Lapsed entries are dropped here,
+    so the dict holds one minute of failures and not one per item ever read."""
+    now = _cache_clock()
+    with _measured_cache_lock:
+        for key in [k for k, at in _decider_failures.items()
+                    if now - at >= DECIDER_FAILURE_HOLD_S]:
+            del _decider_failures[key]
+        return asked in _decider_failures
 
 
 def _first_delegation_tier_basis(db: Session, item: Item,
@@ -698,15 +727,13 @@ def _answer_source_text(a: dict) -> str:
     return f"answered by {by.get('user') or 'a person'} in Triage"
 
 
-def answered_decisions(db: Session, item: Item) -> list[dict]:
+def answered_decisions(ctx: prioritization.Context, item: Item) -> list[dict]:
     """P75 D5: each `wait:decision` this item depends on that has a stored answer. A done wait
-    with no stored answer reads `unanswered`: that question is still open."""
-    from app.models import Link
-
+    with no stored answer reads `unanswered`: that question is still open. `ctx` is the brief's,
+    which has already read the item's dependencies."""
     out: list[dict] = []
-    ids = db.scalars(select(Link.b).where(Link.type == "dependency", Link.a == item.id)).all()
-    for wid in dict.fromkeys(ids):
-        w = db.get(Item, wid)
+    for wid in dict.fromkeys(ctx.deps.get(item.id, [])):
+        w = ctx.item(wid)
         if w is None or not w.decision or "wait:decision" not in {
                 str(t).lower() for t in w.tags or []}:
             continue
@@ -729,16 +756,18 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     from app.security import authz
     from app.services import fleet_profiles
     from app.services import items as items_svc
+    from app.services import links as links_svc
     from app.services import prioritization
     from app.services import reach as reach_svc
 
     touchpoints = [t for t in (item.touchpoints or []) if isinstance(t, str) and t.strip()]
-    ctx = prioritization.context(db, item.project_id)
+    ctx = prioritization.context_for_item(db, item)
     # A blocker may live in another project (GRPH-1063); one the user cannot read is named by
     # a placeholder, not its key. No user (an internal caller) sees every key.
     readable = authz.readable_project_ids(db, user_id) if user_id else None
-    blocked_by = [items_svc.render_ref(db, d, readable)
-                  for d in prioritization.blocked_by(ctx, item)]
+    blockers = prioritization.blocked_by(ctx, item)
+    ends = links_svc.Endpoints(db, blockers, readable, items=ctx.external)
+    blocked_by = [ends.ref(d) for d in blockers]
     # GRPH-2579. Keys of linked-project dependencies whose work has not landed.
     # Always present: an empty list means this brief looked and found none. The
     # key stays out of `blocked_by`, which renders a far item the reader cannot
@@ -781,7 +810,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         test_scope = rule_toggles.TEST_SCOPE_DEFAULT
     test_engines = rule_toggles.test_scope_engines(db, item.project_id)
     found_bug = rule_toggles.found_bug_mode(db, item.project_id)
-    answered = answered_decisions(db, item)
+    answered = answered_decisions(ctx, item)
     from app.services import rule_proposals
     guidance = rule_proposals.adopted_for_stage(
         db, item.project_id, rule_proposals.STAGE_OF_STATUS.get(item.status, "Build"),
@@ -883,26 +912,22 @@ MIX_WINDOW = 20
 
 def period_spend(db: Session, project_id: str | None, period: str | None) -> dict:
     """Reported tokens on the project in the cap's window, for `caps.per_period_tokens`."""
-    from app.models import AttemptTelemetry
+    from app.models import AttemptTelemetry as T
 
     days = PERIOD_DAYS.get(period or "")
     if not project_id or not days:
         return {"period_tokens": 0, "period_reported": 0, "period_finished": 0}
-    cutoff = _now() - timedelta(days=days)
-    rows = db.scalars(select(AttemptTelemetry).where(
-        AttemptTelemetry.project_id == project_id)).all()
-    tokens = reported = finished = 0
-    for row in rows:
-        when = _aware(row.derived_at) or _aware(row.reported_at)
-        if when is None or when < cutoff:
-            continue
-        if row.outcome is None and row.derived_at is None:
-            continue
-        finished += 1
-        if row.tokens_in is not None or row.tokens_out is not None:
-            reported += 1
-            tokens += int(row.tokens_in or 0) + int(row.tokens_out or 0)
-    return {"period_tokens": tokens, "period_reported": reported, "period_finished": finished}
+    tokens, reported, finished = db.execute(select(
+        func.sum(func.coalesce(T.tokens_in, 0) + func.coalesce(T.tokens_out, 0)),
+        func.count(func.coalesce(T.tokens_in, T.tokens_out)),
+        func.count(T.id),
+    ).where(
+        T.project_id == project_id,
+        func.coalesce(T.derived_at, T.reported_at) >= _now() - timedelta(days=days),
+        or_(T.outcome.is_not(None), T.derived_at.is_not(None)),
+    )).one()
+    return {"period_tokens": int(tokens or 0), "period_reported": reported,
+            "period_finished": finished}
 
 
 def mix_counts(db: Session, project_id: str | None, *, window: int = MIX_WINDOW) -> dict:
@@ -912,22 +937,21 @@ def mix_counts(db: Session, project_id: str | None, *, window: int = MIX_WINDOW)
     missing source, a launch post with no harness). Unreported is never folded into a
     zero share. n=0 is unmeasured — the resolver must not treat it as everyone at 0%.
     """
-    from app.models import AttemptTelemetry
+    from app.models import AttemptTelemetry as T
 
     empty = {"n": 0, "by_harness": {}, "unreported": 0}
     if not project_id or window <= 0:
         return empty
-    rows = db.scalars(select(AttemptTelemetry).where(
-        AttemptTelemetry.project_id == project_id)).all()
-
-    def when(row: AttemptTelemetry):
-        return _aware(row.reported_at) or _aware(row.derived_at)
-
-    dated = [(when(row), row) for row in rows if when(row) is not None]
-    dated.sort(key=lambda pair: pair[0], reverse=True)
+    when = func.coalesce(T.reported_at, T.derived_at)
+    # Three columns of `window` rows. Loading every attempt the project ever ran, each with its
+    # stored `resolution`, to keep twenty was part of every brief's cost (GRPH-2796).
+    rows = db.execute(
+        select(T.chosen_source, T.adapter_launched, T.chosen_winner)
+        .where(T.project_id == project_id, when.is_not(None))
+        .order_by(when.desc(), T.id).limit(window)).all()
     by_harness: dict[str, int] = {}
     n = unreported = 0
-    for _, row in dated[:window]:
+    for row in rows:
         if (row.chosen_source or "") != "matrix":
             unreported += 1
             continue
@@ -1031,6 +1055,7 @@ def forget_measured_cache() -> None:
     two tests can share a watermark; the suite calls this between them."""
     with _measured_cache_lock:
         _measured_cache.clear()
+        _decider_failures.clear()
 
 
 def _attempt_watermark(db: Session, project_id: str | None) -> tuple:
