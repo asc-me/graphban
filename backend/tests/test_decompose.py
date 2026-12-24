@@ -508,3 +508,71 @@ def test_a_locked_done_update_still_reaches_done(client, auth, monkeypatch):
     done = client.post(url, headers=auth).json()
     assert done.get("pending") is not True, done
     assert done["job"] == job and not done.get("created")
+
+
+def test_a_piece_with_a_path_nothing_explains_is_filed_blocked(client, auth, monkeypatch):
+    """GRPH-2886. A touchpoint with no evidence blocks its piece, naming the path.
+
+    The other pieces, whose paths are all explained, are not blocked for it. Sabotage:
+    drop the ``_unevidenced_blocker`` call from ``decompose`` and the piece is filed to
+    backlog with a file nobody can account for.
+    """
+    stray = "backend/app/services/stray.py"
+    real = prd_svc._piece_named_layers
+
+    def layers(db, prd, heading, body, clauses, evidence):
+        rows = real(db, prd, heading, body, clauses, evidence)
+        if heading.startswith("Piece 00"):
+            rows.append({"path": stray, "evidence": "", "create": False})
+        return rows
+
+    monkeypatch.setattr(prd_svc, "_piece_named_layers", layers)
+    prd = _prd(client, auth)
+    approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True)
+        subs = {s["heading"]: s for p in out["proposals"] for s in p["sub_items"]}
+        bad = next(s for h, s in subs.items() if h.startswith("Piece 00"))
+        assert stray in bad["touchpoints"]
+        assert stray not in [e["path"] for e in bad["touchpoint_evidence"]]
+        filed = {i.title: i for i in (db.get(prd_svc.Item, x) for x in out["created"])}
+        item = filed[bad["title"]]
+        assert item.status == "blocked"
+        assert "no evidence" in item.blocker and stray in item.blocker, item.blocker
+        good = [filed[s["title"]] for s in subs.values() if s is not bad]
+        assert len(good) == 13
+        assert not [i.title for i in good if "no evidence" in (i.blocker or "")]
+        assert any(i.status == "backlog" for i in good)
+    finally:
+        db.close()
+
+
+def test_the_bridge_files_follow_the_words_the_piece_uses(client, auth):
+    """GRPH-2886. A key, another product's API and a route path are not the machines API."""
+    prd = _prd(client, auth)
+    paths = ["backend/app/services/machines.py", "backend/app/services/harness.py",
+             "backend/alembic/versions/0191_machines.py"]
+    db = SessionLocal()
+    try:
+        code_graph.describe_code(db, project_id="core", nodes=[
+            {"path": p, "kind": "file", "summary": "machine and harness store"}
+            for p in paths])
+        db.commit()
+        row = prd_svc.get_prd(db, prd["id"])
+
+        def placed(text):
+            return [e["path"] for e in
+                    prd_svc._piece_named_layers(db, row, "part 1", text, [], [])]
+
+        for text in ("A user API key is refused at install.",
+                     "The machine API key is rotated.",
+                     "Drains on a machine call the Origin API for checks.",
+                     "Unlink leaves the rows, as `DELETE /api/linear/link` does.",
+                     "The API returns the row."):
+            assert placed(text) == [], text
+        assert placed("The machines API returns the state.") == [paths[0]]
+        assert sorted(placed("It runs on that machine through the harness bridge.")) == \
+            sorted(paths[:2])
+    finally:
+        db.close()
