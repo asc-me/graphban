@@ -90,14 +90,20 @@ class Plan:
     capped: list[str] = field(default_factory=list)
 
 
-def owners(planner, scopes: Iterable[Scope]) -> dict[str, list[str]]:
+def owners(planner, scopes: Iterable[Scope],
+           ready: dict[str, set[str]] | None = None) -> dict[str, list[str]]:
     """Item key -> the drain's scope keys it belongs to. One sweep for every scope.
 
     A sweep per STATUS, not per scope, so the cost does not grow with the drain. An item on a
-    PRD and a line in the same drain belongs to both."""
+    PRD and a line in the same drain belongs to both.
+
+    `ready` is filled with each LINE scope's unheld, unblocked `next` items (GRPH-2816). A
+    PRD scope's are read by its own scope pass; a line scope has none."""
     prds = {s.key for s in scopes if s.kind == "prd"}
     lines = {s.key for s in scopes if s.kind == "line"}
     out: dict[str, list[str]] = {}
+    if ready is not None:
+        ready.update({key: set() for key in lines})
     if not prds and not lines:
         return out
     for status in CLUSTER_STATUSES:
@@ -110,9 +116,17 @@ def owners(planner, scopes: Iterable[Scope]) -> dict[str, list[str]]:
                 mine.append(str(row["prd_id"]))
             if row.get("line_id") in lines:
                 mine.append(str(row["line_id"]))
+                if ready is not None and _ready_row(row):
+                    ready[str(row["line_id"])].add(str(row["id"]))
             if mine:
                 out[str(row["id"])] = mine
     return out
+
+
+def _ready_row(row: dict) -> bool:
+    """A `next` row nobody holds and nothing it carries blocks."""
+    return (row.get("status") == "next" and not row.get("claimed_by")
+            and not row.get("blocker") and not row.get("blocked_by"))
 
 
 class CycleOwners:
@@ -126,10 +140,14 @@ class CycleOwners:
         self.scopes = list(scopes)
         self.reads = 0
         self._map: dict[str, list[str]] | None = None
+        #: Line scope key -> its ready `next` items, once the map is read.
+        self.ready: dict[str, set[str]] = {}
 
     def get(self, planner) -> dict[str, list[str]]:
         if self._map is None:
-            self._map = owners(planner, self.scopes)
+            ready: dict[str, set[str]] = {}
+            self._map = owners(planner, self.scopes, ready)
+            self.ready = ready
             self.reads += 1
         return self._map
 
