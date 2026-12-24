@@ -2144,6 +2144,16 @@ export function useHarnessReplay(projectId: string | undefined, proposal: Routin
   });
 }
 
+/** A block's pieces (GRPH-2840). A drain moves them while the panel is open, so it re-reads. */
+export function useItemPieces(itemId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["item-pieces", itemId] as const,
+    queryFn: () => api.itemPieces(itemId),
+    enabled,
+    refetchInterval: 15_000,
+  });
+}
+
 export function useHarnessRouting(itemId?: string) {
   return useQuery({
     queryKey: ["harness-routing", itemId ?? ""] as const,

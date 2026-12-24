@@ -5143,3 +5143,33 @@ export interface ImpactReport {
   delivery: ImpactDelivery;
   human_attention: ImpactAttention;
 }
+
+/** One piece of a block (GRPH-2840). A null is "not reported", never zero. */
+export interface ItemPiece {
+  id: string;
+  key: string;
+  job: string;
+  touchpoints: string[];
+  state: "done" | "running" | "waiting";
+  tier: string | null;
+  vendor: string | null;
+  model: string | null;
+  /** Who made the latest attempt; null when there is none. */
+  by: "subagent" | "parent" | null;
+  attempts: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  /** How many attempts the token sums cover. */
+  tokens_reported: number;
+  commits: string[];
+  /** Why it last came back to the block parent, while it is still there. */
+  returned: string | null;
+  outcome: string | null;
+}
+
+export interface ItemPieces {
+  item: string;
+  /** Null when the item is not a block; empty when its block record cannot be read. */
+  pieces: ItemPiece[] | null;
+  counts: Record<ItemPiece["state"], number> | null;
+}

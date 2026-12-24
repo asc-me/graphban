@@ -494,6 +494,20 @@ def _merge(row: AttemptTelemetry, values: dict) -> bool:
     return changed
 
 
+#: What an attempt was an attempt at (GRPH-2840): NULL is a plain item.
+GRAIN_PIECE, GRAIN_BLOCK, GRAIN_UNATTRIBUTED = "piece", "block", "unattributed"
+
+
+def in_a_cell(row: AttemptTelemetry) -> bool:
+    """Whether this attempt is one a measured cell counts.
+
+    A block's work is measured on its pieces, so the block parent's delegation is not: it
+    would put every capability the block touches on one model's record. A piece attempt whose
+    ending is not about its model is not either. Both keep their row, for the tokens.
+    """
+    return row.grain not in (GRAIN_BLOCK, GRAIN_UNATTRIBUTED)
+
+
 def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     """Write this finished attempt's half of the record. Called at the outcome event.
 
@@ -525,6 +539,10 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     if getattr(row, "tier_basis", None):
         telemetry.tier_source = row.tier_basis
         telemetry.tier_head = getattr(row, "tier_head", None)
+    from app.services import blocks
+
+    telemetry.grain = (GRAIN_BLOCK if item is not None
+                       and blocks.is_block(item.description or "") else None)
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -1113,6 +1131,8 @@ def _caps_of(row: AttemptTelemetry) -> list[str]:
 
 
 def _cell_keys_of(row: AttemptTelemetry) -> list[tuple]:
+    if not in_a_cell(row):
+        return []
     base = (row.vendor or "", row.model or "", row.binary_version or "", row.size_band or "")
     return [(*base[:3], cap, base[3]) for cap in _caps_of(row)]
 
@@ -2029,7 +2049,7 @@ def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:
     rows = [r for r in db.scalars(select(AttemptTelemetry).where(
         AttemptTelemetry.project_id.in_(project_ids),
         AttemptTelemetry.derived_at.is_not(None))).all()
-            if week_of(r.derived_at) >= cutoff]
+            if in_a_cell(r) and week_of(r.derived_at) >= cutoff]
     attempts = len(rows)
     with_leaf = sum(1 for r in rows if any(c in CAPABILITY_LEAVES for c in _caps_of(r)))
     return {"attempts": attempts, "with_leaf": with_leaf,
@@ -3365,7 +3385,9 @@ def _record_review_verdict(db: Session, item, reviewer_agent_id: str, verdict: s
     if verdict not in ("signed_off", "bounced") or not reviewer_agent_id:
         return
     tel = db.scalar(select(AttemptTelemetry).where(
-        AttemptTelemetry.item_id == item.id).order_by(AttemptTelemetry.derived_at.desc()))
+        AttemptTelemetry.item_id == item.id,
+        # The review is of the block, not of one piece of it (GRPH-2840).
+        AttemptTelemetry.piece_id.is_(None)).order_by(AttemptTelemetry.derived_at.desc()))
     if tel is None or not tel.delegation_id:
         return
     existing = db.scalar(select(HarnessReviewCheck).where(

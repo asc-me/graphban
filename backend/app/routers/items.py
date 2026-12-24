@@ -228,6 +228,22 @@ def get_item(item_id: str, db: Session = Depends(get_db), user: User = Depends(g
     return item
 
 
+@router.get("/{item_id}/pieces")
+def get_item_pieces(item_id: str, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    """A block's pieces, each done, running or waiting (GRPH-2840). `pieces` is null when the
+    item is not a block, which is not the same as a block with nothing done."""
+    from app.services import pieces as pieces_svc
+
+    item = items_svc.get_item(db, item_id)
+    if item is None:
+        raise HTTPException(404, "item not found")
+    authz.require_readable(db, user.id, item.project_id, "item")
+    pieces = pieces_svc.for_item(db, item)
+    return {"item": item.key, "pieces": pieces,
+            "counts": pieces_svc.counts(pieces) if pieces is not None else None}
+
+
 @router.patch("/{item_id}", response_model=ItemWritten)
 def update_item(
     item_id: str,

@@ -1147,6 +1147,8 @@ export const api = {
   harnessLadder: (projectId: string) =>
     request<import("@/lib/types").HarnessLadder>(
       `/harness/ladder?project_id=${encodeURIComponent(projectId)}`),
+  itemPieces: (itemId: string) =>
+    request<import("@/lib/types").ItemPieces>(`/items/${encodeURIComponent(itemId)}/pieces`),
   harnessRouting: (itemId: string) =>
     request<import("@/lib/types").HarnessRoutingReason>(`/harness/routing/${encodeURIComponent(itemId)}`),
   harnessRecommendations: (projectId: string, opts: { windowDays?: number; orgId?: string } = {}) => {

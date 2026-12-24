@@ -8723,7 +8723,7 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
                        reason: str | None = None, agent_id: str | None = None,
                        seats: Sequence[str] | None = None, rule_id: str | None = None,
                        outcome: str | None = None,
-                       diff: dict | None = None) -> dict:
+                       diff: dict | None = None, pieces: list | None = None) -> dict:
     """Record one supervisor fact on an item this credential's wave cut.
 
     `kind="seats"` writes nothing: it is the start-up check (`check_seats`, GRPH-1648),
@@ -8762,6 +8762,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     if kind == "lease":
         return _record_lease(
             db, item, branch=cleaned, agent_id=agent_id, commit=commit)
+    if kind == "pieces":
+        # GRPH-2840. Attempts at a block's pieces, kept on the pieces and not as a receipt.
+        from app.services import pieces as pieces_svc
+        try:
+            told = pieces_svc.report(db, item, pieces or [])
+        except pieces_svc.PieceError as exc:
+            raise ObservationError(422, str(exc)) from exc
+        return {"item_id": item.key, "kind": kind, "recorded": True, **told}
     if kind in OBSERVATION_KINDS and not cleaned:
         raise ObservationError(422, "an observation names the branch")
     receipt = _observation_receipt(

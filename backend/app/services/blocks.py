@@ -72,6 +72,46 @@ def recorded_sections(description: str) -> list[str]:
     return [s for s in named if isinstance(s, str) and s] if isinstance(named, list) else []
 
 
+def _recorded(description: str) -> tuple[bool, list[dict]]:
+    """`(is a block, its pieces)`. The rule is `gbfleet.block.block_of`'s: fewer than two
+    pieces is a plain item, and a record that is there and cannot be read is a block whose
+    pieces are not known, never a plain item."""
+    text = (description or "").replace("\r\n", "\n")
+    if "```block" not in text or not _RECORD_OPEN.search(text):
+        return False, []
+    found = _RECORD.findall(text)
+    if len(found) != 1:
+        return True, []
+    try:
+        raw = json.loads(found[0])
+    except ValueError:
+        return True, []
+    listed = raw.get("pieces") if isinstance(raw, dict) else None
+    if not isinstance(listed, list) or not listed:
+        return True, []
+    pieces = []
+    for p in listed:
+        pid, job = (p.get("id"), p.get("job")) if isinstance(p, dict) else (None, None)
+        if not isinstance(pid, str) or not pid or not isinstance(job, str):
+            return True, []
+        touch = p.get("touchpoints")
+        pieces.append({"id": pid[:64], "job": " ".join(job.split()), "touchpoints": [
+            t for t in touch if isinstance(t, str) and t] if isinstance(touch, list) else []})
+    if len({p["id"] for p in pieces}) != len(pieces):
+        return True, []
+    return (True, pieces) if len(pieces) > 1 else (False, [])
+
+
+def is_block(description: str) -> bool:
+    """Whether an item's description carries a block record (GRPH-2840)."""
+    return _recorded(description)[0]
+
+
+def recorded_pieces(description: str) -> list[dict]:
+    """`{id, job, touchpoints}` per piece of the block record; [] when there is none to read."""
+    return _recorded(description)[1]
+
+
 def layer_of(path: str) -> str:
     """The one layer a file is in (P141, owner decision on layers)."""
     p = path.split("::", 1)[0]
