@@ -327,7 +327,14 @@ def covers(area: str, path: str) -> bool:
     import fnmatch
     import posixpath
 
-    area = (area or "").strip().rstrip("/").lower()
+    area = (area or "").strip()
+    # A `file::symbol` declaration (block decomposition) names a symbol inside one file.
+    # The measurement is a list of PATHS and cannot say which symbol changed, so the file
+    # is the finest grain this check can decide: the declaration covers its file (GRPH-2958).
+    # Whether the edit stayed inside the symbol is a question for review, not this gate.
+    if "::" in area:
+        area = area.split("::", 1)[0]
+    area = area.rstrip("/").lower()
     path = (path or "").strip().lower()
     if not area or not path:
         return False
