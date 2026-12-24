@@ -393,9 +393,14 @@ def _open_overlaps(db: Session, *, line_id: str | None, prd_id: str | None,
 
 
 def check_duplicates(db: Session, *, line_id: str | None, prd_id: str | None,
-                     touchpoints, distinct_from, exclude=()) -> list[tuple[Item, str]]:
+                     touchpoints, distinct_from, exclude=(),
+                     describe: bool = False) -> list[tuple[Item, str]]:
     """Refuse a fix overlapping an open item on its scope unless every overlap is named in
-    `distinct_from` with a reason. Returns the (item, reason) pairs to link."""
+    `distinct_from` with a reason. Returns the (item, reason) pairs to link.
+
+    `describe` (GRPH-2896): the filer came through a project link and may not be able to
+    read the items it is told to distinguish, so the refusal carries each one's title and
+    touchpoints — enough to write the reason without a read the link does not allow."""
     named: list[tuple[Item, str]] = []
     for entry in distinct_from or []:
         ref = entry.get("id") if isinstance(entry, dict) else None
@@ -411,9 +416,15 @@ def check_duplicates(db: Session, *, line_id: str | None, prd_id: str | None,
                               exclude=exclude)
     left = [o for o in overlaps if o.id not in {n.id for n, _ in named}]
     if left:
+        if describe:
+            named_list = "; ".join(
+                f"{o.key} {o.title!r} (touchpoints: {', '.join(o.touchpoints or []) or 'none'})"
+                for o in left)
+        else:
+            named_list = ", ".join(o.key for o in left)
         raise ValueError(
             "possible duplicate: open items on this scope already touch the same files: "
-            + ", ".join(o.key for o in left)
+            + named_list
             + ". Resubmit with distinct_from=[{id, reason}] naming each, with why the fix is "
             "not the same work")
     return named
@@ -800,7 +811,8 @@ def create_item(
                 db, line_id=lines_svc_resolve(db, line_id, project_id) if line_id else None,
                 prd_id=_stored_prd_id(db, prd_id, project_id), touchpoints=touchpoints,
                 distinct_from=distinct_from,
-                exclude=[x.id for x in (blocked, origin) if x is not None])
+                exclude=[x.id for x in (blocked, origin) if x is not None],
+                describe=through_link is not None)
     elif blocks:
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
