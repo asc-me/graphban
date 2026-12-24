@@ -5625,6 +5625,16 @@ class Installation(Base):
     holder: Mapped[str | None] = mapped_column(String, nullable=True)
     holder_deployment_id: Mapped[str | None] = mapped_column(String, nullable=True)
     local_copy: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    #: The console's version of this row (`base_hash` in `docs/installations-contract.md`).
+    #: NULL: the console holds no version of it — a local save that was never published, so a
+    #: snapshot does not replace it. "": a catalog row whose version the console did not say.
+    base_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: `org_secret_missing` or `unknown_installation`: what the org answered a token pull
+    #: with. While set, no token pull is made for this row (GRPH-2846). A pull that brings the
+    #: row back at another `base_hash` clears it; the box never starts the consent.
+    token_stop: Mapped[str | None] = mapped_column(String, nullable=True)
+    token_stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                              nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
                                                  onupdate=utcnow)
@@ -5632,6 +5642,26 @@ class Installation(Base):
     grants: Mapped[list["InstallationGrant"]] = relationship(
         back_populates="installation", cascade="all, delete-orphan",
         order_by="InstallationGrant.id")
+
+
+class InstallationCatalog(Base):
+    """What this box knows about the org's installations catalog (GRPH-2846, GRPH-P136).
+
+    One row (`id="instance"`); no row means the box never tried a pull. The catalog is
+    `unknown` until a pull succeeds (`pulled_at` NULL) and again after one fails (`failure`
+    says why) — the cached `installations` rows stay either way. `revision` is the `since`
+    the next pull sends; NULL sends none, which asks for a snapshot. `deployment` is the
+    credential the cache was pulled with: a pull as another deployment sends no `since`.
+    """
+
+    __tablename__ = "installation_catalog"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default="instance")
+    revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deployment: Mapped[str] = mapped_column(String, default="", server_default="")
+    pulled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure: Mapped[str] = mapped_column(String, default="", server_default="")
 
 
 class InstallationGrant(Base):
