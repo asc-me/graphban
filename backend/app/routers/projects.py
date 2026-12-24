@@ -310,9 +310,10 @@ def set_watcher_opt_in_on_approval(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """"New approvals start opted in to the standing watcher" (GRPH-2406). A person's act:
-    `get_current_user` resolves a person's session only, so an agent credential cannot reach
-    this. Owner or admin; anyone else gets 403. Changes no PRD that already exists."""
+    """"New approvals start opted in to the standing watcher" (GRPH-2406), the project's own
+    override of the org default (GRPH-2726): `on` true/false, or null to inherit. A person's
+    act: `get_current_user` resolves a person's session only, so an agent credential cannot
+    reach this. Owner or admin; anyone else gets 403. Changes no PRD that already exists."""
     authz.require_writable(db, user.id, project_id)
     if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
         raise Refused(403, "changing the watcher opt-in on approval requires the project owner "
