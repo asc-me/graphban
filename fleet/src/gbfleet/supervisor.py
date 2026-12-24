@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
+from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
@@ -1393,6 +1394,9 @@ def start_one(
         # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
         # one is told which pieces that one finished.
         seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
+        seat = _hand_block_to(tree, seat, limits.subagents)
+    else:
+        _take_block_from(tree, seat)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1438,6 +1442,37 @@ def start_one(
         stop(child, Reason.SERVER_ERROR)
         raise
     return child
+
+
+def _hand_block_to(tree: Worktree, seat: Seat, subagents: int | None) -> Seat:
+    """Leave the block where `gbfleet piece` reads it in the parent's worktree (GRPH-2838).
+
+    The parent's shell has no credential to read the item with, so the block, the lanes its
+    subagents may run on and the run's cap are written beside the checkout. When that
+    cannot be written the seat goes on with no lanes: the parent is told its pieces cannot
+    be handed out, rather than told to run a command that has nothing to read.
+    """
+    try:
+        pieces_mod.write(tree.path, seat.item or "", seat.block, seat.lanes, subagents)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_unwritten", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item}: its pieces cannot be handed to subagents: {exc}")
+        return replace(seat, lanes=())
+    return seat
+
+
+def _take_block_from(tree: Worktree, seat: Seat) -> None:
+    """Remove the block an earlier item left beside this checkout (GRPH-2838).
+
+    A slot's worktree is used again, and `gbfleet piece` reads whatever is there: without
+    this the next child in the slot could hand out the last block's pieces.
+    """
+    try:
+        pieces_mod.clear(tree.path)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_left", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item or tree.branch}: an earlier block is still beside "
+                            f"this checkout, and `gbfleet piece` would read it: {exc}")
 
 
 def registration_window(limits: Limits, launch: Launch) -> float:
@@ -1794,6 +1829,10 @@ def _start(
             # stable. Resuming the item's main branch, or cutting from the wave
             # base, opens a PR into main that the merger will not land.
             resume_base = base
+            # GRPH-2904. A bounce saying "start over" takes neither the recorded branch nor
+            # a salvage of it below; the fresh cut is marked so that its own work is
+            # continued if this child stops short of review.
+            restart = wt_mod.starts_over(row, repo)
             conflict_branch, conflict_base = conflict_backport_resume(repo, row)
             if conflict_branch and not conflict_base:
                 wave.resume_misses.append(
@@ -1804,7 +1843,7 @@ def _start(
                 bounced = conflict_branch
                 resume_base = conflict_base
             else:
-                bounced = wt_mod.bounce_branch_of(row)
+                bounced = wt_mod.bounce_branch_of(row, repo)
                 if not bounced:
                     # GRPH-1390: a committed or salvaged prior attempt is continued, never
                     # rebuilt from the base. GRPH-2735: a `--late` divert whose tip descends
@@ -1913,7 +1952,7 @@ def _start(
                 # Bound seats resume only the salvage that names their item. An unbound
                 # seat still walks the list, skipping branches this wave already took.
                 orphan = None
-                while True:
+                while not restart:
                     candidate = wt_mod.take_resume(resumes, seat.item)
                     if candidate is None:
                         break
@@ -2044,6 +2083,8 @@ def _start(
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
+            if restart and tree.branch not in wave.resumed:
+                wt_mod.mark_restarted(repo, tree.branch, row)
             def remember(child: Child) -> None:
                 started.append(child)
                 wave.spawned.append(child)

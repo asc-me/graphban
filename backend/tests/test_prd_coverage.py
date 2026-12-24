@@ -468,6 +468,16 @@ def test_named_design_pages_become_a_design_block_and_a_ui_item(client, auth):
             "## Acceptance criteria\n### The line\n- unscoped fixes are listed\n"
         ),
     }, headers=auth).json()
+    # GRPH-2893. The UI item's directory is read from the project's own frontend
+    # files. With none in the graph it carries no path (tests/test_decompose.py).
+    from app.services import code_graph
+    db = SessionLocal()
+    code_graph.describe_code(db, project_id=prd_svc.get_prd(db, prd["id"]).project_id, nodes=[
+        {"path": "web/src/App.tsx", "kind": "file", "summary": "App shell."},
+        {"path": "web/src/features/tracker/TrackerView.tsx", "kind": "file",
+         "summary": "Tracker."},
+    ])
+    db.close()
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     by = {p["section"]: p for p in dry["proposals"]}
     described = by["The line"]["description"]
@@ -477,7 +487,7 @@ def test_named_design_pages_become_a_design_block_and_a_ui_item(client, auth):
     assert len(dry["ui_items"]) == 1
     ui = dry["ui_items"][0]
     assert ui["section"] == "The line" and ui["depends_on"] == "The line"
-    assert ui["touchpoints"] == ["web/"]
+    assert ui["touchpoints"] == ["web/src/"]
     assert "Fix Dialog" in ui["description"] and "Tracker - File a Fix" in ui["description"]
     assert dry["ui_without_design"] == [] and dry["ui_skipped"] == []
 
@@ -488,7 +498,7 @@ def test_named_design_pages_become_a_design_block_and_a_ui_item(client, auth):
     items = {db.get(items_svc.Item, i).title: db.get(items_svc.Item, i) for i in made["created"]}
     behaviour, ui_item = items["Implement: The line"], items["Implement: The line UI"]
     assert "Fix Dialog" in behaviour.description and "Tracker - File a Fix" in behaviour.description
-    assert ui_item.touchpoints == ["web/"] and ui_item.prd_section == "The line"
+    assert ui_item.touchpoints == ["web/src/"] and ui_item.prd_section == "The line"
     assert ui_item.status == "backlog"
     link = db.scalars(select(Link).where(Link.a == ui_item.id, Link.b == behaviour.id)).first()
     assert link is not None and link.type == "dependency"

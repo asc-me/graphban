@@ -11103,6 +11103,52 @@ def _without_touches(text: str) -> str:
                      if not _TOUCHES_LINE.match(line.strip()))
 
 
+def _given_evidence(paths: list[str], why: str) -> list[dict]:
+    """One evidence entry per path, all with the same reason."""
+    return [{"path": t, "evidence": why} for t in paths]
+
+
+def _inherited_evidence(paths: list[str], section_evidence: list[dict]) -> list[dict]:
+    """The section's own evidence for the paths a piece borrowed from it.
+
+    A path the section has no evidence for is left out, so the piece is filed blocked
+    naming it (`_unevidenced_blocker`) rather than given a reason nobody recorded.
+    """
+    return [{"path": e["path"], "evidence": f"inherited from the section: {e['evidence']}"}
+            for e in _evidence_for(paths, section_evidence)]
+
+
+def _evidence_for(paths: list[str], *sources: list[dict]) -> list[dict]:
+    """The first non-empty evidence for each of `paths`, in path order (GRPH-2886).
+
+    A path no source explains gets no entry. That absence is what `_unevidenced_blocker`
+    reads, so nothing is invented for it here.
+    """
+    why: dict[str, str] = {}
+    for source in sources:
+        for entry in source or []:
+            text = (entry.get("evidence") or "").strip()
+            if text:
+                why.setdefault(entry["path"], text)
+    return [{"path": t, "evidence": why[t]} for t in paths if t in why]
+
+
+def _unevidenced_blocker(paths: list[str], evidence: list[dict]) -> str:
+    """Why a piece holding a path with no recorded origin is filed blocked (GRPH-2886).
+
+    Empty when every path has evidence. GRPH-P136 filed four pieces unblocked with 18
+    files that had nothing to do with them, and nothing on the piece said where the list
+    came from.
+    """
+    have = {e["path"] for e in evidence if (e.get("evidence") or "").strip()}
+    bare = [t for t in paths if t not in have]
+    if not bare:
+        return ""
+    return ("touchpoints with no evidence of where they came from: "
+            f"{', '.join(bare)}. Confirm them or set the piece's own `touchpoints`, "
+            "then clear this blocker.")
+
+
 def _inherited_blocker(paths: list[str]) -> str:
     """Why a piece that borrowed its section's paths is filed blocked (GRPH-2512).
 
@@ -11344,8 +11390,13 @@ def _split_file_deps(touchpoints: list[list[str]]) -> list[tuple[int, int]]:
     time — the drain did exactly that on GRPH-P2's "Diagram blocks" and the later piece
     came back for rework. The later piece depends on the piece before it, in piece
     order; pieces that share nothing keep only the semantic split link."""
+    # GRPH-2893. A bare directory is where a file will go, not a file both edit
+    # (as propose_shared_file_links reads it, GRPH-2811).
+    def files(paths: list[str]) -> set[str]:
+        return {p.split("::", 1)[0] for p in paths
+                if p and not p.split("::", 1)[0].endswith("/")}
     return [(i, i - 1) for i in range(1, len(touchpoints))
-            if set(touchpoints[i]) & set(touchpoints[i - 1])]
+            if files(touchpoints[i]) & files(touchpoints[i - 1])]
 
 
 def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
@@ -12232,27 +12283,76 @@ def _stored_api_name(clauses: list[str]) -> str:
     return ""
 
 
-def _page_touchpoint(nodes, title: str, body: str) -> dict:
-    """One `web/src/` path for a section whose work is the page.
+def _page_touchpoint(nodes, title: str, body: str) -> dict | None:
+    """One `web/src/` path for a section whose work is the page, or None.
 
     The view tier places a screen the section says shows something. A heading
     that names the page is given that shape, so the same tier places it. The
     body has to be the section's, including when a piece of it is what asked:
     a later paragraph does not repeat "Settings → Machines", and naming the
     view from the heading again is the file the repository does not have
-    (GRPH-2755). With no web screens in the graph the path is still under
-    `web/src/`.
+    (GRPH-2755).
+
+    When no view is placed, the directory every frontend file of the project's
+    own graph sits under, and None when the graph has no frontend file or they
+    share no directory (GRPH-2893). A literal `web/src/features/` was this
+    repository's layout, not the project's: in a repository without it the
+    directory hid the no-touchpoints blocker and reserved a tree nobody edits.
     """
     sentence = f"{title} shows the work.\n{body}"
     for path, evidence, create in _view_homes(nodes, sentence, prd_body=body or ""):
         if path.split("::", 1)[0].startswith("web/src/"):
             return {"path": path, "evidence": evidence, "create": create}
+    home = _frontend_home(nodes)
+    if not home:
+        return None
     return {
-        "path": "web/src/features/",
-        "evidence": ("the section is the page (every clause is a frontend test) "
-                     "and the code graph proposed no web file"),
+        "path": home,
+        "evidence": ("the section is the page and the code graph placed no web "
+                     f"file; every frontend file in the graph is under `{home}`"),
         "create": False,
     }
+
+
+_FRONTEND_FILE = re.compile(r"\.(?:tsx|jsx|vue|svelte)$", re.IGNORECASE)
+
+
+def _frontend_home(nodes) -> str:
+    """The deepest directory every non-test frontend file in the graph is under.
+
+    Empty when the graph has none, or when they share no directory: a fallback
+    is read from the project's own files, never from this repository's layout.
+    """
+    dirs = []
+    for n in nodes:
+        path = _node_file(n)
+        if path and _FRONTEND_FILE.search(path) and not _TESTISH_PATH.search(path):
+            dirs.append(path.split("/")[:-1])
+    if not dirs:
+        return ""
+    common = dirs[0]
+    for parts in dirs[1:]:
+        k = 0
+        while k < min(len(common), len(parts)) and common[k] == parts[k]:
+            k += 1
+        common = common[:k]
+    return "/".join(common) + "/" if common else ""
+
+
+def _ui_row_touchpoints(db, prd, tps: list[str]) -> list[str]:
+    """The paths a `ui_items` row carries: the UI's own, else the frontend home, else none.
+
+    The UI's own are the given paths under `web/` or under the directory the
+    project's frontend files share. With none of those the row gets that
+    directory, and an empty list when the graph has no frontend file (GRPH-2893).
+    `web/` and `web/src/` were written here as literals: a project with no web
+    tree was shown, and on create filed, an item reserving a tree it does not have.
+    """
+    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    home = _frontend_home(nodes)
+    own = [t for t in tps
+           if _is_web_touchpoint(t) or (home and t.split("::", 1)[0].startswith(home))]
+    return own or ([home] if home else [])
 
 
 def _stored_api_files(nodes, api: str, clauses_text: str) -> list[dict]:
@@ -12319,7 +12419,9 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
     if _ui_work(section, body, clauses):
         rows = [e for e in rows if not e["path"].split("::", 1)[0].startswith("cli/")]
         if not any(e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
-            rows.append(_page_touchpoint(nodes, section, section_text))
+            page = _page_touchpoint(nodes, section, section_text)
+            if page is not None:
+                rows.append(page)
     else:
         api = _stored_api_name(clauses)
         if not api:
@@ -12343,8 +12445,22 @@ _WEB_CONTROL = re.compile(
     r"|\bfrontend tests?\b",
     re.IGNORECASE,
 )
-#: A piece that talks to the box: the machines API, or the harness bridge.
-_API_OR_BRIDGE = re.compile(r"\b(?:API|bridge)\b", re.IGNORECASE)
+#: A piece that talks to the box: the machines API, or the harness bridge. "API" alone is
+#: not that. GRPH-P136's "A user API key is refused", "the Origin API" and
+#: `DELETE /api/linear/link` each placed every machine and harness file (GRPH-2886).
+_API_OR_BRIDGE = re.compile(
+    r"\bbridge\b|\b(?:machines?|harness(?:es)?|the|our|this)\s+API\b"
+    r"(?![\s-]+(?:keys?|tokens?|credentials?)\b)",
+    re.IGNORECASE,
+)
+#: The things that store has files for, each as prose writes it.
+_BRIDGE_STORE_WORDS = {
+    "machine": re.compile(r"\bmachines?\b", re.IGNORECASE),
+    "harness": re.compile(r"\bharness(?:es)?\b", re.IGNORECASE),
+    "bridge": re.compile(r"\bbridges?\b", re.IGNORECASE),
+}
+#: A migration that exists has been applied. Work adds a new one and never edits it.
+_MIGRATION_FILE = re.compile(r"(?:^|/)(?:versions|migrations)/[^/]+\.\w+$")
 
 
 def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
@@ -12355,6 +12471,10 @@ def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
     is the web Test button, the harness bridge and the last result the box
     stores, so it needs `web/src/` and `backend/` as well. The section's
     inherited list is what it keeps when its text names none of those.
+
+    The backend files are the ones whose path carries a word the piece itself uses
+    ("machine", "harness", "bridge"), or whose summary does when no path carries one. A
+    piece that uses none of those words gets nothing here (GRPH-2886).
     """
     text = "\n".join([heading or "", body or "", *(clauses or [])])
     rows = [dict(e) for e in evidence]
@@ -12363,38 +12483,34 @@ def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
     if _WEB_CONTROL.search(text) and not any(
             e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
         page = _page_touchpoint(nodes, heading, body)
-        if page["path"] not in have:
+        if page is not None and page["path"] not in have:
             rows.append(page)
             have.add(page["path"])
-    if _API_OR_BRIDGE.search(text) and not any(
+    words = [w for w, said in _BRIDGE_STORE_WORDS.items() if said.search(text)]
+    if words and _API_OR_BRIDGE.search(text) and not any(
             e["path"].split("::", 1)[0].startswith("backend/") for e in rows):
-        added = False
+        by_path: dict[str, str] = {}
+        by_summary: dict[str, str] = {}
         for n in nodes:
             path = _node_file(n)
-            if (not path or not path.startswith("backend/")
-                    or _TESTISH_PATH.search(path) or "::" in path):
+            if (not path or not path.startswith("backend/") or path in have
+                    or _TESTISH_PATH.search(path) or _MIGRATION_FILE.search(path)
+                    or "::" in (getattr(n, "path", "") or "")):
                 continue
-            stem = _node_stem(path).lower()
             summary = (getattr(n, "summary", "") or "").lower()
-            if not any(token in stem or token in summary or token in path.lower()
-                       for token in ("machine", "harness", "bridge")):
+            word = next((w for w in words if w in path.lower()), "")
+            if word:
+                by_path[path] = f"the piece says \"{word}\"; `{path}` has it in its path"
                 continue
-            if path not in have:
-                rows.append({
-                    "path": path,
-                    "evidence": ("the piece names the bridge or the API; "
-                                 f"`{path}` is that store"),
-                    "create": False,
-                })
-                have.add(path)
-                added = True
-        if not added and "backend/app/" not in have:
-            rows.append({
-                "path": "backend/app/",
-                "evidence": ("the piece names the bridge or the API and the "
-                             "code graph proposed no backend file"),
-                "create": False,
-            })
+            word = next((w for w in words if w in summary), "")
+            if word:
+                by_summary[path] = (f"the piece says \"{word}\"; the summary of `{path}` "
+                                    "says it too")
+        # GRPH-2893. No backend file in the graph is no backend path. A literal
+        # `backend/app/` is this repository's layout: in a project whose service
+        # lives elsewhere it chained sections on a directory neither edits.
+        rows.extend({"path": path, "evidence": why, "create": False}
+                    for path, why in (by_path or by_summary).items())
     return rows
 
 
@@ -12682,14 +12798,19 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
     elif not touchpoints and clauses:
         touchpoints = list(pr.get("touchpoints") or [])
     no_clause = not clauses and not parse_acceptance(body)[0]
+    evidence = _evidence_for(
+        touchpoints, *(sub.get("touchpoint_evidence") or [] for sub in left),
+        pr.get("touchpoint_evidence") or [])
+    blocker = _piece_blocker(
+        prd.key, no_clause, not touchpoints, pr.get("_gate_blocker") or "")
     return {
         "title": f"Implement: {pr['section']} — remainder",
         "description": _compose_task(
             prd, body, clauses, context,
             pr.get("_gate_text") or "", pr.get("_design_text") or ""),
         "touchpoints": touchpoints,
-        "blocker": _piece_blocker(
-            prd.key, no_clause, not touchpoints, pr.get("_gate_blocker") or ""),
+        "touchpoint_evidence": evidence,
+        "blocker": f"{blocker}\n{_unevidenced_blocker(touchpoints, evidence)}".strip(),
     }
 
 
@@ -13195,6 +13316,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     own, and that list wins. A caller list that names nothing in the section, and that
     leaves out a path the section actually placed, is added to that placement instead of
     replacing it, and every piece of the split carries the added paths (GRPH-2712).
+    Each piece carries ``touchpoint_evidence``, one entry per path; a piece with a path
+    nothing explains is filed blocked naming it, and a piece of a section that placed
+    nothing keeps only files its own text names (GRPH-2886).
     ``unassigned_touchpoints`` names the section's given paths no
     piece claimed, and is null when the section was not split — nothing was distributed
     then, which is not the same answer as an empty list.
@@ -13450,7 +13574,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # Named pages plus behaviour work: a second item does the UI and depends on this
         # one. Touchpoints that are already all under web/ ARE that UI item — filing a
         # twin would depend on nothing. No touchpoints still splits: the section is the
-        # behaviour, and the UI item carries `web/` rather than vanishing.
+        # behaviour, and the UI item is still listed rather than vanishing. It carries
+        # the directory the project's frontend files share, or no path (GRPH-2893).
         split_ui = design is not None and not (bool(tps) and not other_tps)
         if split_ui:
             tps = other_tps
@@ -13553,10 +13678,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 # GRPH-2268. A piece that names its files is taken at its word: those
                 # paths, test files and directories included, and nothing inference adds.
                 listed = piece_files(gbody)
+                # GRPH-2886. Where each path came from, carried on the piece.
                 if override is not None:
                     sub_tps = override
+                    sub_ev = _given_evidence(override, "given by the caller for this piece")
                 elif listed:
                     sub_tps = listed
+                    sub_ev = _given_evidence(listed, "on the piece's `Files:` line")
                 elif given:
                     sub_tps = _piece_given(f"{heading}\n{gbody}", given)
                     # GRPH-2510. The caller's list is the SECTION's: a piece names files
@@ -13571,11 +13699,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # the caller's paths. Only a path the text names is its own.
                     with _phase("touchpoints"):
                         own_found = [
-                            e["path"] for e in propose_touchpoints(
+                            e for e in propose_touchpoints(
                                 db, prd, f"{p['section']} {heading}",
                                 _without_touches(gbody))
                             if _piece_named_the_path(e.get("evidence") or "")]
-                    sub_tps = list(dict.fromkeys([*sub_tps, *own_found]))
+                    sub_ev = [*_given_evidence(
+                        sub_tps, "given by the caller and named in the piece"), *own_found]
+                    sub_tps = list(dict.fromkeys(e["path"] for e in sub_ev))
                     # GRPH-2123. A piece whose text names none of the caller's paths and
                     # places nothing of its own inherits the section's list, as it would
                     # the inferred one below (GRPH-1906). Left empty, passing touchpoints
@@ -13590,6 +13720,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                             for t in _piece_given(f"{h2}\n{b2}", given)}
                         sub_tps = ([t for t in given if t not in named_elsewhere]
                                    or list(given))
+                        sub_ev = _inherited_evidence(
+                            sub_tps, _given_evidence(given, "given by the caller"))
                 elif piece_files(body):
                     # GRPH-2772. The section's Files: line already named the paths.
                     # A single ### Acceptance beside that line is split into a lead,
@@ -13597,6 +13729,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # not repeat it. Searching that piece added files the line does
                     # not name. It carries the section's list instead.
                     sub_tps = list(tps)
+                    sub_ev = _inherited_evidence(sub_tps, tp_evidence)
                     inherited = True
                 else:
                     with _phase("touchpoints"):
@@ -13612,6 +13745,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         # button kept only the CLI path the section placed.
                         piece_ev = _piece_named_layers(
                             db, prd, heading, gbody, own or accepted, piece_ev)
+                        # GRPH-2886. The section as a whole placed nothing, so a guess
+                        # on a slice of it (a search hit, a view, the bridge's files) is
+                        # not better informed. Only a file the piece names is kept;
+                        # with none, the piece is filed with the no-touchpoints blocker.
+                        if not tps:
+                            piece_ev = [e for e in piece_ev
+                                        if _piece_named_the_path(e.get("evidence") or "")]
+                        sub_ev = piece_ev
                         sub_tps = [e["path"] for e in piece_ev]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
@@ -13621,17 +13762,22 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     inherited = not sub_tps
                     if inherited:
                         sub_tps = list(tps)
+                        sub_ev = _inherited_evidence(sub_tps, tp_evidence)
                 # GRPH-2767. The piece touchpoints the dry run filed. A search hit
                 # create sees, or a file described in between, does not replace them.
+                # GRPH-2886. A dry run from before pieces recorded evidence is not reused:
+                # its paths are the ones nobody can explain, so they are resolved again.
                 saved_piece = _saved_piece(p["section"], heading)
-                if saved_piece is not None:
+                if saved_piece is not None and "evidence" in saved_piece:
                     sub_tps = list(saved_piece["paths"])
+                    sub_ev = _jsonish(saved_piece["evidence"])
                     inherited = bool(saved_piece["inherited"])
                 else:
                     sink = _PIECES.get()
                     if sink is not None:
                         sink.setdefault(p["section"], {})[heading] = {
                             "paths": list(sub_tps),
+                            "evidence": _jsonish(sub_ev),
                             "inherited": bool(inherited),
                         }
                 # Clauses the piece's own text lists (`Acceptance:` inline) are its own
@@ -13639,7 +13785,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 inline = list(parse_acceptance(gbody)[0])
                 drafts.append({"heading": heading, "gbody": gbody, "own": own,
                                "acceptance": own + inline,
-                               "tps": sub_tps, "inherited": inherited,
+                               "tps": sub_tps, "tp_evidence": sub_ev,
+                               "inherited": inherited,
                                "inherited_tps": list(sub_tps) if inherited else [],
                                # A path of its own: resolved from its text, or typed for
                                # it. Borrowed from the section, or none, is not its own.
@@ -13706,6 +13853,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # proposal uses: its clauses and any it lists inline (GRPH-1988).
                     "acceptance": list(d["acceptance"]),
                     "touchpoints": sub_tps,
+                    # GRPH-2886. One entry per path, as on the section's own proposal.
+                    "touchpoint_evidence": _evidence_for(sub_tps, d["tp_evidence"]),
                     "touchpoints_inherited": d["inherited"],
                     # GRPH-2512. The paths it borrowed from its section, filed as an
                     # evidence note and a blocker naming them. [] for a piece that
@@ -13731,10 +13880,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     remainder_pieces.append({
                         "heading": d["heading"], "_gbody": d["gbody"],
                         "_own_clauses": [], "touchpoints": rem_tps,
+                        "touchpoint_evidence": _evidence_for(rem_tps, d["tp_evidence"]),
                     })
                     claimed_by_pieces.append(list(d["tps"]))
                 rem = _remainder_piece(prd, {
                     "section": p["section"], "touchpoints": tps,
+                    "touchpoint_evidence": tp_evidence,
                     "_preamble": split_framing, "_level_clauses": list(unplaced),
                     "_gate_text": gate_text, "_design_text": design_text,
                     "_gate_blocker": gate["blocker"] if gate else "",
@@ -13745,6 +13896,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     "clauses": list(unplaced),
                     "acceptance": list(unplaced),
                     "touchpoints": rem["touchpoints"],
+                    "touchpoint_evidence": rem["touchpoint_evidence"],
                     "touchpoints_inherited": not remainder_pieces,
                     "description": rem["description"],
                     "blocker": rem["blocker"],
@@ -13785,6 +13937,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         sub["touchpoints_inherited_paths"] = list(dict.fromkeys(
                             [*sub.get("touchpoints_inherited_paths", []), *borrowed]))
                 sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *extra]))
+                sub["touchpoint_evidence"] = _evidence_for(
+                    sub["touchpoints"], sub["touchpoint_evidence"],
+                    _given_evidence(extra, "on the section's `Touches:` line"))
             claimed_by_pieces = [list(dict.fromkeys([*c, *touches])) for c in claimed_by_pieces]
         # GRPH-2512. A piece that borrowed paths is filed blocked naming them, so it is
         # never mistaken for one that resolved its own.
@@ -13799,8 +13954,18 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if add_mode and sub_items:
             for sub in sub_items:
                 sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *given]))
+                sub["touchpoint_evidence"] = _evidence_for(
+                    sub["touchpoints"], sub["touchpoint_evidence"],
+                    _given_evidence(given, "given by the caller"))
             claimed_by_pieces = [
                 list(dict.fromkeys([*c, *given])) for c in claimed_by_pieces]
+        # GRPH-2886. Last, over the paths as they will be filed. The remainder checks its
+        # own when it is built, here and again at filing.
+        for sub in sub_items:
+            if not sub.get("remainder"):
+                bare_paths = _unevidenced_blocker(
+                    sub["touchpoints"], sub["touchpoint_evidence"])
+                sub["blocker"] = f"{sub['blocker']}\n{bare_paths}".strip()
         # GRPH-2730. The same ordering the filing writes, shown before anything is
         # created: the heading of the piece before this one it shares files with, or
         # None. Always present on a piece — None means no shared-file dependency.
@@ -13968,14 +14133,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if sub_items:
             unassigned.extend(c for c in split_lost if c not in unassigned)
         if split_ui and design is not None:
+            # GRPH-2893. With no web path and no frontend file in the graph the UI
+            # item has no touchpoints. It is filed blocked for that, as a section is.
+            ui_tps = _ui_row_touchpoints(db, prd, web_tps)
             ui_items.append({
                 "section": p["section"],
                 "title": f"Implement: {p['section']} UI",
                 "description": _ui_description(prd, body, design, context),
-                "touchpoints": web_tps or ["web/"],
+                "touchpoints": ui_tps,
                 "depends_on": p["section"],
                 "fidelity": "high",
                 "acceptance": [f"{name} matches the design" for name in design["pages"]],
+                "blocked": not ui_tps,
+                "blocker": "" if ui_tps else _NO_TP_PROPOSED,
             })
         elif design is not None:
             ui_skipped.append({"section": p["section"], "why": _UI_ALREADY_WEB})
@@ -13987,7 +14157,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 "section": p["section"],
                 "title": f"Implement: {p['section']}",
                 "description": described,
-                "touchpoints": [t for t in tps if _is_web_touchpoint(t)] or ["web/src/"],
+                "touchpoints": _ui_row_touchpoints(db, prd, tps),
                 "depends_on": p["section"],
                 "fidelity": reading["fidelity"],
                 "acceptance": clauses,
@@ -14257,6 +14427,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     prd_id=prd.id, prd_section=ui["section"],
                     reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
                 )
+                if ui.get("blocked"):
+                    item.status, item.blocker = "blocked", ui["blocker"]
                 item.prd_section_hash = section_fingerprint(prd.body or "", ui["section"])
                 db.commit()
                 for parent_id in parent_ids:
