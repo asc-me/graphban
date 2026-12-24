@@ -13,7 +13,7 @@ export const TOKENS = parseThemeTokens(CSS);
 
 export function parseThemeTokens(css: string): Record<string, string> {
   const tokens: Record<string, string> = {};
-  for (const m of css.matchAll(/--([a-z0-9-]+):\s*([^;]+);/gi)) {
+  for (const m of css.matchAll(/--([a-z0-9_-]+):\s*([^;]+);/gi)) {
     tokens[m[1]!] = m[2]!.trim();
   }
   return tokens;
@@ -169,5 +169,20 @@ describe("design token foundation (GRPH-908)", () => {
 
   it("page has a film-grain overlay (SVG noise on body) (GRPH-937)", () => {
     expect(CSS).toMatch(/body::before\s*\{[^}]*url\(/s);
+  });
+});
+
+describe("kit state tokens (PRD-144)", () => {
+  it.each([
+    ["color-st-unstick", "#6fe0c8"],
+    ["color-st-escalated", "#ff9f6b"],
+    ["color-st-needs_you", "#ff8f8f"],
+  ] as const)("%s is %s and reads at 4.5:1 on the app background", (key, hex) => {
+    expect(TOKENS[key]).toBe(hex);
+    expect(contrastRatio(TOKENS[key]!, TOKENS["color-bg"]!)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("st-needs_you shares its hex with ty-bug — accepted, because the word is always beside it", () => {
+    expect(TOKENS["color-st-needs_you"]).toBe(TOKENS["color-ty-bug"]);
   });
 });
