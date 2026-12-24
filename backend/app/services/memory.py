@@ -3202,6 +3202,8 @@ def stale_list(db: Session, project_id: str | None) -> list[dict]:
 
 # Postgres advisory-lock key for the judge refresh: one runner across every API worker.
 _JUDGE_REFRESH_LOCK = 1242
+#: What `pg_stat_activity` shows for the connection that holds that lock.
+JUDGE_REFRESH_APPLICATION = "graphban:judge_refresh"
 
 
 def refresh_judgements(db: Session, project_id: str | None = None) -> int:
@@ -3220,21 +3222,53 @@ def refresh_judgements(db: Session, project_id: str | None = None) -> int:
 
 
 def run_judge_refresh(db: Session) -> int:
-    """`refresh_judgements` behind a single-runner guard. On Postgres a transaction-scoped
-    advisory lock held on its OWN connection: a second worker's pass finds it taken and does
-    nothing, and the lock cannot outlive the pass (closing the connection ends the
-    transaction) even though the judges commit on the session's connection meanwhile.
+    """`refresh_judgements` behind a single-runner guard. On Postgres a SESSION-level
+    advisory lock on its OWN connection: a second worker's pass finds it taken and does
+    nothing, and the judges commit on the session's connection meanwhile.
+
+    The lock is the session's, not a transaction's (GRPH-2797). The transaction-scoped one
+    this replaced kept its connection `idle in transaction` for as long as the judge models
+    took, which holds a snapshot open on the hottest tables and is exactly what
+    `idle_in_transaction_session_timeout` exists to end. Here the try-lock is committed at
+    once, so the connection sits plain `idle`, named `JUDGE_REFRESH_APPLICATION`, and the
+    `finally` gives the lock back whether the pass returned or raised. A process that dies
+    drops the connection, and Postgres drops the lock with it.
     SQLite is one process; nothing to arbitrate."""
     bind = db.get_bind()
     if bind.dialect.name != "postgresql":
         return refresh_judgements(db)
-    with bind.connect() as lock_conn, lock_conn.begin():
-        got = lock_conn.execute(
-            text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _JUDGE_REFRESH_LOCK}
-        ).scalar()
-        if not got:
-            return 0
-        return refresh_judgements(db)
+    with bind.connect() as lock_conn:
+        got = False
+        try:
+            lock_conn.execute(text(f"SET application_name = '{JUDGE_REFRESH_APPLICATION}'"))
+            got = bool(lock_conn.execute(
+                text("SELECT pg_try_advisory_lock(:k)"), {"k": _JUDGE_REFRESH_LOCK}
+            ).scalar())
+            lock_conn.commit()  # no transaction stays open under the lock
+            return refresh_judgements(db) if got else 0
+        finally:
+            _release_judge_lock(lock_conn, got)
+
+
+def _release_judge_lock(lock_conn, got: bool) -> None:
+    """Unlock and un-name the lock connection before the pool takes it back.
+
+    Closing a pooled connection does not end its Postgres session, so a lock or a name left
+    on it would outlive the pass: the next pass on another connection would find the lock
+    taken for good. If the release itself fails the connection is invalidated, which closes
+    the session and frees the lock that way. The release never replaces the pass's own error.
+    """
+    try:
+        lock_conn.rollback()
+        if got:
+            lock_conn.execute(
+                text("SELECT pg_advisory_unlock(:k)"), {"k": _JUDGE_REFRESH_LOCK})
+        lock_conn.execute(text("RESET application_name"))
+        lock_conn.commit()
+    except Exception:  # noqa: BLE001 — see the docstring
+        logger.warning("judge refresh lock release failed; dropping its connection",
+                       exc_info=True)
+        lock_conn.invalidate()
 
 
 def queue_counts(db: Session, project_id: str | None) -> dict:
