@@ -11511,23 +11511,96 @@ _LISTED_HEADING = r"[A-Za-z0-9][\w-]*(?:[ \t]+[\w-]+){0,2}"
 _LIST_JOIN = r"(?:\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+)"
 
 
-def _cited_as_heading(text: str, title: str) -> re.Match[str] | None:
-    """The match when `text` names `title` as a heading, else None.
+def _cited_as_heading(text: str, title: str) -> list[tuple[re.Match[str], str]]:
+    """`(match, kind)` for each place `text` names `title` as a heading.
 
-    Quotes (`"Test"`, `'Test'`, `` `Test` ``) or "the Test section". A bare use of
-    the word is ordinary prose, not a dependency on that section (GRPH-2767).
+    `kind` is how: "quoted" (`"Test"`, `'Test'`), "backticked" (`` `Test` ``), "linked"
+    (`[Test](#test)`, `[[Test]]`), "section" ("the Test section") or "see_or_in" ("see
+    Consent", "in Consent", with the heading's own capitals). A bare use of the word is
+    ordinary prose, not a dependency on that section (GRPH-2767, GRPH-2894).
     The match is on `text`, so its span can take part in longest-heading-wins.
     """
     words = _heading_words(title)
     if not words:
-        return None
-    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
-    quoted = re.search(
-        rf"""(?<![A-Za-z0-9])["'`\u201c\u2018]({inner})["'`\u201d\u2019](?![A-Za-z0-9])""",
-        text or "", re.IGNORECASE)
-    if quoted:
-        return quoted
-    return _cited_as_section(text, inner)
+        return []
+    text = text or ""
+    whole = _HEADING_JOIN.join(re.escape(w) for w in words)
+    # "the sync contract section" cites `The sync contract`: the article is not said twice.
+    bare = words[1:] if len(words) > 1 and words[0].lower() in {"a", "an", "the"} else words
+    inner = _HEADING_JOIN.join(re.escape(w) for w in bare)
+    if bare is not words:
+        inner = rf"(?:{re.escape(words[0])}\s+)?{inner}"
+    # A citation may keep the heading's own number: `see "7. Non-goals"`.
+    number = r"(?:\d+(?:\.\d+)*[.)]?\s+)?"
+    out: list[tuple[re.Match[str], str]] = []
+    for kind, pattern in (
+        ("quoted", rf"""(?<![A-Za-z0-9])["'\u201c\u2018]{number}({inner})"""
+                   r"""["'\u201d\u2019](?![A-Za-z0-9])"""),
+        ("backticked", rf"(?<![A-Za-z0-9])`{number}({inner})`(?![A-Za-z0-9])"),
+        ("linked", rf"\[\[?{number}({inner})\](?:\]|\(#|\[)"),
+        ("linked", rf"\]\(#(?:\d[\d-]*-)?({inner})\)"),
+    ):
+        out.extend((m, kind) for m in re.finditer(pattern, text, re.IGNORECASE))
+    section = _cited_as_section(text, inner)
+    if section:
+        out.append((section, "section"))
+    # A common word is a control as often as a section: P138's "the last Test on that
+    # machine (see Test)" is the button (GRPH-2767), so those need one of the forms above.
+    if not _common_word_heading(title):
+        out.extend(
+            (m, "see_or_in") for m in re.finditer(
+                rf"(?<![A-Za-z0-9])(?:see|in)\s+{number}({whole})(?![A-Za-z0-9])",
+                text, re.IGNORECASE)
+            if _keeps_heading_capitals(m.group(1), words))
+    return out
+
+
+def _keeps_heading_capitals(written: str, words: list[str]) -> bool:
+    """True when `written` has a capital everywhere the heading (`words`) has one.
+
+    False for a heading with no capital at all: written as itself it reads the same as
+    prose, so only a citation can tell the two apart.
+    """
+    said = _heading_words(written)
+    capitals = [i for i, w in enumerate(words) if w[:1].isupper()]
+    return bool(capitals) and len(said) == len(words) and all(
+        said[i][:1].isupper() for i in capitals)
+
+
+#: Text ending where a sentence, a line or a list item begins. A capital after it is the
+#: sentence's, not the heading's.
+_SENTENCE_START = re.compile(
+    r"(?:\A|\n|[.!?:])[\s>|*_+\-(\"'\u201c\u2018]*(?:\d+[.)]\s+|\[[ xX]\]\s+)?[*_]*\Z")
+_DEPENDS_ON_LABEL = re.compile(r"\bdepends\s+on:\s*\Z", re.IGNORECASE)
+
+
+def _written_as_heading(text: str, title: str) -> list[re.Match[str]]:
+    """Each place `text` writes `title` with the heading's capitals, uncited (GRPH-2894).
+
+    "Issue it after Auth approves" names the section Auth. "consent" for a section headed
+    `Consent` is a common noun, and so is a "Consent" that only opens a sentence: when the
+    first word carries the heading's only capital, a sentence start says nothing.
+    """
+    matcher = _heading_matcher(title)
+    if matcher is None:
+        return []
+    words = _heading_words(title)
+    only_first = not any(w[:1].isupper() for w in words[1:])
+    numbered = _SECTION_NUMBER.match(title or "")
+    out: list[re.Match[str]] = []
+    for m in matcher.finditer(text or ""):
+        if not _keeps_heading_capitals(m.group(0), words):
+            continue
+        before = text[:m.start()]
+        # "Depends on 7. Drain record": the full stop is the heading's number, not the
+        # end of a sentence.
+        if numbered and before.endswith(numbered.group(0).lstrip()):
+            before = before[:-len(numbered.group(0).lstrip())]
+        if (only_first and _SENTENCE_START.search(before)
+                and not _DEPENDS_ON_LABEL.search(before)):
+            continue
+        out.append(m)
+    return out
 
 
 def _cited_as_section(text: str, inner: str) -> re.Match[str] | None:
@@ -11565,19 +11638,28 @@ def _product_name_heading(title: str, texts) -> bool:
     return word[:1].isupper() and any(f"`{word.lower()}`" in (t or "") for t in texts)
 
 
-def _cited_product_section(text: str, title: str) -> re.Match[str] | None:
-    """The match when `text` refers to the SECTION a product name heads, else None.
+def _cited_product_section(text: str, title: str) -> tuple[re.Match[str], str] | None:
+    """`(match, kind)` when `text` refers to the SECTION a product name heads, else None.
 
     "the GitHub section", "as in GitHub", "see GitHub", "GitHub above", or the heading in
     quotes as it is written. A backticked `github` is a stored value and "GitHub and
     GitLab" is two products; neither says this section builds on that one.
     """
     word = re.escape(_heading_words(title)[0])
-    return _cited_as_section(text, word) or re.search(
-        rf"""["\u201c]{word}["\u201d]"""
-        rf"|(?<![A-Za-z0-9])(?:[Aa]s in|[Ss]ee|[Ss]ection)\s+{word}(?=\s*(?:[.,;:)]|$))"
-        rf"|(?<![A-Za-z0-9]){word}\s+(?:above|below)\b",
-        text or "", re.MULTILINE)
+    section = _cited_as_section(text, word)
+    if section:
+        return section, "section"
+    for kind, pattern in (
+        ("quoted", rf"""["\u201c]({word})["\u201d]"""),
+        ("linked", rf"\[\[?({word})\](?:\]|\(#)"),
+        ("see_or_in",
+         rf"(?<![A-Za-z0-9])(?:[Aa]s in|[Ss]ee|[Ss]ection)\s+({word})(?=\s*(?:[.,;:)]|$))"),
+        ("section", rf"(?<![A-Za-z0-9])({word})\s+(?:above|below)\b"),
+    ):
+        found = re.search(pattern, text or "", re.MULTILINE)
+        if found:
+            return found, kind
+    return None
 
 
 def _heading_matcher(title: str) -> re.Pattern[str] | None:
@@ -11669,27 +11751,96 @@ def _name_pattern(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _reference(text: str, target: str, heading, defined, subject=None) -> tuple[str, str] | None:
-    """`(why, matched)` for the strongest way `text` builds on `target`, else None.
+def _reference(
+    text: str, target: str, heading, defined, subject=None,
+) -> tuple[str, str, str] | None:
+    """`(why, matched, kind)` for the strongest way `text` builds on `target`, else None.
 
-    `heading` is the heading text already matched in `text` (longest-match-wins, resolved
-    by the caller), or None. Naming the heading beats naming the subject its heading is
+    `heading` is `(matched, kind)` for the heading text already matched in `text`
+    (longest-match-wins, resolved by the caller), or None. Naming the heading beats naming the subject its heading is
     built from ("chat" for "Chat editing"), which beats consuming a record or route that
     target defines. A slice label and a bare command are not ways of building on a section.
     """
     if heading:
-        return f'body names the section heading "{target}"', heading
+        return f'body names the section heading "{target}"', *heading
     if subject is not None:
         found = subject.search(text)
         if found:
             return (f'body names "{found.group(0)}", the subject of section "{target}"',
-                    found.group(0))
+                    found.group(0), "subject")
     for name, kind, pattern in defined:
         found = pattern.search(text)
         if found:
             noun = {"record": "a record", "route": "a route"}.get(kind, "product code")
-            return f'body uses "{name}", which "{target}" defines as {noun}', found.group(0)
+            return f'body uses "{name}", which "{target}" defines as {noun}', found.group(0), kind
     return None
+
+
+def _heading_hits(
+    text: str, order: list[str], products: set[str], *, prose: bool = False,
+) -> dict[str, tuple[str, str]]:
+    """`{section: (matched, kind)}` for each heading in `order` that `text` refers to.
+
+    Longest heading wins: a shorter heading matched inside a longer one names the longer
+    section, not the shorter. "Issue Auth tokens to each caller" (Auth tokens' own clause)
+    is not a reference to "Auth" or "Tokens" (GRPH-2731).
+
+    The heading's words in running prose are not a reference: "consent" says nothing about
+    a section headed `Consent` (GRPH-2894). `prose=True` counts them too, as kind "prose",
+    for the caller asking which sections share a subject rather than which wait on which.
+    """
+    matches: dict[str, list[tuple[re.Match[str], str]]] = {}
+    spans: list[tuple[int, int, str]] = []
+    for other in order:
+        matcher = _heading_matcher(other)
+        if matcher is None:
+            continue
+        if other in products:
+            # GRPH-2808. Neither is a product's name in a list or a comparison.
+            cited = _cited_product_section(text, other)
+            found = [cited] if cited else []
+        else:
+            found = _cited_as_heading(text, other)
+            # GRPH-2767. "Test" is a button as often as a section, so a common word
+            # needs the citation even with its capital.
+            if not _common_word_heading(other):
+                said = list(matcher.finditer(text))
+                found += [(m, "capitalised") for m in _written_as_heading(text, other)]
+                if prose:
+                    found += [(m, "prose") for m in said]
+                # Prose or not, a longer heading's words cover a shorter one inside them.
+                spans.extend((*m.span(), other) for m in said)
+        if found:
+            matches[other] = found
+            spans.extend((*_heading_span(m), other) for m, _kind in found)
+    hits: dict[str, tuple[str, str]] = {}
+    for other, found in matches.items():
+        for m, kind in found:
+            start, end = _heading_span(m)
+            if any(by != other and s <= start and end <= e and (e - s) > end - start
+                   for s, e, by in spans):
+                continue
+            hits[other] = (m.group(0), kind)
+            break
+    return hits
+
+
+def _product_headings(order: list[str], bodies: dict[str, str]) -> set[str]:
+    return {s for s in order if _product_name_heading(s, bodies.values())}
+
+
+def section_mentions(
+    order: list[str], bodies: dict[str, str], proposed: set[str],
+) -> set[tuple[str, str]]:
+    """`(section, other)` where a section's text says another's heading, prose included.
+
+    Not a dependency (GRPH-2894). It is what tells a clause-less `## Decisions` whose
+    bullets open "Undo restores the repo files" from a section nothing else is about.
+    """
+    products = _product_headings(order, bodies)
+    return {(dep, other) for dep in order if dep in proposed and bodies.get(dep)
+            for other in _heading_hits(bodies[dep], order, products, prose=True)
+            if other != dep}
 
 
 def propose_section_links(
@@ -11701,7 +11852,9 @@ def propose_section_links(
     `depends_on`**: the section whose body names the other's heading, names the subject
     an earlier gerund heading is built from ("chat" for "Chat editing", GRPH-2731), or
     consumes a record or route the other defines. "Draining the line" naming "The line"
-    makes the drain the dependent. D4 filing into the import run D3 defines makes D4
+    makes the drain the dependent. "the line" in running prose names nothing: the heading
+    has to be cited or written with its capitals (`_heading_hits`, GRPH-2894). Each edge's
+    ``reference`` says which kind of reference matched. D4 filing into the import run D3 defines makes D4
     the dependent.
 
     Mentioning a slice label or a command is not an edge. An edge whose far end is not
@@ -11721,8 +11874,7 @@ def propose_section_links(
         defined[section].append((name, kind, _name_pattern(name)))
     for section in order:
         defined[section].sort(key=lambda triple: triple[0].lower())
-    matchers = {s: _heading_matcher(s) for s in order}
-    products = {s for s in order if _product_name_heading(s, bodies.values())}
+    products = _product_headings(order, bodies)
     rank = {s: i for i, s in enumerate(order)}
     subjects: dict[str, re.Pattern[str]] = {}
     for section in order:
@@ -11737,38 +11889,7 @@ def propose_section_links(
         text = bodies.get(dep, "")
         if not text or dep not in proposed:
             continue
-        # Longest heading wins: a shorter heading matched inside a longer one names the
-        # longer section, not the shorter. "Issue Auth tokens to each caller" (Auth
-        # tokens' own clause) is not a reference to "Auth" or "Tokens" (GRPH-2731).
-        matches: dict[str, list[re.Match]] = {}
-        spans: list[tuple[int, int]] = []
-        for other in order:
-            matcher = matchers[other]
-            if matcher is None:
-                continue
-            # GRPH-2767. A one-word common heading ("Test") is ordinary prose
-            # unless the body names it as a heading.
-            if other in products:
-                # GRPH-2808. Neither is a product's name in a list or a comparison.
-                cited = _cited_product_section(text, other)
-                found = [cited] if cited else []
-            elif _common_word_heading(other):
-                cited = _cited_as_heading(text, other)
-                found = [cited] if cited else []
-            else:
-                found = list(matcher.finditer(text))
-            if found:
-                matches[other] = found
-                spans.extend(map(_heading_span, found))
-        heading_hit: dict[str, str] = {}
-        for other, found in matches.items():
-            for m in found:
-                start, end = _heading_span(m)
-                if any(s <= start and end <= e and (e - s) > end - start
-                       for s, e in spans):
-                    continue
-                heading_hit[other] = m.group(0)
-                break
+        heading_hit = _heading_hits(text, order, products)
         for target in order:
             if target == dep or (dep, target) in seen:
                 continue
@@ -11781,9 +11902,9 @@ def propose_section_links(
             if hit is None:
                 continue
             seen.add((dep, target))
-            why, matched = hit
+            why, matched, kind = hit
             edge = {"section": dep, "depends_on": target, "why": why, "matched": matched,
-                    "inferred": True}
+                    "reference": kind, "inferred": True}
             # A target with tracked work already is still an edge (GRPH-1995): create writes
             # it onto the item covering that section. A rerun after a create that filed S1
             # and was cut off used to drop every "depends on S1" link here.
@@ -11882,7 +12003,7 @@ def propose_creation_links(
     seen = {(e["section"], e["depends_on"]) for e in existing}
     edges: list[dict] = []
 
-    def link(dep: str, target: str, why: str, matched: str) -> None:
+    def link(dep: str, target: str, why: str, matched: str, reference: str) -> None:
         # `target in no_acceptance` is still reachable once no clause-less section can own a
         # path create (GRPH-2049): a new record's introducer (the GRPH-1988 loop below) is
         # any section whose evidence lists it, clause-less or not.
@@ -11890,7 +12011,7 @@ def propose_creation_links(
             return
         seen.add((dep, target))
         edges.append({"section": dep, "depends_on": target, "why": why, "matched": matched,
-                      "inferred": True})
+                      "reference": reference, "inferred": True})
 
     owned: list[tuple[str, str, str]] = []
     for path, rows in creators.items():
@@ -11941,7 +12062,7 @@ def propose_creation_links(
                                  "that one rather than creating it too")
             link(section, owner,
                  f'would also create `{path}` for `{name}`; "{owner}" owns that create',
-                 path)
+                 path, "same_create")
     for path, name, owner in owned:
         pattern = _name_pattern(name)
         for dep in order:
@@ -11950,7 +12071,8 @@ def propose_creation_links(
             found = pattern.search(texts.get(dep, ""))
             if found:
                 link(dep, owner,
-                     f'invokes `{name}`, which "{owner}" creates (`{path}`)', found.group(0))
+                     f'invokes `{name}`, which "{owner}" creates (`{path}`)', found.group(0),
+                     "invokes_created")
     # GRPH-1988. A record the PRD lists as new ("Links, threads, messages and suggestions
     # are new records") is introduced by one section (`new_record_owners`); every other
     # section whose text uses it builds on that one.
@@ -11965,7 +12087,7 @@ def propose_creation_links(
                     if found:
                         link(dep, owner,
                              f'uses the {name}, a new record "{owner}" introduces '
-                             f'(`{entry["path"]}`)', found.group(0))
+                             f'(`{entry["path"]}`)', found.group(0), "new_record")
     return edges
 
 
@@ -12156,7 +12278,8 @@ def propose_introduced_links(
                     edge = {"section": dep, "depends_on": target,
                             "why": f'body uses "{found.group(0)}", which "{target}" '
                                    f'introduces as "{subject}"',
-                            "matched": found.group(0), "inferred": True}
+                            "matched": found.group(0), "reference": "introduced_name",
+                            "inferred": True}
                     if target not in proposed:
                         edge["existing"] = True
                     edges.append(edge)
@@ -12224,7 +12347,7 @@ def propose_shared_file_links(
                 "section": later, "depends_on": earlier,
                 "why": (f"shares files with {earlier} ({named}), "
                         "so it builds after it"),
-                "matched": named, "inferred": True,
+                "matched": named, "reference": "shared_file", "inferred": True,
             })
     return edges
 
@@ -12558,13 +12681,13 @@ def propose_vocabulary_links(
             install.append(section)
     edges: list[dict] = []
 
-    def link(dep: str, target: str, why: str, matched: str) -> None:
+    def link(dep: str, target: str, why: str, matched: str, reference: str) -> None:
         if (dep == target or (dep, target) in seen or target in no_acceptance
                 or dep not in proposed or rank.get(target, 0) >= rank.get(dep, 0)):
             return
         seen.add((dep, target))
         edge = {"section": dep, "depends_on": target, "why": why, "matched": matched,
-                "inferred": True}
+                "reference": reference, "inferred": True}
         if target not in proposed:
             edge["existing"] = True
         edges.append(edge)
@@ -12583,7 +12706,7 @@ def propose_vocabulary_links(
                     link(dep, target,
                          f'body uses "{found.group(0)}", which "{target}" defines '
                          f"as the state `{token}`",
-                         found.group(0))
+                         found.group(0), "state")
                     linked = True
                     break
             if linked or target not in install:
@@ -12592,7 +12715,7 @@ def propose_vocabulary_links(
             if found:
                 link(dep, target,
                      f'body uses "{found.group(0)}", which "{target}" defines',
-                     found.group(0))
+                     found.group(0), "install_command")
     return edges
 
 
@@ -12628,6 +12751,9 @@ def _find_cycle(edges: list[dict]) -> list[str] | None:
     return None
 
 
+_LINK_REPORT_KEYS = ("section", "depends_on", "why", "matched", "reference")
+
+
 def break_link_cycles(edges: list[dict], order: list[str]) -> tuple[list[dict], list[dict]]:
     """`(kept, cycles)` — the edges with every cycle cut, and a report of each cut.
 
@@ -12656,7 +12782,7 @@ def break_link_cycles(edges: list[dict], order: list[str]) -> tuple[list[dict], 
                         if e["section"] == cut["depends_on"]
                         and e["depends_on"] == cut["section"]), None)
         if reverse is not None:
-            kept_link = {k: reverse[k] for k in ("section", "depends_on", "why", "matched")}
+            kept_link = {k: reverse[k] for k in _LINK_REPORT_KEYS if k in reverse}
             instead = (f'kept "{reverse["section"]}" depends on '
                        f'"{reverse["depends_on"]}" instead')
         else:
@@ -12664,7 +12790,7 @@ def break_link_cycles(edges: list[dict], order: list[str]) -> tuple[list[dict], 
             instead = "none was kept in its place"
         cycles.append({
             "cycle": path,
-            "cut": {k: cut[k] for k in ("section", "depends_on", "why", "matched")},
+            "cut": {k: cut[k] for k in _LINK_REPORT_KEYS if k in cut},
             "kept": kept_link,
             "reason": "proposed links must not form a cycle, so the edge pointing forward "
                       "through the document was cut rather than created; " + instead,
@@ -12739,6 +12865,7 @@ def apply_link_overrides(
             ignore(entry, "the dependent must be a section this decompose creates an item for")
         else:
             edge = {"section": dep, "depends_on": tgt, "inferred": False, "matched": "",
+                    "reference": "caller",
                     "why": str(entry.get("why") or "").strip() or "added by the caller"}
             # A target already covered by tracked work links to that work (GRPH-1995).
             if tgt not in proposed:
@@ -13418,12 +13545,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # be added to an approved PRD, and only a person could close it. Its text goes in
     # every item's framing context instead, as Problem and Goals do.
     # A section that already has standing items is a follow-up (GRPH-2036), not framing.
+    # Sharing a subject is enough here, so a heading's words in prose count (GRPH-2894).
+    related = {(e["section"], e["depends_on"]) for e in edges} | section_mentions(
+        universe, link_texts, proposed)
     carried = sorted(
         (s for s in clauseless
          if not by_name[s]["covering_count"]
-         and any((e["section"] == s and e["depends_on"] not in clauseless)
-                or (e["depends_on"] == s and e["section"] not in clauseless)
-                for e in edges)),
+         and any((a == s and b not in clauseless) or (b == s and a not in clauseless)
+                 for a, b in related)),
         key=wanted.index)
     if carried:
         wanted = [s for s in wanted if s not in carried]
@@ -13485,7 +13614,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     clock = _lap("links", clock)
     depends_by_section: dict[str, list[dict]] = {}
     for edge in edges:
-        entry = {"section": edge["depends_on"], "why": edge["why"], "matched": edge["matched"]}
+        entry = {"section": edge["depends_on"], "why": edge["why"], "matched": edge["matched"],
+                 "reference": edge["reference"]}
         if edge.get("existing"):
             entry["items"] = [key for _iid, key in covering.get(edge["depends_on"], [])]
         depends_by_section.setdefault(edge["section"], []).append(entry)
@@ -14200,7 +14330,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         depends_by_section = {}
         for edge in edges:
             entry = {"section": edge["depends_on"], "why": edge["why"],
-                     "matched": edge["matched"]}
+                     "matched": edge["matched"], "reference": edge["reference"]}
             if edge.get("existing"):
                 entry["items"] = [key for _iid, key in covering.get(edge["depends_on"], [])]
             depends_by_section.setdefault(edge["section"], []).append(entry)
@@ -14359,6 +14489,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 links_skipped.append({
                     "section": edge["section"], "depends_on": edge["depends_on"],
                     "why": edge["why"], "matched": edge["matched"],
+                    "reference": edge["reference"],
                     "reason": "an end of this link was not filed as an item",
                 })
                 continue
@@ -14380,12 +14511,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # can close one through a third. Nothing was written for this link.
                     links_skipped.append({
                         "section": edge["section"], "depends_on": edge["depends_on"],
-                        "why": edge["why"], "matched": edge["matched"], "reason": str(e),
+                        "why": edge["why"], "matched": edge["matched"],
+                        "reference": edge["reference"], "reason": str(e),
                     })
                     continue
                 linked.add((src[0], dst[0]))
                 links.append({"a": src[1], "b": dst[1], "section": edge["section"],
-                              "depends_on": edge["depends_on"], "why": edge["why"]})
+                              "depends_on": edge["depends_on"], "why": edge["why"],
+                              "reference": edge["reference"]})
         # GRPH-2634. A section that cites an open item for a surface depends on that item.
         # Each piece filed for the section carries the edge. A done or missing target is
         # not that work, so nothing is written.
@@ -14398,6 +14531,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     links_skipped.append({
                         "section": pr["section"], "depends_on": dep["item"],
                         "why": dep["why"], "matched": dep["item"],
+                        "reference": "cited_item",
                         "reason": "an end of this link was not an open filed item",
                     })
                     continue
@@ -14410,7 +14544,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         project_id=prd.project_id,
                     )
                     links.append({"a": src[1], "b": dep["item"], "section": pr["section"],
-                                  "depends_on": dep["item"], "why": dep["why"]})
+                                  "depends_on": dep["item"], "why": dep["why"],
+                                  "reference": "cited_item"})
         if ui_items:
             from app.services import links as links_svc
             for ui in ui_items:
