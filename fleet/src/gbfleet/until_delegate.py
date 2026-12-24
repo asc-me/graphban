@@ -1109,6 +1109,19 @@ def _free_and_blocked(clusters: dict) -> tuple[list[dict], list[dict]]:
     return free, blocked
 
 
+def _nobody_waits(cluster: dict) -> bool:
+    """A review cluster that keeps no sibling out (GRPH-2841).
+
+    The server lists the siblings each review hold strips in `held`. All empty means the
+    cluster is only the review items themselves, which are not build work: nothing is waiting,
+    so it is not contention. A row without `held` (an older server) is unknown, not empty."""
+    if set(cluster.get("held_by") or []) != {"review"}:
+        return False
+    rows = [h for h in cluster.get("held_because") or []
+            if isinstance(h, dict) and h.get("reserved") == "review"]
+    return bool(rows) and all(h.get("held") == [] for h in rows)
+
+
 def _holders_key(blocked: list[dict]) -> str:
     """What makes a contention report NEW: who holds it and how much. Deliberately excludes
     the countdown, which changes every second and would defeat the deduplication."""
@@ -1142,7 +1155,8 @@ def _waiting(blocked: list[dict], *, repeat: int = 0) -> str:
             + review
             + _merged_on(blocked)
             + "".join(f"; {h}" for c in blocked for h in _held_files(c))
-            + ". Not spawning into work that cannot be claimed")
+            + (". No other item waits on it" if blocked and all(map(_nobody_waits, blocked))
+               else ". Not spawning into work that cannot be claimed"))
 
 
 def _review_hold_clause(blocked: list[dict]) -> str:
@@ -1194,20 +1208,25 @@ def _overlapping(free: list[dict]) -> str:
     bounces the item naming the files, so the drain spawns rather than idling. Said, so the
     log shows two waves sharing a file on purpose rather than a lock that failed to hold.
 
-    GRPH-2818: an overlap the server marks `review` is a review member nobody is reviewing
-    (waiting on CI, say). It holds nothing, so it is said the same way, as "in review with
-    no live reviewer" rather than as a lease.
+    GRPH-2818, GRPH-2841: an overlap the server marks `review` is an item in review. It is
+    said the same way, naming the item and its live reviewer, or that it has none, rather
+    than as a lease.
     """
     shared = [c for c in free if c.get("soft_overlap")]
     rows = [o for c in shared for o in c["soft_overlap"] if isinstance(o, dict)]
     leases = sorted({str(o.get("by")) for o in rows if not o.get("review")})
-    reviews = sorted({str(o.get("by")) for o in rows if o.get("review")})
+    reviews = sorted({str(o.get("by")) for o in rows
+                      if o.get("review") and not o.get("live_holder")})
+    reviewed = sorted({f"{o.get('by')} by {o['live_holder']}" for o in rows
+                       if o.get("review") and o.get("live_holder")})
     pairs = [f"{o.get('reserved')} vs {o.get('area')}" for o in rows][:3]
     whom = []
     if leases:
         whom.append(f"soft leases held by {', '.join(leases)}")
     if reviews:
         whom.append(f"items in review with no live reviewer ({', '.join(reviews)})")
+    if reviewed:
+        whom.append(f"items in review with a live reviewer ({', '.join(reviewed)})")
     whom_said = " and ".join(whom) or "soft leases held by another agent"
     return (f"{len(shared)} cluster(s) overlap {whom_said} ({', '.join(pairs)}). Spawning anyway: "
             "git reports a real conflict at merge, and a conflict bounces the item")
@@ -1239,7 +1258,11 @@ def _held_files(cluster: dict) -> list[str]:
     out = []
     for h in cluster.get("held_because") or []:
         if isinstance(h, dict) and "holds" in h:
-            out.append(_holds_sentence(str(h.get("by") or "?"), list(h.get("holds") or [])))
+            holds = list(h.get("holds") or [])
+            # No files is two answers: the item holds none, or it declared none. The server's
+            # `rule` says which (GRPH-2841).
+            out.append(str(h["rule"]) if not holds and h.get("rule")
+                       else _holds_sentence(str(h.get("by") or "?"), holds))
     return out
 
 
@@ -3127,7 +3150,8 @@ def _wanted_workers(
     # GRPH-1832: a review hold nobody is reviewing is a wait for a reviewer, which the
     # unheld-review branch staffs. It still spawns no builder, but it is not contention.
     blocked_all = blocked
-    blocked = [c for c in blocked if not c.get("review_unstaffed")]
+    # GRPH-2841: nor is a review cluster that keeps nobody out.
+    blocked = [c for c in blocked if not c.get("review_unstaffed") and not _nobody_waits(c)]
     if total <= 0:
         if blocked:
             # Reported ON CHANGE, not every tick (GRPH-817). This loop polls once a second, so

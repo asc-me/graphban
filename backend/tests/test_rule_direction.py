@@ -10,8 +10,8 @@ def _draft(**kw):
 
 
 def test_every_primitive_declares_stage_and_direction():
-    # shared_files (GRPH-2610) is the one past the previous census.
-    assert len(rp.PRIMITIVES) == 19
+    # review_holds (GRPH-2841) is the one past the previous census.
+    assert len(rp.PRIMITIVES) == 20
     for p in rp.PRIMITIVES.values():
         assert p.stage in rp.STAGES and p.on_direction in rp.DIRECTIONS
 
