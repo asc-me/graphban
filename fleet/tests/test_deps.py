@@ -345,3 +345,174 @@ def test_no_pr_at_all_with_unmerged_sha_is_still_absent(tmp_path, monkeypatch):
 
     assert [d["id"] for d in absent] == ["SA-417"]
     assert unknown == []
+
+
+# --- GRPH-2895: the forge ANSWERING "no PR for that branch" is not a gh that could not be asked ---
+
+def _dep_on_branch(item_id, commit, branch="gone-branch"):
+    """Done, no PR recorded anywhere, but a `branch` — so `pr_selector` asks by branch."""
+    row = _dep(item_id, commit)
+    row["branch"] = branch
+    return row
+
+
+_UNSEEN = "0" * 40
+
+#: Both ways the forge says it: `gh pr view`'s sentence, and the REST read's.
+_FORGE_MISSES = [
+    "no PR for gone-branch: no pull requests found",
+    'no PR for gone-branch: no pull requests found for branch "gone-branch"',
+    'no PR for gone-branch: no open pull request found for branch "gone-branch"',
+]
+
+
+def _heard(monkeypatch):
+    from gbfleet import observe
+    heard = []
+    monkeypatch.setattr(observe, "emit", lambda event, **f: heard.append((event, f)))
+    return heard
+
+
+@pytest.mark.parametrize("miss", _FORGE_MISSES)
+def test_a_forge_miss_with_a_commit_this_clone_never_saw_is_unknown(tmp_path, monkeypatch, miss):
+    """THE CASE (the probe on the item). Done, `branch: gone-branch`, no PR recorded, one
+    attested commit not in the clone, and the forge answers that the branch has no PR. That is
+    "no PR": ancestry decides, and an unseen commit is `unknown`. It was `absent` with "the
+    merge state of gone-branch could not be read", every cycle, for ever once the branch was
+    deleted. Sabotage: make `_forge_said_no_pr` return False → absent holds SA-417."""
+    from gbfleet import propose as propose_mod
+
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, miss))
+    heard = _heard(monkeypatch)
+
+    absent, unknown = deps.check(
+        Planner([_dep_on_branch("SA-417", _UNSEEN)]), "SA-420", repo, "main")
+
+    assert absent == [], f"the forge answered ({miss}); nothing is left to hold on: {absent}"
+    assert [d["id"] for d in unknown] == ["SA-417"]
+    assert "unresolved" not in unknown[0]
+    assert heard == [], f"no event may say the merge state went unread when gh answered: {heard}"
+
+
+@pytest.mark.parametrize("miss", _FORGE_MISSES)
+def test_a_forge_miss_with_a_commit_provably_not_in_the_base_is_absent(tmp_path, monkeypatch,
+                                                                       miss):
+    """The other half of ancestry-alone: the clone HAS the commit and it is not in the base.
+    Absent — and the hold says what it waits on (the commit reaching the base), not that gh
+    could not be read."""
+    from gbfleet import propose as propose_mod
+
+    repo = _repo(tmp_path)
+    stranded = _branch_commit(repo, "gone-branch")
+    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, miss))
+    heard = _heard(monkeypatch)
+
+    absent, unknown = deps.check(
+        Planner([_dep_on_branch("SA-417", stranded)]), "SA-420", repo, "main")
+
+    assert [d["id"] for d in absent] == ["SA-417"]
+    assert unknown == []
+    assert "unresolved" not in absent[0], f"gh answered; nothing was unread: {absent[0]}"
+    assert heard == [], f"no merge-state-unread event when gh answered: {heard}"
+    said = deps.hold_text("SA-420", absent, "main")
+    assert f"waiting on SA-417 ({stranded[:9]}) to reach main" in said
+    assert "could not be read" not in said and "gh" not in said.replace(deps.HOLD_MARK, "")
+
+
+#: Lookups that did NOT answer, asked by branch with no PR recorded. The last four carry
+#: `propose.view`'s "no PR for" prefix and are still not the forge saying there is no PR.
+_NOT_ASKED = [
+    "gh could not run: [Errno 2] No such file or directory: 'gh'",
+    "gh is not authenticated, so the PR for gone-branch could not be asked: gh auth login",
+    "API rate limit exceeded for installation ID 1",
+    "the PR read returned something that was not JSON",
+    "",
+    "no PR for gone-branch: error connecting to api.github.com",
+    "no PR for gone-branch: gh: Bad Gateway (HTTP 502)",
+    "no PR for gone-branch: gh: Not Found (HTTP 404)",
+    "no PR for gone-branch: 1",
+]
+
+
+@pytest.mark.parametrize("err", _NOT_ASKED)
+def test_a_gh_that_could_not_be_asked_about_a_branch_still_holds(tmp_path, monkeypatch, err):
+    """GRPH-2891 unchanged: the same dependency, but the lookup did not answer. It holds for
+    the cycle whether or not the clone has the commit, and the event quotes the lookup instead
+    of guessing "gh unavailable or rate-limited". Sabotage: accept any `no PR for` reason as
+    the forge's answer → the four prefixed cases land in `unknown`."""
+    from gbfleet import propose as propose_mod
+
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, err))
+    heard = _heard(monkeypatch)
+
+    absent, unknown = deps.check(
+        Planner([_dep_on_branch("SA-417", _UNSEEN)]), "SA-420", repo, "main")
+
+    assert [d["id"] for d in absent] == ["SA-417"], f"an unread lookup must hold: {err!r}"
+    assert unknown == []
+    assert absent[0]["unresolved"] == "the merge state of gone-branch could not be read"
+    assert [e for e, _ in heard] == ["dependency_merge_state_unread"]
+    detail = heard[0][1]["detail"]
+    assert (err[:200] or "the lookup gave no reason") in detail, detail
+    assert "gh unavailable or rate-limited" not in detail
+
+
+def _gh_answering(monkeypatch, answer):
+    """The real `propose.view` over a faked `gh`: every REST read gets `answer`.
+
+    Its callers carry `@pytest.mark.rest_pr_reads`: without it conftest keeps PR reads on the
+    old `gh pr view` argv, and the sentence under test — the REST read's miss — is never made.
+    """
+    from gbfleet import github_pulls
+    from gbfleet import propose as propose_mod
+
+    asked = []
+
+    def fake_gh(repo, *args, timeout=60.0):
+        asked.append(args)
+        return answer
+
+    github_pulls.clear()
+    monkeypatch.setattr(propose_mod, "_gh", fake_gh)
+    return asked
+
+
+@pytest.mark.rest_pr_reads
+def test_the_real_lookup_of_a_branch_with_no_pr_is_read_as_the_forge_answering(tmp_path,
+                                                                             monkeypatch):
+    """Not a stubbed sentence: the REST listing for the branch comes back empty, and whatever
+    `propose.view` makes of that must be what `deps` recognises. If the miss is ever reworded
+    in `github_pulls` or `propose`, this is the test that says the dependency is held again."""
+    repo = _repo(tmp_path)
+    asked = _gh_answering(monkeypatch, subprocess.CompletedProcess(["gh"], 0, "[]", ""))
+    heard = _heard(monkeypatch)
+
+    absent, unknown = deps.check(
+        Planner([_dep_on_branch("SA-417", _UNSEEN)]), "SA-420", repo, "main")
+
+    assert asked and all(a[0] == "api" for a in asked), f"not the REST read: {asked}"
+    assert absent == [], f"an empty listing is the forge saying no PR: {absent}"
+    assert [d["id"] for d in unknown] == ["SA-417"]
+    assert heard == []
+
+
+@pytest.mark.rest_pr_reads
+def test_the_real_lookup_that_cannot_reach_the_forge_holds(tmp_path, monkeypatch):
+    """The same real path with the forge unreachable: `propose.view` still starts its reason
+    `no PR for gone-branch:`, and that prefix alone must not free the dependant."""
+    repo = _repo(tmp_path)
+    asked = _gh_answering(monkeypatch, subprocess.CompletedProcess(
+        ["gh"], 1, "", "error connecting to api.github.com\ncheck your internet connection"))
+    heard = _heard(monkeypatch)
+
+    absent, unknown = deps.check(
+        Planner([_dep_on_branch("SA-417", _UNSEEN)]), "SA-420", repo, "main")
+
+    assert asked and all(a[0] == "api" for a in asked), f"not the REST read: {asked}"
+    assert [d["id"] for d in absent] == ["SA-417"]
+    assert unknown == []
+    assert "could not be read" in absent[0]["unresolved"]
+    assert [e for e, _ in heard] == ["dependency_merge_state_unread"]
+    assert "check your internet connection" in heard[0][1]["detail"]

@@ -605,3 +605,85 @@ def test_a_refused_outcome_post_backs_off_instead_of_going_every_poll(db, fake, 
     db.expire_all()
     assert all(r.reported is False for r in db.scalars(select(SyncProposal)).all())
 
+
+def test_a_create_outcome_names_the_item_only_after_the_capability_is_advertised(
+        db, fake, linked, monkeypatch):
+    from app.services import box_push
+    mapping = _mapping(db, linked.cloud_project_id)
+    first = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                     payload={"title": "No cap", "tags": ["a"]})
+    out = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    assert "item_id" not in out[0]
+    # Nor does sending the stored outcome again, which is a second place the capability gates.
+    again = proposals.apply_proposal(db, mapping, first, transport=fake.transport(), now=T0)
+    assert again == {"id": first["id"], "status": "applied"}
+    monkeypatch.setattr(box_push, "_proposal_item_seen", True)
+    second = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                      payload={"title": "With cap", "tags": ["keep"]})
+    out = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    row = db.scalars(select(Item).where(Item.title == "With cap")).one()
+    assert out[0]["id"] == second["id"] and out[0]["item_id"] == row.key
+    assert "keep" in row.tags
+    # A re-delivered create reports the same item.
+    again = proposals.apply_proposal(db, mapping, second, transport=fake.transport(), now=T0)
+    assert again["item_id"] == row.key
+    assert first["id"] != second["id"]
+
+
+def test_a_retried_create_outcome_still_names_the_item(db, fake, linked, monkeypatch):
+    """The first post fails, so the outcome goes out from the queue on the next pull."""
+    from app.services import box_push
+    monkeypatch.setattr(box_push, "_proposal_item_seen", True)
+    mapping = _mapping(db, linked.cloud_project_id)
+    old = _item(db, title="Edited")
+    create = _enqueue(fake, mapping.cloud_project_id, kind="create", payload={"title": "Made"})
+    comment = _enqueue(fake, mapping.cloud_project_id, kind="comment", target=_target(old),
+                       payload={"text": "hi"})
+    real = project_sync_client.report_outcomes
+    monkeypatch.setattr(project_sync_client, "report_outcomes",
+                        lambda db, **kw: SyncResult(status="unknown", reason="down"))
+    proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    db.expire_all()
+    assert db.get(SyncProposal, create["id"]).reported is False
+    # A retag moves the key and not the stored id. The console knows the item by its key.
+    db.get(Project, "core").tag = "NEW"
+    db.commit()
+
+    sent = []
+
+    def _up(db, *, project, outcomes, transport=None):
+        sent.extend(dict(o) for o in outcomes)
+        return real(db, project=project, outcomes=outcomes, transport=transport)
+
+    monkeypatch.setattr(project_sync_client, "report_outcomes", _up)
+    proposals.pull_project(db, db.get(SyncProject, "core"), now=T0 + timedelta(seconds=11),
+                           transport=fake.transport())
+    made = db.scalars(select(Item).where(Item.title == "Made")).one()
+    assert made.key.startswith("NEW-") and made.key != made.id
+    assert sorted(sent, key=lambda o: o["id"]) == sorted([
+        {"id": create["id"], "status": "applied", "item_id": made.key},
+        {"id": comment["id"], "status": "applied"},
+    ], key=lambda o: o["id"])
+    db.expire_all()
+    assert db.get(SyncProposal, create["id"]).reported is True
+
+
+def test_the_box_push_receipt_turns_item_naming_on_and_off():
+    from app.services import box_push
+
+    class _Receipt:
+        def __init__(self, caps):
+            self.caps = caps
+
+        def json(self):
+            return {"capabilities": self.caps}
+
+    box_push.reset_refusal()
+    try:
+        assert box_push.proposal_item_seen() is False
+        box_push._read_receipt(_Receipt(["box_build", "proposal_item_id"]))
+        assert box_push.proposal_item_seen() is True
+        box_push._read_receipt(_Receipt(["box_build"]))
+        assert box_push.proposal_item_seen() is False
+    finally:
+        box_push.reset_refusal()
