@@ -42,10 +42,11 @@ agent's writes are identical to a user's and appear instantly in the UI.
   versions, read with the same key, mean `get_item_details` would say the same about the
   item, so a poller that holds the last answer can skip the read. It moves on any change to
   the item's fields, evidence, claim, review claim, blocker, branch, links (including the
-  title and status at the far end), linked memory, requests and documents, and the item's
-  own delegations and attempts; also when a lease, review hold or bounce pin lapses on the
-  clock. A heartbeat moves it, because `claimed_at` moves. It does **not** move for the
-  parts of `brief` that are about the project or the caller: `tier` when a decider suggests
+  title and status at the far end), linked memory, requests and reference documents; also
+  when a lease, review hold or bounce pin lapses on the clock. A heartbeat moves it, because
+  `claimed_at` moves. It does **not** move for anything only the `brief` reports. That is
+  the item's own delegations and attempts, and the parts of `brief` that are about the
+  project or the caller: `tier` when a decider suggests
   it (basis `decider`, `holdout`, or `none` when the decider did not answer — a decider
   that comes back, or a changed threshold, moves the suggestion and not the version),
   `lane` and `checklist` where the project's path classes decide them, `measured_for_lane`,

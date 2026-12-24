@@ -4349,7 +4349,8 @@ def _columns(row, skip: frozenset[str] = frozenset()) -> list:
 
 
 def item_versions(db: Session, items: list[Item],
-                  readable: list[str] | None = None) -> dict[str, str]:
+                  readable: list[str] | None = None, *, loaded: dict | None = None
+                  ) -> dict[str, str]:
     """An opaque `version` per stored item id, equal only while `get_item_details` would say
     the same things about the item (GRPH-2795).
 
@@ -4361,18 +4362,20 @@ def item_versions(db: Session, items: list[Item],
 
     Covered: every column but the drag order; the parts of the read that move with no write to
     the item (a lapsed lease, review hold or bounce pin, a rebaselined PRD, a moved contract);
-    every link with its far end's title and status; linked memory, requests and reference
-    documents; and this item's own delegations and attempts, which the brief reports.
+    every link with its far end's title and status; linked memory, requests and the latest
+    version of each reference document.
 
-    NOT covered: what the brief says about the project or the caller rather than the item —
-    `tier` when a decider suggests it (basis `decider`, `holdout`, or `none` when the decider
-    did not answer: its configuration and whether it was reachable are not the item's),
-    `lane` and `checklist` where the project's path classes decide them, `measured_for_lane`,
-    `mix`, `spend.period_*`, `policy`, `profile`, `guidance`, and the rule modes (`test_scope`,
-    `found_bug`, and the `text` that states them). Any attempt in the project moves some of
-    those, and a version that followed them would send every supervisor back to re-reading
-    every item. So equal versions vouch for the read WITHOUT its brief (`include_brief:
-    false`) and for nothing in the brief beyond the item's own parts. A caller choosing on the
+    NOT covered: the `brief`, any of it. Most of it is about the project or the caller rather
+    than the item — `tier` when a decider suggests it (basis `decider`, `holdout`, or `none`
+    when the decider did not answer: its configuration and whether it was reachable are not
+    the item's), `lane` and `checklist` where the project's path classes decide them,
+    `measured_for_lane`, `mix`, `spend.period_*`, `policy`, `profile`, `guidance`, and the rule
+    modes (`test_scope`, `found_bug`, and the `text` that states them). Any attempt in the
+    project moves some of those, and a version that followed them would send every supervisor
+    back to re-reading every item. The rest is the item's own delegations and attempts, which
+    only the brief reports: following them moved the version under a read that had not
+    changed, and cost two statements on every page and every read. So equal versions vouch
+    for the read WITHOUT its brief (`include_brief: false`), exactly. A caller choosing on the
     brief reads it: gbfleet never reuses a read that carries one (`item_cache.ItemCache.holds`).
 
     `readable` is the viewer's scope, as for `render_ref`: a far item it hides goes in as the
@@ -4380,18 +4383,26 @@ def item_versions(db: Session, items: list[Item],
 
     A constant number of statements per page plus one per DISTINCT PRD, contract or
     cross-project link on it — never one per row.
+
+    `loaded` is for the read of ONE item that has these rows in hand already (`links`, `ends`,
+    `shards`, `requests`, `documents`, as `get_item_details` reads them): they are hashed as
+    given and not read a second time, so the version and the reply are made of the same rows
+    and the version adds no statement to that read (GRPH-2796 bounds it).
     """
+    if loaded is not None and len(items) != 1:
+        raise ValueError("`loaded` is one item's rows")
     out: dict[str, str] = {}
     for start in range(0, len(items), _VERSION_CHUNK):
-        out.update(_versions_of(db, items[start:start + _VERSION_CHUNK], readable))
+        out.update(_versions_of(db, items[start:start + _VERSION_CHUNK], readable, loaded))
     return out
 
 
-def _versions_of(db: Session, items: list[Item], readable: list[str] | None) -> dict[str, str]:
-    from app.models import AttemptTelemetry, Delegation, Document, MemoryShard, Request
-    from app.services import delegation as delegation_svc
+def _versions_of(db: Session, items: list[Item], readable: list[str] | None,
+                 loaded: dict | None = None) -> dict[str, str]:
+    from app.models import Document, MemoryShard, Request
     from app.services import documents as documents_svc
     from app.services import fleet as fleet_svc
+    from app.services import links as links_svc
     from app.services import prds as prd_svc
     from app.services import prioritization as prio_svc
     from app.services import project_links as project_links_svc
@@ -4402,54 +4413,59 @@ def _versions_of(db: Session, items: list[Item], readable: list[str] | None) -> 
         return {}
     parts: dict[str, list] = {i: [] for i in ids}
 
-    links = list(db.scalars(select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids)))
-                            .order_by(Link.id)))
-    far_ids = {end for link in links for end in (link.a, link.b)} - ids
-    known = {i.id: i for i in items}
-    far_ids = sorted(far_ids)
-    for start in range(0, len(far_ids), _VERSION_CHUNK):
-        known.update((far.id, far) for far in db.scalars(
-            select(Item).where(Item.id.in_(far_ids[start:start + _VERSION_CHUNK]))))
+    loaded = loaded or {}
+    links = loaded["links"] if "links" in loaded else list(db.scalars(
+        select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids))).order_by(Link.id)))
+    # Every endpoint in one read with its project, as `get_item_details` renders them
+    # (GRPH-2796): a lookup per far item would make the cost follow the links.
+    ends = loaded["ends"] if "ends" in loaded else links_svc.Endpoints(
+        db, {end for link in links for end in (link.a, link.b)}, readable)
     reaches: dict[str, list[str]] = {}
 
     def far_state(mine: Item, link: Link) -> list:
         far_id = link.b if link.a == mine.id else link.a
-        far = known.get(far_id)
+        far = ends.items.get(far_id)
         if far is None:  # a request, or a dangling edge
-            return [render_ref(db, far_id, readable)]
+            return [ends.ref(far_id)]
         if far.project_id == mine.project_id:
             return [far.key, far.title, far.status, far.decision, far.tags]
         # Another project's item: what the viewer may see of it, and whether it still blocks
         # here (which for a linked project waits on the merge, not on `done`).
         if mine.project_id not in reaches:
             reaches[mine.project_id] = project_links_svc.reaches(db, mine.project_id)
-        return [render_ref(db, far_id, readable), _far_meta(db, link, mine.id, readable),
+        return [ends.ref(far_id), _far_meta(ends, link, mine.id),
                 far.status, far.decision, far.tags, prio_svc.work_landed(far),
                 far.project_id in reaches[mine.project_id]]
 
+    known = {i.id: i for i in items}
     for link in links:
         for end in {link.a, link.b} & ids:
             parts[end].append(["link", _columns(link), far_state(known[end], link)])
-    for shard in db.execute(
-            select(MemoryShard.item_id, MemoryShard.id, MemoryShard.text, MemoryShard.source)
-            .where(MemoryShard.item_id.in_(ids),
-                   MemoryShard.status.notin_(HIDDEN_SHARD_STATUSES)).order_by(MemoryShard.id)):
+    shards = sorted(loaded["shards"], key=lambda sh: sh.id) if "shards" in loaded else db.execute(
+        select(MemoryShard.item_id, MemoryShard.id, MemoryShard.text, MemoryShard.source)
+        .where(MemoryShard.item_id.in_(ids),
+               MemoryShard.status.notin_(HIDDEN_SHARD_STATUSES)).order_by(MemoryShard.id))
+    for shard in shards:
         parts[shard.item_id].append(["shard", shard.id, shard.text, shard.source])
-    for req in db.scalars(select(Request).where(Request.linked_to.in_(ids))
-                          .order_by(Request.id)):
+    requests = sorted(loaded["requests"], key=lambda r: r.id) if "requests" in loaded else \
+        db.scalars(select(Request).where(Request.linked_to.in_(ids)).order_by(Request.id))
+    for req in requests:
         parts[req.linked_to].append(["request", req.key, req.title, req.type])
-    for doc in db.execute(
-            select(Document.item_id, Document.id, Document.title, Document.version)
-            .where(Document.kind == documents_svc.REFERENCE, Document.item_id.in_(ids))
-            .order_by(Document.id)):
-        parts[doc.item_id].append(["document", doc.id, doc.title, doc.version])
-    for row in db.scalars(select(Delegation).where(Delegation.item_id.in_(ids))
-                          .order_by(Delegation.id)):
-        # `state` as well as the columns: an open delegation expires with no write.
-        parts[row.item_id].append(["delegation", _columns(row), delegation_svc.state(row)])
-    for row in db.scalars(select(AttemptTelemetry).where(AttemptTelemetry.item_id.in_(ids))
-                          .order_by(AttemptTelemetry.id)):
-        parts[row.item_id].append(["attempt", _columns(row)])
+    # The latest version of each title, which is what `documents.references_for` reports.
+    if "documents" in loaded:
+        documents = {(items[0].id, doc["id"]): doc for doc in loaded["documents"]}
+    else:
+        latest: dict[tuple, dict] = {}
+        for doc in db.execute(
+                select(Document.item_id, Document.id, Document.project_id, Document.title,
+                       Document.version)
+                .where(Document.kind == documents_svc.REFERENCE, Document.item_id.in_(ids))
+                .order_by(Document.version)):
+            latest[(doc.item_id, doc.project_id, doc.title)] = {
+                "id": doc.id, "title": doc.title, "version": doc.version}
+        documents = {(key[0], doc["id"]): doc for key, doc in latest.items()}
+    for (owner, _), doc in sorted(documents.items()):
+        parts[owner].append(["document", doc["id"], doc["title"], doc["version"]])
 
     baselines: dict[str, str | None] = {}
     contracts: dict[tuple, dict] = {}
@@ -4485,10 +4501,6 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
         return None
-    # Taken BEFORE the reads below. A write that commits between the two then leaves newer
-    # content under an older version, which costs one extra read; the other order would file
-    # old content under the new version, and a caller would keep it (GRPH-2795).
-    version = item_versions(db, [item], readable)[item.id]
     # Query by the RESOLVED id, never the caller's string. `item_id` may be any form
     # that resolves — a key rendered under the project's current tag, a retired tag, or
     # a pre-tag legacy id — while these columns hold the frozen stored id. Using the
@@ -4507,17 +4519,25 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     # id, and finds them in the identity map only while something here references them.
     from app.services import links as links_svc
     ends = links_svc.Endpoints(db, {end for link in links for end in (link.a, link.b)}, readable)
+    from app.services import documents as documents_svc
+
+    references = documents_svc.references_for(db, item_id=item.id)
+    # From the rows this reply is built from, and BEFORE everything read below (GRPH-2795). A
+    # write that commits in between then leaves newer content under an older version, which
+    # costs one extra read; the other order would file old content under the new version, and
+    # a caller would keep it.
+    version = item_versions(db, [item], readable, loaded={
+        "links": links, "ends": ends, "shards": shards, "requests": reqs,
+        "documents": references})[item.id]
     # Built ON the shared renderer, not beside it. This read used to build its own dict, which
     # is how the intent hold, the bounce (GRPH-378/379), the branch (GRPH-752) and then the
     # project, touchpoints and PRD link (GRPH-821) each went missing from the read that calls
     # itself the full record. `test_item_details_full_record` asserts the superset now, so the
     # next field added to `item_dict` cannot skip this read again.
-    from app.services import documents as documents_svc
-
     out = item_dict(item)
     out.update({
         "version": version,
-        "reference_documents": documents_svc.references_for(db, item_id=item.id),
+        "reference_documents": references,
         "description": item.description,
         "blocker": item.blocker,
         "pr": item.pr,

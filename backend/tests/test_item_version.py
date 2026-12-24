@@ -109,6 +109,10 @@ WRITES = {
     "document": lambda db, item, other: documents_svc.put_document(
         db, project_id=item.project_id, kind="reference", body="notes", title="Notes",
         prd_id=None, item_id=item.id, created_by="agent-1"),
+}
+
+#: Writes only the brief reports. The read without its brief says the same after them.
+BRIEF_ONLY = {
     "delegation": _delegation,
     "attempt": lambda db, item, other: db.add(AttemptTelemetry(
         id="t-1", project_id=item.project_id, item_id=item.id, tokens_in=5,
@@ -126,6 +130,29 @@ def test_every_kind_of_write_moves_the_version(board, kind):
         db.commit()
     assert row() != held
     assert row(fields="full") == row() == read()
+
+
+@pytest.mark.parametrize("kind", list(BRIEF_ONLY))
+def test_what_only_the_brief_reports_moves_nothing(client, auth, board, kind):
+    """The version vouches for the read without its brief, and for exactly that: a version
+    that moved here would send a supervisor back for an answer that has not changed."""
+    read, row, item_id, other_id, proj = board
+    key = _key(client, auth, proj, fleet=True)
+    with SessionLocal() as db:
+        item_key = db.get(Item, item_id).key
+
+    def details(**args):
+        out = _ok(client, key, "get_item_details", {"id": item_key, **args})
+        out.pop("brief_ms")
+        return out
+
+    held, light, brief = read(), details(include_brief=False), details()["brief"]
+    with SessionLocal() as db:
+        BRIEF_ONLY[kind](db, db.get(Item, item_id), db.get(Item, other_id))
+        db.commit()
+    assert details()["brief"] != brief, "the write changed nothing a reader could see"
+    assert details(include_brief=False) == light
+    assert row() == read() == held
 
 
 def test_a_read_moves_nothing(board):
