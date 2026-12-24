@@ -4467,7 +4467,7 @@ def _versions_of(db: Session, items: list[Item], readable: list[str] | None,
     for (owner, _), doc in sorted(documents.items()):
         parts[owner].append(["document", doc["id"], doc["title"], doc["version"]])
 
-    baselines: dict[str, str | None] = {}
+    baselines: dict[tuple, str | None] = {}
     contracts: dict[tuple, dict] = {}
     questions = waits_svc.question_states(db, items)
     out: dict[str, str] = {}
@@ -4479,10 +4479,15 @@ def _versions_of(db: Session, items: list[Item], readable: list[str] | None,
             state.append(["review", hold["holder"], hold["lapse"]])
         if item.status != "done":
             if item.prd_id and item.baseline_at_claim:
-                if item.prd_id not in baselines:
-                    base = prd_svc.baseline_of(db, item.prd_id)
-                    baselines[item.prd_id] = base.version if base is not None else None
-                state.append(["baseline", baselines[item.prd_id]])
+                # The baseline `intent_hold` compares against: the item's own PRD's, not the
+                # newest of whichever project shares that stored id (GRPH-2830).
+                spec = (item.project_id, item.prd_id)
+                if spec not in baselines:
+                    prd = prd_svc._item_prd(db, item)
+                    base = (prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
+                            if prd is not None else None)
+                    baselines[spec] = base.version if base is not None else None
+                state.append(["baseline", baselines[spec]])
             if item.contract_at_start:
                 state.append(["contracts", project_links_svc.contract_holds(db, item)])
         if item.filed_from_project_id:
