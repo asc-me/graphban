@@ -686,11 +686,38 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
         tree = None
         slot = str(fleet.started + 1)
         item = str(args.get("item") or "").strip()
-        resumes = list(wt_mod.choose_resume(wt_mod.orphans(fleet.repo), item_status(fleet.client)))
+        statuses = item_status(fleet.client)
+        resumes = list(wt_mod.choose_resume(wt_mod.orphans(fleet.repo), statuses))
+        # GRPH-2905. A bounced item resumes its recorded branch merged with the fetched
+        # base, as `supervisor._start` does. A "start over" bounce is a fresh cut.
+        row = statuses.get(item) if item else None
+        bounced = ""
+        merge_ref = ""
+        if row and "start over" not in str(row.get("bounce_reason") or "").lower():
+            if fleet.base is None:
+                fleet.base = resolve_wave_base(fleet.repo, fleet.client)
+            merge_ref = fleet.base.ref or "HEAD"
+            if fleet.base.ref:
+                wt_mod.refresh_ref(fleet.repo, wt_mod.remote_for(fleet.repo), fleet.base.ref)
+            bounced = wt_mod.bounce_branch_of(row) or wt_mod.prior_resume(
+                fleet.repo, row, merge_ref, item).branch
+        if bounced:
+            bounce_slot = wt_mod.resume_slot(bounced) or slot
+            try:
+                tree = wt_mod.resume_bounced(
+                    fleet.repo, fleet.workspace / f"{wave}-{bounce_slot}-bounce", bounced,
+                    base=merge_ref)
+                slot = bounce_slot
+                fleet.wave.resumed.append(bounced)
+            except wt_mod.ResumeFailed as exc:
+                # Never fall through to a cut from the base: that rebuilds reviewed work.
+                raise ValueError(
+                    f"{item} is bounced with branch {bounced}, which could not be "
+                    f"resumed: {exc}") from exc
         # Bound spawn resumes only the salvage that names its item. An unbound spawn
         # still takes the next eligible one (P30 D9). The nearest other salvage is how
         # one child's work was started under a different item (GRPH-1053).
-        orphan = wt_mod.take_resume(resumes, item or None)
+        orphan = wt_mod.take_resume(resumes, item or None) if tree is None else None
         if orphan is not None:
             # A `--late` divert's last segment is `late` or a sha, so two items
             # in one wave shared `<wave>-late-resume` (GRPH-2736). The slot is

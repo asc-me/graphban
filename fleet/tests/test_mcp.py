@@ -1218,3 +1218,70 @@ def test_spawn_child_wall_clock_cap_kills_the_child(git_repo: Path, tmp_path: Pa
     finally:
         _call(fleet, "stop", pid=described["pid"])
 
+
+
+# --- GRPH-2905: a bounced item resumes its own branch ---------------------------------
+
+
+def _bounced_fleet(git_repo: Path, tmp_path: Path, scripts, reason: str, *,
+                   conflict: bool = False):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    dead = create(git_repo, workspace / "dead", "wave", "1")
+    _commit(dead.path, "kept.py" if not conflict else "clash.py", "round-1\n", "round 1")
+    reap(dead)
+    _commit(git_repo, "later.py" if not conflict else "clash.py", "from-main\n", "main moved")
+    fleet = Fleet(
+        repo=git_repo, workspace=workspace,
+        client=_server(workspace, items=[{
+            "id": "GRPH-1", "status": "next", "claimed_by": "",
+            "branch": dead.branch, "bounce_reason": reason,
+        }]),
+        launch_for=lambda name, model="", tuning=None: _factory(
+            scripts, "works_until_released", adapter=name),
+    )
+    return fleet, dead
+
+
+def test_mcp_spawn_resumes_a_bounced_item_merged_with_the_base(
+    git_repo: Path, tmp_path: Path, scripts
+):
+    """Sabotage: drop the bounced branch in `spawn` — the child is on a fresh gb/ cut."""
+    fleet, dead = _bounced_fleet(git_repo, tmp_path, scripts, "tests failed")
+    value = _value(_call(fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+                         item="GRPH-1"))
+    try:
+        assert value["branch"] == dead.branch, value
+        tree = Path(value["worktree"])
+        assert (tree / "kept.py").read_text(encoding="utf-8") == "round-1\n"
+        assert (tree / "later.py").read_text(encoding="utf-8") == "from-main\n"
+    finally:
+        _call(fleet, "stop", agent_id=value["agent_id"])
+
+
+def test_mcp_spawn_leaves_a_conflicting_bounce_at_its_head_and_names_the_files(
+    git_repo: Path, tmp_path: Path, scripts
+):
+    fleet, dead = _bounced_fleet(git_repo, tmp_path, scripts, "tests failed", conflict=True)
+    value = _value(_call(fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+                         item="GRPH-1"))
+    try:
+        assert value["branch"] == dead.branch, value
+        tree = Path(value["worktree"])
+        assert (tree / "clash.py").read_text(encoding="utf-8") == "round-1\n"
+        assert "clash.py" in (tree / ".gbfleet-instruction").read_text(encoding="utf-8")
+    finally:
+        _call(fleet, "stop", agent_id=value["agent_id"])
+
+
+def test_mcp_spawn_cuts_fresh_when_the_bounce_says_start_over(
+    git_repo: Path, tmp_path: Path, scripts
+):
+    fleet, dead = _bounced_fleet(git_repo, tmp_path, scripts, "wrong approach; start over")
+    value = _value(_call(fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+                         item="GRPH-1"))
+    try:
+        assert value["branch"] != dead.branch, value
+        assert not (Path(value["worktree"]) / "kept.py").exists()
+    finally:
+        _call(fleet, "stop", agent_id=value["agent_id"])
