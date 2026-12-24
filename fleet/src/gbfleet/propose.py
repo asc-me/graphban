@@ -53,6 +53,11 @@ class Proposed:
     ok: bool = False
     skipped: bool = False
     reason: str = ""
+    #: GRPH-2834. Set when this PR was opened for a branch whose earlier PR had already
+    #: MERGED: "#<number> (<url>)" of that merged PR. Rework pushed after a bounce that
+    #: landed once the PR merged is the case it names: the reviewed work is on the trunk,
+    #: and this PR carries only what came after it.
+    merged_before: str = ""
 
 
 def find() -> str:
@@ -326,16 +331,27 @@ def _existing(repo: Path, branch: str) -> tuple[str, str]:
 
     Any other failure is `("", "")` — the "no open PR" `existing` has always returned.
     `propose` must not treat the rate-limit line as that (GRPH-1752).
+
+    Only an OPEN PR is an answer (GRPH-2834). `gh pr view <branch>` falls back to the
+    branch's closed or merged PR when none is open, and reading that as "already
+    proposed" left rework pushed after a merge with no PR and no CI. A row that does not
+    say its state is the pre-GRPH-2834 answer and still counts.
     """
-    done = _pr_view(repo, branch, "url")
+    done = _pr_view(repo, branch, "url,state")
     if _read_rate_limited(done):
         return "", _rate_limit_line(done)
     if done.returncode != 0:
         return "", ""
     try:
-        return str(json.loads(done.stdout or "{}").get("url") or ""), ""
+        row = json.loads(done.stdout or "{}")
     except ValueError:
         return "", ""
+    if not isinstance(row, dict):
+        return "", ""
+    state = str(row.get("state") or "").upper()
+    if state and state != "OPEN":
+        return "", ""
+    return str(row.get("url") or ""), ""
 
 
 #: A check-rollup entry that counts as passing. Anything else (pending, failed, cancelled)
@@ -1127,13 +1143,16 @@ def _html_url(done: subprocess.CompletedProcess) -> str:
 
 
 def _opened(repo: Path, branch: str, url: str,
-            items: tuple[str, ...] | list[str]) -> Proposed:
+            items: tuple[str, ...] | list[str], merged_before: str = "") -> Proposed:
     """A PR exists at `url`. Older drafts of the same item are superseded (GRPH-1396)."""
     by = f"#{_pr_number(url)}" if _pr_number(url) else url
     for item in items:
         close_item_prs(repo, item, url, comment=f"Superseded by {by}",
                        older_drafts_only=True)
-    return Proposed(branch=branch, url=url, ok=True)
+    reason = (f"opened for commits beyond merged PR {merged_before}"
+              if merged_before else "")
+    return Proposed(branch=branch, url=url, ok=True, reason=reason,
+                    merged_before=merged_before)
 
 
 def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
@@ -1162,6 +1181,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
     if not base:
         return Proposed(branch=branch, skipped=True,
                         reason="no base branch to propose against")
+    merged_before = ""
     try:
         already, limited = _existing(repo, branch)
         if limited:
@@ -1197,11 +1217,14 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     branch=branch, url=url, skipped=True,
                     reason=f"branch already has closed PR #{number}; not opening a sibling",
                 )
-            if url and not moved:
+            if url and state == "OPEN":
                 return Proposed(branch=branch, url=url, skipped=True,
                                 reason="already proposed")
             # `moved`: the merged PR is an earlier tip. Fall through and open one
-            # for the commits it does not carry.
+            # for the commits it does not carry, and say which PR merged before it
+            # (GRPH-2834).
+            if moved:
+                merged_before = f"#{number} ({url})" if number else url
         if head:
             # GRPH-1396: another branch whose open PR already carries this commit (a salvage
             # of a stopped child, a re-reap). A second PR for the same commit is the defect.
@@ -1252,7 +1275,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             if rest.returncode == 0:
                 url = _html_url(rest)
                 if url:
-                    return _opened(repo, branch, url, items)
+                    return _opened(repo, branch, url, items, merged_before)
                 return Proposed(
                     branch=branch,
                     reason="gh pr create rate limited; REST create reported success without a URL")
@@ -1281,7 +1304,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                 if line.strip().startswith("http")), "")
     if url:
         # GRPH-1396: this attempt replaces older drafts of the same item.
-        return _opened(repo, branch, url, items)
+        return _opened(repo, branch, url, items, merged_before)
     return Proposed(branch=branch, reason="gh reported success without a URL")
 
 

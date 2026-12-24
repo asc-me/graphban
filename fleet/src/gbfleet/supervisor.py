@@ -5215,6 +5215,35 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         # an evidence array would be `update_item`, which this client may not call.
         _observe(wave, client, item_id, "PR opened but not recorded",
                  kind="pr_opened", branch=branch, url=got.url)
+    _note_merged_before(wave, client, items, branch, got)
+
+
+def merged_before_note(got: propose_mod.Proposed) -> str:
+    """The sentence an item carries when its new PR follows one that already merged.
+
+    GRPH-2834. A bounce that lands after the item's PR merged leaves the reviewed work on
+    the trunk and the rework on the same branch. Without this the item named only the
+    merged PR, and a reader could not tell the bounced work had already landed.
+    """
+    if not (got.url and got.merged_before):
+        return ""
+    return (f"PR {got.merged_before} for this branch had already merged, so the work it "
+            f"carried is on the trunk; any bounce after that merge is reworked on top of "
+            f"it, and the commits beyond it are proposed as {got.url}")
+
+
+def _note_merged_before(wave: Wave, client: Graphban | None, items: list[str],
+                        branch: str, got: propose_mod.Proposed) -> None:
+    """Say on each item that its new PR follows a merged one (GRPH-2834). Never fatal."""
+    note = merged_before_note(got)
+    if not note:
+        return
+    observe.emit("wait", branch=branch, kind="proposed_after_merged_pr", detail=note)
+    for item_id in items:
+        # `merged_trunk` is the one free-prose note kind about a merge into the trunk.
+        # No commit: a head marker here would read as an attestation of this head.
+        _observe(wave, client, item_id, "merged-before note not recorded",
+                 kind="merged_trunk", branch=branch, reason=note)
 
 
 def _warn_undeclared(wave: Wave, client: Graphban | None, items: list[str],
@@ -6039,6 +6068,15 @@ class Merger:
             self.client.items[item_id].setdefault("evidence", []).append(
                 {"kind": "url", "detail": f"draft PR opened by gbfleet for {branch}",
                  "url": prop.url})
+        note = merged_before_note(prop)
+        if note:
+            try:
+                self.client.post_observation(
+                    item_id=item_id, kind="merged_trunk", branch=branch, reason=note)
+            except Exception as exc:  # noqa: BLE001 — the PR exists; the note is best-effort
+                observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                             detail=f"proposed {prop.url} but could not say it follows "
+                                    f"a merged PR: {exc}")
         observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff_opened",
                      detail=f"{item_id} was left without a PR; proposed {prop.url}")
         return True
