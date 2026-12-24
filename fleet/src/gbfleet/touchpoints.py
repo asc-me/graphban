@@ -583,6 +583,12 @@ def overlaps(touched_by_branch: dict[str, list[str]]) -> dict[str, list[str]]:
     return {path: sorted(bs) for path, bs in sorted(seen.items()) if len(bs) > 1}
 
 
+def checkout_base(path: str) -> str:
+    """The trunk commit `measure_checkout` counts from, or "" when there is no trunk ref."""
+    ref = default_ref(path, remote_for(path))
+    return _git_merge_base(path, ref, "HEAD") if ref else ""
+
+
 def measure_checkout(path: str) -> list[str]:
     """Files the checkout at `path` has changed since it left the trunk — committed or not.
 
@@ -597,9 +603,8 @@ def measure_checkout(path: str) -> list[str]:
             raise ValueError(f"git {' '.join(a)}: {proc.stderr.strip()}")
         return proc.stdout
 
-    top = git("rev-parse", "--show-toplevel").strip()
-    ref = default_ref(top, remote_for(top))
-    base = git("merge-base", ref, "HEAD").strip() if ref else ""
+    git("rev-parse", "--show-toplevel")
+    base = checkout_base(path)
     names = set(git("diff", "--name-only", base or "HEAD").split())
     names |= set(git("ls-files", "--others", "--exclude-standard").split())
     return sorted(f for f in names if not is_seat_relative(f))

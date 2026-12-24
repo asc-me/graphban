@@ -38,7 +38,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, headroom, hostos, server_compat
+from . import __version__, headroom, hostos, server_compat, source_commit
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
 from .adapters.grok import McpProbe, probe_grok_mcp_call
@@ -1001,7 +1001,8 @@ def run(
     """
     out = sys.stdout if out is None else out
     report = Report()
-    print(f"gbfleet {__version__} doctor\n", file=out)
+    print(f"gbfleet {__version__} doctor", file=out)
+    print(f"built from {source_commit.running().text}\n", file=out)
 
     check_host(report)
     check_memory(report)
@@ -1062,12 +1063,14 @@ def _package_digest(root: Path) -> str | None:
 
     `__pycache__` and compiled artefacts are excluded because they are derived: an installed
     tree has them and a fresh checkout does not, so including them would report every install
-    as drifted and the check would be ignored within a day.
+    as drifted and the check would be ignored within a day. The build's commit stamp is
+    left out for the same reason (GRPH-2916).
     """
     try:
         files = sorted(q for q in root.rglob("*")
                        if q.is_file() and "__pycache__" not in q.parts
-                       and q.suffix not in (".pyc", ".pyo"))
+                       and q.suffix not in (".pyc", ".pyo")
+                       and q.name != source_commit.STAMP)
     except OSError:
         return None
     if not files:

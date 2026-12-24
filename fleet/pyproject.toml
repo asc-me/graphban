@@ -65,6 +65,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/gbfleet", "src/gbagent"]
 
+# `hatch_build.py` writes the commit this was built from into the package (GRPH-2916).
+[tool.hatch.build.hooks.custom]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
