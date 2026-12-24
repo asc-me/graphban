@@ -13010,6 +13010,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     ``create=True`` writes those as dependency links. ``drop_links`` / ``add_links`` are the caller's corrections, per section, as
     ``[{"section", "depends_on"}]``. A cycle is reported and cut rather than created.
 
+    ``blocks`` groups the clauses' code-graph symbols into blocks of small pieces
+    (``app.services.blocks``, GRPH-P141). Each proposal lists its block ids and the names
+    the graph could not place (``unplaced_symbols``). Proposal only: what ``create=True``
+    files does not change.
+
     A section whose acceptance clauses, touchpoint areas, or body length exceed the
     measured constants and that has two or more pieces is ``oversized``, naming the signal
     and its value, with suggested sub-items (one per sub-heading or bold piece, including
@@ -13860,6 +13865,18 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             depends_by_section.setdefault(edge["section"], []).append(entry)
         for pr in proposals:
             pr["depends_on"] = depends_by_section.get(pr["section"], [])
+    # GRPH-P141. The same clauses, placed on the code graph. A proposal with `blocks: []`
+    # is a plain item.
+    from app.services import blocks as blocks_svc
+
+    all_nodes, graph_edges = _graph_for(db, prd.project_id)
+    live_nodes, gone_files = _live_nodes(all_nodes)
+    blocks, unplaced_symbols = blocks_svc.propose(
+        [(pr["section"], bodies.get(pr["section"], ""), pr["acceptance"]) for pr in proposals],
+        live_nodes, graph_edges, gone_files)
+    for pr in proposals:
+        pr["blocks"] = [b["id"] for b in blocks if pr["section"] in b["sections"]]
+        pr["unplaced_symbols"] = unplaced_symbols[pr["section"]]
     created = []
     links: list[dict] = []
     # section -> the items this call filed for it. A split files several; a dependency of
@@ -14060,6 +14077,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # Empty still means every current clause is on an item.
     _strip_split_scratch(proposals)
     return {"prd_id": prd.key, "proposals": proposals, "created": created,
+            # GRPH-P141. Empty means no section's work is more than one piece.
+            "blocks": blocks,
             "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,
             "no_acceptance": no_acceptance, "unowned_creates": unowned_creates,
             # GRPH-2433: clause-less sections carried as framing rather than filed.
