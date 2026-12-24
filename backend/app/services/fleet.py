@@ -5671,8 +5671,9 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # back as their return's class.
     item.bounce_kind = kind
     if _last_review_wait(item)[0]:
-        item.evidence = [*(item.evidence or []), {"kind": "note", "review_invalidated": True,
-                         "detail": f"{agent_id} requested changes. A fresh review is required."}]
+        item.evidence = items_svc.append_evidence(item.evidence, [{
+            "kind": "note", "detail": f"{agent_id} requested changes. A fresh review is required."
+        }], review_invalidated=True)
     if not unmerged:
         # GRPH-2370: the work the reviewer turned away, for the gate rows' catch and friction.
         # A bounce writes no receipt and moves no commit, so the item as it stands is that work.

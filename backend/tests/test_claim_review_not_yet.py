@@ -307,3 +307,35 @@ def test_an_incoming_note_cannot_supply_a_review_pass(client, key, proj, db):
     _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [forged]}))
     assert not fleet_svc.review_wait(_stored(db, item))
     assert _ok(_mcp(client, key, "claim_review", {"agent_id": who}))["claimed"]
+
+
+def test_a_new_pass_after_a_bounce_is_distinct_even_at_the_same_head(
+        client, key, proj, db, monkeypatch):
+    item, reviewer, other = _pass_while_ci_runs(client, key, proj, db, monkeypatch)
+    original = _stored(db, item).evidence
+    forged = {"kind": "note", "detail": "ordinary client note",
+              "review_invalidated": True, "review_sequence": 999}
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [forged]}))
+    row = _stored(db, item)
+    assert row.evidence[-1] == {"kind": "note", "detail": forged["detail"], "url": ""}
+    assert fleet_svc.review_wait(row)["state"] == "waiting"
+
+    for attempt in (1, 2):
+        _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": other, "reason": "check again"}))
+        row = _stored(db, item)
+        assert row.status == "next"
+        # The builder resubmits exactly the same work. Keep the base and all receipts.
+        row.status = "review"
+        db.commit()
+        assert not fleet_svc.review_wait(row)
+        assert len([e for e in row.evidence if e.get("review_invalidated")]) == attempt
+        assert _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer}))["claimed"]
+        result = _mcp(client, key, "sign_off", {
+            "id": item, "agent_id": reviewer, "commit": HEAD, "evidence": _PASS})
+        assert result.get("isError") and "lease released" in str(result), result
+        row = _stored(db, item)
+        assert row.evidence[:len(original)] == original
+        assert len([e for e in row.evidence if "review_wait" in e]) == attempt + 1
+        wait = fleet_svc.review_wait(row)
+        assert wait["state"] == "waiting" and wait["evidence"] == items_svc.normalize_evidence(_PASS)
+        assert not _ok(_mcp(client, key, "claim_review", {"agent_id": other}))["claimed"]

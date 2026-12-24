@@ -1387,7 +1387,8 @@ def union_touchpoints(existing, incoming) -> list[str]:
     return out
 
 
-def append_evidence(existing, incoming) -> list[dict]:
+def append_evidence(existing, incoming, *, review_wait: dict | None = None,
+                    review_invalidated: bool = False) -> list[dict]:
     """Add receipts to an item's record without removing any already there (GRPH-494).
 
     **The record only grows.** `update_item(evidence=[...])` used to assign the incoming list
@@ -1421,7 +1422,21 @@ def append_evidence(existing, incoming) -> list[dict]:
     so two genuinely different receipts of the same kind both survive.
     """
     out = list(existing or [])
-    for row in normalize_evidence(incoming):
+    rows = normalize_evidence(incoming)
+    if review_wait is not None or review_invalidated:
+        # Only the server's review transitions supply these keyword arguments. Normalize the
+        # note first so no client payload can supply a pass, an invalidation or its position.
+        if (len(rows) != 1 or rows[0]["kind"] != "note"
+                or review_wait is not None and review_invalidated):
+            raise ValueError("a review transition needs one note and one decision")
+        # A fresh pass after a bounce can have identical evidence on the very same head.
+        # Its place in the locked, append-only record distinguishes it from the previous pass.
+        rows[0]["review_sequence"] = len(out)
+        if review_wait is not None:
+            rows[0]["review_wait"] = review_wait
+        else:
+            rows[0]["review_invalidated"] = True
+    for row in rows:
         if row not in out:
             out.append(row)
     return out
@@ -2751,8 +2766,8 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
         detail = (f"Independent pass by {review_wait['reviewer']} on {review_wait['head']} "
                   f"for {review_wait['pr']} awaits {CI_PREDICATE}. Review lease released. "
                   "An eligible reviewer must sign off again after CI passes.")
-        item.evidence = [*(item.evidence or []),
-                         {"kind": "note", "detail": detail, "review_wait": review_wait}]
+        item.evidence = append_evidence(item.evidence, [{"kind": "note", "detail": detail}],
+                                        review_wait=review_wait)
         item.review_claimed_by = item.review_claimed_at = None
         record_refusal(db, item, predicate="pr_cooldown", detail=f"{detail} {run}")
         raise PRCooldown(f"{item.key} stays in review. {detail} {run}")
