@@ -2946,6 +2946,13 @@ class SyncProject(Base):
     last_push_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_push_result: Mapped[str | None] = mapped_column(String, nullable=True)
     last_push_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: ``429`` answers to entity pushes in a row, and the last ``Retry-After`` (GRPH-2803).
+    rate_limit_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False)
+    rate_limit_retry_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: When the wait after an unanswered push ends. Stored so any worker can report it.
+    push_held_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
     #: The console's choice for this project (GRPH-1978, GBC-P23): ``full``, ``summaries``,
     #: or null — not read yet, or the console sent null. Both null and ``summaries`` count as
     #: ``summaries``. The console narrows the box's ``sync_level``; it never widens it.

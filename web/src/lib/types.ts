@@ -1803,7 +1803,9 @@ export interface LocalSyncProject {
    */
   backlog_full: boolean | null;
   /** Why the queue is not moving. Null means it is not held. */
-  held_by: "budget" | "retry_after" | "contract" | null;
+  held_by: "budget" | "retry_after" | "contract" | "rate_limit" | null;
+  /** Set while the console's rate limit has refused pushes 5 times in a row. */
+  rate_limit?: { count: number; retry_after: number | null } | null;
   last_push_at: string | null;
   /** `unknown` is a real result. It is not a success. */
   last_push_result: "ok" | "refused" | "unknown" | null;
