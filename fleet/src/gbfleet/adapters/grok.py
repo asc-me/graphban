@@ -218,7 +218,11 @@ class Grok(Adapter):
         "and on every 2.x build, the launch passes --allow for Read, Edit, Grep, Bash "
         "and each seat MCP server. A banner older than 1.0.116 is not handed that "
         "flag. Under a sandboxed parent "
-        "the child is launched --sandbox off and inherits the parent's (GRPH-838)."
+        "the child is launched --sandbox off and inherits the parent's (GRPH-838). "
+        "Exit 1 is the CLI's (an API refusal, the background-work wait, a hook that "
+        "stopped the turn), not a failed build; tokens come from the result record or "
+        "the error object a failed run prints, and the session id from the result record, "
+        "which --resume continues (GRPH-2787)."
     )
 
     seat_format = seat_mod.TOML
@@ -336,8 +340,89 @@ class Grok(Adapter):
         `modelUsage` keyed by the wire model — the default `grok-4.7` answered as
         `grok-4.7-build`. grok's own headless guide says the spend fields are present only
         "when the prompt reached the model", so a run that never did reads `{}`.
+
+        GRPH-2787: a json run that FAILS prints `{"type": "error", "message": ...}` in place
+        of the result, on one line, and exits 1. Measured across every grok 1.0.116 child log
+        on the box, all 25 such objects carried `usage`, `num_turns` and `modelUsage` for the
+        whole run (fixture `grok_1_0_116_error_exit1.json`). That is what the run cost, so it
+        is read the same way; a result record, when there is one, is still preferred. Some
+        carry `usage_is_incomplete: true`: the counts are then a floor, which is still a
+        measurement and not "unreported".
         """
-        return usage_facts(result_record(stdout))
+        return usage_facts(exit_record(stdout))
+
+    @staticmethod
+    def session_facts(stdout: str) -> dict:
+        """The `session_id` grok's `--output-format json` result record names (GRPH-2787).
+
+        1.0.116 prints it twice, `session_id` and `sessionId` (fixture
+        `grok_1_0_116_result_exit1.json`); either is read. The error object a failed run
+        prints carries neither (grok's headless guide: "without the session ID"), so a run
+        that ended on an error posts no session and its rework starts fresh.
+        """
+        record = result_record(stdout)
+        if not isinstance(record, dict):
+            return {}
+        for key in ("session_id", "sessionId"):
+            sid = record.get(key)
+            if isinstance(sid, str) and sid.strip():
+                return {"session_id": sid.strip()}
+        return {}
+
+    #: GRPH-2787: `grok --resume <session_id>` continues a session, measured on 1.0.116.
+    resumes = True
+
+    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+        """`launch` with `--resume <session_id>` after `--trust`, and `--cwd` set to `cwd`.
+
+        Measured on 1.0.116 with `--prompt-file … --output-format json`:
+
+        - A session started in one directory and resumed from a second answered with what
+          the first was told, reported the same `session_id`, and stderr said `Session
+          "<id>" found locally (originally in <first dir>)`. So a rework in a new worktree
+          path needs no copy of the transcript.
+        - The prompt file is the session's next turn; `--prompt-file` is unchanged.
+        - An id grok does not hold exits 1 before any model call, with
+          `{"type":"error","message":"No saved copy of session <id> was found remotely. …"}`
+          on stdout. That is the "session gone" exit, and the rework after it starts fresh.
+
+        `--fork-session` is NOT passed: the rework continues the builder's own session. Not
+        measured on 2.0.x (no 2.x binary on the measuring host); a 2.x banner is resumed the
+        same way and an unknown flag there would fail before any model call, the same
+        "session gone" exit. None when the argv is not the shape `launch` builds.
+        """
+        from dataclasses import replace
+
+        argv = list(launch.argv)
+        if len(argv) < 2 or argv[1] != "--trust" or "--prompt-file" not in argv:
+            return None
+        if "--resume" in argv or "-r" in argv:
+            return None
+        if "--cwd" in argv:
+            at = argv.index("--cwd")
+            argv[at + 1:at + 2] = [str(cwd)]
+        return replace(launch, argv=[argv[0], "--trust", "--resume", session_id, *argv[2:]])
+
+    def exit_detail(self, code: int, stdout: str) -> str:
+        """grok's own reason for a non-zero exit, from the record it printed (GRPH-2787).
+
+        - An error object: its `message`, flattened to one line. On 1.0.116 that was, in 24
+          of 25 logs, `API error (status 403 Forbidden): permission-denied` from xAI's API,
+          and once the 600 s background-work wait running out. Both are the CLI's exit,
+          not a build that failed.
+        - A complete success result record with a non-zero exit: said so, since the run
+          finished its turn and the number is the CLI's.
+        - Neither: "".
+        """
+        record = exit_record(stdout)
+        if not isinstance(record, dict):
+            return ""
+        if record.get("type") == "error":
+            message = " ".join(str(record.get("message") or "").split())
+            return f"grok CLI error: {message}" if message else "grok CLI error record"
+        if record.get("subtype") == "success" and not record.get("is_error"):
+            return "grok CLI exit after a complete success result record"
+        return ""
 
     def same_model(self, asked: str, answered: str) -> bool:
         """`grok-4.7` answers as `grok-4.7-build` (measured, 1.0.100): a listed name is
@@ -419,6 +504,15 @@ class Grok(Adapter):
             config=seat.mcp_config(),
             instruction="",
         )
+
+
+def exit_record(stdout: str) -> dict | None:
+    """The record a grok json run printed at exit: its result, else its error object.
+
+    The result wins when both are present (a resumed run's stdout can carry an earlier
+    failed turn's error). GRPH-2787.
+    """
+    return result_record(stdout) or result_record(stdout, ("error",))
 
 
 def permission_refusal(text: str) -> str:

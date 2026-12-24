@@ -475,7 +475,7 @@ and the drain that holds it, not only a log line (GRPH-2753).
 | `claude` | **yes** (GRPH-2308) | `--output-format json`: one line at exit |
 | `dsh` | yes | its result record |
 | `gbagent` | yes | its `{"gbagent": ...}` line |
-| `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
+| `grok` | **yes** (GRPH-2308, GRPH-2787) | `--output-format json`: one pretty-printed result object at exit, or, when the run failed, one line `{"type":"error",...}` that still carries the whole run's `usage` |
 | `qwen-code` | yes (GRPH-982, GRPH-2715) | `-o json` stream; when that stream has no usage, the sum of `~/.qwen/usage` for the one session whose chat file was written during the attempt. A stream that has usage wins |
 | `cursor-agent` | no | — |
 | `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
@@ -515,6 +515,46 @@ The full records are the test fixtures `fleet/tests/fixtures/{claude,grok}_resul
   arrives as the record's `result` string. `account_limit` reads it from there and quotes it
   as the vendor wrote it. grok's `--output-format` flag was measured on 1.0.100 only; the
   table above still says `1.0.25` for every other grok fact.
+
+### What a grok exit 1 means (GRPH-2787)
+
+grok's headless exit 1 is the **CLI's** exit: authentication, network or runtime error, the
+model API refusing a request, background work outliving the 600 s wait, or a hook that
+stopped the prompt's turn. It is not a verdict on the build. A hook *load* error
+(`Hooks loaded with 5 errors. See /hooks or grok inspect.` on stderr) leaves the exit code
+alone: measured on 1.0.116, a scratch run printing that line exited 0, and grok's
+`14-headless-mode.md` says the same. The 5 errors on this repo are `.cursor/hooks.json`
+entries grok skips because `[features] cursor_hook_entries` is off (`grok inspect` lists them).
+
+Measured across every grok 1.0.116 child log on the fleet box (2026-12-23), 25 runs ended
+on a `{"type":"error",...}` object: 24 were `API error (status 403 Forbidden):
+permission-denied: I'm sorry, I can't help with that request.` from xAI's API, and 1 was
+`the wait for background work ran out after 600s`. All 25 carried `usage`, `num_turns` and
+`modelUsage`, and none carried a session id (grok's headless guide: the error object comes
+"without the session ID"). Some add `usage_is_incomplete: true`, which makes the counts a
+floor.
+
+So, for a grok child:
+
+- **tokens and turns** come from the exit record: the result record, else the error object.
+  A non-zero exit with either is never reported as tokens unreported.
+- **the session id** comes from the result record's `session_id` (1.0.116 also prints
+  `sessionId`). An error object has none, so that run's rework starts fresh.
+- **`exit_meaning`** says whose the number was: `exited 1: grok CLI error: <message>` for an
+  error object, and `exited 1: grok CLI exit after a complete success result record` when
+  the run finished its turn and still exited non-zero.
+
+Fixtures: `fleet/tests/fixtures/grok_1_0_116_result_exit1.json` (a real 1.0.116 result
+record, prose trimmed) and `grok_1_0_116_error_exit1.json` (a real 1.0.116 error object).
+
+A slot's log directory (`<workspace>/logs/<wave>-<slot>/`) is reused by the next child on
+that slot. Before it starts, the previous `stdout.log`/`stderr.log` are moved to
+`earlier/<exit time>.stdout.log` (the newest 5 pairs are kept), and the observe `child`
+event names its `log_dir`. Before this, the trace that opened GRPH-2787 read a *later*
+child's result record as if it were the `exited 1` child's (pid 44499). The record's `cwd`
+is the `line-97-bounce` worktree: it was the bounce rework, pid 76193 (GRPH-A61718), which
+exited 0 after moving GRPH-2778 back to review. For pid 44499 the supervisor's
+`in_progress` read was correct, and its own stdout had already been overwritten.
 
 ## Versions do not share a scheme
 
@@ -778,6 +818,7 @@ so a drain restarted between the bounce and the rework resumes the same session.
 | --- | --- | --- | --- |
 | `claude` | `session_id` of the `--output-format json` result record | `--resume <id>` before the prompt | 2.1.340: found from another directory, tools run in the new worktree, same id reported back |
 | `codex` | `thread_id` of the `--json` stream's `thread.started` event | `codex exec --cd <worktree> resume ... <id> -` | 0.174.0: `resume` has no `--cd` and runs where the thread was started unless `exec --cd` moves it |
+| `grok` | `session_id` (or `sessionId`) of the `--output-format json` result record; a failed run's error object has none | `--resume <id>` after `--trust`, `--cwd` set to the new worktree, `--prompt-file` unchanged (GRPH-2787) | 1.0.116: found from another directory (`Session "<id>" found locally (originally in <dir>)`), same id reported back; an id grok does not hold exits 1 with `No saved copy of session <id> was found remotely`. Not measured on 2.0.x |
 | every other adapter | none | none | a rework starts a fresh child |
 
 A rework starts a **fresh** child, with the notes of every earlier attempt appended to its
@@ -803,6 +844,7 @@ the attempt record, and off a resume that started no child.
 | --- | --- | --- |
 | `claude` | the exit record's `terminal_reason` is `prompt_too_long` | 2.1.340: exit 1, the record alone on stdout, no model call. A first turn over the window and a `--resume` of that session both report it; `result` starts `Prompt is too long`. The field is matched, not the words, which a child's own last message can carry |
 | `codex` | an `error` or `turn.failed` event of the `--json` stream whose message starts `Codex ran out of room in the model's context window.` | 0.174.0: exit 1, both events on stdout. The same sentence inside an `item.completed` is a command's output or the model's message and is not matched. A turn over codex's own 1,048,576-character cap is a different error (`Input exceeds the maximum length`) and is not matched |
+| `grok` | nothing (GRPH-2787) | no grok log shows a full window; its exit-1 errors are the API's 403 refusal and the background-wait timeout. The resume cap is its only limit |
 | every other adapter | nothing | no resume, so no signal is read |
 
 A signal that is misread costs only the warm context: both outcomes start a fresh child with

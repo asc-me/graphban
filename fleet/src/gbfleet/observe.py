@@ -95,6 +95,10 @@ class ChildRecord:
     #: a non-empty list onto `touchpoints`. Empty here is "changed nothing", not "safe to
     #: parallelise", and is not a write.
     touched: list[str] = field(default_factory=list)
+    #: The directory this child's stdout/stderr were written to (GRPH-2787). A slot's
+    #: directory is reused by its next child, which rotates the files into `earlier/`;
+    #: naming it here says which files belong to which pid.
+    log_dir: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

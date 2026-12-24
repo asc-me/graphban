@@ -64,6 +64,12 @@ CODEX_TOO_LARGE = (
 #: Every resume-capable adapter, with its module and what its CLI printed when full.
 SIGNATURES = {"claude": (claude_mod, CLAUDE_FULL), "codex": (codex_mod, CODEX_FULL)}
 
+#: Resume-capable adapters with NO measured "context full" signal (GRPH-2787). grok 1.0.116
+#: resumes by id, and no grok log on the measuring host shows a full window: its exit-1
+#: error objects are the API's 403 refusal and the background-wait timeout, neither of which
+#: is a full context. The resume cap is its only limit, and its `context_full` matches nothing.
+NO_SIGNATURE = {"grok"}
+
 
 # ---- each adapter names one signature ---------------------------------------------------------
 
@@ -71,14 +77,14 @@ def test_every_resume_capable_adapter_names_a_signature_pinned_here():
     """A new adapter that can resume has to name its signature here, or say it has none."""
     capable = {name for name, impl in adapters.ADAPTERS.items()
                if getattr(impl, "resumes", False)}
-    assert capable == set(SIGNATURES)
+    assert capable == set(SIGNATURES) | NO_SIGNATURE
     for name, (module, measured) in SIGNATURES.items():
         assert isinstance(module.CONTEXT_FULL, str) and module.CONTEXT_FULL
         assert module.CONTEXT_FULL in measured, "the name is in what the CLI printed"
         assert adapters.context_full(name, measured, "")
     # An adapter with no such signal matches nothing, whatever it is shown.
     everything = CLAUDE_FULL + CODEX_FULL
-    for name in set(adapters.ADAPTERS) - capable:
+    for name in (set(adapters.ADAPTERS) - capable) | NO_SIGNATURE:
         assert adapters.context_full(name, everything, everything) == ""
 
 
