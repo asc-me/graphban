@@ -277,6 +277,17 @@ the loop waits and reads again, seating nothing new; with none it exits
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
 `max_seats`), `drain_reads` and `drain_spend` (see Spend above).
 
+A read the server never answered is not "nothing ready" (GRPH-2816). When a scope listing, an
+item's dependency, the delegation or the cluster lease times out and the cycle would exit
+`idle` or `idle-with-waits`, it exits `server_unreachable`, exit 1, and `detail` names the read
+and the items it left unread. The same rows are in the summary's `unread`
+(`[{read, items, error}]`, plus `scope` for a scope's read). A read a later pass recovers is
+not listed. This holds for `--prd` and `--line` runs too.
+
+Every ready `next` item a cycle leaves undelegated has one `ready_item_left` event when the
+cycle ends, and a row in the summary's `left` (`[{item, reason}]`). The reason is the hold or
+the refusal, `no slot`, or `unread`.
+
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
 `--line`.

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Collection
+from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import propose as propose_mod
 from . import worktree as wt_mod
@@ -139,6 +140,9 @@ class Report:
     reservation_waits: dict | None = None
 
     def as_json(self) -> dict:
+        ledger = ledger_mod.of(self.wave)
+        left = ledger.left() if ledger is not None else []
+        unread = ledger.unread_rows() if ledger is not None else []
         payload = {
             # GRPH-1346. A wave whose records were refused is not clean, whatever the loop said.
             "ok": self.ok and not (self.wave.observations_refused if self.wave else 0),
@@ -204,6 +208,10 @@ class Report:
             # "another repo", which is how a wrong path sat for hours with no notice.
             "touchpoints_missing": [dict(row) for row in (
                 self.wave.touchpoints_missing if self.wave else [])],
+            # GRPH-2816. Only when non-empty: the reads this cycle got no answer to, with
+            # the items each left unread, and the ready items it did not delegate, with why.
+            **({"unread": unread} if unread else {}),
+            **({"left": left} if left else {}),
             "headroom_bytes": self.wave.headroom_at_start if self.wave else None,
             # PRD-41 D21 / criterion 24: every stage of every resolution. Always present;
             # empty means this run resolved nothing, not that the record was not kept.
@@ -321,7 +329,7 @@ def _prd_stuck(planner: Graphban, prd: str, wave: Wave, waits: list[str],
     """
     holds: list[dict] = []
     try:
-        items = _prd_open_items(planner, prd, holds)
+        items = _prd_open_items(planner, prd, holds, ledger=ledger_mod.of(wave))
     except (NotPermitted, ToolFailed, ServerUnreachable):
         return None
     stuck = outcome_mod.unfinished(

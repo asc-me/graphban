@@ -40,6 +40,7 @@ from . import worktree as wt_mod
 from . import adapters
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
+from .cycle_ledger import CycleLedger
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed, forget_roster)
 from . import drain_outcome as outcome_mod
@@ -587,6 +588,9 @@ class Wave:
     #: the open items that are not this wait; None is the same unread.
     cross_project_waits: list[str] | None = None
     cross_project_other: list[str] | None = None
+    #: GRPH-2816. The reads this `until` cycle got no answer to, and why each ready item it
+    #: left was left. A fresh one per cycle; `up` never fills it.
+    cycle: CycleLedger = field(default_factory=CycleLedger)
 
     @property
     def ok(self) -> bool:
