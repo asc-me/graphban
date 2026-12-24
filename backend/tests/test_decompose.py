@@ -508,3 +508,82 @@ def test_a_locked_done_update_still_reaches_done(client, auth, monkeypatch):
     done = client.post(url, headers=auth).json()
     assert done.get("pending") is not True, done
     assert done["job"] == job and not done.get("created")
+
+
+# GRPH-2893. A project whose service lives under `server/src/`, with no `backend/`
+# and no `web/` tree. The literal fallbacks gave its API pieces `backend/app/` and its
+# page sections `web/src/features/`, directories that exist only in this repository.
+_SERVER_NODES = [
+    {"path": "server/src/routes/machines.ts", "kind": "file",
+     "summary": "Machine report routes."},
+    {"path": "server/src/services/reports.ts", "kind": "file",
+     "summary": "Reports stored and returned."},
+    {"path": "server/src/db/schema.ts", "kind": "file", "summary": "Tables."},
+    {"path": "cli/src/gban/machine.py", "kind": "file",
+     "summary": "Machine report. Detects harnesses."},
+    {"path": "cli/src/gban/harness.py", "kind": "file",
+     "summary": "gban harness serve, test, list"},
+]
+
+
+def _every_path(proposal) -> list[str]:
+    paths = list(proposal["touchpoints"])
+    for sub in proposal.get("sub_items") or []:
+        paths.extend(sub.get("touchpoints") or [])
+    return [p.split("::", 1)[0] for p in paths]
+
+
+def test_a_project_without_backend_or_web_is_not_given_those_directories(
+        client, auth, monkeypatch):
+    """No proposed path is a directory this product has and the project does not.
+
+    GRPH-P138 names the machines API, the harness bridge, a web Test button and a
+    settings page. Against a graph under `server/src/` and `cli/`, nothing may land
+    on `backend/app/` or `web/src/features/`, and every path is under a node.
+
+    Sabotage: restore either literal fallback in `_page_touchpoint` or
+    `_piece_named_layers`; this test fails.
+    """
+    from tests.test_decompose_p138 import _P138
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Harnesses", "body": _P138},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=_SERVER_NODES)
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert "Test" in by and "The web page" in by, list(by)
+    nodes = [n["path"] for n in _SERVER_NODES]
+    for section, proposal in by.items():
+        for path in _every_path(proposal):
+            assert not path.startswith(("backend/app", "web/src/features")), (
+                section, path)
+            assert any(n == path or n.startswith(path.rstrip("/") + "/")
+                       for n in nodes), (section, path)
+
+
+def test_split_pieces_sharing_only_a_directory_are_not_ordered():
+    """A shared bare directory is where a file will go, not a file both pieces edit."""
+    assert prd_svc._split_file_deps([["server/src/"], ["server/src/"]]) == []
+    assert prd_svc._split_file_deps(
+        [["server/src/a.ts", "server/src/"], ["server/src/a.ts"]]) == [(1, 0)]
+
+
+class _N:
+    def __init__(self, path):
+        self.path = path
+
+
+def test_the_page_fallback_is_read_from_the_projects_own_frontend_files():
+    """No frontend file, no directory; otherwise the directory they all share."""
+    assert prd_svc._frontend_home([_N(n["path"]) for n in _SERVER_NODES]) == ""
+    assert prd_svc._frontend_home([
+        _N("client/app/pages/Home.tsx"), _N("client/app/pages/settings/Panel.tsx"),
+        _N("client/app/pages/Home.test.tsx"), _N("server/src/index.ts"),
+    ]) == "client/app/pages/"
+    assert prd_svc._frontend_home([_N("a/X.tsx"), _N("b/Y.vue")]) == ""

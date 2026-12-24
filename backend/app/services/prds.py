@@ -11277,8 +11277,13 @@ def _split_file_deps(touchpoints: list[list[str]]) -> list[tuple[int, int]]:
     time — the drain did exactly that on GRPH-P2's "Diagram blocks" and the later piece
     came back for rework. The later piece depends on the piece before it, in piece
     order; pieces that share nothing keep only the semantic split link."""
+    # GRPH-2893. A bare directory is where a file will go, not a file both edit
+    # (as propose_shared_file_links reads it, GRPH-2811).
+    def files(paths: list[str]) -> set[str]:
+        return {p.split("::", 1)[0] for p in paths
+                if p and not p.split("::", 1)[0].endswith("/")}
     return [(i, i - 1) for i in range(1, len(touchpoints))
-            if set(touchpoints[i]) & set(touchpoints[i - 1])]
+            if files(touchpoints[i]) & files(touchpoints[i - 1])]
 
 
 def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
@@ -12165,27 +12170,60 @@ def _stored_api_name(clauses: list[str]) -> str:
     return ""
 
 
-def _page_touchpoint(nodes, title: str, body: str) -> dict:
-    """One `web/src/` path for a section whose work is the page.
+def _page_touchpoint(nodes, title: str, body: str) -> dict | None:
+    """One `web/src/` path for a section whose work is the page, or None.
 
     The view tier places a screen the section says shows something. A heading
     that names the page is given that shape, so the same tier places it. The
     body has to be the section's, including when a piece of it is what asked:
     a later paragraph does not repeat "Settings → Machines", and naming the
     view from the heading again is the file the repository does not have
-    (GRPH-2755). With no web screens in the graph the path is still under
-    `web/src/`.
+    (GRPH-2755).
+
+    When no view is placed, the directory every frontend file of the project's
+    own graph sits under, and None when the graph has no frontend file or they
+    share no directory (GRPH-2893). A literal `web/src/features/` was this
+    repository's layout, not the project's: in a repository without it the
+    directory hid the no-touchpoints blocker and reserved a tree nobody edits.
     """
     sentence = f"{title} shows the work.\n{body}"
     for path, evidence, create in _view_homes(nodes, sentence, prd_body=body or ""):
         if path.split("::", 1)[0].startswith("web/src/"):
             return {"path": path, "evidence": evidence, "create": create}
+    home = _frontend_home(nodes)
+    if not home:
+        return None
     return {
-        "path": "web/src/features/",
-        "evidence": ("the section is the page (every clause is a frontend test) "
-                     "and the code graph proposed no web file"),
+        "path": home,
+        "evidence": ("the section is the page and the code graph placed no web "
+                     f"file; every frontend file in the graph is under `{home}`"),
         "create": False,
     }
+
+
+_FRONTEND_FILE = re.compile(r"\.(?:tsx|jsx|vue|svelte)$", re.IGNORECASE)
+
+
+def _frontend_home(nodes) -> str:
+    """The deepest directory every non-test frontend file in the graph is under.
+
+    Empty when the graph has none, or when they share no directory: a fallback
+    is read from the project's own files, never from this repository's layout.
+    """
+    dirs = []
+    for n in nodes:
+        path = _node_file(n)
+        if path and _FRONTEND_FILE.search(path) and not _TESTISH_PATH.search(path):
+            dirs.append(path.split("/")[:-1])
+    if not dirs:
+        return ""
+    common = dirs[0]
+    for parts in dirs[1:]:
+        k = 0
+        while k < min(len(common), len(parts)) and common[k] == parts[k]:
+            k += 1
+        common = common[:k]
+    return "/".join(common) + "/" if common else ""
 
 
 def _stored_api_files(nodes, api: str, clauses_text: str) -> list[dict]:
@@ -12252,7 +12290,9 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
     if _ui_work(section, body, clauses):
         rows = [e for e in rows if not e["path"].split("::", 1)[0].startswith("cli/")]
         if not any(e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
-            rows.append(_page_touchpoint(nodes, section, section_text))
+            page = _page_touchpoint(nodes, section, section_text)
+            if page is not None:
+                rows.append(page)
     else:
         api = _stored_api_name(clauses)
         if not api:
@@ -12296,12 +12336,11 @@ def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
     if _WEB_CONTROL.search(text) and not any(
             e["path"].split("::", 1)[0].startswith("web/src/") for e in rows):
         page = _page_touchpoint(nodes, heading, body)
-        if page["path"] not in have:
+        if page is not None and page["path"] not in have:
             rows.append(page)
             have.add(page["path"])
     if _API_OR_BRIDGE.search(text) and not any(
             e["path"].split("::", 1)[0].startswith("backend/") for e in rows):
-        added = False
         for n in nodes:
             path = _node_file(n)
             if (not path or not path.startswith("backend/")
@@ -12320,14 +12359,9 @@ def _piece_named_layers(db, prd, heading: str, body: str, clauses: list[str],
                     "create": False,
                 })
                 have.add(path)
-                added = True
-        if not added and "backend/app/" not in have:
-            rows.append({
-                "path": "backend/app/",
-                "evidence": ("the piece names the bridge or the API and the "
-                             "code graph proposed no backend file"),
-                "create": False,
-            })
+        # GRPH-2893. No backend file in the graph is no backend path. A literal
+        # `backend/app/` is this repository's layout: in a project whose service
+        # lives elsewhere it chained sections on a directory neither edits.
     return rows
 
 
