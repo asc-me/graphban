@@ -117,7 +117,7 @@ def test_python_symbols_are_sent_as_owns_edges(tmp_path):
         ") -> tuple[str, str]:\n    return asked, stored\n\n"
         "def _private():\n    pass\n\n"
         "class Project:\n    __tablename__ = 'projects'\n"
-        "    repo_url: str = ''\n    name = 'x'\n"
+        "    repo_url: str = ''\n    name = 'x'\n    _hidden = 1\n"
         "    def method(self):\n        pass\n",
         encoding="utf-8")
     _git(repo, "add", "-A")
@@ -127,7 +127,7 @@ def test_python_symbols_are_sent_as_owns_edges(tmp_path):
     owns = {dst for src, dst, kind in graph.edges
             if kind == "owns" and src == "pkg/src/mypkg/setup.py"}
     base = "pkg/src/mypkg/setup.py::"
-    assert owns == {base + "resolve_project", base + "Project", base + "Project.repo_url",
+    assert owns == {base + "resolve_project", base + "_private", base + "Project", base + "Project.repo_url",
                     base + "Project.name"}, owns
     # Never a node: nothing new to embed.
     assert not any("::" in p for p in graph.nodes)

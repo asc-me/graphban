@@ -348,8 +348,9 @@ def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -
 
 
 def python_symbols(text: str) -> list[str]:
-    """The public names a Python file defines: top-level functions and classes, and each
-    class's fields as `Class.field` (GRPH-2514).
+    """The names a Python file defines: top-level functions and classes (private ones too,
+    GRPH-2817, so a change to `file.py::_name` places on that name and not the whole file),
+    and each class's public fields as `Class.field` (GRPH-2514).
 
     Sent as `owns` edges `file -> file::name`, never as nodes: the server's decompose reads
     them as the file's symbol list, so `resolve_project` places `cli/src/gban/setup.py` and
@@ -361,8 +362,7 @@ def python_symbols(text: str) -> list[str]:
         return []
     out: list[str] = []
     for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
-                or node.name.startswith("_"):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         out.append(node.name)
         if not isinstance(node, ast.ClassDef):
