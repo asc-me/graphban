@@ -680,6 +680,39 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--item", default="", help="the item id, for the printed update_item call")
     chk.add_argument("--path", default=".", help="the checkout to measure (default: here)")
 
+    pc = sub.add_parser(
+        "piece",
+        help="hand a block's pieces to subagents, from the block parent's worktree (plan, run)",
+        description=(
+            "For a block parent. Reads the block the drain left in this checkout.\n"
+            "`plan` prints which pieces would run together and at which tier, and starts\n"
+            "nothing. `run` starts one subagent per piece on its tier's lane (cheap unless\n"
+            "the piece is marked higher), runs pieces whose touchpoints do not collide at\n"
+            "the same time and the rest one after another, commits each finished piece with\n"
+            "its Block-Piece line, and stops the subagents running when a file outside\n"
+            "their pieces' paths changes. `run` exits 0 when every piece it was asked for\n"
+            "is done, 1 when any came back or was not started, 2 when it could not run."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pc_do = pc.add_subparsers(dest="act", metavar="ACT")
+    for name, text in (("plan", "print the order and tiers; start nothing"),
+                       ("run", "start the subagents and wait for every piece")):
+        one = pc_do.add_parser(name, help=text)
+        one.add_argument("pieces", nargs="*", metavar="PIECE",
+                         help="piece ids (default: every piece that may go to a subagent "
+                              "and is not done)")
+        one.add_argument("--path", default=".", help="the block's worktree (default: here)")
+        one.add_argument("--tier", action="append", default=[], metavar="PIECE=TIER",
+                         help="run this piece's subagent at TIER (cheap, frontier or s)")
+        if name == "run":
+            one.add_argument("--note", action="append", default=[], metavar="PIECE=TEXT",
+                             help="the parent's notes for this piece's brief")
+            one.add_argument("--widen", action="append", default=[], metavar="PIECE=PATH",
+                             help="add PATH to this piece's paths for this run")
+            one.add_argument("--wall-clock", type=float, default=None, metavar="SECONDS",
+                             help="stop a subagent that runs longer (default 1800)")
+
     qled = sub.add_parser(
         "qwen-ledger",
         help="back-fill unreported qwen-code tokens from Qwen's usage ledger",
@@ -2678,6 +2711,77 @@ def _check_touchpoints(args) -> int:
     return 1 if said else 0
 
 
+def _pairs(flags: list[str], what: str) -> list[tuple[str, str]]:
+    out = []
+    for flag in flags or []:
+        key, sep, value = flag.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise ValueError(f"{what} {flag!r}: expected PIECE=<value>")
+        out.append((key.strip(), value.strip()))
+    return out
+
+
+def _piece(args, *, start=None) -> int:
+    """`gbfleet piece plan|run` (GRPH-2838). `start` replaces the vendor launch in tests."""
+    import signal
+    import subprocess
+
+    from . import block as block_mod
+    from . import pieces as pieces_mod
+
+    def stopped(signum, _frame):
+        # `run` stops its subagents on the way out; the default action would not.
+        raise SystemExit(128 + signum)
+
+    if args.act not in ("plan", "run"):
+        print("gbfleet piece: say `plan` or `run`", file=sys.stderr)
+        return 2
+    try:
+        marks = dict(_pairs(args.tier, "--tier"))
+        if bad := sorted(t for t in marks.values() if t not in pieces_mod.TIERS):
+            raise ValueError(f"--tier: {', '.join(bad)} is not one of "
+                             f"{', '.join(pieces_mod.TIERS)}")
+        tree = Path(args.path).resolve()
+        handout = pieces_mod.read(tree)
+        done = block_mod.done_pieces(tree, handout.item, handout.block)
+        if args.act == "plan":
+            print(pieces_mod.plan_text(handout, done, marks))
+            return 0
+        if done is None:
+            # Not "nothing is done": a finished piece would be handed out again.
+            raise ValueError("the branch could not be read for finished pieces")
+        notes: dict[str, str] = {}
+        for pid, text in _pairs(args.note, "--note"):
+            notes[pid] = (notes[pid] + "\n" + text) if pid in notes else text
+        more: dict[str, list[str]] = {}
+        for pid, path in _pairs(args.widen, "--widen"):
+            more.setdefault(pid, []).append(path)
+        known = {p.id for p in handout.block.pieces}
+        if unknown := sorted({*marks, *notes, *more} - known):
+            raise ValueError(f"{handout.item} has no piece {', '.join(unknown)}")
+        wanted, refused = pieces_mod.select(handout, done, list(args.pieces))
+        wanted = [pieces_mod.widened(p, more) for p in wanted]
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(tree),
+                                capture_output=True, text=True).stdout.strip()
+        before = signal.signal(signal.SIGTERM, stopped)
+        try:
+            results = refused + pieces_mod.run(
+                handout, tree, wanted, start=start or pieces_mod.adapter_start(tree, branch),
+                marks=marks, notes=notes,
+                wall_clock=(pieces_mod.WALL_CLOCK if args.wall_clock is None
+                            else args.wall_clock),
+                say=lambda line: print(line, flush=True))
+        finally:
+            signal.signal(signal.SIGTERM, before)
+    except (pieces_mod.PiecesError, ValueError) as exc:
+        print(f"gbfleet piece: {exc}", file=sys.stderr)
+        return 2
+    pieces_mod.report(results)
+    if not results:
+        print(f"{handout.item}: no piece is waiting for a subagent")
+    return 0 if all(r.state == pieces_mod.DONE for r in results) else 1
+
+
 def gate_report(missing: list[str], *, item_id: str = "",
                 foreign: list[tuple[str, list[str]]] | None = None,
                 theirs: set[str] | None = None) -> str:
@@ -3260,6 +3364,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check-touchpoints":
         return _check_touchpoints(args)
+
+    if args.command == "piece":
+        return _piece(args)
 
     if args.command == "qwen-ledger":
         return _qwen_ledger(args)
