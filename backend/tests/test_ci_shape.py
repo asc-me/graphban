@@ -561,6 +561,90 @@ def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
     assert not [a for a in args if a.startswith(("--reruns", "--maxschedchunk"))], runs[0]
 
 
+RUNNER_DOC = REPO / "docs" / "ci-runners.md"
+
+
+def _runner_budget() -> dict[str, float]:
+    """The `Memory budget per runner (ms-s1-ubt)` table in docs/ci-runners.md, by row."""
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    head = "### Memory budget per runner (ms-s1-ubt)"
+    assert head in text, f"{RUNNER_DOC} lost its `{head}` section (GRPH-2961)"
+    section = text.split(head, 1)[1].split("\n### ", 1)[0]
+    rows = {}
+    for key, value in re.findall(r"^\| ([a-zA-Z][^|]*?) \| ([0-9.]+)(?: GiB)? \|$", section, re.M):
+        rows[key] = float(value)
+    return rows
+
+
+def _drop_in(section: str) -> dict[str, str]:
+    block = section.split("[Service]", 1)[1].split("UNIT", 1)[0]
+    return dict(
+        line.split("=", 1) for line in block.splitlines() if "=" in line and not line.startswith("#")
+    )
+
+
+def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_sized_for():
+    """GRPH-2961: twelve runners on ms-s1-ubt took the host out of memory.
+
+    Five global OOM kills in a day: the kernel killed pytest inside runner cgroups, one
+    runner's service stopped on `Result: oom-kill` and stayed offline, and a neighbour lost
+    contact with GitHub mid-job, leaving a red job with no log. docs/ci-runners.md now states
+    a budget per runner and the systemd drop-in that enforces it. This ties the numbers: the
+    budget times the runner count plus the reserve fits the host, the drop-in's ceiling is
+    the stated one (in whole GiB) and keeps the runner up after a kill, and every backend
+    test job runs no more pytest workers than the budget was sized for.
+
+    Sabotage: raise `PYTEST_XDIST_AUTO_NUM_WORKERS` on backend-sqlite, change `-n auto` to
+    `-n 16`, set the doc's runner count to 16, or drop `OOMPolicy=continue` from the drop-in.
+    """
+    budget = _runner_budget()
+    need = {
+        "host memory", "graphban-ci runners", "memory budget per runner", "runner unit MemoryMax",
+        "service container allowance", "pytest workers per job", "reserved for the rest of the host",
+    }
+    assert need <= budget.keys(), f"budget table is missing {sorted(need - budget.keys())}"
+
+    per_runner = budget["memory budget per runner"]
+    assert budget["runner unit MemoryMax"] + budget["service container allowance"] <= per_runner
+    total = budget["graphban-ci runners"] * per_runner + budget["reserved for the rest of the host"]
+    assert total <= budget["host memory"], (
+        f"{budget['graphban-ci runners']:g} runners x {per_runner:g} GiB + "
+        f"{budget['reserved for the rest of the host']:g} GiB reserve = {total:g} GiB, more than "
+        f"the host's {budget['host memory']:g} GiB: the budget does not fit (GRPH-2961)."
+    )
+
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
+    assert unit.get("MemoryMax") == f"{budget['runner unit MemoryMax']:g}G", unit
+    assert unit.get("OOMPolicy") == "continue", (
+        "without OOMPolicy=continue systemd stops the runner when the kernel kills one of "
+        f"its processes, which is how ms-s1-ubt-ci-6 went offline: {unit}"
+    )
+    assert unit.get("Restart") == "always", unit
+    workers = int(budget["pytest workers per job"])
+    assert f"PYTEST_XDIST_AUTO_NUM_WORKERS={workers}" in text, "the runner .env step lost its bound"
+
+    for name, job in _workflow()["jobs"].items():
+        if not name.startswith("backend-"):
+            continue
+        for step in job.get("steps", []):
+            run = step.get("run") or ""
+            if "-m pytest" not in run:
+                continue
+            args = run.split()
+            if "-n" not in args:
+                continue
+            n = args[args.index("-n") + 1]
+            if n == "auto":
+                got = (job.get("env") or {}).get("PYTEST_XDIST_AUTO_NUM_WORKERS")
+                assert got is not None and int(got) <= workers, (
+                    f"{name} runs `pytest -n auto` with PYTEST_XDIST_AUTO_NUM_WORKERS={got!r}: "
+                    f"docs/ci-runners.md budgets {workers} workers per job (GRPH-2961)."
+                )
+            else:
+                assert int(n) <= workers, f"{name} runs `-n {n}`; the budget is {workers}"
+
+
 def test_ci_gate_covers_every_job():
     jobs = _workflow()["jobs"]
     assert GATE in jobs, f"no `{GATE}` job in {WORKFLOW}"
