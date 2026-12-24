@@ -275,9 +275,14 @@ jobs:
     needs: [changes, backend-sqlite]
     if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
-    # Not measured: the work is reading three small artifacts and a few hundred JSON keys, far
-    # below the checkout this job pays first, so the bound is the stated 10-minute floor.
-    timeout-minutes: 10
+    # GRPH-2826: run 51504058142 attempt 1 cancelled this job at 12.1 min against a 10-minute
+    # bound. Its log was unreadable (HTTP 404 and no gh in the fleet child), so the step that
+    # held the time is NOT established; checkout or the artifact download on a busy host is
+    # the suspect, as with GRPH-2734. The GRPH-2757 treatment: the merge step is bounded
+    # on its own (it reads three small artifacts and a few hundred JSON keys, so 5 minutes is
+    # generous) and the job ceiling is 30 minutes for checkout and download, like the other
+    # self-hosted jobs.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -285,6 +290,7 @@ jobs:
           pattern: schema-probe-sqlite-*
           path: ${{ runner.temp }}/schema-probe
       - name: Every declared tool exercised, every declared key emitted, across all shards
+        timeout-minutes: 5
         working-directory: backend
         run: python3 tests/schema_probe.py merge "$RUNNER_TEMP/schema-probe" --shards 3
 
