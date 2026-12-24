@@ -29,6 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Event, Item, SyncProject, SyncProposal
+from app.services import box_push
 from app.services import items as items_svc
 from app.services import project_sync_client as sync_client
 from app.services import project_sync_outbox as outbox
@@ -237,6 +238,7 @@ def apply_proposal(db: Session, project: SyncProject, proposal: dict, *,
     existing = db.get(SyncProposal, proposal_id)
     if existing is not None:
         outcome = _outcome_dict(existing)
+        _name_created_item(db, existing, outcome)
         _send(db, project, [outcome], transport, now=now)
         return outcome
 
@@ -433,8 +435,26 @@ def _apply_create(db: Session, project: SyncProject, proposal_id: str, proposal:
         outcome = _persist(
             db, project.local_project_id, proposal_id, "applied", None, None,
         )
+        if box_push.proposal_item_seen():
+            outcome["item_id"] = item.id
     db.commit()
     return outcome
+
+
+def _name_created_item(db: Session, row: SyncProposal, outcome: dict) -> None:
+    """A re-sent `applied` create names its item too, found from the apply's history row."""
+    if row.status != "applied" or not box_push.proposal_item_seen():
+        return
+    events = db.scalars(
+        select(Event).where(Event.action == "create_item", Event.project_id == row.project_id)
+        .order_by(Event.id.desc()).limit(500)
+    )
+    for event in events:
+        if (event.meta or {}).get("proposal_id") == row.id:
+            item = items_svc.get_item(db, event.target_id)
+            if item is not None:
+                outcome["item_id"] = item.id
+            return
 
 
 def _target(proposal: dict) -> dict | None:

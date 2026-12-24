@@ -605,3 +605,24 @@ def test_a_refused_outcome_post_backs_off_instead_of_going_every_poll(db, fake, 
     db.expire_all()
     assert all(r.reported is False for r in db.scalars(select(SyncProposal)).all())
 
+
+
+def test_a_create_outcome_names_the_item_only_after_the_capability_is_advertised(
+        db, fake, linked, monkeypatch):
+    from app.services import box_push
+    mapping = _mapping(db, linked.cloud_project_id)
+    first = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                     payload={"title": "No cap", "tags": ["a"]})
+    out = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    assert "item_id" not in out[0]
+    monkeypatch.setattr(box_push, "_proposal_item_seen", True)
+    second = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                      payload={"title": "With cap", "tags": ["keep"]})
+    out = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    row = db.scalars(select(Item).where(Item.title == "With cap")).one()
+    assert out[0]["id"] == second["id"] and out[0]["item_id"] == row.id
+    assert "keep" in row.tags
+    # A re-delivered create reports the same item.
+    again = proposals.apply_proposal(db, mapping, second, transport=fake.transport(), now=T0)
+    assert again["item_id"] == row.id
+    assert first["id"] != second["id"]

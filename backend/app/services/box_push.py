@@ -76,6 +76,10 @@ _work_summary_seen = False
 #: additive: a console that lists it gets the summary whether or not it lists `work_summary`.
 WORK_SUMMARY_V2_CAPABILITY = "work_summary_v2"
 _work_summary_v2_seen = False
+#: GRPH-2911: the capability that lets an `applied` outcome for a `create` proposal name the
+#: item it created (`item_id`). Same seen-capabilities state as `box_build`.
+PROPOSAL_ITEM_CAPABILITY = "proposal_item_id"
+_proposal_item_seen = False
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -98,7 +102,8 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
-    global _work_summary_seen, _work_summary_v2_seen
+    global _work_summary_seen, _work_summary_v2_seen, _proposal_item_seen
+    _proposal_item_seen = False
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
@@ -424,6 +429,7 @@ def _read_receipt(resp: object) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
     `work_summary`."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
+    global _proposal_item_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -434,11 +440,17 @@ def _read_receipt(resp: object) -> None:
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
     _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
     _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
+    _proposal_item_seen = listed and PROPOSAL_ITEM_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:
     """Has the latest box-push receipt listed `assignable_self`? Until it has, no `self`."""
     return _assignable_self_seen
+
+
+def proposal_item_seen() -> bool:
+    """Has the latest box-push receipt listed `proposal_item_id`? Until it has, no `item_id`."""
+    return _proposal_item_seen
 
 
 def work_summary_seen() -> bool:
