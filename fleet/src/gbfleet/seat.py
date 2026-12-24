@@ -335,8 +335,8 @@ NOT_YET = (
 #: commits behind each piece are on the item's `block pieces` note, and the server's refusal
 #: of a bounce that names no piece lists the block's ids and the line to write.
 BLOCK_REVIEW = (
-    "Review an item with a `block` section against that block's clauses. Its bounce needs a "
-    "line like `Pieces: P2, P4`.\n"
+    "Review an item with a `block` section against the block's clauses; a bounce needs a "
+    "`Pieces: P2, P4` line.\n"
 )
 
 
