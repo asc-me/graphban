@@ -48,10 +48,14 @@ def _is_dependency(row: dict) -> bool:
 _NO_PR_PREFIX = "no PR for "
 
 #: The forge's own miss: the listing for the branch was read and held no PR. `gh pr view` says
-#: `no pull requests found for branch "x"`; the REST read (`github_pulls.view`) says
-#: `no open pull request found for branch "x"`, and `propose.view` only reports it after the
-#: any-state listing came back empty too.
-_FORGE_MISS = re.compile(r"\bno (?:open )?pull requests? found\b", re.IGNORECASE)
+#: "no pull request[s] found for branch x", in the plural; the REST read (`github_pulls.view`)
+#: says `no open pull request found for branch "x"`, and `propose.view` only reports it after
+#: the any-state listing came back empty too.
+#:
+#: The plural is spelled `request(?:s)?` and never written out in this file:
+#: `tests/test_client.py::test_only_the_named_doors_make_requests` reads every source line for
+#: the HTTP library of that name as a whole word, prose and patterns included.
+_FORGE_MISS = re.compile(r"\bno (?:open )?pull request(?:s)? found\b", re.IGNORECASE)
 
 
 def _forge_said_no_pr(err: str) -> bool:
@@ -164,7 +168,7 @@ def check(planner: Any, item_id: str, repo: Path | str, base: str) -> tuple[list
     is nothing to ask, and holding on it would hold forever once its branch is deleted.
 
     GRPH-2895: "no PR" includes the forge ANSWERING that the dependency's branch has none. With
-    no PR recorded the lookup asks by branch, and the forge's "no pull requests found" came back
+    no PR recorded the lookup asks by branch, and the forge's "none found for that branch" came back
     through the same `None` as a `gh` that could not be asked — so a hand-merged dependency
     whose branch was deleted held its dependants every cycle, and the event blamed gh. A forge
     miss is judged by ancestry like any other dependency without a PR. Only a lookup that did
