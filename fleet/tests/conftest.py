@@ -447,6 +447,25 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_asking_the_real_forge_about_a_pr(request, monkeypatch):
+    """No wave in the suite may ask the real `gh` for a review PR's merge state (GRPH-2831).
+
+    Since GRPH-2591 the drain reads `propose.pr_head_state` for a review row whose CI is not
+    green, so a test that stubs only `ci_verdict` still ran `gh pr view` in the checkout. On
+    a CI runner whose GitHub budget was spent, that call emitted a rate-limit `wait` event
+    and turned an exact event list red. An unreadable PR is what a host with no `gh`
+    answers, and it bounces nothing. A test that wants a PR state patches
+    `propose.pr_head_state` itself. `rest_pr_reads` tests keep the real reader: they test
+    it, over a `gh` they fake at `subprocess.run`.
+    """
+    if request.node.get_closest_marker("rest_pr_reads"):
+        return
+    from gbfleet import propose
+
+    monkeypatch.setattr(propose, "pr_head_state", lambda *a, **k: propose.PrHead(False))
+
+
+@pytest.fixture(autouse=True)
 def no_probing_the_real_github_login(monkeypatch):
     """No test asks the real GitHub which login this host acts as, or when a spent
     budget resets (GRPH-2633).
