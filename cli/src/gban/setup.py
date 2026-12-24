@@ -2124,7 +2124,13 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
     """
     if asked:
         return asked, "named"
-    rows = client.call("GET", "/api/projects")
+    return match_directory(client.call("GET", "/api/projects"), here, stored)
+
+
+def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
+    """The half of `resolve_project` that needs no session: `here` against project rows the
+    caller already has. An agent key cannot read `/api/projects`, so `gban code map` with only
+    a key gets its rows over MCP and is held to the same rule (GRPH-2892)."""
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
     # The git remote is the stronger signal: a directory can be renamed, a remote names the repo.
     remotes = git_remotes(here)

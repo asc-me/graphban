@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .worktree import reaches
+from . import observe
 from . import propose as propose_mod
 
 
@@ -102,6 +103,20 @@ def check(planner: Any, item_id: str, repo: Path | str, base: str) -> tuple[list
 
     Each entry carries `pr` — "#397" when the forge named one — so a hold can say what it is
     waiting on.
+
+    GRPH-2891: a check that could not be made HOLDS; it is never read as "nothing missing".
+    GRPH-2838 spawned while GRPH-2837's PR #3723 was an open draft, and the child spent its run
+    waiting for code that was not in the base. Two paths let that through, and both now land in
+    `absent` with an `unresolved` reason the hold text names:
+      - `related_work` raised. Empty lists read exactly like "every dependency is merged", so a
+        failed lookup holds the item (an entry with no `id`) and emits `dependency_check_failed`
+        naming the exception.
+      - A dependency has a PR and the forge could not be asked (`gh` rate-limited, offline,
+        unauthenticated). Its merge state is unknown, and spawning on an unknown is how a child
+        ends up branching from a base without its dependency. It holds for this cycle — the
+        lift pass re-asks every cycle — and emits `dependency_merge_state_unread`.
+    `unknown` keeps only a dependency with no PR whose commit this clone has never seen: there
+    is nothing to ask, and holding on it would hold forever once its branch is deleted.
     """
     absent: list[dict] = []
     unknown: list[dict] = []
@@ -109,7 +124,11 @@ def check(planner: Any, item_id: str, repo: Path | str, base: str) -> tuple[list
         return absent, unknown
     try:
         related = planner.call("related_work", id=item_id) or {}
-    except Exception:  # noqa: BLE001 — a failed lookup is not evidence of a missing dependency
+    except Exception as exc:  # noqa: BLE001 — any failure: the check was not made, so hold
+        reason = f"related_work failed: {type(exc).__name__}: {exc}"[:300]
+        observe.emit("dependency_check_failed", item=item_id,
+                     detail=f"{item_id}: dependencies not checked ({reason}); held this cycle")
+        absent.append({"id": "", "title": "", "commits": [], "pr": "", "unresolved": reason})
         return absent, unknown
     for row in related.get("results") or []:
         if not isinstance(row, dict) or not _is_dependency(row) or row.get("status") != "done":
@@ -137,8 +156,13 @@ def check(planner: Any, item_id: str, repo: Path | str, base: str) -> tuple[list
             continue
         if label:
             # A PR exists and the forge could not be asked. It might be squash-merged, which no
-            # ancestry answer can see, so this is unknown however the SHA reads (GRPH-868).
-            unknown.append(entry)
+            # ancestry answer can see — and it might be an open draft, which is GRPH-2891. Not
+            # knowing is not "in the base": hold for this cycle; the lift pass asks again.
+            entry["unresolved"] = f"the merge state of {label} could not be read"
+            observe.emit("dependency_merge_state_unread", item=item_id,
+                         detail=f"{item_id}: {entry['id']}'s PR {label} merge state could not "
+                                "be read (gh unavailable or rate-limited); held this cycle")
+            absent.append(entry)
             continue
         # No PR to ask about at all. Ancestry decides: provably not in the base is absent; a
         # commit this clone has never seen is unknown.
@@ -151,7 +175,12 @@ def waiting_on(absent: list[dict], base: str) -> str:
     parts = []
     for d in absent:
         pr = str(d.get("pr") or "")
-        if pr.startswith("#"):
+        if not d.get("id"):
+            # GRPH-2891: the lookup itself failed; there is no dependency to name.
+            parts.append(f"a dependency check that could not be made ({d.get('unresolved')})")
+        elif d.get("unresolved"):
+            parts.append(f"{pr or d['id']} ({d['id']}): {d['unresolved']}")
+        elif pr.startswith("#"):
             parts.append(f"{pr} ({d['id']}) to merge")
         else:
             commit = (d.get("commits") or [""])[0][:9]
@@ -175,7 +204,8 @@ def is_hold(blocker: str) -> bool:
 
 def explain(item_id: str, absent: list[dict], base: str) -> str:
     """One line a person can act on: what is missing, and that the remedy is a merge."""
-    who = ", ".join(f"{d['id']} ({d['commits'][0][:9]})" for d in absent)
+    who = ", ".join(f"{d['id']} ({(d.get('commits') or [''])[0][:9]})"
+                    for d in absent if d.get("id")) or "unread"
     return (f"{item_id} is {waiting_on(absent, base)}. "
             f"It depends on finished work that is not in {base}: {who}. "
             f"A child would branch from {base} and not have it — merge first, or delegate "

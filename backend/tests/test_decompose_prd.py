@@ -4268,7 +4268,7 @@ _FULL_BOX_EDGES = [
 
 
 def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkeypatch):
-    """No touchpoint in any proposal, piece or filed item contains `::` (GRPH-2671).
+    """No touchpoint in any proposal, piece or filed plain item contains `::` (GRPH-2671).
 
     The config section splits, so its pieces are proposed and filed too; the repos
     section's view home survives the symbol placements beside it.
@@ -4295,6 +4295,8 @@ def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkey
     try:
         for iid in out["created"]:
             row = db.get(items_svc.Item, iid)
+            if "\n```block\n" in row.description:
+                continue  # a block's touchpoints are its pieces' symbols (GRPH-2887)
             assert not any("::" in t for t in (row.touchpoints or [])), (row.key, row.touchpoints)
     finally:
         db.close()

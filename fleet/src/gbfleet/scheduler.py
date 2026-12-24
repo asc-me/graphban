@@ -179,7 +179,10 @@ def hold_own_seats(clusters: list[dict], ours: set[str] | None) -> list[dict]:
     out = []
     for cluster in clusters:
         soft = [o for o in cluster.get("soft_overlap") or [] if isinstance(o, dict)]
-        mine = [o for o in soft if ours is None or o.get("by") in ours]
+        # GRPH-2841. A `review` row names an ITEM in review, not a seat: no seat is building
+        # that file, so it never holds — even when the caller cannot say which seats are ours.
+        mine = [o for o in soft if not o.get("review")
+                and (ours is None or o.get("by") in ours)]
         if not mine or cluster.get("held_by"):
             out.append(cluster)
             continue
