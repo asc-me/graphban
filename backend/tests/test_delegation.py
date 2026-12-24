@@ -107,6 +107,44 @@ def test_a_fresh_item_briefs_cheap_with_basis_none(client, key):
     assert brief["previous"] is None and brief["attempts"] == []
 
 
+def test_a_high_fidelity_frontend_item_briefs_frontier_with_basis_fidelity(client, key):
+    """GRPH-2913. A first-attempt fidelity-high item in the frontend lane is not suggested
+    cheap, and the basis names the rule. Low fidelity, or high fidelity in the backend lane,
+    keeps the default.
+    Sabotage: return `suggested` unchanged in `fidelity_floor` — the first assert fails."""
+    web = ["web/src/features/live/LiveView.tsx"]
+    hi = _item(client, key, touchpoints=web, fidelity="high")
+    assert _details(client, key, hi)["brief"]["tier"] == {"value": "frontier",
+                                                         "basis": "fidelity"}
+    lo = _item(client, key, touchpoints=web, fidelity="low")
+    assert _details(client, key, lo)["brief"]["tier"] == {"value": "cheap", "basis": "none"}
+    back = _item(client, key, fidelity="high")
+    assert _details(client, key, back)["brief"]["tier"] == {"value": "cheap", "basis": "none"}
+
+
+def test_the_fidelity_floor_raises_only_the_default(client, key, db):
+    """GRPH-2913. The floor is for the default suggestion alone. A high-fidelity frontend
+    item whose last attempt was asked cheap and lost its lease is suggested cheap again,
+    basis `previous`: somebody asked for that tier, and the brief says so rather than
+    reporting `fidelity`. A decider's cheap keeps its basis too.
+    Sabotage: drop `suggested.get("basis") == "none"` from `fidelity_floor` — both read
+    frontier / fidelity."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, touchpoints=["web/src/features/live/LiveView.tsx"],
+                 fidelity="high")
+    assert _details(client, key, item)["brief"]["tier"]["basis"] == "fidelity"
+    _ok(_delegate(client, key, item, planner, lane="frontend", tier="cheap"))
+    child = _child(client, key, planner, model="haiku", tier="cheap")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    brief = _details(client, key, item)["brief"]
+    assert brief["lane"]["value"] == "frontend"
+    assert brief["tier"] == {"value": "cheap", "basis": "previous"}
+
+    decided = {"value": "cheap", "basis": "decider"}
+    assert dsvc.fidelity_floor(decided, "frontend", _stored(db, item)) == decided
+
+
 def test_lane_is_decided_by_touchpoints_and_names_them(client, key):
     """2."""
     web = _item(client, key, touchpoints=["web/src/features/live/LiveView.tsx"])
