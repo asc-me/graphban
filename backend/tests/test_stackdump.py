@@ -71,6 +71,16 @@ def _wait_for(predicate, seconds=30.0):
     return False
 
 
+def _all_threads_dumped(text: str) -> bool:
+    """The Python-level handler's header AND a thread stack written after it.
+
+    The C handler's single-thread dump says only `Stack (most recent call first):`; an
+    all-threads dump names each thread (`Current thread 0x…` / `Thread 0x…`).
+    """
+    _, header, after = text.partition("--- all threads")
+    return bool(header) and ("Current thread" in after or "Thread 0x" in after)
+
+
 def _start(tmp_path: Path, dump_dir: Path | None,
            source: str = PARKED) -> tuple[subprocess.Popen, Path]:
     work = tmp_path / "work"
@@ -108,10 +118,11 @@ def test_sigusr1_dumps_every_stack_and_the_running_test(tmp_path):
         assert _wait_for(lambda: "test_parked_in_sleep" in stacks.read_text()), (
             f"SIGUSR1 wrote no stack naming the parked test; stacks-<pid> holds "
             f"{stacks.read_text()!r}")
-        # The all-threads part comes from the Python-level handler, a moment after the C one.
-        assert _wait_for(lambda: "--- all threads" in stacks.read_text()), stacks.read_text()
+        # The all-threads part comes from the Python-level handler, a moment after the C one,
+        # and that handler flushes its header before it dumps (GRPH-2820): wait for a thread
+        # stack AFTER the header, never for the header and then one read.
+        assert _wait_for(lambda: _all_threads_dumped(stacks.read_text())), stacks.read_text()
         text = stacks.read_text()
-        assert "Current thread" in text or "Thread 0x" in text, text
         assert current.read_text().strip() == "test_parked.py::test_parked_in_sleep"
         # It answered without dying: a second signal dumps again.
         assert proc.poll() is None, "SIGUSR1 ended the process instead of dumping"
