@@ -19,7 +19,8 @@ from . import deps
 from . import drain_outcome as outcome_mod
 from . import observe
 from . import watchdog as watchdog_mod
-from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, TickReads,
+                     ToolFailed)
 from . import seat as seat_mod
 from . import worktree as wt_mod
 from .seat import Seat
@@ -63,7 +64,7 @@ def _item_brief(client, item_id: str | None) -> dict | None:
     if not item_id or client is None:
         return None
     try:
-        details = client.call("get_item_details", id=item_id)
+        details = client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001
         return None
     brief = details.get("brief") if isinstance(details, dict) else None
@@ -1346,7 +1347,9 @@ def _scope_rows(planner: Graphban, free: list[dict], repo: Path | None,
                 continue
             seen.add(item_id)
             try:
-                details = planner.call("get_item_details", id=item_id) or {}
+                # `_seed_ready` reads `brief.blocked_by`.
+                details = planner.call(
+                    "get_item_details", id=item_id, include_brief=True) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable):
                 continue
             if not isinstance(details, dict) or not _seed_ready(details):
@@ -1381,7 +1384,9 @@ def _dependency_holds(planner: Graphban, free: list[dict], repo: Path | None,
                 continue
             seen.add(item_id)
             try:
-                details = planner.call("get_item_details", id=item_id) or {}
+                # `_seed_ready` reads `brief.blocked_by`.
+                details = planner.call(
+                    "get_item_details", id=item_id, include_brief=True) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable):
                 continue
             if not isinstance(details, dict) or not _seed_ready(details):
@@ -2335,7 +2340,7 @@ def _delegate_next(
             if item_id in delegated and not recheck:
                 continue
             try:
-                got = planner.call("get_item_details", id=item_id) or {}
+                got = _member_details(planner, item_id) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
                 observe.emit("delegate_refused", item=item_id, detail=str(exc))
                 continue
@@ -2665,6 +2670,20 @@ def _delegate_next(
             return seed, code, want
     # No cluster was delegable
     return None, None, None
+
+
+def _member_details(planner: Graphban, item_id: str) -> dict | None:
+    """A cluster member as `_delegate_next` needs it: with its brief, if it could be seeded.
+
+    The brief is what this read is for (lane, tier, `blocked_by`, session). A member this
+    tick already read in a status that cannot be a seed only occupies its touchpoints, and
+    the row it has says those: it is not read again for a brief nothing opens (GRPH-2791).
+    """
+    reads = getattr(planner, "reads", None)
+    seen = reads.seen_item(item_id) if isinstance(reads, TickReads) else None
+    if seen and str(seen.get("status") or "") not in ("", "next", "backlog"):
+        return seen
+    return planner.call("get_item_details", id=item_id, include_brief=True)
 
 
 def _refusal_print(details: dict) -> str:
@@ -3022,9 +3041,9 @@ def _wanted_workers(
     # only its children online, that term reads 0, and the free cluster hides again. Ghosts on
     # the roster can only inflate it, which `total` already bounds (the PRD-39 runaway).
     # The roster is still read: `fleet_status` is what requeues an offline child's items.
-    # `view="roster"` (GRPH-2301): this read wants the requeue and nothing else, and every
-    # other view builds the whole measured matrix — 371KB of a 382KB reply on the box, which
-    # timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
+    # `view="roster"` (GRPH-2301; the client's default since GRPH-2791): this read wants the
+    # requeue and nothing else, and every other view builds the whole measured matrix — 371KB
+    # of a 382KB reply on the box, which timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
     # an unknown view as `lean`, so this is no worse there.
     # GRPH-2675: this read fires the offline sweep too, so count what it clears here — the
     # sweep is idempotent and a later watch_tick read would report nothing for the same row.

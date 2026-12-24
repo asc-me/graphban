@@ -3126,7 +3126,7 @@ def _scripting(args: argparse.Namespace) -> int:
         if name == "prd-coverage":
             result = client.prd_coverage(args.prd_id)
         elif name == "fleet-status":
-            result = client.fleet_status()
+            result = client.fleet_status(view="lean")
         else:
             result = client.decompose_preview(args.prd_id)
     except ToolFailed as exc:

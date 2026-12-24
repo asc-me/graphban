@@ -880,7 +880,10 @@ def _count_pass(planner: Graphban, wave: Wave, path: Path, record: dict, progres
     # or claimed is progress whatever they say, and one that spawned nothing is not counted.
     rows = {}
     if wave.spawned and not (commits or merges or claims):
-        rows = {item: row for item in items if (row := _details(planner, item)) is not None}
+        # `review_refusal` reads each row's unfinished dependencies.
+        blockers = ReviewBlockers(planner)
+        rows = {item: blockers.onto(row) for item in items
+                if (row := _details(planner, item)) is not None}
     known = record.get("statuses") or {}
     spent = spend_mod.totals(wave.spend, len(wave.spawned))
     facts = outcome_mod.PassFacts(
@@ -1339,6 +1342,6 @@ def _wait_ids(planner: Graphban) -> list[str]:
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
-from .until_review import (no_progress_hold, review_needs_person, review_refusal,
+from .until_review import (ReviewBlockers, no_progress_hold, review_needs_person, review_refusal,
                            REVIEW_REFUSED)
 from .until_merge import _latest_refusal

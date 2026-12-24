@@ -252,7 +252,9 @@ def read_status(client) -> tuple["matrix_mod.Profile | None", "matrix_mod.Policy
     (PRD-41) travel with the same payload and feed `resolve(..., capabilities=...)`.
     """
     try:
-        status = client.fleet_status() or {}
+        # GRPH-2791. The one read that needs `measured`: every other roster read is
+        # `view=roster`, which leaves the matrix out.
+        status = client.fleet_status(view="lean") or {}
     except Exception as exc:  # noqa: BLE001 - the note is the point
         return (None, matrix_mod.Policy(),
                 f"fleet_status unreachable ({str(exc)[:80]}); resolving with no profile or "
@@ -508,7 +510,7 @@ def _brief_for(fleet: "Fleet", item_id: str | None) -> dict | None:
     if not item_id or fleet.client is None:
         return None
     try:
-        details = fleet.client.call("get_item_details", id=item_id)
+        details = fleet.client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001
         return None
     if not isinstance(details, dict):
