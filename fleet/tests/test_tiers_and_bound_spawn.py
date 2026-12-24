@@ -304,6 +304,10 @@ def test_lane_tiers_parse_and_refuse_at_startup():
                 ["frontend=cheap", "frontend=frontier"]):
         with pytest.raises(ValueError, match="--lane-tier"):
             LaneTiers.parse(bad)
+    # A lane no brief can name would be taken and never applied: refused, naming the three.
+    with pytest.raises(ValueError, match="--lane-tier 'fronted=frontier': lane must be one "
+                                         "of frontend, backend, mixed"):
+        LaneTiers.parse(["fronted=frontier"])
 
 
 @pytest.mark.parametrize("brief,lane,asked,want", [

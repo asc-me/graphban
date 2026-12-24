@@ -1486,7 +1486,10 @@ def _lane_brief(lane: str, tier: dict | None = None) -> dict:
                       "text": "Item seed"}}
 
 
-def _lane_run(git_repo, tmp_path, scripts, state, lane, tier=None, **kw) -> list:
+def _lane_run(git_repo, tmp_path, scripts, state, lane, tier=None, heard=None, **kw) -> list:
+    """One drain over one seed in `lane`, under `--lane-tier frontend=frontier` unless the
+    caller passes `lane_tiers`. `heard` collects `(event, detail)` of everything it logs."""
+    from gbfleet import observe
     from gbfleet.tiers import LaneTiers
     workspace = tmp_path / "ws"
     delegations: list = []
@@ -1494,12 +1497,15 @@ def _lane_run(git_repo, tmp_path, scripts, state, lane, tier=None, **kw) -> list
         workspace, clusters=1, cluster_items=[["GRPH-7"]], delegations=delegations,
         item_details={"GRPH-7": _lane_brief(lane, tier)},
     )
-    run(
-        git_repo, _factory(scripts, "works_then_exits"),
-        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
-        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
-        lane_tiers=LaneTiers.parse(["frontend=frontier"]), **kw,
-    )
+    kw.setdefault("lane_tiers", LaneTiers.parse(["frontend=frontier"]))
+    log = heard if heard is not None else []
+    with observe.listening(lambda event, fields: log.append((event, fields.get("detail")))):
+        run(
+            git_repo, _factory(scripts, "works_then_exits"),
+            planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+            state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+            **kw,
+        )
     return delegations
 
 
@@ -1521,6 +1527,40 @@ def test_a_lane_preference_leaves_other_lanes_on_the_brief(
     """GRPH-2913. A backend seed under `--lane-tier frontend=frontier` follows the brief."""
     got = _lane_run(git_repo, tmp_path, scripts, state, "backend")
     assert [(d["tier"], d["note"]) for d in got] == [("cheap", "gbfleet until, wave wave")]
+
+
+def test_the_startup_log_names_the_lane_preference_in_force(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-2913, acceptance 4. The drain says once, before it delegates anything, which
+    lane preference is in force, and says again on the delegation the preference set.
+    Sabotage: drop `observe.emit("preferences", detail=lane_tiers.describe())` from
+    `until._loop` — the first assert fails (the profile line alone is not this line)."""
+    heard: list = []
+    _lane_run(git_repo, tmp_path, scripts, state, "frontend", heard=heard)
+    line = ("preferences",
+            "lane tiers: frontend=frontier (other lanes follow --request, else the brief)")
+    assert heard.count(line) == 1, heard
+    chosen = ("tier_lane_preference",
+              "GRPH-7: lane frontend; requesting frontier (lane_preference frontend=frontier)")
+    assert heard.count(chosen) == 1, heard
+    assert heard.index(line) < heard.index(chosen)
+
+
+def test_the_startup_log_says_so_when_no_lane_preference_is_set(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-2913, acceptance 4. With no `--lane-tier` the drain still says so, so a
+    frontend item that ran cheap is traceable to "no preference was set", and no delegation
+    claims a lane preference chose its tier."""
+    heard: list = []
+    got = _lane_run(git_repo, tmp_path, scripts, state, "frontend", heard=heard,
+                    lane_tiers=None)
+    assert [(d["tier"], d["note"]) for d in got] == [("cheap", "gbfleet until, wave wave")]
+    said = [detail for event, detail in heard
+            if event == "preferences" and str(detail).startswith("lane tiers:")]
+    assert said == ["lane tiers: none (every lane follows --request, else the brief)"], heard
+    assert "tier_lane_preference" not in [event for event, _ in heard]
 
 
 def test_a_needs_tier_bounce_outranks_a_lane_preference(
