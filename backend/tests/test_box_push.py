@@ -2,7 +2,7 @@
 import httpx
 import pytest
 
-from app.models import Project
+from app.models import Project, RuleToggle, utcnow
 from app.services import box_push
 from app.services.rule_toggles import LibraryRule
 
@@ -1338,3 +1338,91 @@ def test_a_fixes_link_added_20_days_after_sign_off_moves_the_sign_off_week_on_th
     assert all(_SECRET not in str(b) and "it-late" not in str(b)
                for b in (*before.values(), *linked.values(), *unlinked.values(),
                          *relinked.values()))
+
+
+# ---- GBC-652 / GRPH-2910: the rule's level --------------------------------------------
+
+
+class _LevelConsole:
+    """The contract's `level`: `observe` | `enforce`, refused unless advertised, never null."""
+
+    def __init__(self, capabilities):
+        self.capabilities = capabilities
+        self.bodies = []
+
+    def __call__(self, url, json=None, headers=None, timeout=None):
+        self.bodies.append(json)
+        sent = [r for p in json["projects"] for r in p["rules"] if "level" in r]
+        bad = bool(sent) and ("rule_level" not in self.capabilities or any(
+            r["level"] not in ("observe", "enforce") for r in sent))
+        caps = list(self.capabilities)
+
+        class R:
+            status_code = 422 if bad else 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"detail": "no", "failures": []} if bad else {
+                    "record": "box_push", "capabilities": caps}
+        return R()
+
+
+def _level_setup(monkeypatch, capabilities):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    rule = LibraryRule(id=RULE, stage="review", title="t", summary="s",
+                       enforcement="enforced", enforcer=None, default_on=True)
+    monkeypatch.setattr(box_push.rule_toggles, "LIBRARY", {rule.id: rule})
+
+    def resolve(db, rule_id, project_id):
+        row = db.query(RuleToggle).filter_by(rule_id=rule_id, project_id=project_id).first()
+        return {"on": {"value": True if row is None else row.on}}
+
+    monkeypatch.setattr(box_push.rule_toggles, "resolve", resolve)
+    fake = _LevelConsole(capabilities)
+    monkeypatch.setattr(box_push.httpx, "post", fake)
+    return db, fake
+
+
+def _north(body):
+    return next(p for p in body["projects"] if p["project"] == "North")["rules"][0]
+
+
+def test_an_observing_rule_is_pushed_on_at_observe_and_a_switch_rides_the_next_push(
+        client, monkeypatch):
+    db, fake = _level_setup(monkeypatch, ["rule_level"])
+    row = RuleToggle(rule_id=RULE, project_id="north", on=True, observing_since=utcnow())
+    db.add(row)
+    db.commit()
+    _go(db)  # first push: capability not yet seen
+    assert "level" not in _north(fake.bodies[0])
+    assert _go(db)["pushed"] is True
+    assert (_north(fake.bodies[1])["state"], _north(fake.bodies[1])["level"]) == ("on", "observe")
+
+    row.observing_since = None  # switched to enforce, with no gate activity
+    db.commit()
+    assert _go(db)["pushed"] is True
+    assert (_north(fake.bodies[2])["state"], _north(fake.bodies[2])["level"]) == ("on", "enforce")
+
+    row.observing_since = utcnow()
+    db.commit()
+    _go(db)
+    assert _north(fake.bodies[3])["level"] == "observe"
+
+    row.on, row.observing_since = False, None
+    db.commit()
+    _go(db)
+    assert _north(fake.bodies[4])["state"] == "off"
+    assert "level" not in _north(fake.bodies[4])
+    db.close()
+
+
+def test_a_console_without_rule_level_is_never_sent_level(client, monkeypatch):
+    db, fake = _level_setup(monkeypatch, ["box_build"])
+    _go(db)
+    _go(db)
+    assert all("level" not in r for b in fake.bodies for p in b["projects"] for r in p["rules"])
+    db.close()
