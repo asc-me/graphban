@@ -29,7 +29,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import SyncManifest, SyncOutbox, SyncProject
-from app.services.project_sync_client import CONTRACT, DEFAULT_MAX_DELAY, get_contract, push_entities
+from app.services.project_sync_client import (
+    CONTRACT, DEFAULT_MAX_DELAY, RELEASE_BEFORE_REQUEST, get_contract, push_entities,
+)
 from app.services.project_sync_outbox import SYNC_LEVEL_SYNC, due, version_in_range
 from app.services.project_sync_payload import entities as payload_entities
 from app.services import project_sync_lifecycle as lifecycle
@@ -439,27 +441,30 @@ def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: 
         if not ready:
             return sent, False
         mapping = db.get(SyncProject, project_id)
-        rows = _stored(db, SyncOutbox, project_id, [key for key, _, _ in ready])
-        # A row that went while this pass held no transaction is no longer owed.
-        ready = [entry for entry in ready if entry[0] in rows]
-        if mapping is None or not mapping.cloud_project_id:
+        cloud_project_id = mapping.cloud_project_id if mapping is not None else None
+        if not cloud_project_id:
             db.commit()
             return sent, False
-        if not ready:
-            db.commit()
-            continue
         fitted = _afford(ready, state, now)
         if not fitted:
             db.commit()
             return sent, True
-        held = [rows[key] for key, _, _ in fitted]
         entities = [record for _, _, record in fitted]
+        # Nothing of this pass is open while the request is in flight: the client commits
+        # after it reads the link. The rows are read back once the console has answered.
         result = push_entities(
-            db, cloud_project_id=mapping.cloud_project_id, entities=entities,
+            db, cloud_project_id=cloud_project_id, entities=entities,
             max_delay=DEFAULT_MAX_DELAY, transport=transport,
         )
         size = gzip_size(entities)
         state.sent.append((now, size))
+        mapping = db.get(SyncProject, project_id)
+        rows = _stored(db, SyncOutbox, project_id, [key for key, _, _ in ready])
+        # A row that went while the request was out is no longer owed: nothing is written
+        # for it, whatever the console said.
+        fitted = [entry for entry in fitted if entry[0] in rows]
+        ready = [entry for entry in ready if entry[0] in rows]
+        held = [rows[key] for key, _, _ in fitted]
         if result.status == "unknown":
             _note_attempts(held)
             _mark(mapping, result="unknown", reason=result.reason, now=now)
@@ -470,7 +475,7 @@ def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: 
             version = result.version or advertised
             # Everything this project still owes parks, not only the batch that was read.
             waiting = _stored(db, SyncOutbox, project_id, list(queue))
-            _park([rows[key] for key, _, _ in ready] + list(waiting.values()),
+            _park(list(rows.values()) + list(waiting.values()),
                   reason="contract", contract=version, now=now)
             _mark(mapping, result="refused", reason="contract", now=now)
             db.commit()
@@ -533,7 +538,24 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
     ``state`` carries the budget and the next time a send is allowed. The loop
     omits it and uses the process state. ``rng`` supplies jitter; the default
     is ``random.random``.
+
+    The pass owns ``db``: it commits as it goes, and for its length the client commits
+    before each console request, so the session is never ``idle in transaction`` while a
+    request is in flight (GRPH-2797). Do not hand it a session with a write of your own
+    pending.
     """
+    had = db.info.get(RELEASE_BEFORE_REQUEST)
+    db.info[RELEASE_BEFORE_REQUEST] = True
+    try:
+        return _flush(db, now=now, transport=transport, state=state, rng=rng)
+    finally:
+        if had is None:
+            db.info.pop(RELEASE_BEFORE_REQUEST, None)
+        else:
+            db.info[RELEASE_BEFORE_REQUEST] = had
+
+
+def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, rng) -> int:
     state = _PROCESS if state is None else state
     rng = random.random if rng is None else rng
     now = _aware(now)
@@ -546,6 +568,8 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
     owed = due(db, now)
     if not owed and not _parked(db):
         return 0
+    # Plain ids, taken before the first request: the commit ahead of it expires the rows.
+    owing = list(dict.fromkeys(row.project_id for row in owed))
 
     contract = get_contract(db, transport=transport)
     if contract.status == "ok" and contract.version == CONTRACT:
@@ -555,13 +579,13 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
         _requeue(db, advertised, now)
         db.flush()
         _park(due(db, now), reason="contract", contract=advertised or None, now=now)
-        for pid, _rows in _by_project(owed):
+        for pid in owing:
             _mark(db.get(SyncProject, pid), result="refused", reason="contract", now=now)
         db.commit()
         return 0
     else:
         _backoff(state, now, contract.retry_after, rng)
-        for pid, _rows in _by_project(owed):
+        for pid in owing:
             _mark(db.get(SyncProject, pid), result="unknown", reason=contract.reason, now=now)
         db.commit()
         return 0

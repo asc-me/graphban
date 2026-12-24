@@ -11,6 +11,9 @@
   ``test_a_flush_pass_reads_the_same_for_100_due_items_as_for_2`` fails.
 - a pass commits after every build and every send. Sabotage: delete the two
   ``db.commit()`` calls in ``flush._send_project``'s loop and the transaction tests fail.
+- no request to the console goes out with the pass's transaction open. Sabotage: delete the
+  ``db.commit()`` in ``project_sync_client._call`` and
+  ``test_a_flush_pass_commits_once_per_batch`` fails.
 """
 from __future__ import annotations
 
@@ -322,13 +325,15 @@ def test_a_flush_pass_reads_the_same_for_100_due_items_as_for_2(db, monkeypatch)
 def test_a_flush_pass_commits_once_per_batch(db, monkeypatch):
     """Five due items, two to a batch: three builds, and no two of them in one transaction.
 
-    The build's transaction is also not the one the send runs in, so a pass never holds a
-    snapshot from the first read of a backlog to the last confirmation."""
+    No request goes out inside a transaction either (the contract read, the level report
+    and the pushes), so the pass is never ``idle in transaction`` for the length of a
+    console call, and never holds a snapshot from the first read of a backlog to the last
+    confirmation."""
     monkeypatch.setattr(flush, "BATCH_ENTITIES", 2)
     box = _Box(db, FakeConsole())
     items = _dirty_items(db, 5)
     builds: list = []  # the transactions themselves: an id can be reused once one is freed
-    sends: list = []
+    requests: list[tuple[str, bool]] = []
     committed: list[int] = []
     real = flush.payload_entities
 
@@ -338,8 +343,8 @@ def test_a_flush_pass_commits_once_per_batch(db, monkeypatch):
         return real(session, project_id, refs)
 
     def on_request(request: httpx.Request) -> None:
+        requests.append((request.url.path, db.in_transaction()))
         if request.url.path == "/api/sync/project-entities":
-            sends.append(db.get_transaction())
             # What the earlier batches confirmed is already durable: another session sees it.
             with SessionLocal() as other:
                 committed.append(len(other.scalars(select(SyncManifest.entity_id).where(
@@ -354,12 +359,15 @@ def test_a_flush_pass_commits_once_per_batch(db, monkeypatch):
     monkeypatch.setattr(flush, "payload_entities", build)
     monkeypatch.setattr(box.wire, "handle_request", handle)
     assert box.at(DUE) == 3
-    assert len(builds) == 3 and len(sends) == 3
-    assert all(txn is not None for txn in builds + sends)
-    assert len({id(txn) for txn in builds + sends}) == 6, "a batch shared a transaction"
+    assert len(builds) == 3 and all(txn is not None for txn in builds)
+    assert len({id(txn) for txn in builds}) == 3, "a batch shared a transaction"
+    paths = [path for path, _open in requests]
+    assert paths.count("/api/sync/project-entities") == 3
+    assert "/api/sync/contract" in paths
+    assert [path for path, open_ in requests if open_] == [], requests
     assert committed == [0, 2, 4]
     assert _outbox_ids(db) == set()
-    assert not db.in_transaction() or db.get_transaction() not in builds + sends
+    assert flush.RELEASE_BEFORE_REQUEST not in db.info  # the pass's setting ends with it
     stored = {key for key in (item.key for item in items)}
     assert set(db.scalars(select(SyncManifest.entity_id).where(
         SyncManifest.project_id == "core")).all()) == stored

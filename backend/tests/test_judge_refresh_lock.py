@@ -269,3 +269,102 @@ def test_a_refresh_that_raises_leaves_no_lock_on_the_server(client, monkeypatch)
         db.close()
     with engine.connect() as watcher:
         assert _holders(watcher) == []
+
+
+# ---- the pass's own session, on any engine -----------------------------------------------------
+#
+# The lock connection was one of two. The pass also reads its shards on its own session and
+# then waits on a model, so that session sat `idle in transaction` for every judge call.
+# Sabotage: delete a `_release_before_model_call(db)` and the test for that judge fails.
+
+def _judged_project(client, auth, name):
+    from tests.test_memory_queues import _candidate, _stale_project
+
+    pid, sids = _stale_project(client, auth, name, n=2)
+    _candidate(client, auth, pid, "retry budgets reset at midnight UTC, not local time")
+    return pid, sids
+
+
+def _stored_verdicts(sids) -> list:
+    from app.models import MemoryShard
+
+    with SessionLocal() as other:
+        return [other.get(MemoryShard, sid).keep_judge_verdict for sid in sids]
+
+
+def test_the_pass_holds_no_transaction_while_a_chat_judge_answers(client, auth, monkeypatch):
+    from tests.test_memory_queues import _BOTH, _chat
+
+    pid, sids = _judged_project(client, auth, "JudgeTxnChat")
+    db = SessionLocal()
+    seen: list[tuple[str, bool]] = []
+
+    class Watching:
+        def chat(self, *, system, context, question, temperature=None):
+            kind = "keep" if system == mem_svc._JUDGE_SYSTEM else "review"
+            seen.append((kind, db.in_transaction()))
+            return _BOTH
+
+    _chat(monkeypatch, Watching())
+    try:
+        assert mem_svc.refresh_judgements(db, pid) == 1
+        assert {kind for kind, _ in seen} == {"keep", "review"}
+        assert [kind for kind, open_ in seen if open_] == [], seen
+        # The pass's own settings do not outlive it.
+        assert db.expire_on_commit is True
+        assert mem_svc._RELEASE_BEFORE_MODEL not in db.info
+    finally:
+        db.close()
+    assert all(_stored_verdicts(sids)), "a verdict that was paid for was not kept"
+
+
+def test_the_pass_holds_no_transaction_while_the_decider_answers(client, auth, monkeypatch):
+    from tests.test_memory_decider import FakeDecider, _patch_decider
+
+    pid, sids = _judged_project(client, auth, "JudgeTxnDecider")
+    db = SessionLocal()
+    seen: list[tuple[str, bool]] = []
+
+    class Watching(FakeDecider):
+        def decide(self, *, state, questions):
+            keys = [q.key if hasattr(q, "key") else q for q in questions]
+            seen.append(("keep" if "keep" in keys else "review", db.in_transaction()))
+            return super().decide(state=state, questions=questions)
+
+    _patch_decider(monkeypatch, Watching())
+    try:
+        assert mem_svc.refresh_judgements(db, pid) == 1
+        assert {kind for kind, _ in seen} == {"keep", "review"}
+        assert [kind for kind, open_ in seen if open_] == [], seen
+    finally:
+        db.close()
+    assert all(_stored_verdicts(sids))
+
+
+def test_a_judge_asked_inside_a_request_write_does_not_commit_it(client, auth, monkeypatch):
+    """`judge_verdict` also runs inside writes that own their commit. Only the background
+    pass says its transaction may be ended; anywhere else the judge leaves it alone."""
+    from app.models import MemoryShard
+    from tests.test_memory_queues import _BOTH, _chat
+
+    _pid, sids = _judged_project(client, auth, "JudgeTxnWrite")
+    db = SessionLocal()
+    seen: list[bool] = []
+
+    class Watching:
+        def chat(self, *, system, context, question, temperature=None):
+            seen.append(db.in_transaction())
+            return _BOTH
+
+    _chat(monkeypatch, Watching())
+    try:
+        shard = db.get(MemoryShard, sids[0])
+        shard.text = shard.text + " (edited in this write)"
+        verdict, cause = mem_svc.judge_verdict(db, shard)
+        assert cause == "ok" and verdict is not None
+        assert seen and all(seen), "the judge ended the caller's transaction"
+        db.rollback()  # the write was the caller's to commit, and it did not
+    finally:
+        db.close()
+    with SessionLocal() as other:
+        assert "(edited in this write)" not in other.get(MemoryShard, sids[0]).text
