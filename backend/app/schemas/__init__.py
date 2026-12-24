@@ -1588,11 +1588,6 @@ class GitopsPatch(BaseModel):
     model: str | None = None
 
 
-class GithubConnectIn(BaseModel):
-    account: str
-    repo: str
-
-
 class GdriveConnectIn(BaseModel):
     account: str
     folder: str

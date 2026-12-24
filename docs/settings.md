@@ -328,7 +328,7 @@ Deployments cards — the sync credential is identity (PRD-21 D6), gitops is hou
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET / PATCH | `/api/platform` | Read / update platform + provider config |
-| POST | `/api/platform/github/connect` · `/disconnect` | GitHub connection state |
+| GET | `/api/platform/installations` | The installations granted onto this project (GRPH-P136). GitHub is connected only when a GitHub installation is listed; the old account-and-repo form and its routes are gone |
 | POST | `/api/platform/github/create-issue` | Mirror an item as an issue (local; honest stub) |
 | POST | `/api/platform/gdrive/connect` · `/disconnect` | Drive connection state |
 | PATCH | `/api/projects/{id}` | Update project config |

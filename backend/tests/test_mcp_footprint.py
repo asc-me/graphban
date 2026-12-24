@@ -396,7 +396,7 @@ def test_search_items_is_lean_by_default(client, auth):
     page = _call(client, key, "search_items", {"query": "footprint fixture"})
     assert page["results"], "fixture item should be found"
     row = page["results"][0]
-    assert set(row) == {"id", "title", "status"}
+    assert set(row) == {"id", "title", "status", "version"}
     # the fat fields are absent by default
     for fat in ("touchpoints", "assignee", "claimed_by", "prd_id", "fidelity", "effort"):
         assert fat not in row

@@ -288,3 +288,41 @@ def test_until_reads_an_s_attempt_cap_refusal_as_a_wait(
     assert not result.as_json()["spawn_failed"]
     delegates = [c for c in calls if c == "delegate"]
     assert len(delegates) == 1, delegates
+
+
+# ---- GRPH-2913: per-lane tier preference -------------------------------------------------
+
+def test_lane_tiers_parse_and_refuse_at_startup():
+    from gbfleet.tiers import LaneTiers
+    got = LaneTiers.parse(["Frontend=Frontier", "mixed=cheap"])
+    assert got.lanes == {"frontend": "frontier", "mixed": "cheap"}
+    assert got.for_lane("frontend") == "frontier" and got.for_lane("backend") is None
+    assert got.describe() == ("lane tiers: frontend=frontier, mixed=cheap "
+                              "(other lanes follow --request, else the brief)")
+    assert LaneTiers().describe().startswith("lane tiers: none")
+    for bad in (["frontend"], ["=frontier"], ["frontend=opus"],
+                ["frontend=cheap", "frontend=frontier"]):
+        with pytest.raises(ValueError, match="--lane-tier"):
+            LaneTiers.parse(bad)
+    # A lane no brief can name would be taken and never applied: refused, naming the three.
+    with pytest.raises(ValueError, match="--lane-tier 'fronted=frontier': lane must be one "
+                                         "of frontend, backend, mixed"):
+        LaneTiers.parse(["fronted=frontier"])
+
+
+@pytest.mark.parametrize("brief,lane,asked,want", [
+    ({"tier": {"value": "cheap", "basis": "none"}}, "frontend", None,
+     ("frontier", "lane_preference frontend=frontier")),
+    ({"tier": {"value": "cheap", "basis": "none"}}, "backend", None, ("cheap", "none")),
+    ({"tier": {"value": "frontier", "basis": "fidelity"}}, "backend", None,
+     ("frontier", "fidelity")),
+    ({"tier": {"value": "cheap", "basis": "none"}}, "backend", "frontier",
+     ("frontier", "request")),
+    ({"tier": {"value": "cheap", "basis": "none"}}, "frontend", "cheap",
+     ("frontier", "lane_preference frontend=frontier")),
+    ({"tier": {"value": "s", "basis": "needs_tier"}}, "frontend", "cheap", ("s", "needs_tier")),
+    ({}, "backend", None, ("cheap", "none")),
+])
+def test_choose_tier_names_the_rule_that_set_the_tier(brief, lane, asked, want):
+    from gbfleet.tiers import LaneTiers, choose_tier
+    assert choose_tier(brief, lane, asked, LaneTiers.parse(["frontend=frontier"])) == want
