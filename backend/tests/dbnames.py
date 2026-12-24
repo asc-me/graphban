@@ -308,3 +308,44 @@ def release_sqlite(url: str | None = None) -> None:
         handle = _sqlite_locks.pop(path, None)
         if handle is not None:
             handle.close()            # closing releases the flock
+
+
+def sqlite_off_disk_refusal(url: str, mounts: str, checkout: str) -> str | None:
+    """Why `url`'s SQLite file is NOT on an in-memory filesystem, or None when it is.
+
+    GRPH-2965: on the loaded self-hosted CI host, SQLite commits to a test database in the
+    checkout (ext4) blocked for minutes — `tests/test_item_reach.py::
+    test_command_shaped_prose_is_refused_without_an_acknowledgement` timed out at 60 s inside
+    `db.commit()` from the disk and passed in 7 s from tmpfs, same code. CI therefore points
+    the SQLite jobs at /dev/shm and sets GB_SQLITE_REQUIRE_TMPFS=1, which makes conftest call
+    this and refuse a run that landed back on disk — a silent regression here would come back
+    as shard timeouts that name no test.
+
+    Pure: `mounts` is the text of /proc/mounts and `checkout` the repository root, so the
+    decision is testable without a tmpfs. Postgres and `:memory:` URLs are not files: None.
+    """
+    import os.path
+
+    if not url.startswith("sqlite"):
+        return None
+    _, sep, path = url.partition("///")
+    if not sep or path.endswith(":memory:") or not path:
+        return None
+    directory = os.path.dirname(os.path.abspath(path))
+    root = os.path.abspath(checkout)
+    if directory == root or directory.startswith(root + os.sep):
+        return (f"the SQLite test database {path!r} is inside the checkout {root!r}, which is "
+                f"the runner's disk (GRPH-2965)")
+    best, fstype = "", None
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        point = fields[1].replace("\\040", " ")
+        inside = point == "/" or directory == point or directory.startswith(point.rstrip("/") + "/")
+        if inside and len(point) >= len(best):
+            best, fstype = point, fields[2]
+    if fstype != "tmpfs":
+        return (f"the SQLite test database {path!r} is on {fstype or 'an unknown'} filesystem "
+                f"(mount {best or '?'}), not tmpfs (GRPH-2965)")
+    return None

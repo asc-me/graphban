@@ -218,6 +218,19 @@ jobs:
       # One worker per core would be 16 here, on a host shared with other jobs. Four matches
       # the hosted runners this suite was tuned on (see backend-postgres).
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
+      # GRPH-2965: the SQLite test database lives on tmpfs, not in the checkout. Measured
+      # 2026-12-24 on ms-s1-ubt at load ~60: test_item_reach.py::
+      # test_command_shaped_prose_is_refused_without_an_acknowledgement timed out at 60 s
+      # parked in links_svc.create_link -> db.commit() with the database on the ext4 disk
+      # (conftest's default, sqlite:///./.pytest.db) and passed in 7 s from tmpfs, same code;
+      # test_decompose's fourteen-piece budget test went from a 300 s timeout to 17 s. A shard
+      # stuck in commit is red with no FAILED line. backend-postgres already keeps its data on
+      # tmpfs (--tmpfs /var/lib/postgresql/data). The directory is per run, attempt and shard
+      # so overlapping jobs on one host never share a file, and it is removed after pytest.
+      # GB_SQLITE_REQUIRE_TMPFS=1 makes conftest refuse a database that is not on tmpfs, and
+      # backend/tests/test_ci_shape.py holds this URL off the checkout.
+      DATABASE_URL: sqlite:////dev/shm/graphban-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}/.pytest.db
+      GB_SQLITE_REQUIRE_TMPFS: "1"
     steps:
       - uses: actions/checkout@v4
       # GRPH-2823: the Actions cache is for GitHub-hosted runners only. Measured 2026-12-24
@@ -272,6 +285,10 @@ jobs:
         run: |
           mkdir -p "$GB_SCHEMA_PROBE_DIR"
           scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto
+      # GRPH-2965: tmpfs is memory; a shard's databases must not outlive its job.
+      - name: Remove the tmpfs test database
+        if: always()
+        run: rm -rf "/dev/shm/graphban-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         with:
           name: schema-probe-sqlite-${{ matrix.shard }}

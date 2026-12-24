@@ -998,3 +998,31 @@ def test_the_exit_namer_claims_no_ctrl_c_it_cannot_see(tmp_path):
     assert "exited 4, not a code this step reads as the Ctrl-C exit" in error, error
     assert "ended the process" not in error and "does to every process" not in error, error
     assert "(none recorded in test-trail/)" in said, said
+
+
+def test_the_sqlite_shards_keep_their_database_on_tmpfs_not_the_checkout():
+    """GRPH-2965: SQLite commits to a test database in the checkout (ext4) blocked for
+    minutes on the loaded self-hosted host. One test timed out at 60 s from disk and passed in
+    7 s from tmpfs with the same code. A shard stuck in commit is red with no FAILED line.
+
+    The job points DATABASE_URL at /dev/shm, per run, attempt and shard. It sets
+    GB_SQLITE_REQUIRE_TMPFS so conftest refuses a database that is not on tmpfs. It removes
+    the directory after pytest even when pytest failed.
+
+    Sabotage: drop the job's DATABASE_URL (conftest falls back to ./.pytest.db in the
+    checkout), point it at a relative path, drop `${{ matrix.shard }}` from it, unset
+    GB_SQLITE_REQUIRE_TMPFS, or drop `if: always()` from the cleanup step.
+    """
+    job = _workflow()["jobs"]["backend-sqlite"]
+    env = job.get("env", {})
+    url = env.get("DATABASE_URL", "")
+    assert url.startswith("sqlite:////dev/shm/"), url
+    directory = url.removeprefix("sqlite:///").rsplit("/", 1)[0]
+    for part in ("${{ github.run_id }}", "${{ github.run_attempt }}", "${{ matrix.shard }}"):
+        assert part in directory, (part, url)
+    assert env.get("GB_SQLITE_REQUIRE_TMPFS") == "1", env
+    cleanup = [s for s in job["steps"] if directory in s.get("run", "") and "rm -rf" in s["run"]]
+    assert len(cleanup) == 1, [s.get("name") for s in job["steps"]]
+    assert cleanup[0].get("if") == "always()", cleanup[0]
+    names = [s.get("name") for s in job["steps"]]
+    assert names.index(cleanup[0]["name"]) > names.index("pytest (this shard)"), names

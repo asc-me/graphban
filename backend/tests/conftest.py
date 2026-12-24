@@ -149,6 +149,26 @@ _database_per_worker()
 from tests.dbnames import claim_sqlite  # noqa: E402
 
 claim_sqlite(os.environ["DATABASE_URL"])
+
+# GRPH-2965: CI keeps the SQLite test database on tmpfs and sets GB_SQLITE_REQUIRE_TMPFS=1
+# (.github/workflows/ci.yml, backend-sqlite). On the loaded self-hosted host a commit to a
+# database in the checkout (ext4) blocked for minutes, and shards hit their timeouts with no
+# failing test named. Refuse here if the run has drifted back onto disk. POPPED once read:
+# the xdist controller checks the base path (every worker's file sits in the same directory)
+# and the variable then does not leak into the inner pytest runs some tests spawn against a
+# database under tmp_path, which is on whatever disk that runner's /tmp is.
+if os.environ.pop("GB_SQLITE_REQUIRE_TMPFS", None) == "1":
+    import pathlib as _pathlib
+
+    from tests.dbnames import sqlite_off_disk_refusal  # noqa: E402
+
+    _refusal = sqlite_off_disk_refusal(
+        os.environ["DATABASE_URL"],
+        _pathlib.Path("/proc/mounts").read_text(encoding="utf-8"),
+        str(_pathlib.Path(__file__).resolve().parents[2]),
+    )
+    if _refusal:
+        raise RuntimeError(f"GB_SQLITE_REQUIRE_TMPFS=1 but {_refusal}")
 import pytest
 from fastapi.testclient import TestClient
 
