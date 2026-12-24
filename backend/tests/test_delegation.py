@@ -107,6 +107,21 @@ def test_a_fresh_item_briefs_cheap_with_basis_none(client, key):
     assert brief["previous"] is None and brief["attempts"] == []
 
 
+def test_a_high_fidelity_frontend_item_briefs_frontier_with_basis_fidelity(client, key):
+    """GRPH-2913. A first-attempt fidelity-high item in the frontend lane is not suggested
+    cheap, and the basis names the rule. Low fidelity, or high fidelity in the backend lane,
+    keeps the default.
+    Sabotage: return `suggested` unchanged in `fidelity_floor` — the first assert fails."""
+    web = ["web/src/features/live/LiveView.tsx"]
+    hi = _item(client, key, touchpoints=web, fidelity="high")
+    assert _details(client, key, hi)["brief"]["tier"] == {"value": "frontier",
+                                                         "basis": "fidelity"}
+    lo = _item(client, key, touchpoints=web, fidelity="low")
+    assert _details(client, key, lo)["brief"]["tier"] == {"value": "cheap", "basis": "none"}
+    back = _item(client, key, fidelity="high")
+    assert _details(client, key, back)["brief"]["tier"] == {"value": "cheap", "basis": "none"}
+
+
 def test_lane_is_decided_by_touchpoints_and_names_them(client, key):
     """2."""
     web = _item(client, key, touchpoints=["web/src/features/live/LiveView.tsx"])

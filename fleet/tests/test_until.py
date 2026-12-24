@@ -1480,6 +1480,58 @@ def test_a_needs_tier_bounce_outranks_the_tier_flag(
     assert [d["tier"] for d in delegations] == ["frontier"]
 
 
+def _lane_brief(lane: str, tier: dict | None = None) -> dict:
+    return {"brief": {"lane": {"value": lane, "basis": []},
+                      "tier": tier or {"value": "cheap", "basis": "none"},
+                      "text": "Item seed"}}
+
+
+def _lane_run(git_repo, tmp_path, scripts, state, lane, tier=None, **kw) -> list:
+    from gbfleet.tiers import LaneTiers
+    workspace = tmp_path / "ws"
+    delegations: list = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-7"]], delegations=delegations,
+        item_details={"GRPH-7": _lane_brief(lane, tier)},
+    )
+    run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        lane_tiers=LaneTiers.parse(["frontend=frontier"]), **kw,
+    )
+    return delegations
+
+
+def test_a_lane_preference_sets_that_lanes_tier_and_names_the_rule(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-2913. `--lane-tier frontend=frontier` with `--request cheap`: the frontend seed
+    is requested at frontier and its delegation note names the rule.
+    Sabotage: drop the lane preference from `tiers.choose_tier` — this reads cheap."""
+    got = _lane_run(git_repo, tmp_path, scripts, state, "frontend", request="cheap")
+    assert [d["tier"] for d in got] == ["frontier"]
+    assert got[0]["note"] == ("gbfleet until, wave wave; "
+                              "tier frontier by lane_preference frontend=frontier")
+
+
+def test_a_lane_preference_leaves_other_lanes_on_the_brief(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-2913. A backend seed under `--lane-tier frontend=frontier` follows the brief."""
+    got = _lane_run(git_repo, tmp_path, scripts, state, "backend")
+    assert [(d["tier"], d["note"]) for d in got] == [("cheap", "gbfleet until, wave wave")]
+
+
+def test_a_needs_tier_bounce_outranks_a_lane_preference(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-2913 keeps GRPH-933: a bounce that named `needs_tier=s` still runs s."""
+    got = _lane_run(git_repo, tmp_path, scripts, state, "frontend",
+                    {"value": "s", "basis": "needs_tier"})
+    assert [d["tier"] for d in got] == ["s"]
+
+
 def test_a_suggested_tier_does_not_outrank_the_tier_flag(
     git_repo: Path, tmp_path: Path, scripts, state: Path,
 ):
