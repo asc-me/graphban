@@ -9,9 +9,13 @@ The ledger has no block column. The block travels in the item's description, as 
 `block` section holding the object decompose proposes:
 
     ```block
-    {"id": "B1", "touchpoints": [...], "pieces": [{"id": "P1", "job": "...",
-      "touchpoints": ["path::symbol"], "check": {...}, "owner": "parent"}]}
+    {"id": "B1", "touchpoints": [...], "clauses": [...], "pieces": [{"id": "P1",
+      "job": "...", "touchpoints": ["path::symbol"], "check": {...}, "owner": "parent",
+      "neighbours": [...], "tier": "frontier"}]}
     ```
+
+A piece's `tier` is the parent's mark for a subagent above tier cheap (GRPH-2838); left
+out, the piece's subagent runs at cheap. `gbfleet.pieces` runs the subagents.
 
 Which pieces are DONE is read from the block's own branch: the commit that finishes a piece
 ends with `Block-Piece: <item>/<piece>`. The record is written by the same act that saves
@@ -28,6 +32,8 @@ from pathlib import Path
 
 #: The tiers a block parent may run at, lowest first.
 PARENT_TIERS = ("frontier", "s")
+#: The tier a piece's subagent runs at when nothing marks it higher (GRPH-2838).
+PIECE_TIER = "cheap"
 TRAILER = "Block-Piece"
 #: Each piece adds this share of an item child's wall clock, up to `WALL_CLOCK_MAX` of them.
 WALL_CLOCK_PER_PIECE = 0.5
@@ -49,12 +55,20 @@ class Piece:
     #: `parent` when the piece must not be handed to a subagent.
     owner: str = "parent"
     check: str = ""
+    #: The tier the record marks this piece's subagent for, when above `PIECE_TIER`. Empty
+    #: is unmarked, which runs at `PIECE_TIER`.
+    tier: str = ""
+    #: Code-graph neighbours for the piece's brief: context to read, never paths to edit.
+    neighbours: tuple[str, ...] = ()
+    neighbours_omitted: int = 0
 
 
 @dataclass(frozen=True)
 class Block:
     pieces: tuple[Piece, ...]
     touchpoints: tuple[str, ...] = ()
+    #: The block's acceptance clauses, as decompose recorded them.
+    clauses: tuple[str, ...] = ()
 
     def wall_clock(self, item_cap: float) -> float:
         """The parent's cap: longer than an item child's, by the number of pieces."""
@@ -84,9 +98,19 @@ def _piece(raw: object) -> Piece:
     # Handed out only when the record says so AND names a check and a path to work in.
     handed = raw.get("owner") == "subagent"
     touchpoints = _strings(raw.get("touchpoints"), f"piece {pid}'s touchpoints")
+    tier = raw.get("tier")
+    if tier in (None, "", PIECE_TIER):
+        tier = ""
+    elif tier not in PARENT_TIERS:
+        # Not read as cheap: a mark nobody can run is not "no mark".
+        raise BlockUnreadable(f"piece {pid} is marked for tier {tier!r}, which is not one "
+                              f"of {', '.join((PIECE_TIER, *PARENT_TIERS))}")
+    omitted = raw.get("neighbours_omitted")
     return Piece(id=pid, job=" ".join(job.split()), touchpoints=touchpoints,
                  owner="subagent" if handed and said and touchpoints else "parent",
-                 check=said)
+                 check=said, tier=tier,
+                 neighbours=_strings(raw.get("neighbours"), f"piece {pid}'s neighbours"),
+                 neighbours_omitted=omitted if isinstance(omitted, int) and omitted > 0 else 0)
 
 
 def block_of(details: dict | None) -> Block | None:
@@ -107,6 +131,11 @@ def block_of(details: dict | None) -> Block | None:
         raw = json.loads(found[0])
     except ValueError as exc:
         raise BlockUnreadable(f"the block section is not JSON ({exc})") from exc
+    return parse(raw)
+
+
+def parse(raw: object) -> Block | None:
+    """The block a decoded record is, or None when it has fewer than two pieces."""
     listed = raw.get("pieces") if isinstance(raw, dict) else None
     if not isinstance(listed, list) or not listed:
         raise BlockUnreadable("the block section lists no pieces")
@@ -118,7 +147,24 @@ def block_of(details: dict | None) -> Block | None:
         return None
     own = _strings(raw.get("touchpoints"), "the block's touchpoints")
     union = dict.fromkeys([*own, *(t for p in pieces for t in p.touchpoints)])
-    return Block(pieces=pieces, touchpoints=tuple(union))
+    return Block(pieces=pieces, touchpoints=tuple(union),
+                 clauses=_strings(raw.get("clauses"), "the block's clauses"))
+
+
+def record(block: Block) -> dict:
+    """`block` as the record `parse` reads back to an equal block."""
+    def check(said: str) -> dict | None:
+        kind, _, path = said.partition(" ")
+        return {"kind": kind, "path": path or None} if kind else None
+
+    return {
+        "touchpoints": list(block.touchpoints), "clauses": list(block.clauses),
+        "pieces": [{"id": p.id, "job": p.job, "touchpoints": list(p.touchpoints),
+                    "owner": p.owner, "check": check(p.check), "tier": p.tier or None,
+                    "neighbours": list(p.neighbours),
+                    "neighbours_omitted": p.neighbours_omitted}
+                   for p in block.pieces],
+    }
 
 
 def is_block(details: dict | None) -> bool:
@@ -154,15 +200,42 @@ def done_pieces(tree: Path | str, item: str, block: Block) -> tuple[str, ...] | 
     return tuple(p.id for p in block.pieces if p.id in said)
 
 
+def _hand_out(lanes: tuple) -> str:
+    """How the parent hands a piece out, for the lanes this run has."""
+    said = "; ".join(f"{t}={a}" + (f":{m}" if m else "") + (f"@{e}" if e else "")
+                     for t, a, m, e in lanes)
+    if not said:
+        return ("This run mapped no lane for a subagent, so `gbfleet piece run` starts "
+                "none and those pieces are yours too.")
+    return (
+        "Hand pieces out with `gbfleet piece run` (every piece that may go, or the ids you "
+        "name), typed in this worktree; `gbfleet piece plan` shows the order first. It "
+        "starts one subagent per piece, at tier cheap unless the piece is marked higher "
+        "(`--tier <piece>=frontier` marks one), runs pieces whose paths do not collide at "
+        "the same time and the others one after another, commits each finished piece "
+        "with its `Block-Piece` line, and prints what came back. `--note <piece>='...'` "
+        "puts your notes in that subagent's brief. Wait for it, and edit nothing while it "
+        "runs: a file changed outside the running pieces' paths stops those subagents and "
+        "returns their pieces to you, to widen (`--widen <piece>=<path>`, and declare the "
+        "path on the item) or to build yourself. Its subagents are not the vendor "
+        f"subagents of your own harness. Lanes on this run: {said}.")
+
+
 def clause(block: Block, item: str, done: tuple[str, ...] | None,
-           subagents: int | None = None) -> str:
-    """The block parent's paragraph of the instruction."""
+           subagents: int | None = None, lanes: tuple = ()) -> str:
+    """The block parent's paragraph of the instruction.
+
+    `lanes` are the `(tier, adapter, model, effort)` this run can start a piece's subagent
+    on (GRPH-2838). With none, the parent is told so: `gbfleet piece run` would refuse.
+    """
     hand_out = subagents != 0
     lines = []
     for p in block.pieces:
         state = "DONE" if p.id in (done or ()) else "to do"
         whose = ("may go to a subagent" if p.owner == "subagent" and hand_out else "yours")
         where = f" [{', '.join(p.touchpoints)}]" if p.touchpoints else " [no path placed]"
+        if p.tier and p.owner == "subagent" and hand_out:
+            whose += f", at tier {p.tier}"
         check = f" Check: {p.check}." if p.check else ""
         lines.append(f"- {p.id} ({state}; {whose}): {p.job}{where}{check}")
     text = (
@@ -173,6 +246,7 @@ def clause(block: Block, item: str, done: tuple[str, ...] | None,
         text += ("; a piece marked `may go to a subagent` may be handed to a subagent of "
                  "yours, and you may take back one it failed. A subagent works in this "
                  "worktree and does not register or claim")
+        text += ".\n" + _hand_out(lanes).rstrip(".")
     text += (
         ".\nWhen a piece is finished and its check passes, commit it, and end that commit's "
         f"message with the line `{TRAILER}: {item}/<piece id>`. That line is the only record "

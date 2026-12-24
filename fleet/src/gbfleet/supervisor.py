@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
+from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
@@ -1390,6 +1391,7 @@ def start_one(
         # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
         # one is told which pieces that one finished.
         seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
+        seat = _hand_block_to(tree, seat, limits.subagents)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1435,6 +1437,23 @@ def start_one(
         stop(child, Reason.SERVER_ERROR)
         raise
     return child
+
+
+def _hand_block_to(tree: Worktree, seat: Seat, subagents: int | None) -> Seat:
+    """Leave the block where `gbfleet piece` reads it in the parent's worktree (GRPH-2838).
+
+    The parent's shell has no credential to read the item with, so the block, the lanes its
+    subagents may run on and the run's cap are written beside the checkout. When that
+    cannot be written the seat goes on with no lanes: the parent is told its pieces cannot
+    be handed out, rather than told to run a command that has nothing to read.
+    """
+    try:
+        pieces_mod.write(tree.path, seat.item or "", seat.block, seat.lanes, subagents)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_unwritten", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item}: its pieces cannot be handed to subagents: {exc}")
+        return replace(seat, lanes=())
+    return seat
 
 
 def registration_window(limits: Limits, launch: Launch) -> float:
