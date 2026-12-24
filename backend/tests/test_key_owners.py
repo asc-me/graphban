@@ -11,7 +11,7 @@ Acceptance:
 - `gban setup` twice on one machine for one project leaves one live key.
 - Every revoked key names the act; a successor link stays after the successor is revoked.
 """
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from sqlalchemy import event
 
@@ -21,7 +21,7 @@ from app.models import ApiKey, OrgMembership, Organization, Project, User
 from app.models import Session as SessionRow, utcnow
 from app.security.apikey import generate_api_key, mark_revoked, verify_api_key
 from app.security.deps import get_agent_key
-from app.security.jwt import decode_token
+from app.security.jwt import create_access_token, decode_token
 from app.services import orgs as orgs_svc
 
 
@@ -96,6 +96,183 @@ def test_a_fleet_wave_mint_records_the_session(client):
         row = db.get(ApiKey, r.json()["id"])
         assert row.owner_kind == "session"
         assert row.session_id == sid
+
+
+def _fleet_mint(client, headers, role="worker", wave="wave-1"):
+    return client.post("/api/fleet/keys",
+                       json={"project_id": "core", "role": role, "wave": wave},
+                       headers=headers)
+
+
+def _key(headers_or_plaintext):
+    return {"X-API-Key": headers_or_plaintext}
+
+
+def _fleet_keys():
+    with SessionLocal() as db:
+        return db.query(ApiKey).filter(ApiKey.origin == "fleet").count()
+
+
+GATED = ["read", "write", "gate"]
+
+
+def test_a_fleet_mint_on_a_session_owned_key_copies_that_session(client):
+    """The key `gban setup` mints: session-owned, read and write, every role."""
+    tok = _login(client, machine_id="gbm_fleet_copy", label="copy-box")
+    sid = _sid(tok)
+    caller = _mint(client, tok, origin="gban_setup", project_id="core")
+    assert caller["owner_kind"] == "session" and caller["owner_id"] == sid
+    r = _fleet_mint(client, _key(caller["plaintext"]), role="planner")
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        row = db.get(ApiKey, r.json()["id"])
+        assert row.owner_kind == "session"
+        assert row.owner_id == sid
+        assert row.session_id == sid
+
+
+def test_a_fleet_mint_on_a_person_owned_key_copies_that_person(client):
+    tok = _login(client)
+    caller = _mint(client, tok, origin="web", project_id="core", scopes=GATED)
+    assert caller["owner_kind"] == "person" and caller["owner_id"] == _user_id()
+    r = _fleet_mint(client, _key(caller["plaintext"]))
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        row = db.get(ApiKey, r.json()["id"])
+        assert row.owner_kind == "person"
+        assert row.owner_id == _user_id()
+        assert row.session_id is None
+
+
+def test_a_fleet_mint_on_an_ownerless_key_is_refused_and_names_gban_login(client):
+    with SessionLocal() as db:
+        _row, raw = generate_api_key(db, _user_id(), "legacy", project_id="core")
+    before = _fleet_keys()
+    for role in ("worker", "planner"):
+        r = _fleet_mint(client, _key(raw), role=role)
+        assert r.status_code == 422, r.text
+        assert "gban login" in r.text
+    assert _fleet_keys() == before
+    with SessionLocal() as db:
+        ownerless = db.query(ApiKey).filter(
+            ApiKey.origin == "fleet", ApiKey.owner_kind.is_(None)).count()
+        assert ownerless == 0
+
+
+def test_a_session_token_with_no_session_is_refused_and_names_gban_login(client):
+    """A token from before sessions carries no `sid`. It used to mint an ownerless key."""
+    with SessionLocal() as db:
+        user = db.query(User).filter(User.email == ALEX).one()
+        bare = create_access_token(user.id, user.token_version)
+    assert "sid" not in decode_token(bare)
+    before = _fleet_keys()
+    r = _fleet_mint(client, {"Authorization": f"Bearer {bare}"})
+    assert r.status_code == 422, r.text
+    assert "gban login" in r.text
+    assert _fleet_keys() == before
+
+
+# ---- the mint stays inside what the asking key holds (GRPH-2779, the bounce) ---------------
+
+def test_a_worker_wave_key_cannot_mint_itself_into_a_planner(client):
+    """The reviewer's reproduction: a worker-only wave key asked for all-in-one and got it."""
+    tok = _login(client)
+    worker = _fleet_mint(client, _auth(tok)).json()
+    assert worker["roles"] == ["worker"]
+    before = _fleet_keys()
+    for role in ("all-in-one", "planner", "worker"):
+        r = _fleet_mint(client, _key(worker["plaintext"]), role=role, wave="wave-2")
+        assert r.status_code == 403, (role, r.text)
+        assert "wave key cannot mint" in r.text
+        assert r.json()["rule_id"] == "keys.fleet_mint_within_asking_key"
+        assert "gban login" in r.json()["hint"]
+    assert _fleet_keys() == before
+    with SessionLocal() as db:
+        assert db.get(ApiKey, worker["id"]).roles == ["worker"]
+
+
+def test_a_planner_wave_key_cannot_mint_either(client):
+    """Not a role question: a wave key that mints renews itself past End wave."""
+    tok = _login(client)
+    planner = _fleet_mint(client, _auth(tok), role="all-in-one").json()
+    before = _fleet_keys()
+    r = _fleet_mint(client, _key(planner["plaintext"]), role="planner", wave="wave-2")
+    assert r.status_code == 403, r.text
+    assert _fleet_keys() == before
+
+
+def _utc(dt):
+    """SQLite hands a stored time back naive, Postgres aware. Both are UTC."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _person_key(**kw):
+    """A person-owned key that is not a wave key, with the roles and scopes given."""
+    with SessionLocal() as db:
+        uid = db.query(User).filter(User.email == ALEX).one().id
+        row, raw = generate_api_key(db, uid, "narrow", project_id="core",
+                                    owner_kind="person", owner_id=uid, **kw)
+        return row.id, raw
+
+
+def test_a_mint_cannot_permit_a_role_the_asking_key_does_not_hold(client):
+    _id, raw = _person_key(scopes=GATED, roles=["worker"])
+    before = _fleet_keys()
+    for role in ("all-in-one", "planner"):
+        r = _fleet_mint(client, _key(raw), role=role)
+        assert r.status_code == 403, (role, r.text)
+        assert "planner" in r.json()["detail"]
+    also = client.post("/api/fleet/keys", headers=_key(raw),
+                       json={"project_id": "core", "role": "worker", "also": ["planner"],
+                             "wave": "wave-1"})
+    assert also.status_code == 403, also.text
+    assert _fleet_keys() == before
+    # The control: the role it does hold is minted, and no wider.
+    ok = _fleet_mint(client, _key(raw), role="worker")
+    assert ok.status_code == 201, ok.text
+    assert ok.json()["roles"] == ["worker"]
+
+
+def test_a_mint_cannot_carry_a_scope_the_asking_key_does_not_hold(client):
+    """A worker key carries `gate`. A read and write key cannot hand out what it lacks."""
+    _id, raw = _person_key(scopes=["read", "write"])
+    before = _fleet_keys()
+    for role in ("worker", "all-in-one"):
+        r = _fleet_mint(client, _key(raw), role=role)
+        assert r.status_code == 403, (role, r.text)
+        assert "gate" in r.json()["detail"]
+    assert _fleet_keys() == before
+    ok = _fleet_mint(client, _key(raw), role="planner")
+    assert ok.status_code == 201, ok.text
+    with SessionLocal() as db:
+        assert "gate" not in db.get(ApiKey, ok.json()["id"]).scopes
+
+
+def test_a_mint_keeps_the_asking_keys_prd_and_does_not_outlive_it(client):
+    tok = _login(client)
+    prd = client.post("/api/prds", json={"title": "Drained", "project_id": "core"},
+                      headers=_auth(tok))
+    assert prd.status_code in (200, 201), prd.text
+    caller = _mint(client, tok, origin="web", prd_id=prd.json()["id"], scopes=GATED)
+    soon = utcnow() + timedelta(hours=1)
+    with SessionLocal() as db:
+        row = db.get(ApiKey, caller["id"])
+        assert row.prd_id
+        bound = row.prd_id
+        row.expires_at = soon
+        db.commit()
+    r = _fleet_mint(client, _key(caller["plaintext"]))
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        minted = db.get(ApiKey, r.json()["id"])
+        assert minted.prd_id == bound
+        assert _utc(minted.expires_at) == _utc(soon)
+    # The control: a session mint is not limited to a PRD and runs its full day.
+    full = _fleet_mint(client, _auth(tok), wave="wave-2")
+    with SessionLocal() as db:
+        day = db.get(ApiKey, full.json()["id"])
+        assert day.prd_id is None
+        assert _utc(day.expires_at) > _utc(soon)
 
 
 def test_revoking_the_session_refuses_the_key_and_names_sign_out(client):

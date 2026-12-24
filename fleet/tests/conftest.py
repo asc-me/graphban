@@ -354,6 +354,33 @@ def no_host_vendor_binaries(request):
 
 
 @pytest.fixture(autouse=True)
+def pr_reads_as_the_fakes_speak(request, monkeypatch):
+    """Keep a test's PR status reads on the `gh pr view` / `gh pr list --head` argv its fake answers.
+
+    GRPH-2828 moved those reads to REST (`gbfleet.github_pulls`) and reuses them within a
+    cycle. Hundreds of merge, review and propose tests fake `gh` at the `pr view` argv and
+    assert the exact call sequence; what they test is the decision made on the answer, not the
+    transport. They keep that argv here, without reuse. The transport — REST endpoints, the
+    reuse, the shapes, and that no GraphQL read is made — is pinned in
+    `tests/test_github_graphql_budget.py`, which opts out with `@pytest.mark.rest_pr_reads`.
+    """
+    if request.node.get_closest_marker("rest_pr_reads"):
+        return
+    from gbfleet import github_pulls
+
+    def view(repo, selector, fields, run, *, timeout=60.0):
+        extra = {} if timeout == 60.0 else {"timeout": timeout}
+        return run(repo, "pr", "view", selector, "--json", fields, **extra)
+
+    def list_head(repo, branch, fields, run, *, limit=20, timeout=60.0):
+        return run(repo, "pr", "list", "--head", branch, "--state", "all",
+                   "--json", fields, "--limit", str(limit))
+
+    monkeypatch.setattr(github_pulls, "view", view)
+    monkeypatch.setattr(github_pulls, "list_head", list_head)
+
+
+@pytest.fixture(autouse=True)
 def roomy_machine(request, monkeypatch):
     """Pin `hostos.available_memory` unless a test asks for the real one.
 
@@ -417,6 +444,25 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
     from gbfleet import until_merge
 
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("unknown", "", ""))
+
+
+@pytest.fixture(autouse=True)
+def no_asking_the_real_forge_about_a_pr(request, monkeypatch):
+    """No wave in the suite may ask the real `gh` for a review PR's merge state (GRPH-2831).
+
+    Since GRPH-2591 the drain reads `propose.pr_head_state` for a review row whose CI is not
+    green, so a test that stubs only `ci_verdict` still ran `gh pr view` in the checkout. On
+    a CI runner whose GitHub budget was spent, that call emitted a rate-limit `wait` event
+    and turned an exact event list red. An unreadable PR is what a host with no `gh`
+    answers, and it bounces nothing. A test that wants a PR state patches
+    `propose.pr_head_state` itself. `rest_pr_reads` tests keep the real reader: they test
+    it, over a `gh` they fake at `subprocess.run`.
+    """
+    if request.node.get_closest_marker("rest_pr_reads"):
+        return
+    from gbfleet import propose
+
+    monkeypatch.setattr(propose, "pr_head_state", lambda *a, **k: propose.PrHead(False))
 
 
 @pytest.fixture(autouse=True)

@@ -29,7 +29,8 @@ import re
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import DesignCorrection, DesignSet, Document
+from app.hashing import content_hash
+from app.models import DesignCorrection, DesignSet, Document, Prd, PrdVersion
 from app.services import prds as prd_svc
 
 _HEADING = re.compile(r"^##\s+(.*\S)\s*$", re.MULTILINE)
@@ -87,10 +88,46 @@ def requirements(body: str) -> list[str]:
     return seen
 
 
-def assess(db: Session, prd_id: str | None, bodies: list[str]) -> dict:
-    """Align spec text to the PRD it links. `bodies` is every text that counts as the spec."""
-    prd = prd_svc.get_prd(db, prd_id) if prd_id else None
-    base = prd_svc.baseline_of(db, prd.id) if prd is not None else None
+def _linked(db: Session, prd_id: str | None,
+            project_id: str | None) -> tuple[Prd | None, PrdVersion | None]:
+    """The linked PRD and its own baseline.
+
+    A stored id is unique per project only (GRPH-2537), so the linking row's project is asked
+    first. An id that project does not hold is a cross-project cite, and resolves only when
+    one project holds it.
+    """
+    if not prd_id:
+        return None, None
+    prd = db.get(Prd, (project_id, prd_id)) if project_id else None
+    if prd is None:
+        prd = prd_svc.get_prd(db, prd_id)
+    if prd is None:
+        return None, None
+    return prd, prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
+
+
+def _cites_another_holder(db: Session, doc: Document) -> bool:
+    """True when `doc` pinned a baseline its own project's PRD of that stored id never had.
+
+    A preamble may cite another project's PRD, and the row keeps only the stored id and the
+    baseline hash. When its own project holds that id too, the hash is what tells them apart.
+    """
+    if not doc.prd_id or not doc.prd_hash:
+        return False
+    holders = set(db.scalars(select(Prd.project_id).where(Prd.id == doc.prd_id)))
+    if len(holders) < 2 or doc.project_id not in holders:
+        return False
+    own = db.scalars(select(PrdVersion.body).where(
+        PrdVersion.project_id == doc.project_id, PrdVersion.prd_id == doc.prd_id,
+        PrdVersion.is_baseline.is_(True)))
+    return doc.prd_hash not in {content_hash(body) for body in own}
+
+
+def assess(db: Session, prd_id: str | None, bodies: list[str], *,
+           project_id: str | None = None) -> dict:
+    """Align spec text to the PRD it links. `bodies` is every text that counts as the spec.
+    `project_id` is the project of the row that holds the link."""
+    prd, base = _linked(db, prd_id, project_id)
     gaps: list[str] = []
     if base is not None:
         hay = _fold("\n".join(b or "" for b in bodies))
@@ -134,12 +171,11 @@ def for_design_set(db: Session, ds: DesignSet) -> dict:
         bodies += [c.text or "" for c in db.scalars(select(DesignCorrection).where(
             DesignCorrection.design_set_id == ds.id, DesignCorrection.status == "open",
             DesignCorrection.screen.in_(compiled)))]
-    align = assess(db, ds.prd_id, bodies)
+    align = assess(db, ds.prd_id, bodies, project_id=ds.project_id)
     gated = [str(s) for s in (ds.sections or []) if str(s).strip()]
     if not gated:
         return align
-    prd = prd_svc.get_prd(db, ds.prd_id) if ds.prd_id else None
-    base = prd_svc.baseline_of(db, prd.id) if prd is not None else None
+    _prd, base = _linked(db, ds.prd_id, ds.project_id)
     # parse_sections is the list decompose passes to gating_set. requirements() is not:
     # it reads a fenced ## line as a heading, and a bare ## swallows the next title.
     headings = prd_svc.parse_sections(base.body) if base is not None else []
@@ -160,7 +196,9 @@ def for_document(db: Session, doc: Document) -> dict:
         ds = db.get(DesignSet, doc.set_id)
         if ds is not None:
             return for_design_set(db, ds)
-    return assess(db, doc.prd_id, [_doc_text(doc)])
+    # A cite nobody can place is linked to nobody, never to the PRD that shares its id.
+    cited = None if _cites_another_holder(db, doc) else doc.prd_id
+    return assess(db, cited, [_doc_text(doc)], project_id=doc.project_id)
 
 
 def approved(db: Session, doc: Document) -> bool:

@@ -63,7 +63,8 @@ def adopt(body: ApiKeyAdoptIn, request: Request, db: Session = Depends(get_db),
     """Swap a key minted before owners for one owned by the caller's session (GRPH-2722).
 
     gban and gbfleet call this with the key from the machine's key file. The old key stays
-    live: the successor's first successful call revokes it (`/adopt/confirm` is that call).
+    live: the successor's first successful call (`/adopt/confirm`) marks it superseded, and
+    it is revoked once nothing has used it for the idle window (GRPH-2812).
     `owned` means the key already has an owner and nothing was minted."""
     try:
         out = adopt_key(db, user_id=user.id, session_id=getattr(request.state, "session_id", None),
@@ -91,9 +92,10 @@ def adopt_failed(body: ApiKeyAdoptFailedIn, db: Session = Depends(get_db),
 
 @router.post("/adopt/confirm", response_model=ApiKeyAdoptConfirmOut)
 def adopt_confirm(key: ApiKey = Depends(get_agent_key)):
-    """Called WITH the successor key: its first successful call, which is what revokes the
-    key it adopts (`verify_api_key` did that before this body ran). gban writes the new
-    key into the key file only after this answers."""
+    """Called WITH the successor key: its first successful call, which supersedes the key it
+    adopts (`verify_api_key` did that before this body ran). The old key keeps working while
+    another machine still uses it. gban writes the new key into the key file only after this
+    answers."""
     return {"id": key.id, "adopted": key.adopts_key_id}
 
 

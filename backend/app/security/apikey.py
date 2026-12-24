@@ -535,33 +535,48 @@ def stamp_unowned_idle_windows(db: Session, *, commit: bool = True) -> int:
     return len(rows)
 
 
-def idle_lapse(row: ApiKey, now=None) -> bool:
-    """Whether this key has lapsed for want of use under GRPH-2722's two windows.
+def is_superseded(row: ApiKey) -> bool:
+    """A live unowned key whose successor has made its first call (GRPH-2812).
 
-    - An unowned key unused for `UNOWNED_IDLE_DAYS`. The window starts no earlier than
-      `unowned_idle_from` (when owners shipped, or when the key was minted unowned), so
+    The machine that adopted it holds the successor now; any other machine still holds this
+    key, and the box cannot tell from here whether one does."""
+    return is_unowned(row) and not row.revoked and row.successor_id is not None
+
+
+def lapse_act(row: ApiKey, now=None) -> str | None:
+    """The act that ends this key for want of use, or None while it stands (GRPH-2722).
+
+    - `adoption`: a superseded key unused for `settings.agent_key_idle_hours`, counted from
+      its last use or the swap, whichever is later. While another machine calls with it, it
+      stays valid (GRPH-2812: revoking it on the swap killed every drain on another host).
+    - `idle`: an unowned key unused for `UNOWNED_IDLE_DAYS`. The window starts no earlier
+      than `unowned_idle_from` (when owners shipped, or when the key was minted unowned), so
       a key last used before this shipped still authenticates on ship day. One still in
       use keeps working until it is adopted. A missing stamp is not a lapse.
-    - An adoption successor never used within `ADOPTION_PENDING_HOURS` of its mint: the
-      swap failed, and the old key is still the one in the key file.
+    - `idle`: an adoption successor never used within `ADOPTION_PENDING_HOURS` of its mint:
+      the swap failed, and the old key is still the one in the key file.
     """
     now = now or utcnow()
     if row.adopts_key_id and row.last_used is None:
         if _aware(row.created_at) + timedelta(hours=ADOPTION_PENDING_HOURS) <= now:
-            return True
+            return "idle"
     if is_unowned(row):
         floor = _aware(row.unowned_idle_from)
         if floor is None:
-            return False
+            return None
         last = _aware(row.last_used or row.created_at)
         start = floor if last is None else max(last, floor)
-        if start + timedelta(days=UNOWNED_IDLE_DAYS) <= now:
-            return True
-    return False
+        if is_superseded(row):
+            window, act = timedelta(hours=settings.agent_key_idle_hours), "adoption"
+        else:
+            window, act = timedelta(days=UNOWNED_IDLE_DAYS), "idle"
+        if start + window <= now:
+            return act
+    return None
 
 
 def revoke_lapsed_keys(db: Session, user_id: str, *, commit: bool = True) -> int:
-    """Revoke this person's keys that `idle_lapse` says are dead, with act `idle`.
+    """Revoke this person's keys that `lapse_act` says are dead, with the act it names.
 
     The lookup refuses such a key on its next call; this sweep is what makes a key that is
     never called again stop being listed as live (the nine hand-revoked keys of 2026-12-21
@@ -573,8 +588,15 @@ def revoke_lapsed_keys(db: Session, user_id: str, *, commit: bool = True) -> int
         or_(and_(ApiKey.owner_kind.is_(None), ApiKey.session_id.is_(None)),
             ApiKey.adopts_key_id.isnot(None)),
     )).all()
-    lapsed = [r for r in rows if idle_lapse(r, now)]
-    return revoke_matching(db, lapsed, "idle", commit=commit)
+    lapsed = 0
+    for row in rows:
+        act = lapse_act(row, now)
+        if act:
+            mark_revoked(row, act)
+            lapsed += 1
+    if commit and lapsed:
+        db.commit()
+    return lapsed
 
 
 class AdoptionRefused(Exception):
@@ -607,8 +629,9 @@ def adopt_key(db: Session, *, user_id: str, session_id: str | None, raw: str) ->
 
     Returns `{state: "owned", id}` when the key already has an owner (nothing to do — the
     caller remembers it) or `{state: "minted", id, adopts_key_id, plaintext}`. The OLD key
-    is NOT revoked here: it stays live until the successor's first successful call
-    (`verify_api_key`), so the key file decides which is used until the swap is proven.
+    is NOT revoked here, nor by the successor's first call: that only starts its idle window
+    (`_complete_adoption`), so another machine holding the same key keeps working and adopts
+    it in its own turn (GRPH-2812).
     An earlier successor of the same key that was never used is retired, so repeated
     failing runs do not pile up live keys. Raises `AdoptionRefused`.
     """
@@ -624,10 +647,13 @@ def adopt_key(db: Session, *, user_id: str, session_id: str | None, raw: str) ->
         raise AdoptionRefused(410, "this key has expired; there is nothing to adopt")
     if not is_unowned(old):
         return {"state": "owned", "id": old.id}
-    if idle_lapse(old):
-        mark_revoked(old, "idle")
+    act = lapse_act(old)
+    if act:
+        mark_revoked(old, act)
         db.commit()
-        raise AdoptionRefused(410, f"this key went {UNOWNED_IDLE_DAYS} days unused and lapsed")
+        raise AdoptionRefused(410, "this key was already replaced and has gone unused since"
+                              if act == "adoption" else
+                              f"this key went {UNOWNED_IDLE_DAYS} days unused and lapsed")
     if not session_id:
         record_adoption_failure(db, old, "the signed-in session carries no session id; "
                                          "run `gban login` on this machine")
@@ -674,10 +700,17 @@ def report_adoption_failure(db: Session, *, user_id: str, raw: str, error: str) 
 
 
 def _complete_adoption(db: Session, row: ApiKey) -> None:
-    """The successor's first successful call: revoke the key it adopts, now and not before."""
+    """The successor's first successful call: the key it adopts is superseded, not revoked.
+
+    `lapse_act` revokes it once nothing has used it for the idle window counted from now.
+    The adopting client cannot see copies on other machines, so use is the only evidence
+    that one exists (GRPH-2812)."""
     old = db.get(ApiKey, row.adopts_key_id)
     if old is not None and not old.revoked:
-        mark_revoked(old, "adoption", successor_id=row.id)
+        old.successor_id = row.id
+        old.unowned_idle_from = utcnow()
+        old.adoption_error = None
+        old.adoption_failed_at = None
         db.commit()
 
 
@@ -703,10 +736,11 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
         mark_revoked(row, act or "owner_ending")
         db.commit()
         return None
-    # GRPH-2722: an unowned key unused for 30 days, or an adoption successor nobody used
-    # within a day, is dead on its next call — and recorded as idled out.
-    if idle_lapse(row):
-        mark_revoked(row, "idle")
+    # GRPH-2722: an unowned key unused for 30 days, an adoption successor nobody used within
+    # a day, or a superseded key past the idle window is dead on its next call.
+    lapsed = lapse_act(row)
+    if lapsed:
+        mark_revoked(row, lapsed)
         db.commit()
         return None
     # Idle expiry (GRPH-P137): owner and idle window both apply, whichever ends the key

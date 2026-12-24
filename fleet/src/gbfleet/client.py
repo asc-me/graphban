@@ -25,6 +25,7 @@ reach for no reason but sharing a transport.
 from __future__ import annotations
 
 import base64
+import copy
 import itertools
 import json
 import logging
@@ -196,6 +197,175 @@ class ToolFailed(RuntimeError):
         super().__init__(f"{tool}: {code}: {message}" + (f" ({hint})" if hint else ""))
 
 
+#: The reads one `until` tick reuses (GRPH-2791).
+ITEM_READ = "get_item_details"
+ROSTER_READ = "fleet_status"
+
+#: Tools that change no item and no roster row, so they drop nothing a tick has read.
+#: A tool that is not here is treated as a write: a new one costs a re-read until somebody
+#: lists it, never a stale answer.
+_KEEPS_READS: frozenset[str] = frozenset({
+    ITEM_READ, ROSTER_READ, "search_items", "collision_clusters", "propose_allocation",
+    "related_work", "get_backlog", "get_context", "get_prd", "get_rule_toggles",
+    "list_entitlements", "list_project_links", "prd_coverage", "report_entitlement_event",
+    "report_utilization", "mint_enrolment",
+})
+
+#: Writes that change the roster itself. Every other write drops item rows only.
+_ROSTER_WRITES: frozenset[str] = frozenset({
+    "register_agent", "retire_wave", "add_to_drain", "remove_from_drain",
+})
+
+
+def _named_items(arguments: dict) -> set[str]:
+    """The item ids a write names, whichever argument carries them."""
+    found: set[str] = set()
+    for key in ("id", "item", "item_id", "a", "b", "items"):
+        value = arguments.get(key)
+        for one in value if isinstance(value, (list, tuple)) else (value,):
+            if isinstance(one, str) and one:
+                found.add(one)
+    return found
+
+
+class TickReads:
+    """What one `until` tick has already read: the roster, and each item (GRPH-2791).
+
+    Off until `begin`, so `up`, `mcp`, the watchers and every CLI command read the server
+    each time, as they always have. `begin` starts a tick and forgets the last one: nothing
+    is reused across ticks. A write drops the rows it names, so a read after this
+    supervisor's own write is fresh. Only a successful read is kept.
+
+    The planner and the supervisor client of one run share one of these (`share_reads`).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = False
+        #: Moves on every begin, end and drop. A reply is stored only if this has not moved
+        #: since its request was sent: an answer from before a write is not one from after.
+        self._stamp = 0
+        self._items: dict[str, tuple[str, bool, dict]] = {}
+        self._rosters: dict[str, dict] = {}
+
+    def begin(self) -> None:
+        self._reset(True)
+
+    def end(self) -> None:
+        self._reset(False)
+
+    def _reset(self, active: bool) -> None:
+        with self._lock:
+            self._active = active
+            self._stamp += 1
+            self._items.clear()
+            self._rosters.clear()
+
+    @property
+    def stamp(self) -> int:
+        return self._stamp
+
+    def get(self, tool: str, arguments: dict) -> dict | None:
+        """A copy of this tick's answer to the same question, or None when it was not asked.
+
+        A row read WITH its brief answers a light read; a light row never answers a brief.
+        """
+        with self._lock:
+            found = None
+            if tool == ROSTER_READ:
+                found = self._rosters.get(_question(arguments))
+            elif tool == ITEM_READ:
+                question, full, row = self._items.get(
+                    str(arguments.get("id") or ""), ("", False, None))
+                if row is not None and question == _question(arguments) \
+                        and (full or arguments.get("include_brief") is False):
+                    found = row
+            return copy.deepcopy(found)
+
+    def put(self, tool: str, arguments: dict, reply: dict, stamp: int) -> None:
+        if tool not in (ITEM_READ, ROSTER_READ):
+            return
+        with self._lock:
+            if tool == ROSTER_READ:
+                # The read runs the server's offline sweep, which clears claims. A row read
+                # before it still shows the dead holder.
+                for item in reply.get("requeued") or []:
+                    self._items.pop(str(item), None)
+            if not self._active or stamp != self._stamp:
+                return
+            if tool == ROSTER_READ:
+                self._rosters[_question(arguments)] = copy.deepcopy(reply)
+            elif arguments.get("id"):
+                self._items[str(arguments["id"])] = (
+                    _question(arguments), arguments.get("include_brief") is not False,
+                    copy.deepcopy(reply))
+
+    def wrote(self, tool: str, arguments: dict) -> None:
+        """Forget what this call may have changed. A write that names no item drops them all."""
+        if tool in _KEEPS_READS:
+            return
+        with self._lock:
+            self._stamp += 1
+            named = _named_items(arguments)
+            for item in named:
+                self._items.pop(item, None)
+            if not named:
+                self._items.clear()
+            if tool in _ROSTER_WRITES:
+                self._rosters.clear()
+
+    def forget_roster(self) -> None:
+        with self._lock:
+            self._stamp += 1
+            self._rosters.clear()
+
+    def forget_briefs(self) -> None:
+        with self._lock:
+            self._stamp += 1
+            self._items = {k: v for k, v in self._items.items() if not v[1]}
+
+    def seen_item(self, item_id: str) -> dict | None:
+        """This tick's row for `item_id`, brief or not, without asking anybody."""
+        with self._lock:
+            got = self._items.get(str(item_id))
+            return copy.deepcopy(got[2]) if got else None
+
+
+def _question(arguments: dict) -> str:
+    """The arguments that decide the answer. `include_brief` is judged by `TickReads.get`."""
+    return json.dumps({k: v for k, v in arguments.items() if k != "include_brief"},
+                      sort_keys=True, default=str)
+
+
+def share_reads(*clients: Any) -> TickReads:
+    """One tick cache for every client of a run that is the same reader, and return it.
+
+    Two clients on another key, server or project may be told different things, so they are
+    left with their own. A stand-in with no `reads` is left alone.
+    """
+    first = clients[0]
+    reads = getattr(first, "reads", None)
+    if not isinstance(reads, TickReads):
+        return TickReads()
+    for other in clients[1:]:
+        if isinstance(getattr(other, "reads", None), TickReads) and all(
+                getattr(other, k) == getattr(first, k)
+                for k in ("base_url", "api_key", "project_id")):
+            other.reads = reads
+    return reads
+
+
+def forget_roster(client: Any) -> None:
+    """Make this client's next roster read ask the server.
+
+    For a poll that waits for the roster to CHANGE (a child registering): this tick's
+    earlier answer would be the same answer until the window closed.
+    """
+    reads = getattr(client, "reads", None)
+    if isinstance(reads, TickReads):
+        reads.forget_roster()
+
+
 @dataclass
 class Graphban:
     """A Graphban server, reachable and holding a credential somebody handed us.
@@ -232,6 +402,14 @@ class Graphban:
     #: (GRPH-P137), then retry the call once. Off unless the holder opts in: `until.run`
     #: does, for its planner and supervisor. A key that cannot be renewed raises `KeyDead`.
     renew_on_idle: bool = False
+    #: Ask for the cheap form of the two reads a supervisor repeats (GRPH-2791): no brief on
+    #: `get_item_details`, `view=roster` on `fleet_status`. Each skips the whole measured
+    #: matrix on the server. A caller that reads the brief passes `include_brief=True`, and
+    #: one that reads `measured` passes a `view`. `gbagent` turns this off: its reads are
+    #: the model's own, and the brief is what the model is asking for.
+    light_reads: bool = True
+    #: What the current `until` tick has already read. Inactive outside `until`.
+    reads: TickReads = field(default_factory=TickReads, repr=False, compare=False)
     _ids: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False)
     _http: httpx.Client | None = field(default=None, repr=False)
 
@@ -284,15 +462,28 @@ class Graphban:
                 "`gbagent.coord.WORKER_TOOLS` for the agent. Say why in the same commit."
             )
 
+        if self.light_reads:
+            if tool == ITEM_READ:
+                arguments.setdefault("include_brief", False)
+            elif tool == ROSTER_READ:
+                arguments.setdefault("view", "roster")
+        if self.project_id and "project_id" not in arguments:
+            arguments = {**arguments, "project_id": self.project_id}
+        known = self.reads.get(tool, arguments)
+        if known is not None:
+            return known
+        stamp = self.reads.stamp
+        # Across ticks (GRPH-2795): the answer held from an earlier one, while a list row
+        # read since says the item's version has not moved.
+        cache = self.item_cache
+        if tool == item_cache_mod.DETAILS:
+            held = cache.answer(arguments)
+            if held is not None:
+                self.reads.put(tool, arguments, held, stamp)
+                return held
+
         started = time.perf_counter()
         try:
-            if self.project_id and "project_id" not in arguments:
-                arguments = {**arguments, "project_id": self.project_id}
-            cache = self.item_cache
-            if tool == item_cache_mod.DETAILS:
-                held = cache.answer(arguments)
-                if held is not None:
-                    return held
             began = cache.begin()
             try:
                 result = self._rpc("tools/call", {"name": tool, "arguments": arguments},
@@ -313,6 +504,7 @@ class Graphban:
 
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
+                self.reads.put(tool, arguments, structured, stamp)
                 if tool == item_cache_mod.DETAILS:
                     cache.store(arguments, structured)
                 elif tool == item_cache_mod.LIST:
@@ -323,6 +515,8 @@ class Graphban:
                 return structured
             raise ProtocolError(f"{tool}: reply carried no structuredContent")
         finally:
+            # Dropped on a failure too: a write that timed out may still have landed.
+            self.reads.wrote(tool, arguments)
             self.server_s += time.perf_counter() - started
 
     def post_attempt(self, **payload: Any) -> dict | None:
@@ -338,7 +532,12 @@ class Graphban:
         land returns None, and the server then reads `sampled` as `unknown`, which is a value
         the page shows rather than a gap it hides.
         """
-        return self._post(ATTEMPTS_PATH, payload, timeout=ATTEMPT_TIMEOUT)
+        try:
+            return self._post(ATTEMPTS_PATH, payload, timeout=ATTEMPT_TIMEOUT)
+        finally:
+            # The attempt is in the item's brief (its session), and the payload names a
+            # seat, not the item.
+            self.reads.forget_briefs()
 
     def post_surface(self, **payload: Any) -> dict | None:
         """The skill and MCP names a child on this machine would load.
@@ -679,7 +878,11 @@ class Graphban:
         Goes through `_post` (strict). A second method that called `.post` itself would
         be a third door, which `test_client.py` pins shut.
         """
-        got = self._post(OBSERVATIONS_PATH, payload, timeout=timeout, strict=True)
+        try:
+            got = self._post(OBSERVATIONS_PATH, payload, timeout=timeout, strict=True)
+        finally:
+            if payload.get("item_id"):
+                self.reads.wrote("post_observation", payload)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{OBSERVATIONS_PATH}: empty reply")
         return got
@@ -1376,8 +1579,8 @@ SESSION_RENEW_PATH = "/api/api-keys/renew"
 SESSION_PATHS: frozenset[str] = frozenset({
     SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_ADOPT_PATH,
     SESSION_ADOPT_FAILED_PATH, SESSION_RENEW_PATH})
-#: The successor's first call, made WITH the successor key (not the session). Answering it is
-#: what revokes the adopted key on the server.
+#: The successor's first call, made WITH the successor key (not the session). Once answered,
+#: the server revokes the adopted key when nothing has used it for the idle window (GRPH-2812).
 ADOPT_CONFIRM_PATH = "/api/api-keys/adopt/confirm"
 #: The one READ the session makes: a PRD's coverage (status and `shaped`), which
 #: `drain create` checks before it mints (GRPH-1975). A GET, so it cannot write.
@@ -1533,7 +1736,7 @@ class Adoption:
 
     `state`:
     - `adopted` — the successor answered its first call and was written where the old one was.
-    - `unsaved` — the successor answered (so the old key is now revoked) but writing it failed;
+    - `unsaved` — the successor answered but writing it failed, so the file keeps the old key;
       `key` is the successor, good for this run, and `detail` says what to do.
     - `failed` — the successor did not answer, or the server refused; the old key is still
       live and in use, and the failure was recorded on it where the server could be told.
@@ -1568,8 +1771,9 @@ def adopt_in_place(base_url: str, key: str, write, *,
     """Swap `key`, if it was minted before owners, for one owned by this machine's session.
 
     The order is the owner decision (2026-12-21): mint the successor, make its first call
-    (which revokes the old key on the server), and only then `write(new_key)` into the key
-    file — so until the swap is proven every call uses the old key. A failure is never a
+    (after which the server revokes the old key once it has gone unused for the idle window,
+    so another machine holding it keeps working — GRPH-2812), and only then `write(new_key)`
+    into the key file — so until the swap is proven every call uses the old key. A failure is never a
     retry loop and never blocks: the run keeps the old key, the server is told why, and the
     next run tries again (owner decision 2026-12-22). Never raises for a network problem.
     """
@@ -1606,8 +1810,8 @@ def adopt_in_place(base_url: str, key: str, write, *,
         write(successor)
     except OSError as exc:
         return Adoption("unsaved", successor,
-                        f"the old key is revoked but the new one could not be written ({exc}); "
-                        "this run uses the new key, and `gban setup` mints a fresh one")
+                        f"the new key could not be written ({exc}); this run uses it, the next "
+                        "start tries again, and `gban setup` mints a fresh one")
     return Adoption("adopted", successor, str(out.get("id") or ""))
 
 

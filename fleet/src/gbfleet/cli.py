@@ -314,7 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
             "reloads the unit already written for X — the command `status` prints when "
             "that unit is installed but not loaded — and refuses when no such unit exists.\n\n"
             "`restart <name>` reloads that unit with bootout and bootstrap and returns "
-            "in a few seconds. `launchctl kickstart -k` on a job in \"spawn scheduled\" "
+            "in a few seconds, or once a busy drain has stopped its children (it waits up to "
+            f"{service_mod.UNLOAD_WINDOW:.0f}s, then exits 1 and says the unit is not loaded). "
+            "`launchctl kickstart -k` on a job in \"spawn scheduled\" "
             "hangs until ThrottleInterval (the poll) elapses, with no `until` process; "
             "do not use it.\n\n"
             "The API key is read from $" + API_KEY_ENV + " at install time and written to an "
@@ -395,7 +397,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="attempt ids the watcher's notice named; one call clears every id given")
     svc_remove = svc_do.add_parser(
         "uninstall",
-        help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
+        help="revoke the key minted for it (never a borrowed one, nor your own), then stop "
+             "it and remove the unit AND the key file it wrote; exits 1, keeping the file, "
+             "when that key could not be revoked")
     svc_remove.add_argument("--name", default=service_mod.DEFAULT_NAME)
 
     drn = sub.add_parser(
@@ -643,7 +647,9 @@ def build_parser() -> argparse.ArgumentParser:
             "work, a process has the clone open, or the repository lock is held. Unknown is a\n"
             "refusal too. `.gbfleet/servers` and uv.lock drift do not block.\n\n"
             "There is no --force: push or discard, then run it again.\n\n"
-            "Then, in order: uninstall the service (unit + key file), retire the wave's seats,\n"
+            "Then, in order: retire the wave's seats, revoke the key minted for this drain (a\n"
+            "borrowed key, or one gbfleet has no record of minting, is never revoked),\n"
+            "uninstall the service (unit + key file; the file is kept if the revoke fails),\n"
             "reap every registered worktree, delete <clone>-gbfleet/ and the clone."
         ),
     )
@@ -1495,8 +1501,9 @@ def _harness_config_paths(repo: Path | None) -> list[Path]:
 
 def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
     """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
-    `*.env` files, and harness configs. Swapping only this service's env file would revoke
-    the key those still hold (GRPH-2722)."""
+    `*.env` files, and harness configs. Swapping only this service's env file would leave
+    those on a superseded key (GRPH-2722). Copies on OTHER machines are not visible from
+    here: the server keeps the old key valid while anything still calls with it (GRPH-2812)."""
     from .client import gban_home
 
     found: list[str] = []
@@ -1553,7 +1560,8 @@ def _adopt_service_key(args, api_key: str) -> str:
     The successor is written into that file only after its first successful call, and this
     run continues on it; a failed swap keeps the old key and is retried on the next start.
     A key that is also written into `supervisor.json`, another drain env, or a harness
-    config is not swapped: confirming would revoke the copies those callers still use.
+    config is not swapped: the copies would be left on a superseded key. One held by another
+    machine is safe to swap: the server revokes it only once it goes unused (GRPH-2812).
     Never fails the run."""
     name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
     server = (getattr(args, "server", "") or "").strip()
@@ -2234,15 +2242,20 @@ def _service(args) -> int:
         if found.kind:
             drain_mod.release_record(args.name, found.kind)
         try:
-            removed = service_mod.uninstall(args.name)
+            # GRPH-2697: the key minted for this service is revoked before its file goes.
+            done = service_mod.uninstall_revoking(args.name)
         except service_mod.Refused as exc:
             print(f"gbfleet service: {exc}", file=sys.stderr)
             return 2
-        for path in removed:
+        for line in done.lines:
+            print(line)
+        for path in done.removed:
             print(f"removed {path}")
-        if not removed:
+        if not done.removed:
             print(f"nothing to remove for {args.name!r}")
-        return 0
+        for problem in done.problems:
+            print(f"gbfleet service: {problem}", file=sys.stderr)
+        return 0 if done.ok else 1
 
     rest = [a for a in (args.rest or []) if a != "--"]
     if getattr(args, "drain", "") and rest and "--drain" not in rest \
@@ -2318,6 +2331,11 @@ def _service(args) -> int:
         # Not idle, and not a crash either: say which, and do not fail the install.
         print(f"{done.state.line()}. Next run in {plan.every}s")
         return 0
+    if done.state is not None and done.state.not_loaded:
+        # GRPH-2790. No job at all, so there is no last exit and no log to send anyone to.
+        print(service_mod.not_loaded_line(plan.name, plan.kind, plan.unit_path, done.detail),
+              file=sys.stderr)
+        return 1
     code = "unknown" if done.state is None or done.state.last_exit is None \
         else done.state.last_exit
     # GRPH-1312: the err log's last line is the drain's own reason; the loader's output
@@ -2651,7 +2669,8 @@ def _check_touchpoints(args) -> int:
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
     )
-    said = gate_report(missing, item_id=args.item)
+    foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
+    said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
@@ -2659,21 +2678,48 @@ def _check_touchpoints(args) -> int:
     return 1 if said else 0
 
 
-def gate_report(missing: list[str], *, item_id: str = "") -> str:
+def gate_report(missing: list[str], *, item_id: str = "",
+                foreign: list[tuple[str, list[str]]] | None = None,
+                theirs: set[str] | None = None) -> str:
     """What to tell a child whose branch the touchpoint gate would refuse (GRPH-1393).
 
     Names the files and the exact call that declares them; that call's `evidence` note is the
     record of the declaration. "" when nothing is outside.
+
+    `foreign` are commits on the branch attributed to another item and `theirs` the files only
+    those commits changed (GRPH-2832). Those files are named as that item's and left out of the
+    `update_item` call: declaring them on the held item is how a branch carrying another item's
+    unmerged work would have been proposed under this one.
     """
     if not missing:
         return ""
+    theirs = theirs or set()
+    others = [f for f in missing if f in theirs]
+    own = [f for f in missing if f not in theirs]
     shown = ", ".join(missing)
-    return (
+    lines = [(
         f"touchpoint gate: {len(missing)} changed file(s) are outside every declared touchpoint "
-        f"and the supervisor will NOT open a PR for this branch: {shown}\n"
-        f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={missing!r}, "
-        f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: {shown}\"}}])"
-    )
+        f"and the supervisor will NOT open a PR for this branch: {shown}"
+    )]
+    if foreign and others:
+        from .worktree import describe_commits
+
+        named = sorted({i for _sha, ids in foreign for i in ids})
+        lines.append(
+            f"{len(others)} of them come only from commit(s) attributed to "
+            f"{', '.join(named)}, not {item_id or 'this item'}: {describe_commits(foreign)} "
+            f"({', '.join(others)}). Do NOT declare them here: this branch carries another "
+            "item's work. Rebuild on a branch cut from the base, or block the item naming "
+            "the commits."
+        )
+    if own:
+        own_shown = ", ".join(own)
+        lines.append(
+            f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={own!r}, "
+            f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: "
+            f"{own_shown}\"}}])"
+        )
+    return "\n".join(lines)
 
 
 def _teardown(args) -> int:
@@ -3110,7 +3156,7 @@ def _scripting(args: argparse.Namespace) -> int:
         if name == "prd-coverage":
             result = client.prd_coverage(args.prd_id)
         elif name == "fleet-status":
-            result = client.fleet_status()
+            result = client.fleet_status(view="lean")
         else:
             result = client.decompose_preview(args.prd_id)
     except ToolFailed as exc:

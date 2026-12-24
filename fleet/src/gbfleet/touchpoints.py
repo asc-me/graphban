@@ -598,6 +598,58 @@ def measure_checkout(path: str) -> list[str]:
     return sorted(f for f in names if not is_seat_relative(f))
 
 
+def foreign_in_checkout(path: str, item: str) -> tuple[list[tuple[str, list[str]]], set[str]]:
+    """`(commits, files)` the checkout carries for an item other than `item` (GRPH-2832).
+
+    `commits` are first-parent commits since the trunk whose subjects name another id of
+    `item`'s project and not `item`. `files` are the paths ONLY those commits changed: a path
+    the item's own commits, unattributed commits or the uncommitted tree also touch is the
+    item's to declare. On GRPH-2823 the branch held GRPH-2824's two commits and the remedy
+    printed was to declare their ten files on GRPH-2823. `([], set())` when nothing is
+    attributed elsewhere, `item` is empty, or the history cannot be read.
+    """
+    from .worktree import attributed_commits
+
+    if not item:
+        return [], set()
+
+    def git(*a: str) -> str:
+        proc = subprocess.run(["git", *a], cwd=path, capture_output=True, text=True, check=False)
+        return proc.stdout if proc.returncode == 0 else ""
+
+    top = git("rev-parse", "--show-toplevel").strip()
+    if not top:
+        return [], set()
+    ref = default_ref(top, remote_for(top))
+    base = git("merge-base", ref, "HEAD").strip() if ref else ""
+    if not base:
+        return [], set()
+    rows = attributed_commits(top, "HEAD", base, [item])
+    foreign = [(sha, ids) for sha, ids in rows if ids and item not in ids]
+    if not foreign:
+        return [], set()
+
+    def touched(sha: str) -> set[str]:
+        return set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root",
+                       sha).split())
+
+    theirs: set[str] = set()
+    for sha, _ids in foreign:
+        theirs |= touched(sha)
+    ours: set[str] = set()
+    foreign_shas = {sha for sha, _ids in foreign}
+    for sha, _ids in rows:
+        if sha not in foreign_shas:
+            # A trunk merge on the first-parent line names nothing; its first-parent diff
+            # is the trunk's files, which `measure_checkout` does not count either.
+            if len(git("rev-list", "--parents", "-n", "1", sha).split()) > 2:
+                continue
+            ours |= touched(sha)
+    ours |= set(git("diff", "--name-only", "HEAD").split())
+    ours |= set(git("ls-files", "--others", "--exclude-standard").split())
+    return foreign, theirs - ours
+
+
 def gate_missing(measured: list[str], declared: list[str], *, ignore=None) -> list[str]:
     """The files the PR gate will refuse this branch for, told while the child can still act
     (GRPH-1393). The supervisor's gate runs after the child exits, so its refusal reached nobody

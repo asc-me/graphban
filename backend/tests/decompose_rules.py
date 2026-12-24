@@ -1,6 +1,6 @@
 """Rules every decomposition keeps (GRPH-2769).
 
-Six checks on a decompose dry-run, true for any PRD. Each check takes one
+Eight checks on a decompose dry-run, true for any PRD. Each check takes one
 proposal (rule 6 takes the cycle-cut report) and returns findings. ``check_rules``
 runs every check. The corpus test calls ``check_corpus_file``: it reads the PRD
 markdown and the exceptions listed beside it.
@@ -9,7 +9,7 @@ An empty finding list means every check ran and none fired. It does not mean the
 result was missing. A result with no ``proposals`` key, or a proposal with no
 ``acceptance`` or ``touchpoints``, is an ``unread`` finding.
 
-A listed exception is ``{section, rule, reason}``. ``rule`` is ``"1"`` … ``"6"``
+A listed exception is ``{section, rule, reason}``. ``rule`` is ``"1"`` … ``"8"``
 or the slug in ``RULE_NAMES``. ``check_rules`` skips findings that exception
 covers. An exception that covers nothing is a ``stale_exception`` finding, so
 CI fails until it is removed. A missing sidecar is an empty list that was
@@ -19,6 +19,10 @@ Rule 4 demands a dependency only when a section names, in backticks, a state or
 record another section defines in backticks. A reference without backticks is
 not a finding. ``expected_links`` are the dependencies the text cannot show;
 a missing one fails rule 4. An extra dependency never fails rule 4.
+
+Rule 7 (GRPH-2809) reads the PRD text with its own reader, not with decompose's
+``own_acceptance_split``. A parser both sides share would agree with itself
+when it stops reading the list.
 """
 from __future__ import annotations
 
@@ -37,6 +41,7 @@ from app.services.prds import (
     _STATE_VALUE,
     _section_key,
     acceptance_clauses,
+    restated_by,
     section_bodies,
 )
 
@@ -47,6 +52,8 @@ RULE_NAMES = {
     "4": "defined_name",
     "5": "thin",
     "6": "cycle_cut",
+    "7": "own_acceptance",
+    "8": "sibling_tests",
 }
 _SLUGS = {slug: number for number, slug in RULE_NAMES.items()}
 
@@ -69,11 +76,15 @@ _RECORD_BT = re.compile(
 )
 _NONE_KEPT = re.compile(r"none was kept", re.IGNORECASE)
 _RULES_COMMENT = re.compile(r"<!--\s*decompose-rules\b.*?-->", re.DOTALL)
+_HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
+_CHECKBOX = re.compile(r"^\[[ xX]\]\s+")
+_NEEDS_MARK = re.compile(r"^\[needs:[^\]]*\]\s*|\s*\{needs:[^}]*\}\s*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class Finding:
-    """One rule that a proposal broke. ``rule`` is ``"1"`` … ``"6"``, ``unread`` or ``stale_exception``."""
+    """One rule that a proposal broke. ``rule`` is ``"1"`` … ``"8"``, ``unread`` or ``stale_exception``."""
 
     rule: str
     section: str
@@ -182,6 +193,8 @@ def check_rules(
         findings.extend(check_cli_layer(proposal, result))
         findings.extend(check_defined_name(proposal, body, expected_links=links))
         findings.extend(check_thin(proposal, result))
+        findings.extend(check_own_acceptance(proposal, body))
+        findings.extend(check_sibling_tests(proposal))
     for link in links:
         if link["section"] not in seen:
             why = f" ({link['reason']})" if link["reason"] else ""
@@ -191,6 +204,23 @@ def check_rules(
             ))
     findings.extend(check_cycle_cut(result))
     return _apply_exceptions(findings, listed)
+
+
+_SIBLING_EVIDENCE = re.compile(r"^sibling test of `([^`]+)`")
+
+
+def check_sibling_tests(proposal: dict) -> list[Finding]:
+    """Rule 8 (GRPH-2815). One source file brings at most three backend sibling tests."""
+    brought: dict[str, set[str]] = {}
+    for entry in proposal.get("touchpoint_evidence") or []:
+        matched = _SIBLING_EVIDENCE.match(entry.get("evidence") or "")
+        if matched and entry["path"].startswith("backend/tests/"):
+            brought.setdefault(matched.group(1).split("::", 1)[0], set()).add(entry["path"])
+    return [
+        Finding("8", _section(proposal),
+                f"`{source}` brings {len(tests)} sibling tests, and three is the most")
+        for source, tests in sorted(brought.items()) if len(tests) > 3
+    ]
 
 
 def check_frontend_layer(proposal: dict, result: dict) -> list[Finding]:
@@ -369,6 +399,114 @@ def check_cycle_cut(result: dict) -> list[Finding]:
             "and does not say none was kept",
         ))
     return findings
+
+
+def check_own_acceptance(proposal: dict, body: str) -> list[Finding]:
+    """Rule 7. Each bullet of the section's own acceptance list is one of its clauses.
+
+    GRPH-2809. GRPH-P136's sections each end with a ``### Acceptance`` list.
+    Decompose counted only the ``## Acceptance criteria`` clauses it routed to a
+    section, so GitLab and Origin were sized at 0 clauses and a split was refused.
+
+    A bullet is carried when a clause on ``acceptance`` has its words, or when a
+    clause there restates it (the routed clause is kept and the bullet is not
+    counted twice). On a split, a carried bullet is on a piece or listed in
+    ``unplaced_clauses``. A section with no such list has nothing to check.
+    """
+    section = _section(proposal)
+    bullets = own_acceptance_bullets(section_bodies(_without_rules_comment(body)).get(section, ""))
+    if not bullets:
+        return []
+    clauses = _clauses(proposal)
+    if clauses is None:
+        return [_unread(section, "acceptance")]
+    carried_as = {bullet: _carrier(bullet, clauses) for bullet in bullets}
+    missing = [
+        bullet for bullet in bullets
+        if carried_as[bullet] is None and not restated_by(bullet, clauses)
+    ]
+    findings: list[Finding] = []
+    if missing:
+        findings.append(Finding(
+            "7", section,
+            f"its own acceptance list has {len(bullets)} bullet(s) and {len(missing)} "
+            f"of them are not on acceptance, first: {_short(missing[0])}",
+        ))
+    pieces = [sub for sub in proposal.get("sub_items") or [] if isinstance(sub, dict)]
+    if not pieces:
+        return findings
+    placed: set[str] = set()
+    for sub in pieces:
+        for key in ("acceptance", "clauses"):
+            placed.update(c for c in sub.get(key) or [] if isinstance(c, str))
+    placed.update(c for c in proposal.get("unplaced_clauses") or [] if isinstance(c, str))
+    dropped = [
+        bullet for bullet in bullets
+        if carried_as[bullet] is not None and carried_as[bullet] not in placed
+    ]
+    if dropped:
+        findings.append(Finding(
+            "7", section,
+            f"the split leaves {len(dropped)} bullet(s) of its own acceptance list on no "
+            f"piece and not in unplaced_clauses, first: {_short(dropped[0])}",
+        ))
+    return findings
+
+
+def own_acceptance_bullets(text: str) -> list[str]:
+    """The list items under an acceptance sub-heading inside one section's text.
+
+    The sub-heading is ``###`` to ``######`` with an acceptance title. The next
+    heading of any level ends the list. Each list item is one bullet, nested or
+    not, which is how an item's acceptance is read. A checkbox and a
+    ``{needs: …}`` mark are not part of the words. Text in a code fence is
+    neither a heading nor an item.
+    """
+    bullets: list[str] = []
+    inside = False
+    in_fence = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading = _HEADING_LINE.match(stripped)
+        if heading:
+            inside = (
+                len(heading.group(1)) >= 3
+                and _section_key(heading.group(2)) in _ACCEPTANCE_SECTION_KEYS
+            )
+            continue
+        if not inside:
+            continue
+        item = _LIST_ITEM.match(stripped)
+        if not item:
+            continue
+        words = _NEEDS_MARK.sub(" ", _CHECKBOX.sub("", item.group(1)))
+        words = " ".join(words.split())
+        if words:
+            bullets.append(words)
+    return bullets
+
+
+def _carrier(bullet: str, clauses: list[str]) -> str | None:
+    """The clause that has the bullet's words, compared with whitespace folded."""
+    want = _folded(bullet)
+    for clause in clauses:
+        if want and want in _folded(clause):
+            return clause
+    return None
+
+
+def _folded(text: str) -> str:
+    return " ".join((text or "").split()).lower()
+
+
+def _short(text: str, limit: int = 80) -> str:
+    flat = " ".join((text or "").split())
+    return f'"{flat}"' if len(flat) <= limit else f'"{flat[:limit - 1]}…"'
 
 
 def _apply_exceptions(findings: list[Finding], exceptions: list[dict]) -> list[Finding]:

@@ -1031,6 +1031,44 @@ def push_rejected(text: str) -> bool:
     return any(marker in low for marker in _REJECTED_MARKERS)
 
 
+#: GRPH-2824. GitHub's answer to a push that changes a workflow file with a token that may
+#: not: "refusing to allow a Personal Access Token to create or update workflow `<file>`
+#: without `workflow` scope". An OAuth token is refused in the same words; a GitHub App is
+#: refused for the `workflows` permission.
+_WORKFLOW_SCOPE = re.compile(
+    r"refusing to allow .{0,80}? to create or update workflow .{0,300}? without "
+    r"[`'\"]?workflows?[`'\"]? (?:scope|permission)", re.IGNORECASE | re.DOTALL)
+#: The line git prints for a refused ref: `! [remote rejected] a -> b (why)`.
+_REFUSED_REF = re.compile(r"^\s*!\s*(\[[^\]]*rejected\]).*?\s\((.+)\)\s*$", re.MULTILINE)
+#: Lines that carry the remote URL and no cause.
+_PUSH_NOISE = re.compile(r"^\s*(?:To \S+|error: failed to push some refs to .*)\s*$", re.MULTILINE)
+#: `_git`'s own prefix: the command and the directory, which pushed the cause past the cut.
+_GIT_PREFIX = re.compile(r"\Agit push .*? failed in .*? \(-?\d+\): ", re.DOTALL)
+#: How much of a refusal is kept on the item.
+_REFUSAL_CHARS = 300
+
+
+def needs_workflow_scope(text: str) -> bool:
+    """True when a push was refused because the token may not change workflow files.
+
+    The same token is refused the same way on every retry, whoever built the branch, so
+    this waits on a person and not on another push (GRPH-2824).
+    """
+    return bool(_WORKFLOW_SCOPE.search(text or ""))
+
+
+def push_refusal(text: str) -> str:
+    """The part of a failed push's output that says why, short enough to store (GRPH-2824).
+
+    The remote's parenthesised cause comes first. Cutting the raw text at 200 characters
+    kept the command and the URL and ended at `! [remote`, before the cause.
+    """
+    body = _GIT_PREFIX.sub("", (text or "").strip())
+    causes = [f"{m.group(1)} ({m.group(2)})" for m in _REFUSED_REF.finditer(body)]
+    rest = _PUSH_NOISE.sub("", _REFUSED_REF.sub("", body))
+    return " ".join(" ".join([*causes, rest]).split())[:_REFUSAL_CHARS]
+
+
 def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tuple[bool, str]:
     """`(ok, error)`: create the full ref name `ref` at `sha` on `remote`, only if absent.
 
@@ -1043,7 +1081,7 @@ def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tup
     )
     if proc.returncode == 0:
         return True, ""
-    return False, (proc.stderr or proc.stdout or "push failed").strip().replace("\n", " ")[:300]
+    return False, push_refusal(proc.stderr or proc.stdout) or "push failed"
 
 
 def slot_ref(branch: str) -> str:
@@ -1274,7 +1312,7 @@ def move_to_free_name(repo: Path | str, branch: str, item: str = "") -> Pushed:
                 last = err
                 if push_rejected(err):
                     continue
-                return Pushed(branch=name, remote=remote, reason=f"push refused: {err[:200]}")
+                return Pushed(branch=name, remote=remote, reason=f"push refused: {err}")
         if not local:
             _git(repo, "branch", name, sha)
         return Pushed(branch=name, remote=remote, ok=True, moved_from=branch)
@@ -1974,7 +2012,7 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
         # Loud, never silent. A branch that did not reach the remote is invisible to review,
         # and a supervisor that swallowed the failure would leave the reviewer to infer it
         # from an empty diff — which is exactly the defect this exists to close.
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     # GRPH-2479. The branch itself now holds the name on the remote; the claim is spent.
     release_remote_name(repo, branch)
@@ -2345,6 +2383,41 @@ def foreign_commits(repo: Path | str, branch: str, base: str,
             if ids and item not in ids]
 
 
+def carried_for_others(repo: Path | str, branch: str, base: str,
+                       item: str) -> list[tuple[str, list[str]]]:
+    """The commits that make `branch` another item's, when it holds none of `item`'s (GRPH-2832).
+
+    A line or wave slot name (`gb/<line>-1`) is the same for every item built in that slot,
+    and an item's `branch` field keeps the name from an earlier attempt. A resume by that
+    name took the remote branch as the item's own prior work while it held only another
+    item's unmerged commits, in review under its own PR, and the push would have moved
+    that PR's head.
+
+    `[(sha, ids)]` of the commits attributed to an item that is not `item`, when at least
+    one is and none names `item`. `[]` otherwise: no commits beyond `base`, any commit
+    naming `item` (the branch carries this item's work, mixed or not), nothing attributed,
+    or a history that cannot be read. The branch is fetched when it is only on the remote.
+    """
+    if not branch or not item:
+        return []
+    repo = Path(repo)
+    try:
+        _ensure_local_branch(repo, branch)
+    except (ResumeFailed, GitError):
+        return []
+    rows = attributed_commits(repo, branch, base or "HEAD", [item])
+    if any(item in ids for _sha, ids in rows):
+        return []
+    return [(sha, ids) for sha, ids in rows if ids]
+
+
+def describe_commits(rows: list[tuple[str, list[str]]], limit: int = 5) -> str:
+    """`88200a0d0 (GRPH-2824), 7e79dedc1 (GRPH-2824)` — short shas with the ids they name."""
+    shown = [f"{sha[:9]} ({', '.join(ids)})" if ids else sha[:9] for sha, ids in rows[:limit]]
+    more = len(rows) - len(shown)
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
 def first_item_run(repo: Path | str, branch: str, base: str,
                    items) -> tuple[str, str, list[str]]:
     """`(item, last_sha, later_items)`: the leading run of `branch` that belongs to ONE item.
@@ -2390,7 +2463,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     try:
         _git(repo, "push", "-q", remote, f"{sha}:refs/heads/{branch}")
     except GitError as exc:
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     release_remote_name(repo, branch)  # GRPH-2479: the head holds the name now
     return Pushed(branch=branch, remote=remote, ok=True)
@@ -3651,10 +3724,12 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     from . import github_rate, github_token, observe
 
     observe.touch_loop()
-    # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
-    # budget is spent it is not asked again before the reset, and the answer is unread, not
-    # a lost credential — the same reading a real rate-limited listing gives.
-    if github_rate.gate(repo, limit="graphql") is not None:
+    # GRPH-2633. The probe is a GitHub call too: while its budget is spent it is not asked
+    # again before the reset, and the answer is unread, not a lost credential — the same
+    # reading a real rate-limited listing gives. GRPH-2828: it lists over REST, so a spent
+    # GraphQL allowance (shared by every drain on the account) no longer costs this host
+    # its `gh` declaration and with it the merger lease.
+    if github_rate.gate(repo, limit="rest") is not None:
         return None
     try:
         if not remote_for(repo):
@@ -3663,7 +3738,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         return None
     try:
         done = subprocess.run(
-            ["gh", "pr", "list", "--limit", "1", "--json", "number"],
+            ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"],
             cwd=str(repo), capture_output=True, text=True, timeout=timeout,
             env=github_token.env(),
         )
@@ -3671,7 +3746,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         return None
     from . import github_budget
     github_rate.note(done, repo=repo)
-    github_budget.note_call(("pr", "list"))
+    github_budget.note_call(("api", "repos/{owner}/{repo}/pulls?per_page=1"))
     github_budget.note_result(done)
     if done.returncode == 0:
         return True

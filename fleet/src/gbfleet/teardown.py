@@ -22,6 +22,7 @@ changes nothing on disk or in the service manager.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import drain as drain_mod
 from . import lock as lock_mod
 from . import service as service_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
@@ -67,7 +69,10 @@ class Drain:
     project: str
     prd: str
     wave: str
+    #: The env file the unit loads: `<name>.env`, or the lender's when the key is borrowed.
     env_path: Path
+    #: The service whose key this drain borrows (`--credential`), or "" when it has its own.
+    borrowed: str = ""
 
 
 @dataclass
@@ -87,8 +92,13 @@ class Plan:
 
     def steps(self, keep_clone: bool = False) -> list[str]:
         d = self.drain
-        out = [f"uninstall service {d.name!r} (unit and key file {d.env_path})",
-               f"retire the seats of wave {d.wave!r} on {d.server or '(no server)'}"]
+        recorded = "" if d.borrowed else drain_mod._recorded_key_id(d.name)
+        out = [f"retire the seats of wave {d.wave!r} on {d.server or '(no server)'}"]
+        if recorded:
+            out.append(f"revoke key {recorded}, minted for this drain")
+        out.append(f"uninstall service {d.name!r} (unit only; its key is borrowed from "
+                   f"{d.borrowed!r})" if d.borrowed else
+                   f"uninstall service {d.name!r} (unit and key file {d.env_path})")
         out += [f"reap worktree {path}" for path, _ in self.worktrees]
         out.append(f"delete {d.workspace}")
         out.append(f"keep {d.clone} (--keep-clone)" if keep_clone else f"delete {d.clone}")
@@ -131,7 +141,8 @@ def find_drain(name: str, *, kind: str = "", prd: str = "") -> Drain:
         project=service_mod.value_of(args, "--project") or "",
         prd=prd or unit_prd,
         wave=service_mod.value_of(args, "--wave") or "wave",
-        env_path=service_mod.env_path_for(name),
+        env_path=service_mod.credential_path(name, kind),
+        borrowed=service_mod.borrowed_credential(name, kind),
     )
 
 
@@ -327,20 +338,28 @@ def gh_open_prs(clone: Path) -> list[dict] | str:
         return "gh is not installed, so the wave's PRs cannot be checked"
     try:
         from . import github_token
+        # GRPH-2828: REST, not `gh pr list` — the GraphQL allowance is the account's.
         done = subprocess.run(
-            ["gh", "pr", "list", "--state", "open", "--limit", "1000",
-             "--json", "headRefName,url"],
+            ["gh", "api", "--paginate",
+             "repos/{owner}/{repo}/pulls?state=open&per_page=100",
+             "--jq", ".[] | {headRefName: .head.ref, url: .html_url}"],
             cwd=str(clone), capture_output=True, text=True, timeout=60,
             env=github_token.env())
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"gh pr list failed: {exc}"
+        return f"gh api pulls failed: {exc}"
     if done.returncode != 0:
-        return f"gh pr list failed: {(done.stderr or done.stdout).strip()[:200]}"
-    try:
-        rows = json.loads(done.stdout or "[]")
-    except ValueError:
-        return "gh pr list answered with something that is not JSON"
-    return rows if isinstance(rows, list) else "gh pr list answered with no list"
+        return f"gh api pulls failed: {(done.stderr or done.stdout).strip()[:200]}"
+    rows: list[dict] = []
+    for line in (done.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return "gh api pulls answered with something that is not JSON"
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
 
 
 def pr_refusals(clone: Path, lister: Callable[[Path], list[dict] | str]) -> list[str]:
@@ -591,14 +610,15 @@ class Done:
 
 
 def execute(p: Plan, *, keep_clone: bool = False) -> Done:
-    """Uninstall, retire, reap, delete — in that order, stopping before any deletion of the
-    clone if a worktree could not be reaped."""
+    """Retire, revoke and uninstall, reap, delete — in that order, stopping before any deletion
+    of the clone if a worktree could not be reaped.
+
+    The seats and the drain record go first because both calls authenticate with the drain's
+    own key, which the uninstall revokes (GRPH-2794).
+    """
     if not p.ok:
         raise Refused("execute() called on a plan with refusals")
     d, done = p.drain, Done()
-
-    for path in service_mod.uninstall(d.name, kind=d.kind):
-        done.removed.append(f"removed {path}")
 
     if p.ledger is not None:
         revoked, info, problems = retire_seats(p.ledger, d.clone, d.wave)
@@ -606,9 +626,19 @@ def execute(p: Plan, *, keep_clone: bool = False) -> Done:
         done.removed += info
         done.problems += problems
 
-    # A seat that could not be retired does not stop the deletion below: the service is
-    # already gone, so a re-run could not find this drain again, and the seats can still be
-    # retired from the server. A worktree that could not be reaped DOES stop it — deleting
+    said = drain_mod.release_record(d.name, d.kind, out=io.StringIO())
+    if said:
+        done.removed.append(said)
+
+    # Revokes only a key recorded as minted for this drain; a failed revoke keeps the key file
+    # and is a problem naming the key id as still live.
+    gone = service_mod.uninstall_revoking(d.name, kind=d.kind)
+    done.removed += gone.lines + [f"removed {path}" for path in gone.removed]
+    done.problems += gone.problems
+
+    # A seat that could not be retired, or a key that could not be revoked, does not stop the
+    # deletion below: the service is already gone, so a re-run could not find this drain
+    # again, and both can still be done from the server. A worktree that could not be reaped DOES stop it — deleting
     # the clone would orphan that tree's registration and whatever reap refused to touch.
     _git(d.clone, "worktree", "prune")
     unreaped = []

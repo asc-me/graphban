@@ -445,7 +445,8 @@ def test_a_permitted_call_reaches_the_server_in_the_expected_shape():
     assert seen["body"]["method"] == "tools/call"
     assert seen["body"]["params"] == {
         "name": "fleet_status",
-        "arguments": {"project_id": "agentledger"},
+        # The roster view is this client's default (GRPH-2791): see test_light_reads.py.
+        "arguments": {"project_id": "agentledger", "view": "roster"},
     }
 
 

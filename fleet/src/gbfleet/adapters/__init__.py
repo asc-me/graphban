@@ -453,6 +453,16 @@ class Adapter:
         """
         return ""
 
+    def exit_detail(self, code: int, stdout: str) -> str:
+        """The CLI's OWN reason for a non-zero exit, read off what it printed, or "" (GRPH-2787).
+
+        Appended to `exit_meaning` so the attempt row says whose failure the number was: a
+        vendor CLI that exits 1 after its model API refused a request is not a build that
+        failed. The base class reads nothing; an adapter overrides it only for an exit
+        record its CLI is measured to print.
+        """
+        return ""
+
     def exit_meaning(self, code: int) -> str:
         """What a non-zero exit means for THIS vendor.
 
@@ -650,7 +660,7 @@ def vendor_api_error(stdout: str) -> str:
     return ""
 
 
-def result_record(stdout: str) -> dict | None:
+def result_record(stdout: str, kinds: tuple[str, ...] = ("result",)) -> dict | None:
     """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
 
     Claude Code and grok print the same shape (GRPH-2308) with different layout: claude puts
@@ -658,12 +668,18 @@ def result_record(stdout: str) -> dict | None:
     (a session-limit line printed before the record) is skipped rather than fatal; a stream
     with no complete record — a child killed mid-write, or one that never reached the
     model — is None.
+
+    `kinds` widens the `type` that counts. grok's json run that FAILS prints
+    `{"type": "error", ...}` in place of the result, and on 1.0.116 that object still
+    carries `usage` (GRPH-2787); its reader asks for `("result", "error")`. The default is
+    the result alone, so no other caller reads an error object as a finished run.
     """
-    found = result_record_span(stdout)
+    found = result_record_span(stdout, kinds)
     return found[0] if found else None
 
 
-def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
+def result_record_span(stdout: str,
+                       kinds: tuple[str, ...] = ("result",)) -> tuple[dict, int, int] | None:
     """`(record, first, last)`: the result record and the stdout line range it spans.
 
     Scanned from the end, since the record that counts is the one printed at exit. Two
@@ -703,7 +719,7 @@ def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
             except ValueError:
                 continue
             last = body.count("\n", offsets[first], end)
-            if isinstance(record, dict) and record.get("type") == "result":
+            if isinstance(record, dict) and record.get("type") in kinds:
                 return record, first, first + last
             continue
         if not line.rstrip().endswith("}"):
@@ -712,7 +728,7 @@ def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
             record = _json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and record.get("type") == "result":
+        if isinstance(record, dict) and record.get("type") in kinds:
             return record, first, first
     return None
 
@@ -781,6 +797,23 @@ def explain_exit(adapter: str, code: int | None) -> str | None:
     if impl is not None:
         return impl.exit_meaning(code)
     return default_exit_meaning(code)
+
+
+def exit_detail(adapter: str, code: int | None, stdout: str) -> str:
+    """`adapter`'s own words for why its CLI exited `code`, or "" (GRPH-2787).
+
+    "" for exit 0, an unknown adapter, and a reader that raised: a vendor's malformed
+    record is not this process's crash, and a guess is not the CLI's words.
+    """
+    if not code:
+        return ""
+    impl = ADAPTERS.get(adapter)
+    if impl is None:
+        return ""
+    try:
+        return str(impl.exit_detail(code, stdout) or "")
+    except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
+        return ""
 
 
 def _run_version(binary: Path, argv: tuple[str, ...]) -> str:
@@ -1039,6 +1072,7 @@ __all__ = [
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
     "session_facts",
+    "exit_detail",
     "supports_resume",
     "resume_launch",
     "context_full",

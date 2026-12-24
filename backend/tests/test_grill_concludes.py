@@ -333,3 +333,76 @@ def test_a_fresh_grill_with_no_answers_is_unchanged(db, finer_grader):
     done = prd_svc.classify_grill(db, prd)
     assert done["complete"] is False
     assert "open_decisions" in done["outstanding"]
+
+
+# ---- a paraphrased answer is named, not hidden behind body_absorbed (GRPH-2802) -------
+# Seen grilling GRPH-P136: 78 answers, every round's questions answered, and every return
+# said `body_absorbed: true` and `answers_body_has_not_absorbed: 0` while 16 answers sat
+# paraphrased in the body and held the folded-answers exit shut. Nothing said which.
+def _mcp(client, key, tool, args):
+    r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": tool, "arguments": args}},
+                    headers={"X-API-Key": key}).json()["result"]
+    assert not r.get("isError"), r
+    return json.loads(r["content"][0]["text"])
+
+
+def test_the_service_names_a_paraphrased_answer_and_its_missing_sentence(db, finer_grader):
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    _fresh_answer(db, prd, FRESH_ANSWERS[0],
+                  fold="Compare handles a single pair on each call.")
+    done = _fresh_answer(db, prd, FRESH_ANSWERS[1])
+
+    assert done["outstanding"] == ["open_decisions"]
+    assert done["answers_not_in_body"] == 1
+    assert done["unfolded_answers"] == [{
+        "answer": 1, "seq": done["unfolded_answers"][0]["seq"],
+        "missing_sentences": [FRESH_ANSWERS[0]]}]
+
+
+def test_answer_grill_and_grill_prd_name_the_paraphrased_answer(client, auth, db, finer_grader,
+                                                                monkeypatch):
+    """The P136 replay: answer first, fold a paraphrase after (so the edit-ordering check
+    reads absorbed), then a verbatim answer. The result names answer 1 and its sentence,
+    and does not call the body absorbed."""
+    key = client.post("/api/api-keys", json={"name": "griller"},
+                      headers=auth).json()["plaintext"]
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    pid = prd.key
+
+    _mcp(client, key, "answer_grill", {"prd_id": pid, "answer": FRESH_ANSWERS[0]})
+    decisions = prd_svc.section_content(prd.body, "Decisions")
+    prd_svc.update_prd(db, prd.id, section="Decisions",
+                       body=f"{decisions}\n\nCompare handles a single pair on each call.\n\n"
+                            f"{FRESH_ANSWERS[1]}\n")
+    out = _mcp(client, key, "answer_grill", {"prd_id": pid, "answer": FRESH_ANSWERS[1]})
+
+    assert out["complete"] is False
+    assert out["outstanding"] == ["open_decisions"]
+    assert out["outstanding_questions"] == []
+    assert out["answers_not_in_body"] == 1
+    assert [(u["answer"], u["missing_sentences"]) for u in out["unfolded_answers"]] == [
+        (1, [FRESH_ANSWERS[0]])]
+    assert out["body_absorbed"] is False
+    assert out["answers_body_has_not_absorbed"] == 1
+
+    monkeypatch.setattr(prd_svc, "grill_questions", lambda _db, _pid, **_kw: ("- Finer?", False))
+    asked = _mcp(client, key, "grill_prd", {"prd_id": pid})
+    assert asked["answers_not_in_body"] == 1
+    assert asked["unfolded_answers"][0]["answer"] == 1
+    assert asked["unfolded_answers"][0]["missing_sentences"] == [FRESH_ANSWERS[0]]
+
+
+def test_a_word_for_word_grill_reports_nothing_unfolded(client, auth, db, finer_grader):
+    key = client.post("/api/api-keys", json={"name": "griller"},
+                      headers=auth).json()["plaintext"]
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    decisions = prd_svc.section_content(prd.body, "Decisions")
+    prd_svc.update_prd(db, prd.id, section="Decisions",
+                       body=f"{decisions}\n\n{FRESH_ANSWERS[0]}\n")
+    out = _mcp(client, key, "answer_grill", {"prd_id": prd.key, "answer": FRESH_ANSWERS[0]})
+
+    assert out["complete"] is True, out
+    assert out["answers_not_in_body"] == 0 and out["unfolded_answers"] == []
+    assert out["body_absorbed"] is True
+    assert out["completed_because"].startswith(prd_svc.FOLDED_PREFIX)

@@ -209,13 +209,12 @@ class Project(Base):
     # machine, more than 20 items, an independent sign-off. Set once and never cleared, so a
     # later lapse does not bring the onboarding Home back. NULL = never established.
     established_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # PRDs approved from now on start opted in to the standing watcher (GRPH-2406). Off by
-    # default; a project owner/admin turns it on from the box UI. It acts only at the moment a
-    # PRD reaches `approved`, so turning it on or off changes no PRD that already exists, and
-    # it never grants `watcher_merge` — merge stays each PRD's person choice.
-    watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=false(), nullable=False
-    )
+    # PRDs approved from now on start opted in to the standing watcher (GRPH-2406, GRPH-2726).
+    # NULL inherits the org default, which is on unless an org owner/admin turns it off; a
+    # project with no org inherits that same on. True is this project's explicit on, false its
+    # explicit off. It acts only when a PRD reaches `approved`, so changing it touches no PRD
+    # that already exists, and it never grants `watcher_merge`.
+    watcher_opt_in_on_approval: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Spec sync protocol 2 (GRPH-2532): a digest of the last held-versions report the console
     # acknowledged for this project (`POST /api/sync/specs/held`). The box reports again when
     # what it holds hashes differently. Empty = never reported, which the console reads as
@@ -225,6 +224,27 @@ class Project(Base):
     @property
     def publish_to_org(self) -> dict:
         return {"specs": bool(self.publish_specs), "item_digests": bool(self.publish_item_digests)}
+
+    def watcher_opt_in_view(self) -> tuple[bool, str]:
+        """`(resolved, source)` for the standing-watcher opt-in at approval (GRPH-2726).
+
+        `source` is `project` when this row sets an override, otherwise `org` — including a
+        project with no org, which inherits the same default a new org has (on)."""
+        if self.watcher_opt_in_on_approval is not None:
+            return bool(self.watcher_opt_in_on_approval), "project"
+        session = object_session(self)
+        org = session.get(Organization, self.org_id) if session is not None and self.org_id else None
+        if org is None:
+            return True, "org"
+        return bool(org.watcher_opt_in_on_approval), "org"
+
+    @property
+    def watcher_opt_in_resolved(self) -> bool:
+        return self.watcher_opt_in_view()[0]
+
+    @property
+    def watcher_opt_in_on_approval_source(self) -> str:
+        return self.watcher_opt_in_view()[1]
 
     # The credential this project uses for chat, overriding the deployment default (PRD-25).
     # S1 creates the column and never writes it: the resolver honours it so the ordering is
@@ -423,6 +443,11 @@ class Organization(Base):
     # suggested_item may sit before the oversight view flags it and the alert path raises it.
     prd_link_stale_hours: Mapped[int] = mapped_column(
         Integer, default=72, server_default="72", nullable=False
+    )
+    # GRPH-2726: approved PRDs start opted in to the standing watcher unless an org
+    # owner/admin turns this off. A project inherits it until it sets its own override.
+    watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False
     )
 
 
@@ -1762,10 +1787,11 @@ class Prd(Base):
     watcher_merge: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
-    # Who set `watcher_opt_in` last (GRPH-2406): NULL never set, `person` switched on the PRD's
-    # page, `project_setting` turned on at approval by the project's
-    # `watcher_opt_in_on_approval`. A person's choice is never overridden by the setting, so
-    # an explicit opt-out survives a rebaseline's re-approval.
+    # Who set `watcher_opt_in` last (GRPH-2406, GRPH-2726): NULL never set, `person` switched
+    # on the PRD's page, `project_setting` turned on at approval by the project's own override,
+    # `org_setting` turned on at approval because the project inherits the org default. A
+    # person's choice is never overridden, so an explicit opt-out survives a rebaseline's
+    # re-approval.
     watcher_opt_in_source: Mapped[str | None] = mapped_column(String, nullable=True)
     # Where the CURRENT interrogation starts in the transcript (GRPH-322). A rebaseline is
     # a new statement of intent and has to earn approval on its own answers; without this
@@ -2661,10 +2687,11 @@ class ApiKey(Base):
     # Set when `revoked_act` is `person`: who pressed Revoke. NULL otherwise.
     revoked_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     # The key that replaced this one (setup replace, adoption, renewal). History: stays
-    # set even after the successor is itself revoked.
+    # set even after the successor is itself revoked. On a LIVE unowned key: adopted, and
+    # kept valid until it goes unused for the idle window (GRPH-2812).
     successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
     # Adoption (GRPH-2722, migration 0301). On a NEW key: the unowned key it replaces; the
-    # new key's first successful call revokes that one. NULL = not an adoption successor.
+    # new key's first successful call supersedes that one. NULL = not an adoption successor.
     adopts_key_id: Mapped[str | None] = mapped_column(
         ForeignKey("api_keys.id"), nullable=True, index=True)
     # On an OLD (unowned) key: why the last adoption of it failed, and when. NULL = no
@@ -2673,8 +2700,8 @@ class ApiKey(Base):
     adoption_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # When this unowned key's 30-day idle window started (GRPH-2722). Migration 0301
     # stamps it to the moment owners shipped, so a key last used before that still
-    # authenticates on ship day. NULL = the window has not started; `idle_lapse` does
-    # not revoke. Owned keys leave this NULL.
+    # authenticates on ship day; adoption restarts it. NULL = the window has not started;
+    # `lapse_act` does not revoke. Owned keys leave this NULL.
     unowned_idle_from: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
 
@@ -2919,6 +2946,13 @@ class SyncProject(Base):
     last_push_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_push_result: Mapped[str | None] = mapped_column(String, nullable=True)
     last_push_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: ``429`` answers to entity pushes in a row, and the last ``Retry-After`` (GRPH-2803).
+    rate_limit_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False)
+    rate_limit_retry_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: When the wait after an unanswered push ends. Stored so any worker can report it.
+    push_held_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
     #: The console's choice for this project (GRPH-1978, GBC-P23): ``full``, ``summaries``,
     #: or null — not read yet, or the console sent null. Both null and ``summaries`` count as
     #: ``summaries``. The console narrows the box's ``sync_level``; it never widens it.
@@ -3571,6 +3605,15 @@ class Delegation(Base):
     # `stale_base` is a drain that handed the child a base from before a dependency
     # merged (GRPH-2778). It is not a failed attempt and does not escalate.
     outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: GRPH-2786. `work` (a reviewer's bounce or a block on the work) or `delivery`
+    #: (gbfleet CI red, conflict with the base, no PR / no commits). NULL on a bounce
+    #: is unread as delivery: `tier_for` escalates it, the same as a work bounce.
+    #: Released and stale-base rows leave this NULL; those outcomes already keep the tier.
+    failure_class: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The bounce reason copied at the outcome, so a later bounce cannot rewrite this
+    #: attempt's listing (the S-attempt cap names each attempt's reason). Empty when
+    #: the attempt did not bounce.
+    bounce_reason: Mapped[str] = mapped_column(String, default="")
     # withdrawn (the owner re-delegated) | superseded (someone else claimed the item).
     closed_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
     closed_by: Mapped[str | None] = mapped_column(String, nullable=True)

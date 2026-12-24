@@ -1285,7 +1285,9 @@ ADOPTION_RETRY_S = 3600
 def _other_copies(project: str, key: str) -> list[str]:
     """Where else on this machine `key` is written: harness configs in the repositories setup
     recorded for `project`, and installed drains' env files. Swapping only `supervisor.json`
-    would revoke the key those still hold, so adoption leaves such a key to `gban setup`."""
+    would leave those on a superseded key that lapses once unused, so adoption leaves such a
+    key to `gban setup`. Copies on OTHER machines are not visible from here: the box covers
+    those by keeping the old key valid while anything still calls with it (GRPH-2812)."""
     found: list[str] = []
     row = config.supervisor_projects().get(project) or {}
     for repo in row.get("repos") or []:
@@ -1308,8 +1310,8 @@ def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
     this machine's session (GRPH-2722 owner decision 2026-12-21). Returns lines to print.
 
     Order: refuse a key that is also written elsewhere (before any mint), mint the
-    successor, make its first call (which revokes the old key on the box), and only then
-    write it into `supervisor.json`. A failure keeps the old key, is recorded on the box
+    successor, make its first call (after which the box revokes the old key once nothing has
+    used it for the idle window, GRPH-2812), and only then write it into `supervisor.json`. A failure keeps the old key, is recorded on the box
     ("adoption failing" on the keys page), and is tried again on a later run — never a
     retry loop, never a refusal of the command the person typed. No session here means
     nothing is tried: the next run after `gban login` does it."""
@@ -1350,6 +1352,9 @@ def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
                 pass  # the command carries on regardless; a later run tries again
             out.append(f"key adoption failed for {project}: {error}")
             continue
+        # Before the mint: the old key outlives the swap (GRPH-2812), so a machine that cannot
+        # write this file would otherwise mint another successor on every command.
+        config.note_adoption_tried(key, now)
         try:
             reply = session.call("POST", "/api/api-keys/adopt", {"key": key}, timeout=15)
         except Unreachable:
@@ -1358,7 +1363,6 @@ def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
             if exc.status in (404, 410):
                 config.settle_key(key)  # dead on the box: nothing to adopt
             else:
-                config.note_adoption_tried(key, now)
                 out.append(f"key adoption failed for {project}: {exc.detail}")
             continue
         if reply.get("state") != "minted" or not reply.get("plaintext"):
@@ -1371,7 +1375,6 @@ def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
         except (Refused, Unreachable) as exc:
             error = f"the new key's first call failed: {exc}"
         if error:
-            config.note_adoption_tried(key, now)
             try:
                 session.call("POST", "/api/api-keys/adopt/failed",
                              {"key": key, "error": error}, timeout=15)
@@ -1382,9 +1385,8 @@ def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
         try:
             swapped = config.replace_supervisor_key(project, key, new)
         except OSError as exc:
-            swapped = False
-            out.append(f"key adoption for {project}: the old key is revoked but the new one "
-                       f"could not be written ({exc}); run `gban setup`")
+            out.append(f"key adoption for {project}: the new key could not be written ({exc}); "
+                       "the old key stays in use, and a later run tries again")
             continue
         if swapped:
             out.append(f"adopted the {project} key (minted before owners) for this machine's "

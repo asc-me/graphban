@@ -14,11 +14,13 @@ export interface TriageAction {
   option?: boolean;
   /** Answers a decision wait (an option or own words): the row comes back as its answered receipt, so it stays selected. */
   answers?: boolean;
-  /** Override and Merge only: the actions Undo does not reverse cleanly ask first. */
+  /** Override, Merge and a PRD-link decision: the actions Undo does not reverse cleanly ask first. */
   confirm?: string;
+  /** The confirm dialog also asks for a reason, required, and passes it to `run`. */
+  asksReason?: boolean;
   /** Create-the-line: the request stays `new`, so the row is not processed and not hidden. */
   stays?: boolean;
-  run: () => Promise<{ result: string; undo: Undo; command?: string; drain?: DrainNoteData; itemId?: string }>;
+  run: (reason?: string) => Promise<{ result: string; undo: Undo; command?: string; drain?: DrainNoteData; itemId?: string }>;
 }
 
 /** After a bug is accepted onto the line (GRPH-1700): it is a fix with no clause or touchpoint yet. */
@@ -111,9 +113,31 @@ export function actionsFor(
 ): TriageAction[] {
   // Already answered: nothing to act on, the row only says who answered and what happens next.
   if (row.kind === "answered") return [];
-  // A PRD-link request is decided in Link oversight (accept/decline live there, GRPH-2668);
-  // the Triage row is the inbox notice and links to that decision surface, so no inline action.
-  if (row.kind === "prd_link") return [];
+  // A PRD-link request is decided here by a person with write access to this project
+  // (GRPH-2810); the server says who that is. The first decision is final, so there is no undo.
+  if (row.kind === "prd_link") {
+    if (!row.can_decide) return [];
+    const pair = `${row.from.id} → ${row.to.id}`;
+    const noUndo: Undo = () => Promise.reject(new Error("a decision on a PRD link request is final"));
+    return [
+      {
+        key: "a", label: "Accept", primary: true,
+        confirm: `Link ${pair}? Each side then sees the other PRD's title and status, and the two share a thread. This can't be undone from Triage.`,
+        run: async () => {
+          await api.acceptPrdLink(row.id);
+          return { result: `Accepted — ${pair} linked`, undo: noUndo };
+        },
+      },
+      {
+        key: "d", label: "Decline", asksReason: true,
+        confirm: `Say why ${pair} should not be linked. This can't be undone from Triage.`,
+        run: async (reason = "") => {
+          await api.declinePrdLink(row.id, reason);
+          return { result: `Declined the link ${pair}`, undo: noUndo };
+        },
+      },
+    ];
+  }
   if (row.kind === "blocker") {
     const owner = row.owner ?? "the agent";
     const escalate: TriageAction = {

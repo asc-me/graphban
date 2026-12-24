@@ -210,8 +210,8 @@ class GitHubSource:
         ci, head, _ = propose.ci_rollup(self.repo, branch)
         pr = ""
         try:
-            done = propose._gh(self.repo, "pr", "view", branch, "--json", "state,headRefOid",
-                               timeout=30.0)
+            # GRPH-2828: REST, and the same cycle's reads as `ci_rollup` just made.
+            done = propose._pr_view(self.repo, branch, "state,headRefOid", timeout=30.0)
         except OSError as exc:
             raise SourceUnreachable(f"gh: {exc}") from exc
         except Exception:  # subprocess timeout and friends: this branch, this read

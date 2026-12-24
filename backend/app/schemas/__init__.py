@@ -316,6 +316,8 @@ class OrgOut(BaseModel):
     plan: str
     role: str  # the requesting user's role in this org
     handle: str | None = None  # the caller's org-only handle, only where it differs from the account handle
+    # GRPH-2726: the org default for opting approved PRDs in to the standing watcher.
+    watcher_opt_in_on_approval: bool = True
 
 
 class OrgProjectAccessOut(BaseModel):
@@ -637,8 +639,14 @@ class ProjectOut(ORMModel):
     # GRPH-2689: every repository the project owns, `repo_url` first. [] = never set.
     repos: list[str] = []
     publish_to_org: dict = {"specs": True, "item_digests": True}
-    # GRPH-2406: PRDs approved from now on start opted in to the standing watcher.
-    watcher_opt_in_on_approval: bool = False
+    # GRPH-2406, GRPH-2726: PRDs approved from now on start opted in to the standing watcher.
+    # `watcher_opt_in_on_approval` is this project's own override: null inherits the org
+    # default (on unless the org turned it off; a project with no org inherits on).
+    # `watcher_opt_in_resolved` is what applies and `watcher_opt_in_on_approval_source` where
+    # it comes from: `project` (the override) or `org`.
+    watcher_opt_in_on_approval: bool | None = None
+    watcher_opt_in_resolved: bool = True
+    watcher_opt_in_on_approval_source: str = "org"
     # GRPH-1955: null is live. Set, the project is archived and refuses work writes.
     archived_at: datetime | None = None
     archived_reason: str = ""
@@ -1302,7 +1310,7 @@ class ApiKeyAdoptFailedIn(BaseModel):
 
 
 class ApiKeyAdoptConfirmOut(BaseModel):
-    #: The successor (the caller's key) and the key it adopted, now revoked. `adopted` is
+    #: The successor (the caller's key) and the key it adopted, now superseded. `adopted` is
     #: null when the caller's key adopts nothing.
     id: str
     adopted: str | None = None
@@ -1404,6 +1412,9 @@ class SyncProjectState(BaseModel):
     last_push_at: datetime | None = None
     last_push_result: str | None = None  # ok | refused | unknown; None = never pushed
     last_push_reason: str | None = None
+    # GRPH-2803: set when the console's rate limit has refused pushes 5 times in a row.
+    held_by: str | None = None  # rate_limit
+    rate_limit: dict | None = None  # {count, retry_after}
 
 
 class ProjectSyncIn(BaseModel):
@@ -1716,7 +1727,8 @@ class PrdOut(ORMModel):
     closed_at: datetime | None = None
     watcher_opt_in: bool = False
     watcher_merge: bool = False
-    # GRPH-2406: who set the opt-in last — null, `person`, or `project_setting`.
+    # GRPH-2406, GRPH-2726: who set the opt-in last — null, `person`, `project_setting` or
+    # `org_setting`.
     watcher_opt_in_source: str | None = None
 
 
@@ -2341,7 +2353,15 @@ class CustomRuleOut(BaseModel):
 
 
 class WatcherOptInOnApprovalWrite(BaseModel):
-    """GRPH-2406: the project setting that opts PRDs in to the standing watcher at approval."""
+    """GRPH-2406, GRPH-2726: the project override that opts PRDs in to the standing watcher at
+    approval. True on, false off, null back to inheriting the org default. Required, so an
+    empty body is refused rather than read as "inherit"."""
+    model_config = {"extra": "forbid"}
+    on: bool | None
+
+
+class OrgWatcherOptInWrite(BaseModel):
+    """GRPH-2726: the org default every inheriting project resolves to."""
     model_config = {"extra": "forbid"}
     on: bool
 
