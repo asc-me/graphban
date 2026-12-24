@@ -220,6 +220,19 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # GRPH-2956: every self-hosted runner on a host runs as one user, and pytest puts its
+      # basetemp under the temp directory. On 2026-12-24 that was one RAM-backed /tmp for up
+      # to 19 busy runners: parallel jobs filled it (ENOSPC, runs 51646584578, 51646615870)
+      # and collided on /tmp/pytest-of-alex/pytest-N (runs 51633753188, 51635571681).
+      # RUNNER_TEMP belongs to one runner, is on disk, and is emptied for every job. The
+      # directory is made here because Python's tempfile falls back to /tmp, saying nothing,
+      # when TMPDIR names one that does not exist. Every job that runs pytest has this step;
+      # backend/tests/test_ci_shape.py holds it.
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       # GRPH-2823: the Actions cache is for GitHub-hosted runners only. Measured 2026-12-24
       # on the ms-s1-ubt self-hosted runners: this action's post step spent 459-587s
       # uploading the uv cache to the Actions cache in each successful backend job (runs
@@ -366,6 +379,12 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
           # Actions cache on GitHub-hosted runners only; uv's own directory on the
@@ -618,6 +637,12 @@ jobs:
         working-directory: fleet
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
           # Actions cache on GitHub-hosted runners only; uv's own directory on the
@@ -649,6 +674,12 @@ jobs:
         working-directory: cli
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
           # Actions cache on GitHub-hosted runners only; uv's own directory on the
@@ -702,6 +733,12 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       # Fleet is a separate distribution (PRD-22 D-e) with its own pyproject and venv —
       # same rules as the Ubuntu job: pytest is not on the host PATH, use the venv.
@@ -804,6 +841,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       # CLI is a separate distribution (PRD-40 D2) with its own pyproject and venv.
       # bash and stdin from /dev/null for the reasons on `windows-fleet` (PR #759, GRPH-855).
@@ -825,6 +868,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       - uses: actions/download-artifact@v4
         with:
