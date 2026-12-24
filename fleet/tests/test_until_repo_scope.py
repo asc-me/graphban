@@ -369,3 +369,96 @@ def test_the_dry_run_lists_the_same_skip(tmp_path, events):
     got = plan(planner, None, 4, repo=repo, base="main")
     assert got["outside_repo"] == [{"item": "GBC-402", "missing": GBC_402}]
     assert planner.delegated == [] and planner.writes == []
+
+
+# GRPH-2912. An item that only creates files under a new directory: `web/` exists, the
+# package directory under it does not.
+_NEW_MODULE = "web/src/features/ledger/LedgerView.tsx"
+_NEW_TEST = "web/src/features/ledger/LedgerView.test.tsx"
+
+
+def test_a_touchpoint_the_item_declares_it_creates_is_delegated(tmp_path, events):
+    """GRPH-2912. Every touchpoint is a new file under a new directory, and the item tags
+    each `creates:<path>`. The drain delegates it and says nothing about a missing file.
+
+    Sabotage: drop the `_created_paths` check in `_classify_touchpoints`. The item is
+    `no_file` again: not delegated, and `touchpoints_missing` names it.
+    """
+    repo = _with_web(_repo(tmp_path))
+    item = _item("GBC-633", [_NEW_MODULE, _NEW_TEST])
+    item["tags"] = [f"creates:{_NEW_MODULE}", f"creates:./{_NEW_TEST}"]
+    planner = _Planner([{"items": ["GBC-633"]}], {"GBC-633": item})
+    flags: dict = {}
+    seed, code, _ = _delegate_next(
+        planner, "GRPH-A1", "w", set(), None, repo=repo, base="main", bound_out=flags)
+    assert seed == "GBC-633" and code == "WORKER-X"
+    assert planner.delegated == ["GBC-633"]
+    assert [ev for ev, _ in events if ev in ("touchpoints_missing", "outside_repo")] == []
+    assert flags.get("touchpoints_missing", []) == []
+    assert plan(planner, None, 4, repo=repo, base="main")["touchpoints_missing"] == []
+
+
+def test_a_mistyped_path_is_still_caught_beside_a_created_tag_for_another(tmp_path, events):
+    """GRPH-2912. The tag excuses only the path it names. A touchpoint that should name an
+    existing file and does not is still `touchpoints_missing`, and so is a created path
+    whose top-level directory is not in this repo (that is another repo's item)."""
+    repo = _with_web(_repo(tmp_path))
+    item = _item("GRPH-2692", [_MISSING])
+    item["tags"] = [f"creates:{_NEW_MODULE}", "creates:"]
+    planner = _Planner([{"items": ["GRPH-2692"]}], {"GRPH-2692": item})
+    seed, _, _ = _next(planner, repo)
+    assert seed is None and planner.delegated == []
+    said = [kw for ev, kw in events if ev == "touchpoints_missing"]
+    assert len(said) == 1 and _MISSING in said[0]["detail"]
+    assert "creates:<path>" in said[0]["detail"]
+
+    foreign = _item("GBC-402", ["src/pages/new.astro"])
+    foreign["tags"] = ["creates:src/pages/new.astro"]
+    planner = _Planner([{"items": ["GBC-402"]}], {"GBC-402": foreign})
+    seed, _, _ = _next(planner, repo)
+    assert seed is None and planner.delegated == []
+    assert [kw["item"] for kw in _outside_events(events)] == ["GBC-402"]
+
+
+def test_a_whole_board_drain_that_skipped_a_missing_path_is_not_a_healthy_idle(
+    tmp_path, scripts, state, monkeypatch,
+):
+    """GRPH-2912. No `--prd`: nothing reads the PRD's items at the exit, so the pass that
+    skipped GRPH-2692 for `touchpoints_missing` ended `idle`, exit 0, and the item sat
+    `next` forever. It exits `stuck`, naming the item and the reason.
+
+    Sabotage: drop the `wave.touchpoints_missing` branch in `_finish`. The pass exits
+    `idle` with exit 0 and `stuck` is null.
+    """
+    repo = _with_web(_repo_with_remote(tmp_path))
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=repo, check=True)
+    workspace = tmp_path / "ws"
+    monkeypatch.setattr(until_delegate, "_outside", {})
+    monkeypatch.setattr(until_delegate, "_no_file", {})
+    _capture_emit(monkeypatch)
+    row = {"id": "GRPH-2692", "status": "next", "blocker": "", "tags": [],
+           "touchpoints": [_MISSING],
+           "description": "The project view.\n\n## Acceptance\n- it renders\n"}
+    details = {**row, "brief": {"lane": {"value": "frontend"}, "tier": {"value": "cheap"},
+                                "blocked_by": [], "text": "project view"}}
+    delegations: list[dict] = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-2692"]], sticky_clusters=True,
+        item_details={"GRPH-2692": details}, item_rows=[dict(row)],
+        delegations=delegations,
+    )
+    result = until.run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=Limits(max_workers=1, max_children=1), base_branch="main",
+    )
+    assert delegations == [] and result.spawned == 0
+    body = result.as_json()
+    assert body["reason"] == "stuck", body
+    assert body["exit"] == 1 and body["ok"] is False
+    by_item = {r["item"]: r["reason"] for r in body["stuck"]}
+    assert by_item["GRPH-2692"].startswith("touchpoints name no file in this repo")
+    assert _MISSING in by_item["GRPH-2692"]
+    phrase = _stall_phrase(body["stuck"])
+    assert "GRPH-2692" in phrase and _MISSING in phrase

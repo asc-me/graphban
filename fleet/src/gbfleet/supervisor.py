@@ -555,6 +555,10 @@ class Wave:
     #: Branches whose last `undeclared_held` post the server refused (an older server does not
     #: know the kind). The item stayed in review, so without this every tick would repost it.
     undeclared_hold_refused: set[str] = field(default_factory=set)
+    #: item -> the head its unfinished block was last held at, and the head its pieces'
+    #: commits were last noted at (GRPH-2839). One post per head, not one per tick.
+    block_held: dict[str, str] = field(default_factory=dict)
+    block_noted: dict[str, str] = field(default_factory=dict)
     #: Set when this wave could not read an item's evidence, so it could not tell whether a
     #: commit of that item is already in the trunk (GRPH-1053). Empty means the check ran,
     #: or no push needed it. A push that went ahead anyway is not "nothing had landed".
@@ -1392,8 +1396,18 @@ def start_one(
     prepare(tree.path)
     if seat.block is not None and seat.item:
         # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
-        # one is told which pieces that one finished.
+        # one is told which pieces that one finished. GRPH-2839: what the last bounce sent
+        # back is reopened on the branch first.
+        unwritten = block_mod.reopen(tree.path, seat.item, seat.block)
+        if unwritten:
+            observe.emit("block_reopen_failed", item=seat.item, branch=tree.branch,
+                         detail=f"{seat.item}: the bounce sent back "
+                                f"{', '.join(seat.block.bounced)}, and that could not be "
+                                f"recorded on {tree.branch}: {unwritten}")
         seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
+        if unwritten and seat.block_done:
+            seat = replace(seat, block_done=tuple(
+                p for p in seat.block_done if p not in seat.block.bounced))
         seat = _hand_block_to(tree, seat, limits.subagents)
     else:
         _take_block_from(tree, seat)
@@ -3219,6 +3233,13 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
     for item_id in child.held_items:
         if _lease_holder(client, item_id) != child.agent_id:
             continue
+        unfinished = block_unfinished(client, repo, child.branch, item_id)
+        if unfinished:
+            # GRPH-2839. Green CI on a half-reworked block is not a finished block: released,
+            # so the next parent carries on with the pieces that are left.
+            observe.emit("block_unfinished", item=item_id, branch=child.branch,
+                         detail=unfinished)
+            continue
         try:
             client.call("update_item", id=item_id, status="review", agent_id=child.agent_id,
                         evidence=[{"kind": "note", "detail":
@@ -3375,6 +3396,12 @@ def _note_staleness(wave: Wave, tree: Worktree, client: Graphban | None = None) 
     if not wave.stale and not wt_mod.refresh_ref(tree.repo, remote, ref):
         wave.stale_unmeasured = f"could not fetch {ref}"
         return
+    # The branch's earlier finding is dropped first, and only here, where a new measurement
+    # replaces it (GRPH-2839). One drain holds one wave across every attempt at an item, so a
+    # conflict the next attempt had merged away still refused the PR and sent the item back.
+    for found in (wave.stale, wave.behind_clean, wave.behind_block, wave.behind_merge,
+                  wave.behind_conflict):
+        found.pop(tree.branch, None)
     behind = wt_mod.behind_ref(tree.repo, tree.base, ref)
     if behind:
         wave.stale[tree.branch] = (behind, ref)
@@ -4315,6 +4342,8 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             # Not marked tried: the builder fixes the branch (or only its declaration, which
             # moves no head) and moves the item to review again, and that is re-judged here.
             continue
+        if any([_held_for_block(wave, client, repo, child.branch, i) for i in items]):
+            continue  # GRPH-2839. Not marked tried, for the same reason.
         wave.review_publish_tried[child.branch] = head
         origin = _salvage_items(child)
         item = next((i for i in origin if i in items), items[0])
@@ -4371,6 +4400,8 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
         if pushed.ok:
             wave.published_in_review[child.branch] = head
             wave.review_unreadable.pop(child.branch, None)
+            for i in items:
+                _note_block_pieces(wave, client, repo, child.branch, i)
             # The release, and only on a real push: `publish_pending` withholds the item from
             # `claim_review` until this lands, so posting it for a branch that did not reach
             # the remote would hand a reviewer exactly the 404 it exists to prevent.
@@ -4470,6 +4501,15 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             # The child is still building and may still declare. Opening the draft now
             # would hand CI a branch the reap gate would have withheld (GRPH-949).
             continue
+        if any(block_unfinished(client, repo, child.branch, i) for i in items):
+            # GRPH-2839. A block gets its PR when every piece is done, not at its first push.
+            # Asked again after the recheck interval; the reap says it out loud.
+            continue
+        if _behind_before_push_propose(wave, child, repo, client):
+            # An earlier attempt was refused for being behind, and this head is not clear of
+            # it yet. Its child holds the claim and is resolving it: a send-back now would
+            # take that claim away. The reap classifies the branch again and says so.
+            continue
         base = proposal_base(child.branch, base_branch)
         propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
         got = wave.proposed.get(child.branch)
@@ -4478,6 +4518,25 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             wave.proposed_on_push[child.branch] = head
             if first:
                 _note_push_ci_wait(wave, client, items, child.branch, head)
+
+
+def _behind_before_push_propose(wave: Wave, child: Child, repo: Path,
+                                client: Graphban | None) -> bool:
+    """Whether an earlier attempt's behind finding still holds a running child's push (GRPH-2839).
+
+    A resumed branch is on the remote the moment its child starts, so the push-propose runs
+    before the child has done anything, with whatever the last attempt's reap recorded. Only
+    a branch with such a finding is measured again; a first push stays classified at reap.
+    Counted from the trunk commit the branch holds now (`own_base`), so a merge the child
+    made itself clears it. A branch that needs the trunk merged in waits for the reap, since
+    the child is still writing this tree.
+    """
+    branch = child.branch
+    if branch not in wave.stale:
+        return False
+    tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
+    _note_staleness(wave, replace(tree, base=tp_mod.own_base(tree)), client)
+    return branch in wave.stale and branch not in wave.behind_clean
 
 
 def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
@@ -5146,6 +5205,19 @@ def propose_branch(wave: Wave, repo: Path, branch: str, items: list[str], *,
             _hold_undeclared(wave, client, items, branch, missing)
         _send_back_conflicted(wave, client, items, branch)
         return
+    unfinished = "; ".join(filter(None, (
+        block_unfinished(client, repo, branch, i) for i in items)))
+    if unfinished:
+        wave.proposed[branch] = propose_mod.Proposed(
+            branch=branch, skipped=True, reason=unfinished)
+        wave.unproposed[branch] = unfinished
+        wave.failures.append(f"{branch}: not proposed — {unfinished}")
+        _record_withheld(wave, client, items, branch, unfinished)
+        in_review = _ids_in_review(client) or set()
+        for i in items:
+            if i in in_review:
+                _held_for_block(wave, client, repo, branch, i)
+        return
     if len(items) > 1:
         _propose_per_item(wave, repo, branch, items, base, client=client)
         return
@@ -5159,6 +5231,81 @@ def propose_branch(wave: Wave, repo: Path, branch: str, items: list[str], *,
         _record_withheld(wave, client, items, branch, mixed)
         return
     _open_pr(wave, repo, branch, items, base, subj, client=client)
+
+
+def _read_block(client: Graphban | None, item: str) -> "block_mod.Block | None":
+    """The block `item` is, read from the ledger now, or None for a plain item (GRPH-2839).
+
+    Raises `BlockUnreadable` when the record cannot be read. An item nobody can read answers
+    None, as `_recorded_merge` does: most items are plain, and a ledger that did not answer
+    must not withhold every PR. The drain asks again before it staffs a reviewer.
+    """
+    if client is None or not item or "get_item_details" not in (
+            getattr(client, "allowed", frozenset()) or frozenset()):
+        return None
+    try:
+        details = client.call("get_item_details", id=item)
+    except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+        observe.emit("block_unread", item=item,
+                     detail=f"{item}: not read, so whether it is an unfinished block is not "
+                            f"known: {exc}")
+        return None
+    return block_mod.block_of(details if isinstance(details, dict) else None)
+
+
+def block_unfinished(client: Graphban | None, repo: Path, branch: str, item: str) -> str:
+    """Why `item` is a block that may not have its PR yet, or "" (GRPH-2839)."""
+    try:
+        block = _read_block(client, item)
+    except block_mod.BlockUnreadable as exc:
+        return f"{item}'s block record cannot be read ({exc})"
+    if block is None:
+        return ""
+    return block_mod.unfinished_reason(repo, item, block, branch)
+
+
+def _held_for_block(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                    item: str) -> bool:
+    """Whether an item in `review` is an unfinished block, which is sent back (GRPH-2839).
+
+    The server returns it to `in_progress` for its parent, with the unfinished pieces named.
+    """
+    why = block_unfinished(client, repo, branch, item)
+    if not why:
+        wave.block_held.pop(item, None)
+        return False
+    head = _branch_head(repo, branch) or ""
+    if wave.block_held.get(item) != head:
+        wave.block_held[item] = head
+        observe.emit("wait", item=item, branch=branch, kind="block_held", detail=why)
+        _observe(wave, client, item, "block hold not recorded",
+                 kind="block_held", branch=branch, reason=why)
+    return True
+
+
+def _note_block_pieces(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                       item: str) -> str:
+    """Say on the item which commits delivered each piece of its block (GRPH-2839).
+
+    Returns that line, or "" for a plain item. The reviewer reads the block piece by piece
+    from it. Posted once per head.
+    """
+    try:
+        block = _read_block(client, item)
+    except block_mod.BlockUnreadable:
+        return ""
+    if block is None:
+        return ""
+    commits = block_mod.piece_commits(repo, item, block, branch)
+    if commits is None:
+        return ""
+    line = block_mod.pieces_line(block, commits)
+    head = _branch_head(repo, branch) or ""
+    if wave.block_noted.get(item) != head:
+        wave.block_noted[item] = head
+        _observe(wave, client, item, "block pieces not recorded",
+                 kind="block_pieces", branch=branch, reason=line)
+    return line
 
 
 def _carries_another_item(repo: Path, branch: str, base: str, items: list[str]) -> str:
@@ -5323,6 +5470,10 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         # PR, not the supervisor's stdout, so a clean-but-behind branch that says so
         # only in the log is a branch whose staleness the reviewer never sees.
         body = body.rstrip() + "\n\n" + note + "\n"
+    for item_id in items:
+        pieces = _note_block_pieces(wave, client, repo, branch, item_id)
+        if pieces:
+            body = body.rstrip() + f"\n\nBlock pieces and their commits: {pieces}\n"
     got = propose_mod.propose(repo, branch, base, title=title, body=body,
                               head=_branch_head(repo, branch) or "", items=items)
     wave.proposed[branch] = got

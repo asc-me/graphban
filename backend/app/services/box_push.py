@@ -17,6 +17,10 @@ destination it served, whether publishing is on, the last commit, the last resul
 sent only when the console advertises `box_push_publication`. It never carries the
 credential path or the credential bytes. An older console gets the push without it.
 
+GRPH-2910: once a receipt has listed `rule_level`, each rule that is on also carries `level`
+(`observe` | `enforce`). `state` alone reads `on` for both. A rule with no level (off,
+unmeasured) omits the field; it is never null.
+
 GRPH-P121: the weekly work summary (`push_work_summary`) rides the same sync, right after
 the box push, and only once that push's receipt lists `work_summary`. See its docstring.
 """
@@ -41,6 +45,7 @@ from app.services import rule_measure
 from app.services import rule_pack
 from app.services import rule_proposals
 from app.services import rule_toggles
+from app.services import rules as rules_svc
 
 logger = logging.getLogger("graphban.box_push")
 
@@ -76,6 +81,9 @@ _work_summary_seen = False
 #: additive: a console that lists it gets the summary whether or not it lists `work_summary`.
 WORK_SUMMARY_V2_CAPABILITY = "work_summary_v2"
 _work_summary_v2_seen = False
+#: GBC-652 (GRPH-2910): the receipt capability that lets a pushed rule carry `level`.
+RULE_LEVEL_CAPABILITY = "rule_level"
+_rule_level_seen = False
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -98,7 +106,8 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
-    global _work_summary_seen, _work_summary_v2_seen
+    global _work_summary_seen, _work_summary_v2_seen, _rule_level_seen
+    _rule_level_seen = False
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
@@ -208,7 +217,7 @@ def _profile_state(db: Session, project_id: str, rule_id: str) -> str | None:
     return state if state in _STATES else None
 
 
-def _rule(db: Session, project_id: str, rule_id: str) -> dict:
+def _rule(db: Session, project_id: str, rule_id: str, level: str | None = None) -> dict:
     rule = rule_toggles.LIBRARY[rule_id]
     resolved = rule_toggles.resolve(db, rule_id, project_id)
     on = bool(resolved["on"]["value"])
@@ -218,7 +227,7 @@ def _rule(db: Session, project_id: str, rule_id: str) -> dict:
     after = (summary.get("escape_rate") or {}).get("after") or {}
     observations = db.scalar(select(func.count(Observation.id)).where(
         Observation.project_id == project_id, Observation.rule_id == rule_id)) or 0
-    return {
+    out = {
         "rule_id": rule_id,
         "state": _state(on, rule.enforcement),
         "profile_state": _profile_state(db, project_id, rule_id),
@@ -227,6 +236,9 @@ def _rule(db: Session, project_id: str, rule_id: str) -> dict:
         "observations": int(observations),
         "effect": _effect(after),
     }
+    if level is not None:
+        out["level"] = level
+    return out
 
 
 def _advertises(data: object, feature: str) -> bool:
@@ -316,7 +328,8 @@ def _publishing(project: Project) -> dict:
 
 
 def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool = False,
-                   with_publication: bool = False) -> dict | None:
+                   with_publication: bool = False,
+                   with_rule_level: bool = False) -> dict | None:
     """The console's `box_push` record, or None when this box has no projects.
 
     A project name that is shared by two projects on the box is left out and
@@ -327,6 +340,9 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
 
     `with_publication` adds one deployment `publication` record (GRPH-2262). Only a console
     that advertised `box_push_publication` is sent it.
+
+    `with_rule_level` adds `level` to each rule that has one (GRPH-2910), as the gates apply
+    it now (`rules.levels_in_force`). Only a console whose receipt listed `rule_level`.
     """
     rows = list(db.scalars(select(Project).order_by(Project.name, Project.id)))
     seen: dict[str, str] = {}
@@ -348,9 +364,10 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
     projects = []
     by_id = {row.id: row for row in rows}
     for name, project_id in seen.items():
+        levels = rules_svc.levels_in_force(db, project_id) if with_rule_level else {}
         entry = {
             "project": name,
-            "rules": [_rule(db, project_id, rid) for rid in rule_ids],
+            "rules": [_rule(db, project_id, rid, levels.get(rid)) for rid in rule_ids],
         }
         if with_counts:
             entry["counts"] = project_counts(db, project_id)
@@ -393,6 +410,7 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
         with_counts=config is not None and _advertises(config, COUNTS_FEATURE),
         with_build=_box_build_seen,
         with_publication=config is not None and _advertises(config, PUBLICATION_FEATURE),
+        with_rule_level=_rule_level_seen,
     )
     if body is None:
         return {"pushed": False, "reason": "no projects"}
@@ -421,9 +439,10 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
 
 def _read_receipt(resp: object) -> None:
-    """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
-    `work_summary`."""
+    """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
+    `work_summary` and `rule_level`."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
+    global _rule_level_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -434,6 +453,7 @@ def _read_receipt(resp: object) -> None:
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
     _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
     _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
+    _rule_level_seen = listed and RULE_LEVEL_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:

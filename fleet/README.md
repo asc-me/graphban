@@ -299,6 +299,16 @@ The commit that finishes a piece ends with `Block-Piece: <item>/<piece>`. A pare
 stopped is salvaged like any child, and the next one resumes the branch and is told which pieces
 those lines mark done. A `block` section that cannot be read is refused, not built as a plain item.
 
+A block gets one PR and one review, when every piece is done. A push before that opens no draft.
+A block moved to review with a piece unfinished goes back to `in_progress` with the pieces named
+(`block_held`). When the PR opens, the item and the PR body name the commits behind each piece.
+
+A reviewer's bounce of a block names the pieces to rework on a line of its reason, such as
+`Pieces: P2, P4`; the server refuses one that names none. Before the next parent starts, the
+supervisor puts an empty commit on the branch with a `Block-Reopen: <item>/<piece>` line for each,
+so those pieces read `to do` again and every other piece stays done. A send-back that names no
+piece (red CI, a conflict with the trunk) reopens none.
+
 #### Subagents
 
 The parent hands pieces out from its worktree with `gbfleet piece run [PIECE ...]`; `gbfleet
