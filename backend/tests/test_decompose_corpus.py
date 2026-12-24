@@ -432,3 +432,76 @@ def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
     total = time.perf_counter() - started
     assert total <= BUDGET_S, _over_budget(total, slowest, seed_s)
     assert not failures, "\n".join(failures)
+
+
+# GRPH-2886. What four pieces of GRPH-P136 were filed with. Every one of these is in the
+# repo graph; the summaries are the words that brought in the files whose path says
+# nothing about a machine or a harness.
+_P136_NOISE = {
+    "backend/alembic/versions/0014_code_refs.py": "code refs; bridge table",
+    "backend/alembic/versions/0124_fleet_profile_mix.py": "profile mix per harness",
+    "backend/alembic/versions/0133_harness_surfaces.py": "",
+    "backend/alembic/versions/0136_tier_overrides.py": "tier overrides per harness",
+    "backend/alembic/versions/0191_machines.py": "",
+    "backend/alembic/versions/0243_machine_bridge_token.py": "",
+    "backend/alembic/versions/0245_bench_requests.py": "bench requests to a machine",
+    "backend/alembic/versions/0255_harness_model_inventory.py": "",
+    "backend/app/providers/local_harness.py": "",
+    "backend/app/routers/harness.py": "",
+    "backend/app/routers/machines.py": "",
+    "backend/app/services/code_graph.py": "code graph; bridge between areas",
+    "backend/app/services/fleet_profiles.py": "profiles per harness",
+    "backend/app/services/harness.py": "",
+    "backend/app/services/harness_models.py": "",
+    "backend/app/services/harness_rules.py": "",
+    "backend/app/services/harness_surface.py": "",
+    "backend/app/services/machines.py": "",
+}
+
+
+def test_p136_pieces_are_not_given_the_machine_and_harness_files(client, auth):
+    """"A user API key is refused at install" is not the machines API (GRPH-2886).
+
+    Origin places nothing as a section, so each of its pieces is blocked for having no
+    touchpoints. Every path any piece does carry says where it came from.
+
+    Sabotage: let ``_API_OR_BRIDGE`` match a bare "API" and take every file that says
+    machine, harness or bridge whatever the piece says. The files are back.
+    """
+    from app.db import SessionLocal
+    from app.models import CodeNode
+
+    _id, _version, body = read_corpus(CORPUS / "GRPH-P136.md")
+    prd = client.post("/api/prds", json={"title": "Marketplace", "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    db = SessionLocal()
+    try:
+        rows = db.query(CodeNode).filter(
+            CodeNode.project_id == prd["project_id"],
+            CodeNode.path.in_(list(_P136_NOISE))).all()
+        # A file that has moved would make the assertion below pass on nothing.
+        assert {r.path for r in rows} == set(_P136_NOISE)
+        for row in rows:
+            row.summary = _P136_NOISE[row.path]
+        db.commit()
+    finally:
+        db.close()
+    result = _dry_run(client, auth, prd["id"], "GRPH-P136",
+                      time.perf_counter() + BUDGET_S, ("", 0.0))
+    by = {p["section"]: p for p in result["proposals"]}
+    for section in ("Origin", "Linear on the record"):
+        subs = by[section]["sub_items"]
+        assert subs, f"{section} was not split, so no piece was checked"
+        for sub in subs:
+            files = {t.split("::", 1)[0] for t in sub["touchpoints"]}
+            assert not files & set(_P136_NOISE), (section, sub["heading"], sorted(files))
+    assert by["Origin"]["touchpoints"] == [], by["Origin"]["touchpoint_evidence"]
+    for sub in by["Origin"]["sub_items"]:
+        assert sub["touchpoints"] or "no touchpoints" in sub["blocker"], sub["heading"]
+    assert any("no touchpoints" in s["blocker"] for s in by["Origin"]["sub_items"])
+    for proposal in result["proposals"]:
+        for sub in proposal["sub_items"]:
+            assert [e["path"] for e in sub["touchpoint_evidence"]] == sub["touchpoints"], (
+                proposal["section"], sub["heading"])
+            assert all(e["evidence"].strip() for e in sub["touchpoint_evidence"])
