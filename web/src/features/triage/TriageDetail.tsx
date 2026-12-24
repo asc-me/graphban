@@ -401,6 +401,11 @@ function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
       </div>
       <p className="mt-2 text-body leading-relaxed text-fg-2">{row.reason}</p>
       <p className="mt-1 text-small text-muted">Asked by {row.by || "anonymous"}.</p>
+      {!row.can_decide && (
+        <p data-testid="link-cannot-decide" className="mt-2 text-small text-muted">
+          Only a person with write access to this project can accept or decline this request.
+        </p>
+      )}
       <Link
         to={oversightHref}
         className="mt-3 inline-block text-small text-accent underline-offset-2 hover:underline"

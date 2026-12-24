@@ -2,7 +2,9 @@
 
 One pass reads the contract once, then sends due rows (GRPH-1733 ``due``) built by the
 payload serializer (GRPH-1734) through the client (GRPH-1732). The body is gzipped by the
-client. This module counts those compressed bytes against the per-box budget.
+client. This module budgets and caps a batch by the UNCOMPRESSED JSON body, because that is
+what the console charges (GRPH-2803). A ``429`` halves the next batch; each accepted batch
+doubles it back.
 
 A pass works a batch at a time (GRPH-2797): at most ``BATCH_ENTITIES`` rows are read, their
 records are built in a fixed number of statements, and the transaction is committed before
@@ -16,21 +18,20 @@ before ``Retry-After`` or the jittered backoff, whichever is later.
 """
 from __future__ import annotations
 
-import gzip
-import json
 import logging
 import random
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import SyncManifest, SyncOutbox, SyncProject
 from app.services.project_sync_client import (
-    CONTRACT, DEFAULT_MAX_DELAY, RELEASE_BEFORE_REQUEST, get_contract, push_entities,
+    CONTRACT, DEFAULT_MAX_DELAY, RELEASE_BEFORE_REQUEST, encode_body, get_contract,
+    push_entities,
 )
 from app.services.project_sync_outbox import SYNC_LEVEL_SYNC, due, version_in_range
 from app.services.project_sync_payload import entities as payload_entities
@@ -44,6 +45,8 @@ BATCH_BYTES = 1024 * 1024
 _WINDOW = timedelta(seconds=60)
 _BACKSTOP = timedelta(hours=4)
 _BACKOFF_CAP = 15 * 60
+#: This many ``429``s in a row for one project, none accepted between, is shown as a hold.
+RATE_LIMIT_HELD = 5
 
 
 @dataclass
@@ -53,6 +56,8 @@ class FlushState:
     not_before: datetime | None = None
     failures: int = 0
     sent: list[tuple[datetime, int]] = field(default_factory=list)
+    #: Project id to the most entities its next batch may carry, set by a ``429``.
+    caps: dict[str, int] = field(default_factory=dict)
 
 
 _PROCESS = FlushState()
@@ -71,6 +76,7 @@ def reset_runtime() -> None:
     _PROCESS.not_before = None
     _PROCESS.failures = 0
     _PROCESS.sent.clear()
+    _PROCESS.caps.clear()
 
 
 def _aware(now: datetime) -> datetime:
@@ -146,17 +152,36 @@ def _requests_used(state: FlushState, now: datetime) -> int:
     return len(state.sent)
 
 
-def gzip_size(entities: list[dict]) -> int:
-    """Compressed size of the body ``push_entities`` will send.
+def body_size(entities: list[dict]) -> int:
+    """Bytes of the body ``push_entities`` sends, before gzip: the console's measure."""
+    return len(encode_body(entities))
 
-    The JSON matches the client's: sorted keys, no extra whitespace. The gzip header
-    is a fixed width, so the length does not depend on the clock.
+
+def rate_limit_hold(mapping: SyncProject | None) -> dict | None:
+    """``{count, retry_after}`` when the console has refused this project's pushes as rate
+    limited ``RATE_LIMIT_HELD`` times in a row, else ``None``.
+
+    Read from the row, not from ``_PROCESS``: under several workers only one runs the
+    flush loop, and any of them can answer the status read.
     """
-    raw = json.dumps(
-        {"contract": CONTRACT, "entities": list(entities)},
-        separators=(",", ":"), sort_keys=True,
-    ).encode()
-    return len(gzip.compress(raw))
+    if mapping is None or mapping.sync_level != SYNC_LEVEL_SYNC:
+        return None
+    count = mapping.rate_limit_count or 0
+    if count < RATE_LIMIT_HELD:
+        return None
+    return {"count": count, "retry_after": mapping.rate_limit_retry_after}
+
+
+def _count_rate_limit(mapping: SyncProject | None, result) -> None:
+    """Count consecutive ``429`` answers. Any other answer to a push ends the run."""
+    if mapping is None:
+        return
+    if result.reason == "rate_limited":
+        mapping.rate_limit_count = (mapping.rate_limit_count or 0) + 1
+        mapping.rate_limit_retry_after = result.retry_after
+    else:
+        mapping.rate_limit_count = 0
+        mapping.rate_limit_retry_after = None
 
 
 def _backoff_seconds(failures: int, retry_after: int | None, rng) -> float:
@@ -174,6 +199,18 @@ def _backoff(state: FlushState, now: datetime, retry_after: int | None, rng) -> 
     wait = _backoff_seconds(state.failures, retry_after, rng)
     state.failures += 1
     state.not_before = now + timedelta(seconds=wait)
+
+
+def _store_hold(mapping: SyncProject | None, state: FlushState) -> None:
+    if mapping is not None:
+        mapping.push_held_until = state.not_before
+
+
+def stored_hold(db: Session, now: datetime) -> bool:
+    """Whether any project's row records a wait still in the future. The wait is box-wide,
+    and only the leader worker holds it in memory, so the others read it here."""
+    until = db.scalar(select(func.max(SyncProject.push_held_until)))
+    return until is not None and _aware(now) < _aware(until)
 
 
 def _parked(db: Session) -> list[SyncOutbox]:
@@ -303,7 +340,8 @@ def _confirm(db: Session, row: SyncOutbox, record: dict, now: datetime,
     manifest.confirmed_at = now
 
 
-def _afford(ready: list[tuple], state: FlushState, now: datetime) -> list[tuple]:
+def _afford(ready: list[tuple], state: FlushState, now: datetime,
+            cap: int | None = None) -> list[tuple]:
     """The prefix that fits this minute and the batch cap. Empty means send nothing.
 
     Every entity reaching here fits an empty minute on its own (oversized ones are
@@ -314,15 +352,15 @@ def _afford(ready: list[tuple], state: FlushState, now: datetime) -> list[tuple]
     room = _byte_limit() - _bytes_used(state, now)
     if room <= 0:
         return []
+    most = BATCH_ENTITIES if cap is None else min(cap, BATCH_ENTITIES)
     chosen: list[tuple] = []
-    for item in ready:
-        trial = chosen + [item]
-        if len(trial) > BATCH_ENTITIES:
-            break
-        size = gzip_size([record for _, _, record in trial])
+    size = body_size([])
+    for item in ready[:most]:
+        # One record's own bytes, plus the comma ahead of every record but the first.
+        size += body_size([item[2]]) - body_size([]) + (1 if chosen else 0)
         if size > room or size > BATCH_BYTES:
             break
-        chosen = trial
+        chosen.append(item)
     return chosen
 
 
@@ -389,7 +427,7 @@ def _build(db: Session, project_id: str, keys: list[Key], now: datetime) -> list
             # A version that moved while we looked is a newer edit, so the row stays.
             _delete_if_unchanged(db, row, seen)
             continue
-        if ceiling > 0 and gzip_size([record]) > ceiling:
+        if ceiling > 0 and body_size([record]) > ceiling:
             # No minute can ever carry it. Left in the queue it would sit at the
             # head forever and block every row behind it, so it parks and the
             # rest of the project keeps flushing. The 4h backstop and Retry now
@@ -445,7 +483,7 @@ def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: 
         if not cloud_project_id:
             db.commit()
             return sent, False
-        fitted = _afford(ready, state, now)
+        fitted = _afford(ready, state, now, state.caps.get(project_id))
         if not fitted:
             db.commit()
             return sent, True
@@ -456,9 +494,16 @@ def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: 
             db, cloud_project_id=cloud_project_id, entities=entities,
             max_delay=DEFAULT_MAX_DELAY, transport=transport,
         )
-        size = gzip_size(entities)
-        state.sent.append((now, size))
+        state.sent.append((now, body_size(entities)))
         mapping = db.get(SyncProject, project_id)
+        _count_rate_limit(mapping, result)
+        if result.reason == "rate_limited":
+            # The console may admit less than this box budgets. Down to one entity.
+            state.caps[project_id] = max(1, len(entities) // 2)
+        elif result.status == "ok" and project_id in state.caps:
+            state.caps[project_id] *= 2
+            if state.caps[project_id] >= BATCH_ENTITIES:
+                del state.caps[project_id]
         rows = _stored(db, SyncOutbox, project_id, [key for key, _, _ in ready])
         # A row that went while the request was out is no longer owed: nothing is written
         # for it, whatever the console said.
@@ -469,6 +514,7 @@ def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: 
             _note_attempts(held)
             _mark(mapping, result="unknown", reason=result.reason, now=now)
             _backoff(state, now, result.retry_after, rng)
+            _store_hold(mapping, state)
             db.commit()
             return sent, True
         if result.status == "refused" and result.reason == "contract":
@@ -587,6 +633,7 @@ def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, r
         _backoff(state, now, contract.retry_after, rng)
         for pid in owing:
             _mark(db.get(SyncProject, pid), result="unknown", reason=contract.reason, now=now)
+            _store_hold(db.get(SyncProject, pid), state)
         db.commit()
         return 0
 

@@ -10,6 +10,21 @@ on:
     branches: [main, stable]
   pull_request:
 
+# A newer push to a PR branch supersedes the older run (GRPH-2822): only the head's
+# `suite_green` is ever read, by the drain and by the sign-off gate, so a superseded run only
+# holds self-hosted runners that the head's run is queued behind. For a pull request the
+# group is the PR's head ref and the older run is cancelled, queued or in progress.
+#
+# A push to `main` or `stable` is NEVER cancelled: each merged commit's run attests the items
+# it carries. Its group is the commit SHA, so no other run ever shares it — and that matters
+# beyond `cancel-in-progress: false`, because GitHub also replaces a PENDING run when a newer
+# one joins its group. A group of only the branch name would drop a queued trunk run.
+#
+# `security-scans` keeps its own job-level group; this one sits above it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # What actually changed. Every other job gates on this, so a web-only PR does not pay
   # for two backend suites and a backend-only PR does not pay for a frontend build.

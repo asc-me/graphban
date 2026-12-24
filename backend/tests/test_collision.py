@@ -436,6 +436,28 @@ def test_disjoint_symbols_of_one_file_are_different_clusters_and_seat_together(
     assert seated == {foo.id, bar.id}
 
 
+def test_two_private_functions_of_one_file_are_two_clusters(client, auth, db, monkeypatch):
+    """GRPH-2817. `gban codemap` lists a private function as an `owns` edge and no node
+    (cli/tests/test_codemap.py pins that shape), and that alone places `path::_name`.
+
+    Without the edges, the map GRPH-2796 was seated on, both read as the whole file.
+    """
+    _no_code_hits(monkeypatch)
+    path = "backend/app/services/links.py"
+    names = ("_far_meta", "_touching")
+    for title, edges, apart in (
+        ("PrivOwned", [{"src": path, "dst": f"{path}::{n}", "type": "owns"} for n in names], True),
+        ("PrivUnlisted", [], False),
+    ):
+        pid, _agents = _symbol_project(client, auth, db, title)
+        code_graph.describe_code(db, project_id=pid, nodes=[{"path": path, "kind": "file"}],
+                                 edges=edges, prune=False)
+        far, touching = (_next(db, pid, f"edit {n}", [f"{path}::{n}"]) for n in names)
+        want = ({frozenset([far.id]), frozenset([touching.id])} if apart
+                else {frozenset([far.id, touching.id])})
+        assert _cluster_sets(db, pid) == want, title
+
+
 def test_the_same_symbol_or_the_whole_file_stays_one_cluster(client, auth, db, monkeypatch):
     """Same function, case aside, or one side naming the file: one cluster, one seat."""
     from app.services import fleet as fleet_svc

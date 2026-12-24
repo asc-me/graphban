@@ -444,3 +444,50 @@ def test_a_held_line_item_with_acceptance_is_reported_held_by():
     assert "GRPH-2" not in got
     assert "GRPH-1" not in got
     assert "GRPH-1377" not in got
+
+
+#: The GraphQL reply GRPH-2817 was bounced on (GRPH-2819): GitHub could not resolve
+#: the head, and "No commits between" rides along with it.
+_UNRESOLVED_HEAD = (
+    "gh pr create failed: pull request create failed: GraphQL: Head sha can't be blank, "
+    "Base sha can't be blank, No commits between main and "
+    "gb/line-56d5b834de2faf0750f0df496cc867e8-7, Head ref must be a branch (createPullRequest)"
+)
+
+
+def test_an_unresolved_head_waits_instead_of_releasing(monkeypatch):
+    """GRPH-2819. Sabotage: make `_no_commits_between` return the substring match
+    alone. The release runs, `_P.call` raises, and this test fails."""
+    events = _capture(monkeypatch)
+
+    def fake_propose(*_a, **_k):
+        return propose_mod.Proposed(
+            branch="gb/line-56d5b834de2faf0750f0df496cc867e8-7", reason=_UNRESOLVED_HEAD)
+
+    monkeypatch.setattr(propose_mod, "propose", fake_propose)
+    monkeypatch.setattr(propose_mod, "title_subject", lambda *_a, **_k: "subj")
+    monkeypatch.setattr(propose_mod, "describe", lambda *_a, **_k: ("t", "b"))
+
+    class _P:
+        def call(self, tool, **kw):
+            raise AssertionError(f"an unresolved head must not release: {tool}")
+
+    row = {"id": "GRPH-2817", "branch": "gb/line-56d5b834de2faf0750f0df496cc867e8-7"}
+    ready, waiting = until._pr_opened(
+        [row], Path("/tmp/does-not-matter"), "main", set(), planner=_P(),
+        agent_id="GRPH-P1")
+    assert waiting == [row] and ready == []
+    names = [name for name, _fields in events]
+    assert names == ["review_waits_on_pr"]
+    assert "review_empty_branch" not in names
+
+
+def test_no_commits_between_reads_unresolved_head_phrases_as_not_empty():
+    from gbfleet import until_merge
+
+    assert until_merge._no_commits_between("No commits between main and gb/x")
+    assert not until_merge._no_commits_between(_UNRESOLVED_HEAD)
+    assert not until_merge._no_commits_between(
+        "No commits between main and gb/x, Head ref must be a branch")
+    assert not until_merge._no_commits_between(
+        "Head sha can't be blank, No commits between main and gb/x")

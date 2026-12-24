@@ -2510,6 +2510,32 @@ class Uninstalled:
         return not self.problems
 
 
+def revoke_server_path(name: str) -> Path:
+    """The server `name`'s recorded key is revoked on. Not a secret. It outlives the unit."""
+    return CONFIG_DIR / f"{name}.revoke-server"
+
+
+def _revoke_server(name: str, kind: str, gban_url) -> str:
+    """The server holding `name`'s key, or "" when nothing says (GRPH-2800).
+
+    The unit says, while it exists; what it said is written beside the key id, because a
+    failed revoke removes the unit and keeps the key. With no unit and no record the default
+    login is NOT an answer: another server says "not one of your keys" about a live key.
+    """
+    saved = revoke_server_path(name)
+    args = until_args_of(name, kind)
+    if args is None:
+        try:
+            return saved.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    server = value_of(args, "--server") or gban_url()
+    if server:
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(f"{server}\n", encoding="utf-8")
+    return server
+
+
 def uninstall_revoking(name: str = DEFAULT_NAME, *, kind: str = "") -> Uninstalled:
     """`gbfleet service uninstall`: revoke the key minted for this service, then remove it.
 
@@ -2525,7 +2551,8 @@ def uninstall_revoking(name: str = DEFAULT_NAME, *, kind: str = "") -> Uninstall
     - **Revoke, then delete.** When the revoke cannot happen — no server, no session, a
       record that does not check out — the unit is still stopped and removed, but the env
       file and its record are kept, the problem says the key is still live and how to revoke
-      it, and the caller exits non-zero. Running uninstall again retries.
+      it, and the caller exits non-zero. Running uninstall again retries, on the server the
+      unit named (`<name>.revoke-server`); with neither, it says so and asks no server.
     """
     found = host()
     kind = kind or found.kind
@@ -2558,23 +2585,32 @@ def uninstall_revoking(name: str = DEFAULT_NAME, *, kind: str = "") -> Uninstall
                               f"{', '.join(others)} holds the same key, and revoking it "
                               "would stop them")
         else:
-            args = until_args_of(name, kind) or []
-            server = value_of(args, "--server") or client_mod.gban_url()
-            why = _revoke_recorded(drain_mod, client_mod, server, name, key, kind, done)
-            if why:
+            server = _revoke_server(name, kind, client_mod.gban_url)
+            if not server:
                 keep_env = True
                 done.problems.append(
-                    f"key {recorded} was NOT revoked and is still LIVE: {why}. Revoke it in "
-                    f"Settings > API keys, or run `gbfleet service uninstall --name {name}` "
-                    f"again once that is fixed. {env} is kept until then")
+                    f"key {recorded} was NOT revoked and is still LIVE: no unit or "
+                    f"{revoke_server_path(name).name} says which server this drain used, so "
+                    "none was asked. Revoke it in Settings > API keys on that server, then "
+                    f"delete {env} and {record}")
+            else:
+                why = _revoke_recorded(drain_mod, client_mod, server, name, key, kind, done)
+                if why:
+                    keep_env = True
+                    done.problems.append(
+                        f"key {recorded} was NOT revoked and is still LIVE on {server}: "
+                        f"{why}. Revoke it in Settings > API keys, or run `gbfleet service "
+                        f"uninstall --name {name}` again once that is fixed. {env} is kept "
+                        "until then")
         key = ""
     done.removed = uninstall(name, kind=kind, keep_env=keep_env)
     if not keep_env and not borrowed:
-        try:
-            record.unlink()
-            done.removed.append(str(record))
-        except OSError:
-            pass
+        for path in (record, revoke_server_path(name)):
+            try:
+                path.unlink()
+                done.removed.append(str(path))
+            except OSError:
+                pass
     return done
 
 

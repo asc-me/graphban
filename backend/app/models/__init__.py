@@ -2687,10 +2687,11 @@ class ApiKey(Base):
     # Set when `revoked_act` is `person`: who pressed Revoke. NULL otherwise.
     revoked_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     # The key that replaced this one (setup replace, adoption, renewal). History: stays
-    # set even after the successor is itself revoked.
+    # set even after the successor is itself revoked. On a LIVE unowned key: adopted, and
+    # kept valid until it goes unused for the idle window (GRPH-2812).
     successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
     # Adoption (GRPH-2722, migration 0301). On a NEW key: the unowned key it replaces; the
-    # new key's first successful call revokes that one. NULL = not an adoption successor.
+    # new key's first successful call supersedes that one. NULL = not an adoption successor.
     adopts_key_id: Mapped[str | None] = mapped_column(
         ForeignKey("api_keys.id"), nullable=True, index=True)
     # On an OLD (unowned) key: why the last adoption of it failed, and when. NULL = no
@@ -2699,8 +2700,8 @@ class ApiKey(Base):
     adoption_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # When this unowned key's 30-day idle window started (GRPH-2722). Migration 0301
     # stamps it to the moment owners shipped, so a key last used before that still
-    # authenticates on ship day. NULL = the window has not started; `idle_lapse` does
-    # not revoke. Owned keys leave this NULL.
+    # authenticates on ship day; adoption restarts it. NULL = the window has not started;
+    # `lapse_act` does not revoke. Owned keys leave this NULL.
     unowned_idle_from: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
 
@@ -2945,6 +2946,13 @@ class SyncProject(Base):
     last_push_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_push_result: Mapped[str | None] = mapped_column(String, nullable=True)
     last_push_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: ``429`` answers to entity pushes in a row, and the last ``Retry-After`` (GRPH-2803).
+    rate_limit_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False)
+    rate_limit_retry_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: When the wait after an unanswered push ends. Stored so any worker can report it.
+    push_held_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
     #: The console's choice for this project (GRPH-1978, GBC-P23): ``full``, ``summaries``,
     #: or null — not read yet, or the console sent null. Both null and ``summaries`` count as
     #: ``summaries``. The console narrows the box's ``sync_level``; it never widens it.
