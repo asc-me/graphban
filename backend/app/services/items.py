@@ -3753,7 +3753,7 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if not has_section and not has_contract:
             raise ValueError("ack_section_drift needs an item linked to a PRD section")
         if has_section:
-            item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+            item.prd_section_ack = prd_svc.item_fingerprint(prd.body or "", item)
         if has_contract:
             # The same flag acknowledges the contract the item started against.
             # A later version is a new hash and flags again. Nothing is closed.

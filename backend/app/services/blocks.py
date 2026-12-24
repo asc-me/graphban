@@ -18,6 +18,7 @@ is not reported: that work stays a plain item.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from app.services.prds import (
@@ -40,6 +41,35 @@ _TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]*\.py$|\.
 _MIGRATION = re.compile(r"(?:^|/)alembic/versions/")
 _MIGRATION_WORD = re.compile(r"\bmigration\b(?:\s+(\d{4}))?", re.IGNORECASE)
 _GENERATED_WORD = re.compile(r"\bregenerat|\bgenerated\b", re.IGNORECASE)
+
+#: The fence `gbfleet.block` reads a block by. The two must agree.
+_RECORD = re.compile(r"^```block[ \t]*\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
+_RECORD_OPEN = re.compile(r"^```block[ \t]*$", re.MULTILINE)
+
+
+def record(block: dict) -> str:
+    """The block object as the fenced section an item's description carries (GRPH-2887)."""
+    return f"```block\n{json.dumps(block, indent=2, ensure_ascii=False)}\n```"
+
+
+def unfenced(text: str) -> str:
+    """`text` with any `block` fence it quotes relabelled, so it is not read as a record."""
+    return _RECORD_OPEN.sub("```json", (text or "").replace("\r\n", "\n"))
+
+
+def recorded_sections(description: str) -> list[str]:
+    """The PRD sections the block record in `description` names; [] when it has none."""
+    if "```block" not in description:
+        return []
+    found = _RECORD.findall(description.replace("\r\n", "\n"))
+    if len(found) != 1:
+        return []
+    try:
+        raw = json.loads(found[0])
+    except ValueError:
+        return []
+    named = raw.get("sections") if isinstance(raw, dict) else None
+    return [s for s in named if isinstance(s, str) and s] if isinstance(named, list) else []
 
 
 def layer_of(path: str) -> str:
@@ -191,6 +221,16 @@ def _place(clause: str, body: str, graph: _Graph) -> tuple[list[str], list[dict]
     if not placed and not unplaced:
         miss(clause, "the clause names no symbol or file the graph can place")
     return list(dict.fromkeys(placed)), unplaced
+
+
+def place(clauses: list[str], body: str, nodes, edges,
+          gone: set[str]) -> tuple[list[str], bool]:
+    """`(touchpoints, whole)`: where the graph puts `clauses`, and whether it put every
+    name in them somewhere."""
+    graph = _Graph(nodes, edges, gone)
+    read = [_place(c, body, graph) for c in clauses]
+    return (list(dict.fromkeys(t for placed, _missed in read for t in placed)),
+            not any(missed for _placed, missed in read))
 
 
 def _files(touchpoints) -> list[str]:
