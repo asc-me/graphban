@@ -111,16 +111,18 @@ def test_a_reservation_on_one_file_leaves_its_neighbour_claimable(db):
     assert not got.get("held_by"), got.get("held_because")
 
 
+MIG = "backend/alembic/versions/0951_queue.py"
+
+
 def _review_cluster(db):
-    """R in review. B overlaps R (a glob over R's file) and also names lib/x.ts; C names only
-    lib/x.ts. One cluster by transitivity, and C shares nothing with R."""
-    r = _item(db, "SA-576 in review", ["ui/CueQueue.tsx", "ui/styles/queue.css"])
-    b = _item(db, "overlaps review", ["ui/*.tsx", "lib/x.ts"])
+    """R in review. B shares R's migration, which git cannot merge, and also names lib/x.ts; C
+    names only lib/x.ts. One cluster by transitivity, and C shares nothing with R."""
+    r = _item(db, "SA-576 in review", ["ui/CueQueue.tsx", MIG])
+    b = _item(db, "overlaps review", [MIG, "lib/x.ts"])
     c = _item(db, "disjoint from review", ["lib/x.ts"])
     before = _with(collision.clusters_for_project(db, "core"), r.id)
     assert {r.id, b.id, c.id} <= set(before["items"]), "the fixture must start as one cluster"
     items_svc.update_item(db, r.id, status="review")
-    # A live reviewer: since GRPH-2818 a review member nobody reviews holds none of its files.
     from app.models import Item
     row = db.get(Item, r.id)
     row.review_claimed_by = "GRPH-A9520"
@@ -202,10 +204,12 @@ def test_a_review_member_holds_only_its_own_files(db):
     assert b.id not in members, "a sibling that overlaps the review member is held"
     assert r.id not in seedable
     held = _with(clusters, r.id)
-    assert held["areas"] == ["ui/CueQueue.tsx", "ui/styles/queue.css"]
+    assert held["areas"] == [MIG]
     reason = next(h for h in held["held_because"] if h["reserved"] == "review")
-    assert reason["holds"] == ["ui/CueQueue.tsx", "ui/styles/queue.css"]
-    assert reason["rule"] == f"{r.key} is in review and holds ui/CueQueue.tsx, ui/styles/queue.css"
+    # Not ui/CueQueue.tsx: git merges that one, so it holds nobody (GRPH-2841).
+    assert reason["holds"] == [MIG] and reason["hard"] is True
+    assert reason["rule"] == (f"{r.key} is in review with live reviewer GRPH-A9520 and holds "
+                              f"only {MIG}, which git cannot merge")
     assert reason["held"] == [b.key]
 
 

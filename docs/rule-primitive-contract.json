@@ -1,5 +1,5 @@
 {
-  "api_version": "1.14.0",
+  "api_version": "1.15.0",
   "primitives": [
     {
       "id": "done_predicates",
@@ -177,6 +177,20 @@
       "on_direction": "tighten",
       "params": [],
       "stage": "Merge"
+    },
+    {
+      "id": "review_holds",
+      "level": "checked",
+      "on_direction": "tighten",
+      "params": [
+        {
+          "comparator": "superset_tightens",
+          "name": "paths",
+          "required": false,
+          "type": "list"
+        }
+      ],
+      "stage": "Plan"
     },
     {
       "id": "reviewer_property",
