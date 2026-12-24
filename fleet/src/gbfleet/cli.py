@@ -647,7 +647,9 @@ def build_parser() -> argparse.ArgumentParser:
             "work, a process has the clone open, or the repository lock is held. Unknown is a\n"
             "refusal too. `.gbfleet/servers` and uv.lock drift do not block.\n\n"
             "There is no --force: push or discard, then run it again.\n\n"
-            "Then, in order: uninstall the service (unit + key file), retire the wave's seats,\n"
+            "Then, in order: retire the wave's seats, revoke the key minted for this drain (a\n"
+            "borrowed key, or one gbfleet has no record of minting, is never revoked),\n"
+            "uninstall the service (unit + key file; the file is kept if the revoke fails),\n"
             "reap every registered worktree, delete <clone>-gbfleet/ and the clone."
         ),
     )
