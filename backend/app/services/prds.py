@@ -8010,8 +8010,73 @@ def _resolve_named_things(nodes, text: str, edges=None,
             out.append((5, f"{directory}/",
                         f"the section names the {token}, which the code graph puts here",
                         False))
+    out = _verb_sibling_placements(out, listed)
     out.sort(key=lambda row: (row[0], row[1]))
     return out
+
+
+#: The verb a tool or function name opens with: `get_contract` beside `put_contract`.
+_VERB_PREFIX = re.compile(r"^(get|put|set|list|create|update|delete|add|remove|read|write)_"
+                          r"([a-z0-9_]+)$")
+
+
+def _verb_sibling_placements(rows: list[tuple[int, str, str, bool]],
+                             listed: dict[str, list[str]]) -> list[tuple[int, str, str, bool]]:
+    """Put a family of verb-named names in one file, when one of them hit an unrelated definer.
+
+    GRPH-2915. P142's "Contracts for people" says "what `get_contract` returns" beside
+    `put_contract`. `put_contract` placed `project_links.py`, the service behind both MCP
+    tools; the only function named `get_contract` is the console sync client's, in
+    `project_sync_client.py`, which the section never meant.
+
+    Names that share a noun after a verb (`get_contract`, `put_contract`) and placed
+    different files are one family. Its home is the placed file that defines the most
+    names carrying the noun (`project_links.py` holds eight `contract` names; the client
+    one). A member placed elsewhere moves to the home when two files define it and the
+    home is one of them, or when it is an MCP tool (the graph holds `tool_<name>`): the
+    tools of one noun are served from one place. The unrelated definer is dropped, not
+    kept beside it. A tie names no home and changes nothing.
+    """
+    by_token: dict[str, int] = {}
+    for i, (order, path, why, create) in enumerate(rows):
+        named = _NAMES_BACKTICK.search(why or "")
+        if order == 0 and not create and named and "::" not in path:
+            by_token.setdefault(named.group(1).lower(), i)
+    families: dict[str, list[str]] = {}
+    for token in by_token:
+        verb = _VERB_PREFIX.match(token)
+        if verb:
+            families.setdefault(verb.group(2), []).append(token)
+    placed_by: dict[str, set[str]] = {}
+    for token, i in by_token.items():
+        placed_by.setdefault(rows[i][1], set()).add(token)
+    out = list(rows)
+    drop: set[int] = set()
+    for noun, members in families.items():
+        files = sorted({rows[by_token[t]][1] for t in members})
+        if len(members) < 2 or len(files) < 2:
+            continue
+        weight = {f: sum(1 for name, defs in listed.items()
+                         if f in defs and _whole_token(name.replace("_", " "), noun))
+                  for f in files}
+        ranked = sorted(files, key=lambda f: -weight[f])
+        if weight[ranked[0]] == weight[ranked[1]]:
+            continue
+        home = ranked[0]
+        anchor = next(t for t in members if rows[by_token[t]][1] == home)
+        for token in members:
+            i = by_token[token]
+            own = rows[i][1]
+            if own == home or placed_by.get(own, set()) - {token}:
+                continue  # already home, or another name chose this file too
+            definers = set(listed.get(token, []))
+            if not ((len(definers) >= 2 and home in definers) or listed.get(f"tool_{token}")):
+                continue
+            drop.add(i)
+            out.append((0, home, (f"the section names `{token}` beside `{anchor}`, which "
+                                  f"this file defines; `{own}`'s `{token}` is another "
+                                  "thing"), False))
+    return [row for k, row in enumerate(out) if k not in drop]
 
 
 #: "An import run is a record", "each finding is a stored record": a section defining one.
@@ -8494,6 +8559,113 @@ def _named_component_files(nodes, text: str) -> list[tuple[str, str]]:
         said = f"{words[-2]} {words[-1]}"
         out.append((hits[0], f"the section describes the {said}, and `{hits[0]}` is the one "
                              f"web file named `{word}`"))
+    return out
+
+
+# GRPH-2915. "the project links panel", "the Specs storage panel": up to three words
+# before "panel". The panel's file is named for its last words (`ProjectLinksPanel.tsx`,
+# `SyncStoragePanel.tsx`).
+_PANEL_PHRASE = re.compile(r"\b((?:[A-Za-z][\w-]*\s+){1,3})panels?\b", re.IGNORECASE)
+#: Words before "panel" that say which panel, not what it is named.
+_PANEL_SKIP = frozenset({"settings", "new", "same", "existing", "web", "ui", "side"})
+# "the `graphban-prd` skill".
+_NAMED_SKILL = re.compile(r"`([a-z][a-z0-9-]*)`\s+skill\b", re.IGNORECASE)
+# "the in-app help page for Specs".
+_IN_APP_HELP = re.compile(r"\bin-app\s+help\b", re.IGNORECASE)
+# "A sync run ... writes" beside a PRD that writes `sync_storage.run` elsewhere.
+_WORD_RUN = re.compile(r"\b(?:a|the|each|every|one|next|second)\s+([a-z][a-z-]{2,})\s+runs?\b",
+                       re.IGNORECASE)
+#: Where a skill's own text lives. `.claude/skills/` is the copy agents read here; the
+#: others are shipped copies of it.
+_SKILL_HOMES = (".claude/skills/", ".agents/skills/")
+
+
+def _role_named_files(nodes, text: str, prd_body: str = "",
+                      clauses: str = "") -> list[tuple[str, str]]:
+    """`(path, evidence)` for files the section names by their role, not their path.
+
+    GRPH-2915, from a rerun of P142. "Stored layout" says "a sync run … writes" and "the
+    storage panel"; "Contracts for people" says "the project links panel in settings";
+    "Guidance" says "the `graphban-prd` skill" and "the in-app help page for Specs". None
+    is a path, and each was left with nothing.
+
+    - "the X Y panel" places the one web file whose stem ends `XYPanel`, the longest such
+      run of words first (`ProjectLinksPanel.tsx`; `SyncStoragePanel.tsx` for "storage").
+    - "the `name` skill" places that skill's `SKILL.md`, the `.claude/skills/` copy first.
+    - "the in-app help" places the one `content` file of the web `docs` (or `help`)
+      feature, which holds every help page's text.
+    - "a sync run" places the module the PRD qualifies `run` with (`sync_storage.run`)
+      when that module's name carries the word. `clauses`, the section's acceptance, is
+      read for this one: "A sync run … writes" is where P142 says it.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    files = _graph_files(nodes)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def put(path: str, why: str) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            out.append((path, why))
+
+    panels: dict[str, list[str]] = {}
+    for path in files:
+        if not _is_web_touchpoint(path) or _TESTISH_PATH.search(path) or "." not in path:
+            continue
+        stem = _node_stem(path).lower()
+        if stem.endswith("panel") and len(stem) > len("panel"):
+            panels.setdefault(stem, []).append(path)
+    for match in _PANEL_PHRASE.finditer(clean):
+        words = [w.lower() for w in match.group(1).split()]
+        cut = max((i + 1 for i, w in enumerate(words) if w in _PHRASE_DETERMINER), default=0)
+        words = words[cut:]
+        while words and words[0] in _PANEL_SKIP:
+            words = words[1:]
+        for start in range(len(words)):
+            run = [w.replace("-", "") for w in words[start:]]
+            if run[0] in _PANEL_SKIP or (len(run) == 1 and len(run[0]) < 5):
+                continue
+            want = "".join(run) + "panel"
+            hits = sorted(p for stem, paths in panels.items() if stem.endswith(want)
+                          for p in paths)
+            if len(hits) == 1:
+                put(hits[0], f"the section names the {' '.join(words[start:])} panel, and "
+                             f"`{hits[0]}` is the one web panel named for it")
+                break
+            if hits:
+                break
+    for match in _NAMED_SKILL.finditer(clean):
+        name = match.group(1).lower()
+        copies = sorted(p for p in files if p.lower().endswith(f"skills/{name}/skill.md"))
+        home = next((p for h in _SKILL_HOMES for p in copies if p.startswith(h)), "")
+        if not home and len(copies) == 1:
+            home = copies[0]
+        if home:
+            put(home, f"the section names the `{name}` skill; this is its text")
+    if _IN_APP_HELP.search(clean):
+        help_files = sorted(
+            p for p in files
+            if _is_web_touchpoint(p) and not _TESTISH_PATH.search(p)
+            and _node_stem(p).lower() == "content"
+            and _dir_of(p).rsplit("/", 1)[-1].lower() in {"docs", "help"})
+        if len(help_files) == 1:
+            put(help_files[0], "the section names the in-app help; this file holds the "
+                               "help pages' text")
+    qualifiers = module_qualifiers(prd_body or "")
+    module = qualifiers.get("run", "")
+    if module:
+        stems: dict[str, list[str]] = {}
+        for path in files:
+            stems.setdefault(_node_stem(path).lower(), []).append(path)
+        parts = set(module.lower().split("_"))
+        for match in _WORD_RUN.finditer(f"{clean}\n{_FENCED_BLOCK.sub(' ', clauses or '')}"):
+            if match.group(1).lower() not in parts:
+                continue
+            path = _module_file(stems, module)
+            if path:
+                put(path, f"the section says a {match.group(1).lower()} run does the work, "
+                          f"and the PRD writes that run as `{module}.run`")
+            break
     return out
 
 
@@ -9960,7 +10132,8 @@ def _web_clients(files: set[str]) -> list[str]:
     return found
 
 
-def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
+def _augment_touchpoints(entries: list[dict], text: str, nodes, edges=None,
+                         section: str = "") -> list[dict]:
     """Manifest, router and sibling-test paths a placed file implies (GRPH-2712).
 
     Run after `_TP_MAX`. These follow a path the section already placed, so the cap
@@ -9989,8 +10162,14 @@ def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
     if _BOX_REQUEST.search(text or ""):
         router = _home_dir(nodes, ("routers", "routes"))
         if router and not _under_prefix(paths, router):
-            add(f"{router}/",
-                "the section says the box resolves a request, so a router changes")
+            # GRPH-2915. The one router the graph says serves the request is a file a
+            # child can be reserved against; the directory is only the fallback.
+            served = _request_router(nodes, edges, text, section, router)
+            if served:
+                add(*served)
+            else:
+                add(f"{router}/",
+                    "the section says the box resolves a request, so a router changes")
         if any(_is_web_touchpoint(p) for p in paths):
             for client in _web_clients(files):
                 base = client.rsplit("/", 1)[-1]
@@ -10001,6 +10180,78 @@ def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
         for sib in _sibling_tests(path, files, text):
             add(sib, f"sibling test of `{path}`")
     return out
+
+
+#: The verb a request is answered with, as a router's symbol or summary spells it.
+_REQUEST_VERBS = ("resolv", "serv", "answer")
+#: What every router serves; it says nothing about which one.
+_REQUEST_GENERIC = frozenset({"request", "route", "call", "page", "box", "server", "itself"})
+_REQUEST_OBJECT = re.compile(
+    r"\b(?:answers?|resolv(?:e|es|ed|ing)|serv(?:e|es|ed|ing))\s+"
+    r"(?:(?:every|each|all|the|a|an|one|its|their)\s+)?([a-z][a-z-]{3,})",
+    re.IGNORECASE)
+
+
+def _noun_key(word: str) -> str:
+    """`citations` and `citation` alike: a lowercased word without a plural `s`."""
+    word = word.lower().replace("-", "_")
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") else word
+
+
+def _request_router(nodes, edges, text: str, section: str,
+                    router_dir: str) -> tuple[str, str] | None:
+    """`(path, evidence)` for the one router file that serves the request a section describes.
+
+    GRPH-2915. P142's "Citations in every body" says one request resolves every
+    citation, and was proposed the bare `backend/app/routers/`. `POST /citations/resolve`
+    is `resolve_citations` in `backend/app/routers/documents.py`. A router serves the
+    request when a name it defines (a symbol node, an `owns` edge) or its graph entry
+    carries both the request verb and the thing requested: a noun after "resolves" in the
+    section, or a word of the heading. Exactly one such router places; none, or two,
+    leave the directory.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    nouns = {_noun_key(m.group(1)) for m in _REQUEST_OBJECT.finditer(clean)}
+    nouns |= {_noun_key(w) for w in re.findall(r"[A-Za-z][\w-]+", section or "")
+              if len(w) >= 5 and w.lower() not in _HEADING_STOPWORDS}
+    nouns = {n for n in nouns
+             if len(n) >= 4 and n not in _STOPWORDS and n not in _REQUEST_GENERIC
+             and not n.startswith(_REQUEST_VERBS)}
+    if not nouns:
+        return None
+    prefix = router_dir.rstrip("/") + "/"
+    names: dict[str, list[str]] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if not path or not path.startswith(prefix) or _TESTISH_PATH.search(path):
+            continue
+        entry = names.setdefault(path, [])
+        if "::" in (getattr(n, "path", "") or "") or (getattr(n, "kind", "") or "") == "symbol":
+            entry.append((getattr(n, "name", "") or "").strip())
+        entry.append(getattr(n, "summary", "") or "")
+    for file, name in _edge_symbols(edges):
+        if file in names:
+            names[file].append(name)
+
+    def serves(spelled: str) -> str:
+        words = [w for w in re.split(r"[^a-z0-9]+", spelled.lower().replace("_", " ")) if w]
+        if not any(w.startswith(_REQUEST_VERBS) for w in words):
+            return ""
+        keys = {_noun_key(w) for w in words}
+        return next((noun for noun in sorted(nouns) if noun in keys), "")
+
+    hits: dict[str, str] = {}
+    for path, spelled in names.items():
+        for item in spelled:
+            noun = serves(item)
+            if noun:
+                hits.setdefault(path, item.strip()[:80])
+                break
+    if len(hits) != 1:
+        return None
+    (path, said), = hits.items()
+    why = f"the section says the box resolves a request, and this router serves it (`{said}`)"
+    return path, why
 
 
 # GRPH-2767. A dry run and a later create are two calls. `search_code` and a
@@ -10324,6 +10575,16 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     for path, evidence in _named_component_files(nodes, raw):
         described_web.add(path)
         add(path, evidence)
+    # GRPH-2915. "the project links panel", "the `graphban-prd` skill", "a sync run".
+    prd_body = getattr(prd, "body", "") or ""
+    said_by_clauses = ""
+    if "run" in module_qualifiers(prd_body):
+        # "A sync run on a project … writes `preamble.md`" is P142's acceptance clause
+        # for "Stored layout"; its prose only lists the files.
+        said_by_clauses = "\n".join(section_clauses(prd, section) or [])
+    for path, evidence in _role_named_files(nodes, raw, prd_body, said_by_clauses):
+        described_web.add(path)
+        add(path, evidence)
     for path, evidence, create in _mcp_home(nodes, raw):
         add(path, evidence, create)
     # GRPH-2815. Only when nothing above placed a supervisor file.
@@ -10399,7 +10660,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # must not be what crowds the lockfile or the sibling test off the item.
     # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
     out = _place_behavior_of_reads(out, nodes, raw, section)
-    out = _augment_touchpoints(out, raw, nodes)
+    out = _augment_touchpoints(out, raw, nodes, edges, section)
     record = _RECORD.get()
     if record is not None:
         record[key] = _jsonish(out)
@@ -12533,7 +12794,8 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
     would reserve every screen. Runs only on paths the section placed; a list
     the caller typed is left as they typed it.
     """
-    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    nodes, _gone = _live_nodes(all_nodes)
     rows = [dict(e) for e in evidence]
     # The section's own text, not the piece that asked. A paragraph split off
     # the page does not repeat the settings destination the heading would
@@ -12555,7 +12817,8 @@ def _layer_touchpoints(db, prd, section: str, body: str, clauses: list[str],
             if entry["path"] not in have:
                 rows.append(entry)
                 have.add(entry["path"])
-        rows = _augment_touchpoints(rows, "\n".join(clauses), nodes)
+        rows = _augment_touchpoints(rows, "\n".join(clauses), nodes, edges,
+                                    f"{section}\n{body}")
         rows = [e for e in rows if not _is_web_touchpoint(e["path"])]
     return rows
 
