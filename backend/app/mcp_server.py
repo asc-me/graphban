@@ -3295,6 +3295,23 @@ def _paginate(rows: list, args: dict, *, fields: tuple[str, ...] | None = None) 
     return out
 
 
+def _with_versions(db: Session, page: dict, items: list, readable: list[str]) -> dict:
+    """Put each item's `version` on a page of `search_items` rows (GRPH-2795).
+
+    After paging, on the page's rows alone: a version costs a read of the item's links and
+    attempts, and the rows a caller did not ask for should not pay it. `items` is the full
+    list the page was cut from, in the same order. `readable` is the scope `get_item_details`
+    renders with, so the two answers are comparable."""
+    start = page["offset"]
+    shown = items[start:start + page["limit"]]
+    versions = items_svc.item_versions(db, shown, readable)
+    for row, item in zip(page["results"], shown):
+        row["version"] = versions[item.id]
+    if "fields" in page:
+        page["fields"].append("version")
+    return page
+
+
 def _idempotent_get(db: Session, args: dict, tool: str, model) -> Any | None:
     """If the call carries an idempotency_key already seen, return the original
     resource. A key remembered for a DIFFERENT tool is a conflict, not a silent
@@ -4270,7 +4287,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             block_scope = readable if pid in readable else [*readable, pid]
             ctx = prioritization.context(db, pid) if rows else None
             shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
-            return _paginate(shaped, args, fields=HOLD_FIELDS)
+            return _with_versions(db, _paginate(shaped, args, fields=HOLD_FIELDS), rows,
+                                  block_scope)
         lean = not _full(args)
         # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
         # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
@@ -4285,8 +4303,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             for shaped_row, item in zip(shaped, rows):
                 shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
                     ctx, item)
-        return _paginate(shaped, args, fields=_fields_with_filing(
-            LEAN_FIELDS if lean else None, shaped))
+        return _with_versions(
+            db, _paginate(shaped, args, fields=_fields_with_filing(
+                LEAN_FIELDS if lean else None, shaped)),
+            rows, readable if pid in readable else [*readable, pid])
     if name == "add_memory":
         cached = _idempotent_get(db, args, "add_memory", MemoryShard)
         if cached is not None:

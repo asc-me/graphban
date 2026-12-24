@@ -37,6 +37,17 @@ agent's writes are identical to a user's and appear instantly in the UI.
 - **Lean list rows** — `search_items` and `get_backlog` return a compact row
   (`id`/`title`/`status`, plus the ranking fields for the backlog) by default. Pass
   `fields: "full"` for every item field, or call `get_item_details` once you pick one.
+- **`version` on item rows** (GRPH-2795) — every `search_items` row (lean, full and
+  `hold`) and every `get_item_details` reply carries `version`, an opaque string. Equal
+  versions, read with the same key, mean `get_item_details` would say the same about the
+  item, so a poller that holds the last answer can skip the read. It moves on any change to
+  the item's fields, evidence, claim, review claim, blocker, branch, links (including the
+  title and status at the far end), linked memory, requests and documents, and the item's
+  own delegations and attempts; also when a lease, review hold or bounce pin lapses on the
+  clock. A heartbeat moves it, because `claimed_at` moves. It does **not** move for the
+  parts of `brief` that are about the project or the caller: `measured_for_lane`, `mix`,
+  `spend.period_*`, `policy`, `profile`, `guidance` and the rule modes. Read the item
+  when you decide on those. Compare for equality only; the value has no order.
 
 ## Connecting clients
 

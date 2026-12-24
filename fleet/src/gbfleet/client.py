@@ -39,6 +39,7 @@ from urllib.parse import quote
 import httpx
 
 from . import __version__
+from . import item_cache as item_cache_mod
 from . import observe
 
 #: Every Graphban tool the supervisor is permitted to call. Pinned exactly by
@@ -238,6 +239,11 @@ class Graphban:
     def endpoint(self) -> str:
         return self.base_url.rstrip("/") + "/api/mcp"
 
+    @property
+    def item_cache(self) -> "item_cache_mod.ItemCache":
+        """Shared by every client in this process on this server and key (GRPH-2795)."""
+        return item_cache_mod.shared(self.base_url, self.api_key, self.transport)
+
     def _client(self) -> httpx.Client:
         # One connection pool for the life of the supervisor. It polls; opening a new
         # pool per poll is the kind of waste that only shows up as latency.
@@ -282,7 +288,19 @@ class Graphban:
         try:
             if self.project_id and "project_id" not in arguments:
                 arguments = {**arguments, "project_id": self.project_id}
-            result = self._rpc("tools/call", {"name": tool, "arguments": arguments}, label=tool)
+            cache = self.item_cache
+            if tool == item_cache_mod.DETAILS:
+                held = cache.answer(arguments)
+                if held is not None:
+                    return held
+            began = cache.begin()
+            try:
+                result = self._rpc("tools/call", {"name": tool, "arguments": arguments},
+                                   label=tool)
+            finally:
+                # Whatever came back: a write that timed out may still have landed.
+                if item_cache_mod.writes(tool):
+                    cache.wrote(tool, arguments)
 
             if result.get("isError"):
                 err = (result.get("structuredContent") or {}).get("error") or {}
@@ -295,6 +313,13 @@ class Graphban:
 
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
+                if tool == item_cache_mod.DETAILS:
+                    cache.store(arguments, structured)
+                elif tool == item_cache_mod.LIST:
+                    cache.listed(structured, began)
+                elif structured.get("requeued"):
+                    # A roster read whose sweep freed claims: a read that wrote (GRPH-2675).
+                    cache.distrust()
                 return structured
             raise ProtocolError(f"{tool}: reply carried no structuredContent")
         finally:
@@ -849,6 +874,9 @@ class Graphban:
             if strict:
                 raise ObservationRefused(f"{path}: {exc}") from exc
             return None
+        finally:
+            if path in item_cache_mod.ITEM_POSTS:
+                self.item_cache.distrust()
         if reply.status_code >= 400:
             if strict:
                 raise ObservationRefused(

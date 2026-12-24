@@ -247,7 +247,8 @@ def test_every_named_helper_goes_through_the_checked_call():
         for n in cls.body
         if isinstance(n, ast.FunctionDef)
         and not n.name.startswith("_")
-        and n.name not in {"call", "close", "endpoint"} | NOT_TOOL_CALLS
+        # `endpoint` and `item_cache` are properties that reach no server.
+        and n.name not in {"call", "close", "endpoint", "item_cache"} | NOT_TOOL_CALLS
     ]
     assert helpers, "no helpers found — this test would pass vacuously"
 

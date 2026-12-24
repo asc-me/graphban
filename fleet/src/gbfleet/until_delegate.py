@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 from . import deps
 from . import drain_outcome as outcome_mod
+from . import item_cache
 from . import observe
 from . import watchdog as watchdog_mod
 from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
@@ -62,6 +63,8 @@ def _item_brief(client, item_id: str | None) -> dict | None:
     """
     if not item_id or client is None:
         return None
+    # GRPH-2795: the item's `version` does not cover the project-wide mix this read is for.
+    item_cache.distrust(client, item_id)
     try:
         details = client.call("get_item_details", id=item_id)
     except Exception:  # noqa: BLE001

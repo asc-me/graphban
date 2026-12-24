@@ -1,13 +1,15 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re  # nosec B404 — argv lists only, never shell=True
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -4302,12 +4304,162 @@ def _far_meta(db: Session, link, self_id: str, readable: list[str] | None) -> di
                     "project": far.project_id}}
 
 
+#: Columns an item read never returns, so a write to one is not a change of the item: the
+#: drag order, and the stamp every write moves whether or not it changed anything.
+_UNVERSIONED_COLUMNS = frozenset({"sort_order", "updated_at"})
+#: Ids bound per statement. Postgres takes 65,535 parameters and one query here binds the list
+#: twice.
+_VERSION_CHUNK = 5000
+
+
+def _canonical(value):
+    """A value `json` cannot write. A stored time is an instant whichever way it was loaded:
+    SQLite hands back a naive datetime for the aware one that was written."""
+    if hasattr(value, "timestamp"):
+        return _aware(value).timestamp()
+    return str(value)
+
+
+def _columns(row, skip: frozenset[str] = frozenset()) -> list:
+    return [getattr(row, attr.key) for attr in sa_inspect(type(row)).column_attrs
+            if attr.key not in skip]
+
+
+def item_versions(db: Session, items: list[Item],
+                  readable: list[str] | None = None) -> dict[str, str]:
+    """An opaque `version` per stored item id, equal only while `get_item_details` would say
+    the same things about the item (GRPH-2795).
+
+    A supervisor holding the last `get_item_details` answer compares its version with the one
+    on a list row and skips the read when they match, so the failure that matters is a version
+    that stays put across a change. It is therefore a hash of what the read is built from, not
+    a counter: items are written from a dozen services, and a writer that forgot to bump would
+    be a change nobody sees. Nothing is stored and nothing has to remember.
+
+    Covered: every column but the drag order; the parts of the read that move with no write to
+    the item (a lapsed lease, review hold or bounce pin, a rebaselined PRD, a moved contract);
+    every link with its far end's title and status; linked memory, requests and reference
+    documents; and this item's own delegations and attempts, which the brief reports.
+
+    NOT covered: what the brief says about the project or the caller rather than the item —
+    `measured_for_lane`, `mix`, `spend.period_*`, `policy`, `profile`, `guidance` and the rule
+    modes. Any attempt in the project moves those, and a version that followed them would send
+    every supervisor back to re-reading every item. A caller choosing on them reads the item.
+
+    `readable` is the viewer's scope, as for `render_ref`: a far item it hides goes in as the
+    placeholder, without its key or title. Compare versions read with one credential only.
+
+    A constant number of statements per page plus one per DISTINCT PRD, contract or
+    cross-project link on it — never one per row.
+    """
+    out: dict[str, str] = {}
+    for start in range(0, len(items), _VERSION_CHUNK):
+        out.update(_versions_of(db, items[start:start + _VERSION_CHUNK], readable))
+    return out
+
+
+def _versions_of(db: Session, items: list[Item], readable: list[str] | None) -> dict[str, str]:
+    from app.models import AttemptTelemetry, Delegation, Document, MemoryShard, Request
+    from app.services import delegation as delegation_svc
+    from app.services import documents as documents_svc
+    from app.services import fleet as fleet_svc
+    from app.services import prds as prd_svc
+    from app.services import prioritization as prio_svc
+    from app.services import project_links as project_links_svc
+    from app.services import waits as waits_svc
+
+    ids = {i.id for i in items}
+    if not ids:
+        return {}
+    parts: dict[str, list] = {i: [] for i in ids}
+
+    links = list(db.scalars(select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids)))
+                            .order_by(Link.id)))
+    far_ids = {end for link in links for end in (link.a, link.b)} - ids
+    known = {i.id: i for i in items}
+    far_ids = sorted(far_ids)
+    for start in range(0, len(far_ids), _VERSION_CHUNK):
+        known.update((far.id, far) for far in db.scalars(
+            select(Item).where(Item.id.in_(far_ids[start:start + _VERSION_CHUNK]))))
+    reaches: dict[str, list[str]] = {}
+
+    def far_state(mine: Item, link: Link) -> list:
+        far_id = link.b if link.a == mine.id else link.a
+        far = known.get(far_id)
+        if far is None:  # a request, or a dangling edge
+            return [render_ref(db, far_id, readable)]
+        if far.project_id == mine.project_id:
+            return [far.key, far.title, far.status, far.decision, far.tags]
+        # Another project's item: what the viewer may see of it, and whether it still blocks
+        # here (which for a linked project waits on the merge, not on `done`).
+        if mine.project_id not in reaches:
+            reaches[mine.project_id] = project_links_svc.reaches(db, mine.project_id)
+        return [render_ref(db, far_id, readable), _far_meta(db, link, mine.id, readable),
+                far.status, far.decision, far.tags, prio_svc.work_landed(far),
+                far.project_id in reaches[mine.project_id]]
+
+    for link in links:
+        for end in {link.a, link.b} & ids:
+            parts[end].append(["link", _columns(link), far_state(known[end], link)])
+    for shard in db.execute(
+            select(MemoryShard.item_id, MemoryShard.id, MemoryShard.text, MemoryShard.source)
+            .where(MemoryShard.item_id.in_(ids),
+                   MemoryShard.status.notin_(HIDDEN_SHARD_STATUSES)).order_by(MemoryShard.id)):
+        parts[shard.item_id].append(["shard", shard.id, shard.text, shard.source])
+    for req in db.scalars(select(Request).where(Request.linked_to.in_(ids))
+                          .order_by(Request.id)):
+        parts[req.linked_to].append(["request", req.key, req.title, req.type])
+    for doc in db.execute(
+            select(Document.item_id, Document.id, Document.title, Document.version)
+            .where(Document.kind == documents_svc.REFERENCE, Document.item_id.in_(ids))
+            .order_by(Document.id)):
+        parts[doc.item_id].append(["document", doc.id, doc.title, doc.version])
+    for row in db.scalars(select(Delegation).where(Delegation.item_id.in_(ids))
+                          .order_by(Delegation.id)):
+        # `state` as well as the columns: an open delegation expires with no write.
+        parts[row.item_id].append(["delegation", _columns(row), delegation_svc.state(row)])
+    for row in db.scalars(select(AttemptTelemetry).where(AttemptTelemetry.item_id.in_(ids))
+                          .order_by(AttemptTelemetry.id)):
+        parts[row.item_id].append(["attempt", _columns(row)])
+
+    baselines: dict[str, str | None] = {}
+    contracts: dict[tuple, dict] = {}
+    questions = waits_svc.question_states(db, items)
+    out: dict[str, str] = {}
+    for item in items:
+        state = [item.project.tag, _columns(item, _UNVERSIONED_COLUMNS), parts[item.id],
+                 claimable(item), questions.get(item.id), bounce_fields(item)]
+        if item.review_claimed_by:
+            hold = fleet_svc.review_hold_read(item)
+            state.append(["review", hold["holder"], hold["lapse"]])
+        if item.status != "done":
+            if item.prd_id and item.baseline_at_claim:
+                if item.prd_id not in baselines:
+                    base = prd_svc.baseline_of(db, item.prd_id)
+                    baselines[item.prd_id] = base.version if base is not None else None
+                state.append(["baseline", baselines[item.prd_id]])
+            if item.contract_at_start:
+                state.append(["contracts", project_links_svc.contract_holds(db, item)])
+        if item.filed_from_project_id:
+            pair = (item.filed_from_project_id, item.project_id)
+            if pair not in contracts:
+                contracts[pair] = project_links_svc.contract_for_filed_item(db, item)
+            state.append(["contract", contracts[pair]])
+        text = json.dumps(state, default=_canonical, separators=(",", ":"))
+        out[item.id] = hashlib.blake2b(text.encode(), digest_size=12).hexdigest()
+    return out
+
+
 def get_item_details(db: Session, item_id: str, readable: list[str] | None = None) -> dict | None:
     from app.models import Link, MemoryShard, Request
 
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
         return None
+    # Taken BEFORE the reads below. A write that commits between the two then leaves newer
+    # content under an older version, which costs one extra read; the other order would file
+    # old content under the new version, and a caller would keep it (GRPH-2795).
+    version = item_versions(db, [item], readable)[item.id]
     # Query by the RESOLVED id, never the caller's string. `item_id` may be any form
     # that resolves — a key rendered under the project's current tag, a retired tag, or
     # a pre-tag legacy id — while these columns hold the frozen stored id. Using the
@@ -4330,6 +4482,7 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
 
     out = item_dict(item)
     out.update({
+        "version": version,
         "reference_documents": documents_svc.references_for(db, item_id=item.id),
         "description": item.description,
         "blocker": item.blocker,
