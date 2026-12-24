@@ -825,16 +825,18 @@ def test_a_planner_session_still_narrows(client, auth):
                         "sign_off"}, names
 
 def _dispatch_blocks() -> dict[str, str]:
-    """Each tool's dispatch branch, from its `if name == "x"` to the next one."""
+    """Each tool's handler, from its `def tool_x(` to the end of that function."""
     import pathlib
     import re
 
     src = (pathlib.Path(__file__).resolve().parent.parent
            / "app" / "mcp_server.py").read_text(encoding="utf-8")
-    starts = [(m.group(1), m.start()) for m in re.finditer(r'if name == "(\w+)"', src)]
-    assert len(starts) > 20, "found almost no dispatch branches — this test is reading nothing"
-    return {n: src[s:(starts[i + 1][1] if i + 1 < len(starts) else len(src))]
-            for i, (n, s) in enumerate(starts)}
+    blocks = {m.group(1): m.group(0)
+              for m in re.finditer(r"^def tool_(\w+)\(.*\n(?:(?:[ \t].*)?\n)*", src, re.M)}
+    from app import mcp_server as m
+
+    assert set(blocks) == set(m.TOOL_HANDLERS), "a handler this test cannot read"
+    return blocks
 
 
 def test_a_tool_that_reads_the_resolved_project_declares_it():

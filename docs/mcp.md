@@ -894,8 +894,9 @@ JSON-RPC error.
 
 ## How it works
 
-- `backend/app/mcp_server.py` — the endpoint, the `TOOLS` schema list, and `_call_tool`
-  dispatch into `services/*`. `GET /api/mcp/tools` (in `routers/analytics.py`) exposes the
+- `backend/app/mcp_server.py` — the endpoint, the `TOOLS` schema list, and `_call_tool`,
+  which authorizes a call and hands it to that tool's own `tool_<name>` handler
+  (`TOOL_HANDLERS`), which calls into `services/*`. `GET /api/mcp/tools` (in `routers/analytics.py`) exposes the
   schemas + live call counts.
 - The same `services/items.py`, `services/memory.py`, `services/links.py`,
   `services/insights.py` power both MCP and the REST routes.

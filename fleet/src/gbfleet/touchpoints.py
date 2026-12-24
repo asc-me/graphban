@@ -203,12 +203,14 @@ def _new_side_lines(diff: str) -> list[int]:
     return lines
 
 
-def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
-    """Public top-level functions and classes as `(name, start, end)`, or None on a parse error.
+def _symbol_ranges(text: str) -> list[tuple[str, int, int]] | None:
+    """Top-level functions and classes as `(name, start, end)`, or None on a parse error.
 
-    Same names the code map sends (`cli` `python_symbols`): skip a leading `_`. The range
-    is the whole def, so a method change belongs to its class. None means the file could
-    not be parsed, which the caller records as the whole file.
+    Private ones count too (GRPH-2813): skipping a leading `_` made a change in one private
+    helper reserve its whole file. This records what changed; whether the code map can place
+    the name is the server's question. The range is the whole def, so a method change
+    belongs to its class. None means the file could not be parsed, which the caller records
+    as the whole file.
     """
     try:
         tree = ast.parse(text)
@@ -217,8 +219,6 @@ def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
     out: list[tuple[str, int, int]] = []
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if node.name.startswith("_"):
             continue
         end = node.end_lineno or node.lineno
         out.append((node.name, node.lineno, end))
@@ -233,9 +233,9 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
     was read and no Python file in it changed a symbol — non-Python files are the file
     measure's job, not this one's.
 
-    A changed line inside a public top-level function or class records `path::name`,
+    A changed line inside a top-level function or class, private or not, records `path::name`,
     the tightest such range. A changed line outside every one of them, a file that does
-    not parse, or a file with no public symbol records the whole file. The code map has
+    not parse, or a file with no such symbol records the whole file. The code map has
     no line numbers, so the mapping is local; a name the map cannot place is the whole
     file again when the server clusters.
     """
@@ -274,7 +274,7 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
         if show.returncode != 0:
             add(path)
             continue
-        ranges = _public_ranges(show.stdout)
+        ranges = _symbol_ranges(show.stdout)
         lines = _new_side_lines(diff.stdout)
         if ranges is None or not ranges or not lines:
             add(path)
@@ -502,9 +502,9 @@ def collide(a: list[str], b: list[str]) -> list[str]:
 
     Used by `until` to decide which siblings a merged-but-unsigned member holds. The server
     cannot see that case (it does not know the base), so the loop has to judge it, and it
-    judges it by the server's rule: equal, one under the other, a glob match, or a shared
-    parent directory when at least one side is not a named file. A filename pattern is not
-    its parent directory (GRPH-1848): it matches names, not every file beside it. Either
+    judges it by the server's rule: equal, one under the other, a glob match, a symbol and
+    its own file, or a shared parent directory when at least one side is not a named file.
+    A filename pattern is not its parent directory (GRPH-1848): it matches names, not every file beside it. Either
     side EMPTY collides with everything: "declared nothing" is not "disjoint".
     """
     import fnmatch
@@ -537,6 +537,8 @@ def collide(a: list[str], b: list[str]) -> list[str]:
                 continue
             if (nx == ny or nx.startswith(ny + "/") or ny.startswith(nx + "/")
                     or glob_hit(nx, ny)
+                    # The server's `symbol-file`: the whole file reserves every symbol in it.
+                    or _symbol_file(nx) == ny or _symbol_file(ny) == nx
                     or _directory_clause(x, nx, y, ny)):
                 out.append(x)
                 break
