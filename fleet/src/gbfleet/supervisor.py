@@ -3396,6 +3396,12 @@ def _note_staleness(wave: Wave, tree: Worktree, client: Graphban | None = None) 
     if not wave.stale and not wt_mod.refresh_ref(tree.repo, remote, ref):
         wave.stale_unmeasured = f"could not fetch {ref}"
         return
+    # The branch's earlier finding is dropped first, and only here, where a new measurement
+    # replaces it (GRPH-2839). One drain holds one wave across every attempt at an item, so a
+    # conflict the next attempt had merged away still refused the PR and sent the item back.
+    for found in (wave.stale, wave.behind_clean, wave.behind_block, wave.behind_merge,
+                  wave.behind_conflict):
+        found.pop(tree.branch, None)
     behind = wt_mod.behind_ref(tree.repo, tree.base, ref)
     if behind:
         wave.stale[tree.branch] = (behind, ref)
@@ -4499,6 +4505,11 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             # GRPH-2839. A block gets its PR when every piece is done, not at its first push.
             # Asked again after the recheck interval; the reap says it out loud.
             continue
+        if _behind_before_push_propose(wave, child, repo, client):
+            # An earlier attempt was refused for being behind, and this head is not clear of
+            # it yet. Its child holds the claim and is resolving it: a send-back now would
+            # take that claim away. The reap classifies the branch again and says so.
+            continue
         base = proposal_base(child.branch, base_branch)
         propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
         got = wave.proposed.get(child.branch)
@@ -4507,6 +4518,25 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             wave.proposed_on_push[child.branch] = head
             if first:
                 _note_push_ci_wait(wave, client, items, child.branch, head)
+
+
+def _behind_before_push_propose(wave: Wave, child: Child, repo: Path,
+                                client: Graphban | None) -> bool:
+    """Whether an earlier attempt's behind finding still holds a running child's push (GRPH-2839).
+
+    A resumed branch is on the remote the moment its child starts, so the push-propose runs
+    before the child has done anything, with whatever the last attempt's reap recorded. Only
+    a branch with such a finding is measured again; a first push stays classified at reap.
+    Counted from the trunk commit the branch holds now (`own_base`), so a merge the child
+    made itself clears it. A branch that needs the trunk merged in waits for the reap, since
+    the child is still writing this tree.
+    """
+    branch = child.branch
+    if branch not in wave.stale:
+        return False
+    tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
+    _note_staleness(wave, replace(tree, base=tp_mod.own_base(tree)), client)
+    return branch in wave.stale and branch not in wave.behind_clean
 
 
 def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
