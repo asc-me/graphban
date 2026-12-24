@@ -530,7 +530,8 @@ def _block_for(fleet: "Fleet", item_id: str | None) -> "block_mod.Block | None":
         details = fleet.client.call("get_item_details", id=item_id)
     except Exception:  # noqa: BLE001
         return None
-    return block_mod.block_of(details if isinstance(details, dict) else None)
+    details = details if isinstance(details, dict) else None
+    return block_mod.with_bounce(block_mod.block_of(details), details)
 
 
 def _runner_up(resolution: dict | None, matrix=None) -> str:

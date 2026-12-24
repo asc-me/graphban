@@ -5493,6 +5493,13 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         if not isinstance(kind, str) or kind.strip() not in BOUNCE_KINDS:
             raise ValueError(f"kind must be one of {list(BOUNCE_KINDS)}")
         kind = kind.strip()
+    if not unmerged and failure_class == FAILURE_WORK:
+        # GRPH-2839. Only the named pieces of a block are reworked, so a verdict on the work
+        # says which. A delivery bounce (red CI, a conflict) comes from a program that cannot.
+        from app.services import blocks as blocks_svc
+        refusal = blocks_svc.bounce_refusal(item.description or "", reason)
+        if refusal:
+            raise ValueError(refusal)
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -8147,10 +8154,13 @@ def park(db: Session, attempt, *, agent_id: str | None = None,
 #: another item's commits, so the supervisor pushed the tip under a free name. The one
 #: kind that re-points `item.branch`: the PR, the review and the CI attestation all read
 #: that field, and left on the old name they would read the other item's work.
+#: GRPH-2839 adds two for a block: `block_held` (it reached `review` with a piece unfinished,
+#: and goes back to `in_progress` as `undeclared_held` does) and `block_pieces` (the commits
+#: that delivered each piece, for its reviewer).
 OBSERVATION_KINDS = ("cut_from", "pr_opened", "salvage", "withheld", "merged_trunk",
                      "behind_conflict", "undeclared_warned", "undeclared_held",
                      "rule_would_have", "unpushed", "build_outcome", "moved",
-                     "changed_symbols")
+                     "changed_symbols", "block_held", "block_pieces")
 
 #: The prefix of a `moved` note (GRPH-2479), followed by the new branch in backticks.
 BRANCH_MOVED_MARKER = "gbfleet: branch moved to "
@@ -8494,6 +8504,12 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not why:
             raise ObservationError(422, "undeclared_held names the files outside touchpoints")
         return {"kind": "note", "detail": f"gbfleet: `{branch}` held from review — {why}"}
+    if kind in ("block_held", "block_pieces"):
+        why = (reason or "").strip()
+        if not why:
+            raise ObservationError(422, f"{kind} names the block's pieces")
+        said = "held from review" if kind == "block_held" else "block pieces"
+        return {"kind": "note", "detail": f"gbfleet: `{branch}` {said} — {why}"}
     if kind == "changed_symbols":
         paths = _changed_symbol_paths(reason)
         if not paths:
@@ -8544,7 +8560,8 @@ def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> N
 GATE_DIRECTIVES = "gate_directives"
 
 
-def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> None:
+def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str,
+                     gate: str = "touchpoint_gate", then: str = "") -> None:
     """Take a `review` item whose branch the touchpoint gate refused back to `in_progress`
     (GRPH-1591), and tell its builder why.
 
@@ -8558,7 +8575,9 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> No
     already exited is resumed on this branch with the files named rather than rebuilt. A
     `done` item is left alone, as `_send_back_behind` leaves it.
 
-    The directive rides the agent's outbox (`collect_directive`), delivered once.
+    The directive rides the agent's outbox (`collect_directive`), delivered once. `gate` and
+    `then` are its type and next step for the other gate that holds this way, an unfinished
+    block (GRPH-2839).
     """
     if item.status == "done":
         return
@@ -8578,11 +8597,12 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> No
     caps = dict(agent.capabilities or {})
     queued = [d for d in (caps.get(GATE_DIRECTIVES) or []) if d.get("item") != item.key]
     queued.append({
-        "type": "touchpoint_gate",
+        "type": gate,
         "item": item.key,
         "branch": branch,
         "reason": reason,
-        "next": (f"{item.key} is back in_progress and no PR was opened: remove the named "
+        "next": then or (
+                 f"{item.key} is back in_progress and no PR was opened: remove the named "
                  "file(s) from the branch and commit, or declare them with "
                  f"update_item(id=\"{item.key}\", touchpoints=[...]) and a note; then run "
                  "`gbfleet check-touchpoints` and move it to review again"),
@@ -8772,6 +8792,11 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         _send_back_behind(db, item, branch=cleaned, reason=(reason or "").strip())
     if kind == "undeclared_held":
         _hold_undeclared(db, item, branch=cleaned, reason=(reason or "").strip())
+    if kind == "block_held" and item.status == "review":
+        _hold_undeclared(
+            db, item, branch=cleaned, reason=(reason or "").strip(), gate="block_gate",
+            then=(f"{item.key} is back in_progress and no PR was opened: finish the named "
+                  "piece(s), then move it to review again"))
     if kind == "changed_symbols":
         # GRPH-2609. Union only. The declared file touchpoint stays: this records what
         # the diff changed, and it does not shrink the reservation (that is a later item).

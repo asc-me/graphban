@@ -21,13 +21,19 @@ Which pieces are DONE is read from the block's own branch: the commit that finis
 ends with `Block-Piece: <item>/<piece>`. The record is written by the same act that saves
 the work, so a parent stopped at any moment leaves both or neither, and the salvage commit
 (which carries no such line) never marks a half-built piece as finished.
+
+A bounce names the pieces it sends back on a `Pieces: P2, P4` line of its reason
+(GRPH-2839). Before the next parent starts, `reopen` puts an empty commit on the branch with
+one `Block-Reopen: <item>/<piece>` line per named piece, and `done_pieces` reads the newest
+of a piece's two kinds of line. Every other finished piece stays done.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 #: The tiers a block parent may run at, lowest first.
@@ -35,12 +41,20 @@ PARENT_TIERS = ("frontier", "s")
 #: The tier a piece's subagent runs at when nothing marks it higher (GRPH-2838).
 PIECE_TIER = "cheap"
 TRAILER = "Block-Piece"
+#: The line that takes a finished piece back to unfinished, and the one naming the bounce that
+#: did it, so a parent resumed on the same bounce does not reopen what the last one reworked.
+REOPEN_TRAILER = "Block-Reopen"
+BOUNCE_TRAILER = "Block-Bounce"
 #: Each piece adds this share of an item child's wall clock, up to `WALL_CLOCK_MAX` of them.
 WALL_CLOCK_PER_PIECE = 0.5
 WALL_CLOCK_MAX = 6.0
 
 _FENCE = re.compile(r"^```block[ \t]*\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 _OPEN = re.compile(r"^```block[ \t]*$", re.MULTILINE)
+#: The pieces line of a bounce reason. `backend/app/services/blocks.py` checks the same line
+#: when the bounce is made. The two must agree.
+_BOUNCED = re.compile(r"^(?:needs_tier=[\w-]+:[ \t]*)?Pieces:[ \t]*(.+)$",
+                      re.MULTILINE | re.IGNORECASE)
 
 
 class BlockUnreadable(ValueError):
@@ -69,6 +83,10 @@ class Block:
     touchpoints: tuple[str, ...] = ()
     #: The block's acceptance clauses, as decompose recorded them.
     clauses: tuple[str, ...] = ()
+    #: What the item's last bounce sent back: the pieces it names, and a key for that bounce.
+    #: A key with no `bounced` is a send-back that named no piece (red CI, a conflict).
+    bounced: tuple[str, ...] = ()
+    bounce_key: str = ""
 
     def wall_clock(self, item_cap: float) -> float:
         """The parent's cap: longer than an item child's, by the number of pieces."""
@@ -177,29 +195,139 @@ def is_block(details: dict | None) -> bool:
         return True
 
 
+def bounced_pieces(reason: object, block: Block) -> tuple[str, ...]:
+    """The pieces a bounce reason names, in the block's order. () when it names none."""
+    said = {t.rstrip(".") for line in _BOUNCED.findall(str(reason or "").replace("\r\n", "\n"))
+            for t in re.split(r"[,\s]+", line)}
+    return tuple(p.id for p in block.pieces if p.id in said)
+
+
+def with_bounce(block: Block | None, details: dict | None) -> Block | None:
+    """`block` with what the item's last bounce sent back.
+
+    The key covers the reason and how many attempts were bounced, so two bounces with the
+    same words are two bounces, and one bounce read by two parents is one.
+    """
+    reason = str((details or {}).get("bounce_reason") or "").strip()
+    if block is None or not reason:
+        return block
+    brief = (details or {}).get("brief")
+    attempts = brief.get("attempts") if isinstance(brief, dict) else None
+    count = sum(1 for a in attempts or []
+                if isinstance(a, dict) and a.get("outcome") == "bounced")
+    key = hashlib.sha256(f"{count}\n{reason}".encode()).hexdigest()[:16]
+    return replace(block, bounced=bounced_pieces(reason, block), bounce_key=key)
+
+
 def parent_tier(want: str) -> str:
     """`want`, raised to frontier when it is below it."""
     return want if want in PARENT_TIERS else PARENT_TIERS[0]
 
 
-def done_pieces(tree: Path | str, item: str, block: Block) -> tuple[str, ...] | None:
-    """The pieces the checked-out branch records as finished, in the block's order.
-
-    None when git did not answer, which is not "none are done".
-    """
+def _trailers(tree: Path | str, item: str, ref: str) -> list[tuple[str, str, str]] | None:
+    """`(sha, trailer, value)` for each of this item's lines on `ref`, newest first, or None
+    when git did not answer. A bounce line's value is its key; the others' is a piece id."""
+    names = (TRAILER, REOPEN_TRAILER, BOUNCE_TRAILER)
     try:
         got = subprocess.run(
-            ["git", "log", "--format=%B", "--fixed-strings", f"--grep={TRAILER}: {item}/"],
+            ["git", "log", "--topo-order", "--format=%H%n%B%x00", "--fixed-strings",
+             *(f"--grep={name}: {item}/" for name in names), ref, "--"],
             cwd=str(tree), capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     if got.returncode != 0:
         return None
-    line = re.compile(rf"^{re.escape(TRAILER)}: {re.escape(item)}/([\w.-]+)[ \t]*$",
+    line = re.compile(rf"^({'|'.join(names)}): {re.escape(item)}/([\w.-]+)[ \t]*$",
                       re.MULTILINE)
-    said = set(line.findall(got.stdout))
-    return tuple(p.id for p in block.pieces if p.id in said)
+    out = []
+    for entry in got.stdout.split("\0"):
+        sha, _, message = entry.lstrip("\n").partition("\n")
+        out += [(sha, m[1], m[2]) for m in line.finditer(message)]
+    return out
+
+
+def done_pieces(tree: Path | str, item: str, block: Block,
+                ref: str = "HEAD") -> tuple[str, ...] | None:
+    """The pieces the branch records as finished, in the block's order.
+
+    A piece's newest line decides: one reopened by a bounce is unfinished until a later
+    commit finishes it again. None when git did not answer, which is not "none are done".
+    """
+    rows = _trailers(tree, item, ref)
+    if rows is None:
+        return None
+    newest: dict[str, str] = {}
+    for _sha, name, value in rows:
+        if name != BOUNCE_TRAILER:
+            newest.setdefault(value, name)
+    return tuple(p.id for p in block.pieces if newest.get(p.id) == TRAILER)
+
+
+def piece_commits(tree: Path | str, item: str, block: Block,
+                  ref: str = "HEAD") -> dict[str, tuple[str, ...]] | None:
+    """The commits that say they finished each piece, oldest first. None when unread."""
+    rows = _trailers(tree, item, ref)
+    if rows is None:
+        return None
+    return {p.id: tuple(dict.fromkeys(sha for sha, name, value in reversed(rows)
+                                      if name == TRAILER and value == p.id))
+            for p in block.pieces}
+
+
+def unfinished_reason(tree: Path | str, item: str, block: Block, ref: str = "HEAD") -> str:
+    """Why this block may not go to review, naming its unfinished pieces, or ""."""
+    done = done_pieces(tree, item, block, ref)
+    if done is None:
+        return f"{item} is a block and its finished pieces could not be read from {ref}"
+    missing = [p.id for p in block.pieces if p.id not in done]
+    if not missing:
+        return ""
+    return (f"{item} is a block of {len(block.pieces)} pieces and {', '.join(missing)} "
+            f"{'is' if len(missing) == 1 else 'are'} not finished on its branch. A block gets "
+            f"one PR and one review, when every piece is done. Finish each, end the commit "
+            f"that finishes it with `{TRAILER}: {item}/<piece id>`, then move the item to "
+            "review again")
+
+
+def pieces_line(block: Block, commits: dict[str, tuple[str, ...]]) -> str:
+    """The block's pieces with the commits that delivered each, for its reviewer."""
+    return "; ".join(
+        f"{p.id} ({p.job}): " + (", ".join(c[:12] for c in commits.get(p.id) or ())
+                                 or "no commit names it")
+        for p in block.pieces)
+
+
+def reopen(tree: Path | str, item: str, block: Block) -> str:
+    """Record on the checked-out branch that the last bounce sent its named pieces back.
+
+    An empty commit, written once per bounce. Returns why it could not be written, or "".
+    The branch holds it, so a parent that stops halfway leaves the next one a true list, and
+    `gbfleet piece` in the worktree reads the same answer with no credential.
+    """
+    from .worktree import _identity_env
+
+    if not block.bounced:
+        return ""
+    rows = _trailers(tree, item, "HEAD")
+    if rows is None:
+        return "the branch's finished pieces could not be read"
+    if any(name == BOUNCE_TRAILER and value == block.bounce_key for _s, name, value in rows):
+        return ""
+    message = (f"{item}: reopen {', '.join(block.bounced)} after a bounce\n\n"
+               + "".join(f"{REOPEN_TRAILER}: {item}/{pid}\n" for pid in block.bounced)
+               + f"{BOUNCE_TRAILER}: {item}/{block.bounce_key}\n")
+    try:
+        got = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--only",
+             "--no-verify", "-q", "-m", message],
+            cwd=str(tree), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60, env=_identity_env(tree))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if got.returncode != 0:
+        return (got.stderr or got.stdout or "git commit failed").strip()[:200]
+    return ""
 
 
 def _hand_out(lanes: tuple) -> str:
@@ -264,4 +392,16 @@ def clause(block: Block, item: str, done: tuple[str, ...] | None,
                  "as they are; rework one only when the item's bounce reason names it. A "
                  "piece still `to do` may be partly built in a salvage commit: read the "
                  "branch before you start it.\n")
+    if block.bounced and not done:
+        text += (f"The last bounce sent back {', '.join(block.bounced)}, and this branch "
+                 "records no finished piece, so every piece below is yours to finish.\n")
+    elif block.bounced:
+        text += (f"The last bounce sent back {', '.join(block.bounced)}. Rework only those, "
+                 "yourself or by handing them out again (put what the bounce says in the "
+                 "subagent's `--note`), and finish each with its line as "
+                 "before. Do not redo a piece marked DONE: CI and the reviewer judge the "
+                 "block's final head, and a piece that breaks there is named in a bounce.\n")
+    elif block.bounce_key:
+        text += ("The item was sent back and the reason names no piece, so no finished piece "
+                 "was reopened. Fix what the reason says on this branch.\n")
     return text + "Pieces:\n" + "\n".join(lines)
