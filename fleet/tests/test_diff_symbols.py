@@ -1,7 +1,7 @@
 """GRPH-2609: the diff's changed lines, named as the symbols that contain them.
 
 A failed read is None. An empty list means the diff was read and no Python symbol
-changed. Recording the whole file for a line outside every public symbol is the
+changed. Recording the whole file for a line outside every top-level symbol is the
 unknown-must-not-read-as-absent half: a mapping that skipped that line would free
 the file.
 """
@@ -50,18 +50,18 @@ def test_a_method_change_belongs_to_its_class(git_repo: Path):
     assert diff_symbols(tree) == ["pkg/a.py::Box"]
 
 
-def test_a_change_outside_every_public_symbol_records_the_file(git_repo: Path):
+def test_a_change_outside_every_symbol_records_the_file(git_repo: Path):
     before = "X = 1\n\n" + _FOO_BAR
     tree = _branch_with(git_repo, "pkg/a.py", before, before.replace("X = 1", "X = 2"))
     assert diff_symbols(tree) == ["pkg/a.py"]
 
 
-def test_a_private_function_change_records_the_file(git_repo: Path):
+def test_a_private_function_change_names_the_function(git_repo: Path):
     before = "def _hidden():\n    return 1\n\n" + _FOO_BAR
     tree = _branch_with(
         git_repo, "pkg/a.py", before, before.replace("def _hidden():\n    return 1",
                                                       "def _hidden():\n    return 9"))
-    assert diff_symbols(tree) == ["pkg/a.py"]
+    assert diff_symbols(tree) == ["pkg/a.py::_hidden"]
 
 
 def test_a_file_that_does_not_parse_records_the_file(git_repo: Path):
