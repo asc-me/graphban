@@ -145,3 +145,78 @@ def test_a_connector_name_longer_than_any_known_one_is_still_stored():
         view = svc.installation_view(db.get(Installation, iid))
     assert view["connector"] == name and view["supported"] is False
     assert Installation.__table__.c.connector.type.length is None
+
+
+# ---- part 7: a row whose connector this box does not know (GRPH-2848) ------------------------
+
+ROUTE = "/api/settings/installations"
+
+
+def _cache_unsupported(connector: str = "jira") -> str:
+    iid = _id()
+    with SessionLocal() as db:
+        svc.cache_catalog_row(db, {"id": iid, "connector": connector, "shelf": "tracker",
+                                   "holder": "org", "account": "acme", "base_hash": "h1"})
+        db.commit()
+    return iid
+
+
+def test_an_unsupported_row_is_labelled_and_read_only_and_a_known_one_is_not():
+    iid = _cache_unsupported()
+    with SessionLocal() as db:
+        view = svc.installation_view(db.get(Installation, iid))
+        known = svc.installation_view(svc.save_installation(db, connector="github",
+                                                            shelf="forge"))
+        db.rollback()
+    assert view["read_only"] is True
+    assert view["unsupported_label"] == "a connector this version does not support"
+    assert known["read_only"] is False and known["unsupported_label"] is None
+
+
+def test_a_local_save_over_an_unsupported_row_is_refused_and_the_row_is_unchanged():
+    iid = _cache_unsupported()
+    with SessionLocal() as db:
+        with pytest.raises(svc.ReadOnlyInstallation, match="jira"):
+            # Naming a connector the box DOES know must not turn the row into one.
+            svc.save_installation(db, connector="github", shelf="forge",
+                                  account_label="mine", installation_id=iid)
+        db.rollback()
+    with SessionLocal() as db:
+        inst = db.get(Installation, iid)
+        assert (inst.connector, inst.shelf, inst.account_label, inst.base_hash) == \
+            ("jira", "tracker", "acme", "h1")
+
+
+def test_the_route_refuses_an_unknown_connector_naming_it_and_writes_nothing(client, auth):
+    with SessionLocal() as db:
+        before = db.query(Installation).count()
+    r = client.post(ROUTE, json={"connector": "trello", "shelf": "tracker"}, headers=auth)
+    assert r.status_code == 422, r.text
+    assert "trello" in r.json()["detail"]
+    with SessionLocal() as db:
+        assert db.query(Installation).count() == before
+
+
+def test_the_route_refuses_saving_over_an_unsupported_row(client, auth):
+    iid = _cache_unsupported("confluence")
+    r = client.post(ROUTE, json={"connector": "github", "shelf": "forge",
+                                 "installation_id": iid}, headers=auth)
+    assert r.status_code == 409, r.text
+    assert "confluence" in r.json()["detail"]
+    assert r.json()["rule_id"] == "installation.unsupported_read_only"
+    with SessionLocal() as db:
+        assert db.get(Installation, iid).connector == "confluence"
+
+
+def test_the_route_saves_a_known_connector_and_the_page_shows_the_unsupported_row(client, auth):
+    iid = _cache_unsupported("slack")
+    r = client.post(ROUTE, json={"connector": "gitlab", "shelf": "forge",
+                                 "account_label": "acme-gl"}, headers=auth)
+    assert r.status_code == 200, r.text
+    page = client.get(ROUTE, headers=auth).json()
+    rows = {v["id"]: v for shelf in page["shelves"].values() for v in shelf}
+    rows.update({v["id"]: v for v in page["other"]})
+    assert rows[iid]["read_only"] is True
+    assert rows[iid]["unsupported_label"] == svc.UNSUPPORTED_LABEL
+    saved = [v for v in rows.values() if v["account_label"] == "acme-gl"]
+    assert saved and saved[0]["read_only"] is False

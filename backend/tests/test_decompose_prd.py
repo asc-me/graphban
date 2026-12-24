@@ -2575,16 +2575,16 @@ _P104_SHAPE = """\
 A message is a durable record kept in the message store.
 
 ## Sending
-Sending writes into the message store.
+Sending writes into the Message store section.
 
 ## Inbox
-The inbox reads from the message store.
+The inbox reads from the Message store section.
 
 ## Read receipts
-Read receipts mark what the inbox showed, using the message store.
+Read receipts mark what the inbox showed, using the Message store section.
 
 ## Retention
-Retention prunes the message store after Sending has written.
+Retention prunes what the Message store section holds, after Sending has written.
 
 ## Acceptance criteria
 ### Message store
