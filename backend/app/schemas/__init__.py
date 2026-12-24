@@ -1310,7 +1310,7 @@ class ApiKeyAdoptFailedIn(BaseModel):
 
 
 class ApiKeyAdoptConfirmOut(BaseModel):
-    #: The successor (the caller's key) and the key it adopted, now revoked. `adopted` is
+    #: The successor (the caller's key) and the key it adopted, now superseded. `adopted` is
     #: null when the caller's key adopts nothing.
     id: str
     adopted: str | None = None
