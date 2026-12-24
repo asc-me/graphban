@@ -3495,7 +3495,7 @@ def close_prd(
     db.commit()
     from app.services import design_sets as design_svc
 
-    design_svc.freeze_for_prd(db, prd.id)
+    design_svc.freeze_for_prd(db, prd.id, project_id=prd.project_id)
     from app.services import oversight as oversight_svc
 
     # GRPH-P104 S5: a closed PRD makes its link threads read-only; undecided suggestions on
@@ -4264,7 +4264,7 @@ def request_rebaseline(
     db.commit()
     from app.services import design_sets as design_svc
 
-    design_svc.withdraw_spec_gaps(db, prd.id)
+    design_svc.withdraw_spec_gaps(db, prd.id, project_id=prd.project_id)
     db.refresh(prd)
     events_svc.record(
         db, actor_type="agent" if requested_by.startswith("agent:") else "user",
@@ -13041,7 +13041,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             no_acceptance.append(p["section"])
         gate = None
         gate_text = ""
-        gated = design_svc.gating_set(db, prd.id, p["section"])
+        gated = design_svc.gating_set(db, prd.id, p["section"], project_id=prd.project_id)
         if gated is not None:
             gate = design_svc.handoff(db, gated, p["section"])
             gate_text = gate["text"]
@@ -13051,7 +13051,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         design = None
         design_text = ""
         if gate is None:
-            design = design_svc.named_design(db, prd.id, p["section"], body)
+            design = design_svc.named_design(db, prd.id, p["section"], body,
+                                             project_id=prd.project_id)
             if design is not None:
                 design_text = design_svc.design_block(design)
         clock = _lap("design", clock)
@@ -13642,7 +13643,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     for title, text in bodies.items():
         if title in filed or _section_key(title) in _ACCEPTANCE_SECTION_KEYS:
             continue
-        if design_svc.named_design(db, prd.id, title, text) is None:
+        if design_svc.named_design(db, prd.id, title, text,
+                                   project_id=prd.project_id) is None:
             continue
         ui_skipped.append({
             "section": title,
@@ -13654,7 +13656,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         ui_without_design.append("(intro)")
     for title, text in bodies.items():
         if design_svc.mentions_ui(f"{title}\n{text}") and design_svc.named_design(
-                db, prd.id, title, text) is None:
+                db, prd.id, title, text, project_id=prd.project_id) is None:
             ui_without_design.append(title)
     # GRPH-2751. After overrides and the UI split, so the files compared are the
     # ones about to be filed. Dry-run `depends_on` is rewritten to match.
