@@ -1412,6 +1412,9 @@ class SyncProjectState(BaseModel):
     last_push_at: datetime | None = None
     last_push_result: str | None = None  # ok | refused | unknown; None = never pushed
     last_push_reason: str | None = None
+    # GRPH-2803: set when the console's rate limit has refused pushes 5 times in a row.
+    held_by: str | None = None  # rate_limit
+    rate_limit: dict | None = None  # {count, retry_after}
 
 
 class ProjectSyncIn(BaseModel):

@@ -29,14 +29,19 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _held(project_id: str, queued: int, reasons: list[str]) -> str | None:
-    """``budget``, ``retry_after``, ``contract``, or ``None``.
+def _held(project_id: str, queued: int, reasons: list[str],
+          rate_limit: dict | None = None) -> str | None:
+    """``rate_limit``, ``budget``, ``retry_after``, ``contract``, or ``None``.
+
+    A run of ``429``s wins over ``retry_after``: it says the wait is not ending.
 
     A box-wide wait applies to a project only when that project still has
     something unparked to send. A contract park is this project's own rows.
     Anything else parked (too large, invalid) is a reason on ``parked``, not
     a hold of the queue.
     """
+    if rate_limit and queued:
+        return "rate_limit"
     box = flush.box_hold(_now())
     if box == "retry_after" and queued:
         return "retry_after"
@@ -85,6 +90,7 @@ def project_view(db: Session, project_id: str, *, backfill_now: dict | None = No
     """
     mapping = db.get(SyncProject, project_id)
     queue = outbox.project_queue(db, project_id)
+    rate_limit = flush.rate_limit_hold(mapping)
     level = mapping.sync_level if mapping is not None else lifecycle.LEVEL_LOCAL
     permission = mapping.cloud_permission if mapping is not None else None
     when = mapping.last_push_at if mapping is not None else None
@@ -104,7 +110,8 @@ def project_view(db: Session, project_id: str, *, backfill_now: dict | None = No
         "parked": {"count": queue["parked"], "reasons": queue["reasons"]},
         "backlog_bytes": queue["backlog_bytes"],
         "backlog_full": full,
-        "held_by": _held(project_id, queue["queued"], queue["reasons"]),
+        "held_by": _held(project_id, queue["queued"], queue["reasons"], rate_limit),
+        "rate_limit": rate_limit,
         "last_push_at": when,
         "last_push_result": _push_result(mapping),
         # GRPH-1978: the console's choice, the box's own level and what goes out. The console
@@ -183,6 +190,7 @@ def _point(db: Session, project_id: str, cloud_project_id: str, tag: str) -> Non
     row.last_push_at = row.last_push_result = row.last_push_reason = None
     # The console's choice and the level it stored belong to the old cloud project.
     row.console_sync = row.console_home = row.reported_sync = None
+    row.rate_limit_count, row.rate_limit_retry_after = 0, None
     db.commit()
 
 
