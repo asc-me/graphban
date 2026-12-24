@@ -6,6 +6,7 @@ backoff after them, and handing an exited build to review.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -851,6 +852,8 @@ HUNK_CAP = 6000
 REBASE_CONFLICT_MARK = "gbfleet: rebase conflict"
 #: The marker of the note a rebase that could not be attempted or pushed leaves on the item.
 REBASE_FAILED_MARK = "gbfleet: rebase not done"
+#: Before the full sha a conflict handoff started from (GRPH-2843).
+PRE_REBASE_MARK = "Pre-rebase head: "
 
 
 @dataclass
@@ -1068,6 +1071,8 @@ def conflict_handoff(row: dict, merged_row: dict | None, got: SiblingRebase,
         f"{got.old[:12]} does not replay onto {base}. The branch was left at that head, its "
         "last good one, and nothing was pushed.",
         f"Conflicting files: {', '.join(got.files) or 'none named'}.",
+        # GRPH-2843. In full: the recheck of the resolved head is computed against it.
+        f"{PRE_REBASE_MARK}{got.old}.",
         "To the child resolving it: start from that head, rebase it onto the trunk keeping "
         "both sides' intent, and push. If it cannot be resolved, say why in your evidence, "
         "name the conflicting files and hunks, leave your partial attempt on a salvage "
@@ -1369,6 +1374,575 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
     return out
 
 
+# ---- GRPH-2843: recheck only the hunks a conflicted rebase changed --------------------------
+#
+# P143 "Re-review of conflicted hunks". A sibling whose rebase conflicted is resolved by a
+# child and comes back to review on a new head. The drain then records which hunks the
+# resolution changed, so a reviewer rechecks those and not the whole item.
+#
+# Owner decisions (2026-12-23) this follows:
+# - The record is a `recheck` evidence entry: the new head commit and a list of
+#   {path, start_line, end_line}. The reviewer's brief carries the same list (the server
+#   builds it from the entry), and the drain posts it as a comment on the branch's open PR.
+# - The entry and the comment also carry the resolution as a unified diff, from the
+#   pre-rebase head to the resolved head, limited to those hunks.
+# - Line ranges are read against the commit the entry records. A branch that moves again
+#   gets a new entry for its own head.
+# - The review never stalls on this. What could not be computed is said on the item, and
+#   the review of that head is a full one.
+#
+# "The hunks the resolution changed" is asked of git, not of the child: the lines of the
+# resolved head that differ from what git makes of the pre-rebase head on the trunk commit
+# the resolved head sits on. A conflict leaves markers in that mechanical result, so every
+# conflicted region differs; so does anything else the child wrote while resolving. What
+# git replays on its own is in neither list, which is the part the earlier sign-off covers.
+# One narrowing: a conflict resolved by keeping the trunk's lines whole and adding one run
+# beside them (two items appending at the same place) lists the run, not the trunk's lines.
+# Measured on this repository: without it a 3-line append conflicting with GRPH-2842's
+# section was one 467-line hunk of code that had already merged.
+
+RECHECK_KIND = "recheck"
+#: The resolution diff quoted in the entry and the PR comment is cut here.
+RECHECK_DIFF_CAP = 8000
+#: Lines of the diff kept either side of a listed range, as `git diff` keeps by default.
+RECHECK_DIFF_CONTEXT = 3
+#: The note left once the PR comment for a head is posted, so a restarted drain does not
+#: post it again.
+RECHECK_COMMENT_MARK = "gbfleet: recheck hunks posted"
+#: The note left when the hunks of a head could not be computed.
+RECHECK_UNREAD_MARK = "gbfleet: recheck not computed"
+#: A branch with no head noted since its conflict is fetched at most this often.
+RECHECK_FETCH_SECONDS = 60.0
+#: A PR comment that fails is tried this many times per head, then named and left.
+RECHECK_COMMENT_TRIES = 3
+#: What the Merger's bounce of a signed-off item says when its PR conflicts (`propose._merge`).
+MERGE_CONFLICT_PHRASES = ("conflicts with the base in", "rebase onto the base conflicts in")
+MERGER_REOPEN_MARK = "gbfleet: reopened to next"
+
+_PRE_REBASE = re.compile(re.escape(PRE_REBASE_MARK) + r"([0-9a-f]{7,40})\b")
+_HANDOFF_AT = re.compile(r" at ([0-9a-f]{7,40}) does not replay onto ")
+_HUNK_AT = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass
+class RecheckState:
+    """What one drain run remembers about the recheck entries it wrote."""
+
+    #: `(item, head)` whose entry is on the item, written by this run or found there.
+    recorded: set = field(default_factory=set)
+    #: `(item, head)` whose PR comment is posted.
+    commented: set = field(default_factory=set)
+    #: `(item, head)` to the number of PR comments that failed.
+    comment_fails: dict = field(default_factory=dict)
+    #: `(item, head)` already said to be unreadable, so a poll does not repeat it.
+    unread: set = field(default_factory=set)
+    #: Item to when its branch was last fetched for want of a noted head.
+    fetched: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Recheck:
+    """What the recheck pass did for one review row."""
+
+    item: str
+    branch: str
+    head: str
+    old: str
+    #: `recorded`, `unread` (the hunks could not be computed) or `commented`.
+    outcome: str
+    hunks: tuple = ()
+    reason: str = ""
+
+
+def hunk_label(hunk: dict) -> str:
+    """How a hunk is named, in prose and in a sign-off: `path:start-end`."""
+    return f"{hunk['path']}:{hunk['start_line']}-{hunk['end_line']}"
+
+
+def conflicted_from(row: dict) -> tuple[str, int]:
+    """`(head, index)`: the head the row's open conflicted rebase started from, and where
+    in its evidence the conflict is recorded. `("", -1)` when it has none.
+
+    Two records open one. A sibling rebase that conflicted leaves the handoff note, which
+    names the head. The Merger's bounce of a signed-off item whose PR conflicts names
+    none: that head is the commit the sign-off before it attests. A sign-off stored after
+    either one answered it.
+    """
+    old, at, signed = "", -1, ""
+    for index, entry in enumerate(row.get("evidence") or []):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") == "attestation":
+            if str(entry.get("adapter") or "") == SIGN_OFF_ADAPTER:
+                signed = str(entry.get("commit") or "").strip()
+                old, at = "", -1
+            continue
+        detail = str(entry.get("detail") or "")
+        if REBASE_CONFLICT_MARK in detail:
+            found = _PRE_REBASE.search(detail) or _HANDOFF_AT.search(detail)
+            if found:
+                old, at = found.group(1), index
+        elif (detail.startswith(MERGER_REOPEN_MARK) and signed
+              and any(phrase in detail for phrase in MERGE_CONFLICT_PHRASES)):
+            old, at = signed, index
+    return old, at
+
+
+def _head_after(row: dict, index: int) -> str:
+    """The last head a `gbfleet: head is` note names after evidence position `index`."""
+    later = {"evidence": (row.get("evidence") or [])[index + 1:]}
+    heads = _noted_heads(later)
+    return heads[-1] if heads else ""
+
+
+def _diff_files(text: str) -> dict[str, dict]:
+    """A unified diff as `{path: {"head": [lines], "hunks": [(o, oc, n, nc, [lines])],
+    "removed": bool}}`, in the order the diff lists the files."""
+    files: dict[str, dict] = {}
+    cur: dict | None = None
+    for line in (text or "").splitlines():
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git "):]
+            # `a/<path> b/<path>` with renames off: both halves are the same path.
+            path = rest[2:2 + max((len(rest) - 5) // 2, 0)]
+            cur = files.setdefault(path, {"head": [], "hunks": [], "removed": False})
+            cur["head"].append(line)
+            continue
+        if cur is None:
+            continue
+        found = _HUNK_AT.match(line)
+        if found:
+            o, oc, n, nc = (int(found.group(1)), int(found.group(2) or 1),
+                            int(found.group(3)), int(found.group(4) or 1))
+            cur["hunks"].append((o, oc, n, nc, [line]))
+        elif cur["hunks"]:
+            cur["hunks"][-1][4].append(line)
+        else:
+            if line.startswith("+++ /dev/null"):
+                cur["removed"] = True
+            cur["head"].append(line)
+    return files
+
+
+def _conflict_blocks(text: str) -> list[tuple[int, int, list[str]]]:
+    """`(first, last, ours)` for each conflict block git left in a merged file: its 1-based
+    inclusive line span, and the lines of its first side (the trunk's, as the replay is
+    asked)."""
+    blocks: list[tuple[int, int, list[str]]] = []
+    start = 0
+    ours: list[str] = []
+    in_ours = False
+    for number, line in enumerate((text or "").splitlines(), 1):
+        if line.startswith("<<<<<<< ") and not start:
+            start, ours, in_ours = number, [], True
+        elif start and in_ours and (line == "=======" or line.startswith("||||||| ")):
+            in_ours = False
+        elif line.startswith(">>>>>>> ") and start:
+            blocks.append((start, number, ours))
+            start = 0
+        elif start and in_ours:
+            ours.append(line)
+    return blocks
+
+
+def _inserted_run(ours: list[str], got: list[str]) -> tuple[int, int] | None:
+    """Where `got` is `ours` with ONE run of lines put into it: that run's 0-based inclusive
+    span in `got`. None when `ours` is not all there in order, or more than one run was added.
+
+    Both sides appending at the same place is the usual conflict, and its resolution keeps
+    the trunk's lines whole and puts the branch's beside them. The trunk's lines were
+    reviewed with the item that merged them, so only the run that was added is new. A
+    resolution that drops or edits a trunk line, weaves the two sides together, or adds
+    nothing (it took the trunk's side and dropped the branch's) is read whole.
+    """
+    if len(got) <= len(ours):
+        return None
+    head = 0
+    while head < len(ours) and got[head] == ours[head]:
+        head += 1
+    tail = 0
+    while tail < len(ours) - head and got[-1 - tail] == ours[-1 - tail]:
+        tail += 1
+    if head + tail != len(ours):
+        return None
+    return head, len(got) - tail - 1
+
+
+def _changed_ranges(hunks: list[tuple], blocks: list[tuple],
+                    resolved: list[str] | None = None) -> list[tuple[int, int]]:
+    """New-side line ranges a zero-context diff changed, each conflict block as ONE range.
+
+    `hunks` are `(old start, old count, new start, new count)` of a diff from the merged
+    file git wrote (markers and all) to the resolved file. A resolution that keeps lines
+    from either side breaks one conflict into several small hunks, and the reviewer has to
+    read the block whole, so a block is mapped to the span it became. With `resolved` (the
+    resolved file's lines), a block that is the trunk's side with one run added is narrowed
+    to that run (`_inserted_run`). A hunk outside any block is its own range. A pure
+    deletion has no new line: it points at the line before.
+    """
+    # Half-open intervals: old [o0, o1) became new [n0, n1).
+    spans = []
+    for o, oc, n, nc in hunks:
+        o0 = o if oc else o + 1
+        n0 = n if nc else n + 1
+        spans.append((o0, o0 + oc, n0, n0 + nc))
+
+    def shift(upto: int, *, closing: bool) -> int:
+        moved = 0
+        for o0, o1, n0, n1 in spans:
+            inserted_here = o0 == o1 == upto
+            if o1 <= upto and not (closing and inserted_here):
+                moved += (n1 - n0) - (o1 - o0)
+        return moved
+
+    ranges: list[tuple[int, int]] = []
+    absorbed: set[int] = set()
+    for first, last, *side in blocks:
+        a, b = first, last + 1
+        for i, (o0, o1, _n0, _n1) in enumerate(spans):
+            if (o0 < o1 and a <= o0 and o1 <= b) or (o0 == o1 and a < o0 < b):
+                absorbed.add(i)
+        start, end = a + shift(a, closing=False), b + shift(b, closing=True)
+        run = (_inserted_run(side[0], resolved[start - 1:end - 1])
+               if side and resolved is not None and end > start else None)
+        if run is not None:
+            ranges.append((start + run[0], start + run[1]))
+        else:
+            ranges.append((start, end - 1) if end > start else (max(start - 1, 1),) * 2)
+    for i, (_o0, _o1, n0, n1) in enumerate(spans):
+        if i in absorbed:
+            continue
+        ranges.append((n0, n1 - 1) if n1 > n0 else (max(n0 - 1, 1),) * 2)
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def resolution_hunks(repo: Path, old: str, new: str, trunk: str) -> tuple[list[dict], str, str]:
+    """`(hunks, diff, why)`: the hunks of `new` that resolving `old`'s rebase changed.
+
+    `hunks` are `{path, start_line, end_line}` on `new`: where it differs from what git
+    makes of `old` on the trunk commit `new` sits on. `diff` is the unified diff from `old`
+    to `new`, cut down to the hunks that touch them. `why` is set, and the other two are
+    empty, when that could not be computed: an unread answer, never "no hunks". A file with
+    no line to point at (removed, or binary) is listed with lines 0-0.
+    """
+    repo = Path(repo)
+    old_sha, new_sha = _sha(repo, old), _sha(repo, new)
+    if not old_sha or not new_sha:
+        missing = old if not old_sha else new
+        return [], "", f"commit {missing[:12]} is not in this clone"
+    onto = (_g(repo, "merge-base", new_sha, trunk).stdout or "").strip()
+    if not onto:
+        return [], "", f"{new_sha[:12]} shares no history with {trunk}"
+    was_on = (_g(repo, "merge-base", old_sha, trunk).stdout or "").strip()
+    if onto == was_on:
+        return [], "", (f"{new_sha[:12]} sits on the same {trunk} commit as {old_sha[:12]} "
+                        f"({onto[:12]}), so it is not a rebase of it")
+    replay = _g(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                onto, old_sha)
+    out = (replay.stdout or "").splitlines()
+    if replay.returncode not in (0, 1) or not out or not out[0].strip():
+        why = (replay.stderr or replay.stdout or "").strip()[:200]
+        return [], "", f"git could not replay {old_sha[:12]} onto {onto[:12]} ({why})"
+    tree = out[0].strip()
+    conflicted = {name.strip() for name in out[1:] if name.strip()}
+    quiet = ("-c", "core.quotePath=false", "diff", "--no-color", "--no-renames",
+             "--no-ext-diff")
+    delta = _g(repo, *quiet, "--unified=0", tree, new_sha)
+    if delta.returncode != 0:
+        why = (delta.stderr or "").strip()[:200]
+        return [], "", f"git could not compare the replay with {new_sha[:12]} ({why})"
+    hunks: list[dict] = []
+    for path, parts in _diff_files(delta.stdout).items():
+        rows = [h[:4] for h in parts["hunks"]]
+        if parts["removed"] or not rows:
+            hunks.append({"path": path, "start_line": 0, "end_line": 0})
+            continue
+        blocks: list[tuple] = []
+        resolved: list[str] | None = None
+        if path in conflicted:
+            blocks = _conflict_blocks(_g(repo, "show", f"{tree}:{path}").stdout or "")
+            shown = _g(repo, "show", f"{new_sha}:{path}")
+            resolved = (shown.stdout or "").splitlines() if shown.returncode == 0 else None
+        for lo, hi in _changed_ranges(rows, blocks, resolved):
+            hunks.append({"path": path, "start_line": lo, "end_line": hi})
+    return hunks, _resolution_diff(repo, old_sha, new_sha, hunks), ""
+
+
+def _clip_hunk(o: int, n: int, body: list[str], spans: list[tuple[int, int]]) -> list[str]:
+    """One diff hunk cut down to the lines within `RECHECK_DIFF_CONTEXT` of a listed range.
+
+    A diff from the pre-rebase head carries everything the trunk brought in, and git joins
+    that to a listed range next to it as one hunk: three lines a branch appended after a
+    section that merged came with all of that section. Each piece kept gets its own `@@`
+    header, so the line numbers still read against the two commits.
+    """
+    rows: list[tuple[int, int, str]] = []
+    old_no, new_no = o, n
+    for line in body[1:]:
+        rows.append((old_no, new_no, line))
+        mark = line[:1]
+        if mark == "\\":
+            continue
+        if mark != "+":
+            old_no += 1
+        if mark != "-":
+            new_no += 1
+    keep = [any(lo - RECHECK_DIFF_CONTEXT <= at <= hi + RECHECK_DIFF_CONTEXT
+                for lo, hi in spans) for _old, at, _line in rows]
+    if all(keep):
+        return body
+    out: list[str] = []
+    i = 0
+    while i < len(rows):
+        if not keep[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(rows) and keep[j]:
+            j += 1
+        part = rows[i:j]
+        oc = sum(1 for _o, _n, line in part if line[:1] not in ("+", "\\"))
+        nc = sum(1 for _o, _n, line in part if line[:1] not in ("-", "\\"))
+        # A side with no line is written the way git writes it: the line before.
+        out.append(f"@@ -{part[0][0] if oc else part[0][0] - 1},{oc} "
+                   f"+{part[0][1] if nc else part[0][1] - 1},{nc} @@")
+        out.extend(line for _o, _n, line in part)
+        i = j
+    return out
+
+
+def _resolution_diff(repo: Path, old: str, new: str, hunks: list[dict]) -> str:
+    """The unified diff from `old` to `new`, limited to the lines around `hunks`."""
+    if not hunks:
+        return ""
+    wanted: dict[str, list[tuple[int, int]]] = {}
+    for h in hunks:
+        wanted.setdefault(h["path"], []).append((h["start_line"], h["end_line"]))
+    full = _g(repo, "-c", "core.quotePath=false", "diff", "--no-color", "--no-renames",
+              "--no-ext-diff", old, new, "--", *sorted(wanted))
+    if full.returncode != 0:
+        return ""
+    files = _diff_files(full.stdout)
+    lines: list[str] = []
+    for path in sorted(wanted):
+        parts = files.get(path)
+        spans = wanted[path]
+        if parts is None:
+            lines.append(f"# {path}: unchanged from {old[:12]}; the resolution kept the "
+                         "branch's own side")
+            continue
+        whole = any(lo == 0 for lo, _hi in spans)
+        kept: list[str] = []
+        shown: set[tuple[int, int]] = set()
+        for _o, _oc, n, nc, body in parts["hunks"]:
+            last = n + max(nc, 1) - 1
+            touching = {(lo, hi) for lo, hi in spans if lo <= last and n <= hi}
+            if whole:
+                kept.extend(body)
+            elif touching:
+                kept.extend(_clip_hunk(_o, n, body, sorted(touching)))
+                shown |= touching
+        lines.extend(parts["head"])
+        lines.extend(kept)
+        for lo, hi in spans:
+            if lo and (lo, hi) not in shown:
+                lines.append(f"# {path}:{lo}-{hi}: unchanged from {old[:12]}; the "
+                             "resolution kept the branch's own side")
+    text = "\n".join(lines)
+    if len(text) > RECHECK_DIFF_CAP:
+        text = (text[:RECHECK_DIFF_CAP]
+                + f"\n# cut at {RECHECK_DIFF_CAP} characters; `git diff {old[:12]} "
+                  f"{new[:12]} -- {' '.join(sorted(wanted))}` shows the rest")
+    return text
+
+
+def recheck_entry(row: dict, old: str, head: str, base: str, hunks: list[dict],
+                  diff: str) -> dict:
+    """The `recheck` evidence entry: the contract the server, the brief and the reviewer read."""
+    item, branch = str(row.get("id") or ""), str(row.get("branch") or "")
+    listed = ", ".join(hunk_label(h) for h in hunks)
+    lines = [
+        f"gbfleet: recheck after a conflicted rebase: {item}'s branch {branch} went from "
+        f"{old[:12]} to {head} onto {base}. "
+        + (f"{len(hunks)} hunk(s) of that head differ from what git replays on its own: "
+           f"{listed}."
+           if hunks else "That head is exactly what git replays on its own: no hunk to recheck.")
+        + f" Line ranges are read against {head[:12]}, not a later head.",
+    ]
+    if diff:
+        lines.append(f"Resolution diff, {old[:12]}..{head[:12]}, limited to those hunks:\n{diff}")
+    return {"kind": RECHECK_KIND, "commit": head, "from_commit": old,
+            "hunks": [dict(h) for h in hunks], "detail": "\n\n".join(lines)}
+
+
+def _recheck_recorded(row: dict, head: str) -> dict | None:
+    """The row's `recheck` entry for `head`, or None."""
+    for entry in reversed(row.get("evidence") or []):
+        if (isinstance(entry, dict) and entry.get("kind") == RECHECK_KIND
+                and _same_head(str(entry.get("commit") or ""), head)):
+            return entry
+    return None
+
+
+def _noted(row: dict, mark: str, head: str) -> bool:
+    for entry in row.get("evidence") or []:
+        detail = str(entry.get("detail") or "") if isinstance(entry, dict) else ""
+        if mark in detail and head[:12] in detail:
+            return True
+    return False
+
+
+def recheck_comment(item: str, entry: dict) -> str:
+    """The PR comment that lists the hunks to recheck, from the entry itself."""
+    head = str(entry.get("commit") or "")
+    hunks = entry.get("hunks") or []
+    detail = str(entry.get("detail") or "")
+    prose, _, diff = detail.partition("\n\n")
+    lines = [f"**{item}: recheck after a conflicted rebase** (head `{head[:12]}`)", "", prose, ""]
+    lines += [f"- `{hunk_label(h)}`" for h in hunks] or ["- no hunk to recheck"]
+    if diff:
+        title, _, patch = diff.partition("\n")
+        lines += ["", title, "", "```diff", patch, "```"]
+    return "\n".join(lines)
+
+
+def _gh_comment(repo: Path, selector: str, body: str) -> tuple[bool, str]:
+    """Post `body` on the PR `selector`. `(posted, why not)`."""
+    from . import propose as propose_mod
+
+    try:
+        done = propose_mod._gh(repo, "pr", "comment", selector, "--body", body)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"gh could not run: {exc}"
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or "").strip().splitlines()
+        return False, tail[-1][:200] if tail else f"gh exited {done.returncode}"
+    return True, ""
+
+
+def _write_evidence(planner: Graphban, item: str, entry: dict, agent_id: str,
+                    what: str) -> bool:
+    args: dict = {"id": item, "evidence": [entry]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("recheck_unrecorded", item=item,
+                     detail=f"{item}: {what} was not recorded: {exc}")
+        return False
+    return True
+
+
+def record_rechecks(planner: Graphban, repo: Path, base: str, rows: list[dict], *,
+                    remote: str = "origin", agent_id: str = "",
+                    state: RecheckState | None = None,
+                    comment: Callable[[Path, str, str], tuple[bool, str]] | None = None,
+                    ) -> list[Recheck]:
+    """Write the `recheck` entry of every review row that came back from a conflicted rebase.
+
+    `rows` are the rows in `review` this pass read. One whose latest conflict (a sibling
+    rebase handed to a child, or the Merger's bounce of a signed-off PR) has no sign-off
+    after it, and whose branch now sits on a newer trunk commit, gets one entry for its
+    head: the hunks the resolution changed and the resolution diff. The same list is
+    posted once on the branch's open PR. Nothing here moves an item or holds a review:
+    when the hunks cannot be computed, the item says so and its review is a full one.
+    """
+    repo = Path(repo)
+    state = state if state is not None else RecheckState()
+    post = comment or _gh_comment
+    out: list[Recheck] = []
+    for row in rows or []:
+        item, branch = str(row.get("id") or ""), str(row.get("branch") or "")
+        if not item or not branch or str(row.get("status") or "review") != "review":
+            continue
+        old, at = conflicted_from(row)
+        if not old:
+            continue
+        head = _head_after(row, at)
+        if not head or not _sha(repo, head):
+            # No head noted since the conflict, or one this clone has not got: ask the
+            # remote, and not on every poll.
+            now = time.monotonic()
+            if now - state.fetched.get(item, float("-inf")) >= RECHECK_FETCH_SECONDS:
+                state.fetched[item] = now
+                _g(repo, "fetch", "-q", remote,
+                   f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+            head = (_sha(repo, head) if head else "") or _sha(repo, f"{remote}/{branch}")
+        else:
+            head = _sha(repo, head)
+        if not head or _same_head(head, old):
+            continue
+        key = (item, head)
+        entry = _recheck_recorded(row, head)
+        if entry is None and key not in state.recorded and key not in state.unread:
+            if not _sha(repo, old):
+                _g(repo, "fetch", "-q", remote, old)
+            hunks, diff, why = resolution_hunks(repo, old, head, base)
+            known = dict(item=item, branch=branch, head=head, old=old)
+            if why:
+                state.unread.add(key)
+                if not _noted(row, RECHECK_UNREAD_MARK, head):
+                    _write_evidence(planner, item, {
+                        "kind": "note",
+                        "detail": f"{RECHECK_UNREAD_MARK} for {head[:12]}: {why}. No hunk "
+                                  "list narrows this review: it is a full review of that "
+                                  "head."}, agent_id, "the unread recheck")
+                observe.emit("recheck", item=item, branch=branch, commit=head,
+                             outcome="unread",
+                             detail=f"{item}: the hunks its conflicted rebase changed were "
+                                    f"not computed: {why}")
+                out.append(Recheck(**known, outcome="unread", reason=why))
+                continue
+            entry = recheck_entry(row, old, head, base, hunks, diff)
+            if not _write_evidence(planner, item, entry, agent_id, "the recheck entry"):
+                continue
+            state.recorded.add(key)
+            observe.emit("recheck", item=item, branch=branch, commit=head,
+                         outcome="recorded", hunks=[hunk_label(h) for h in hunks],
+                         detail=f"{item}: {len(hunks)} hunk(s) to recheck at {head[:12]} "
+                                f"after its conflicted rebase from {old[:12]}")
+            out.append(Recheck(**known, outcome="recorded",
+                               hunks=tuple(hunk_label(h) for h in hunks)))
+        if entry is None:
+            continue
+        state.recorded.add(key)
+        # The comment goes on this branch's own open PR. The merged item's PR gets nothing.
+        if key in state.commented or _noted(row, RECHECK_COMMENT_MARK, head):
+            state.commented.add(key)
+            continue
+        url = _recorded_pr_url(row)
+        if not url or state.comment_fails.get(key, 0) >= RECHECK_COMMENT_TRIES:
+            continue
+        posted, why = post(repo, url, recheck_comment(item, entry))
+        if not posted:
+            fails = state.comment_fails.get(key, 0) + 1
+            state.comment_fails[key] = fails
+            observe.emit("recheck", item=item, branch=branch, commit=head,
+                         outcome="comment_failed",
+                         detail=f"{item}: the recheck comment was not posted on {url} "
+                                f"({why})"
+                                + ("; not tried again" if fails >= RECHECK_COMMENT_TRIES
+                                   else ""))
+            continue
+        state.commented.add(key)
+        _write_evidence(planner, item, {
+            "kind": "note",
+            "detail": f"{RECHECK_COMMENT_MARK} for {head[:12]} as a comment on {url}"},
+            agent_id, "the recheck comment note")
+        out.append(Recheck(item=item, branch=branch, head=head, old=old, outcome="commented"))
+    return out
+
+
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
-from .until_merge import _empty_branch_reason, _no_change_needed, _noted_heads  # noqa: E402
+from .until_merge import (  # noqa: E402
+    _empty_branch_reason, _no_change_needed, _noted_heads, _recorded_pr_url,
+)
+from .propose import SIGN_OFF_ADAPTER  # noqa: E402
