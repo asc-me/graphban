@@ -54,6 +54,11 @@ uv venv --python 3.12 .venv && uv pip install -e ".[dev]"
 docker compose up --build                # web :8080, api :8000; starts EMPTY by design
 ```
 
+**Keep the output small; it stays in an agent's context for the rest of the run.** Run pytest
+with `-q --tb=short`, keep only the failure summary (`… | tail -n 30`), and rerun only the
+failing node ids. Bound `git log` with `-n`, run `git diff --stat` before opening one file's
+diff, and read files by line range instead of whole or twice.
+
 CI (`.github/workflows/ci.yml`) runs each of these on every PR, gated by
 `dorny/paths-filter` so a web-only PR does not pay for two backend suites. A change is not done
 until both database engines pass — SQLite and Postgres have separate vector-search
