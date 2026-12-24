@@ -164,14 +164,32 @@ def test_a_done_dependency_with_no_attested_commit_is_ignored(tmp_path):
     assert (absent, unknown) == ([], [])
 
 
-def test_a_failed_lookup_is_not_evidence_of_anything(tmp_path):
+def test_a_failed_lookup_holds_and_names_the_exception(tmp_path, monkeypatch):
+    """GRPH-2891. Two empty lists read exactly like "nothing missing", so an exception from
+    `related_work` (a 3.4 MB reply timing out, say) used to wave the item through.
+
+    Sabotage: return `([], [])` from the except branch again → absent is empty, no event."""
+    from gbfleet import observe
+
     repo = _repo(tmp_path)
+    heard = []
+    monkeypatch.setattr(observe, "emit", lambda event, **f: heard.append((event, f)))
 
     class Broken:
         def call(self, tool, **kw):
             raise RuntimeError("server down")
 
-    assert deps.check(Broken(), "SA-420", repo, "main") == ([], [])
+    absent, unknown = deps.check(Broken(), "SA-420", repo, "main")
+
+    assert unknown == []
+    [entry] = absent
+    assert "RuntimeError" in entry["unresolved"] and "server down" in entry["unresolved"]
+    [(event, fields)] = heard
+    assert event == "dependency_check_failed"
+    assert fields["item"] == "SA-420" and "server down" in fields["detail"]
+    said = deps.hold_text("SA-420", absent, "main")
+    assert "server down" in said and deps.is_hold(said)
+    assert "SA-420" in deps.explain("SA-420", absent, "main")
 
 
 def test_no_base_checks_nothing(tmp_path):
@@ -272,20 +290,46 @@ def test_an_open_pr_with_unmerged_sha_is_still_absent(tmp_path, monkeypatch):
     assert unknown == []
 
 
-def test_an_unreachable_forge_is_unknown_not_absent(tmp_path, monkeypatch):
-    """`gh` could not run. The PR might be merged; we cannot tell. Unknown, not absent —
-    collapsing this to absent would refuse waves on a machine without `gh`."""
+def test_an_unreachable_forge_holds_for_the_cycle(tmp_path, monkeypatch):
+    """GRPH-2891 (was GRPH-868's "unknown, not absent"). `gh` rate-limited: the PR might be
+    merged or might be an open draft. Spawning on that unknown is how GRPH-2838's child sat
+    eight minutes waiting for GRPH-2837's code. It holds, and the reason says the merge state
+    could not be read. Sabotage: append to `unknown` again → absent is empty."""
+    from gbfleet import observe
     from gbfleet import propose as propose_mod
 
     repo = _repo(tmp_path)
     stranded = _branch_commit(repo, "dep-branch")
-    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, "gh could not run"))
+    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, "API rate limit exceeded"))
+    heard = []
+    monkeypatch.setattr(observe, "emit", lambda event, **f: heard.append((event, f)))
 
     absent, unknown = deps.check(
         Planner([_dep_with_pr("SA-417", stranded)]), "SA-420", repo, "main")
 
-    assert absent == [], "an unreachable forge is not evidence the PR is unmerged"
-    assert [d["id"] for d in unknown] == ["SA-417"]
+    assert [d["id"] for d in absent] == ["SA-417"]
+    assert unknown == []
+    assert "could not be read" in absent[0]["unresolved"]
+    assert [e for e, _ in heard] == ["dependency_merge_state_unread"]
+    assert "could not be read" in deps.waiting_on(absent, "main")
+
+
+def test_a_done_dependency_with_an_open_draft_pr_and_no_ancestry_holds(tmp_path, monkeypatch):
+    """GRPH-2891 acceptance 3, the GRPH-2837 shape: done, PR #3723 an open draft, commit not
+    an ancestor of the base."""
+    from gbfleet import propose as propose_mod
+
+    repo = _repo(tmp_path)
+    stranded = _branch_commit(repo, "grph-2837")
+    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (
+        {"state": "OPEN", "isDraft": True, "number": 3723}, ""))
+
+    absent, unknown = deps.check(
+        Planner([_dep_with_pr("GRPH-2837", stranded)]), "GRPH-2838", repo, "main")
+
+    assert [(d["id"], d["pr"]) for d in absent] == [("GRPH-2837", "#3723")]
+    assert unknown == []
+    assert "unresolved" not in absent[0]
 
 
 def test_no_pr_at_all_with_unmerged_sha_is_still_absent(tmp_path, monkeypatch):
