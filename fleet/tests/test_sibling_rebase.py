@@ -9,7 +9,9 @@ Sabotage: make `rebase_branch` skip the push -> the clean test fails; drop the `
 check -> the live-child test fails; put the remote in front of the base again
 (`origin/origin/main`) -> the loop test and every test that rebases fail; mark a failed
 rebase as acted on, or drop its note -> the failed-rebase test fails; forget the head this
-run pushed -> the second-merge test fails.
+run pushed -> the second-merge test fails; settle a rebase whose item write was refused
+(GRPH-2899) -> the refused-handoff and refused-note tests fail; drop the loop's own
+`settle_owed` call -> the refused-write loop test fails.
 """
 from __future__ import annotations
 
@@ -292,7 +294,7 @@ def test_an_exited_child_does_not_hold_the_rebase(tmp_path):
 
 # ---- the wiring: `until._loop` calls it with the ref it holds -------------------------------
 
-def _loop_box(items, calls):
+def _loop_box(items, calls, refuse=None):
     """The planner and supervisor of a `--line` run whose board holds `items` and nothing
     to spawn."""
     import json
@@ -328,6 +330,8 @@ def _loop_box(items, calls):
             row = items.get(args.get("id"))
             return _mcp(dict(row), rid) if row else _error("not_found", "no such item", rid)
         if tool == "update_item":
+            if refuse is not None and refuse(args):
+                return _error("conflict", "refused once", rid)
             it = items[args["id"]]
             it.setdefault("evidence", []).extend(_stored(args.get("evidence")))
             if args.get("status"):
@@ -362,11 +366,10 @@ def _loop_box(items, calls):
             Graphban("http://gb.invalid", KEY, allowed=ALLOWED_TOOLS, transport=transport))
 
 
-def test_the_drain_loop_rebases_a_sibling_when_a_merge_lands(
-        tmp_path, scripts, state, monkeypatch):
-    """`until._loop` itself makes the call, with the base it holds: `wave_base.ref`, which
-    is `origin/main`. Putting the remote in front of that ref again resolves nothing, and
-    every sibling then comes back `failed` with nothing pushed."""
+def _run_loop(tmp_path, scripts, state, monkeypatch, refuse=None):
+    """One `--line` run in which MRG-1 lands on the first tick and no other merge does.
+
+    Returns the clone, the sibling's old head, the merge commit and the sibling's row."""
     from gbfleet import propose as propose_mod
     from gbfleet import supervisor as sup
     from gbfleet import until as until_mod
@@ -378,7 +381,7 @@ def test_the_drain_loop_rebases_a_sibling_when_a_merge_lands(
     items = {"SIB-1": dict(_row(status="next"), line_id="L1", touchpoints=["shared.txt"],
                            pr=None)}
     calls: list = []
-    planner, supervisor = _loop_box(items, calls)
+    planner, supervisor = _loop_box(items, calls, refuse)
 
     def tick(self, wave, **kw):
         """The merger landed MRG-1 this tick: `sha` is its merge commit on the trunk."""
@@ -404,15 +407,42 @@ def test_the_drain_loop_rebases_a_sibling_when_a_merge_lands(
         limits=sup.Limits(max_workers=1, max_children=3), merge=True, line="L1",
         base_branch="main",
     )
+    return repo, old, sha, items["SIB-1"]
+
+
+def test_the_drain_loop_rebases_a_sibling_when_a_merge_lands(
+        tmp_path, scripts, state, monkeypatch):
+    """`until._loop` itself makes the call, with the base it holds: `wave_base.ref`, which
+    is `origin/main`. Putting the remote in front of that ref again resolves nothing, and
+    every sibling then comes back `failed` with nothing pushed."""
+    repo, old, sha, sibling = _run_loop(tmp_path, scripts, state, monkeypatch)
 
     tip = _remote_tip(repo, "gb/sib")
     assert tip != old, "the loop left the sibling branch where it was"
     assert subprocess.run(["git", "merge-base", "--is-ancestor", sha, tip],
                           cwd=repo).returncode == 0
-    notes = [e["detail"] for e in items["SIB-1"]["evidence"]]
+    notes = [e["detail"] for e in sibling["evidence"]]
     assert any(f"gbfleet: head is {tip}" in n and "onto origin/main" in n for n in notes)
     assert not any("origin/origin" in n for n in notes)
-    assert items["SIB-1"]["status"] == "next"
+    assert sibling["status"] == "next"
+
+
+def test_the_drain_loop_writes_a_refused_note_without_another_merge(
+        tmp_path, scripts, state, monkeypatch):
+    refused: list = []
+
+    def refuse(args):
+        if not refused and "gbfleet: rebased" in str(args.get("evidence")):
+            refused.append(args)
+            return True
+        return False
+
+    repo, old, _, sibling = _run_loop(tmp_path, scripts, state, monkeypatch, refuse)
+
+    tip = _remote_tip(repo, "gb/sib")
+    assert refused and tip != old
+    notes = [e["detail"] for e in sibling["evidence"]]
+    assert len([n for n in notes if f"gbfleet: head is {tip}" in n]) == 1
 
 
 # ---- a rebase that could not be done, and a head this run moved ------------------------------
@@ -600,3 +630,139 @@ def test_a_failed_sibling_that_left_the_board_is_not_tried_for_ever(tmp_path):
                               rows=[_row(status="done")], state=state)
 
     assert gone == [] and state.retry == set()
+
+
+# ---- an item write the server refused (GRPH-2899) -------------------------------------------
+
+class _Board(_Planner):
+    """A planner over stored rows. The next `refusals` item writes fail; with `lost`, they
+    are stored and only the reply is lost."""
+
+    def __init__(self, *rows, refusals=1, lost=False):
+        super().__init__({r["id"]: r for r in rows})
+        self.refusals, self.lost = refusals, lost
+
+    def call(self, name, **kw):
+        from gbfleet.client import ServerUnreachable
+
+        if name == "update_item":
+            refused = self.refusals > 0
+            self.refusals -= refused
+            if not refused or self.lost:
+                row = self.details[kw["id"]]
+                row["evidence"] = row["evidence"] + kw["evidence"]
+                row["status"] = kw.get("status", row["status"])
+            if refused:
+                raise ServerUnreachable("no reply", tool="update_item")
+        return super().call(name, **kw)
+
+
+def _conflicted(tmp_path):
+    _, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({5: "sibling side\n"}))
+    return repo, old, _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n"}))
+
+
+def _clean(tmp_path):
+    _, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    return repo, old, _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+
+
+def _passes(planner, repo, sha, state, n, **kw):
+    """`n` passes, each over the rows the board holds then."""
+    return [ur.rebase_siblings(planner, repo, BASE, _merged(sha),
+                               rows=[dict(planner.details["SIB-1"])], state=state, **kw)
+            for _ in range(n)]
+
+
+def _details(planner):
+    return [e["detail"] for e in planner.details["SIB-1"]["evidence"]]
+
+
+def test_a_conflict_whose_handoff_was_refused_is_handed_off_once_on_the_next_pass(tmp_path):
+    repo, old, sha = _conflicted(tmp_path)
+    planner, state = _Board(_row()), ur.RebaseState()
+
+    _passes(planner, repo, sha, state, 1)
+    assert planner.details["SIB-1"]["status"] == "review" and _details(planner) == []
+    assert ("MRG-1", "SIB-1") not in state.acted
+
+    _passes(planner, repo, sha, state, 3)
+
+    assert planner.details["SIB-1"]["status"] == "next"
+    (note,) = _details(planner)
+    assert ur.REBASE_CONFLICT_MARK in note and old[:12] in note and "sibling side" in note
+    assert ("MRG-1", "SIB-1") in state.acted and state.owed == {}
+    assert _remote_tip(repo, "gb/sib") == old
+
+
+def test_a_clean_rebase_whose_note_was_refused_is_noted_on_the_next_pass(tmp_path):
+    repo, old, sha = _clean(tmp_path)
+    planner, state = _Board(_row()), ur.RebaseState()
+
+    _passes(planner, repo, sha, state, 1)
+    tip = _remote_tip(repo, "gb/sib")
+    assert tip != old and _details(planner) == []
+
+    _passes(planner, repo, sha, state, 3)
+
+    (note,) = _details(planner)
+    assert f"gbfleet: head is {tip}" in note
+    # A restarted drain reads the branch as its own push.
+    assert ur.recorded_head(planner.details["SIB-1"], "") == tip
+    assert planner.details["SIB-1"]["status"] == "review" and state.owed == {}
+
+
+def test_a_write_whose_reply_was_lost_is_not_made_twice(tmp_path):
+    for n, setup in enumerate((_conflicted, _clean)):
+        (tmp_path / str(n)).mkdir()
+        repo, _, sha = setup(tmp_path / str(n))
+        planner, state = _Board(_row(), lost=True), ur.RebaseState()
+
+        _passes(planner, repo, sha, state, 3)
+
+        assert len(_details(planner)) == 1 and state.owed == {}
+
+
+def test_an_owed_head_is_not_noted_once_the_branch_has_moved_on(tmp_path):
+    """Written late, it would become the latest recorded head and name the wrong commit."""
+    repo, _, sha = _clean(tmp_path)
+    planner, state = _Board(_row()), ur.RebaseState()
+    _passes(planner, repo, sha, state, 1)
+    git(repo, "checkout", "-q", "-b", "gb/sib", "origin/gb/sib")
+    _write(repo, "other.txt", "child\n", "a child pushed")
+    git(repo, "push", "-q", "origin", "gb/sib")
+
+    _passes(planner, repo, sha, state, 1)
+
+    assert _details(planner) == [] and state.owed == {}
+
+
+def test_an_owed_handoff_leaves_a_live_child_and_a_blocked_item_alone(tmp_path):
+    repo, _, sha = _conflicted(tmp_path)
+    planner, state = _Board(_row()), ur.RebaseState()
+    _passes(planner, repo, sha, state, 1)
+
+    planner.details["SIB-1"]["status"] = "blocked"
+    _passes(planner, repo, sha, state, 1)
+    assert planner.details["SIB-1"]["status"] == "blocked" and state.owed
+
+    planner.details["SIB-1"]["status"] = "in_progress"
+    child = SimpleNamespace(branch="gb/sib", held_items=["SIB-1"],
+                            process=SimpleNamespace(poll=lambda: None))
+    _passes(planner, repo, sha, state, 1, live=[child])
+    assert planner.details["SIB-1"]["status"] == "in_progress"
+    assert _details(planner) == [] and state.owed == {}
+
+
+def test_a_write_refused_the_same_way_every_pass_is_logged_once(tmp_path, monkeypatch):
+    repo, _, sha = _conflicted(tmp_path)
+    events: list = []
+    monkeypatch.setattr(ur.observe, "emit", lambda event, **kw: events.append(event))
+    planner, state = _Board(_row(), refusals=4), ur.RebaseState()
+
+    _passes(planner, repo, sha, state, 4)
+    assert events.count("sibling_rebase_unrecorded") == 1 and state.owed
+    _passes(planner, repo, sha, state, 1)
+    assert planner.details["SIB-1"]["status"] == "next" and state.owed == {}
