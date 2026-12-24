@@ -345,6 +345,22 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     target = target_project_id.strip() if isinstance(target_project_id, str) else ""
     if not home or not target or target == home:
         return None
+    from app.services import project_links as project_links_svc
+
+    # GRPH-2896: a live link target→home already lets this key file a fix in
+    # `target`, so the caller knows the link exists. Saying "there is no project
+    # link" here contradicts the filing it just made; name the link and what it
+    # reaches instead.
+    if project_links_svc.find(db, home, target) is None:
+        back = project_links_svc.find(db, target, home)
+        if back is not None and back.removed_at is None:
+            return (
+                f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
+                f"{home} file a fix on {target} and read back, edit or note only the "
+                f"items {home} filed there; {tool} on any other {target} item needs a "
+                f"link from {home} to {target}, which a planner on {home} creates with "
+                f"create_project_link(to_project_id={target!r})"
+            )
     if tool == "link_items":
         if (link_type or "dependency") != "dependency":
             return None
@@ -352,8 +368,6 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
         return None
     if target not in writable_project_ids(db, key.user_id):
         return None
-    from app.services import project_links as project_links_svc
-
     if project_links_svc.find(db, home, target) is not None:
         return None
     return (
