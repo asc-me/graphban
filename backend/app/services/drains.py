@@ -1023,23 +1023,29 @@ def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
     return out
 
 
+def _lease_holder(lease: DrainLease, now: datetime) -> dict:
+    """One owner and branch tip for both a lease refusal and the cycle's roster.
+
+    A host looking at an outstanding delegation must be able to distinguish a
+    lease on the same head from a branch which has moved since it was recorded.
+    """
+    expires = _aware(lease.expires_at)
+    return {
+        "item": lease.item_key,
+        "agent_id": lease.agent_id,
+        "host": lease.host,
+        "branch": lease.branch,
+        "head": lease.head,
+        "expires_at": expires.isoformat() if expires else None,
+        "live": _live(expires, now),
+    }
+
+
 def leases_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
     """Every leased item: who holds it and whether the lease is still live. A lapsed row is
     reported `live: false` until another host takes it or a person clears it."""
     now = now or datetime.now(timezone.utc)
-    out = []
-    for lease in drain.leases:
-        expires = _aware(lease.expires_at)
-        out.append({
-            "item": lease.item_key,
-            "agent_id": lease.agent_id,
-            "host": lease.host,
-            "branch": lease.branch,
-            "head": lease.head,
-            "expires_at": expires.isoformat() if expires else None,
-            "live": _live(expires, now),
-        })
-    return out
+    return [_lease_holder(lease, now) for lease in drain.leases]
 
 
 def _lease_drain(db: Session, project_id: str, drain_ref: str) -> Drain:
@@ -1223,8 +1229,7 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         if row.agent_id == agent_id:
             continue
         if _live(row.expires_at, now):
-            held_by.append({"item": key, "host": row.host, "agent_id": row.agent_id,
-                            "expires_at": _aware(row.expires_at).isoformat()})
+            held_by.append(_lease_holder(row, now))
         elif row.branch and not takeover:
             lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
                            "branch": row.branch, "head": row.head,
@@ -1260,9 +1265,8 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
     except (IntegrityError, _LeaseRaced):
         db.rollback()
         holders = db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
-        refused["held_by"] = [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id,
-                               "expires_at": _aware(r.expires_at).isoformat()}
-                              for r in holders if r.agent_id != agent_id]
+        refused["held_by"] = [_lease_holder(r, now) for r in holders
+                              if r.agent_id != agent_id]
         return refused
     db.commit()
     return {"drain": drain.name, "drain_id": drain.id, "granted": True, "held_by": [],

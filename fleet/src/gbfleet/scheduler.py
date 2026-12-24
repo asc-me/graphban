@@ -36,8 +36,12 @@ outlives one: an item that changed PRD, or a scope added to the record, is seen 
 """
 from __future__ import annotations
 
+import json
+import os
+import time
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterable
 
 #: The statuses a cluster member can be in (the server's pool: claimable plus review).
@@ -238,9 +242,200 @@ def order(clusters: list[dict], scopes: Iterable[Scope]) -> list[dict]:
     return sorted(clusters, key=lambda c: rank(c, by_key))
 
 
+@dataclass
+class Verification:
+    """A read-only replay of one project's verification queue (GRPH-2955).
+
+    Opt a project in by listing its exact --project ID in GB_VERIFY_OBSERVE_PROJECTS
+    (comma separated). Nothing here claims a lease, pushes, or starts a job.
+    The optional state/verification-capacity.json is a measured snapshot, e.g.
+    {"core":{"org/repo":{"main":{"expires_at":1798143000,"free_runners":2,
+      "heads":{"<sha>":{"demand":1,"pending_updates":0}}}}}}.
+    Expiry is Unix seconds. An unmeasured head or pool has no capacity verdict.
+    """
+
+    project: str
+    agent: str
+    base: str
+    rows: dict[str, dict]
+    checked: dict[str, tuple[str, str]]
+    drains: list[dict] = field(default_factory=list)
+    capacity: dict = field(default_factory=dict)
+    withheld: dict[str, str] = field(default_factory=dict)
+    delegated: set[str] = field(default_factory=set)
+    spend: dict = field(default_factory=dict)
+
+    @classmethod
+    def start(cls, project: str, agent: str, base: str, rows: list[dict]) -> Verification | None:
+        if not rows or not project:
+            return None
+        enabled = {p.strip() for p in os.environ.get("GB_VERIFY_OBSERVE_PROJECTS", "").split(",")}
+        if project not in enabled:
+            return None
+        # Called BEFORE review.staff_every_row may widen the usual P143 pass.
+        found = {r["id"]: r for r in rows if r.get("id") and r.get("project_id") == project}
+        if not found:
+            return None
+        return cls(project, agent, base, found, dict.fromkeys(found, ("unread", "")))
+
+    def read_capacity(self, state: Path | None) -> None:
+        self.capacity = {}
+        if state is None:
+            return
+        try:
+            data = json.loads((state / "verification-capacity.json").read_text())
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and isinstance(data.get(self.project), dict):
+            self.capacity = data[self.project]
+
+    def _measurement(self, repo: str, head: str, now: float):
+        """A missing, expired or malformed sample cannot create runner slots."""
+        def obj(value):
+            return value if isinstance(value, dict) else {}
+
+        def count(value, minimum=0):
+            return value if type(value) is int and value >= minimum else None
+
+        pool = obj(obj(self.capacity.get(repo)).get(self.base))
+        expires = pool.get("expires_at")
+        if (not repo or not self.base or type(expires) not in (int, float)
+                or not now < expires < float("inf")):
+            return None, None, None
+        estimate = obj(obj(pool.get("heads")).get(head)) if head else {}
+        return (count(pool.get("free_runners")), count(estimate.get("demand"), 1),
+                count(estimate.get("pending_updates")))
+
+    def decisions(self, scopes: list[Scope], now: float) -> list[dict]:
+        """Prefer unblocking work, then ready updates, lower demand and older claims.
+
+        A review claim is distinct from the builder named by claimed_by. Only the
+        live ledger merger for this scope may be the prospective submitter. The
+        next cycle reconstructs the plan from scratch, including lease expiry.
+        """
+        from .spend import drain_verdict
+
+        allowed = {(s.kind, s.key) for s in scopes}
+        records, leased = {}, {}
+        for record in self.drains:
+            if record.get("project_id") != self.project:
+                continue
+            # A joined drain supplies its own latest verdict (including a failed
+            # read). Single-scope runs use the same verdict from the cached record.
+            spend = self.spend or drain_verdict(record.get("spend"))
+            for scope in record.get("scopes") or []:
+                scope_id = (scope.get("kind"), scope.get("scope"))
+                if scope_id in allowed:
+                    records[scope_id] = (record, spend)
+            for lease in record.get("leases") or []:
+                if lease.get("item") in self.rows:
+                    leased[lease["item"]] = lease
+
+        def scope_of(row):
+            return ("line", row["line_id"]) if row.get("line_id") else ("prd", row.get("prd_id"))
+
+        scoped = [row for row in self.rows.values() if scope_of(row) in allowed]
+        unblocks = Counter()
+        for row in scoped:
+            deps = row.get("blocked_by")
+            # The normal review pass already read the dependency page. Its
+            # memoized refusal names the blockers when full rows omit them.
+            refusal = self.withheld.get(row["id"], "")
+            prefix = "dependencies_open: depends on "
+            if deps is None and refusal.startswith(prefix):
+                deps = refusal[len(prefix):].partition(", which ")[0].split(", ")
+            unblocks.update(deps or [])
+        queue = []
+        submitted = {}
+        for row in scoped:
+            key = row["id"]
+            kind, scope = scope_of(row)
+            record, spend = records.get((kind, scope), ({}, {}))
+            repo = row.get("repo") or record.get("repo")
+            ci, head = self.checked[key]
+            lease = leased.get(key, {})
+            merger = record.get("merger") or {}
+            owner = merger.get("agent_id") if merger.get("live") is True else None
+            reconsider = "next_cycle"
+            free, demand, pending = self._measurement(repo, head, now)
+
+            reason = spend.get("stop_all") or (spend.get("stopped") or {}).get(scope)
+            if row.get("review_claimed_by"):
+                owner, reason = row["review_claimed_by"], "review in progress"
+            elif lease.get("live") is True:
+                owner, reason = lease.get("agent_id"), "outstanding delegation"
+                reconsider = lease.get("expires_at") or reconsider
+            elif lease.get("branch"):
+                reason = "lapsed branch needs P143 takeover check"
+            elif key in self.delegated:
+                reason = "outstanding delegation"
+                owner = self.agent
+            elif not reason:
+                reason = (self.withheld.get(key) or row.get("review_needs_person")
+                          or row.get("blocker") or ("blocked dependency" if row.get("blocked_by") else ""))
+            if not reason:
+                if ci == "pending":
+                    reason = "verification in progress"
+                elif ci == "green":
+                    reason = "already verified"
+                elif ci != "unknown" or not head:
+                    reason = f"P143 check: {ci}"
+                elif row.get("head_commit") and row["head_commit"] != head:
+                    reason = "head moved"
+                elif record.get("repo") and record["repo"] != repo:
+                    reason = "outside the drain repository"
+                elif not owner:
+                    reason = "no live merger lease"
+                elif owner != self.agent:
+                    reconsider = merger.get("expires_at") or reconsider
+            # Two scoped items can share a PR. An already running head wins
+            # even when its sibling sorts earlier or the runner data are stale.
+            if head and ci in ("pending", "green"):
+                submitted[repo, head] = owner
+            repair = kind == "line" and row.get("kind") == "fix"
+            priority = (not repair, -unblocks[key], bool(pending), demand or float("inf"),
+                        row.get("claimed_at") or float("inf"), key)
+            queue.append((priority, dict(item=key, project_id=self.project, repo=repo,
+                                         base=self.base, head=head, ci=ci, owner=owner,
+                                         lease_head=lease.get("head"), lease_branch=lease.get("branch"),
+                                         reconsider=reconsider, reason=reason, demand=demand,
+                                         pending_updates=pending, free_runners=free,
+                                         capacity="unknown" if free is None else "measured")))
+        # Compute the same queue on either host. A foreign owner's place in it
+        # consumes the same measured demand even though this host would wait.
+        left = {}
+        result = []
+        for _, candidate in sorted(queue):
+            repo, head = candidate["repo"], candidate["head"]
+            demand, free = candidate["demand"], candidate["free_runners"]
+            if candidate["reason"]:
+                decision = "hold"
+            elif (repo, head) in submitted:
+                candidate["owner"] = submitted[repo, head]
+                decision, candidate["reason"] = "hold", "same head already queued"
+            elif free is None or demand is None or candidate["pending_updates"] is None:
+                decision, candidate["reason"] = "unknown", "capacity, demand or pending updates unknown"
+            elif demand > left.setdefault(repo, free):
+                decision, candidate["reason"] = "hold", "runner demand exceeds capacity"
+            else:
+                left[repo] -= demand
+                submitted[repo, head] = candidate["owner"]
+                if candidate["owner"] != self.agent:
+                    decision, candidate["reason"] = "hold", "another merger"
+                else:
+                    decision = "admit"
+                    candidate["reason"] = ("consolidate pending updates after P143 checks"
+                                           if candidate["pending_updates"] else "capacity available")
+            result.append({**candidate, "would": decision})
+        return result
+
+
 def cycle(planner, scopes: list[Scope], *, ours: set[str] | None = None,
-          leased: dict[str, dict] | None = None, **kw) -> dict:
-    """The drain's divvy for one cycle: whole-project clusters, restricted, held, ordered."""
+          leased: dict[str, dict] | None = None,
+          verification: Verification | None = None, **kw) -> dict:
+    """Plan seats normally or replay scoped verification without reading the ledger again."""
+    if verification is not None:
+        return {"verification": verification.decisions(scopes, time.time())}
     return arrange(planner, planner.call("collision_clusters", **kw) or {}, scopes, ours=ours,
                    leased=leased)
 
