@@ -2753,8 +2753,13 @@ def _check_touchpoints(args) -> int:
         if client is not None:
             client.close()
 
+    # GRPH-2958: a file declared only by `file::symbol` is judged by the symbols changed in it,
+    # as the supervisor's gate judges it. Read only when such a declaration is there.
+    symbols = (tp_mod.checkout_symbols(args.path)
+               if any("::" in d for d in args.declared or []) else None)
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
+        symbols=symbols,
     )
     foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
     said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)

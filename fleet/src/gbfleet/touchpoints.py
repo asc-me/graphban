@@ -22,6 +22,7 @@ import ast
 import re
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 
 from . import ts_symbols
 from .worktree import Worktree, default_ref, is_ancestor, is_seat_relative, remote_for
@@ -328,10 +329,15 @@ def covers(area: str, path: str) -> bool:
     import posixpath
 
     area = (area or "").strip()
-    # A `file::symbol` declaration (block decomposition) names a symbol inside one file.
-    # The measurement is a list of PATHS and cannot say which symbol changed, so the file
-    # is the finest grain this check can decide: the declaration covers its file (GRPH-2958).
-    # Whether the edit stayed inside the symbol is a question for review, not this gate.
+    path = (path or "").strip()
+    # A measured `path::name` (a `diff_symbols` entry) is covered by that same declared
+    # symbol, or by whatever covers its file (GRPH-2958).
+    if "::" in path:
+        if "::" in area:
+            return area.lower() == path.lower()
+        path = path.split("::", 1)[0]
+    # A `file::symbol` declaration (block decomposition) covers its file here: a path says
+    # nothing of which symbol changed. Which symbols did is `undeclared(symbols=...)`'s job.
     if "::" in area:
         area = area.split("::", 1)[0]
     area = area.rstrip("/").lower()
@@ -565,7 +571,8 @@ def collide(a: list[str], b: list[str]) -> list[str]:
     return out
 
 
-def undeclared(measured: list[str], declared: list[str]) -> list[str]:
+def undeclared(measured: list[str], declared: list[str],
+               symbols: list[str] | None = None) -> list[str]:
     """Measured paths that no declared touch-area covers (GRPH-785).
 
     The partition that keeps two workers off the same file is computed from `touchpoints`.
@@ -576,10 +583,46 @@ def undeclared(measured: list[str], declared: list[str]) -> list[str]:
     An item that declared NOTHING is not drift: its areas were predicted server-side, which
     is a known-lower-confidence state the board already marks, and reporting every file it
     touched would bury the real cases.
+
+    `symbols` (`diff_symbols` of the same branch) adds `off_symbol`: an edit outside the
+    declared symbols of a file declared only by symbol. None leaves it at the file.
     """
     if not declared:
         return []
-    return sorted(p for p in (measured or []) if not any(covers(a, p) for a in declared))
+    out = {p for p in (measured or []) if not any(covers(a, p) for a in declared)}
+    if symbols is not None:
+        out |= set(off_symbol(measured, declared, symbols))
+    return sorted(out)
+
+
+def off_symbol(measured: list[str], declared: list[str], symbols: list[str]) -> list[str]:
+    """Changes outside the declared symbols of a file declared ONLY by `file::symbol`
+    (GRPH-2958).
+
+    `symbols` is `diff_symbols` for the same branch. For each measured file that a symbol
+    declaration covers and no file, directory or glob declaration does, every entry it has
+    there must be a declared symbol: `path::other` is reported as it is, and a bare `path`
+    (a change outside every symbol, or a file that does not parse) is reported as the file.
+    A file with no entry was not read by symbol (an uncommitted change, a language
+    `diff_symbols` does not parse) and stays covered by its file, as `covers` says.
+    """
+    syms = [a.strip() for a in declared if "::" in (a or "")]
+    if not syms:
+        return []
+    plain = [a for a in declared if "::" not in (a or "")]
+    entries: dict[str, list[str]] = {}
+    for e in symbols or []:
+        entries.setdefault(e.split("::", 1)[0], []).append(e)
+    out: list[str] = []
+    for p in measured or []:
+        if any(covers(a, p) for a in plain) or not any(covers(a, p) for a in syms):
+            continue
+        for e in entries.get(p, []):
+            if "::" not in e:
+                out.append(p)
+            elif not any(covers(a, e) for a in syms):
+                out.append(e)
+    return sorted(set(out))
 
 
 def overlaps(touched_by_branch: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -618,6 +661,26 @@ def measure_checkout(path: str) -> list[str]:
     names = set(git("diff", "--name-only", base or "HEAD").split())
     names |= set(git("ls-files", "--others", "--exclude-standard").split())
     return sorted(f for f in names if not is_seat_relative(f))
+
+
+def checkout_symbols(path: str) -> list[str] | None:
+    """`diff_symbols` for the checkout at `path`, from its merge-base with the trunk to HEAD
+    (GRPH-2958). Committed work only, as the supervisor's gate reads it. None when unread."""
+    import subprocess
+
+    def git(*a: str) -> str:
+        proc = subprocess.run(["git", *a], cwd=path, capture_output=True, text=True)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    top = git("rev-parse", "--show-toplevel")
+    head = git("rev-parse", "HEAD")
+    if not top or not head:
+        return None
+    ref = default_ref(top, remote_for(top))
+    base = git("merge-base", ref, "HEAD") if ref else ""
+    if not base:
+        return None
+    return diff_symbols(Worktree(path=Path(path), branch=head, repo=Path(top), base=base))
 
 
 def foreign_in_checkout(path: str, item: str) -> tuple[list[tuple[str, list[str]]], set[str]]:
@@ -672,7 +735,8 @@ def foreign_in_checkout(path: str, item: str) -> tuple[list[tuple[str, list[str]
     return foreign, theirs - ours
 
 
-def gate_missing(measured: list[str], declared: list[str], *, ignore=None) -> list[str]:
+def gate_missing(measured: list[str], declared: list[str], *, ignore=None,
+                 symbols: list[str] | None = None) -> list[str]:
     """The files the PR gate will refuse this branch for, told while the child can still act
     (GRPH-1393). The supervisor's gate runs after the child exits, so its refusal reached nobody
     who could fix it; this is the same comparison (`undeclared`), runnable by the child.
@@ -681,7 +745,7 @@ def gate_missing(measured: list[str], declared: list[str], *, ignore=None) -> li
     The message that tells the child how to declare lives in the CLI: this module reports and
     never writes an item.
     """
-    missing = undeclared(measured, declared)
+    missing = undeclared(measured, declared, symbols)
     if ignore is not None:
         missing = [f for f in missing if not ignore(f)]
     return missing
