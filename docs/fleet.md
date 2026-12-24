@@ -134,7 +134,9 @@ gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphba
   points at Settings → API keys). When the revoke cannot happen (server unreachable, no `gban`
   session, a record that does not match), the unit is still removed but the env file and its
   record are kept, it prints that the key is still live and how to revoke it, and exits 1;
-  running uninstall again retries.
+  running uninstall again retries. The retry asks the server the removed unit named, saved in
+  `<name>.revoke-server`; with no unit and no such file (a key kept by an earlier version) it
+  asks no server and says to revoke the key by hand (GRPH-2800).
 - `service status` prints a `key:` line naming the file the unit loads and whose it is,
   never the key itself.
 
