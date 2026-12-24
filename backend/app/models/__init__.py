@@ -2663,6 +2663,20 @@ class ApiKey(Base):
     # The key that replaced this one (setup replace, adoption, renewal). History: stays
     # set even after the successor is itself revoked.
     successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
+    # Adoption (GRPH-2722, migration 0301). On a NEW key: the unowned key it replaces; the
+    # new key's first successful call revokes that one. NULL = not an adoption successor.
+    adopts_key_id: Mapped[str | None] = mapped_column(
+        ForeignKey("api_keys.id"), nullable=True, index=True)
+    # On an OLD (unowned) key: why the last adoption of it failed, and when. NULL = no
+    # failure recorded — not "adopted"; a key nobody tried to adopt reads the same.
+    adoption_error: Mapped[str | None] = mapped_column(String, nullable=True)
+    adoption_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When this unowned key's 30-day idle window started (GRPH-2722). Migration 0301
+    # stamps it to the moment owners shipped, so a key last used before that still
+    # authenticates on ship day. NULL = the window has not started; `idle_lapse` does
+    # not revoke. Owned keys leave this NULL.
+    unowned_idle_from: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="api_keys", foreign_keys=[user_id])
 

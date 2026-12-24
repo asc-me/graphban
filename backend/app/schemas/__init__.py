@@ -1273,6 +1273,39 @@ class ApiKeyOut(ORMModel):
     revoked_at: datetime | None = None
     revoked_by_user_id: str | None = None
     successor_id: str | None = None
+    # Adoption (GRPH-2722). `unowned` = minted before owners: listed under "No owner" and
+    # adopted in place by the next gban/gbfleet run on the machine holding it.
+    # `adoption_error` set on a live unowned key = "adoption failing", with the last error.
+    unowned: bool = False
+    adopts_key_id: str | None = None
+    adoption_error: str | None = None
+    adoption_failed_at: datetime | None = None
+
+
+class ApiKeyAdoptIn(BaseModel):
+    """The unowned key to adopt, in plaintext: possession is the proof (GRPH-2722)."""
+    key: str = Field(min_length=1, max_length=200)
+
+
+class ApiKeyAdoptOut(BaseModel):
+    #: `owned` — the key already has an owner; nothing was minted. `minted` — a successor
+    #: owned by the caller's session; `plaintext` is returned once.
+    state: Literal["owned", "minted"]
+    id: str
+    adopts_key_id: str | None = None
+    plaintext: str | None = None
+
+
+class ApiKeyAdoptFailedIn(BaseModel):
+    key: str = Field(min_length=1, max_length=200)
+    error: str = Field(min_length=1, max_length=2000)
+
+
+class ApiKeyAdoptConfirmOut(BaseModel):
+    #: The successor (the caller's key) and the key it adopted, now revoked. `adopted` is
+    #: null when the caller's key adopts nothing.
+    id: str
+    adopted: str | None = None
 
 
 class ApiKeyRotate(BaseModel):

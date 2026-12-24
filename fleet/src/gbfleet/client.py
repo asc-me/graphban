@@ -1337,11 +1337,20 @@ def _json_reply(response: httpx.Response) -> dict | None:
 SESSION_REFRESH_PATH = "/api/auth/refresh"
 #: Mints a key. Called once per `drain create`.
 SESSION_API_KEYS_PATH = "/api/api-keys"
+#: Adoption of a key minted before owners (GRPH-2722): the session mints a successor for the
+#: key the machine holds, and records why a swap failed. Both POSTs, both about a key the
+#: caller proves it holds by sending it.
+SESSION_ADOPT_PATH = "/api/api-keys/adopt"
+SESSION_ADOPT_FAILED_PATH = "/api/api-keys/adopt/failed"
 #: Renews an idled-out agent key from the session (GRPH-P137). The box refuses a live key,
 #: so this cannot rotate a key something is using.
 SESSION_RENEW_PATH = "/api/api-keys/renew"
-SESSION_PATHS: frozenset[str] = frozenset(
-    {SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_RENEW_PATH})
+SESSION_PATHS: frozenset[str] = frozenset({
+    SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_ADOPT_PATH,
+    SESSION_ADOPT_FAILED_PATH, SESSION_RENEW_PATH})
+#: The successor's first call, made WITH the successor key (not the session). Answering it is
+#: what revokes the adopted key on the server.
+ADOPT_CONFIRM_PATH = "/api/api-keys/adopt/confirm"
 #: The one READ the session makes: a PRD's coverage (status and `shaped`), which
 #: `drain create` checks before it mints (GRPH-1975). A GET, so it cannot write.
 SESSION_COVERAGE_PATH = "/api/prds/{prd}/coverage"
@@ -1431,6 +1440,15 @@ class LedgerSession:
         return [row for row in payload if isinstance(row, dict)] \
             if isinstance(payload, list) else []
 
+    def adopt_key(self, key: str) -> dict:
+        """Ask for a session-owned successor of `key` (GRPH-2722). `{state: owned}` or
+        `{state: minted, id, adopts_key_id, plaintext}`; the old key stays live."""
+        return self._post(SESSION_ADOPT_PATH, {"key": key})
+
+    def report_adoption_failure(self, key: str, error: str) -> dict:
+        """Mark `key` 'adoption failing' with `error` on the keys page. Nothing retries."""
+        return self._post(SESSION_ADOPT_FAILED_PATH, {"key": key, "error": error[:2000]})
+
     def revoke_key(self, key_id: str) -> None:
         """`DELETE /api/api-keys/{id}`: soft and idempotent on the server (GRPH-788)."""
         self._request("DELETE", SESSION_REVOKE_PATH.format(id=quote(key_id, safe="")))
@@ -1476,6 +1494,93 @@ class LedgerSession:
             raise ToolFailed(path, code=str(response.status_code),
                              message=str(detail or f"HTTP {response.status_code}"))
         return payload if isinstance(payload, dict) else {}
+
+
+# ---- adoption of keys minted before owners (GRPH-2722) ----------------------------------------
+
+
+@dataclass
+class Adoption:
+    """What one adoption attempt did. `key` is the key this run should use from here on.
+
+    `state`:
+    - `adopted` — the successor answered its first call and was written where the old one was.
+    - `unsaved` — the successor answered (so the old key is now revoked) but writing it failed;
+      `key` is the successor, good for this run, and `detail` says what to do.
+    - `failed` — the successor did not answer, or the server refused; the old key is still
+      live and in use, and the failure was recorded on it where the server could be told.
+    - `owned` — the key already has an owner: nothing to adopt.
+    - `dead` — the server holds no live key by that value: nothing to adopt.
+    - `skipped` — no session here, or no server reachable: nothing was tried.
+    """
+
+    state: str
+    key: str
+    detail: str = ""
+
+
+def _confirm_successor(base_url: str, key: str, *, transport: httpx.BaseTransport | None,
+                       timeout: float) -> str:
+    """The successor's first call. "" on success, else why it failed."""
+    try:
+        with httpx.Client(timeout=timeout, transport=transport) as http:
+            response = http.post(base_url.rstrip("/") + ADOPT_CONFIRM_PATH,
+                                 headers={"X-API-Key": key})
+    except httpx.HTTPError as exc:
+        return f"the new key's first call did not reach {base_url}: {exc}"
+    if response.status_code != 200:
+        return (f"the new key's first call was refused: HTTP {response.status_code} "
+                f"{response.text[:200]}")
+    return ""
+
+
+def adopt_in_place(base_url: str, key: str, write, *,
+                   transport: httpx.BaseTransport | None = None,
+                   open_session=None, timeout: float = 15.0) -> Adoption:
+    """Swap `key`, if it was minted before owners, for one owned by this machine's session.
+
+    The order is the owner decision (2026-12-21): mint the successor, make its first call
+    (which revokes the old key on the server), and only then `write(new_key)` into the key
+    file — so until the swap is proven every call uses the old key. A failure is never a
+    retry loop and never blocks: the run keeps the old key, the server is told why, and the
+    next run tries again (owner decision 2026-12-22). Never raises for a network problem.
+    """
+    key = (key or "").strip()
+    if not key.startswith("gb_sk_"):
+        return Adoption("skipped", key, "not a minted agent key")
+    opener = open_session or LedgerSession.open
+    try:
+        session = opener(base_url, transport=transport)
+    except NoSession as exc:
+        return Adoption("skipped", key, f"no gban session on this machine ({exc})")
+    except (ServerUnreachable, ToolFailed) as exc:
+        return Adoption("skipped", key, str(exc))
+    try:
+        out = session.adopt_key(key)
+    except ServerUnreachable as exc:
+        return Adoption("skipped", key, str(exc))
+    except ToolFailed as exc:
+        if exc.code in ("404", "410"):
+            return Adoption("dead", key, str(exc))
+        # 401/422 were recorded on the old key by the server itself.
+        return Adoption("failed", key, str(exc))
+    if out.get("state") != "minted" or not out.get("plaintext"):
+        return Adoption("owned", key)
+    successor = str(out["plaintext"])
+    error = _confirm_successor(base_url, successor, transport=transport, timeout=timeout)
+    if error:
+        try:
+            session.report_adoption_failure(key, error)
+        except (ServerUnreachable, ToolFailed):
+            pass  # the run carries on regardless; the next run tries again
+        return Adoption("failed", key, error)
+    try:
+        write(successor)
+    except OSError as exc:
+        return Adoption("unsaved", successor,
+                        f"the old key is revoked but the new one could not be written ({exc}); "
+                        "this run uses the new key, and `gban setup` mints a fresh one")
+    return Adoption("adopted", successor, str(out.get("id") or ""))
 
 
 # ---- Idle expiry and renewal (GRPH-P137, GRPH-2721) ------------------------------------------
