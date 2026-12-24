@@ -12226,6 +12226,22 @@ def _frontend_home(nodes) -> str:
     return "/".join(common) + "/" if common else ""
 
 
+def _ui_row_touchpoints(db, prd, tps: list[str]) -> list[str]:
+    """The paths a `ui_items` row carries: the UI's own, else the frontend home, else none.
+
+    The UI's own are the given paths under `web/` or under the directory the
+    project's frontend files share. With none of those the row gets that
+    directory, and an empty list when the graph has no frontend file (GRPH-2893).
+    `web/` and `web/src/` were written here as literals: a project with no web
+    tree was shown, and on create filed, an item reserving a tree it does not have.
+    """
+    nodes, _gone = _live_nodes(_graph_for(db, prd.project_id)[0])
+    home = _frontend_home(nodes)
+    own = [t for t in tps
+           if _is_web_touchpoint(t) or (home and t.split("::", 1)[0].startswith(home))]
+    return own or ([home] if home else [])
+
+
 def _stored_api_files(nodes, api: str, clauses_text: str) -> list[dict]:
     """Service, route, CLI producer, model and migration for an API that stores state.
 
@@ -13319,7 +13335,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # Named pages plus behaviour work: a second item does the UI and depends on this
         # one. Touchpoints that are already all under web/ ARE that UI item — filing a
         # twin would depend on nothing. No touchpoints still splits: the section is the
-        # behaviour, and the UI item carries `web/` rather than vanishing.
+        # behaviour, and the UI item is still listed rather than vanishing. It carries
+        # the directory the project's frontend files share, or no path (GRPH-2893).
         split_ui = design is not None and not (bool(tps) and not other_tps)
         if split_ui:
             tps = other_tps
@@ -13831,14 +13848,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if sub_items:
             unassigned.extend(c for c in split_lost if c not in unassigned)
         if split_ui and design is not None:
+            # GRPH-2893. With no web path and no frontend file in the graph the UI
+            # item has no touchpoints. It is filed blocked for that, as a section is.
+            ui_tps = _ui_row_touchpoints(db, prd, web_tps)
             ui_items.append({
                 "section": p["section"],
                 "title": f"Implement: {p['section']} UI",
                 "description": _ui_description(prd, body, design, context),
-                "touchpoints": web_tps or ["web/"],
+                "touchpoints": ui_tps,
                 "depends_on": p["section"],
                 "fidelity": "high",
                 "acceptance": [f"{name} matches the design" for name in design["pages"]],
+                "blocked": not ui_tps,
+                "blocker": "" if ui_tps else _NO_TP_PROPOSED,
             })
         elif design is not None:
             ui_skipped.append({"section": p["section"], "why": _UI_ALREADY_WEB})
@@ -13850,7 +13872,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 "section": p["section"],
                 "title": f"Implement: {p['section']}",
                 "description": described,
-                "touchpoints": [t for t in tps if _is_web_touchpoint(t)] or ["web/src/"],
+                "touchpoints": _ui_row_touchpoints(db, prd, tps),
                 "depends_on": p["section"],
                 "fidelity": reading["fidelity"],
                 "acceptance": clauses,
@@ -14080,6 +14102,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     prd_id=prd.id, prd_section=ui["section"],
                     reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
                 )
+                if ui.get("blocked"):
+                    item.status, item.blocker = "blocked", ui["blocker"]
                 item.prd_section_hash = section_fingerprint(prd.body or "", ui["section"])
                 db.commit()
                 for parent_id in parent_ids:

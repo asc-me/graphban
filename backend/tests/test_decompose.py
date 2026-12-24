@@ -13,6 +13,7 @@ import time
 from app.db import SessionLocal
 from app.services import code_graph
 from app.services import decompose as decompose_svc
+from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve_id
 
@@ -563,8 +564,89 @@ def test_a_project_without_backend_or_web_is_not_given_those_directories(
         for path in _every_path(proposal):
             assert not path.startswith(("backend/app", "web/src/features")), (
                 section, path)
-            assert any(n == path or n.startswith(path.rstrip("/") + "/")
-                       for n in nodes), (section, path)
+            assert _under_a_node(path, nodes), (section, path)
+    # The page is listed in `ui_items`, and that row is a second place a path is
+    # proposed. With no frontend file in the graph it carries none.
+    page = [u for u in dry["ui_items"] if u["section"] == "The web page"]
+    assert page and page[0]["same_item"] is True, dry["ui_items"]
+    for row in dry["ui_items"]:
+        assert row["touchpoints"] == [], row
+
+
+def _under_a_node(path: str, nodes: list[str]) -> bool:
+    bare = path.split("::", 1)[0]
+    return any(n == bare or n.startswith(bare.rstrip("/") + "/") for n in nodes)
+
+
+_DESIGNED = (
+    "# Line Spec\n\n## The line\nList unscoped fixes.\n\n"
+    "Design: https://claude.ai/artifact/abc\n"
+    "Pages: Fix Dialog\n\n"
+    "## Acceptance criteria\n### The line\n- unscoped fixes are listed\n"
+)
+
+
+def _designed_prd(client, auth, nodes):
+    prd = client.post("/api/prds", json={"title": "Line Spec", "body": _DESIGNED},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=nodes)
+    finally:
+        db.close()
+    return prd
+
+
+def test_a_ui_item_in_a_project_without_a_web_tree_reserves_no_directory(
+        client, auth, monkeypatch):
+    """A design section's UI item is filed with no path, blocked, not on `web/`.
+
+    The section names design pages, so decompose files a second item for the UI.
+    The graph is `server/src/` and `cli/`: no frontend file. `web/` was the
+    literal that item was created with.
+
+    Sabotage: put `or ["web/"]` back on the split row's touchpoints; this fails.
+    """
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = _designed_prd(client, auth, _SERVER_NODES)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert len(dry["ui_items"]) == 1, dry["ui_items"]
+    row = dry["ui_items"][0]
+    assert row["touchpoints"] == []
+    assert row["blocked"] is True and row["blocker"] == prd_svc._NO_TP_PROPOSED
+
+    approve_id(prd["id"])
+    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true",
+                       headers=auth).json()
+    db = SessionLocal()
+    try:
+        items = {it.title: it for it in
+                 (db.get(items_svc.Item, i) for i in made["created"])}
+        ui_item = items["Implement: The line UI"]
+        assert ui_item.touchpoints == []
+        assert ui_item.status == "blocked"
+        assert ui_item.blocker == prd_svc._NO_TP_PROPOSED
+    finally:
+        db.close()
+
+
+def test_a_ui_item_is_given_the_directory_the_projects_frontend_files_share(
+        client, auth, monkeypatch):
+    """With frontend files in the graph the UI item carries their directory, unblocked."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    nodes = [
+        *_SERVER_NODES,
+        {"path": "client/app/pages/Home.tsx", "kind": "file", "summary": "Home."},
+        {"path": "client/app/pages/settings/Panel.tsx", "kind": "file",
+         "summary": "Settings panel."},
+    ]
+    prd = _designed_prd(client, auth, nodes)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert len(dry["ui_items"]) == 1, dry["ui_items"]
+    row = dry["ui_items"][0]
+    assert row["touchpoints"] == ["client/app/pages/"]
+    assert row["blocked"] is False and row["blocker"] == ""
 
 
 def test_split_pieces_sharing_only_a_directory_are_not_ordered():
