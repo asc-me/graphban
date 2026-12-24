@@ -50,7 +50,7 @@ from .client import (
 from .lock import hold
 from .state import repo_key, repo_root, state_root
 from .seat import Seat
-from .tiers import TierTable
+from .tiers import LaneTiers, TierTable
 from . import matrix as matrix_mod
 from .spawn import Child, Reason, build_holdings, stop
 from . import heartbeat as heartbeat_mod
@@ -447,6 +447,7 @@ def run(
     budget: int | None = None,
     shared: dict | None = None,
     tiers: TierTable | None = None,
+    lane_tiers: LaneTiers | None = None,
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     merge: bool = False,
@@ -479,6 +480,8 @@ def run(
 
     `request` is what every delegation this loop writes will REQUEST (PRD-35 D5). None means
     follow the brief's suggestion — a stated policy of this program, not a server default.
+    `lane_tiers` (GRPH-2913) is `--lane-tier`: a lane named there is requested at its tier
+    and outranks `request`; every other lane keeps `request`, else the brief's suggestion.
     `tiers` is the operator's tier table (PRD-36 D6): when the requested tier is mapped,
     `launch_for(adapter, model)` builds the child's launch; otherwise `launch_factory` does.
 
@@ -885,6 +888,7 @@ def run(
                 budget=budget,
                 shared=shared or {},
                 tiers=tiers or TierTable(),
+                lane_tiers=lane_tiers or LaneTiers(),
                 launch_for=launch_for,
                 matrix=matrix,
                 adapter=adapter,
@@ -1467,6 +1471,7 @@ def _loop(
     budget: int | None = None,
     shared: dict | None = None,
     tiers: TierTable | None = None,
+    lane_tiers: LaneTiers | None = None,
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     adapter: str = "",
@@ -1484,6 +1489,10 @@ def _loop(
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
     observe.emit("preferences", detail=pref_note)
+    # GRPH-2913. The lane preference in force, said once at startup — `none` included, so
+    # a frontend item briefed cheap is traceable to "no preference was set".
+    lane_tiers = lane_tiers or LaneTiers()
+    observe.emit("preferences", detail=lane_tiers.describe())
     # GRPH-1003: this deployment's tier map layers onto the packaged matrix at WAVE START, on
     # the fleet_status call already made — not per spawn, and not inferred from the wheel. Only
     # when a matrix was handed in: `matrix=None` means "no matrix resolution, --tier only", and
@@ -2627,6 +2636,7 @@ def _loop(
                                               leases=host_leases,
                                               refused_text=refused_text,
                                               model_hold=_model_hold_reason,
+                                              lane_tiers=lane_tiers,
                                               **{k: v for k, v in _drain_args(live).items()
                                                  if k != "capacity"})
             # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
