@@ -80,6 +80,9 @@ class TierTable:
 
 #: The tiers a lane preference may name. The same set `--request` and a delegation accept.
 LANE_TIER_NAMES = ("cheap", "frontier", "s")
+#: The lanes a brief can name (the server's `delegation.LANES`). A preference for any other
+#: name would match no item, so it is refused at startup instead of taken and never applied.
+LANE_NAMES = ("frontend", "backend", "mixed")
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,9 @@ class LaneTiers:
             if not sep or not lane or not tier:
                 raise ValueError(f"--lane-tier {spec!r}: expected lane=tier "
                                  f"(e.g. frontend=frontier)")
+            if lane not in LANE_NAMES:
+                raise ValueError(f"--lane-tier {spec!r}: lane must be one of "
+                                 f"{', '.join(LANE_NAMES)}")
             if tier not in LANE_TIER_NAMES:
                 raise ValueError(f"--lane-tier {spec!r}: tier must be one of "
                                  f"{', '.join(LANE_TIER_NAMES)}")

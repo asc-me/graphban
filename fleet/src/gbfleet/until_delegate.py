@@ -2324,7 +2324,7 @@ def _delegate_next(
 
     GRPH-2913. `lane_tiers` is the drain's `--lane-tier`: a seed in a lane named there is
     requested at that tier, every other lane at `--request` or the brief's suggestion.
-    `bound_out["tier_basis"]` names the rule that set the seed's tier.
+    A delegation a lane preference set says so in its note.
 
     GRPH-2451. Up to `batch_cap - 1` of the seed's cluster mates that share its files, tier
     and reach are handed to the seed's worker (`batch_mates`), each through a bound seat of
@@ -2685,8 +2685,6 @@ def _delegate_next(
             if tier_basis.startswith("lane_preference"):
                 # The delegation record says why this item ran where it did (GRPH-2913).
                 note = f"{note}; tier {want} by {tier_basis}"
-            if bound_out is not None:
-                bound_out["tier_basis"] = tier_basis
             code: str | None = None
             seed_delegation = ""
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
