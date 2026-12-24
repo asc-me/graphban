@@ -15,6 +15,9 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
   aliases (`extends` followed one level) and package.json `imports` `#` aliases (GRPH-2172).
 - Rust: `mod x;` declarations and `use crate/self/super::` paths resolve to files of the crate
   (nearest Cargo.toml's src/); any other `use` is external (GRPH-2203).
+- Symbols: a Python file's functions, classes and public class fields, and a TS/JS file's
+  functions, classes and exported consts, go up as `owns` edges `file -> file::name`. A full
+  run counts, per language, the files that have some and the files that have none (GRPH-2923).
 - An import that is neither a bare external package nor resolved is counted per file in
   `unresolved` ({path: count}), so a consumer can see where the map is partial.
 - A file over MAX_BYTES (1 MB, the stack map's cap) is never read: it is recorded as a node
@@ -39,6 +42,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from gban import ts_symbols
+
 BATCH = 80
 MAX_BYTES = 1_000_000  # matches stackmap._MAX_BYTES
 PIN_TOOL = "code_map_pin"  # routed by `mcp_caller` to POST /api/agent/code/map/pin
@@ -60,6 +65,12 @@ _LANG.update({".go": "go"})
 _LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
 _LANG.update({".rb": "ruby", ".cs": "csharp", ".php": "php"})
 _LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
+# The languages whose files hold functions or classes, by the name the status prints. One the
+# mapper cannot read symbols from is counted too: "go 0 with, 12 without" is the report that
+# every `file.go::Name` touchpoint reserves its whole file (GRPH-2923).
+_SYMBOL_LANGS = {"python": "python", "ts": "typescript", "js": "javascript", "go": "go",
+                 "rust": "rust", "ruby": "ruby", "csharp": "csharp", "php": "php",
+                 "java": "java", "kotlin": "kotlin", "shell": "shell"}
 # JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
 # either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
 _JVM_SUFFIXES = (".java", ".kt", ".kts")
@@ -378,12 +389,43 @@ def python_symbols(text: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def ts_names(path: str, text: str) -> list[str]:
+    """The names a TS/JS file defines: top-level functions and classes, and exported consts
+    (GRPH-2923). [] for a file the scanner cannot follow, so its symbols stay unplaced."""
+    return list(dict.fromkeys(name for name, _, _ in ts_symbols.ranges(path, text) or []))
+
+
 def symbol_edges(path: str, text: str) -> list[dict]:
-    """`owns` edges from `path` to each name it defines; [] for a non-Python file."""
-    if posixpath.splitext(path)[1].lower() != ".py":
+    """`owns` edges from `path` to each name it defines; [] for a file that is neither Python
+    nor TS/JS, or that does not parse."""
+    suffix = posixpath.splitext(path)[1].lower()
+    if suffix == ".py":
+        names = python_symbols(text)
+    elif suffix in ts_symbols.SUFFIXES:
+        names = ts_names(path, text)
+    else:
         return []
-    return [{"src": path, "dst": f"{path}::{name}", "type": "owns"}
-            for name in python_symbols(text)]
+    return [{"src": path, "dst": f"{path}::{name}", "type": "owns"} for name in names]
+
+
+def symbol_counts(paths, edges: list[dict]) -> dict[str, list[int]]:
+    """`{language: [files with symbols, files with none]}` over mapped `paths`, read off the
+    edges that are posted. A file with none (nothing declared, not parsed, too large, or a
+    language with no reader) reserves whole for any `file::Name` touchpoint (GRPH-2923)."""
+    owners = {e["src"] for e in edges if e["type"] == "owns"}
+    out: dict[str, list[int]] = {}
+    for path in paths:
+        lang = _SYMBOL_LANGS.get(_LANG.get(posixpath.splitext(path)[1].lower(), ""))
+        if lang:
+            out.setdefault(lang, [0, 0])[path not in owners] += 1
+    return dict(sorted(out.items()))
+
+
+def symbol_line(counts: dict[str, list[int]]) -> str:
+    """`symbols by language: typescript 380 files with, 4 without; ...`"""
+    return "symbols by language: " + ("; ".join(
+        f"{lang} {have} files with, {none} without" for lang, (have, none) in counts.items())
+        or "no source files")
 
 
 def strip_jsonc(text: str) -> str:
@@ -1043,7 +1085,8 @@ def plan(built: dict, existing: dict[str, dict]) -> dict:
     gone = sorted(p for p, n in existing.items()
                   if "::" not in p and n.get("fresh", True) and p.rstrip("/") not in alive)
     return {"nodes": nodes, "existing": len(existing), "new": new, "kept": kept, "gone": gone,
-            "edges": built["edges"], "unresolved": dict(built.get("unresolved", {}))}
+            "edges": built["edges"], "unresolved": dict(built.get("unresolved", {})),
+            "symbols": symbol_counts([*texts, *large], built["edges"])}
 
 
 def producer_marker() -> str:

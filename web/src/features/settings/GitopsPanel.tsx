@@ -333,6 +333,16 @@ function GitopsForm({ project, view }: { project: Project; view: GitopsView }) {
 
   const modelValue = gitopsModelSelectValue(draft.model, draft);
 
+  // The "saved" flash clears itself; cancel it on unmount so the timer never
+  // sets state on an unmounted panel (or after a test's DOM is torn down).
+  const savedTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(
+    () => () => {
+      if (savedTimer.current !== null) clearTimeout(savedTimer.current);
+    },
+    [],
+  );
+
   function onSave() {
     const body = patch();
     if (Object.keys(body).length === 0) return;
@@ -340,7 +350,8 @@ function GitopsForm({ project, view }: { project: Project; view: GitopsView }) {
       onSuccess: () => {
         setSaved(true);
         setError("");
-        setTimeout(() => setSaved(false), 1500);
+        if (savedTimer.current !== null) clearTimeout(savedTimer.current);
+        savedTimer.current = setTimeout(() => setSaved(false), 1500);
       },
       onError: (err) => setError(errorDetail(err, "Could not save gitops.")),
     });
