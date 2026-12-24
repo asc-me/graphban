@@ -495,7 +495,7 @@ def test_register_agent_is_in_the_worker_set_and_grants_nothing():
     assert not {"sign_off", "bounce", "mint_enrolment", "assign_role"} & WORKER_TOOLS
 
 
-def test_a_run_with_no_code_and_no_agent_id_refuses_rather_than_going_unregistered(tmp_path):
+def test_a_run_with_no_code_and_no_agent_id_refuses_rather_than_going_unregistered(tmp_path, capsys):
     """An unregistered child is one the supervisor kills for looking like a broken adapter.
     Refusing here names which it actually was."""
     (tmp_path / "backend").mkdir()
@@ -507,17 +507,22 @@ def test_a_run_with_no_code_and_no_agent_id_refuses_rather_than_going_unregister
     seat_file.write_text(json.dumps({"mcpServers": {"graphban": {
         "url": "https://graphban.invalid/api/mcp", "headers": {"X-API-Key": "k"}}}}))
 
-    result = subprocess.run(
-        [str(BINARY), "run", "--worktree", str(tmp_path), "--mcp-config", str(seat_file),
+    # In-process, through the same `main` the console script calls. The refusal is about
+    # argv and the instruction file, not about process start: as a subprocess behind a
+    # wall-clock timeout it went red on a swapping CI host when the 0.1s refusal had not
+    # even started inside 60s (GRPH-2947). The console script's existence is proven by
+    # `test_a_real_binary_lists_or_says_it_cannot[gbagent]`, which never skips.
+    code = cli.main(
+        ["run", "--worktree", str(tmp_path), "--mcp-config", str(seat_file),
          "--instruction-file", str(tmp_path / "instr.txt"),
          "--model", "m", "--turns", "5", "--window", "1000",
          "--base-url", "http://model.invalid/v1"],
-        capture_output=True, text=True, timeout=60,
     )
+    stderr = capsys.readouterr().err
 
-    assert result.returncode == 78
-    assert "no enrolment code" in result.stderr
-    assert "broken adapter" in result.stderr, "say which failure this actually is"
+    assert code == 78
+    assert "no enrolment code" in stderr
+    assert "broken adapter" in stderr, "say which failure this actually is"
 
 
 def _client(handler):
