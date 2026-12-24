@@ -318,19 +318,31 @@ def test_a_delta_that_moved_and_shows_nothing_is_not_applied_and_snapshots(db, c
     assert _ids(view) == ["ins_a", "ins_b"] and view["catalog"]["revision"] == 2
 
 
+@pytest.mark.parametrize("removed", [
+    pytest.param(..., id="absent"),
+    pytest.param(None, id="null"),
+    pytest.param("ins_a", id="not-a-list"),
+])
 def test_a_delta_without_removed_changes_nothing_and_the_next_pull_sends_no_since(
-        db, console, linked):
+        db, console, linked, removed):
     console.put("ins_a")
     _pull(db, console)
-    console.answer = httpx.Response(200, json={
-        "revision": 2, "mode": "delta",
-        "installations": [{"id": "ins_x", "connector": "github", "shelf": "forge"}]})
+    before = {(i.id, i.base_hash) for i in db.query(Installation)}
+    body = {"revision": 2, "mode": "delta",
+            "installations": [{"id": "ins_x", "connector": "github", "shelf": "forge"}]}
+    if removed is not ...:
+        body["removed"] = removed
+    console.answer = httpx.Response(200, json=body)
 
     view = _pull(db, console)
 
+    # Not applied: the row it carried is not cached and the rows already cached are untouched.
     assert view["catalog"]["state"] == "unknown"
     assert "a delta without `removed`" in view["catalog"]["reason"]
     assert _ids(view) == ["ins_a"]
+    assert db.get(Installation, "ins_x") is None
+    assert {(i.id, i.base_hash) for i in db.query(Installation)} == before
+    assert db.get(InstallationCatalog, sync.CATALOG_ID).revision is None
     _pull(db, console)
     assert console.gets()[-1]["params"] == {}
 
