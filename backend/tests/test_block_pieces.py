@@ -188,6 +188,24 @@ def test_the_same_report_twice_is_one_attempt_and_a_null_erases_nothing(db, held
     assert (_views(db, item)["P1"]["attempts"], _views(db, item)["P1"]["tokens_in"]) == (1, 3)
 
 
+def test_a_commit_read_from_another_checkout_is_not_a_second_attempt(db, held):
+    item, _planner, _ref = held
+    psvc.report(db, item, [_sub("P1", "a1", commit="c1")])
+    psvc.report(db, item, [_sub("P1", "c1", commit="c1")])
+    assert [a["id"] for a in _views(db, item)["P1"]["history"]] == ["a1"]
+
+
+def test_a_report_after_the_sign_off_completes_the_record_and_reopens_nothing(db, held):
+    item, _planner, _ref = held
+    psvc.report(db, item, [_sub("P1", "a1", "running")])
+    item.status = "done"
+    _end(db, item, "signed_off")
+    psvc.report(db, item, [_sub("P1", "a1"), _sub("P2", "b1")])
+    seen = _views(db, item)
+    assert [(seen[p]["state"], seen[p]["outcome"], seen[p]["history"][-1]["outcome"])
+            for p in ("P1", "P2")] == [("done", "signed_off", "signed_off")] * 2
+
+
 @pytest.mark.parametrize("bad", [
     {"piece": "P1"}, {"piece": "P1", "id": "a", "state": "finished"},
     {"piece": "P1", "id": "a", "state": "done", "tier": "free"}, "P1"])

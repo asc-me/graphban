@@ -1,0 +1,195 @@
+"""GRPH-2840 (GRPH-P141, "Ledger and telemetry"): the drain logs which pieces of a block are
+done, running or waiting, and posts each attempt with its tier, model, tokens and ending.
+
+The attempts are made by the real `pieces.run`, with stand-in subagents in a real repository.
+"""
+from __future__ import annotations
+
+import json
+import types
+
+import pytest
+
+from gbfleet import adapters, observe, piece_report, pieces, supervisor
+from gbfleet.client import ObservationRefused
+from gbfleet.pieces import Lane
+
+from tests.test_block_subagents import BLOCK, ITEM, Subagents, _git, _handout, _run
+
+LANES = (Lane("cheap", "claude", "haiku"), Lane("frontier", "claude", "opus"))
+P2 = {"P2": {"write": {"app/api.py": "a\n"}}}
+
+
+class Ledger:
+    def __init__(self, fails=None):
+        self.posts, self.fails = [], fails
+
+    def post_observation(self, **payload):
+        self.posts.append(json.loads(json.dumps(payload)))
+        if self.fails:
+            raise self.fails
+        return {"recorded": True}
+
+
+def _child(repo, running=True):
+    pieces.write(repo, ITEM, BLOCK)
+    return types.SimpleNamespace(worktree=repo, branch="gb/x", running=running)
+
+
+def _wave():
+    return types.SimpleNamespace(failures=[], partition=None)
+
+
+def _commit(repo, piece, name="own.txt", text="x"):
+    (repo / name).write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", f"build it\n\nBlock-Piece: {ITEM}/{piece}")
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+@pytest.fixture()
+def logged():
+    events = []
+    with observe.listening(lambda event, fields: events.append((event, fields))):
+        yield lambda: [f["detail"] for e, f in events if e == "block_pieces"]
+
+
+def test_a_finished_and_a_returned_attempt_carry_what_the_ledger_records(
+        git_repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(adapters, "result_facts",
+                        lambda adapter, said: {"tokens_in": 70, "tokens_out": 7})
+    got = _run(git_repo, Subagents(tmp_path / "s", {
+        **P2, "P5": {"report": "stopped: app/x.py", "write": {"docs/thing.md": "d\n"}}}),
+        ["P2", "P5"], handout=_handout(LANES))
+    found = {a["piece"]: a for a in piece_report.attempts(git_repo, ITEM)}
+    assert {k: found["P2"][k] for k in ("by", "state", "tier", "adapter", "vendor", "model",
+                                        "tokens_in", "tokens_out", "commit", "attributed")} == {
+        "by": "subagent", "state": "done", "tier": "cheap", "adapter": "claude",
+        "vendor": "anthropic", "model": "haiku", "tokens_in": 70, "tokens_out": 7,
+        "commit": got["P2"].commit, "attributed": True}
+    assert (found["P5"]["state"], found["P5"]["tier"], found["P5"]["reason"]) == (
+        "returned", "frontier", "stopped: app/x.py")
+    assert len(piece_report.attempts(git_repo, ITEM)) == 2, "its commit is not a second attempt"
+    assert piece_report.attempts(git_repo, "GRPH-8") == [], "a reused slot's other item"
+
+
+def test_an_attempt_that_printed_no_usage_reports_no_tokens(git_repo, tmp_path):
+    _run(git_repo, Subagents(tmp_path / "s", P2), ["P2"], handout=_handout(LANES))
+    [one] = piece_report.attempts(git_repo, ITEM)
+    assert "tokens_in" not in one and "tokens_out" not in one
+
+
+@pytest.mark.parametrize("ids, attributed", [(["P2"], True), (["P2", "P3"], False)])
+def test_a_stray_file_is_held_against_a_model_only_when_it_ran_alone(
+        git_repo, tmp_path, ids, attributed):
+    specs = {i: {"hang": True} for i in ids}
+    specs["P2"]["write"] = {"stray.txt": "s\n"}
+    if len(ids) > 1:
+        # P3 has to be running when the stray file appears.
+        specs["P2"] = {"write": {}, "after": ["P3.started"], "hang": True}
+        specs["P3"] = {"write": {"stray.txt": "s\n"}, "after": [], "hang": True}
+    _run(git_repo, Subagents(tmp_path / "s", specs), ids, handout=_handout(LANES))
+    assert {a["attributed"] for a in piece_report.attempts(git_repo, ITEM)} == {attributed}
+
+
+def test_the_parents_own_commit_and_one_from_another_checkout_are_told_apart(git_repo, tmp_path):
+    mine = _commit(git_repo, "P1")
+    got = _run(git_repo, Subagents(tmp_path / "s", P2), ["P2"], handout=_handout(LANES))
+    (pieces.state_dir(git_repo) / pieces.JOURNAL).unlink()
+    found = {a["piece"]: a for a in piece_report.attempts(git_repo, ITEM)}
+    assert found["P1"] == {"id": mine, "piece": "P1", "by": "parent", "state": "done",
+                           "commit": mine}
+    assert (found["P2"]["by"], found["P2"]["tier"], found["P2"]["adapter"], found["P2"]["model"],
+            found["P2"]["commit"]) == ("subagent", "cheap", "claude", "haiku", got["P2"].commit)
+
+
+def test_the_drain_logs_and_posts_a_change_once(git_repo, logged):
+    ledger, wave, child = Ledger(), _wave(), _child(git_repo)
+    piece_report.keep(wave, [child], ledger, now=0.0)
+    assert logged() == [f"{ITEM}: pieces 0 done, 0 running, 5 waiting (P1, P2, P3, P4, P5)"]
+    assert ledger.posts == [], "nothing was attempted"
+    pieces._started(pieces.state_dir(git_repo), ITEM, BLOCK.pieces[2], "cheap", LANES[0])
+    _commit(git_repo, "P1")
+    piece_report.keep(wave, [child], ledger, now=1.0)
+    assert len(logged()) == 1, "not due yet"
+    for at in (100.0, 200.0):
+        piece_report.keep(wave, [child], ledger, now=at)
+    assert logged()[1:] == [f"{ITEM}: pieces 1 done (P1), 1 running (P3), 3 waiting (P2, P4, P5)"]
+    [post] = ledger.posts
+    assert (post["kind"], post["item_id"]) == ("pieces", ITEM)
+    assert {(a["piece"], a["state"]) for a in post["pieces"]} == {("P1", "done"), ("P3", "running")}
+
+
+def test_a_subagent_still_running_when_its_parent_is_gone_ended_with_it(git_repo, logged):
+    ledger, wave, child = Ledger(), _wave(), _child(git_repo, running=False)
+    pieces._started(pieces.state_dir(git_repo), ITEM, BLOCK.pieces[1], "cheap", LANES[0])
+    piece_report.keep(wave, [child], ledger, now=0.0)
+    assert ledger.posts == [], "an exited child is the last look's"
+    piece_report.final(wave, child, ledger)
+    [one] = ledger.posts[0]["pieces"]
+    assert (one["state"], one["attributed"], one["reason"]) == (
+        "returned", False, "its block parent stopped")
+    assert logged()[-1].startswith(f"{ITEM}: pieces 0 done, 0 running")
+
+
+@pytest.mark.parametrize("status, posts", [(422, 1), (503, 2), (None, 2)])
+def test_a_refusal_is_said_and_only_one_that_can_clear_is_tried_again(git_repo, status, posts):
+    ledger = Ledger(ObservationRefused("no", status=status))
+    wave, child = _wave(), _child(git_repo)
+    _commit(git_repo, "P1")
+    for at in (0.0, 100.0):
+        piece_report.keep(wave, [child], ledger, now=at)
+    assert len(ledger.posts) == len(wave.failures) == posts
+
+
+def test_a_child_with_no_block_is_not_logged_or_posted(git_repo, logged):
+    ledger, wave = Ledger(), _wave()
+    child = types.SimpleNamespace(worktree=git_repo, branch="gb/x", running=True)
+    piece_report.keep(wave, [child], ledger, now=0.0)
+    piece_report.final(wave, child, ledger)
+    assert logged() == [] and ledger.posts == [] and wave.failures == []
+
+
+def test_the_watch_loop_and_both_reaps_look_at_the_pieces(monkeypatch):
+    """The calls. `final` must come before the reap: the reap removes the worktree."""
+    order = []
+    monkeypatch.setattr(piece_report, "keep", lambda *a: order.append("keep"))
+    monkeypatch.setattr(piece_report, "final", lambda *a: order.append("final"))
+
+    class Stop(Exception):
+        pass
+
+    def reap(*_a, **_k):
+        order.append("reap")
+        raise Stop
+
+    monkeypatch.setattr(supervisor.wt_mod, "reap_held", reap)
+    monkeypatch.setattr(supervisor, "_repo_of", lambda child: child.worktree)
+    monkeypatch.setattr(supervisor, "_salvage_items", lambda child: ["GRPH-7"])
+    monkeypatch.setattr(supervisor, "keep_leases", lambda *a: None)
+
+    def roster(*_a):
+        raise Stop
+
+    monkeypatch.setattr(supervisor, "_roster", roster)
+
+    def child():
+        return types.SimpleNamespace(worktree="w", branch="b", base="", adapter="claude",
+                                     running=False, reaped=False)
+
+    wave = types.SimpleNamespace(failures=[], partition=None)
+    with pytest.raises(Stop):
+        supervisor.watch_tick(wave, [], None, None)
+    supervisor._reap_exited(wave, [child()])
+    with pytest.raises(Stop):
+        supervisor._reap_all(wave, [child()])
+    assert order == ["keep", "final", "reap", "final", "reap"]
+
+
+def test_a_journal_line_cut_short_loses_that_line_only(git_repo):
+    state = pieces.state_dir(git_repo)
+    pieces.write(git_repo, ITEM, BLOCK)
+    pieces._started(state, ITEM, BLOCK.pieces[1], "cheap", LANES[0])
+    with open(state / pieces.JOURNAL, "a", encoding="utf-8") as out:
+        out.write('[1]\n{"item": "GRPH-7", "id"')
+    assert [a["piece"] for a in pieces.journalled(git_repo, ITEM)] == ["P2"]

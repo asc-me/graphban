@@ -435,6 +435,15 @@ class Child:
     #: child starts at 0 and posts on the first tick, which is the right gap to close
     #: after a supervisor restart.
     lease_kept_at: float = 0.0
+    #: GRPH-2840, `piece_report`: the block this child is the parent of (None unread, False
+    #: none), when its pieces were last read, what was last logged and posted, and whether
+    #: the server refused the report for good. Not persisted: an adopted child is read again,
+    #: and the ledger takes the same attempts twice as one.
+    block_handout: object = None
+    pieces_read_at: float | None = None
+    pieces_logged: dict | None = None
+    pieces_posted: list | None = None
+    pieces_refused: bool = False
     #: GRPH-2454 (P125 Batched hotspots). `(item, delegation id)` for every item this child
     #: was handed on a batch seat, in build order; empty for a child with one item. The
     #: roster shows this child under ONE of the seats it registered on, so without this the

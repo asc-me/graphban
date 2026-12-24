@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
+from . import piece_report
 from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
@@ -2953,6 +2954,7 @@ def watch_tick(
     has exited, nothing here posts, and the server clock requeues within one TTL.
     """
     keep_leases(wave, children, client)
+    piece_report.keep(wave, children, client)
     roster = _roster(client, wave.partition)
     note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
@@ -3284,6 +3286,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
     for child in children:
         if child.running or child.reaped:
             continue
+        piece_report.final(wave, child, client)
         child.reaped = True
         try:
             # Resolving the repo is inside the guard with the reap itself: a Child rebuilt
@@ -7630,6 +7633,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             # Already salvaged on exit. Reaping again would find no worktree and report a
             # failure for work that is safely on its branch.
             continue
+        piece_report.final(wave, child, client)
         child.reaped = True
         tree = Worktree(
             path=child.worktree, branch=child.branch, repo=_repo_of(child), base=child.base

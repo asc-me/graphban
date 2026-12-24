@@ -39,6 +39,7 @@ import json
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, TextIO
@@ -50,6 +51,8 @@ from .block import Block, Piece
 #: The directory under the worktree's git directory, and the file `write` leaves in it.
 STATE = "gbfleet-pieces"
 HANDOUT = "block.json"
+#: Beside the handout: one JSON line when a subagent starts and one when it ends (GRPH-2840).
+JOURNAL = "attempts.jsonl"
 #: Under the state directory: one directory per piece, for its brief, logs and report. Its
 #: own directory, so a piece whose id is the handout's name does not land on the handout.
 LOGS = "pieces"
@@ -70,6 +73,7 @@ POLL = 2.0
 #: Seconds a stopped subagent gets to exit before it is killed.
 GRACE = 10.0
 
+RUNNING = "running"
 DONE = "done"
 RETURNED = "returned"
 REFUSED = "refused"
@@ -208,6 +212,66 @@ def read(worktree: Path | str) -> Handout:
         raise PiecesError(f"{path} names no item or holds fewer than two pieces")
     return Handout(item=item, block=block, lanes=lanes,
                    subagents=cap if isinstance(cap, int) and not isinstance(cap, bool) else None)
+
+
+# ---- the journal ---------------------------------------------------------------------------
+
+def _journal(state: Path, entry: dict) -> None:
+    """Append one line. An unwritable journal loses a measurement, not the piece."""
+    try:
+        with open(state / JOURNAL, "a", encoding="utf-8") as out:
+            out.write(json.dumps(entry) + "\n")
+    except OSError as exc:
+        print(f"gbfleet piece: this attempt is not recorded: {exc}", file=sys.stderr)
+
+
+def journalled(worktree: Path | str, item: str) -> list[dict]:
+    """The attempts at `item`'s pieces made in this checkout, oldest first, each as its latest
+    line left it. The file outlives the item in a reused slot, so other items' are skipped."""
+    try:
+        text = (state_dir(worktree) / JOURNAL).read_text(encoding="utf-8", errors="replace")
+    except (PiecesError, OSError):
+        return []
+    found: dict[str, dict] = {}
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+            if entry.pop("item") == item:
+                found.setdefault(str(entry["id"]), {}).update(entry)
+        except (ValueError, KeyError, AttributeError, TypeError):
+            continue  # a line cut short by a stop
+    return [one for one in found.values() if one.get("piece") and one.get("state")]
+
+
+def _started(state: Path, item: str, piece: Piece, tier: str, lane: Lane) -> str:
+    from . import matrix
+
+    attempt = f"{piece.id[:40]}-{uuid.uuid4().hex[:12]}"
+    _journal(state, {
+        "item": item, "id": attempt, "piece": piece.id, "by": "subagent", "state": RUNNING,
+        "tier": tier, "adapter": lane.adapter, "vendor": matrix.vendor_of(lane.adapter),
+        "model": lane.model or None, "started": time.time()})
+    return attempt
+
+
+def _ended(state: Path, item: str, one: "_Running", result: "Result", seconds: float,
+           attributed: bool) -> None:
+    """Journal how an attempt ended, with what its vendor's own record says it cost. A
+    subagent stopped before it printed one reported no tokens, which is not zero tokens."""
+    from . import adapters
+
+    try:
+        said = (one.logs / "stdout.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        said = ""
+    facts = adapters.result_facts(one.lane.adapter, said)
+    entry = {"item": item, "id": one.attempt, "state": result.state,
+             "reason": result.reason or None, "commit": result.commit or None,
+             "seconds": int(seconds), "attributed": attributed,
+             "tokens_in": facts.get("tokens_in"), "tokens_out": facts.get("tokens_out")}
+    if not one.lane.model and facts.get("model"):
+        entry["model"] = facts["model"]
+    _journal(state, entry)
 
 
 def lanes_for(tiers, resolve=None) -> tuple:
@@ -495,6 +559,8 @@ class _Running:
     result: Path
     logs: Path
     started: float
+    #: Its id in the journal.
+    attempt: str = ""
     #: Its own files seen changed while it ran, and the ones already uncommitted when it
     #: started: an earlier attempt's or the parent's edits in this piece's files are this
     #: piece's work. Kept from reading to reading: a file two pieces share stops being
@@ -610,6 +676,7 @@ def run(handout: Handout, worktree: Path | str, pieces: list[Piece], *, start: S
             return
         left = _differs(worktree, "HEAD") or []
         running.append(_Running(piece, tier, lane, process, result, logs, clock(),
+                                attempt=_started(state, handout.item, piece, tier, lane),
                                 touched={p for p in left if not outside([p], piece)}))
         say(f"{piece.id}: started at tier {tier} ({lane.said()}), log {logs}")
 
@@ -617,14 +684,16 @@ def run(handout: Handout, worktree: Path | str, pieces: list[Piece], *, start: S
         """The piece's own files this run changed and that still differ from the start."""
         return sorted(p for p in one.touched if p in watch.now)
 
-    def end(one: _Running, why: str) -> None:
-        """Record a piece that came back, leaving what it changed in the tree."""
+    def end(one: _Running, why: str, attributed: bool = True) -> None:
+        """Record a piece that came back, leaving what it changed in the tree. `attributed`
+        is false when the reason says nothing about the model that ran it."""
         _stop(one.process)
         mine = own(one)
         watch.account(mine)
         results.append(Result(one.piece.id, RETURNED, tier=one.tier, lane=one.lane.said(),
                               reason=why, files=mine, outside=sorted(one.outside),
                               beside=sorted(one.beside), log=str(one.logs)))
+        _ended(state, handout.item, one, results[-1], clock() - one.started, attributed)
         running.remove(one)
 
     try:
@@ -642,7 +711,7 @@ def run(handout: Handout, worktree: Path | str, pieces: list[Piece], *, start: S
             if fresh is None:
                 for one in list(running):
                     end(one, "git could not say what changed, so nothing it did could be "
-                             "checked against its paths")
+                             "checked against its paths", attributed=False)
                 continue
             for one in running:
                 one.touched.update(p for p in fresh if not outside([p], one.piece))
@@ -658,7 +727,7 @@ def run(handout: Handout, worktree: Path | str, pieces: list[Piece], *, start: S
                         f" ({', '.join([one.piece.id, *one.beside])} were running; one "
                         "worktree cannot say which of them did it)")
                     end(one, "a file outside its paths was changed: "
-                             + ", ".join(stray) + alone)
+                             + ", ".join(stray) + alone, attributed=not one.beside)
                 continue
             for one in exited:
                 code = one.process.returncode
@@ -675,18 +744,22 @@ def run(handout: Handout, worktree: Path | str, pieces: list[Piece], *, start: S
                     # now. The branch is not gated between pieces, only at its head.
                     sha, why = _commit(worktree, handout, one, mine)
                     if not sha:
-                        end(one, why)
+                        end(one, why, attributed=False)
                         continue
                     watch.account(mine)
                     results.append(Result(one.piece.id, DONE, tier=one.tier,
                                           lane=one.lane.said(), commit=sha, files=mine,
                                           log=str(one.logs)))
+                    _ended(state, handout.item, one, results[-1], clock() - one.started, True)
                     running.remove(one)
             for one in [r for r in running if clock() - r.started > wall_clock]:
                 end(one, f"it ran past {wall_clock:.0f}s and was stopped")
     finally:
         for one in running:
             _stop(one.process)
+        for one in list(running):
+            # Only when this command is itself leaving early.
+            end(one, "`gbfleet piece run` stopped before it finished", attributed=False)
     return results
 
 

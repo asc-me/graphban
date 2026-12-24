@@ -157,6 +157,10 @@ def _merge(db: Session, item: Item, row: BlockPiece, got: dict) -> bool:
     held = next((a for a in attempts if a["id"] == got["id"]), None)
     if got["by"] == "parent":
         got = {**got, **{k: got[k] or v for k, v in _parent_facts(db, item).items()}}
+    # Signed off already: a late report completes the record and reopens nothing.
+    closed = row.outcome is not None and item.status == "done"
+    if held is None and got["commit"] and any(a.get("commit") == got["commit"] for a in attempts):
+        return False  # the same commit, read from the branch by another checkout
     if held is None:
         # The attempt before this one did not settle the piece: somebody is at it again.
         for earlier in attempts:
@@ -181,6 +185,11 @@ def _merge(db: Session, item: Item, row: BlockPiece, got: dict) -> bool:
     if held["state"] == RETURNED and held.get("outcome") is None:
         _end(db, item, row, held, attempts.index(held) + 1,
              "bounced" if held["attributed"] else "released", held.get("reason"))
+    if closed:
+        if held["state"] == DONE and held.get("outcome") is None:
+            _end(db, item, row, held, attempts.index(held) + 1, "signed_off")
+        row.attempts = attempts
+        return True
     row.attempts = attempts
     last = attempts[-1]
     row.state = last["state"] if last["state"] in (RUNNING, DONE) else WAITING
