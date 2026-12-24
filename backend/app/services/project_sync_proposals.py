@@ -237,8 +237,7 @@ def apply_proposal(db: Session, project: SyncProject, proposal: dict, *,
 
     existing = db.get(SyncProposal, proposal_id)
     if existing is not None:
-        outcome = _outcome_dict(existing)
-        _name_created_item(db, existing, outcome)
+        outcome = _stored_outcomes(db, project.local_project_id, [existing])[0]
         _send(db, project, [outcome], transport, now=now)
         return outcome
 
@@ -436,25 +435,37 @@ def _apply_create(db: Session, project: SyncProject, proposal_id: str, proposal:
             db, project.local_project_id, proposal_id, "applied", None, None,
         )
         if box_push.proposal_item_seen():
-            outcome["item_id"] = item.id
+            outcome["item_id"] = item.key
     db.commit()
     return outcome
 
 
-def _name_created_item(db: Session, row: SyncProposal, outcome: dict) -> None:
-    """A re-sent `applied` create names its item too, found from the apply's history row."""
-    if row.status != "applied" or not box_push.proposal_item_seen():
-        return
-    events = db.scalars(
-        select(Event).where(Event.action == "create_item", Event.project_id == row.project_id)
-        .order_by(Event.id.desc()).limit(500)
-    )
-    for event in events:
-        if (event.meta or {}).get("proposal_id") == row.id:
-            item = items_svc.get_item(db, event.target_id)
-            if item is not None:
-                outcome["item_id"] = item.id
-            return
+def _stored_outcomes(db: Session, project_id: str, rows: list[SyncProposal]) -> list[dict]:
+    """Stored receipts as outcomes to send again. An `applied` create names its item here too.
+
+    The receipt does not hold the item, so it is read from the history row the apply wrote
+    in the same transaction. ``item_id`` is the item's current key, the id the console
+    already has for it as a synced entity. An item that is gone, or that has since moved to
+    another project, is not named.
+    """
+    outcomes = [_outcome_dict(row) for row in rows]
+    applied = [row.id for row in rows if row.status == "applied"]
+    if not applied or not box_push.proposal_item_seen():
+        return outcomes
+    created = {
+        event.meta["proposal_id"]: event.target_id
+        for event in db.scalars(select(Event).where(
+            Event.project_id == project_id,
+            Event.action == "create_item",
+            Event.meta["proposal_id"].as_string().in_(applied),
+        ))
+    }
+    for outcome in outcomes:
+        target = created.get(outcome["id"])
+        item = items_svc.get_item(db, target) if target else None
+        if item is not None and item.project_id == project_id:
+            outcome["item_id"] = item.key
+    return outcomes
 
 
 def _target(proposal: dict) -> dict | None:
@@ -593,4 +604,4 @@ def _report_pending(db: Session, project_id: str,
         SyncProposal.project_id == project_id,
         SyncProposal.reported.is_(False),
     )).all()
-    _send(db, project, [_outcome_dict(row) for row in rows], transport, now=now)
+    _send(db, project, _stored_outcomes(db, project_id, list(rows)), transport, now=now)

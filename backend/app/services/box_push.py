@@ -426,8 +426,8 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
 
 def _read_receipt(resp: object) -> None:
-    """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
-    `work_summary`."""
+    """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
+    `work_summary`, `work_summary_v2` and `proposal_item_id`."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
     global _proposal_item_seen
     try:

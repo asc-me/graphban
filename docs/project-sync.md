@@ -105,8 +105,11 @@ Send `If-None-Match` when the caller holds an `ETag`.
 
 ## `POST /api/sync/proposals/outcomes`
 
-Request: `{outcomes: [{id, status, reason?, current_version?}]}`. `status` is
-`applied`, `refused`, or `conflict`.
+Request: `{outcomes: [{id, status, reason?, current_version?, item_id?}]}`. `status` is
+`applied`, `refused`, or `conflict`. `item_id` is the key of the item an
+`applied` `create` made, on the first post and on every retry. The box sends it
+only while the latest box-push receipt lists the capability `proposal_item_id`.
+No other kind carries it.
 
 | Answer | Meaning |
 | --- | --- |
