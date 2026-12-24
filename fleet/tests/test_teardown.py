@@ -24,6 +24,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from gbfleet import client as client_mod  # noqa: E402
+from gbfleet import drain as drain_mod  # noqa: E402
 from gbfleet import service  # noqa: E402
 from gbfleet import teardown  # noqa: E402
 
@@ -51,6 +53,8 @@ class FakeLedger:
     def __init__(self, clone: Path) -> None:
         self.items: dict[str, list[dict]] = {}
         self.retired: list[dict] = []
+        #: Set to a FakeKeys to answer as the server does once the drain's key is revoked.
+        self.keys: FakeKeys | None = None
         self.roster = {"agents": [
             {"id": "A1", "active_role": "planner", "worktree": str(clone)},
             {"id": "A2", "active_role": "planner", "worktree": str(clone)},
@@ -59,6 +63,8 @@ class FakeLedger:
         ]}
 
     def call(self, tool: str, **kw):
+        if self.keys is not None and self.keys.revoked:
+            raise client_mod.ToolFailed(f"{tool}: 401 the API key is revoked")
         if tool == "search_items":
             return {"results": self.items.get(kw["status"], [])}
         if tool == "fleet_status":
@@ -67,6 +73,28 @@ class FakeLedger:
             self.retired.append(kw)
             return {"seats_revoked": 2, "agents_still_running": []}
         raise AssertionError(f"unexpected tool {tool}")
+
+
+class FakeKeys:
+    """The person's key registry behind `drain.open_ledger`."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self.revoked: list[str] = []
+        self.opened: list[str] = []
+        self.revoke_fails = False
+
+    def open(self, server: str) -> "FakeKeys":
+        self.opened.append(server)
+        return self
+
+    def list_keys(self) -> list[dict]:
+        return self.rows
+
+    def revoke_key(self, key_id: str) -> None:
+        if self.revoke_fails:
+            raise client_mod.ServerUnreachable("connection reset")
+        self.revoked.append(key_id)
 
 
 @pytest.fixture
@@ -124,6 +152,19 @@ def drain(tmp_path: Path, monkeypatch):
     d.clone, d.workspace, d.child, d.stray = clone, workspace, child, stray
     d.unit, d.env, d.calls = plan.unit_path, plan.env_path, calls
     d.ledger = FakeLedger(clone)
+    d.plan = plan
+    d.keys = d.ledger.keys = FakeKeys()
+    d.keys.rows = [{"id": "key_63", "name": "p63@host", "prefix": KEY[:12], "revoked": False},
+                   {"id": "key_99", "name": "mine", "prefix": "gbk_other", "revoked": False}]
+    monkeypatch.setattr(drain_mod, "open_ledger", d.keys.open)
+    # The scope record's release is a server call of its own; record what was there for it.
+    d.released = []
+
+    def release(name, kind, *, out=None):
+        d.released.append((name, plan.unit_path.exists(), list(d.keys.revoked)))
+        return "drain record: released"
+
+    monkeypatch.setattr(drain_mod, "release_record", release)
     return d
 
 
@@ -182,6 +223,82 @@ def test_dry_run_changes_nothing(drain):
     assert drain.unit.read_bytes() == unit_before
     assert sorted(p.relative_to(drain.clone.parent) for p in drain.clone.parent.rglob("*")
                   if ".git" not in p.parts) == listing
+
+
+# --- the drain's own key (GRPH-2794) --------------------------------------------------------
+
+
+def test_the_key_minted_for_the_drain_is_revoked(drain):
+    """Sabotage: call `service.uninstall` in `execute` again, or skip the revoke, and
+    `keys.revoked` stays empty."""
+    drain_mod._record_key_id(NAME, "key_63")
+    code, text = _run(drain)
+    assert code == 0, text
+    assert drain.keys.revoked == ["key_63"], "teardown left the drain's key live"
+    assert drain.keys.opened == ["http://gb.invalid"], "asked another server than the unit's"
+    assert "key: revoked key_63" in text
+    assert not drain.env.exists() and not drain_mod.key_id_path(NAME).exists()
+    assert not drain.clone.exists()
+    assert KEY not in text
+
+
+def test_seats_and_record_are_released_while_the_key_still_works(drain):
+    """Both calls authenticate with the drain's own key, so they must precede its revoke."""
+    drain_mod._record_key_id(NAME, "key_63")
+    code, text = _run(drain)
+    assert code == 0, text
+    assert sorted(r["agent_id"] for r in drain.ledger.retired) == ["A1", "A2"]
+    assert drain.released == [(NAME, True, [])]
+    assert "drain record: released" in text
+
+
+def test_a_failed_revoke_is_a_problem_naming_the_live_key(drain):
+    drain_mod._record_key_id(NAME, "key_63")
+    drain.keys.revoke_fails = True
+    code, text = _run(drain)
+    assert code == 1
+    assert "key key_63 was NOT revoked and is still LIVE" in text
+    assert drain.env.exists() and drain_mod.key_id_path(NAME).exists(), \
+        "the record of a live key was deleted"
+    # The rest still goes: the unit is gone, so a re-run could not find the drain.
+    assert not drain.unit.exists() and not drain.clone.exists()
+
+
+def test_a_key_with_no_record_is_never_revoked(drain):
+    code, text = _run(drain)
+    assert code == 0, text
+    assert drain.keys.opened == [] and drain.keys.revoked == []
+    assert "key: not revoked" in text
+
+
+def test_a_borrowed_key_is_never_revoked_and_its_file_stays(drain, monkeypatch):
+    monkeypatch.delenv(service.API_KEY_ENV, raising=False)
+    lender = service.env_path_for("lender")
+    drain.env.rename(lender)
+    drain_mod._record_key_id("lender", "key_63")
+    plan = service.make_plan(drain.plan.until_args, name=NAME, kind="systemd", binary=BINARY,
+                             credential="lender")
+    drain.unit.write_bytes(service.render(plan))
+    # No ledger seam: the drain's server client must be built from the lender's key.
+    built = []
+    monkeypatch.setattr(teardown, "make_ledger",
+                        lambda d, key: (built.append(key), drain.ledger)[1])
+    code, text = _run(drain, ledger=None)
+    assert code == 0, text
+    assert built == [KEY]
+    assert drain.keys.opened == [] and drain.keys.revoked == []
+    assert lender.exists() and drain_mod.key_id_path("lender").exists()
+    assert "its key is borrowed from 'lender'" in text
+    assert not drain.unit.exists()
+
+
+def test_dry_run_names_the_key_and_revokes_nothing(drain):
+    drain_mod._record_key_id(NAME, "key_63")
+    code, text = _run(drain, dry_run=True)
+    assert code == 0, text
+    assert "would revoke key key_63" in text
+    assert drain.keys.opened == [] and drain.keys.revoked == [] and drain.released == []
+    _assert_untouched(drain)
 
 
 # --- refusals: each names its cause and deletes nothing -----------------------------------
