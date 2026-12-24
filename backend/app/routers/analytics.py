@@ -12,6 +12,7 @@ from app.services import events as events_svc
 from app.services import links as links_svc
 from app.services import mcp_stats
 from app.services import roadmap as roadmap_svc
+from app.services import tool_tiers
 
 
 def _ref_key(db, stored_id: str) -> str:
@@ -72,16 +73,27 @@ def links(project_id: str | None = None, db: Session = Depends(get_db), user: Us
 @router.get("/mcp/tools")
 def mcp_tools(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
     counts = mcp_stats.counts(db)
-    return {
-        "live": len(TOOLS),
-        "tools": [
-            {
-                "name": t["name"],
-                "description": t["description"],
-                "params": list(t["inputSchema"].get("properties", {}).keys()),
-                "calls": counts.get(t["name"], 0),
-                "status": "live",
-            }
-            for t in TOOLS
-        ],
-    }
+    out = []
+    for t in TOOLS:
+        props = t["inputSchema"].get("properties", {})
+        required = set(t["inputSchema"].get("required", []))
+        tier = tool_tiers.TOOL_TIERS.get(t["name"], "core")
+        out.append({
+            "name": t["name"],
+            "description": t["description"],
+            "params": list(props.keys()),
+            "param_details": [
+                {
+                    "name": pname,
+                    "type": pspec.get("type", "string"),
+                    "description": pspec.get("description", ""),
+                    "required": pname in required,
+                    "enum": pspec.get("enum"),
+                }
+                for pname, pspec in props.items()
+            ],
+            "calls": counts.get(t["name"], 0),
+            "status": "live",
+            "tier": tier,
+        })
+    return {"live": len(TOOLS), "tools": out}
