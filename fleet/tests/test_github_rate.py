@@ -13,7 +13,8 @@ Sabotage, each run against this file:
 - In `until_notices._wave_prs`, drop the gate check: the prune test calls gh while held.
 - In `client.post_drain_host`, drop the payload field: the client test sees no budget.
 - In `worktree.gh_can_read_prs` / `gh_logged_in`, drop the gate check: the probe CALL
-  tests ask GitHub while held.
+  tests ask GitHub while held. Gate the PR probe on the GraphQL budget again (GRPH-2828):
+  the GraphQL-hold probe test reads unread instead of True.
 - In `until._loop`, drop the `notify_rate_limit` call (or in `until.run`, the
   `github_rate.bind`): the wiring test fails.
 - Make `propose._gh` gate on any hold instead of the call's budget: the GraphQL hold
@@ -549,7 +550,8 @@ def test_capability_probes_are_gated_while_held(monkeypatch, tmp_path: Path):
     from gbfleet import worktree as wt_mod
 
     github_rate._budget.identity = "octocat"
-    github_rate.note(_limited(), now=NOW)
+    # GRPH-2828: the PR probe lists over REST, so the REST hold is the one that gates it.
+    github_rate.note(_limited(kind="rest"), now=NOW)
 
     def boom(*_a, **_k):
         raise AssertionError("a capability probe called GitHub while the identity is held")
@@ -557,6 +559,23 @@ def test_capability_probes_are_gated_while_held(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(wt_mod.subprocess, "run", boom)
     assert wt_mod.gh_can_read_prs(tmp_path) is None
     assert wt_mod.gh_logged_in(tmp_path) is None
+
+
+def test_a_graphql_hold_does_not_stop_the_rest_pr_probe(monkeypatch, tmp_path: Path):
+    """GRPH-2828. A spent GraphQL allowance cost a host its `gh` declaration, and the
+    server then refused it the merger lease. The probe reads REST; the GraphQL hold is
+    not its budget."""
+    from gbfleet import worktree as wt_mod
+
+    github_rate._budget.identity = "octocat"
+    github_rate.note(_limited(), now=NOW)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(wt_mod, "remote_for", lambda repo: "origin")
+    monkeypatch.setattr(wt_mod.subprocess, "run",
+                        lambda argv, **_k: calls.append(list(argv))
+                        or subprocess.CompletedProcess(argv, 0, "[]", ""))
+    assert wt_mod.gh_can_read_prs(tmp_path) is True
+    assert calls == [["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"]]
 
 
 def test_a_probe_that_dies_on_the_limit_records_it(monkeypatch, tmp_path: Path):
@@ -582,7 +601,7 @@ def test_capability_cache_does_not_reprobe_github_while_held(monkeypatch, tmp_pa
     from gbfleet import worktree as wt_mod
 
     github_rate._budget.identity = "octocat"
-    github_rate.note(_limited(), now=NOW)
+    github_rate.note(_limited(kind="rest"), now=NOW)
     moments = [0.0]
     cache = heartbeat.CapabilityCache(
         tmp_path, interval=50.0, clock=lambda: moments[0], push_probe=lambda repo: True)
@@ -605,7 +624,7 @@ def test_capability_cache_does_not_reprobe_github_while_held(monkeypatch, tmp_pa
     monkeypatch.setattr(github_rate, "wall_now", lambda: LATER)
     moments[0] = 100.0
     assert "gh" in cache.current()
-    assert calls == [["gh", "pr", "list", "--limit", "1", "--json", "number"]]
+    assert calls == [["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"]]
 
 
 def test_the_loop_posts_the_notice_and_run_binds_the_budget():
