@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 from gban import cli as cli_mod
-from gban import config, prd
+from gban import config, playbooks, prd
 from gban.cli import main
 from gban.client import EXIT_REFUSED
 
@@ -137,7 +137,8 @@ def test_corpus_is_required():
         main(["prd", "export", "GRPH-P138"])
 
 
-def test_a_directory_that_is_not_a_checkout_is_refused(tmp_path, capsys):
+def test_a_directory_that_is_not_a_checkout_is_refused(tmp_path, home, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # the poll reads the cwd, not --repo
     plain = tmp_path / "plain"
     plain.mkdir()
     code = main(["prd", "export", "GRPH-P138", "--corpus", "--repo", str(plain)])
@@ -155,3 +156,32 @@ def test_git_init_with_no_commit_is_enough_to_write(tmp_path, home, monkeypatch)
     written = repo / "backend/tests/fixtures/prds/GRPH-P114.md"
     assert written.is_file()
     assert prd.header_line("GRPH-P114", "v3") == "<!-- graphban-corpus GRPH-P114 baseline v3 -->"
+
+
+def test_export_on_a_clean_repository_creates_only_the_corpus_file(tmp_path, home, monkeypatch):
+    """GRPH-2829: the poll every command rides wrote the pack and its receipt beside the
+    corpus file. The server here publishes a pack, so a poll that runs does write."""
+    repo = _git(tmp_path / "r")
+    monkeypatch.chdir(repo)
+
+    class Server:
+        def __init__(self, *a, **kw):
+            pass
+
+        def call(self, method, path, body=None):
+            if path == "/health":
+                return {"git_sha": "unknown"}
+            if path == "/api/playbooks":
+                return {"git_sha": "unknown", "files": [{
+                    "path": ".claude/skills/graphban-work/SKILL.md",
+                    "kind": "skill", "body": "pack\n"}]}
+            return {"version": "v1.0", "body": "body\n"}
+
+    monkeypatch.setattr(playbooks, "Client", Server)
+    monkeypatch.setattr(playbooks, "credentialed", lambda url, project="": Server())
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": Server())
+    assert main(["prd", "export", "GRPH-P141", "--corpus"]) == 0
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
+        check=True, capture_output=True, text=True).stdout
+    assert status == "?? backend/tests/fixtures/prds/GRPH-P141.md\n"

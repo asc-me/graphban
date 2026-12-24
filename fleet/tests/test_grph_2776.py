@@ -93,6 +93,10 @@ class _Gh:
             return subprocess.CompletedProcess(argv, 0, json.dumps(self.listed), "")
         if verb == "pr create":
             return subprocess.CompletedProcess(argv, 0, "https://github.com/o/r/pull/3622\n", "")
+        if verb == "api --include" and "pulls" in " ".join(argv):
+            # GRPH-2635: the merged listing is a conditional REST GET of closed pulls.
+            merged = [row for row in self.listed if row.get("state") == "MERGED"]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(merged), "")
         raise AssertionError(f"unexpected gh call: {argv}")
 
 

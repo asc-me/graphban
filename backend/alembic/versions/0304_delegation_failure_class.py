@@ -4,16 +4,16 @@
 `tier_for` escalates it. `bounce_reason` is copied at the outcome so a later bounce
 cannot rewrite an earlier attempt's listing.
 
-Revision ID: 0301
-Revises: 0300
+Revision ID: 0304
+Revises: 0303
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0301"
-down_revision: Union[str, None] = "0300"
+revision: str = "0304"
+down_revision: Union[str, None] = "0303"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

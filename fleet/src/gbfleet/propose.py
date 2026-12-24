@@ -78,7 +78,7 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
-    from . import github_rate, github_token
+    from . import github_budget, github_rate, github_token
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
@@ -87,7 +87,51 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
                           timeout=timeout, env=github_token.env())
     github_rate.note(done, repo=repo)
+    github_budget.note_call(args)
+    github_budget.note_result(done)
+    from . import github_pulls
+    if github_pulls.is_write(args):
+        # GRPH-2828. A write may have moved the PR a reused read describes.
+        github_pulls.clear()
     return done
+
+
+def _pr_view(repo: Path, selector: str, fields: str,
+             timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """`gh pr view <selector> --json <fields>`, read over REST (GRPH-2828).
+
+    The same JSON, from the REST `core` quota instead of the shared GraphQL allowance,
+    and reused within one cycle.
+    """
+    from . import github_pulls
+    return github_pulls.view(repo, selector, fields, _gh, timeout=timeout)
+
+
+def _pr_list_head(repo: Path, branch: str, fields: str, limit: int = 20,
+                  timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """`gh pr list --head <branch> --state all --json <fields>`, over REST (GRPH-2828)."""
+    from . import github_pulls
+    return github_pulls.list_head(repo, branch, fields, _gh, limit=limit, timeout=timeout)
+
+
+def _read_rate_limited(done: subprocess.CompletedProcess) -> bool:
+    """True when a read died on a GitHub rate limit, GraphQL or REST (GRPH-2828).
+
+    The reads moved to REST, whose limit line is `API rate limit exceeded for ...`; the
+    GraphQL sentence alone no longer covers them. Not "no such PR" either way.
+    """
+    if done.returncode == 0:
+        return False
+    return _graphql_rate_limited(done) or rest_rate_limited(_gh_text(done))
+
+
+def rest_rate_limited(text: str) -> bool:
+    """True when the text carries REST's primary or secondary limit sentence."""
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if "api rate limit exceeded" in low or "secondary rate limit" in low:
+            return True
+    return False
 
 
 def _gh_text(done: subprocess.CompletedProcess) -> str:
@@ -220,6 +264,9 @@ def is_rate_limit_hold(text: str) -> bool:
     # `github_rate_limited` was gutted, and the item would not be blocked.
     if github_rate_limited(text):
         return True
+    # GRPH-2828: the status reads are REST now, and their limit says it in REST's words.
+    if text.startswith(GH_RATE_LIMITED) and rest_rate_limited(text):
+        return True
     low = text.lower()
     if "rest create failed:" in low:
         detail = low.split("rest create failed:", 1)[1]
@@ -280,8 +327,8 @@ def _existing(repo: Path, branch: str) -> tuple[str, str]:
     Any other failure is `("", "")` — the "no open PR" `existing` has always returned.
     `propose` must not treat the rate-limit line as that (GRPH-1752).
     """
-    done = _gh(repo, "pr", "view", branch, "--json", "url")
-    if _graphql_rate_limited(done):
+    done = _pr_view(repo, branch, "url")
+    if _read_rate_limited(done):
         return "", _rate_limit_line(done)
     if done.returncode != 0:
         return "", ""
@@ -434,8 +481,7 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
     if not branch or not find():
         return "unknown", "", ""
     try:
-        done = _gh(repo, "pr", "view", branch, "--json",
-                   "headRefOid,baseRefName,statusCheckRollup")
+        done = _pr_view(repo, branch, "headRefOid,baseRefName,statusCheckRollup")
     except (OSError, subprocess.SubprocessError):
         return "unknown", "", ""
     if done.returncode != 0:
@@ -566,9 +612,9 @@ def pr_head_state(repo: Path, branch: str) -> PrHead:
     if not branch or not find():
         return PrHead(False)
     try:
-        done = _gh(repo, "pr", "view", branch, "--json",
-                   "mergeable,mergeStateStatus,headRefOid,baseRefName,"
-                   "statusCheckRollup,commits,updatedAt")
+        done = _pr_view(repo, branch,
+                        "mergeable,mergeStateStatus,headRefOid,baseRefName,"
+                        "statusCheckRollup,commits,updatedAt")
     except (OSError, subprocess.SubprocessError):
         return PrHead(False)
     if done.returncode != 0:
@@ -787,9 +833,8 @@ def _existing_any(repo: Path, branch: str, head: str = "",
     A closed or merged PR from an earlier branch that only shares this name is skipped
     (GRPH-2221, GRPH-2239); see `_not_this_branch`.
     """
-    done = _gh(repo, "pr", "list", "--head", branch, "--state", "all",
-               "--json", "url,state,number,headRefOid", "--limit", "20")
-    if _graphql_rate_limited(done):
+    done = _pr_list_head(repo, branch, "url,state,number,headRefOid", limit=20)
+    if _read_rate_limited(done):
         return {}, _rate_limit_line(done)
     if done.returncode != 0:
         return {}, ""
@@ -833,7 +878,21 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
     A listing that cannot be read still answers [] to callers of `open_prs` /
     `merged_prs`. The line is how `propose` tells "GitHub said nothing" from "GitHub
     refused to say", and only the second one stops a create.
+
+    The merged listing is the one every cycle re-read in full over GraphQL (GRPH-2635).
+    It is a conditional REST GET: a 304 costs no quota and returns the rows already read.
     """
+    if state in ("merged", "open"):
+        # GRPH-2828: the open listing too. Both are conditional REST GETs.
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(repo, state, fields, 200, run=_run)
+        if line:
+            return [], line
+        return rows or [], ""
     done = _gh(repo, "pr", "list", "--state", state, "--limit", "200", "--json", fields)
     if _graphql_rate_limited(done):
         return [], _rate_limit_line(done)
@@ -963,7 +1022,7 @@ def _keeper_head(repo: Path, number: int) -> str:
     if not number:
         return ""
     try:
-        done = _gh(repo, "pr", "view", str(number), "--json", "headRefOid")
+        done = _pr_view(repo, str(number), "headRefOid")
     except (OSError, subprocess.SubprocessError):
         return ""
     if done.returncode != 0:
@@ -1929,7 +1988,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
     is retried against `pr list --state all` (GRPH-1032).
     """
     try:
-        done = _gh(repo, "pr", "view", selector, "--json", _PR_FIELDS)
+        done = _pr_view(repo, selector, _PR_FIELDS)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
@@ -1938,7 +1997,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
             # GRPH-2588: gh could not be asked. That is not "no PR", and every fallback
             # lookup below needs the same credential, so none is tried.
             return None, _unauthenticated_reason(f"the PR for {selector}", done)
-        if github_rate_limited(text):
+        if github_rate_limited(text) or rest_rate_limited(text):
             # GRPH-2636. A spent limit is not "no PR". The listings below share it,
             # and reading the miss as "no PR" is what blocked a signed-off item.
             return None, rate_limit_reason("pr view", text)
@@ -1950,7 +2009,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
     try:
         payload = json.loads(done.stdout or "{}")
     except ValueError:
-        return None, "gh pr view returned something that was not JSON"
+        return None, "the PR read returned something that was not JSON"
     return (payload if isinstance(payload, dict) else None), ""
 
 
@@ -3004,22 +3063,15 @@ def _load_pr(repo: Path, selector: str) -> tuple[dict | None, str]:
 
 
 def _open_stable_pr(repo: Path, item_id: str, branch: str) -> dict | None:
-    """An open PR into `stable` that names this item, or None."""
+    """An open PR into `stable` that names this item, or None.
+
+    Read from the open REST listing (GRPH-2828), which holds every base, so the base is
+    compared here rather than asked of GitHub.
+    """
     try:
-        done = _gh(
-            repo, "pr", "list", "--state", "open", "--base", STABLE_BRANCH,
-            "--limit", "100", "--json",
-            "number,url,headRefName,headRefOid,baseRefName,title,body,state,isDraft",
-        )
+        rows, _line = _listed_checked(
+            repo, "open", "number,url,headRefName,headRefOid,baseRefName,title,body,state,isDraft")
     except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    try:
-        rows = json.loads(done.stdout or "[]")
-    except ValueError:
-        return None
-    if not isinstance(rows, list):
         return None
     for pr in rows:
         if not isinstance(pr, dict):

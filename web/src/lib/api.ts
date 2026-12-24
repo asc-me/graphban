@@ -777,6 +777,12 @@ export const api = {
   deployments: (orgId: string) => request<Deployment[]>(`/orgs/${orgId}/deployments`),
   orgOverview: (orgId: string) => request<OrgOverview>(`/orgs/${orgId}/overview`),
   orgGitops: (orgId: string) => request<GitopsView>(`/orgs/${orgId}/gitops`),
+  /** GRPH-2726: the org default every inheriting project's watcher opt-in follows. Owner or admin. */
+  setOrgWatcherOptIn: (orgId: string, on: boolean) =>
+    request<{ on: boolean }>(`/orgs/${encodeURIComponent(orgId)}/watcher-opt-in-on-approval`, {
+      method: "PUT",
+      body: JSON.stringify({ on }),
+    }),
   updateOrgGitops: (orgId: string, body: GitopsPatch) =>
     request<GitopsView>(`/orgs/${orgId}/gitops`, {
       method: "PATCH",
@@ -1877,8 +1883,9 @@ export const api = {
     ),
   setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean }) =>
     request<Project>(`/projects/${id}/publish-to-org`, { method: "PUT", body: JSON.stringify(body) }),
-  /** GRPH-2406: new approvals start opted in to the standing watcher. Owner or admin; changes no existing PRD. */
-  setWatcherOptInOnApproval: (id: string, on: boolean) =>
+  /** GRPH-2406, GRPH-2726: the project's override for opting new approvals in to the standing watcher —
+   * true, false, or null to inherit the org default. Owner or admin; changes no existing PRD. */
+  setWatcherOptInOnApproval: (id: string, on: boolean | null) =>
     request<Project>(`/projects/${encodeURIComponent(id)}/watcher-opt-in-on-approval`, {
       method: "PUT",
       body: JSON.stringify({ on }),

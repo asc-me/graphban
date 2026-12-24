@@ -199,13 +199,16 @@ export function useSessions() {
   return useQuery({ queryKey: ["sessions"], queryFn: () => api.sessions() });
 }
 
-/** Sign out one session row. Invalidates the list so the row reads revoked at once. */
+/** Sign out one session row. Invalidates the list so the row reads revoked at once —
+ *  and the key registry, because signing out revokes every key the session owns
+ *  (GRPH-2724): a Keys tab left on the pre-sign-out list would count dead keys as live. */
 export function useRevokeSession() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api.revokeSession(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["sessions"] });
+      qc.invalidateQueries({ queryKey: keys.apiKeys });
     },
   });
 }
@@ -1614,12 +1617,25 @@ export function useSetPublishToOrg(projectId: string) {
   });
 }
 
-/** GRPH-2406: the project setting that opts PRDs in to the standing watcher as they are approved. */
+/** GRPH-2406, GRPH-2726: the project override (true/false, or null to inherit the org default) that opts
+ * PRDs in to the standing watcher as they are approved. */
 export function useSetWatcherOptInOnApproval(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (on: boolean) => api.setWatcherOptInOnApproval(projectId, on),
+    mutationFn: (on: boolean | null) => api.setWatcherOptInOnApproval(projectId, on),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
+/** GRPH-2726: the org default; every project that inherits resolves to it, so projects refetch too. */
+export function useSetOrgWatcherOptIn(orgId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (on: boolean) => api.setOrgWatcherOptIn(orgId, on),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.orgs });
+      void qc.invalidateQueries({ queryKey: keys.projects });
+    },
   });
 }
 

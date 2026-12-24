@@ -4305,7 +4305,8 @@ def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkey
     assert "fleet/src/gbfleet/client.py" not in config["touchpoints"], config["touchpoints"]
     assert "fleet/src/gbfleet/mcp.py" in config["touchpoints"], config["touchpoints"]
     repos = by["Several repositories per project"]
-    assert "web/src/features/settings/" in repos["touchpoints"], repos["touchpoints"]
+    # GRPH-2821: the view home is the settings screen file, not the feature directory.
+    assert "web/src/features/settings/page.tsx" in repos["touchpoints"], repos["touchpoints"]
 
 
 def test_a_plain_word_naming_an_entry_or_a_verb_places_no_owns_edge_file():
@@ -4333,7 +4334,8 @@ def test_a_plain_word_naming_an_entry_or_a_verb_places_no_owns_edge_file():
 def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
         client, auth, monkeypatch):
     """A section whose command and view placements gave `cli/src/gban/mcp.py` (create)
-    and `web/src/features/settings/` keeps both when symbol placements arrive (GRPH-2671).
+    and `web/src/features/settings/page.tsx` keeps both when symbol placements arrive
+    (GRPH-2671; the view home is a file since GRPH-2821).
 
     Five owns-edge files fill `_TP_MAX` before the create and the view home are reached;
     the old head-cut dropped both. Sabotage: restore the head-cut and this fails.
@@ -4372,7 +4374,8 @@ def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     serve = {p["section"]: p for p in dry["proposals"]}["Serve"]
     assert "cli/src/gban/mcp.py" in serve["touchpoints"], serve["touchpoints"]
-    assert "web/src/features/settings/" in serve["touchpoints"], serve["touchpoints"]
+    # GRPH-2821: the view home is the settings screen file, not the feature directory.
+    assert "web/src/features/settings/page.tsx" in serve["touchpoints"], serve["touchpoints"]
     ev = {e["path"]: e for e in serve["touchpoint_evidence"]}
     assert ev["cli/src/gban/mcp.py"]["create"] is True, ev["cli/src/gban/mcp.py"]
     # The symbol placements are files too, and the cap still bounds the weak tier.

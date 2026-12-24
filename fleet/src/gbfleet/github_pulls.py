@@ -1,0 +1,324 @@
+"""PR status reads over REST, reused within one cycle (GRPH-2828).
+
+Every `gh pr view`, `gh pr list` and `gh pr checks` is a GraphQL call, and the GraphQL
+allowance (5,000 points an hour) is shared by every drain on every host acting as the same
+identity, the owner's own `gh`, and any agent session. On 2026-12-24 at 05:20Z it ran out:
+the capability probe read nothing, a host declared no `gh`, the server refused it the merger
+lease, and two signed-off, CI-green items sat unmerged for half an hour. The REST `core`
+bucket is a separate 5,000 an hour and was mostly unused at the same moment.
+
+So the reads the drain repeats every cycle — find a branch's PR, read its state, head,
+draft flag, mergeability and checks — go to `gh api repos/{owner}/{repo}/...` here, and come
+back in the JSON shape `gh pr view --json` / `gh pr list --json` print, so the callers parse
+exactly what they parsed before. Writes that need GraphQL (`gh pr ready`, `gh pr merge`)
+stay where they are.
+
+A read is reused within one cycle: `github_budget.begin_cycle` drops the reuse, a write
+through `propose._gh` drops it (the PR it changed must not read stale), and an entry is
+never older than `REUSE_S` even in a process that never starts a cycle.
+
+`run(*args, timeout=...)` is `propose._gh`, so the GRPH-2633 gate, the rate event and the
+call count apply to these reads as to any other `gh` call.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable
+
+#: The longest one read is reused, for a process that never calls `begin_cycle`.
+REUSE_S = 20.0
+#: What one branch lookup lists. A branch name is reused rarely; 30 covers it.
+HEAD_PAGE = 30
+
+Run = Callable[..., subprocess.CompletedProcess]
+
+_reuse: dict[tuple[str, str], tuple[float, subprocess.CompletedProcess]] = {}
+#: Tests replace this.
+_clock = time.monotonic
+
+#: Fields the list endpoint already carries. Asking only for these on a branch costs one
+#: call; `mergeable`/`mergeStateStatus` need the PR's own endpoint.
+_LIST_FIELDS = frozenset({
+    "number", "url", "title", "body", "state", "isDraft", "headRefOid", "headRefName",
+    "baseRefName", "isCrossRepository", "mergeCommit", "updatedAt", "createdAt",
+})
+
+_MERGE_STATE = {
+    "clean": "CLEAN", "dirty": "DIRTY", "blocked": "BLOCKED", "behind": "BEHIND",
+    "unstable": "UNSTABLE", "has_hooks": "HAS_HOOKS", "unknown": "UNKNOWN", "draft": "DRAFT",
+}
+
+
+def clear() -> None:
+    """Forget every reused read. The next read asks GitHub."""
+    _reuse.clear()
+
+
+def _repo_key(repo: Path | str) -> str:
+    try:
+        return str(Path(repo).resolve())
+    except OSError:
+        return str(repo)
+
+
+def _get(repo: Path | str, endpoint: str, run: Run, timeout: float) -> subprocess.CompletedProcess:
+    """One REST GET, reused within the cycle. Only an answer is reused: a failure is
+    asked again, and a rate limit is already held off by the gate in `run`."""
+    key = (_repo_key(repo), endpoint)
+    hit = _reuse.get(key)
+    now = _clock()
+    if hit is not None and now - hit[0] <= REUSE_S:
+        return hit[1]
+    done = run(repo, "api", endpoint, timeout=timeout)
+    if done.returncode == 0:
+        _reuse[key] = (now, done)
+    return done
+
+
+def _json(done: subprocess.CompletedProcess):
+    try:
+        return json.loads(done.stdout or "null")
+    except (ValueError, TypeError):
+        return None
+
+
+def _failed(text: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(["gh"], 1, "", text)
+
+
+def _encode(value: str) -> str:
+    from .propose import _branch_path
+    return _branch_path(value)
+
+
+def number_of(selector: str) -> int:
+    """The PR number a selector names (`123`, `#123`, a `/pull/123` URL), or 0 for a branch."""
+    s = (selector or "").strip()
+    if "/pull/" in s:
+        tail = s.split("/pull/", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        return int(tail) if tail.isdigit() else 0
+    s = s.lstrip("#")
+    return int(s) if s.isdigit() else 0
+
+
+def _head_endpoint(branch: str) -> str:
+    return (f"repos/{{owner}}/{{repo}}/pulls?state=all&head={{owner}}:{_encode(branch)}"
+            f"&per_page={HEAD_PAGE}&sort=created&direction=desc")
+
+
+def head_rows(repo: Path | str, branch: str, run: Run, *,
+              timeout: float = 60.0) -> tuple[list[dict] | None, subprocess.CompletedProcess]:
+    """`(rows, done)`: every PR from `branch` in any state, newest first, as REST rows.
+    None when the listing was not read; `done` then says why."""
+    done = _get(repo, _head_endpoint(branch), run, timeout)
+    if done.returncode != 0:
+        return None, done
+    data = _json(done)
+    if not isinstance(data, list):
+        return None, _failed(f"gh api pulls?head={branch} returned something that was not a list")
+    want = branch.strip()
+    rows = [r for r in data if isinstance(r, dict)
+            and str((r.get("head") or {}).get("ref") or "") == want]
+    return rows, done
+
+
+def _state(row: dict) -> str:
+    if row.get("merged_at") or row.get("merged") is True:
+        return "MERGED"
+    return str(row.get("state") or "").upper()
+
+
+def _mergeable(value) -> str:
+    if value is True:
+        return "MERGEABLE"
+    if value is False:
+        return "CONFLICTING"
+    return "UNKNOWN"
+
+
+def shaped(row: dict) -> dict:
+    """A REST pull as the `gh pr view --json` fields it can answer."""
+    head = row.get("head") if isinstance(row.get("head"), dict) else {}
+    base = row.get("base") if isinstance(row.get("base"), dict) else {}
+    head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+    base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+    merge_sha = row.get("merge_commit_sha") if _state(row) == "MERGED" else None
+    out = {
+        "number": row.get("number"),
+        "url": row.get("html_url") or "",
+        "title": row.get("title") or "",
+        "body": row.get("body") or "",
+        "state": _state(row),
+        "isDraft": bool(row.get("draft")),
+        "headRefOid": head.get("sha") or "",
+        "headRefName": head.get("ref") or "",
+        "baseRefName": base.get("ref") or "",
+        "isCrossRepository": bool(head_repo and base_repo
+                                  and head_repo.get("full_name") != base_repo.get("full_name")),
+        "mergeCommit": {"oid": merge_sha} if merge_sha else None,
+        "updatedAt": row.get("updated_at") or "",
+        "createdAt": row.get("created_at") or "",
+    }
+    if "mergeable" in row:
+        out["mergeable"] = _mergeable(row.get("mergeable"))
+    if "mergeable_state" in row:
+        out["mergeStateStatus"] = _MERGE_STATE.get(str(row.get("mergeable_state") or "").lower(),
+                                                   "UNKNOWN")
+    return out
+
+
+def _check_run(run: dict) -> dict:
+    """A REST check run as the CheckRun entry `gh pr view --json statusCheckRollup` writes.
+
+    REST names no workflow. An Actions job is the `github-actions` app, and its details URL
+    is the job page, which `propose.is_actions_job` reads either way; a third-party check
+    run keeps the key with an empty value, as gh writes it.
+    """
+    app = run.get("app") if isinstance(run.get("app"), dict) else {}
+    actions = str(app.get("slug") or "") == "github-actions"
+    return {
+        "__typename": "CheckRun",
+        "name": run.get("name") or "",
+        "status": str(run.get("status") or "").upper(),
+        "conclusion": str(run.get("conclusion") or "").upper(),
+        "workflowName": "github-actions" if actions else "",
+        "detailsUrl": run.get("details_url") or run.get("html_url") or "",
+        "startedAt": run.get("started_at") or "",
+        "completedAt": run.get("completed_at") or "",
+    }
+
+
+def _status(status: dict) -> dict:
+    return {
+        "__typename": "StatusContext",
+        "context": status.get("context") or "",
+        "state": str(status.get("state") or "").upper(),
+        "targetUrl": status.get("target_url") or "",
+        "startedAt": status.get("created_at") or "",
+    }
+
+
+def _rollup(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None,
+                                                               subprocess.CompletedProcess]:
+    runs = _get(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100",
+                run, timeout)
+    if runs.returncode != 0:
+        return None, runs
+    statuses = _get(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/status?per_page=100",
+                    run, timeout)
+    if statuses.returncode != 0:
+        return None, statuses
+    got_runs = _json(runs)
+    got_status = _json(statuses)
+    out: list[dict] = []
+    if isinstance(got_runs, dict):
+        out.extend(_check_run(r) for r in got_runs.get("check_runs") or []
+                   if isinstance(r, dict))
+    if isinstance(got_status, dict):
+        out.extend(_status(s) for s in got_status.get("statuses") or [] if isinstance(s, dict))
+    return out, runs
+
+
+def _commits(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None,
+                                                                subprocess.CompletedProcess]:
+    done = _get(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}", run, timeout)
+    if done.returncode != 0:
+        return None, done
+    data = _json(done)
+    commit = data.get("commit") if isinstance(data, dict) else None
+    committer = commit.get("committer") if isinstance(commit, dict) else None
+    when = committer.get("date") if isinstance(committer, dict) else ""
+    return [{"oid": sha, "committedDate": when or ""}], done
+
+
+def _wanted(fields: str) -> list[str]:
+    return [f.strip() for f in (fields or "").split(",") if f.strip()]
+
+
+def view(repo: Path | str, selector: str, fields: str, run: Run, *,
+         timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """What `gh pr view <selector> --json <fields>` prints, read over REST.
+
+    A branch resolves to its OPEN PR, newest first, as `gh pr view <branch>` does; a branch
+    with none answers "no open pull request found", gh's miss, so `propose.view` falls back to the
+    any-state listing exactly as before. A failed REST call (no credential, a rate limit,
+    a 404) is passed through as it came back.
+    """
+    wanted = _wanted(fields)
+    number = number_of(selector)
+    row: dict | None = None
+    if not number:
+        branch = (selector or "").strip()
+        rows, done = head_rows(repo, branch, run, timeout=timeout)
+        if rows is None:
+            return done
+        open_rows = [r for r in rows if _state(r) == "OPEN"]
+        if not open_rows:
+            return _failed(f'no open pull request found for branch "{branch}"')
+        row = open_rows[0]
+        number = int(row.get("number") or 0)
+        if wanted and set(wanted) <= _LIST_FIELDS:
+            return _answer(shaped(row), wanted)
+    done = _get(repo, f"repos/{{owner}}/{{repo}}/pulls/{number}", run, timeout)
+    if done.returncode != 0:
+        return done
+    data = _json(done)
+    if not isinstance(data, dict):
+        return _failed(f"gh api pulls/{number} returned something that was not an object")
+    pr = shaped(data)
+    sha = pr.get("headRefOid") or ""
+    if "statusCheckRollup" in wanted:
+        if not sha:
+            pr["statusCheckRollup"] = []
+        else:
+            rollup, failed = _rollup(repo, sha, run, timeout)
+            if rollup is None:
+                return failed
+            pr["statusCheckRollup"] = rollup
+    if "commits" in wanted:
+        if not sha:
+            pr["commits"] = []
+        else:
+            commits, failed = _commits(repo, sha, run, timeout)
+            if commits is None:
+                return failed
+            pr["commits"] = commits
+    return _answer(pr, wanted)
+
+
+def _answer(pr: dict, wanted: list[str]) -> subprocess.CompletedProcess:
+    body = {k: pr.get(k) for k in wanted} if wanted else pr
+    return subprocess.CompletedProcess(["gh"], 0, json.dumps(body), "")
+
+
+def list_head(repo: Path | str, branch: str, fields: str, run: Run, *,
+              limit: int = 20, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """What `gh pr list --head <branch> --state all --json <fields>` prints, over REST."""
+    rows, done = head_rows(repo, branch, run, timeout=timeout)
+    if rows is None:
+        return done
+    wanted = _wanted(fields)
+    out = [{k: shaped(r).get(k) for k in wanted} if wanted else shaped(r)
+           for r in rows[:limit]]
+    return subprocess.CompletedProcess(["gh"], 0, json.dumps(out), "")
+
+
+def is_write(args) -> bool:
+    """True when this `gh` argv may change a PR, so reused reads must be dropped."""
+    argv = [str(a) for a in args]
+    if not argv:
+        return False
+    if argv[0] == "api":
+        for flag in ("-X", "--method"):
+            if flag in argv:
+                i = argv.index(flag)
+                if i + 1 < len(argv) and argv[i + 1].upper() != "GET":
+                    return True
+        return any(a.startswith(("-f", "-F", "--field", "--raw-field", "--input"))
+                   for a in argv[1:]) and "--method" not in argv and "-X" not in argv
+    if argv[0] == "pr" and len(argv) > 1:
+        return argv[1] not in ("view", "list", "checks", "diff", "status")
+    return False

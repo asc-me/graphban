@@ -105,25 +105,31 @@ def get_for_user(db: Session, user, sid: str) -> SessionRow | None:
     return row if row is not None and row.user_id == user.id else None
 
 
-def _live_key_filter():
+def _live_key_filter(entity=ApiKey):
     """A live key: not revoked, not past its own expiry. The same definition the per-session
     count uses, so 'live keys under this session' and 'keys whose activity keeps it alive'
-    never disagree."""
+    never disagree. `entity` lets the key-lookup join apply it to an alias of ApiKey."""
     now = utcnow()
-    return (ApiKey.revoked.is_(False),
-            (ApiKey.expires_at.is_(None)) | (ApiKey.expires_at > now))
+    return (entity.revoked.is_(False),
+            (entity.expires_at.is_(None)) | (entity.expires_at > now))
+
+
+def activity_from(row: SessionRow, key_last: datetime | None) -> datetime:
+    """The freshest of the session's own activity and a live key's last use, pure.
+    `last_activity` reads `key_last` itself; the key-lookup join arrives with it already
+    read (GRPH-2781), so both paths share this one comparison."""
+    latest = _aware(row.last_active_at)
+    if key_last is not None and _aware(key_last) > latest:
+        return _aware(key_last)
+    return latest
 
 
 def last_activity(db: Session, row: SessionRow) -> datetime:
     """The freshest of the session's own activity and any live key it owns. Key use stamps
     `ApiKey.last_used` on the existing key-lookup path, so no write here is needed for a
     drain to keep its session alive."""
-    latest = _aware(row.last_active_at)
-    key_last = db.scalar(
-        select(func.max(ApiKey.last_used)).where(ApiKey.session_id == row.id, *_live_key_filter()))
-    if key_last is not None and _aware(key_last) > latest:
-        return _aware(key_last)
-    return latest
+    return activity_from(row, db.scalar(
+        select(func.max(ApiKey.last_used)).where(ApiKey.session_id == row.id, *_live_key_filter())))
 
 
 def _state(row: SessionRow, activity: datetime, now: datetime) -> str:

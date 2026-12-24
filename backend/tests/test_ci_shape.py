@@ -273,6 +273,182 @@ def test_backend_shard_jobs_keep_the_pytest_bound_on_the_step():
         assert not any(a.startswith("--reruns") for a in step["run"].split()), step["run"]
 
 
+SETUP_UV = "astral-sh/setup-uv"
+
+# The one accepted way to turn the Actions cache on: only where the runner is GitHub's.
+# One spelling, compared whole, so `... || true` or `${{ always() }}` cannot pass as a
+# condition; a second legitimate form is an edit here, where it is visible.
+HOSTED_ONLY = "${{ runner.environment == 'github-hosted' }}"
+
+
+def _setup_uv_steps() -> list[tuple[str, dict, dict]]:
+    """`(job name, job, step)` for every setup-uv step in the workflow."""
+    return [
+        (name, job, step)
+        for name, job in _workflow()["jobs"].items()
+        for step in job.get("steps", [])
+        if str(step.get("uses") or "").split("@")[0] == SETUP_UV
+    ]
+
+
+def _is_self_hosted(job: dict) -> bool:
+    runs_on = job.get("runs-on")
+    labels = runs_on if isinstance(runs_on, list) else [runs_on]
+    return "self-hosted" in labels
+
+
+def _uploads_from_any_runner(step: dict) -> str | None:
+    """Why this setup-uv step's `enable-cache` is not gated on the runner, or None.
+
+    Read against setup-uv's own parsing at the v5 tag (src/utils/inputs.ts): `auto`, the
+    default, means GitHub-hosted only; anything else is on exactly when it is `true`.
+    """
+    with_ = step.get("with") or {}
+    if "enable-cache" not in with_:
+        return None
+    value = with_["enable-cache"]
+    if value is False or value in ("false", "auto"):
+        return None
+    if isinstance(value, str) and " ".join(value.split()) == HOSTED_ONLY:
+        return None
+    if value is True or str(value).strip().lower() == "true":
+        return "`enable-cache: true` uploads from every runner"
+    return f"`enable-cache: {value}` is not `false`, `auto` or `{HOSTED_ONLY}`"
+
+
+def test_no_setup_uv_step_enables_the_actions_cache_unconditionally():
+    """GRPH-2823: a cache upload cancelled a wheel job whose work had all passed.
+
+    Run 51504058142, `Backend wheel installs (non-editable)` on ms-s1-ubt-ci-4: every work
+    step passed, then `Post Run astral-sh/setup-uv@v5` uploaded the uv cache to the Actions
+    cache at 0.1 MB/s until the job's 10-minute bound cancelled it at 96% — red, with no
+    failing step, on a pull request that touched only fleet/. The same post step took
+    459-587s in successful backend jobs on those runners (runs 51510723251, 51507920477,
+    51509416947), about 60% of each job. Five jobs set `enable-cache: true`, and all five
+    run on self-hosted runners, which keep uv's cache on their own disk.
+
+    Sabotage: set any setup-uv step's `enable-cache` back to `true`, or to
+    `${{ runner.environment == 'github-hosted' || true }}`.
+    """
+    steps = _setup_uv_steps()
+    assert steps, f"no `{SETUP_UV}` step in {WORKFLOW} — this guard read nothing"
+    gated = [name for name, _, step in steps if "enable-cache" in (step.get("with") or {})]
+    assert gated, "no setup-uv step sets `enable-cache` — this guard would assert nothing"
+
+    offenders = sorted(
+        (name, why) for name, _, step in steps if (why := _uploads_from_any_runner(step))
+    )
+    assert not offenders, (
+        f"setup-uv step(s) {offenders} enable the Actions cache whatever the runner is. On "
+        f"a self-hosted runner the post step then uploads uv's cache on every job (459-587s "
+        f"measured, GRPH-2823) and can run the job into its bound after the work passed. "
+        f"Use `enable-cache: {HOSTED_ONLY}`."
+    )
+
+
+@pytest.mark.parametrize(
+    ("with_", "refused"),
+    [
+        ({"enable-cache": True}, True),
+        ({"enable-cache": "true"}, True),
+        ({"enable-cache": "True"}, True),
+        ({"enable-cache": "${{ true }}"}, True),
+        ({"enable-cache": "${{ always() }}"}, True),
+        ({"enable-cache": "${{ runner.environment == 'github-hosted' || true }}"}, True),
+        ({"enable-cache": "${{ runner.environment != 'github-hosted' }}"}, True),
+        ({"enable-cache": HOSTED_ONLY}, False),
+        ({"enable-cache": "${{  runner.environment == 'github-hosted'  }}"}, False),
+        ({"enable-cache": False}, False),
+        ({"enable-cache": "false"}, False),
+        ({"enable-cache": "auto"}, False),
+        ({}, False),
+        (None, False),
+    ],
+)
+def test_the_actions_cache_guard_tells_a_gate_from_a_switch(with_, refused):
+    """GRPH-2823: the guard above only holds if it can tell `true` from a real condition.
+
+    The workflow has one honest shape today, so the reading of every other shape is pinned
+    here rather than by editing ci.yml: a literal or quoted `true`, an expression that is
+    always true, the condition with `|| true` appended and the condition inverted are all
+    refused; absent, `false`, `auto` and the one accepted expression are not.
+    """
+    step = {"uses": f"{SETUP_UV}@v5"}
+    if with_ is not None:
+        step["with"] = with_
+    assert bool(_uploads_from_any_runner(step)) is refused, _uploads_from_any_runner(step)
+
+
+def test_self_hosted_suites_keep_uv_cache_out_of_the_runner_temp_dir():
+    """GRPH-2823: with the upload off, setup-uv@v5 still points uv at a per-job directory.
+
+    At the v5 tag `setCacheDir(cacheLocalPath)` runs whether or not the Actions cache is
+    enabled, and `cache-local-path` defaults to `$RUNNER_TEMP/setup-uv-cache`
+    (src/setup-uv.ts, src/utils/inputs.ts, read 2026-12-24). The runner empties RUNNER_TEMP
+    for every job. So a self-hosted suite that only gates `enable-cache` trades a slow
+    upload for a full dependency download on every job, on the runners whose network was
+    the problem. `cache-local-path` has to name a directory that outlives the job.
+
+    `security-scans` is exempt with the rest of NOT_SUITES: it installs two scanners and
+    this item did not measure it.
+
+    Sabotage: delete `cache-local-path` from any of the five steps, or set it to
+    `${{ runner.temp }}/uv`.
+    """
+    checked, offenders = [], []
+    for name, job, step in _setup_uv_steps():
+        if name in NOT_SUITES or not _is_self_hosted(job):
+            continue
+        checked.append(name)
+        path = (step.get("with") or {}).get("cache-local-path")
+        if not isinstance(path, str) or not path.strip():
+            offenders.append((name, "no `cache-local-path`"))
+        elif re.search(r"te?mp", path, re.IGNORECASE):
+            offenders.append((name, f"`cache-local-path: {path}` is a temp directory"))
+    assert checked, "no self-hosted suite job runs setup-uv — this guard would assert nothing"
+    assert not offenders, (
+        f"self-hosted suite job(s) {offenders}: setup-uv@v5 then sets UV_CACHE_DIR inside "
+        f"RUNNER_TEMP, which the runner empties for every job, so each job downloads every "
+        f"dependency again (GRPH-2823). Set `cache-local-path: ~/.cache/uv`."
+    )
+
+
+def test_the_wheel_job_keeps_its_bounds_on_the_work():
+    """GRPH-2823: a 10-minute job bound cancelled the wheel job after its work passed.
+
+    Job 159170490094 (run 51504058142) started 04:10:40 and was cancelled 04:20:40 with
+    every work step green: the one bound also timed checkout, setup-uv and setup-uv's post
+    step. The GRPH-2757 treatment, as on the backend shards: the 10-minute bound is on the
+    install, each other `run` step has its own, and the job ceiling is 30 so a checkout at
+    its measured worst (9-15 minutes on these runners, GRPH-2734) still leaves the install
+    its whole bound.
+
+    Sabotage: set the job's `timeout-minutes` back to 10, or delete `timeout-minutes` from
+    any `run` step of `backend-packaging`.
+    """
+    job = _workflow()["jobs"]["backend-packaging"]
+    assert job["timeout-minutes"] == 30, job["timeout-minutes"]
+
+    work = [s for s in job["steps"] if "run" in s]
+    assert work, "backend-packaging has no `run` step — this guard would assert nothing"
+    unbounded = [s.get("name") or s["run"].splitlines()[0] for s in work
+                 if not isinstance(s.get("timeout-minutes"), int)]
+    assert not unbounded, (
+        f"backend-packaging step(s) {unbounded} have no `timeout-minutes`, so a hang there "
+        f"is bounded only by the job ceiling, which also times checkout and setup "
+        f"(GRPH-2823)."
+    )
+
+    installs = [s for s in work if "uv pip install ." in s["run"]]
+    assert len(installs) == 1, [s["run"] for s in installs]
+    assert installs[0]["timeout-minutes"] == 10, installs[0]
+    longest = max(s["timeout-minutes"] for s in work)
+    assert longest == installs[0]["timeout-minutes"], (
+        f"a backend-packaging step is bounded at {longest} minutes, longer than the install")
+    # 15 is the longest checkout measured on these runners (GRPH-2734).
+    assert job["timeout-minutes"] - longest >= 15, (job["timeout-minutes"], longest)
+
+
 def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
     """GRPH-2033: one held worker stalled a Postgres shard at 94% until the job bound.
 

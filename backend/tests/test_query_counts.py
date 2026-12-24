@@ -7,6 +7,13 @@ counts are pinned at two sizes so a per-row query comes back as a failure, not a
 `tests/snapshots/grph1243.json` was written by THE PRE-CHANGE CODE (eabab860) on the fixture
 below, so the snapshot test compares the batched paths against the per-row ones they replace.
 Regenerate only on purpose: `GRPH1243_WRITE_SNAPSHOT=1 pytest tests/test_query_counts.py`.
+
+GRPH-2818 rewrote one section of each snapshot on purpose, and nothing else in either file:
+`cluster_board` in grph1243.json and `route.clusters` in grph1245.json. The fixture's review
+claims carry no `review_claimed_at`, so they read as lapsed (`untimed`) and nobody is reviewing
+those items. They used to strip every sibling that shared their file off the board; they now
+hold nothing, so each board gains the seven clusters of freed siblings ahead of the seven
+review-only clusters it already listed, which are unchanged.
 """
 from __future__ import annotations
 

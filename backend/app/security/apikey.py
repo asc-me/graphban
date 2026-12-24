@@ -23,8 +23,8 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
 from app.config import settings
 from app.models import (
@@ -59,6 +59,14 @@ OWNER_KINDS = ("session", "person", "org")
 REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person",
                "wave_ending", "bench_ending", "expiry")
 
+#: A key minted before owners lapses after this many days unused — the same window a
+#: person-owned key gets (GRPH-2722 owner decision 2026-12-21). One in use never lapses.
+UNOWNED_IDLE_DAYS = 30
+#: An adoption successor nobody ever used lapses after this many hours, so a failed swap
+#: leaves no live key behind for long (GRPH-2722 owner decision 2026-12-22).
+ADOPTION_PENDING_HOURS = 24
+#: The stored adoption error is one line on a keys page, not a log.
+_ADOPTION_ERROR_MAX = 300
 #: Idle windows (GRPH-P137 "Idle expiry and renewal"). A session-owned agent key lapses
 #: after `settings.agent_key_idle_hours` (12 or 24) without use; a person's or the org's
 #: key after 30 days, with a notice to its owner 7 days before. An unowned key (minted
@@ -129,6 +137,7 @@ def generate_api_key(
         owner_kind=owner_kind,
         owner_id=owner_id,
         session_id=session_id,
+        unowned_idle_from=(utcnow() if owner_kind is None and not session_id else None),
     )
     if roles is not None:
         row.roles = list(roles)
@@ -170,47 +179,94 @@ def _session_owner_id(row: ApiKey) -> str | None:
     return None
 
 
-def owner_alive(db: Session, row: ApiKey) -> tuple[bool, str | None]:
-    """Whether this key's owner still holds. `(True, None)` or `(False, act)`.
-
-    Unowned keys (minted before owners) stay alive here; GRPH-2722 is their idle
-    window. A session owner is one join away on `session_id`.
+def _key_with_owner_facts(db: Session, criterion) -> tuple | None:
+    """The key row plus every fact its owner's validity needs, in ONE joined read
+    (GRPH-P137 "one join", GRPH-2781): the owning session and the freshest `last_used`
+    of its live keys, the person or org owner, and the membership that keeps a person
+    key alive. Each join is gated on the owner kind and matches at most one row (primary
+    keys, or the (user, project) / (org, user) unique constraints), so the read returns
+    one row per key. `nullif(…, "")` mirrors the Python truthiness the verdict applies.
     """
-    sid = _session_owner_id(row)
-    if sid:
-        from app.services import sessions as sessions_svc
+    from app.services import sessions as sessions_svc
 
-        ses = db.get(SessionRow, sid)
+    live = aliased(ApiKey)
+    key_last = (
+        select(func.max(live.last_used))
+        .where(live.session_id == SessionRow.id, *sessions_svc._live_key_filter(live))
+        .correlate(SessionRow)
+        .scalar_subquery()
+    )
+    uid = func.coalesce(func.nullif(ApiKey.owner_id, ""), ApiKey.user_id)
+    sid = case(
+        (ApiKey.owner_kind == "session",
+         func.coalesce(func.nullif(ApiKey.owner_id, ""), ApiKey.session_id)),
+        (ApiKey.owner_kind.is_(None), ApiKey.session_id),
+        else_=None,
+    )
+    person = ApiKey.owner_kind == "person"
+    stmt = (
+        select(ApiKey, SessionRow, key_last, User, Project,
+               OrgMembership.id, Membership.id, Organization)
+        .outerjoin(SessionRow, SessionRow.id == sid)
+        .outerjoin(User, and_(person, User.id == uid))
+        .outerjoin(Project, and_(person, Project.id == ApiKey.project_id))
+        .outerjoin(OrgMembership, and_(
+            person, func.nullif(Project.org_id, "").isnot(None),
+            OrgMembership.org_id == Project.org_id, OrgMembership.user_id == uid))
+        .outerjoin(Membership, and_(
+            person, func.nullif(ApiKey.project_id, "").isnot(None),
+            or_(Project.id.is_(None), func.nullif(Project.org_id, "").is_(None)),
+            Membership.project_id == ApiKey.project_id, Membership.user_id == uid,
+            Membership.access != "none"))
+        .outerjoin(Organization, and_(
+            ApiKey.owner_kind == "org", Organization.id == ApiKey.owner_id))
+        .where(criterion)
+    )
+    return db.execute(stmt).one_or_none()
+
+
+def _owner_verdict(facts: tuple) -> tuple[bool, str | None]:
+    """The owner-validity decision, pure over the facts `_key_with_owner_facts` reads.
+
+    Unowned keys (minted before owners) stay alive here; GRPH-2722 is their idle window.
+    """
+    from app.services import sessions as sessions_svc
+
+    row, ses, key_last, user, project, seat_id, membership_id, org = facts
+    if _session_owner_id(row):
         if ses is None or ses.revoked_at is not None:
             return False, "sign_out"
-        if sessions_svc._state(ses, sessions_svc.last_activity(db, ses), utcnow()) == "expired":
+        activity = sessions_svc.activity_from(ses, key_last)
+        if sessions_svc._state(ses, activity, utcnow()) == "expired":
             return False, "idle"
         return True, None
     if row.owner_kind == "person":
-        uid = row.owner_id or row.user_id
-        if db.get(User, uid) is None:
+        if user is None:
             return False, "owner_ending"
         if row.project_id:
-            project = db.get(Project, row.project_id)
             if project is not None and project.org_id:
-                seat = db.scalar(select(OrgMembership.id).where(
-                    OrgMembership.org_id == project.org_id,
-                    OrgMembership.user_id == uid))
-                if seat is None:
+                if seat_id is None:
                     return False, "owner_ending"
-            else:
-                membership = db.scalar(select(Membership.id).where(
-                    Membership.project_id == row.project_id,
-                    Membership.user_id == uid,
-                    Membership.access != "none"))
-                if membership is None:
-                    return False, "owner_ending"
+            elif membership_id is None:
+                return False, "owner_ending"
         return True, None
     if row.owner_kind == "org":
-        if not row.owner_id or db.get(Organization, row.owner_id) is None:
+        if not row.owner_id or org is None:
             return False, "owner_ending"
         return True, None
     return True, None
+
+
+def owner_alive(db: Session, row: ApiKey) -> tuple[bool, str | None]:
+    """Whether this key's owner still holds. `(True, None)` or `(False, act)`.
+
+    Reads the owner facts in the same single joined read the key lookup uses; a key row
+    that no longer exists is judged on its in-memory facts alone.
+    """
+    facts = _key_with_owner_facts(db, ApiKey.id == row.id)
+    if facts is None:
+        facts = (row, None, None, None, None, None, None, None)
+    return _owner_verdict(facts)
 
 
 def _aware(dt: datetime) -> datetime:
@@ -447,19 +503,227 @@ def live_setup_key(db: Session, session_id: str, project_id: str | None) -> ApiK
     return db.scalars(stmt.order_by(ApiKey.created_at.desc())).first()
 
 
+def _aware(dt):
+    return dt if dt is None or dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def is_unowned(row: ApiKey) -> bool:
+    """Minted before owners: no owner recorded and no session link (GRPH-2722).
+
+    A key GRPH-2719 linked to a session before owners shipped is that session's key
+    (`_session_owner_id`), so it is not unowned here either."""
+    return row.owner_kind is None and not row.session_id
+
+
+def stamp_unowned_idle_windows(db: Session, *, commit: bool = True) -> int:
+    """Start the unowned 30-day window for keys that do not have one yet.
+
+    SQLite uses `create_all` and never runs 0301, so boot stamps any unowned key whose
+    `unowned_idle_from` is still NULL. A missing stamp is not a lapsed key.
+    """
+    now = utcnow()
+    rows = db.scalars(select(ApiKey).where(
+        ApiKey.owner_kind.is_(None),
+        ApiKey.session_id.is_(None),
+        ApiKey.unowned_idle_from.is_(None),
+        ApiKey.revoked.is_(False),
+    )).all()
+    for row in rows:
+        row.unowned_idle_from = now
+    if commit and rows:
+        db.commit()
+    return len(rows)
+
+
+def is_superseded(row: ApiKey) -> bool:
+    """A live unowned key whose successor has made its first call (GRPH-2812).
+
+    The machine that adopted it holds the successor now; any other machine still holds this
+    key, and the box cannot tell from here whether one does."""
+    return is_unowned(row) and not row.revoked and row.successor_id is not None
+
+
+def lapse_act(row: ApiKey, now=None) -> str | None:
+    """The act that ends this key for want of use, or None while it stands (GRPH-2722).
+
+    - `adoption`: a superseded key unused for `settings.agent_key_idle_hours`, counted from
+      its last use or the swap, whichever is later. While another machine calls with it, it
+      stays valid (GRPH-2812: revoking it on the swap killed every drain on another host).
+    - `idle`: an unowned key unused for `UNOWNED_IDLE_DAYS`. The window starts no earlier
+      than `unowned_idle_from` (when owners shipped, or when the key was minted unowned), so
+      a key last used before this shipped still authenticates on ship day. One still in
+      use keeps working until it is adopted. A missing stamp is not a lapse.
+    - `idle`: an adoption successor never used within `ADOPTION_PENDING_HOURS` of its mint:
+      the swap failed, and the old key is still the one in the key file.
+    """
+    now = now or utcnow()
+    if row.adopts_key_id and row.last_used is None:
+        if _aware(row.created_at) + timedelta(hours=ADOPTION_PENDING_HOURS) <= now:
+            return "idle"
+    if is_unowned(row):
+        floor = _aware(row.unowned_idle_from)
+        if floor is None:
+            return None
+        last = _aware(row.last_used or row.created_at)
+        start = floor if last is None else max(last, floor)
+        if is_superseded(row):
+            window, act = timedelta(hours=settings.agent_key_idle_hours), "adoption"
+        else:
+            window, act = timedelta(days=UNOWNED_IDLE_DAYS), "idle"
+        if start + window <= now:
+            return act
+    return None
+
+
+def revoke_lapsed_keys(db: Session, user_id: str, *, commit: bool = True) -> int:
+    """Revoke this person's keys that `lapse_act` says are dead, with the act it names.
+
+    The lookup refuses such a key on its next call; this sweep is what makes a key that is
+    never called again stop being listed as live (the nine hand-revoked keys of 2026-12-21
+    are exactly that case)."""
+    now = utcnow()
+    rows = db.scalars(select(ApiKey).where(
+        ApiKey.user_id == user_id,
+        ApiKey.revoked.is_(False),
+        or_(and_(ApiKey.owner_kind.is_(None), ApiKey.session_id.is_(None)),
+            ApiKey.adopts_key_id.isnot(None)),
+    )).all()
+    lapsed = 0
+    for row in rows:
+        act = lapse_act(row, now)
+        if act:
+            mark_revoked(row, act)
+            lapsed += 1
+    if commit and lapsed:
+        db.commit()
+    return lapsed
+
+
+class AdoptionRefused(Exception):
+    """An adoption that cannot go ahead. `status` is the HTTP answer; `reason` its words."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def _find_by_plaintext(db: Session, raw: str) -> ApiKey | None:
+    if not is_api_key(raw or ""):
+        return None
+    return db.scalar(select(ApiKey).where(ApiKey.hashed_key == _hash_key(raw)))
+
+
+def record_adoption_failure(db: Session, row: ApiKey, error: str, *,
+                            commit: bool = True) -> None:
+    """Mark the OLD key 'adoption failing' with the last error. Nothing retries: the next
+    run of gban or gbfleet on that machine tries again (owner decision 2026-12-22)."""
+    row.adoption_error = (" ".join((error or "adoption failed").split()))[:_ADOPTION_ERROR_MAX]
+    row.adoption_failed_at = utcnow()
+    if commit:
+        db.commit()
+
+
+def adopt_key(db: Session, *, user_id: str, session_id: str | None, raw: str) -> dict:
+    """Mint a session-owned successor for the unowned key `raw` (GRPH-2722).
+
+    Returns `{state: "owned", id}` when the key already has an owner (nothing to do — the
+    caller remembers it) or `{state: "minted", id, adopts_key_id, plaintext}`. The OLD key
+    is NOT revoked here, nor by the successor's first call: that only starts its idle window
+    (`_complete_adoption`), so another machine holding the same key keeps working and adopts
+    it in its own turn (GRPH-2812).
+    An earlier successor of the same key that was never used is retired, so repeated
+    failing runs do not pile up live keys. Raises `AdoptionRefused`.
+    """
+    old = _find_by_plaintext(db, raw)
+    if old is None or old.user_id != user_id:
+        # Another person's key is "not found" too: the plaintext proves possession, not
+        # ownership, and existence is not this caller's to learn.
+        raise AdoptionRefused(404, "no such key")
+    if old.revoked:
+        raise AdoptionRefused(410, "this key is revoked; there is nothing to adopt")
+    expires_at = _aware(old.expires_at)
+    if expires_at is not None and expires_at <= utcnow():
+        raise AdoptionRefused(410, "this key has expired; there is nothing to adopt")
+    if not is_unowned(old):
+        return {"state": "owned", "id": old.id}
+    act = lapse_act(old)
+    if act:
+        mark_revoked(old, act)
+        db.commit()
+        raise AdoptionRefused(410, "this key was already replaced and has gone unused since"
+                              if act == "adoption" else
+                              f"this key went {UNOWNED_IDLE_DAYS} days unused and lapsed")
+    if not session_id:
+        record_adoption_failure(db, old, "the signed-in session carries no session id; "
+                                         "run `gban login` on this machine")
+        raise AdoptionRefused(422, "adoption needs a signed-in session: run `gban login`")
+    ses = db.get(SessionRow, session_id)
+    if ses is None or ses.revoked_at is not None or ses.user_id != user_id:
+        record_adoption_failure(db, old, "this machine's session is signed out; "
+                                         "run `gban login` on this machine")
+        raise AdoptionRefused(401, "session revoked")
+    row, plaintext = generate_api_key(
+        db, old.user_id, old.name, list(old.scopes or []), old.project_id, None,
+        tool_tiers=list(old.tool_tiers) if old.tool_tiers else None, origin=old.origin,
+        roles=list(old.roles or []), posture=old.posture, commit=False,
+        owner_kind="session", owner_id=session_id, session_id=session_id)
+    # The successor never outlives a fixed expiry the old key carried, and keeps every
+    # binding a person chose for it: PRD, wave, the deployment's address.
+    row.expires_at = old.expires_at
+    row.prd_id = old.prd_id
+    row.fleet_wave = old.fleet_wave
+    row.base_url = old.base_url or ""
+    row.adopts_key_id = old.id
+    db.flush()
+    stale = db.scalars(select(ApiKey).where(
+        ApiKey.adopts_key_id == old.id, ApiKey.id != row.id,
+        ApiKey.revoked.is_(False), ApiKey.last_used.is_(None))).all()
+    for prior in stale:
+        mark_revoked(prior, "adoption", successor_id=row.id)
+    db.commit()
+    db.refresh(row)
+    return {"state": "minted", "id": row.id, "adopts_key_id": old.id, "plaintext": plaintext}
+
+
+def report_adoption_failure(db: Session, *, user_id: str, raw: str, error: str) -> ApiKey:
+    """The client's half of a failed swap: the successor's first call did not land, or the
+    key file could not be written. Recorded on the OLD key; raises `AdoptionRefused` for a
+    key this person does not hold."""
+    old = _find_by_plaintext(db, raw)
+    if old is None or old.user_id != user_id:
+        raise AdoptionRefused(404, "no such key")
+    if not is_unowned(old):
+        raise AdoptionRefused(409, "this key already has an owner")
+    record_adoption_failure(db, old, error)
+    return old
+
+
+def _complete_adoption(db: Session, row: ApiKey) -> None:
+    """The successor's first successful call: the key it adopts is superseded, not revoked.
+
+    `lapse_act` revokes it once nothing has used it for the idle window counted from now.
+    The adopting client cannot see copies on other machines, so use is the only evidence
+    that one exists (GRPH-2812)."""
+    old = db.get(ApiKey, row.adopts_key_id)
+    if old is not None and not old.revoked:
+        old.successor_id = row.id
+        old.unowned_idle_from = utcnow()
+        old.adoption_error = None
+        old.adoption_failed_at = None
+        db.commit()
+
+
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     if not is_api_key(raw):
         return None
-    # One join: the key row with its owning session, so a revoked or idle-expired
-    # session refuses the key on this lookup rather than a later round-trip.
-    row = (
-        db.query(ApiKey)
-        .outerjoin(SessionRow, ApiKey.session_id == SessionRow.id)
-        .filter(ApiKey.hashed_key == _hash_key(raw))
-        .one_or_none()
-    )
-    if row is None:
+    # One joined read: the key row with every fact its owner's validity needs, so a
+    # revoked or idle-expired owner refuses the key on this lookup rather than a later
+    # round-trip (GRPH-P137 "one join", GRPH-2781).
+    facts = _key_with_owner_facts(db, ApiKey.hashed_key == _hash_key(raw))
+    if facts is None:
         return None
+    row = facts[0]
     # Lifecycle gate (AL-72): a revoked or expired key authenticates no one.
     if row.revoked:
         return None
@@ -467,18 +731,27 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
         expires_at = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
         if expires_at <= utcnow():
             return None
-    alive, act = owner_alive(db, row)
+    alive, act = _owner_verdict(facts)
     if not alive:
         mark_revoked(row, act or "owner_ending")
         db.commit()
         return None
+    # GRPH-2722: an unowned key unused for 30 days, an adoption successor nobody used within
+    # a day, or a superseded key past the idle window is dead on its next call.
+    lapsed = lapse_act(row)
+    if lapsed:
+        mark_revoked(row, lapsed)
+        db.commit()
+        return None
     # Idle expiry (GRPH-P137): owner and idle window both apply, whichever ends the key
     # first. Revoked here on the call that finds it lapsed, so the act is `idle` and the
-    # holder can renew it from its session.
+    # holder can renew it from its session. Unowned keys have no window here.
     if idle_lapsed(row):
         mark_revoked(row, "idle")
         db.commit()
         return None
+    if row.adopts_key_id and row.last_used is None:
+        _complete_adoption(db, row)
     _touch_last_used(db, row)
     return row
 

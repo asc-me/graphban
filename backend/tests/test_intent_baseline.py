@@ -215,3 +215,49 @@ def test_invalidation_is_audited(db, prd):
     ev = db.query(Event).filter(Event.action == "invalidate_prd_approval").all()
     assert len(ev) == 1
     assert "citation floor" in str(ev[0].meta)
+
+
+def _shared_pair(db, prd):
+    """A second project holding `prd`'s stored id. Both baselined, every dimension resolved."""
+    from app.models import Prd, Project
+
+    db.add(Project(id="other-holder", name="Other holder", tag="OTHR"))
+    db.commit()
+    other = Prd(id=prd.id, number=9100, project_id="other-holder", title="Shared",
+                status="draft", version="v0.1", body="## Other\nplatypus\n", linked=[])
+    db.add(other)
+    db.commit()
+    for row in (prd, other):
+        for name in prd_svc.DIMENSIONS:
+            prd_svc.set_dimension(db, row.id, name, "resolved", project_id=row.project_id)
+        prd_svc.freeze_baseline(db, row)
+    return prd, other
+
+
+def _dimension_count(db, prd):
+    from sqlalchemy import func, select
+
+    from app.models import GrillDimension
+
+    return db.scalar(select(func.count()).select_from(GrillDimension).where(
+        GrillDimension.project_id == prd.project_id, GrillDimension.prd_id == prd.id))
+
+
+def test_invalidation_leaves_another_projects_prd_of_the_same_stored_id(db, prd):
+    """GRPH-2807: a stored id is unique per project only."""
+    from app.models import GrillTurn
+
+    ours, theirs = _shared_pair(db, prd)
+    # Only the other project's author ever answered, so ours falls to draft, not review.
+    db.add(GrillTurn(prd_id=theirs.id, project_id=theirs.project_id, seq=1, role="user",
+                     text="Their answer."))
+    db.commit()
+
+    prd_svc.invalidate_approval(db, ours, reason="standard changed")
+
+    assert prd_svc.baseline_of(db, ours.id, project_id=ours.project_id) is None
+    assert _dimension_count(db, ours) == 0
+    assert ours.status == "draft"
+    kept = prd_svc.baseline_of(db, theirs.id, project_id=theirs.project_id)
+    assert kept is not None and kept.body == theirs.body
+    assert _dimension_count(db, theirs) == len(prd_svc.DIMENSIONS)

@@ -21,7 +21,9 @@ import plistlib
 import re
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -760,13 +762,23 @@ def _stamp_throttle(unit: Path, seconds: int) -> None:
     unit.write_bytes(plistlib.dumps(job))
 
 
+def _no_such_service(name: str) -> str:
+    """What macOS prints, exit 113, for a label it does not have."""
+    return (f'Bad request.\nCould not find service "{service.label_for(name)}" in domain '
+            "for user gui: 501")
+
+
 def _launchctl_restart_stub(name: str, printed: str, *, code: int = 0):
-    """Record every launchctl call. ``print`` answers ``printed``; nothing waits."""
+    """Record every launchctl call. ``print`` answers ``printed`` except between bootout
+    and bootstrap, when launchd has no such job; nothing waits."""
     calls: list[list[str]] = []
 
     def fake(cmd, timeout=20.0):
         calls.append(list(cmd))
         if cmd[:2] == ["launchctl", "print"]:
+            verbs = [c[1] for c in calls if c[1] in ("bootout", "bootstrap")]
+            if verbs[-1:] == ["bootout"]:
+                return 113, _no_such_service(name)
             return code, printed
         return 0, "ok"
 
@@ -783,7 +795,8 @@ def _assert_reloaded_without_kickstart(calls: list[list[str]], unit: Path, name:
     assert not any(cmd[1] == "kickstart" for cmd in calls if cmd and cmd[0] == "launchctl"), (
         "kickstart -k blocks until ThrottleInterval on a spawn-scheduled job")
     printed = [cmd for cmd in calls if cmd[:2] == ["launchctl", "print"]]
-    assert printed and calls.index(bootstrap) < calls.index(printed[0])
+    assert printed and calls[-1] == printed[-1], (
+        "the answer is read after the bootstrap")
 
 
 def test_restart_on_spawn_scheduled_boots_out_and_does_not_kickstart(
@@ -857,6 +870,165 @@ def test_restart_does_not_call_a_silent_print_running(
     assert "running unknown" in out.out
     assert "scheduled" not in out.out
     assert f"{name}: running (" not in out.out
+
+
+# --- restart waits out launchd's asynchronous bootout (GRPH-2790) --------------------
+
+
+class _BusyLaunchd:
+    """launchd with a loaded job that takes `lingers` prints to leave after bootout.
+
+    While the old job is there, bootstrap fails the way macOS does and `print` / `list`
+    still show its pid. `refuses` is how many bootstraps fail after that.
+    """
+
+    def __init__(self, name: str, *, lingers: float = 0, refuses: float = 0) -> None:
+        self.name, self.lingers, self.refuses = name, lingers, refuses
+        self.calls: list[list[str]] = []
+        self.old, self.new, self.leaving = True, False, False
+
+    @property
+    def verbs(self) -> list[str]:
+        return [c[1] for c in self.calls if c[0] == "launchctl"]
+
+    def __call__(self, cmd, timeout=20.0):
+        self.calls.append(list(cmd))
+        verb = cmd[1] if cmd[0] == "launchctl" else ""
+        if verb == "bootout":
+            self.leaving = True
+        elif verb == "print":
+            if self.old and self.leaving:
+                if self.lingers <= 0:
+                    self.old = False
+                self.lingers -= 1
+            if self.old:
+                return 0, "state = running\npid = 111\n"
+            if self.new:
+                return 0, "state = running\npid = 222\n"
+            return 113, _no_such_service(self.name)
+        elif verb == "bootstrap":
+            if self.old:
+                return 5, "Bootstrap failed: 5: Input/output error"
+            if self.refuses > 0:
+                self.refuses -= 1
+                return 5, "Bootstrap failed: 5: Input/output error"
+            self.new = True
+        elif verb == "list":
+            pid = "111" if self.old else "222" if self.new else ""
+            return 0, f"{pid}\t0\t{service.label_for(self.name)}" if pid else ""
+        return 0, ""
+
+
+def _busy(monkeypatch, name: str, **kw) -> _BusyLaunchd:
+    """Install the fake. Each poll advances a fake clock, so the real bound is what ends it."""
+    fake = _BusyLaunchd(name, **kw)
+    now = [1000.0]
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service, "_run", fake)
+    monkeypatch.setattr(service, "time", SimpleNamespace(
+        monotonic=lambda: now[0], time=lambda: now[0], gmtime=time.gmtime,
+        strftime=time.strftime, sleep=lambda s: now.__setitem__(0, now[0] + s)))
+    return fake
+
+
+def test_restart_waits_for_the_old_job_to_leave_before_it_bootstraps(
+        tmp_path: Path, monkeypatch, capsys):
+    """Print finds the label for two polls after bootout; only then is there a bootstrap.
+
+    Sabotage: in `_bootstrap_launchd`, bootstrap without looking at print first. The first
+    call after bootout is then a bootstrap, against a job that is still there.
+    """
+    name = "gbc-p30"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    fake = _busy(monkeypatch, name, lingers=2)
+
+    code = main(["service", "restart", name])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert f"{name}: running (launchd, {unit})" in out.out
+    assert fake.new, "the new job was never loaded"
+    assert fake.verbs == ["bootout", "print", "print", "print", "bootstrap", "print"]
+
+
+def test_restart_retries_a_bootstrap_refused_after_the_old_job_left(
+        tmp_path: Path, monkeypatch, capsys):
+    """Sabotage: return after the first refused bootstrap, and this restart exits 1."""
+    name = "gbc-p30"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    fake = _busy(monkeypatch, name, refuses=5)
+
+    assert main(["service", "restart", name]) == 0, capsys.readouterr()
+    assert fake.verbs.count("bootstrap") == 6
+
+
+@pytest.mark.parametrize("stuck", [{"refuses": float("inf")}, {"lingers": float("inf")}],
+                         ids=["bootstrap-refused", "old-job-never-leaves"])
+@pytest.mark.parametrize("command", ["restart", "install"])
+def test_a_job_that_never_loads_is_said_to_be_not_loaded_and_exits_1(
+        tmp_path: Path, git_repo: Path, monkeypatch, capsys, command, stuck):
+    """The bound runs out: installed but NOT loaded, the command that fixes it, exit 1.
+
+    `old-job-never-leaves` is the reading that lies: print and list both show a pid, and
+    it is the old drain's.
+
+    Sabotage: in `_restart_launchd` / `install`, ignore the False and read print / status.
+    """
+    name = "gbc-p30"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    argv = ["service", "restart", name]
+    if command == "install":
+        plan = replace(_plan(git_repo, name=name, kind="launchd"), unit_path=unit)
+        monkeypatch.setattr(service, "make_plan", lambda rest, **kw: plan)
+        monkeypatch.setattr(service, "push_check", lambda repo: (True, "push check: ok"))
+        monkeypatch.setenv(service.API_KEY_ENV, KEY)
+        argv = ["service", "install", "--name", name, "--", *plan.until_args]
+    fake = _busy(monkeypatch, name, **stuck)
+
+    code = main(argv)
+    out = capsys.readouterr()
+    said = out.out + out.err
+    assert code == 1, said
+    assert f"{name}: installed but NOT loaded" in said
+    assert f"`gbfleet service install --name {name}`" in said
+    assert f"{name}: running" not in said
+    assert not fake.new
+    assert service.time.monotonic() - 1000.0 >= 60, "gave up before the bound"
+
+
+def test_restart_does_not_call_a_job_that_vanished_after_bootstrap_unknown(
+        tmp_path: Path, monkeypatch, capsys):
+    """Bootstrap answers 0 and launchd still has no such job: not loaded, not "unknown"."""
+    name = "gbc-p30"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    fake, _calls = _launchctl_restart_stub(name, _no_such_service(name), code=113)
+    monkeypatch.setattr(service, "_run", fake)
+
+    assert main(["service", "restart", name]) == 1
+    out = capsys.readouterr().out
+    assert "installed but NOT loaded" in out
+    assert "running unknown" not in out
+
+
+def test_install_name_retries_a_refused_bootstrap_but_leaves_a_loaded_job_alone(
+        tmp_path: Path, monkeypatch, capsys):
+    """The command restart names has to outlast the same gap, and must not wait on a job
+    that is simply loaded.
+
+    Sabotage: pass `booted_out=True` from `_load_existing`; the loaded job costs the bound.
+    """
+    name = "gbc-p30"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    fake = _busy(monkeypatch, name, refuses=5)
+    fake.old = False
+    assert main(["service", "install", "--name", name]) == 0, capsys.readouterr()
+    assert fake.new and fake.verbs.count("bootstrap") == 6
+    assert "bootout" not in fake.verbs
+
+    fake = _busy(monkeypatch, name)
+    assert main(["service", "install", "--name", name]) == 0, capsys.readouterr()
+    assert "bootstrap" not in fake.verbs
+    assert service.time.monotonic() - 1000.0 < service.UNLOAD_WINDOW
 
 
 def test_systemd_restart_of_an_idle_drain_returns(

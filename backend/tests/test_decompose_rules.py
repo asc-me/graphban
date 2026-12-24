@@ -18,10 +18,12 @@ from tests.decompose_rules import (
     check_cycle_cut,
     check_defined_name,
     check_frontend_layer,
+    check_own_acceptance,
     check_rules,
     check_thin,
     exceptions_path,
     load_listed,
+    own_acceptance_bullets,
 )
 
 _PAGE = "The web page"
@@ -292,6 +294,139 @@ def test_rule_6_a_missing_link_cycles_key_is_not_a_clean_pass():
     findings = check_cycle_cut(result)
     assert findings[0].rule == "6"
     assert "link_cycles is absent" in findings[0].detail
+
+
+_OWN_LIST = """\
+## Problem
+
+Work arrives from other systems.
+
+## GitLab
+
+The GitLab connector is a service account on the top-level group.
+
+### Acceptance
+
+- A granted project the service account cannot see is `unreachable`.
+- [ ] The token expiry is visible. {needs: gh}
+- Rotation requires the current fingerprint.
+
+## Acceptance criteria
+
+- GitLab tokens expire within one hour.
+"""
+_OWN_BULLETS = [
+    "A granted project the service account cannot see is `unreachable`.",
+    "The token expiry is visible.",
+    "Rotation requires the current fingerprint.",
+]
+_ROUTED = "GitLab tokens expire within one hour."
+
+
+def test_rule_7_a_section_whose_own_list_is_not_on_acceptance_breaks():
+    """GRPH-2809. GitLab has three bullets of its own and was sized on the routed clause only.
+
+    Sabotage: in ``decompose``, replace ``own_acceptance_split(body)`` with
+    ``([], body)``. The proposal then looks like this one, and the corpus fails
+    on rule 7 once it holds a PRD written this way (GRPH-P136).
+    """
+    proposal = _proposal("GitLab", acceptance=[_ROUTED])
+    findings = check_own_acceptance(proposal, _OWN_LIST)
+    assert len(findings) == 1 and findings[0].rule == "7", findings
+    assert "3 bullet(s) and 3 of them are not on acceptance" in findings[0].detail
+    assert "A granted project" in findings[0].detail
+    # check_rules is the caller the corpus uses.
+    assert _rules_of(check_rules(_OWN_LIST, _result(proposal)), "7", "GitLab")
+    empty = _proposal("GitLab", acceptance=[])
+    assert _rules_of(check_rules(_OWN_LIST, _result(empty)), "7", "GitLab")
+
+
+def test_rule_7_the_same_section_carrying_its_own_list_keeps():
+    proposal = _proposal("GitLab", acceptance=[_ROUTED, *_OWN_BULLETS])
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+    assert check_rules(_OWN_LIST, _result(proposal)) == []
+
+
+def test_rule_7_one_bullet_left_out_is_named():
+    proposal = _proposal("GitLab", acceptance=[_ROUTED, *_OWN_BULLETS[:2]])
+    findings = check_own_acceptance(proposal, _OWN_LIST)
+    assert len(findings) == 1
+    assert "1 of them are not on acceptance" in findings[0].detail
+    assert "Rotation requires the current fingerprint." in findings[0].detail
+
+
+def test_rule_7_a_bullet_a_routed_clause_restates_is_not_counted_twice():
+    """The routed clause is carried and says the bullet. Demanding the bullet too fails here."""
+    routed = "GitLab: Rotation requires the current fingerprint."
+    proposal = _proposal("GitLab", acceptance=[routed, *_OWN_BULLETS[:2]])
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+    reworded = "Rotation of the token requires the current fingerprint."
+    proposal = _proposal("GitLab", acceptance=[reworded, *_OWN_BULLETS[:2]])
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+
+
+def test_rule_7_a_section_with_no_list_of_its_own_has_nothing_to_check():
+    """Problem has no acceptance sub-heading. The PRD-level list is not its own list."""
+    proposal = _proposal("Problem", acceptance=[])
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+    del proposal["acceptance"]
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+
+
+def test_rule_7_missing_acceptance_is_not_a_clean_pass():
+    proposal = _proposal("GitLab")
+    del proposal["acceptance"]
+    findings = check_own_acceptance(proposal, _OWN_LIST)
+    assert findings[0].rule == "unread"
+    assert "acceptance is absent" in findings[0].detail
+
+
+def test_rule_7_a_split_that_drops_a_bullet_breaks():
+    """Carried on the section and on no piece, and not listed unplaced: the split lost it."""
+    pieces = [
+        {"heading": "Reach", "acceptance": [_OWN_BULLETS[0]], "touchpoints": []},
+        {"heading": "Expiry", "clauses": [_OWN_BULLETS[1]], "touchpoints": []},
+    ]
+    proposal = _proposal(
+        "GitLab", acceptance=[_ROUTED, *_OWN_BULLETS], sub_items=pieces, unplaced_clauses=[])
+    findings = check_own_acceptance(proposal, _OWN_LIST)
+    assert len(findings) == 1 and findings[0].rule == "7", findings
+    assert "on no piece and not in unplaced_clauses" in findings[0].detail
+    assert "Rotation requires the current fingerprint." in findings[0].detail
+
+    proposal["unplaced_clauses"] = [_OWN_BULLETS[2]]
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+    proposal["unplaced_clauses"] = []
+    pieces[1]["clauses"] = _OWN_BULLETS[1:]
+    assert check_own_acceptance(proposal, _OWN_LIST) == []
+
+
+def test_own_acceptance_bullets_reads_only_the_sub_heading_list():
+    """A fenced example, a later sub-heading and the next section are not the list."""
+    text = (
+        "Lead text.\n\n- a bullet in the prose\n\n"
+        "### Acceptance (D3)\n\n"
+        "- **Sabotage:** break it and a test fails.\n"
+        "  - a nested check\n"
+        "1. a numbered clause\n\n"
+        "```\n### Acceptance\n- not a clause\n```\n\n"
+        "### Notes\n\n- not a clause either\n"
+    )
+    assert own_acceptance_bullets(text) == [
+        "**Sabotage:** break it and a test fails.",
+        "a nested check",
+        "a numbered clause",
+    ]
+    assert own_acceptance_bullets("## Acceptance\n\n- a `##` heading is a section\n") == []
+    assert own_acceptance_bullets("no list here") == []
+
+
+def test_rule_7_takes_a_listed_exception_by_number_and_by_name():
+    proposal = _proposal("GitLab", acceptance=[_ROUTED])
+    for rule in ("7", "own_acceptance"):
+        assert check_rules(_OWN_LIST, _result(proposal), exceptions=[
+            {"section": "GitLab", "rule": rule, "reason": "listed until the list is read"},
+        ]) == []
 
 
 def test_check_rules_applies_the_backticked_state_check():

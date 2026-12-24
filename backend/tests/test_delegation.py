@@ -986,6 +986,32 @@ def test_a_stale_base_block_does_not_escalate_the_next_tier(client, key, db):
         "value": "s", "basis": "escalation"}
 
 
+def test_a_push_hold_does_not_end_the_attempt_as_a_failure(client, key, db):
+    """GRPH-2824. The drain blocks a finished item because its token may not push a branch
+    that changes a workflow file. That is not a failed build: no outcome is recorded and the
+    next tier does not escalate.
+
+    Sabotage: call `on_outcome` for a push hold in `update_item`. The row reads `blocked`
+    and the brief `s` / `escalation`.
+    """
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "edits a workflow")
+    _ok(_delegate(client, key, item, planner, tier="frontier"))
+    child = _child(client, key, planner, label="child-push", instance="push",
+                   model="opus", tier="frontier")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": child, "status": "review"}))
+    got = _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": planner, "status": "blocked",
+        "blocker": "needs a person: the token has no `workflow` scope [gbfleet push hold]",
+    }))
+    assert got["status"] == "blocked"
+    row = [r for r in _rows(db) if r.item_id == _stored(db, item).id][-1]
+    assert not row.outcome
+    assert _details(client, key, item)["brief"]["tier"] == {
+        "value": "frontier", "basis": "previous"}
+
+
 def test_a_failed_s_attempt_is_retried_on_s():
     """A work failure on S suggests `s` again, basis `escalation`. Cap is on `delegate`."""
     for outcome in ("bounced", "blocked"):
