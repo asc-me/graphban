@@ -110,6 +110,7 @@ from .until_review import (
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
+    _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
     settle_owed,
 )
@@ -2962,6 +2963,9 @@ def _loop(
         # open is retried while that other reviewer is live. `claim_review` withholds
         # the row (`pr_unlinked`) until the PR is linked, so the spawned seat cannot
         # take it; the skip on the seat names the same ids.
+        if unheld_review and need <= 0:
+            unheld_review = _return_unfinished_blocks(
+                planner, unheld_review, repo, waits, agent_id)
         if unheld_review and need <= 0:
             unheld_review, pr_waiting = _pr_opened(
                 unheld_review, repo, base, ci_logged, planner=planner,

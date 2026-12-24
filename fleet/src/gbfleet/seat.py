@@ -316,6 +316,17 @@ NOT_YET = (
     "and take the next one.\n"
 )
 
+#: GRPH-2839 (GRPH-P141 "Review and merge"). In every template that reviews: a block reaches
+#: whichever reviewer claims it. The server refuses a reviewer's bounce of a block that names
+#: no piece, so this saves the refused call.
+BLOCK_REVIEW = (
+    "If an item you review carries a fenced `block` section in its description, review the "
+    "whole block against its acceptance clauses. The item's latest `block pieces` note names "
+    "the commits that delivered each piece, so you can read it piece by piece. If you bounce "
+    "it, give the reason a line of its own that names only the pieces to rework, by id: "
+    "`Pieces: P2, P4`. The other pieces are left as they are.\n"
+)
+
 
 INSTRUCTION = (
     "Register with `register_agent` using enrolment_code={code!r}, worktree={worktree!r} "
@@ -323,7 +334,7 @@ INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET + BLOCK_REVIEW +
     "Call claim_review with wait_seconds=0. If there is nothing to review, call "
     "claim_cluster with wait_seconds=0 to take the next ready non-colliding cluster. "
     "EXIT when both are empty — exiting on an empty queue is the normal end of your "
@@ -341,7 +352,7 @@ BOUND_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET + BLOCK_REVIEW +
     "This seat is BOUND to {item}: registering on it claims that item for you. Read the "
     "reply's `assigned`. If `assigned.state` is `claimed`, you HOLD {item} — read it with "
     "get_item_details, build it, COMMIT it, then move it to review with evidence. Then, "
@@ -370,7 +381,7 @@ REVIEW_ONLY_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + BLOCK_REVIEW +
     "This seat is REVIEW-ONLY: you may hold review work and you may NOT take build work. "
     "Do NOT call claim_cluster or claim_next — the server refuses both on this seat, and "
     "that refusal is the seat working, not an empty board. Call claim_review with "
@@ -447,7 +458,7 @@ BATCH_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id on any "
     "registration — you have no parent. Declaring one would make you and your reviewer "
     "count as one call tree, and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET + BLOCK_REVIEW +
     "This seat is a BATCH of {count} items that share files, to build in this order: "
     "{items}. Each item has its own bound seat, and registering on a seat claims its item "
     "for you. The registration above is for {item}; the `agent_id` in its reply is your "
