@@ -1659,6 +1659,27 @@ def newest_pushed_head(item) -> str:
     return found
 
 
+def superseded_head(item, sha: str | None) -> bool:
+    """Whether `sha` is a push the supervisor recorded before the newest one (GRPH-2827).
+
+    A commit no push note names (a merge CI made, a hand-opened PR's head) is not this case,
+    and neither is the newest push itself. A force-push back to an older commit writes a new
+    note naming it, which makes it the newest again.
+    """
+    named = (sha or "").strip()
+    pushed = newest_pushed_head(item)
+    if not named or not pushed or same_commit(named, pushed):
+        return False
+    bases = cut_from_commits(getattr(item, "evidence", None))
+    for e in getattr(item, "evidence", None) or []:
+        if not isinstance(e, dict):
+            continue
+        got = _detail_push_sha(str(e.get("detail") or ""))
+        if got and same_commit(got, named) and not any(same_commit(got, b) for b in bases):
+            return True
+    return False
+
+
 def _detail_push_sha(detail: str) -> str:
     """The last commit marker in one note, or "" when the note names none."""
     found = ""
@@ -3297,6 +3318,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         effort_update = int(fields["effort"])
         if effort_update < 0:
             raise ValueError(f"negative effort: {effort_update}")
+    if fields.get("head_commit") and superseded_head(item, fields["head_commit"]):
+        # GRPH-2827. A CI run that started on an older push and finished late names the head
+        # it checked out. Writing it would move `head_commit` back, and a NOT YET hold on the
+        # newer head would then read as held on the old one.
+        fields = {**fields, "head_commit": None}
     prev_status = item.status
     prev_prd_id = item.prd_id
     # GRPH-2622. Adding or removing the mark is a person's or a planner's act.

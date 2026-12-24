@@ -4627,6 +4627,11 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
         return False
     if str(item.blocker or "").strip():
         return False
+    # GRPH-2827. Only the newest push the supervisor recorded can be the head reviewers wait
+    # on. A late red run on a superseded push is not CI's answer to that hold.
+    pushed = items_svc.newest_pushed_head(item)
+    if pushed and not items_svc.same_commit(held_head, pushed):
+        return False
     red = _red_at(arrived, held_head)
     if red is None:
         return False
