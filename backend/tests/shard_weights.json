@@ -132,6 +132,7 @@
 "tests/test_decompose_context.py": 2.23,
 "tests/test_decompose_files_line.py": 1.37,
 "tests/test_decompose_fixture_dirs.py": 0.74,
+"tests/test_decompose_glossed_symbols.py": 1.45,
 "tests/test_decompose_held_clauses.py": 2.81,
 "tests/test_decompose_layer_examples.py": 0.67,
 "tests/test_decompose_links.py": 3.31,
