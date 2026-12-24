@@ -1593,37 +1593,43 @@ class RestartFailed(RuntimeError):
     """Neither the restart nor the reload took: the service did not re-read its env file."""
 
 
+class NotLoaded(RestartFailed):
+    """launchd was told to drop the old job and does not have the new one (GRPH-2799).
+
+    Nothing loads it later: KeepAlive does not apply to a job that was booted out. So this is
+    not "the old service is still running", and the message names the command that loads it.
+    """
+
+
 def restart(name: str, kind: str) -> str:
     """Restart the installed service so it reads the env file again. Loads it if it is not.
 
     On launchd this is bootout then bootstrap, never `launchctl kickstart -k` (GRPH-2601):
     kickstart blocks until ThrottleInterval on a job whose state is "spawn scheduled", so a
-    rekey of a throttled drain hung. Bootout of a job launchd does not have is the not-loaded
-    case and its answer is not interesting; the bootstrap is what has to take.
+    rekey of a throttled drain hung. Bootout is asynchronous, and a drain reaping its children
+    takes a while to leave, so the bootstrap waits for the old job to go, up to
+    `service.UNLOAD_WINDOW`. That wait is `service._bootout_and_bootstrap`, the one
+    `gbfleet service restart` uses, not a copy of it (GRPH-2799).
 
-    Raises `RestartFailed` when the restart and the reload both answer non-zero (GRPH-1983):
-    whatever is running then still runs on the key it started with, so the caller must not
-    treat the new key as adopted.
+    Raises `RestartFailed` when the restart and the reload both fail (GRPH-1983): the new key
+    was not read by anything, so the caller must not treat it as adopted. On launchd that is
+    `NotLoaded`: the unit is on disk with no job behind it.
     """
     unit = service.unit_path_for(name, kind)
     if kind == "launchd":
-        domain = service._launchd_gui_domain()
-        if domain is None:
-            raise Refused("launchd domain needs a numeric uid; os.getuid is absent")
-        code, said = service._run(["launchctl", "bootout",
-                                   f"{domain}/{service.label_for(name)}"])
-        # Bootstrap the plist already on disk, retried once for launchd's asynchronous
-        # bootout gap (as `service._load_launchd` does), codes checked.
-        load_code, load_said = service._run(["launchctl", "bootstrap", domain, str(unit)])
-        if load_code != 0:
-            load_code, load_said = service._run(["launchctl", "bootstrap", domain, str(unit)])
-    else:
-        code, said = service._run(["systemctl", "--user", "restart", service.unit_name(name)])
-        if code == 0:
-            return said
-        service._run(["systemctl", "--user", "daemon-reload"])
-        load_code, load_said = service._run(["systemctl", "--user", "enable", "--now",
-                                             service.unit_name(name)])
+        try:
+            loaded, said = service._bootout_and_bootstrap(service.label_for(name), unit)
+        except service.Refused as exc:
+            raise Refused(str(exc)) from exc
+        if not loaded:
+            raise NotLoaded(service.not_loaded_line(name, kind, unit, said))
+        return said
+    code, said = service._run(["systemctl", "--user", "restart", service.unit_name(name)])
+    if code == 0:
+        return said
+    service._run(["systemctl", "--user", "daemon-reload"])
+    load_code, load_said = service._run(["systemctl", "--user", "enable", "--now",
+                                         service.unit_name(name)])
     if load_code != 0:
         raise RestartFailed(f"restart failed ({said or f'exit {code}'}) and the reload failed "
                             f"({load_said or f'exit {load_code}'})")
@@ -1655,7 +1661,7 @@ def first_call_seen(ledger: object, key_id: str, *, window: float | None = None,
 
 def _unwind_failed_restart(ledger: object, name: str, kind: str, env: Path, old: str,
                            new_id: str, prior_record: str, why: str, out: TextIO,
-                           err: TextIO) -> int:
+                           err: TextIO, *, not_loaded: bool = False) -> int:
     """The service never restarted, so it still runs on the old key (GRPH-1983).
 
     The old key is NOT offered for revoking (no `manual_revoke_needed:` line): revoking it
@@ -1663,10 +1669,18 @@ def _unwind_failed_restart(ledger: object, name: str, kind: str, env: Path, old:
     later start does not pick up a key that is about to be revoked, and the unused new key is
     revoked; when either step fails, the new key is named by id so it is not left alive
     silently. Exits 1.
+
+    `not_loaded` is launchd left with no job (GRPH-2799): nothing is running on the old key,
+    so neither line says a service is. `why` then already names the command that loads it,
+    and the old key is what that command starts the drain on.
     """
-    print(f"gbfleet drain rekey: could not restart {name}: {why}. The old key is still in "
-          "use by the running service and the new key was not adopted. See `gbfleet service "
-          f"status --name {name}`", file=err)
+    if not_loaded:
+        print(f"gbfleet drain rekey: {why}. The new key was not adopted and the old key was "
+              "NOT revoked", file=err)
+    else:
+        print(f"gbfleet drain rekey: could not restart {name}: {why}. The old key is still in "
+              "use by the running service and the new key was not adopted. See `gbfleet "
+              f"service status --name {name}`", file=err)
     try:
         service.write_env(_env_plan(name, kind, env), old)
     except OSError as exc:
@@ -1690,7 +1704,10 @@ def _unwind_failed_restart(ledger: object, name: str, kind: str, env: Path, old:
         print(f"new key: unused, left ALIVE ({new_id})", file=out)
         return 1
     print(f"new key: unused, revoked ({new_id})", file=out)
-    print("old key: still in use by the running service, NOT revoked", file=out)
+    if not_loaded:
+        print("old key: NOT revoked, the drain starts on it when it is loaded again", file=out)
+    else:
+        print("old key: still in use by the running service, NOT revoked", file=out)
     return 1
 
 
@@ -1766,7 +1783,8 @@ def rekey(name: str, *, out: TextIO | None = None, err: TextIO | None = None) ->
     except RestartFailed as exc:
         try:
             return _unwind_failed_restart(ledger, name, kind, env, old, new_id, prior_record,
-                                          str(exc), out, err)
+                                          str(exc), out, err,
+                                          not_loaded=isinstance(exc, NotLoaded))
         finally:
             old = ""
     old = ""
