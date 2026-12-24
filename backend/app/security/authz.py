@@ -206,8 +206,8 @@ def _link_notes_only(evidence) -> bool:
 #: fix on A; nothing else of A's is reached from B.
 REVERSE_FIX_HINT = (
     f"{LINK_REACH_RULE}: a project link lets either side file a fix (kind=fix) on "
-    "the other. The linked side may read back, edit, withdraw or add a note to a fix "
-    "it filed until the linking project claims it; it does not read the linking "
+    "the other. The linked side may read back and add a note to a fix it filed, and "
+    "edit or withdraw it until the linking project claims it; it does not read the linking "
     "project's other items, PRDs or specs, and does not file a feature or a chore there"
 )
 

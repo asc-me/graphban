@@ -936,6 +936,16 @@ def test_the_linked_project_reads_edits_notes_and_withdraws_its_fix(client, auth
     })
     assert code == "unauthorized", text
     assert "must not land" not in _row(client, auth, second["id"])["description"]
+    # The read back and a note are not bounded by the claim.
+    held = _ok(client, key, "get_item_details", {"id": second["id"], "agent_id": agent})
+    assert held["status"] == "in_progress"
+    assert "brief" not in held
+    _ok(client, key, "update_item", {
+        "id": second["id"], "agent_id": agent,
+        "evidence": [{"kind": "note", "detail": "a note after the claim"}],
+    })
+    assert any(e.get("detail") == "a note after the claim"
+               for e in _row(client, auth, second["id"])["evidence"])
 
 
 def test_the_linked_project_files_only_a_fix_and_reads_nothing_else(client, auth):
