@@ -1285,3 +1285,113 @@ def test_mcp_spawn_cuts_fresh_when_the_bounce_says_start_over(
         assert not (Path(value["worktree"]) / "kept.py").exists()
     finally:
         _call(fleet, "stop", agent_id=value["agent_id"])
+
+
+def _move_trunk(tmp_path: Path, repo: Path, name: str) -> str:
+    """Land `name` on origin's trunk from the other clone. `repo` has not fetched it."""
+    seed = tmp_path / "seed"
+    before = _g(repo, "rev-parse", "origin/main")
+    moved = _commit(seed, name, "landed\n", f"land {name}")
+    _g(seed, "push", "-q", "origin", "main")
+    assert _g(repo, "rev-parse", "origin/main") == before != moved
+    return moved
+
+
+def _bounced_clone_fleet(tmp_path: Path, scripts) -> tuple[Fleet, dict[str, str]]:
+    """A clone of a real origin, holding one bounced branch each for GRPH-1 and GRPH-2."""
+    repo = _cloned_repo(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    branches = {}
+    for slot in ("1", "2"):
+        dead = create(repo, workspace / f"dead-{slot}", "wave", slot, base="origin/main")
+        _commit(dead.path, f"kept-{slot}.py", "round-1\n", f"GRPH-{slot}: round 1")
+        reap(dead)
+        branches[f"GRPH-{slot}"] = dead.branch
+    fleet = _clone_fleet(repo, workspace, scripts, limits=Limits(max_workers=2))
+    fleet.client = _server(workspace, items=[
+        {"id": item, "status": "next", "claimed_by": "", "branch": branch,
+         "bounce_reason": "tests failed"}
+        for item, branch in branches.items()])
+    return fleet, branches
+
+
+def test_mcp_spawn_merges_the_fetched_base_into_each_bounced_branch(
+    tmp_path: Path, scripts, state: Path
+):
+    """The trunk moves on origin before each spawn, and only a fetch can show it.
+
+    `fleet.base` is resolved (and fetched) once per process, so the second spawn is current
+    only through its own fetch. Sabotage: drop `refresh_ref` from the bounced block in
+    `spawn` — the second child's tree has no `landed-2.txt`.
+    """
+    fleet, branches = _bounced_clone_fleet(tmp_path, scripts)
+    try:
+        for slot in ("1", "2"):
+            item = f"GRPH-{slot}"
+            moved = _move_trunk(tmp_path, fleet.repo, f"landed-{slot}.txt")
+            value = _value(_call(fleet, "spawn", adapter="fake",
+                                 enrolment_code=f"WORKER-{slot}", item=item))
+            assert value["branch"] == branches[item], value
+            tree = Path(value["worktree"])
+            assert (tree / f"kept-{slot}.py").exists()
+            assert (tree / f"landed-{slot}.txt").exists(), "merged with a stale origin/main"
+            assert value["base"]["commit"] == moved
+            assert "origin/main merged in" in value["base"]["note"]
+            assert "FETCH FAILED" not in value["base"]["note"]
+    finally:
+        for child in list(fleet.children):
+            _call(fleet, "stop", pid=child.pid)
+
+
+def test_mcp_spawn_fetches_for_a_bounced_item_when_the_base_was_resolved_at_startup(
+    tmp_path: Path, scripts, state: Path
+):
+    """`gbfleet mcp` resolves the base at startup, so even the FIRST spawn can be stale."""
+    fleet, _ = _bounced_clone_fleet(tmp_path, scripts)
+    fleet.base = WaveBase(ref="origin/main", source="remote_default", note="at startup")
+    _move_trunk(tmp_path, fleet.repo, "landed.txt")
+    value = _value(_call(fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+                         item="GRPH-1"))
+    try:
+        assert (Path(value["worktree"]) / "landed.txt").exists(), "merged with a stale origin/main"
+    finally:
+        _call(fleet, "stop", pid=value["pid"])
+
+
+def test_mcp_spawn_says_when_a_bounced_items_base_could_not_be_fetched(
+    tmp_path: Path, scripts, state: Path
+):
+    fleet, branches = _bounced_clone_fleet(tmp_path, scripts)
+    fleet.base = WaveBase(ref="origin/main", source="remote_default", note="at startup")
+    (tmp_path / "remote.git").rename(tmp_path / "gone.git")
+    value = _value(_call(fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+                         item="GRPH-1"))
+    try:
+        assert value["branch"] == branches["GRPH-1"], value
+        assert "FETCH FAILED" in value["base"]["note"], value["base"]
+    finally:
+        _call(fleet, "stop", pid=value["pid"])
+
+
+def test_mcp_spawn_does_not_resume_the_salvage_of_an_attempt_told_to_start_over(
+    git_repo: Path, tmp_path: Path, scripts, state: Path
+):
+    """Sabotage: drop `not restart` from the salvage pick — the child holds the old work."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    dead = create(git_repo, workspace / "dead", "wave", "1")
+    (dead.path / "kept.py").write_text("round-1\n", encoding="utf-8")
+    reap(dead, message=salvage_message("fake", ["GRPH-1"]))
+    assert [o.branch for o in orphans(git_repo) if o.salvaged] == [dead.branch]
+    fleet = _clone_fleet(git_repo, workspace, scripts)
+    fleet.client = _server(workspace, items=[{
+        "id": "GRPH-1", "status": "next", "claimed_by": "", "branch": dead.branch,
+        "bounce_reason": "wrong approach; start over"}])
+    value = _value(_call(fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+                         item="GRPH-1"))
+    try:
+        assert value["branch"] != dead.branch, value
+        assert not (Path(value["worktree"]) / "kept.py").exists()
+    finally:
+        _call(fleet, "stop", pid=value["pid"])
