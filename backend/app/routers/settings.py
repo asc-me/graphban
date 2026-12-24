@@ -350,7 +350,8 @@ def save_installation(body: InstallationIn, db: Session = Depends(get_db),
             grants=body.grants, installation_id=body.installation_id)
     except projects_svc.ReadOnlyInstallation as exc:
         db.rollback()
-        raise HTTPException(409, str(exc)) from None
+        raise errors.Refused(409, str(exc),
+                             rule_id="installation.unsupported_read_only") from None
     except ValueError as exc:  # UnknownConnector names the connector in its message
         db.rollback()
         raise HTTPException(422, str(exc)) from None

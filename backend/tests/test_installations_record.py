@@ -203,6 +203,7 @@ def test_the_route_refuses_saving_over_an_unsupported_row(client, auth):
                                  "installation_id": iid}, headers=auth)
     assert r.status_code == 409, r.text
     assert "confluence" in r.json()["detail"]
+    assert r.json()["rule_id"] == "installation.unsupported_read_only"
     with SessionLocal() as db:
         assert db.get(Installation, iid).connector == "confluence"
 
