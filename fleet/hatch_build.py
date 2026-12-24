@@ -34,7 +34,8 @@ class SourceCommitHook(BuildHookInterface):
             return
         self._scratch = tempfile.mkdtemp(prefix="gbfleet-build-")
         stamp = Path(self._scratch) / module.STAMP
-        stamp.write_text(module.stamp_text(source), encoding="utf-8")
+        # The same bytes from every platform: Windows would write CRLF by default.
+        stamp.write_text(module.stamp_text(source), encoding="utf-8", newline="\n")
         inside = "src/gbfleet" if self.target_name == "sdist" else "gbfleet"
         build_data["force_include"][str(stamp)] = f"{inside}/{module.STAMP}"
 
