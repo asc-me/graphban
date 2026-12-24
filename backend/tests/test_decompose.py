@@ -516,7 +516,12 @@ def test_a_piece_with_a_path_nothing_explains_is_filed_blocked(client, auth, mon
     The other pieces, whose paths are all explained, are not blocked for it. Sabotage:
     drop the ``_unevidenced_blocker`` call from ``decompose`` and the piece is filed to
     backlog with a file nobody can account for.
+
+    The create resolves its own touchpoints. An earlier test in this file dry-runs the
+    same body under the same PRD id, and create replays a dry run of the same text
+    (GRPH-2767), which would file that run's pieces and never ask the patched function.
     """
+    monkeypatch.setattr(prd_svc, "_RESOLUTION_BY_PRD", {})
     stray = "backend/app/services/stray.py"
     real = prd_svc._piece_named_layers
 
