@@ -53,4 +53,6 @@ a PRD link between them is accepted on request, its `decided_by` is `project lin
 and the rendered link carries `accepted_by_project_link`. A request still pending from
 before the project link existed can then be accepted by the receiving agent without the
 org's `prd_link_accept_agents` setting. A removed project link stops counting; links it
-already accepted stay accepted. Decline and unlink are unchanged (GRPH-2805).
+already accepted stay accepted. Decline and unlink are unchanged, and they outrank the project
+link: once a pair has been declined or unlinked, a re-request stays pending until a person
+decides it (GRPH-2805).

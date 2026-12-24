@@ -2634,6 +2634,11 @@ _FLEET_ONLY_ARGS = {
         # 193 and took it to 6.8%. What each kind means is in the review skill and the
         # reviewer prompt, and `fleet.bounce` refuses any other value.
         "enum": list(rules_svc.BOUNCE_KINDS),
+    }, "failure_class": {
+        # GRPH-2786. `delivery` when gbfleet bounced for CI red, a conflict with the
+        # base, or no PR / no commits. Omitted stores `work`. Fleet-only: the ceiling
+        # cannot carry another bounce argument, and only the drain sends this.
+        "enum": list(delegation_svc.FAILURE_CLASSES),
     }},
     # GRPH-1645. Fleet-only for the reason every entry here is: the ceiling is measured
     # on the base manifest, and only a drain sends this. The dispatcher still filters,
@@ -3430,6 +3435,10 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
             return item
         if reached == "edit" and tool == "update_item":
             return item
+        # GRPH-2806: back across a link, only the item this project filed.
+        if (reached == "read_filed" and tool == "get_item_details"
+                and item.filed_from_project_id == key.project_id):
+            return item
     raise authz.Forbidden(
         f"item {item_id!r} is outside this key's project scope",
         hint=(authz.missing_link_hint(db, key, tool, item.project_id)
@@ -3627,7 +3636,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if requested and requested not in allowed:
         # A live link admits this one call. The target is not added to `allowed`,
         # so a later write in the same call still sees only the key's own projects.
-        if authz.through_link(db, key, name, requested) is None:
+        if authz.through_link(db, key, name, requested,
+                              kind=authz.filed_kind(args)) is None:
             raise authz.Forbidden(
                 f"project {requested!r} is outside this key's {'write' if writes else 'read'} scope "
                 f"(in scope: {', '.join(allowed) or 'none'})",
@@ -3999,7 +4009,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         filing = None
         waiting = args.get("waiting_item_id")
         if key.project_id and pid and pid != key.project_id:
-            if authz.through_link(db, key, "create_item", pid) != "file":
+            if authz.through_link(db, key, "create_item", pid,
+                                  kind=authz.filed_kind(args)) != "file":
                 raise errors.Refused(
                     403,
                     f"project {pid!r} is outside this key's write scope "
@@ -4420,11 +4431,23 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             (LEAN_FIELDS + ranking) if lean else None, rows))
     if name == "get_item_details":
         item = _scoped_item(db, args["id"], readable, key=key, tool="get_item_details")
+        # GRPH-2806. Read back across a link (the item this project filed on the
+        # project that links to it) reaches that item only: its links to the
+        # other project's items stay unrendered and the brief is not built.
+        back_read = (item.project_id not in readable
+                     and authz.through_link(db, key, "get_item_details",
+                                            item.project_id) == "read_filed")
         # The item's own project is readable for this call, so its links render.
-        read_as = readable if item.project_id in readable else [*readable, item.project_id]
+        read_as = (readable if item.project_id in readable or back_read
+                   else [*readable, item.project_id])
         details = items_svc.get_item_details(db, args["id"], readable=read_as)
         if details is None:
             raise errors.NotFound(f"item not found: {args['id']}")
+        if back_read:
+            details.pop("brief", None)
+            details["brief_ms"] = {
+                "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
+            return details
         # PRD-35 D2: the delegation brief rides on the read a planner already makes.
         # GRPH-2639. Time the phases. `include_brief: false` skips the build, including
         # the tier decider. The default stays true: every spawn reads the brief, and a
@@ -4942,7 +4965,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             item = fleet_svc.bounce(
                 db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
                 agent_id=agent, reason=args["reason"], needs_tier=args.get("needs_tier"),
-                kind=args.get("kind"))
+                kind=args.get("kind"), failure_class=args.get("failure_class"))
         except fleet_svc.NotInReview as e:
             raise errors.Conflict(str(e), hint=(
                 "a bounce is a review verdict; an item still being worked on is released with "

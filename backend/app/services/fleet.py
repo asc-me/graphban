@@ -4660,7 +4660,9 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
-    delegation_svc.on_outcome(db, item, "bounced")
+    from app.services.delegation import FAILURE_DELIVERY
+    delegation_svc.on_outcome(db, item, "bounced", failure_class=FAILURE_DELIVERY,
+                              bounce_reason=reason)
     return True
 
 
@@ -5441,7 +5443,7 @@ def tier_is_below(declared: str | None, needs: str | None) -> bool:
 
 def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
            lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None,
-           kind: str | None = None) -> Item:
+           kind: str | None = None, failure_class: str | None = None) -> Item:
     """Send an item back to `next`, pinned to its AUTHOR for one lease period (D-f).
 
     `kind` is the reviewer's recorded reason kind (GRPH-2369): `defect` or `record`, read
@@ -5476,6 +5478,14 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         needs_tier = needs_tier.strip()
         if needs_tier not in TIERS:
             raise ValueError(f"needs_tier must be one of {list(TIERS)}")
+    from app.services.delegation import FAILURE_CLASSES, FAILURE_WORK
+    if failure_class is not None:
+        if not isinstance(failure_class, str) or failure_class.strip() not in FAILURE_CLASSES:
+            raise ValueError(f"failure_class must be one of {list(FAILURE_CLASSES)}")
+        failure_class = failure_class.strip()
+    else:
+        # A reviewer bounce is a work verdict unless the caller named delivery.
+        failure_class = FAILURE_WORK
     from app.services.rules import BOUNCE_KINDS
     if kind is not None:
         # Checked before anything moves: a refused kind leaves the item where it was. A blank
@@ -5516,7 +5526,8 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     from app.services import delegation as delegation_svc
     from app.services import harness as harness_svc
     if not unmerged:
-        delegation_svc.on_outcome(db, item, "bounced")
+        delegation_svc.on_outcome(db, item, "bounced", failure_class=failure_class,
+                                  bounce_reason=item.bounce_reason)
         harness_svc.record_review_verdict(db, item, agent_id, "bounced")
     item.blocker = ""
     db.commit()
@@ -8411,6 +8422,15 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not _CUT_BASE.fullmatch(sha):
             raise ObservationError(
                 422, "cut_from base must be 7–40 lowercase hex characters")
+        beyond = (reason or "").strip()
+        if beyond:
+            # GRPH-2832. The branch head is not the base: a resume, holding commits beyond
+            # it. Saying it carries none of the item's work was the opposite of the fact.
+            # The base sha still follows the marker first, so `cut_from_commits` reads it.
+            return {"kind": "note", "detail": (
+                f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base; the branch "
+                f"holds commit(s) beyond it: {beyond}"
+            )}
         return {"kind": "note", "detail": (
             f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base, which "
             "carries none of this item's work"
