@@ -959,6 +959,11 @@ PUSH_HOLD_MARK = "[gbfleet push hold]"
 _UNPUSHED_NOTE = "was never pushed and the push failed"
 
 
+def push_hold_text(detail: str, remedy: str) -> str:
+    """The blocker a person reads when the token may not push the branch."""
+    return f"needs a person: {detail}; {remedy} {PUSH_HOLD_MARK}"
+
+
 def block_unpushable(client, item: str, branch: str, reason: str, agent_id: str = "") -> bool:
     """Block `item` when `reason` is a push refused for workflow scope (GRPH-2824).
 
@@ -973,7 +978,7 @@ def block_unpushable(client, item: str, branch: str, reason: str, agent_id: str 
     args: dict = {
         "id": item,
         "status": "blocked",
-        "blocker": f"needs a person: {probe.detail}; {probe.remedy} {PUSH_HOLD_MARK}",
+        "blocker": push_hold_text(probe.detail, probe.remedy),
         "evidence": [{"kind": "note", "detail": (
             f"gbfleet: blocked, `{branch}` could not be pushed ({probe.cause}): "
             f"{probe.detail}; {probe.remedy}. Not returned to the author.")}],
