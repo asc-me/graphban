@@ -772,3 +772,67 @@ def test_a_heading_inside_a_longer_heading_names_the_longer_section():
     edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
     assert [(e["section"], e["depends_on"]) for e in edges] == [("Auth tokens", "Auth")]
 
+
+
+# GRPH-2808. GRPH-P136's connector sections are headed GitHub, GitLab and Origin.
+
+def _p136(client, auth, monkeypatch, edit=lambda body: body):
+    from pathlib import Path
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P136.md"
+    body = edit(path.read_text(encoding="utf-8").split("\n\n", 1)[1])
+    prd = client.post("/api/prds", json={"title": "P136", "body": body}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return dry, {p["section"]: {d["section"]: d["why"] for d in p["depends_on"]}
+                 for p in dry["proposals"]}
+
+
+def test_p136_a_connector_named_in_passing_is_not_a_dependency(client, auth, monkeypatch):
+    """Sabotage: match a product heading with `_heading_matcher` again, and
+    "Publishing and pulling" depends on all three connectors with four cycles cut."""
+    dry, deps = _p136(client, auth, monkeypatch)
+    connectors = {"GitHub", "GitLab", "Origin"}
+    assert not connectors & set(deps["Publishing and pulling"]), deps
+    for section, on in deps.items():
+        named = {t for t, why in on.items() if t in connectors and "heading" in why}
+        assert not named, (section, on)
+    assert dry["link_cycles"] == []
+    # "This section seats that App on the installation record."
+    assert "The installation" in deps["GitHub"]
+
+
+def test_p136_a_reference_to_the_connector_section_still_links(client, auth, monkeypatch):
+    def edit(body):
+        old = "`gbfleet` and `ci_pull` are the callers."
+        assert old in body
+        return body.replace(old, f"{old} They use the token from the GitLab section.")
+
+    _dry_run, deps = _p136(client, auth, monkeypatch, edit)
+    assert deps["Drains and CI"]["GitLab"] == 'body names the section heading "GitLab"'
+    assert "Origin" not in deps["Drains and CI"]
+
+
+def _section_targets(texts):
+    edges, _skipped = prd_svc.propose_section_links(list(texts), texts, set(texts))
+    return {(e["section"], e["depends_on"]) for e in edges}
+
+
+def test_a_product_heading_links_only_where_the_section_is_cited():
+    base = {"Record": "The connector is `github` or `origin`.", "GitHub": "An App.",
+            "Origin": "A key.", "Auth tokens": "Issue them."}
+    for text in ("GitHub and Origin mint for one hour.", "It verifies, as GitHub does.",
+                 "The Origin API is called.", "`github` is the connector."):
+        assert not {t for s, t in _section_targets({**base, "Use": text}) if s == "Use"}, text
+    for text in ("It follows the GitHub section.", "The token is cached, as in GitHub.",
+                 "See GitHub.", 'It extends "GitHub".', "The App from GitHub above mints."):
+        got = {t for s, t in _section_targets({**base, "Use": text}) if s == "Use"}
+        assert got == {"GitHub"}, text
+    listed = _section_targets({**base, "Use": "See the GitHub, Origin and Auth tokens sections."})
+    assert {t for s, t in listed if s == "Use"} == {"GitHub", "Origin", "Auth tokens"}
+    assert not {t for s, t in listed if s == "Record"}
+
+
+def test_a_one_word_heading_that_is_no_product_still_links_on_its_name():
+    texts = {"Rendering": "Draw it.", "Export": "Export runs after rendering."}
+    assert ("Export", "Rendering") in _section_targets(texts)
