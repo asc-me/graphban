@@ -38,6 +38,7 @@ from .heartbeat import keep as keep_leases
 from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
+from . import block as block_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
@@ -1385,6 +1386,10 @@ def start_one(
     # outcome. `prepare` no-ops when `.gbagent.toml` has no [setup]; a setup that
     # fails refuses the spawn (SetupFailed ⊂ ConfigRefused).
     prepare(tree.path)
+    if seat.block is not None and seat.item:
+        # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
+        # one is told which pieces that one finished.
+        seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1394,6 +1399,18 @@ def start_one(
         shim_dir=shim_mod.build(workspace / "shim", deny=deny, allow=allow),
     )
     child.role = seat.role
+    if seat.block is not None:
+        # Before `on_spawned`, which persists the child: a takeover has to read this cap.
+        child.wall_clock_cap = seat.block.wall_clock(limits.child_wall_clock)
+        done = seat.block_done
+        observe.emit(
+            "block_parent", item=seat.item or "", branch=tree.branch,
+            pieces=len(seat.block.pieces), done=None if done is None else list(done),
+            wall_clock=child.wall_clock_cap,
+            detail=(f"{seat.item}: block of {len(seat.block.pieces)} pieces, "
+                    + ("finished pieces unread" if done is None
+                       else f"{len(done)} already done")
+                    + f"; its parent may run {child.wall_clock_cap:.0f}s"))
     if on_spawned is not None:
         on_spawned(child)
     # Through `_roster`, not straight to the client: this is where the partition ceiling

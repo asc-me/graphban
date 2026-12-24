@@ -22,6 +22,7 @@ from . import observe
 from . import watchdog as watchdog_mod
 from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, TickReads,
                      ToolFailed)
+from . import block as block_mod
 from . import seat as seat_mod
 from . import worktree as wt_mod
 from .seat import Seat
@@ -1972,7 +1973,42 @@ def _tier_for(details: dict, request: str | None) -> str:
     want = str(request or suggested.get("value") or "cheap")
     if suggested.get("basis") == "needs_tier" and suggested.get("value"):
         want = str(suggested["value"])
+    if block_mod.is_block(details):
+        want = block_mod.parent_tier(want)
     return want
+
+
+def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.Block | None":
+    """The item's block, with every path of it declared on the item (GRPH-2837).
+
+    The reservation the parent holds is the item's touchpoints, so a piece's path missing
+    from them would be a file the block edits and nobody holds. Raises `BlockUnreadable`
+    for a block record that cannot be read, and what the client raises when the
+    declaration does not land.
+    """
+    block = block_mod.block_of(details)
+    if block is None:
+        return None
+    declared = _touchpoints_of(details)
+    missing = [t for t in block.touchpoints if t not in declared]
+    if missing:
+        planner.call("update_item", id=item_id, touchpoints=missing)
+        details["touchpoints"] = [*declared, *missing]
+    return block
+
+
+def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
+    """`(factory, chosen)` for a block parent whose adapter may be dead, or None.
+
+    `_live_lane` falls back to any configured lane. A block parent falls back only to
+    another lane at frontier or above; with none, it is not spawned.
+    """
+    if not wave.adapters.is_dead(chosen[0]):
+        return factory, chosen
+    high = {n: lane for n, lane in (tiers.lanes if tiers is not None else {}).items()
+            if n in block_mod.PARENT_TIERS}
+    return _live_lane(wave, chosen, factory, adapter="", tiers=TierTable(lanes=high),
+                      launch_for=launch_for, launch_factory=factory)
 
 
 def _reach_of(details: dict) -> str:
@@ -2025,7 +2061,8 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     that needs the repository) is not a mate: it keeps its own seat, which resumes it.
     """
     cap = BATCH_CAP if cap is None else cap
-    if cap <= 1 or seed not in details_for:
+    if cap <= 1 or seed not in details_for or block_mod.is_block(details_for[seed]):
+        # A block parent holds its block and nothing else (GRPH-2837).
         return []
     mine = _touchpoints_of(details_for[seed])
     if not mine:
@@ -2034,7 +2071,7 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     key = (_tier_for(details_for[seed], request), _reach_of(details_for[seed]))
     mates: list[str] = []
     for other in ranked:
-        if other == seed or other not in details_for:
+        if other == seed or other not in details_for or block_mod.is_block(details_for[other]):
             continue
         theirs = _touchpoints_of(details_for[other])
         if not theirs or not tp_mod.collide(theirs, mine):
@@ -2566,6 +2603,30 @@ def _delegate_next(
                              detail=f"{candidate}: last bounce needs_tier={suggested['value']}; "
                                     f"requesting it instead of {want}")
                 want = str(suggested["value"])
+            # GRPH-2837. A block goes to one parent at frontier or above, whatever `--tier`
+            # or the brief says. One whose record cannot be read is refused by name rather
+            # than built as a plain item.
+            try:
+                block = _block_ready(planner, candidate, details)
+            except block_mod.BlockUnreadable as exc:
+                why = f"block record unreadable: {exc}"
+                observe.emit("delegate_refused", item=candidate, detail=f"{candidate}: {why}")
+                if refused_text is not None:
+                    refused_text[candidate] = _refusal_print(details)
+                if bound_out is not None:
+                    bound_out.setdefault("refused", []).append((candidate, why))
+                delegated.add(candidate)
+                continue
+            except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                observe.emit("delegate_refused", item=candidate,
+                             detail=f"{candidate}: its block's paths were not declared: {exc}")
+                _missed(f"update_item({candidate})", [candidate], exc)
+                continue
+            if block is not None and block_mod.parent_tier(want) != want:
+                observe.emit("tier_raised", item=candidate,
+                             detail=f"{candidate}: a block of {len(block.pieces)} pieces; "
+                                    f"requesting frontier instead of {want}")
+                want = block_mod.parent_tier(want)
             # GRPH-2665. A tier whose only model is usage-limited is not delegated until
             # the vendor's reset. The next candidate — another model on the same adapter —
             # is still seated. Not marked delegated: after the reset the same walk offers it.
@@ -2665,6 +2726,7 @@ def _delegate_next(
                 continue
             seed = candidate
             if bound_out is not None:
+                bound_out["block"] = block
                 # GRPH-2447. What a rework of this item needs, from the details read above —
                 # before the spawn's launch post, after which the server answers "no session".
                 bound_out["rework"] = warm_mod.read(candidate, details)

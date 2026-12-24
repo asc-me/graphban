@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from . import block as block_mod
 from . import worktree as wt_mod
 from .adapters import AdapterError, Tuning
 from .tiers import TierTable
@@ -519,6 +520,18 @@ def _brief_for(fleet: "Fleet", item_id: str | None) -> dict | None:
     return brief if isinstance(brief, dict) else None
 
 
+def _block_for(fleet: "Fleet", item_id: str | None) -> "block_mod.Block | None":
+    """The block the named item is, or None (GRPH-2837). An item that cannot be read spawns as
+    before; a block record that cannot be read raises, and the spawn is refused by name."""
+    if not item_id or fleet.client is None:
+        return None
+    try:
+        details = fleet.client.call("get_item_details", id=item_id)
+    except Exception:  # noqa: BLE001
+        return None
+    return block_mod.block_of(details if isinstance(details, dict) else None)
+
+
 def _runner_up(resolution: dict | None, matrix=None) -> str:
     """The vendor:model the resolver would have picked instead, in the same spelling a child
     declares. Empty when nothing was second — a flag resolution has no runner-up by
@@ -664,6 +677,11 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                 "stop one, or wait for one to exit"
             )
 
+        block = _block_for(fleet, args.get("item"))
+        if block is not None and tier and block_mod.parent_tier(tier) != tier:
+            raise ValueError(f"{args['item']} is a block of {len(block.pieces)} pieces; its "
+                             f"parent runs at tier frontier or above, not {tier!r}")
+
         wave = args.get("wave") or "wave"
         tree = None
         slot = str(fleet.started + 1)
@@ -728,7 +746,7 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                                          fleet.matrix, effort=effort)
         seat = Seat(shared=dict(fleet.shared or {}),
                     code=code, server_url=fleet.client.base_url, api_key=fleet.client.api_key,
-                    item=(args.get("item") or None), declare=declare)
+                    item=(args.get("item") or None), declare=declare, block=block)
         # PRD-38 D3, the launch post: what this supervisor resolved, sent BEFORE the child
         # starts and keyed by the seat, because no delegation is linked yet. Fire-and-forget
         # inside the client — a measurement that could fail a spawn would be a bad bargain,
