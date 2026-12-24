@@ -2640,7 +2640,8 @@ def completeness(db: Session, prd: Prd) -> dict:
         db, project_id=prd.project_id) if it.prd_id == prd.id])
     by_section: dict[str, list] = {}
     for it in items:
-        by_section.setdefault(it.prd_section or "", []).append(it)
+        for section in item_sections(it):
+            by_section.setdefault(section, []).append(it)
 
     per, claimed = [], set()
     # The BASELINE's bodies, matching the titles being walked — a section is classified from
@@ -2841,7 +2842,8 @@ def evidence_rollup(db: Session, prd: Prd) -> dict:
              if it.prd_id == prd.id]
     by_section: dict[str, list] = {}
     for it in items:
-        by_section.setdefault(it.prd_section or "", []).append(it)
+        for section in item_sections(it):
+            by_section.setdefault(section, []).append(it)
 
     paths = {
         p for (p,) in db.execute(
@@ -3213,7 +3215,8 @@ def close_report(db: Session, prd: Prd) -> dict:
              if it.prd_id == prd.id]
     by_section: dict[str, list] = {}
     for it in items:
-        by_section.setdefault(it.prd_section or "", []).append(it)
+        for section in item_sections(it):
+            by_section.setdefault(section, []).append(it)
 
     drift = scope_drift(db, prd)
     dispositions = {d["section"]: d for d in (prd.close_record or {}).get("dispositions", [])}
@@ -3799,7 +3802,7 @@ def _prd_intent_hold(db: Session, item: Item) -> dict | None:
         "sections_changed": sorted(changed["modified"] + changed["added"] + changed["removed"])
         if changed else [],
         "section_affected": bool(
-            changed and item.prd_section in
+            changed and set(item_sections(item)) &
             set(changed["modified"] + changed["added"] + changed["removed"])
         ),
     }
@@ -4736,6 +4739,25 @@ def section_fingerprint(body: str, title: str) -> str:
     return body_hash(bodies[title]) if title in bodies else ""
 
 
+def item_sections(item) -> list[str]:
+    """The PRD sections an item is the work of: its `prd_section`, and for a block filed
+    across sections the others its record names (GRPH-2887). `[""]` when it names none."""
+    from app.services import blocks as blocks_svc
+
+    own = item.prd_section or ""
+    recorded = blocks_svc.recorded_sections(item.description or "")
+    # An item moved to another section by hand is that section's, whatever it was filed as.
+    return list(dict.fromkeys([own, *recorded])) if own in recorded else [own]
+
+
+def item_fingerprint(body: str, item) -> str:
+    """`section_fingerprint` over every section the item covers; "" when one is gone."""
+    prints = [section_fingerprint(body, s) for s in item_sections(item)]
+    if len(prints) == 1:
+        return prints[0]
+    return body_hash("\n".join(prints)) if all(prints) else ""
+
+
 #: What an item's relationship to its section can be. `unknown` is a real answer, not a
 #: fallback — see `section_drift`.
 DRIFT_STATES = ("agrees", "drifted", "acknowledged", "section_gone", "unknown")
@@ -4763,9 +4785,11 @@ def section_drift(item, body: str) -> dict:
     if not title:
         return {"state": "unknown", "reason": "not linked to a section"}
     bodies = section_bodies(body or "")
-    if title not in bodies:
-        return {"state": "section_gone", "reason": f"no section {title!r} in the PRD any more"}
-    current = body_hash(bodies[title])
+    for named in item_sections(item):
+        if named not in bodies:
+            return {"state": "section_gone",
+                    "reason": f"no section {named!r} in the PRD any more"}
+    current = item_fingerprint(body or "", item)
     stamped = getattr(item, "prd_section_hash", "") or ""
     if not stamped:
         return {"state": "unknown",
@@ -5252,7 +5276,8 @@ def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list
     by_section: dict[str, list] = {}
     for it in rows:
         if it.prd_section and not _is_resolved(it):
-            by_section.setdefault(it.prd_section, []).append(it)
+            for section in item_sections(it):
+                by_section.setdefault(section, []).append(it)
 
     held: dict[str, list[tuple]] = {}
     for section, its in by_section.items():
@@ -5367,6 +5392,44 @@ def _drop_clause_lines(body: str, drop: set[str]) -> str:
     return "\n".join(kept)
 
 
+def _body_carrying(body: str, carried: list[str]) -> str:
+    """`body` with only the acceptance bullets that `carried` states (GRPH-2887).
+
+    A section filed as several items keeps each clause on one of them. A bullet goes with
+    its wrapped lines; a kept one stays as written. An acceptance label or heading left
+    with nothing under it goes too, or the item would read as acceptance nobody can parse.
+    """
+    from app.services.fleet import parse_acceptance
+
+    kept: list[str] = []
+    opener: int | None = None  # where in `kept` the open acceptance label is
+    left = dropped = 0
+    dropping = False
+
+    def close() -> None:
+        if opener is not None and dropped and not left:
+            del kept[opener]
+
+    for line in (body or "").splitlines():
+        if not _LIST_LINE.match(line) and parse_acceptance(f"{line}\n- x")[0] == ["x"]:
+            close()
+            opener, left, dropped, dropping = len(kept), 0, 0, False
+        elif opener is not None and line.lstrip().startswith("#"):
+            close()
+            opener, dropping = None, False
+        elif opener is not None and _LIST_LINE.match(line):
+            said = parse_acceptance(f"## Acceptance\n{line}")[0]
+            dropping = bool(said) and said[0] not in carried and not restated_by(
+                said[0], carried)
+            left, dropped = left + (not dropping), dropped + dropping
+        elif dropping and not line[:1].isspace():
+            dropping = False
+        if not dropping:
+            kept.append(line)
+    close()
+    return "\n".join(kept).strip()
+
+
 def coverage(db: Session, prd: Prd) -> dict:
     """Per-section task rollup + gaps for a PRD, plus occupancy (GRPH-651).
 
@@ -5385,7 +5448,8 @@ def coverage(db: Session, prd: Prd) -> dict:
     _, items = _split_blocking_fixes(db, [it for it in all_items if it.prd_id == prd.id])
     by_section: dict[str, list] = {}
     for it in items:
-        by_section.setdefault(it.prd_section or "", []).append(it)
+        for section in item_sections(it):
+            by_section.setdefault(section, []).append(it)
     # The sections a clause could be routed to, as decompose reckons them without
     # `include_prose`: buildable or already carrying work, never the acceptance list.
     clause_owners = [
@@ -10842,15 +10906,18 @@ def place_level_clauses(clauses: list[str], pieces: list[tuple[str, str]],
 
 
 def _compose_task(prd: Prd, body: str, clauses: list[str], context: str, gate_text: str,
-                  design_text: str = "") -> str:
+                  design_text: str = "", record: str = "") -> str:
     """Section (or piece) body, its acceptance list, the framing snapshot, the design handoff.
 
     A gate's text is the build authority and already carries ## Design. Named pages
-    are copied only when nothing gates the section.
+    are copied only when nothing gates the section. ``record`` is a block's fenced
+    section (GRPH-2887), after the acceptance and ahead of the framing snapshot.
     """
     described = body
     if clauses:
         described = f"{body}\n\n## Acceptance\n" + "\n".join(f"- {c}" for c in clauses)
+    if record:
+        described = f"{described}\n\n## Block\n\n{record}"
     if context:
         # The section first, because that is the work. The spec follows it as context
         # rather than preceding it, so an implementer reads their task before the
@@ -12626,11 +12693,105 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
     }
 
 
+def _blocks_to_file(blocks: list[dict], proposals: list[dict], splits: dict | None,
+                    overrides: dict) -> list[dict]:
+    """The proposed blocks `create=True` files as one item each (GRPH-2887).
+
+    Not a block of a section whose split the caller shaped, by naming its pieces in
+    `splits` or keying touchpoints to one: that section is filed as they asked.
+    """
+    shaped = set()
+    for pr in proposals:
+        headings = [s["heading"] for s in pr["sub_items"] if not s.get("remainder")]
+        if _accepted_headings(splits, pr["section"], headings) or any(
+                _piece_override(overrides, pr["section"], h) is not None for h in headings):
+            shaped.add(pr["section"])
+    return [b for b in blocks if not shaped & set(b["sections"])]
+
+
+def _file_task(db: Session, prd: Prd, *, title: str, description: str, section: str,
+               fidelity: str, touchpoints: list[str], blocker: str) -> Item:
+    """One build item of `section`: `blocked` on `blocker`, or `backlog` when it is empty."""
+    item = items_svc.create_item(
+        db, title=title, description=description,
+        project_id=prd.project_id, status="backlog",
+        tags=["prd", "prototype"] if fidelity == "high" else ["prd"],
+        fidelity=fidelity, touchpoints=touchpoints, kind="feature",
+        prd_id=prd.id, prd_section=section,
+        reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
+    )
+    if blocker:
+        item.status, item.blocker = "blocked", blocker
+    item.prd_section_hash = item_fingerprint(prd.body or "", item)
+    db.commit()
+    return item
+
+
+def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: str) -> Item:
+    """One item for a proposed block, its record in the description (GRPH-2887).
+
+    The record is what a drain recognises a block by (`gbfleet.block.block_of`). An
+    unplaced piece does not block the item: its parent places it (P141). A design gate on
+    any of its sections does. Touchpoints are the block's, and any the caller typed for
+    one of its sections.
+    """
+    from app.services import blocks as blocks_svc
+
+    def joined(key: str) -> str:
+        return "\n\n".join(dict.fromkeys(pr[key] for pr in prs if pr[key]))
+
+    texts = {pr["section"]: _body_carrying(pr["_own_body"], block["clauses"]) for pr in prs}
+    body = texts[prs[0]["section"]] if len(prs) == 1 else "\n\n".join(
+        f"## {section}\n\n{text}" for section, text in texts.items())
+    in_body = {c for text in texts.values() for c in parse_acceptance_text(text)}
+    names = ", ".join(pr["section"] for pr in prs)
+    # The section text may quote a block. An item carries one record, and it is ours.
+    description = _compose_task(
+        prd, blocks_svc.unfenced(body), [c for c in block["clauses"] if c not in in_body],
+        blocks_svc.unfenced(context),
+        blocks_svc.unfenced(joined("_gate_text")), blocks_svc.unfenced(joined("_design_text")),
+        record=blocks_svc.record(block))
+    return _file_task(
+        db, prd, title=f"Implement: {names} — block {block['id']}", description=description,
+        section=prs[0]["section"],
+        fidelity="high" if any(pr["fidelity"] == "high" for pr in prs) else "low",
+        touchpoints=list(dict.fromkeys(
+            [*block["touchpoints"], *(t for pr in prs for t in pr["_given"])])),
+        blocker="\n".join(dict.fromkeys(
+            pr["_gate_blocker"] for pr in prs if pr["_gate_blocker"])))
+
+
+def _file_beside_blocks(db: Session, prd: Prd, pr: dict, clauses: list[str],
+                        filed: list[tuple[str, str]], context: str,
+                        placed: tuple[list[str], bool]) -> Item:
+    """A plain item for the clauses of a section that none of its blocks carries.
+
+    ``placed`` is where the graph puts those clauses, and whether that is all of them.
+    When it is not, the section's own paths are added: over-reserved, the safe direction.
+    """
+    keys_filed = ", ".join(key for _iid, key in filed)
+    paths, whole = placed
+    # Files, not symbols: a plain item's touchpoints are files (GRPH-2671).
+    touchpoints = list(dict.fromkeys(
+        [*(t.split("::", 1)[0] for t in paths), *pr["_given"], *([] if whole else pr["touchpoints"])]))
+    own = _body_carrying(pr["_own_body"], clauses)
+    in_body = parse_acceptance_text(own)
+    body = (f"The rest of this section's acceptance is on {keys_filed}. This item carries "
+            f"only the clauses listed here.\n\n{own}")
+    return _file_task(
+        db, prd, title=f"Implement: {pr['section']} — beside its blocks",
+        description=_compose_task(
+            prd, body, [c for c in clauses if c not in in_body], context,
+            pr["_gate_text"], pr["_design_text"]),
+        section=pr["section"], fidelity=pr["fidelity"], touchpoints=touchpoints,
+        blocker=_piece_blocker(prd.key, False, not touchpoints, pr["_gate_blocker"]))
+
+
 def _strip_split_scratch(proposals: list[dict]) -> None:
     """Drop the piece text the filing loop needed. It is not part of the proposal."""
     for pr in proposals:
         for key in ("_preamble", "_level_clauses", "_remainder_pieces", "_gate_text",
-                    "_design_text", "_gate_blocker"):
+                    "_design_text", "_gate_blocker", "_own_body", "_given", "_all_clauses"):
             pr.pop(key, None)
         for sub in pr.get("sub_items") or []:
             sub.pop("_gbody", None)
@@ -12670,15 +12831,17 @@ def _covering_items(db: Session, prd: Prd, cov: dict,
     """
     if not sections:
         return {}
-    keys = {k for s in cov["sections"] if s["section"] in sections for k in s["item_ids"]}
+    of = {s["section"]: set(s["item_ids"]) for s in cov["sections"] if s["section"] in sections}
+    keys = set().union(*of.values())
     out: dict[str, list[tuple[str, str]]] = {}
-    rows = db.scalars(select(Item).where(Item.project_id == prd.project_id, Item.prd_id == prd.id,
-                                         Item.prd_section.in_(sorted(sections))))
+    rows = db.scalars(select(Item).where(Item.project_id == prd.project_id, Item.prd_id == prd.id))
     for it in sorted(rows, key=lambda r: r.number or 0):
         if (it.key not in keys or _is_resolved(it)
                 or it.title == f"Implement: {it.prd_section} UI"):
             continue
-        out.setdefault(it.prd_section, []).append((it.id, it.key))
+        for section in of:
+            if it.key in of[section]:
+                out.setdefault(section, []).append((it.id, it.key))
     return out
 
 
@@ -12710,8 +12873,7 @@ def _resplittable_sections(db: Session, prd: Prd, cov: dict,
         if not p["covering_count"]:
             continue
         rows = [it for it in db.scalars(select(Item).where(
-            Item.project_id == prd.project_id, Item.prd_id == prd.id,
-            Item.prd_section == p["section"]))
+            Item.project_id == prd.project_id, Item.prd_id == prd.id))
             if it.key in p["item_ids"] and not _is_resolved(it)]
         if not rows or not all(_is_refused_oversized(it) for it in rows):
             continue
@@ -13012,8 +13174,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
 
     ``blocks`` groups the clauses' code-graph symbols into blocks of small pieces
     (``app.services.blocks``, GRPH-P141). Each proposal lists its block ids and the names
-    the graph could not place (``unplaced_symbols``). Proposal only: what ``create=True``
-    files does not change.
+    the graph could not place (``unplaced_symbols``). ``create=True`` files each block as
+    one item carrying the block object in a fenced ``block`` section, under the first of
+    its sections; coverage counts it for all of them. It replaces the sections' own items
+    and any suggested split. Clauses of a section that no block carries go on one plain
+    item beside it. A section whose split the caller shaped is filed as they asked, and so
+    is every section with no block (GRPH-2887).
 
     A section whose acceptance clauses, touchpoint areas, or body length exceed the
     measured constants and that has two or more pieces is ``oversized``, naming the signal
@@ -13212,8 +13378,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if follow_up:
             follows = [row.key for row in sorted(
                 db.scalars(select(Item).where(Item.project_id == prd.project_id,
-                                              Item.prd_id == prd.id,
-                                              Item.prd_section == p["section"])),
+                                              Item.prd_id == prd.id)),
                 key=lambda r: r.number or 0)
                 if row.key in p["item_ids"] and not _is_resolved(row)]
             body = (f"Follows {', '.join(follows)} (done), built against an earlier text of "
@@ -13788,6 +13953,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "_gate_text": gate_text,
             "_design_text": design_text,
             "_gate_blocker": gate["blocker"] if gate else "",
+            "_own_body": body,
+            # Every clause of the section: `acceptance`, and the ones its body lists under
+            # an `Acceptance:` label of a piece, which `acceptance` leaves to the body.
+            "_all_clauses": [*accepted, *(c for c in dict.fromkeys(parse_acceptance(body)[0])
+                                          if not restated_by(c, accepted))],
+            "_given": list(given),
         })
         # GRPH-1946. A clause unplaced inside a split and carried by no offered piece
         # belongs to no item; the top-level count says so rather than reading 0.
@@ -13872,7 +14043,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     all_nodes, graph_edges = _graph_for(db, prd.project_id)
     live_nodes, gone_files = _live_nodes(all_nodes)
     blocks, unplaced_symbols = blocks_svc.propose(
-        [(pr["section"], bodies.get(pr["section"], ""), pr["acceptance"]) for pr in proposals],
+        [(pr["section"], bodies.get(pr["section"], ""), pr["_all_clauses"])
+         for pr in proposals],
         live_nodes, graph_edges, gone_files)
     for pr in proposals:
         pr["blocks"] = [b["id"] for b in blocks if pr["section"] in b["sections"]]
@@ -13902,7 +14074,31 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             )
         behaviour_ids: dict[str, list[str]] = {}
         unfiled_pieces = []
+        to_file = _blocks_to_file(blocks, proposals, splits, overrides)
+        by_proposal = {pr["section"]: pr for pr in proposals}
+        done_blocks: set[str] = set()
         for pr in proposals:
+            mine = [b for b in to_file if pr["section"] in b["sections"]]
+            if mine:
+                for block in (b for b in mine if b["id"] not in done_blocks):
+                    done_blocks.add(block["id"])
+                    item = _file_block(
+                        db, prd, block, [by_proposal[s] for s in block["sections"]], context)
+                    created.append(item.id)
+                    for section in block["sections"]:
+                        filed.setdefault(section, []).append((item.id, item.key))
+                        behaviour_ids.setdefault(section, []).append(item.id)
+                rest = [c for c in pr["_all_clauses"]
+                        if not any(c in b["clauses"] for b in mine)]
+                if rest:
+                    item = _file_beside_blocks(
+                        db, prd, pr, rest, filed[pr["section"]], context,
+                        blocks_svc.place(rest, bodies.get(pr["section"], ""),
+                                         live_nodes, graph_edges, gone_files))
+                    created.append(item.id)
+                    filed[pr["section"]].append((item.id, item.key))
+                    behaviour_ids[pr["section"]].append(item.id)
+                continue
             pieces = [s for s in pr["sub_items"] if not s.get("remainder")]
             accepted = _accepted_headings(
                 splits, pr["section"], [s["heading"] for s in pieces])
@@ -13985,6 +14181,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # the section's edges. The target is the item this call filed for the section, or
         # — when an earlier call (or a person) already covered it — the item covering it
         # (GRPH-1995), so a rerun after a cut-off create writes every link exactly once.
+        linked: set[tuple[str, str]] = set()
         for edge in edges:
             srcs = filed.get(edge["section"]) or []
             dsts = filed.get(edge["depends_on"]) or covering.get(edge["depends_on"]) or []
@@ -13996,13 +14193,27 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 })
                 continue
             for src, dst in ((s, d) for s in srcs for d in dsts):
-                links_svc.create_link(
-                    db, a=src[0], b=dst[0], type_="dependency",
-                    reason=(f"decompose_prd: {edge['section']} builds on "
-                            f"{edge['depends_on']} — {edge['why']}"),
-                    confidence=_INFERRED_LINK_CONFIDENCE if edge.get("inferred") else 1.0,
-                    project_id=prd.project_id,
-                )
+                # A block across both sections is one item, and two of its sections may
+                # build on the same third (GRPH-2887).
+                if src[0] == dst[0] or (src[0], dst[0]) in linked:
+                    continue
+                try:
+                    links_svc.create_link(
+                        db, a=src[0], b=dst[0], type_="dependency",
+                        reason=(f"decompose_prd: {edge['section']} builds on "
+                                f"{edge['depends_on']} — {edge['why']}"),
+                        confidence=_INFERRED_LINK_CONFIDENCE if edge.get("inferred") else 1.0,
+                        project_id=prd.project_id,
+                    )
+                except errors.Refused as e:
+                    # The section edges have no cycle, but a block that joins two sections
+                    # can close one through a third. Nothing was written for this link.
+                    links_skipped.append({
+                        "section": edge["section"], "depends_on": edge["depends_on"],
+                        "why": edge["why"], "matched": edge["matched"], "reason": str(e),
+                    })
+                    continue
+                linked.add((src[0], dst[0]))
                 links.append({"a": src[1], "b": dst[1], "section": edge["section"],
                               "depends_on": edge["depends_on"], "why": edge["why"]})
         # GRPH-2634. A section that cites an open item for a surface depends on that item.
