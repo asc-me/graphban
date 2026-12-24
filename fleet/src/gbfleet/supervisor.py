@@ -6015,6 +6015,7 @@ class Merger:
     #: which keys the merge line: a limit that has not reset must not be said again
     #: on every tick, and saying it must not swallow the merge line.
     _rate_said: dict[str, str] = field(default_factory=dict, repr=False)
+    _base_fetch_said: set[str] = field(default_factory=set, repr=False)
     #: The ref children are cut from, and the remote it lives on — re-fetched after a
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
@@ -7019,11 +7020,24 @@ class Merger:
         base = (self.base or "").strip()
         if not base or not got.commit:
             return got
+        refreshed = True
         if self.remote:
             # A squash SHA that just landed is not in this clone until the base is fetched.
             # Skipping this reads a good merge as absent and takes the item back out of done.
-            wt_mod.refresh_ref(self.repo, self.remote, self.base)
+            refreshed = wt_mod.refresh_ref(self.repo, self.remote, self.base)
         verdict = commit_on_default(self.repo, got.commit, base)
+        if verdict is False and not refreshed:
+            # GRPH-2909. The fetch failed, so `base` is whatever this clone last saw, and
+            # a squash SHA that landed since is not an object here. "Not an ancestor" would
+            # be a guess about a ref we could not read: keep the merge, say why, once.
+            if got.item not in self._base_fetch_said:
+                self._base_fetch_said.add(got.item)
+                observe.emit(
+                    "merge_unchecked", item=got.item,
+                    detail=(f"{got.item}: fetching {base} failed, so merge commit "
+                            f"{got.commit[:12]} could not be checked against it; "
+                            f"the merge is kept"))
+            return got
         if verdict is False:
             return replace(
                 got, ok=False, skipped=True,
