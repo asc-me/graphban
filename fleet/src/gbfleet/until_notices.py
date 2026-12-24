@@ -998,6 +998,8 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
     tracked = record.get("items") if isinstance(record.get("items"), dict) else {}
     verdicts = getattr(wave, "merged", None) or {}
     seen: dict[str, str] = {}
+    rows: dict[str, dict] = {}
+    unread = 0
     for item in _pass_items(wave, progress, record):
         got = verdicts.get(item)
         if getattr(got, "ok", False):
@@ -1008,9 +1010,11 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
             row = _details(planner, item)
         except Exception as exc:  # noqa: BLE001 - a measurement never ends the run
             observe.emit("stage_timings_unread", item=item, detail=str(exc))
-            continue
+            row = None
         if row is None:
+            unread += 1
             continue
+        rows[item] = row
         waits = merging is not None and (
             item in merging
             or (_merge_candidate(row) and not getattr(got, "final", False)))
@@ -1018,7 +1022,27 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
             row, merged=bool(propose_mod.merge_receipt(row)), merging=waits)
         if stage in outcome_mod.STAGES or item in tracked:
             seen[item] = stage
-    new, this_pass, completed = outcome_mod.note_stages(record, seen, clock())
+    # No extra item or forge reads. The cycle already narrowed ready candidates to
+    # this PRD, line or drain. A joined host sees only the scopes it seats.
+    cycle = ledger_mod.of(wave)
+    project = getattr(planner, "project_id", "")
+    verification = None
+    if project and cycle is not None:
+        scopes = set(cycle.ready) if cycle.only is None else set(cycle.only)
+        groups = [ids for key, ids in cycle.ready.items() if key in scopes]
+        missing = cycle.unread_rows()
+        verification = {
+            "project_id": project, "unread": unread + len(missing),
+            "ready": sorted(set().union(*groups)) if groups and not missing else None,
+            "rows": {i: row for i, row in rows.items()
+                     if row.get("project_id") == project and (
+                         not scopes or row.get("prd_id") in scopes or row.get("line_id") in scopes)},
+        }
+    new, this_pass, completed = outcome_mod.note_stages(
+        record, seen, clock(), verification=verification)
+    if "verification" in new:
+        # An idle cycle must keep the no-write shortcut below.
+        observe.emit("verification_cycle", **new.pop("verification"))
     if new != record:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)

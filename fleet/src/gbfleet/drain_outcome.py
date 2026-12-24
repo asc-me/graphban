@@ -7,9 +7,13 @@ and, for a stall, why each open item is not moving.
 from __future__ import annotations
 
 import json
+import math
 import re
+import statistics
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -914,7 +918,8 @@ def stage_of(row: dict, *, merged: bool = False, merging: bool = False) -> str:
     return PARKED
 
 
-def note_stages(record: dict | None, seen: dict[str, str], now: float,
+def note_stages(record: dict | None, seen: dict[str, str], now: float, *,
+                verification: dict | None = None,
                 ) -> tuple[dict, dict[str, dict[str, float]], list[dict]]:
     """Charge the time since each item was last seen to the stage it was in then.
 
@@ -961,6 +966,15 @@ def note_stages(record: dict | None, seen: dict[str, str], now: float,
     last = completed[-1] if completed else old.get("last_completed")
     if last:
         new["last_completed"] = last
+    if verification is not None:
+        # The caller moves this snapshot to the rotating log before persisting
+        # stage totals. Keep only join keys, never a full receipt or review text.
+        rows = verification["rows"]
+        new["verification"] = {
+            "at": now, "project_id": verification["project_id"],
+            "ready": verification["ready"], "unread": verification["unread"],
+            "items": {item: _verification_item(row) for item, row in rows.items()},
+        }
     return new, this_pass, completed
 
 
@@ -989,3 +1003,346 @@ def stage_totals_line(last: dict | None) -> str:
     if last.get("merged") is False:
         tail += "; done, not merged by this drain"
     return f"{last.get('item')}: {', '.join(parts)} ({tail})"
+
+
+# GRPH-2950. The cycle observes. Rebuilding a window, particularly reading GitHub
+# job graphs, belongs outside the drain. Nothing in this report is a CI verdict.
+def _verification_item(row: dict) -> dict:
+    """Match the exact reviewed head to a run, without depending on receipt prose."""
+    evidence = _attestations(row)
+    head = row.get("head_commit") or (evidence[-1]["commit"] if evidence else None)
+    refs = set()
+    signed = False
+    for ev in evidence:
+        if ev["commit"] != head:
+            continue
+        if ev.get("adapter") == "fleet.sign_off":
+            signed = True
+        if ev.get("adapter") == "github-actions" and any(
+                p.get("passed") is True for p in _suite_rows(ev)):
+            match = re.search(r"/([^/]+/[^/]+)/actions/runs/(\d+)/attempts/(\d+)$",
+                              str(ev.get("run_ref") or ""))
+            if match:
+                refs.add(match.groups())
+    reviewer = row.get("review_claimed_by") or (row.get("reviewed_by") if signed else None)
+    accepted = bool(signed and row.get("status") == "done" and row.get("built_by")
+                    and row.get("reviewed_by") and row["built_by"] != row["reviewed_by"])
+    return {"head": head, "reviewer": reviewer, "accepted": accepted,
+            "runs": [list(ref) for ref in sorted(refs)]}
+
+
+def _epoch(value) -> float | None:
+    """GitHub uses UTC ISO dates, fleet uses Unix seconds. Never guess a local zone."""
+    if type(value) in (float, int) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            instant = datetime.fromisoformat(value)
+            if instant.tzinfo is not None:
+                return instant.timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _measure_attempt(run: dict, start: float, end: float) -> dict:
+    """One Actions attempt. Clip capacity at both boundaries. Elapsed time follows
+    the latest prerequisite at each join, independent of how much fan-out it had.
+    A missing dependency prevents claiming a critical path but needn't discard
+    known occupied minutes of a different job.
+    """
+    jobs = {}
+    errors = set()
+    for job in run.get("jobs") or []:
+        key = str(job.get("id") or "")
+        if not key or key in jobs and jobs[key] != job:
+            errors.add("job identity")
+            jobs[key] = None
+        else:
+            jobs[key] = job
+    if not jobs or run.get("error") or run.get("job_count", len(jobs)) != len(jobs):
+        errors.add(str(run.get("error") or "missing jobs"))
+
+    occupied = Counter()
+    times = {}
+    dependencies = {}
+    skipped = {k for k, j in jobs.items() if j and j.get("conclusion") == "skipped"}
+    for key, job in jobs.items():
+        if not job or key in skipped:
+            continue
+        if str(job.get("run_attempt", run["run_attempt"])) != str(run["run_attempt"]):
+            errors.add("mixed attempts")
+            continue
+        created, began, done = map(_epoch, (job.get("created_at"), job.get("started_at"),
+                                            job.get("completed_at")))
+        if began is None or done is None or done < began:
+            errors.add("incomplete timing")
+            continue
+        pool = job.get("pool")
+        labels = [str(s).lower() for s in job.get("labels") or []]
+        if not pool:
+            if "graphban-ci" in labels:
+                pool = "linux"
+            elif "graphban-ledger" in labels:
+                pool = "ledger"
+            elif any(label.startswith("windows") for label in labels):
+                pool = "windows"
+        if pool not in {"linux", "ledger", "windows"}:
+            pool = "unknown"
+            errors.add("unknown pool")
+        occupied[pool] += max(0, min(end, done) - max(start, began))
+        if created is None or created > began or created < run["created_at"]:
+            errors.add("inconsistent timing")
+            continue
+        if not isinstance(job.get("needs"), list):
+            errors.add("missing dependencies")
+            continue
+        times[key] = created, began, done
+        dependencies[key] = set(map(str, job["needs"])) - skipped
+
+    # Jobs can be created before their dependencies finish. Time blocked on a
+    # prerequisite is already on its path and must not be counted as queue twice.
+    paths = {}
+    try:
+        for key in TopologicalSorter(dependencies).static_order():
+            if key not in times:
+                errors.add("missing prerequisite")
+                break
+            created, began, done = times[key]
+            predecessor = max(dependencies[key], key=lambda k: (times[k][2], k), default=None)
+            ready = max(created, times[predecessor][2]) if predecessor else created
+            if ready > began:
+                errors.add("inconsistent dependencies")
+                break
+            queue, work = paths.get(predecessor, (0, 0))
+            paths[key] = queue + began - ready, work + done - began
+    except CycleError:
+        errors.add("dependency cycle")
+    terminal = str(run.get("terminal_job") or max(times, key=lambda k: (times[k][2], k),
+                                                  default=""))
+    if terminal not in paths and not errors:
+        errors.add("missing terminal")
+    return {"occupied": occupied, "jobs": max(len(jobs), run.get("job_count") or 0),
+            "timed": len(times), "skipped": len(skipped), "errors": sorted(errors),
+            "path": paths[terminal] if not errors else None}
+
+
+def _verification_window(window, prs, runs, cycles):
+    start = _epoch(window["start"])
+    if start is None:
+        raise ValueError("window start must be a UTC instant")
+    end = start + 86400
+
+    def inside(t):
+        return t is not None and start <= t < end
+
+    merged, opened, pending = [], 0, 0
+    issues = Counter()
+    for pr in prs:
+        created, closed, landed = map(_epoch, (pr.get("created_at"), pr.get("closed_at"),
+                                               pr.get("merged_at")))
+        if (created is None or pr.get("merged_at") and landed is None
+                or pr.get("closed_at") and closed is None
+                or landed is not None and landed < created):
+            issues["PR timing"] += 1
+            continue
+        opened += inside(created)
+        if inside(landed):
+            merged.append(pr)
+        if created < end and (closed is None or closed >= end) and (landed is None or landed >= end):
+            pending += 1
+
+    ready, reviews, accepted = {}, defaultdict(set), defaultdict(set)
+    for event in cycles:
+        at = _epoch(event.get("at"))
+        if at is None or at >= end:
+            continue
+        if inside(at):
+            if event.get("unread"):
+                issues["unread"] += event["unread"]
+            if event.get("ready") is not None:
+                ready.setdefault(at, set()).update(event["ready"])
+        for item, obs in event.get("items", {}).items():
+            head = obs.get("head")
+            if not head:
+                continue
+            if inside(at) and obs.get("reviewer"):
+                reviews[item, head].add(obs["reviewer"])
+            # Yesterday's acceptance can belong to today's merge.
+            if obs.get("accepted"):
+                for ref in obs["runs"]:
+                    run = runs.get(tuple(ref))
+                    if (run and run.get("event") == "pull_request"
+                            and run.get("head_sha") == head and run.get("conclusion") == "success"):
+                        accepted[ref[0], head].add(item)
+    items = set()
+    for pr in merged:
+        matches = accepted.get((pr["repository"], pr.get("head_sha")), set())
+        if not matches:
+            issues["unmatched merge"] += 1
+        items.update(matches)
+
+    costs = Counter(linux=0, ledger=0, windows=0)
+    attempts, starts, failures = Counter(), Counter(), Counter()
+    queue, execution = [], []
+    started = set()
+    cost_known = window.get("complete") is True
+    jobs = timed = skipped = 0
+    for (repo, rid, attempt), run in sorted(runs.items()):
+        created = run["created_at"]
+        if created is None:
+            cost_known = False
+            issues["missing run creation"] += 1
+            continue
+        # Actions retains the workflow creation time across retries. Count the
+        # workflow once even when an export has only the latest attempt.
+        if inside(created) and (repo, rid) not in started:
+            started.add((repo, rid))
+            starts[run["event"]] += 1
+        if created >= end or (created < start and (_epoch(run.get("updated_at")) or end) < start):
+            continue
+        measured = _measure_attempt(run, start, end)
+        costs.update(measured["occupied"])
+        if (not inside(created) and not measured["errors"]
+                and not sum(measured["occupied"].values())):
+            continue
+        jobs += measured["jobs"]
+        timed += measured["timed"]
+        skipped += measured["skipped"]
+        issues.update(measured["errors"])
+        if measured["errors"]:
+            cost_known = False
+        if not inside(created):
+            continue
+        event = run["event"]
+        attempts[event] += 1
+        if attempt != "1" and (not attempt.isdigit() or
+                               (repo, rid, str(int(attempt) - 1)) not in runs):
+            issues["missing attempt"] += 1
+            cost_known = False
+        if event == "push" and run.get("conclusion") == "failure":
+            failures[run.get("cause") or "unclassified"] += 1
+        if measured["path"] is not None:
+            q, work = measured["path"]
+            queue.append(q)
+            execution.append(work)
+
+    queue.sort()
+    minutes = {pool: cost / 60 for pool, cost in costs.items()}
+    controls = {k: window.get(k) for k in ("runner_capacity", "change_mix")}
+    controls["ready_backlog"] = statistics.median(map(len, ready.values())) if ready else None
+    per_merge = sum(minutes.values()) / len(merged) if merged and cost_known else None
+    if window.get("complete") is not True:
+        issues["partial capture"] += 1
+    if not queue:
+        issues["no measured attempts"] += 1
+    if failures["unclassified"]:
+        issues["unknown cause"] += failures["unclassified"]
+    return {
+        "start": start, "end": end, "merges": len(merged), "merges_per_hour": len(merged) / 24,
+        "opened": opened, "open_at_end": pending if window.get("complete") or pending else None,
+        "starts": dict(starts), "attempts": dict(attempts),
+        "accepted_items": len(items) if items else None,
+        "repeat_reviews": sum(len(ids) - 1 for ids in reviews.values()) if reviews else None,
+        "trunk_failures": dict(failures),
+        **{k: window.get(k) for k in ("conflict_resolutions", "reverts", "escaped_defects")},
+        "queue_seconds": {"total": sum(queue) if queue else None,
+                          "p50": statistics.median(queue) if queue else None,
+                          "p90": queue[math.ceil(len(queue) * .9) - 1] if queue else None},
+        "execution_seconds": sum(execution) if execution else None,
+        "runner_minutes": minutes if timed or any(minutes.values()) else None,
+        "runner_minutes_per_merge": per_merge,
+        "coverage": {"jobs": jobs, "timed": timed, "skipped": skipped,
+                     "attempts": attempts.total(), "measured": len(queue),
+                     "ready_samples": len(ready), "incomplete": dict(issues)},
+        "controls": controls,
+    }
+
+
+def verification_report(capture: dict, events=()) -> dict:
+    """Compare project-local, half-open 24-hour windows. Offline usage::
+
+        python -m gbfleet.drain_outcome capture.json [gbfleet.log ...]
+
+    JSON capture: project_id, p143_at, windows, prs, runs and optional events.
+    Timestamps are UTC ISO strings or epoch seconds. Each window has start,
+    runner_capacity (by pool), change_mix (relative strata), conflict_resolutions,
+    reverts, escaped_defects and complete=true only for a complete export. Omit
+    unobserved controls or quality counts. Supply the same repository (owner/name)
+    on each PR (number, head_sha, created_at, merged_at, closed_at) and Actions
+    run attempt (id, run_attempt, created_at of workflow, updated_at, head_sha,
+    event, conclusion, optional trunk failure cause and terminal_job). Include
+    overlapping runs. Jobs are Actions jobs augmented with needs (job IDs, []
+    for roots) and pool (linux/ledger/windows) when labels don't identify it.
+    Use job_count for paginated results or error for unavailable/rate-limited
+    attempts. events are verification_cycle records from fleet logs. Repeat
+    reviews count additional distinct reviewers observed per item and head.
+    Coverage errors mean the observed totals are partial. In particular no
+    cost per merge is inferred from a sample or an incomplete timing export.
+    """
+    project = capture["project_id"]
+    if not project:
+        raise ValueError("project_id is required")
+
+    def scoped(rows):
+        return (row for row in rows if row.get("project_id", project) == project)
+
+    prs = {(pr["repository"], pr["number"]): pr for pr in scoped(capture["prs"])}
+    runs = {}
+    for row in scoped(capture["runs"]):
+        key = (row["repository"], str(row["id"]), str(row["run_attempt"]))
+        run = {**row, "created_at": _epoch(row.get("created_at"))}
+        if key in runs:
+            prior = runs[key]
+            run["jobs"] = [*(prior.get("jobs") or []), *(run.get("jobs") or [])]
+            if prior.get("error"):
+                run["error"] = prior["error"]
+            if any(prior.get(k) != run.get(k) for k in (
+                    "head_sha", "event", "created_at", "conclusion", "terminal_job")):
+                run["error"] = "inconsistent attempt"
+        runs[key] = run
+    cycles = [e for e in [*capture.get("events", []), *events]
+              if e.get("event") == "verification_cycle" and e.get("project_id") == project]
+    windows = [_verification_window(w, prs.values(), runs, cycles) for w in capture["windows"]]
+    reasons = set()
+    rollout = _epoch(capture.get("p143_at"))
+    previous = None
+    for report in sorted(windows, key=lambda r: r["start"]):
+        if rollout is None or report["start"] < rollout:
+            reasons.add("rollout unknown or window includes pre-P143 work")
+        if previous and previous["end"] > report["start"]:
+            reasons.add("overlapping windows")
+        if report["coverage"]["incomplete"]:
+            reasons.add("incomplete observations")
+        if any(report[k] is None for k in ("conflict_resolutions", "reverts", "escaped_defects",
+                                           "accepted_items", "repeat_reviews")):
+            reasons.add("missing quality or acceptance data")
+        for key, value in report["controls"].items():
+            if not value:
+                reasons.add(f"missing or empty {key}")
+            elif previous and previous["controls"][key] != value:
+                reasons.add(f"different {key}")
+        previous = report
+    if len(windows) < 2:
+        reasons.add("need multiple windows")
+    return {"project_id": project, "windows": windows, "reasons": sorted(reasons),
+            "comparison": "inconclusive" if reasons else "comparable"}
+
+
+def _main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=verification_report.__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("logs", type=Path, nargs="*")
+    args = parser.parse_args()
+    capture = json.loads(args.capture.read_text(encoding="utf-8"))
+    events = (json.loads(line) for path in args.logs
+              for line in path.read_text(encoding="utf-8").splitlines()
+              if '"verification_cycle"' in line)
+    print(json.dumps(verification_report(capture, events), indent=2))
+
+
+if __name__ == "__main__":
+    _main()

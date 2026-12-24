@@ -409,3 +409,230 @@ def test_status_reads_the_recorded_totals(monkeypatch, tmp_path):
     assert service.status("st-none").stage_totals == {"item": "X-1", "totals": {}}
     assert service.stage_lines(None) == []
     assert drain_outcome.stage_totals_line(None) == ""
+
+
+# GRPH-2950. Window replay uses the actual receipt writer and cycle observer.
+_REPO = "owner/project"
+_DAY = 86400
+
+
+def _job(key, pool, created, started, completed, *needs):
+    return {"id": key, "pool": pool, "created_at": created, "started_at": started,
+            "completed_at": completed, "needs": list(needs), "conclusion": "success"}
+
+
+def _capture():
+    return {
+        "project_id": "demo", "p143_at": 0,
+        "windows": [{"start": 0, "runner_capacity": {"linux": 4, "windows": 2, "ledger": 1},
+                     "change_mix": {"fleet": 1}, "complete": True, "reverts": 0,
+                     "conflict_resolutions": 1, "escaped_defects": 0}],
+        "prs": [{"number": 1, "repository": _REPO, "head_sha": HEAD,
+                 "created_at": -20, "merged_at": 300}],
+        "runs": [{"repository": _REPO, "id": 42, "run_attempt": 1, "head_sha": HEAD,
+                  "created_at": 100, "event": "pull_request", "conclusion": "success", "jobs": [
+                      _job(1, "linux", 100, 110, 120),
+                      _job(2, "linux", 120, 150, 180, 1),
+                      _job(3, "windows", 110, 130, 210, 1),
+                      _job(4, "ledger", 180, 215, 220, 2, 3),
+                  ]}],
+    }
+
+
+def _ledger_row():
+    import runpy
+
+    receipt = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/attest_ci.py"))[
+        "receipt"]
+    url = f"https://github.com/{_REPO}/actions/runs/42/attempts/1"
+    predicate = {"name": "suite_green", "passed": True}
+    ev = receipt(commit=HEAD, branch="gb/demo", run_url=url, run_attempt="1", predicate=predicate)
+    assert ev["run_ref"] == url and ev["predicates"] == [predicate]
+    assert receipt(commit=HEAD, branch="gb/demo", run_url=url, run_attempt="2",
+                   predicate=predicate)["run_ref"] == url[:-1] + "2"
+    return {"project_id": "demo", "prd_id": "P", "head_commit": HEAD, "built_by": "author",
+            "reviewed_by": "second", "evidence": [ev, _signed_off()], "status": "done"}
+
+
+def test_replay_deduplicates_attempts_counts_parallel_capacity_and_reports_gaps():
+    capture = _capture()
+    first = capture["runs"][0]
+    second = {**first, "run_attempt": 2, "conclusion": "cancelled", "jobs": [
+        {**_job(1, "linux", 225, 230, 245), "conclusion": "cancelled"}]}
+    trunk = {**first, "event": "push", "id": 43, "conclusion": "failure", "cause": "schema",
+             "jobs": [_job(1, "ledger", 250, 255, 275)]}
+    missing = {**first, "id": 44, "jobs": [_job(1, "linux", 250, None, None)]}
+    limited = {**first, "id": 45, "jobs": [], "error": "rate-limited"}
+    capture["runs"].extend([second, trunk, missing, limited])
+    record, _, _ = note_stages({}, {"A": COMPLETE}, 299, verification={
+        "project_id": "demo", "rows": {"A": _ledger_row()}, "ready": ["B"], "unread": 0})
+    capture["events"] = [{"event": "verification_cycle", **record["verification"]}]
+    report = drain_outcome.verification_report(capture)
+    row = report["windows"][0]
+    assert row["accepted_items"] == 1
+    assert row["starts"] == {"pull_request": 3, "push": 1}
+    assert row["attempts"] == {"pull_request": 4, "push": 1}
+    # Last-finishing path 1->3->4 queue 10+10+5, execution 10+80+5,
+    # plus one cancelled retry and the trunk failure.
+    assert row["queue_seconds"] == {"total": 35, "p50": 5, "p90": 25}
+    assert row["execution_seconds"] == 130
+    assert row["runner_minutes"] == {"linux": 55 / 60, "ledger": 25 / 60, "windows": 80 / 60}
+    assert row["trunk_failures"] == {"schema": 1}
+    assert row["coverage"] == {
+        "jobs": 7, "timed": 6, "skipped": 0, "attempts": 5, "measured": 3,
+        "ready_samples": 1, "incomplete": {"incomplete timing": 1, "rate-limited": 1}}
+    assert row["runner_minutes_per_merge"] is None
+    assert report["comparison"] == "inconclusive"
+    # Replayed pages, logs and identical job IDs in a second repository.
+    capture["runs"] *= 2
+    capture["prs"] *= 2
+    capture["events"] *= 2
+    assert drain_outcome.verification_report(capture) == report
+    capture["runs"].append({**trunk, "repository": "owner/second"})
+    assert drain_outcome.verification_report(capture)["windows"][0]["runner_minutes"]["ledger"] == .75
+
+
+def test_cycle_reuses_scoped_reads_and_report_compares_full_post_rollout_days(
+        tmp_path, monkeypatch, capsys):
+    from gbfleet import observe
+
+    planner = _Planner({"A": _ledger_row()})
+    planner.project_id = "demo"
+    events = []
+
+    def record(name, fields):
+        if name == "verification_cycle":
+            events.append({"event": name, **fields})
+
+    wave = Wave()
+    wave.cycle.note_ready("P", ["B", "C"])
+    wave.cycle.note_ready("line", ["C", "D"])
+    wave.cycle.note_ready("other", ["unrelated"])
+    wave.cycle.only = {"P", "line"}
+    wave.review_waits = ["A: pending"]
+    path = tmp_path / "stage-timings.demo.json"
+    capture = _capture()
+    first = capture["runs"][0]
+    capture["windows"].append({**capture["windows"][0], "start": _DAY})
+    # Opened in day one, merged in day two. Its first attempt also starts day two.
+    capture["prs"].append({**capture["prs"][0], "number": 2, "created_at": 200,
+                           "merged_at": _DAY + 300, "head_sha": "b" * 40})
+    capture["runs"].append({**first, "id": 43, "head_sha": "b" * 40, "created_at": _DAY,
+                            "jobs": [_job(1, "linux", _DAY, _DAY + 20, _DAY + 80)]})
+    for day in (0, 1):
+        final = _ledger_row()
+        if day:
+            final["head_commit"] = "b" * 40
+            for ev in final["evidence"]:
+                ev["commit"] = final["head_commit"]
+            ev = final["evidence"][0]
+            ev["run_ref"] = ev["run_ref"].replace("/42/", "/43/")
+        for at, row in [(200, {**final, "status": "review", "review_claimed_by": "first",
+                               "evidence": final["evidence"][:1]}), (299, final)]:
+            planner.rows["A"] = row
+            now = day * _DAY + at
+            with observe.listening(record):
+                until.time_stages(planner, wave, path, {"items": {"A": ""}}, clock=_Clock(now))
+            expected = note_stages({}, {}, now, verification={
+                "project_id": "demo", "ready": ["B", "C", "D"], "rows": {"A": row},
+                "unread": 0})[0]["verification"]
+            assert events[-1] == {"event": "verification_cycle", **expected}
+            assert "verification" not in json.loads(path.read_text())
+    assert planner.read == ["A"] * 4  # the existing stage read only, once per pass
+    file = tmp_path / "capture.json"
+    log = tmp_path / "gbfleet.log"
+    file.write_text(json.dumps(capture))
+    log.write_text("\n".join(map(json.dumps, events)))
+    monkeypatch.setattr("sys.argv", ["drain_outcome", str(file), str(log)])
+    drain_outcome._main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["comparison"] == "comparable", report["reasons"]
+    before, after = report["windows"]
+    assert [before["opened"], after["opened"]] == [1, 0]
+    assert [before["open_at_end"], after["open_at_end"]] == [1, 0]
+    assert after["starts"] == {"pull_request": 1}
+    assert after["runner_minutes_per_merge"] == 1
+    for result in report["windows"]:
+        assert result["merges_per_hour"] == 1 / 24
+        assert result["controls"]["ready_backlog"] == 3
+        assert result["accepted_items"] == result["repeat_reviews"] == 1
+        assert result["reverts"] == result["escaped_defects"] == 0
+        assert result["conflict_resolutions"] == 1
+    # No unattended rollout inference from uneven, short or partial samples.
+    for key in ("change_mix", "runner_capacity", "reverts", "escaped_defects", "complete"):
+        value = capture["windows"][1].pop(key)
+        assert drain_outcome.verification_report(capture, events)["comparison"] == "inconclusive"
+        capture["windows"][1][key] = value
+    assert drain_outcome.verification_report(
+        capture, [{**ev, "ready": None} for ev in events])["comparison"] == "inconclusive"
+    assert drain_outcome.verification_report(
+        {**capture, "p143_at": 1}, events)["comparison"] == "inconclusive"
+
+
+def test_missing_or_impossible_measurements_are_not_zeroes():
+    capture = _capture()
+    run = capture["runs"][0]
+    run["jobs"][0]["needs"] = [4]
+    row = drain_outcome.verification_report(capture)["windows"][0]
+    assert row["queue_seconds"]["p50"] is None
+    assert row["coverage"]["incomplete"]["dependency cycle"] == 1
+    assert row["accepted_items"] is row["repeat_reviews"] is None
+    run["jobs"] = [_job(1, "linux", 200, 199, 205)]
+    assert drain_outcome.verification_report(capture)["windows"][0]["coverage"]["measured"] == 0
+    run["jobs"] = [_job(1, "linux", 200, 210, 205)]
+    assert drain_outcome.verification_report(capture)["windows"][0]["coverage"]["timed"] == 0
+
+
+def test_capacity_clipped_at_midnight_and_identity_scoped_to_project():
+    capture = _capture()
+    capture["windows"].append({**capture["windows"][0], "start": _DAY})
+    run = capture["runs"][0]
+    run["jobs"] = [_job(1, "linux", _DAY - 70, _DAY - 60, _DAY + 120)]
+    capture["runs"].append({**run, "project_id": "other", "id": 200})
+    before, after = drain_outcome.verification_report(capture)["windows"]
+    assert before["runner_minutes"]["linux"] == 1
+    assert after["runner_minutes"]["linux"] == 2
+    assert before["starts"] == {"pull_request": 1}
+    assert after["starts"] == {} and after["runner_minutes_per_merge"] is None
+
+
+def test_ready_samples_reuse_only_the_project_and_scope_candidates(tmp_path):
+    from gbfleet import observe
+
+    planner = _Planner({})
+    planner.project_id = "demo"
+    for key in ("GRPH-P1", "line"):
+        existing = '{"items":{}}\n'
+        (tmp_path / key).write_text(existing)
+        for n in (1, 100):
+            wave = Wave()
+            expected = sorted(f"A-{i}" for i in range(n))
+            wave.cycle.note_ready(key, expected)
+            emissions = []
+            with observe.listening(lambda event, fields: emissions.append((event, fields))):
+                until.time_stages(planner, wave, tmp_path / key, {}, clock=_Clock())
+            assert [fields["ready"] for event, fields in emissions
+                    if event == "verification_cycle"] == [expected]
+            assert planner.read == []
+            assert (tmp_path / key).read_text() == existing  # idle did not rewrite state
+
+
+def test_verification_ignores_wrong_head_failed_attempt_and_self_review():
+    for defect in ("head", "receipt", "run", "reviewer", "project"):
+        row = _ledger_row()
+        capture = _capture()
+        if defect == "head":
+            row["head_commit"] = "b" * 40
+        elif defect == "receipt":
+            row["evidence"][0]["predicates"][0]["passed"] = False
+        elif defect == "run":
+            capture["runs"][0]["conclusion"] = "failure"
+        elif defect == "reviewer":
+            row["reviewed_by"] = row["built_by"]
+        record = note_stages({}, {}, 200, verification={
+            "project_id": "other" if defect == "project" else "demo", "ready": ["B"],
+            "rows": {"A": row}, "unread": 0})[0]
+        event = {"event": "verification_cycle", **record["verification"]}
+        window = drain_outcome.verification_report(capture, [event])["windows"][0]
+        assert window["accepted_items"] is None
+        assert window["coverage"]["incomplete"]["unmatched merge"] == 1
