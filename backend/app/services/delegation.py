@@ -90,7 +90,7 @@ S_CAP_ALLOW = f"allow {S_ATTEMPT_CAP} more S attempts"
 #: attempt: it is recorded, and it does not escalate the next tier.
 STALE_BASE_OUTCOME = "stale_base"
 STATES = ("open", "claimed", "finished", "expired", "closed")
-BASES = ("none", "bounced", "blocked", "released", "previous")
+BASES = ("none", "bounced", "blocked", "released", "previous", "fidelity")
 CLOSE_REASONS = ("withdrawn", "superseded")
 OUTCOMES = ("signed_off", "bounced", "blocked", "released", STALE_BASE_OUTCOME)
 CHECKLISTS = ("mcp_tool", "migration", "frontend", "docs")
@@ -491,6 +491,24 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
     return {"value": previous.requested_tier, "basis": "previous"}
 
 
+#: GRPH-2913. The lanes whose high-fidelity work does not start cheap.
+FIDELITY_FLOOR_LANES = frozenset({"frontend"})
+
+
+def fidelity_floor(suggested: dict, lane: str | None, item: Item | None) -> dict:
+    """Raise a default `cheap` to `frontier` for a first-attempt high-fidelity frontend item.
+
+    GRPH-2913. High-fidelity screen items built cheap passed review and did not match their
+    design; rebuilt on frontier they did. Only the default (`basis: none`, no history and no
+    decider answer) is raised, with basis `fidelity`, so the brief says which rule set the
+    tier. A bounce's `needs_tier`, a planner's `tier:s`, the decider, and every later
+    attempt keep their own suggestion and basis."""
+    if (item is not None and (item.fidelity or "") == "high" and lane in FIDELITY_FLOOR_LANES
+            and suggested.get("basis") == "none" and suggested.get("value") == "cheap"):
+        return {**suggested, "value": "frontier", "basis": "fidelity"}
+    return suggested
+
+
 def _work_failure(row: Delegation) -> bool:
     """True when this finished attempt failed on the work, so the next tier may escalate."""
     if row.outcome == "blocked":
@@ -885,6 +903,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     if item.filed_from_project_id:
         from app.services import project_links as project_links_svc
         contract = project_links_svc.contract_for_filed_item(db, item)
+    lane = lane_for(touchpoints, path_classes)
     out = {
         "item": item.key,
         "title": item.title,
@@ -898,13 +917,15 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         "ready": bool(items_svc.claimable(item)) and prioritization.ready(ctx, item),
         "checklist": checklist,
         "lessons": lessons,
-        "lane": lane_for(touchpoints, path_classes),
+        "lane": lane,
         # GRPH-832. Beside `lane` and `checklist` because it is the same kind of answer — a
         # reading of the item with the evidence that produced it — and a planner choosing what
         # to hand out reads all three in one place.
         "reach": reach_svc.describe(item.reach or reach_svc.REPO,
                                     reach_svc.signals(item.description)),
-        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item), db=db, item=item),
+        "tier": fidelity_floor(
+            tier_for(prev_row, _fleet().bounce_needs_tier(item), db=db, item=item),
+            lane.get("value"), item),
         "previous": previous,
         "attempts": attempts,
         # GRPH-2449: the adapter session a rework resumes, read from the ledger so a drain

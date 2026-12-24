@@ -26,7 +26,7 @@ from . import block as block_mod
 from . import seat as seat_mod
 from . import worktree as wt_mod
 from .seat import Seat
-from .tiers import TierTable
+from .tiers import LaneTiers, TierTable, choose_tier
 from . import matrix as matrix_mod
 from .spawn import Child, build_holdings
 from . import heartbeat as heartbeat_mod
@@ -2013,14 +2013,16 @@ def _brief_of(details: dict) -> dict:
     return brief if isinstance(brief, dict) else {}
 
 
-def _tier_for(details: dict, request: str | None) -> str:
-    """The tier the drain asks for this item: `--tier`, else the brief's suggestion, and a
-    bounce that named the tier it needs outranks both (GRPH-933). Same rule as the seed's."""
-    suggested = _brief_of(details).get("tier")
-    suggested = suggested if isinstance(suggested, dict) else {}
-    want = str(request or suggested.get("value") or "cheap")
-    if suggested.get("basis") == "needs_tier" and suggested.get("value"):
-        want = str(suggested["value"])
+def _lane_of(details: dict) -> str:
+    return str(((_brief_of(details).get("lane") or {}).get("value")) or "backend")
+
+
+def _tier_for(details: dict, request: str | None,
+              lane_tiers: LaneTiers | None = None) -> str:
+    """The tier the drain asks for this item: a bounce that named the tier it needs
+    (GRPH-933), else the lane preference (GRPH-2913), else `--request`, else the brief's
+    suggestion. Same rule as the seed's (`tiers.choose_tier`)."""
+    want, _basis = choose_tier(_brief_of(details), _lane_of(details), request, lane_tiers)
     if block_mod.is_block(details):
         want = block_mod.parent_tier(want)
     return want
@@ -2091,7 +2093,8 @@ def _carries_prior_work(details: dict,
 def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
                 request: str | None, cap: int | None = None,
                 scope: str | None = None,
-                prior: "Callable[[dict], bool] | None" = None) -> list[str]:
+                prior: "Callable[[dict], bool] | None" = None,
+                lane_tiers: LaneTiers | None = None) -> list[str]:
     """The other ready members of the seed's cluster that go to the seed's seat (GRPH-2451).
 
     `ranked` is the cluster's clean ready members in the drain's order — the same list the
@@ -2120,7 +2123,7 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     if not mine:
         # Declared nothing: collides with everything, shares nothing in particular.
         return []
-    key = (_tier_for(details_for[seed], request), _reach_of(details_for[seed]))
+    key = (_tier_for(details_for[seed], request, lane_tiers), _reach_of(details_for[seed]))
     mates: list[str] = []
     for other in ranked:
         if other == seed or other not in details_for or block_mod.is_block(details_for[other]):
@@ -2133,7 +2136,8 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
                          detail=f"{other}: shares files with {seed} but is not on {scope}, "
                                 "the scope its seat is bound under; not batched with it")
             continue
-        if (_tier_for(details_for[other], request), _reach_of(details_for[other])) != key:
+        if (_tier_for(details_for[other], request, lane_tiers),
+                _reach_of(details_for[other])) != key:
             observe.emit("batch_skipped", item=other,
                          detail=f"{other}: shares files with {seed} but not its tier and "
                                 "reach; not batched with it")
@@ -2339,8 +2343,13 @@ def _delegate_next(
     refused_text: dict[str, str] | None = None,
     batch_cap: int | None = None,
     model_hold: Callable[[str, dict, str], str | None] | None = None,
+    lane_tiers: LaneTiers | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
+
+    GRPH-2913. `lane_tiers` is the drain's `--lane-tier`: a seed in a lane named there is
+    requested at that tier, every other lane at `--request` or the brief's suggestion.
+    A delegation a lane preference set says so in its note.
 
     GRPH-2451. Up to `batch_cap - 1` of the seed's cluster mates that share its files, tier
     and reach are handed to the seed's worker (`batch_mates`), each through a bound seat of
@@ -2643,18 +2652,23 @@ def _delegate_next(
             details = details_for[candidate]
             brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
             lane = str(((brief.get("lane") or {}).get("value")) or "backend")
-            suggested = brief.get("tier") if isinstance(brief.get("tier"), dict) else {}
-            want = str(request or suggested.get("value") or "cheap")
             # GRPH-933. A bounce that NAMED the tier the work needs outranks `--tier`: the
             # flag is a default for unknown work, and re-seating at a tier a reviewer has
             # already said cannot do it is the loop this closes (a cheap child bounced for a
             # sabotage receipt it cannot produce, re-seated cheap, bounced again).
-            if suggested.get("basis") == "needs_tier" and suggested.get("value") \
-                    and str(suggested["value"]) != want:
-                observe.emit("tier_raised", item=candidate,
-                             detail=f"{candidate}: last bounce needs_tier={suggested['value']}; "
-                                    f"requesting it instead of {want}")
-                want = str(suggested["value"])
+            # GRPH-2913. Then the lane preference, then `--request`, then the brief.
+            want, tier_basis = choose_tier(brief, lane, request, lane_tiers)
+            if tier_basis == "needs_tier":
+                otherwise = (lane_tiers.for_lane(lane) if lane_tiers is not None
+                             else None) or request
+                if otherwise and otherwise != want:
+                    observe.emit("tier_raised", item=candidate,
+                                 detail=f"{candidate}: last bounce needs_tier={want}; "
+                                        f"requesting it instead of {otherwise}")
+            elif tier_basis.startswith("lane_preference"):
+                observe.emit("tier_lane_preference", item=candidate,
+                             detail=f"{candidate}: lane {lane}; requesting {want} "
+                                    f"({tier_basis})")
             # GRPH-2837. A block goes to one parent at frontier or above, whatever `--tier`
             # or the brief says. One whose record cannot be read is refused by name rather
             # than built as a plain item.
@@ -2679,6 +2693,7 @@ def _delegate_next(
                              detail=f"{candidate}: a block of {len(block.pieces)} pieces; "
                                     f"requesting frontier instead of {want}")
                 want = block_mod.parent_tier(want)
+                tier_basis = "block"
             # GRPH-2665. A tier whose only model is usage-limited is not delegated until
             # the vendor's reset. The next candidate — another model on the same adapter —
             # is still seated. Not marked delegated: after the reset the same walk offers it.
@@ -2692,6 +2707,9 @@ def _delegate_next(
                             held_ids.append(candidate)
                     continue
             note = f"gbfleet until, wave {wave_name}"
+            if tier_basis.startswith("lane_preference"):
+                # The delegation record says why this item ran where it did (GRPH-2913).
+                note = f"{note}; tier {want} by {tier_basis}"
             code: str | None = None
             seed_delegation = ""
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
@@ -2785,7 +2803,8 @@ def _delegate_next(
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
                                     scope=row["seat_scope"] if scopes is not None else None,
-                                    prior=_prior_work_check(repo, base))
+                                    prior=_prior_work_check(repo, base),
+                                    lane_tiers=lane_tiers)
                 if mates and row["predicted"]:
                     # GRPH-2452. Said, so "not batched" does not read as "nothing to batch".
                     observe.emit("batch_skipped", item=seed,
