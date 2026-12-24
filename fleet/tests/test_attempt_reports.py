@@ -586,3 +586,98 @@ def test_the_exit_post_carries_the_shape_of_what_the_child_changed(recorded, git
     # The salvage committed one new file, so the shape describes it rather than an empty diff.
     assert shape["files_added"] == 1, shape
     assert "note.md" in shape["added"], shape
+
+
+# ---- GRPH-2787: a grok child that exits 1 still printed what the run cost ----------------------
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _grok_exit(tmp_path: Path, fixture: str, code: int = 1) -> Child:
+    child = _exited(adapter="grok", code=code, version="grok 1.0.116 (d45bc0d81417)")
+    child.log_dir = tmp_path / fixture
+    child.log_dir.mkdir(parents=True, exist_ok=True)
+    (child.log_dir / "stdout.log").write_text(
+        (_FIXTURES / fixture).read_text(encoding="utf-8"), encoding="utf-8")
+    return child
+
+
+def test_a_grok_exit_1_after_a_complete_result_record_reports_its_tokens_and_session(
+        recorded, tmp_path: Path):
+    """The fixture is a real grok 1.0.116 stdout: a pretty-printed result record. With exit 1
+    the attempt still carries the record's usage and session, and the exit meaning says the
+    number was the CLI's after a finished turn.
+
+    Sabotage: read `usage` only on exit 0 (or only from a `type: result` record printed by a
+    run that exited 0) and tokens_in is missing.
+    """
+    fleet, posts = recorded
+    _tick(fleet.client, [_grok_exit(tmp_path, "grok_1_0_116_result_exit1.json")])
+
+    report = [b for path, b in posts if b.get("enrolment_id")][0]
+    # input 113989 + cache read 1782912 + cache write 0
+    assert report["tokens_in"] == 1896901 and report["tokens_out"] == 31174
+    assert report["turns_used"] == 23
+    assert report["session_id"] == "01a2a415-6568-7bc3-b0ee-133cf2979e8a"
+    assert report["exit_meaning"] == (
+        "exited 1: grok CLI exit after a complete success result record")
+
+
+def test_a_grok_error_record_is_never_reported_as_tokens_unreported(recorded, tmp_path: Path):
+    """The exit-1 shape measured on the box: one line, `type: error`, the xAI API's 403
+    refusal as `message`, and the whole run's `usage` beside it (25 of 25 logs carried it).
+
+    Sabotage: drop the `error` kind from grok's exit record and the run reads as free.
+    """
+    fleet, posts = recorded
+    _tick(fleet.client, [_grok_exit(tmp_path, "grok_1_0_116_error_exit1.json")])
+
+    report = [b for path, b in posts if b.get("enrolment_id")][0]
+    assert report["tokens_in"] == 200102 + 6910208 and report["tokens_out"] == 31425
+    assert report["turns_used"] == 53
+    assert report["model"] == "grok-4.7-build"
+    # The error object carries no session id, so none is invented.
+    assert "session_id" not in report
+    assert report["exit_meaning"].startswith(
+        "exited 1: grok CLI error: Internal error: { \"message\": \"API error (status 403 "
+        "Forbidden): permission-denied")
+    assert len(report["exit_meaning"]) <= 256
+
+
+def test_an_error_object_is_not_read_as_a_result_by_any_other_vendor():
+    """`kinds` widens the read for grok only: claude's reader still wants a result record."""
+    from gbfleet import adapters
+
+    line = '{"type":"error","usage":{"input_tokens":5,"output_tokens":1}}\n'
+    assert adapters.result_facts("claude", line) == {}
+    assert adapters.result_facts("grok", line) == {"tokens_in": 5, "tokens_out": 1}
+    assert adapters.exit_detail("grok", 0, line) == ""
+    assert adapters.exit_detail("claude", 1, line) == ""
+
+
+def test_a_slots_next_child_does_not_overwrite_the_last_childs_stdout(tmp_path: Path):
+    """GRPH-2787. The trace of an `exited 1` grok child read the NEXT child's stdout from the
+    reused slot directory. The previous pair is moved to `earlier/` before a new child, and
+    only the newest few are kept.
+
+    Sabotage: make `_rotate_logs` return at once and the first child's stdout is gone.
+    """
+    import os
+
+    from gbfleet.supervisor import _rotate_logs
+
+    slot = tmp_path / "logs" / "line-97"
+    slot.mkdir(parents=True)
+    for n in range(7):
+        (slot / "stdout.log").write_text(f"child {n} stdout\n", encoding="utf-8")
+        (slot / "stderr.log").write_text(f"child {n} stderr\n", encoding="utf-8")
+        os.utime(slot / "stdout.log", (1_798_000_000 + n, 1_798_000_000 + n))
+        _rotate_logs(slot, keep=5)
+        assert not (slot / "stdout.log").exists(), "the next child starts on an empty pair"
+
+    kept = sorted((slot / "earlier").glob("*.stdout.log"))
+    assert [p.read_text(encoding="utf-8") for p in kept] == [
+        f"child {n} stdout\n" for n in range(2, 7)]
+    assert len(list((slot / "earlier").glob("*.stderr.log"))) == 5
+    # Nothing to rotate is not an error.
+    _rotate_logs(tmp_path / "logs" / "never-used")

@@ -1377,6 +1377,7 @@ def start_one(
     # fails refuses the spawn (SetupFailed ⊂ ConfigRefused).
     prepare(tree.path)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
+    _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
         launch, tree.path, tree.branch, _logs(workspace, f"{wave_name}-{slot}"), base=tree.base,
         # Built per wave under the workspace, not the worktree: a stub directory inside the
@@ -2177,6 +2178,42 @@ def _instruction_file(tree: Worktree, seat: Seat, wave_name: str,
 
 def _logs(workspace: Path, slot: str) -> Path:
     return workspace / "logs" / slot
+
+
+#: Earlier children's logs kept per slot by `_rotate_logs` (GRPH-2787).
+EARLIER_LOGS_KEPT = 5
+
+
+def _rotate_logs(log_dir: Path, keep: int = EARLIER_LOGS_KEPT) -> None:
+    """Move the slot's previous `stdout.log`/`stderr.log` into `earlier/` before a new child.
+
+    GRPH-2787. A slot's log directory is reused by every child spawned on it, and `spawn`
+    opens its files for writing, so the previous child's stdout was gone the moment the next
+    one started. A trace of an `exited 1` grok child then read the NEXT child's result
+    record and its claim of moving the item to review, and the exit-1 run's own output
+    could not be shown at all. The pair is renamed with the stdout file's mtime (when the
+    previous child last wrote, i.e. its exit), and only the newest `keep` pairs are kept,
+    so a long drain does not grow the directory without bound. Never fatal: a rotation
+    that fails leaves the files to be overwritten, as before.
+    """
+    try:
+        stdout = log_dir / "stdout.log"
+        if not stdout.exists():
+            return
+        earlier = log_dir / "earlier"
+        earlier.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(stdout.stat().st_mtime, timezone.utc).strftime(
+            "%Y%m%dT%H%M%S.%fZ")
+        for name in ("stdout.log", "stderr.log"):
+            src = log_dir / name
+            if src.exists():
+                src.replace(earlier / f"{stamp}.{name}")
+        stamps = sorted(p.name[:-len(".stdout.log")] for p in earlier.glob("*.stdout.log"))
+        for old in stamps[:-keep] if keep > 0 else stamps:
+            for name in ("stdout.log", "stderr.log"):
+                (earlier / f"{old}.{name}").unlink(missing_ok=True)
+    except OSError:
+        return
 
 
 # Same key grammar and the same person/decision words as items.record_blocker_dependencies
@@ -7086,6 +7123,13 @@ def _exit_meaning(child: Child, code: int | None, *,
         meaning = ""
     else:
         meaning = explain_exit(child.adapter, code) or ("ok" if code == 0 else f"exit {code}")
+        # GRPH-2787. The CLI's own reason, read off its exit record: a grok child whose
+        # model API refused a request exits 1 with the whole run's usage beside the
+        # refusal. "exited 1" alone read as a failed build, and the retry escalated.
+        read = getattr(child, "stdout_text", None)
+        detail = adapters.exit_detail(child.adapter, code, read() if callable(read) else "")
+        if detail:
+            meaning = f"{meaning}: {detail}"
     if unreadable:
         names = ", ".join(list(unreadable)[:3])
         note = f"{REVIEW_UNREADABLE}: {names} in review before its branch was readable"
@@ -7636,6 +7680,7 @@ def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:
             list(reaped.salvage.credential_in_history) if reaped.salvage else []
         ),
         touched=wave.touched.get(child.branch, []),
+        log_dir=str(getattr(child, "log_dir", "") or ""),
     ))
 
 
