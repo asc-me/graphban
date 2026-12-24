@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from . import deps
+from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import observe
 from . import watchdog as watchdog_mod
@@ -1191,14 +1192,23 @@ def _overlapping(free: list[dict]) -> str:
     Soft is the default: git reports a real conflict at merge time, and a conflict there
     bounces the item naming the files, so the drain spawns rather than idling. Said, so the
     log shows two waves sharing a file on purpose rather than a lock that failed to hold.
+
+    GRPH-2818: an overlap the server marks `review` is a review member nobody is reviewing
+    (waiting on CI, say). It holds nothing, so it is said the same way, as "in review with
+    no live reviewer" rather than as a lease.
     """
     shared = [c for c in free if c.get("soft_overlap")]
-    holders = sorted({str(o.get("by")) for c in shared for o in c["soft_overlap"]
-                      if isinstance(o, dict)})
-    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for c in shared
-             for o in c["soft_overlap"] if isinstance(o, dict)][:3]
-    return (f"{len(shared)} cluster(s) overlap soft leases held by "
-            f"{', '.join(holders) or 'another agent'} ({', '.join(pairs)}). Spawning anyway: "
+    rows = [o for c in shared for o in c["soft_overlap"] if isinstance(o, dict)]
+    leases = sorted({str(o.get("by")) for o in rows if not o.get("review")})
+    reviews = sorted({str(o.get("by")) for o in rows if o.get("review")})
+    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for o in rows][:3]
+    whom = []
+    if leases:
+        whom.append(f"soft leases held by {', '.join(leases)}")
+    if reviews:
+        whom.append(f"items in review with no live reviewer ({', '.join(reviews)})")
+    whom_said = " and ".join(whom) or "soft leases held by another agent"
+    return (f"{len(shared)} cluster(s) overlap {whom_said} ({', '.join(pairs)}). Spawning anyway: "
             "git reports a real conflict at merge, and a conflict bounces the item")
 
 
@@ -1456,7 +1466,11 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
     got = _lift_stale_review_holds(planner, raw, rows)
     if not line:
         return got
-    return _line_clusters(got, rows or {}, line)
+    # GRPH-2816. The line's ready items, from the read this already makes: an exit names the
+    # ones no cluster offered, which the clusters alone cannot.
+    return {**_line_clusters(got, rows or {}, line),
+            "line_ready": sorted(i for i, r in (rows or {}).items()
+                                 if r.get("line_id") == line and sched._ready_row(r))}
 
 
 #: Statuses a collision cluster can hold a member in: the claim pool plus `review`, which
@@ -2276,6 +2290,16 @@ def _delegate_next(
     refused (the planner edited out the reach signal), it is offered again with the text
     just read. Refused again, the row names the current refusal, not the cached one.
     """
+    # GRPH-2816. The calls of this pass the server never answered. Handed back even when
+    # empty, so a pass that read everything clears what the last one could not.
+    unread: list[dict] = []
+    if bound_out is not None:
+        bound_out["unread"] = unread
+
+    def _missed(what: str, items: list[str], exc: BaseException) -> None:
+        if isinstance(exc, ServerUnreachable):
+            unread.append({"read": what, "items": list(items), "error": str(exc)})
+
     if scopes is not None and spend is not None:
         scopes = _spend_gate(scopes, spend)
         if not scopes:
@@ -2285,6 +2309,7 @@ def _delegate_next(
                              leased=leased)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
+        _missed(getattr(exc, "tool", "") or "collision_clusters", [], exc)
         return None, None, None
     scope_kind: dict[str, str] = {}
     if scopes is not None:
@@ -2343,6 +2368,7 @@ def _delegate_next(
                 got = _member_details(planner, item_id) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
                 observe.emit("delegate_refused", item=item_id, detail=str(exc))
+                _missed(f"get_item_details({item_id})", [item_id], exc)
                 continue
             if not isinstance(got, dict):
                 continue
@@ -2517,6 +2543,13 @@ def _delegate_next(
             # host holds it, or a lapsed one is held for a person) or unread, this cluster is
             # not seated here; the next one in the drain's order is offered.
             if leases is not None and not leases.acquire(candidate, row["items"]):
+                lease_unread = str(getattr(leases, "unread", "") or "")
+                if lease_unread:
+                    unread.append({"read": "cluster lease", "items": list(row["clean"]),
+                                   "error": lease_unread})
+                elif bound_out is not None:
+                    # `acquire` says why once per change; the loop hears it every pass.
+                    bound_out.setdefault("lease_refused", []).extend(row["clean"])
                 break
             details = details_for[candidate]
             brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
@@ -2600,6 +2633,19 @@ def _delegate_next(
                         if pin_line not in lines:
                             lines.append(pin_line)
                     continue
+                if "s_attempt_cap=" in str(exc):
+                    # GRPH-2786. The server parked the item on a wait:decision after two
+                    # unsigned S attempts. A wait, not a spawn failure, and not retried
+                    # this cycle: the item is blocked, and `delegate_refused` would turn
+                    # an idle-with-waits exit into `stalled`.
+                    observe.emit("delegate_s_cap", item=candidate, detail=str(exc))
+                    if bound_out is not None:
+                        cap_line = f"{candidate}: S attempt cap"
+                        lines = bound_out.setdefault("pin_waits", [])
+                        if cap_line not in lines:
+                            lines.append(cap_line)
+                    delegated.add(candidate)
+                    continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
                 if refused_text is not None:
                     # GRPH-2430. What was refused, so a later pass can tell an edit.
@@ -2615,6 +2661,7 @@ def _delegate_next(
                 continue
             except (NotPermitted, ServerUnreachable) as exc:
                 observe.emit("delegate_refused", item=candidate, detail=str(exc))
+                _missed(f"delegate({candidate})", [candidate], exc)
                 continue
             seed = candidate
             if bound_out is not None:
@@ -2986,9 +3033,12 @@ def _wanted_workers(
     # 63 registrations against a project with nothing left to do — and `--max-children`
     # never bound. Review work is not this function's job: the unheld-review branch in the
     # loop spawns for that, once, and counts its own failures.
+    ledger = ledger_mod.of(wave)
     if scopes is not None and spend is not None:
         scopes = _spend_gate(scopes, spend)
         if not scopes:
+            if ledger is not None:
+                ledger.note_divvy(stopped="no slot: a spend limit stops every scope")
             return 0
     clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
                          leased=leased)
@@ -2999,6 +3049,14 @@ def _wanted_workers(
     # exited — one real wave burned all ten children and minted nothing, failing purely by
     # arriving early.
     free, blocked = _free_and_blocked(clusters)
+    if ledger is not None:
+        # GRPH-2816. Before the review-unstaffed clusters are dropped below: those are held
+        # with no `contention` line, so this is the only place that says so per item.
+        ledger.note_divvy(_held_items(blocked))
+        if line and not prd:
+            ledger.note_ready(line, clusters.get("line_ready") or ())
+        for key, items in (owner.ready if owner is not None else {}).items():
+            ledger.note_ready(key, items)
     # GRPH-2612. Every cluster the divvy returned, before review-unstaffed clusters are
     # dropped from the contention log. A spend-gate return above never got this far: a
     # failed read is not "nobody waited".
@@ -3006,6 +3064,7 @@ def _wanted_workers(
     total = len(free)
     # GRPH-1832: a review hold nobody is reviewing is a wait for a reviewer, which the
     # unheld-review branch staffs. It still spawns no builder, but it is not contention.
+    blocked_all = blocked
     blocked = [c for c in blocked if not c.get("review_unstaffed")]
     if total <= 0:
         if blocked:
@@ -3057,8 +3116,24 @@ def _wanted_workers(
                 observe.emit("drain_bound", detail=_bound_sentence(seated, capacity))
         else:
             _drain_bound.clear()
+        if ledger is not None:
+            chosen = {i for c in seated.chosen for i in c.get("items") or []}
+            why = "no slot: " + _bound_sentence(seated, capacity)
+            ledger.note_divvy({**_held_items(blocked_all),
+                               **{i: why for c in free for i in c.get("items") or []
+                                  if i not in chosen}})
         return len(seated.chosen)
-    return max(0, min(max_workers - live_n, total))
+    need = max(0, min(max_workers - live_n, total))
+    if ledger is not None and not need:
+        why = f"no slot: max_workers is {max_workers} with {live_n} child(ren) live"
+        ledger.note_divvy({**_held_items(blocked_all),
+                           **{i: why for c in free for i in c.get("items") or []}})
+    return need
+
+
+def _held_items(blocked: list[dict]) -> dict[str, str]:
+    """`{item: "held: ..."}` for every member of a held cluster (GRPH-2816)."""
+    return {str(i): "held: " + _waiting([c]) for c in blocked for i in c.get("items") or []}
 
 
 #: The cap that bound a multi-scope drain's seat count, reported once per change (GRPH-817).

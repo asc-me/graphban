@@ -281,7 +281,8 @@ class _AppAuthorForge:
         verb = " ".join(argv[1:3])
         if verb == "pr view":
             return subprocess.CompletedProcess(argv, 0, json.dumps(self.pr), "")
-        if verb == "pr list":
+        if verb == "pr list" or (argv[1:2] == ["api"] and "pulls?state=" in " ".join(argv)):
+            # GRPH-2828: the open listing is a REST GET.
             return subprocess.CompletedProcess(argv, 0, "[]", "")
         if verb == "pr ready":
             self.pr["isDraft"] = False

@@ -1488,7 +1488,7 @@ export interface TriageAnsweredRow extends TriageFeedBase {
 }
 
 /** A pending PRD-link request addressed to this project (GRPH-2668). The receiving project's
- *  Triage is its inbox; the decision is taken in Link oversight. `from` is the requesting PRD
+ *  Triage is its inbox, and a person who may decide accepts or declines it there. `from` is the requesting PRD
  *  (key only — a pending link shares no title); `to` is this project's own PRD. */
 export interface TriagePrdLinkRow extends TriageFeedBase {
   kind: "prd_link";
@@ -1496,6 +1496,8 @@ export interface TriagePrdLinkRow extends TriageFeedBase {
   reason: string;
   from: { id: string };
   to: { id: string; title: string | null };
+  /** The viewer has write access to this project, so may accept or decline (GRPH-2810). */
+  can_decide: boolean;
 }
 
 export type TriageFeedRow =
@@ -1801,7 +1803,9 @@ export interface LocalSyncProject {
    */
   backlog_full: boolean | null;
   /** Why the queue is not moving. Null means it is not held. */
-  held_by: "budget" | "retry_after" | "contract" | null;
+  held_by: "budget" | "retry_after" | "contract" | "rate_limit" | null;
+  /** Set while the console's rate limit has refused pushes 5 times in a row. */
+  rate_limit?: { count: number; retry_after: number | null } | null;
   last_push_at: string | null;
   /** `unknown` is a real result. It is not a success. */
   last_push_result: "ok" | "refused" | "unknown" | null;

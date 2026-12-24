@@ -1257,3 +1257,197 @@ def test_sections_that_share_no_file_stay_unordered(client, auth, monkeypatch):
     by = _by_section(dry)
     assert by["Second change"]["depends_on"] == [], by["Second change"]["depends_on"]
     assert by["First change"]["depends_on"] == []
+
+
+# GRPH-2811. Cases from a dry run of GRPH-P142 on the box. The corpus copy is
+# `fixtures/prds/GRPH-P142.md`; its rule findings are listed in the sidecar.
+_TOGGLES = "backend/app/services/rule_toggles.py"
+_PROPOSALS_TEST = "backend/tests/test_rule_proposals.py"
+
+
+def _mention_graph(token: str):
+    """A test whose entry names `token` and imports `rule_toggles.py`, as on the box."""
+    nodes = [
+        SimpleNamespace(path=_TOGGLES, kind="file", name="rule_toggles.py", summary=""),
+        SimpleNamespace(path=_PROPOSALS_TEST, kind="file", name="test_rule_proposals.py",
+                        summary=f"rule proposals; a proposal names {token} as its source"),
+    ]
+    edges = [SimpleNamespace(src=_PROPOSALS_TEST, dst=_TOGGLES, type="imports")]
+    return nodes, edges
+
+
+def test_a_short_token_in_another_files_entry_places_nothing():
+    """P142's "Storage port" names `s3`. A test's graph entry names it too and depends on
+    `rule_toggles.py`, which got four files twice and a false dependency.
+
+    Sabotage: set `_SHORT_MENTION` to 0 and `rule_toggles.py` comes back (asserted below).
+    """
+    text = ("Storage port\nWhich adapter runs is one setting: `local` or `s3`, "
+            "configured by endpoint and bucket.")
+    nodes, edges = _mention_graph("s3")
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, text, edges)]
+    assert _TOGGLES not in placed, placed
+
+
+def test_the_short_token_guard_is_what_drops_the_mention(monkeypatch):
+    """The sabotage, run: without the length floor the same graph places the file."""
+    monkeypatch.setattr(prd_svc, "_SHORT_MENTION", 0)
+    nodes, edges = _mention_graph("s3")
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "Storage port\nOne setting: `s3`.", edges)]
+    assert _TOGGLES in placed, placed
+
+
+def test_a_longer_token_still_places_through_the_mention():
+    """The control: a four-character name the same entry carries still reaches its definer."""
+    nodes, edges = _mention_graph("qux9")
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "Heading\nThe section changes `qux9`.", edges)]
+    assert placed == [_TOGGLES], placed
+
+
+_HOOK = ".grok/hooks/graphban-claim-manifest.json"
+_P142_STORED_LAYOUT = (
+    "Stored layout\n"
+    "Under the project's root in the store:\n\n"
+    "- `PRDs/<name>.md`, unchanged, two-way as today.\n"
+    "- `preamble.md`, the governing preamble.\n"
+    "- `references/<title>.md`, the newest version of each reference document.\n"
+    "- `contracts/<link id>.md`, each contract this project owns.\n"
+    "- `manifest.json`, one entry per document: id, kind, title, version, content hash "
+    "and path.\n\n"
+    "Everything but `PRDs/` is export-only.\n"
+)
+
+
+def test_a_file_the_section_lays_out_in_the_store_places_no_existing_file():
+    """P142's "Stored layout" lists the `manifest.json` it writes. The one graph file whose
+    entry names `manifest.json` (a `.grok` hook) is not that file."""
+    nodes = [SimpleNamespace(path=_HOOK, kind="file", name="graphban-claim-manifest.json",
+                             summary="the claim hook reads manifest.json")]
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, _P142_STORED_LAYOUT, [])]
+    assert _HOOK not in placed, placed
+    # The same name read, not made, still finds its one owner (GRPH-2513).
+    read = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "Heading\nThe hook reads `manifest.json` at start.", [])]
+    assert read == [_HOOK], read
+
+
+def test_which_data_file_mentions_make_the_file():
+    makes = prd_svc._section_creates_data_file
+    assert makes(_P142_STORED_LAYOUT, "manifest.json")
+    assert makes("A sync run writes `preamble.md`, `references/x.md` and a "
+                 "`manifest.json` whose entries carry the hash.", "manifest.json")
+    # One bullet that opens with a file is not a layout; a read is not a make.
+    assert not makes("- `supervisor.json`, the key store.\n", "supervisor.json")
+    assert not makes("adding repository B stores nothing new in `supervisor.json`.",
+                     "supervisor.json")
+    assert not makes("It takes that project's key from `supervisor.json`.",
+                     "supervisor.json")
+
+
+def _route_graph(edges=True):
+    files = ["backend/app/routers/specs.py", "backend/app/services/specs.py",
+             "backend/app/services/design_sets.py", "backend/app/hashing.py",
+             "backend/app/models/__init__.py", "backend/app/routers/projects.py",
+             "backend/app/services/projects.py"]
+    nodes = [SimpleNamespace(path=p, kind="file", name=p.rsplit("/", 1)[-1], summary="")
+             for p in files]
+    links = [SimpleNamespace(src="backend/app/routers/specs.py",
+                             dst="backend/app/services/specs.py", type="imports"),
+             SimpleNamespace(src="backend/app/routers/specs.py",
+                             dst="backend/app/services/design_sets.py", type="imports")]
+    return nodes, (links if edges else [])
+
+
+def test_a_named_route_places_its_router_and_the_service_it_calls():
+    """P142's "One library" opens with "`GET /specs/library` returns one more list"."""
+    sentence = "One library\n`GET /specs/library` returns one more list, `documents_other`."
+    for with_edges in (True, False):
+        nodes, edges = _route_graph(with_edges)
+        placed = [p for p, _why in prd_svc._served_route_files(nodes, edges, sentence)]
+        assert placed == ["backend/app/routers/specs.py", "backend/app/services/specs.py"], (
+            with_edges, placed)
+    # A route no router serves yet places nothing.
+    nodes, edges = _route_graph()
+    assert prd_svc._served_route_files(
+        nodes, edges, "`GET /project-links/{link_id}/contract` returns it") == []
+
+
+def test_a_named_route_reaches_the_proposal(client, auth, monkeypatch):
+    """Through `propose_touchpoints`: the router and service, not the router directory.
+
+    Sabotage: drop the `_served_route_files` loop in `propose_touchpoints` and the
+    section is left with `backend/app/routers/` or nothing.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Library\n\n## One library\n\n"
+        "`GET /specs/library` returns one more list, `documents_other`, with a row for "
+        "each reference document.\n\n"
+        "## Acceptance\n- `GET /specs/library` returns `documents_other`\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Library", "body": body},
+                      headers=auth).json()
+    nodes, _edges = _route_graph()
+    _describe_prd(prd["id"], [{"path": n.path, "kind": "file", "name": n.name,
+                               "summary": "module"} for n in nodes])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    tps = _by_section(dry)["One library"]["touchpoints"]
+    assert "backend/app/routers/specs.py" in tps, tps
+    assert "backend/app/services/specs.py" in tps, tps
+    assert "backend/app/hashing.py" not in tps, tps
+
+
+def test_the_shared_markdown_component_places_the_one_markdown_file():
+    nodes = [SimpleNamespace(path=p, kind="file", name=p.rsplit("/", 1)[-1], summary="")
+             for p in ("web/src/lib/markdown.tsx", "web/src/lib/markdown.test.tsx",
+                       "web/src/lib/api.ts")]
+    text = ("Citations in every body\nThe shared Markdown component reads citation "
+            "tokens in prose.")
+    assert [p for p, _w in prd_svc._named_component_files(nodes, text)] == [
+        "web/src/lib/markdown.tsx"]
+    # Two files of the stem leave it unsaid.
+    nodes.append(SimpleNamespace(path="web/src/other/markdown.ts", kind="file",
+                                 name="markdown.ts", summary=""))
+    assert prd_svc._named_component_files(nodes, text) == []
+
+
+def test_p142_corpus_dry_run(client, auth):
+    """GRPH-P142's approved body against the repository's own graph.
+
+    "Citations in every body" gets `web/src/lib/markdown.tsx`; "One library" gets the
+    specs router and service; "Stored layout" gets no `.grok` hook; "Contracts for
+    people" does not wait on "Citations in every body"; no section waits on another
+    only for a bare directory.
+    """
+    import time
+    from pathlib import Path
+
+    from tests.test_decompose_corpus import _dry_run, read_corpus, seed_repo_graph
+
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P142.md"
+    prd_id, version, body = read_corpus(path)
+    assert (prd_id, version) == ("GRPH-P142", "v1.0")
+    prd = client.post("/api/prds", json={"title": prd_id, "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    dry = _dry_run(client, auth, prd["id"], prd_id, time.perf_counter() + 300, ("", 0.0))
+    by = _by_section(dry)
+
+    assert "web/src/lib/markdown.tsx" in by["Citations in every body"]["touchpoints"]
+    library = by["One library"]["touchpoints"]
+    assert "backend/app/routers/specs.py" in library, library
+    assert "backend/app/services/specs.py" in library, library
+    for proposal in dry["proposals"]:
+        pieces = [proposal, *(proposal.get("sub_items") or [])]
+        for piece in pieces:
+            assert _HOOK not in (piece.get("touchpoints") or []), proposal["section"]
+            assert _TOGGLES not in (piece.get("touchpoints") or []), proposal["section"]
+        for dep in proposal["depends_on"]:
+            matched = dep.get("matched") or ""
+            if "shares files with" in (dep.get("why") or ""):
+                assert not all(m.strip().endswith("/") for m in matched.split(",")), dep
+    contracts = [d["section"] for d in by["Contracts for people"]["depends_on"]]
+    assert "Citations in every body" not in contracts, by["Contracts for people"]

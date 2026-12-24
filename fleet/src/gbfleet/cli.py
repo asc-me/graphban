@@ -1501,8 +1501,9 @@ def _harness_config_paths(repo: Path | None) -> list[Path]:
 
 def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
     """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
-    `*.env` files, and harness configs. Swapping only this service's env file would revoke
-    the key those still hold (GRPH-2722)."""
+    `*.env` files, and harness configs. Swapping only this service's env file would leave
+    those on a superseded key (GRPH-2722). Copies on OTHER machines are not visible from
+    here: the server keeps the old key valid while anything still calls with it (GRPH-2812)."""
     from .client import gban_home
 
     found: list[str] = []
@@ -1559,7 +1560,8 @@ def _adopt_service_key(args, api_key: str) -> str:
     The successor is written into that file only after its first successful call, and this
     run continues on it; a failed swap keeps the old key and is retried on the next start.
     A key that is also written into `supervisor.json`, another drain env, or a harness
-    config is not swapped: confirming would revoke the copies those callers still use.
+    config is not swapped: the copies would be left on a superseded key. One held by another
+    machine is safe to swap: the server revokes it only once it goes unused (GRPH-2812).
     Never fails the run."""
     name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
     server = (getattr(args, "server", "") or "").strip()
@@ -2667,7 +2669,8 @@ def _check_touchpoints(args) -> int:
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
     )
-    said = gate_report(missing, item_id=args.item)
+    foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
+    said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
@@ -2675,21 +2678,48 @@ def _check_touchpoints(args) -> int:
     return 1 if said else 0
 
 
-def gate_report(missing: list[str], *, item_id: str = "") -> str:
+def gate_report(missing: list[str], *, item_id: str = "",
+                foreign: list[tuple[str, list[str]]] | None = None,
+                theirs: set[str] | None = None) -> str:
     """What to tell a child whose branch the touchpoint gate would refuse (GRPH-1393).
 
     Names the files and the exact call that declares them; that call's `evidence` note is the
     record of the declaration. "" when nothing is outside.
+
+    `foreign` are commits on the branch attributed to another item and `theirs` the files only
+    those commits changed (GRPH-2832). Those files are named as that item's and left out of the
+    `update_item` call: declaring them on the held item is how a branch carrying another item's
+    unmerged work would have been proposed under this one.
     """
     if not missing:
         return ""
+    theirs = theirs or set()
+    others = [f for f in missing if f in theirs]
+    own = [f for f in missing if f not in theirs]
     shown = ", ".join(missing)
-    return (
+    lines = [(
         f"touchpoint gate: {len(missing)} changed file(s) are outside every declared touchpoint "
-        f"and the supervisor will NOT open a PR for this branch: {shown}\n"
-        f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={missing!r}, "
-        f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: {shown}\"}}])"
-    )
+        f"and the supervisor will NOT open a PR for this branch: {shown}"
+    )]
+    if foreign and others:
+        from .worktree import describe_commits
+
+        named = sorted({i for _sha, ids in foreign for i in ids})
+        lines.append(
+            f"{len(others)} of them come only from commit(s) attributed to "
+            f"{', '.join(named)}, not {item_id or 'this item'}: {describe_commits(foreign)} "
+            f"({', '.join(others)}). Do NOT declare them here: this branch carries another "
+            "item's work. Rebuild on a branch cut from the base, or block the item naming "
+            "the commits."
+        )
+    if own:
+        own_shown = ", ".join(own)
+        lines.append(
+            f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={own!r}, "
+            f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: "
+            f"{own_shown}\"}}])"
+        )
+    return "\n".join(lines)
 
 
 def _teardown(args) -> int:

@@ -531,7 +531,7 @@ def project_triage(project_id: str, db: Session = Depends(get_db),
     empty `rows` with a non-empty `failed_sources` means "could not look", not "nothing
     waiting"."""
     authz.require_readable(db, user.id, project_id)
-    return triage_svc.feed(db, project_id)
+    return triage_svc.feed(db, project_id, user)
 
 
 def _load_project(db: Session, project_id: str) -> Project:

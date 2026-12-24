@@ -70,6 +70,20 @@ refuse its neighbours.
 | `422` | `{detail: "contract", field}` for an unknown major. |
 | `403` | `{detail: "not_home"}` when this deployment is not the project's home. |
 
+### How the box sizes a batch
+
+The console charges the **uncompressed** JSON body against its ceiling, not the
+gzip bytes on the wire. Both of the box's limits are measured on that same
+uncompressed body: the per-minute budget (`bytes_per_min`, default 262144) and
+the 1 MiB batch cap. So with the default budget no request body exceeds 262144
+bytes. One entity larger than that on its own parks as `too_large`.
+
+After a `429` the next batch for that project carries half as many entities,
+down to one, and each accepted batch doubles the number again. After 5 `429`
+answers in a row with none accepted between, `GET /api/sync/status` and
+`GET /api/sync/projects` report the project `held_by: rate_limit` with
+`rate_limit: {count, retry_after}`, the latter being the last `Retry-After`.
+
 ## `DELETE /api/sync/project-entities?project=<cloud project id>`
 
 `200 {deleted}` — the count of entity versions removed. The console closes open
@@ -164,7 +178,7 @@ with no `sync_project` row is `sync_level: local`. It is not reported as
 digests, and it is not reported as synced. Each object carries `cloud_permission`,
 `backfill` (`{state: off}` when `sync_level` is `local` or `digests`, so a cleared manifest is not reported as `running`; at `sync`, `total`, `confirmed`, `parked`, and `state` of `running`, `done`, `parked`, or `refused`), `queued`, `parked`
 (`count`, `reasons`), `backlog_bytes`, `backlog_full`, `held_by` (`budget`,
-`retry_after`, `contract`, or null), `last_push_at`, and `last_push_result`.
+`retry_after`, `contract`, `rate_limit`, or null), `rate_limit`, `last_push_at`, and `last_push_result`.
 `backlog_full` is `true` when `backlog_bytes()` of the outbox table is at the
 100 MB cap, `false` when that table was measured under it, and null when this
 read did not measure the table. Null is not under the cap. `unknown` is
@@ -194,6 +208,7 @@ project at a time this way.
 and returns `{retried}`. Zero means the project was read and nothing was parked.
 
 `GET /api/sync/budget` is any signed-in user: `{bytes_per_min, requests_per_min}`.
+`bytes_per_min` counts uncompressed body bytes.
 The env defaults (256 KiB/min and 30 requests/min) are what the process starts
 with. `PUT /api/sync/budget` replaces them for this process. Zero is a ceiling.
 Negative is `422`. A restart returns to the env.

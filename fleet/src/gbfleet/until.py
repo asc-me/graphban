@@ -32,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 from . import adopt as adopt_mod
+from . import cycle_ledger as ledger_mod
 from . import drain_cycle as drain_cycle_mod
 from . import deps
 from . import drain_outcome as outcome_mod
@@ -854,6 +855,17 @@ def run(
                                 stopped=outcome_mod.stopped_items(stall))
                 mark = PassMark(wave)
               cycles += 1
+              wave.cycle = ledger = ledger_mod.CycleLedger()
+              try:
+                with observe.listening(ledger.heard):
+                  return _looped()
+              finally:
+                # GRPH-2816. However the cycle ended: a ready item it leaves at `next` has
+                # one event saying why.
+                ledger.report_left()
+
+            def _looped() -> Report:
+              nonlocal loop_minted
               got = _loop(
                 wave, children, occupied, persist,
                 repo, workspace, wave_name, current_key(api_key), server,
@@ -1801,6 +1813,7 @@ def _loop(
 
     if drain is not None:
         _set_merger_scopes()
+        wave.cycle.only = drain.seat_only or None
     # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
     # its record: it leases each cluster from the server before it seats it, and declares its
     # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
@@ -2436,6 +2449,8 @@ def _loop(
                 f"search_items unreachable; leftover review is unknown, not empty ({exc})",
             ) from exc
         wd.progress("review/waits read")
+        for item_id, why in stopped.items():
+            wave.cycle.note_skip(item_id, f"held: {why}")
         # GRPH-1919. An item its child left in_progress is not an empty board: it is
         # handed to review once its head is green, or named under the gate holding it.
         exit_lines, exit_ci_pending = _settle_exited(planner, exited, wave, repo, agent_id)
@@ -2518,6 +2533,10 @@ def _loop(
             sleep(poll)
             continue
 
+        if need <= 0:
+            # Nothing to delegate, on a divvy that answered: what the last delegation pass
+            # could not read is not what holds this one (GRPH-2816).
+            wave.cycle.note_unread(ledger_mod.DELEGATION, ())
         if line is not None and not prd:
             # GRPH-2263. Here, before the spawn and busy branches `continue`: a pass that skips
             # the bench for a child or a build never reaches the tick below.
@@ -2542,6 +2561,7 @@ def _loop(
             # Before the mint, not after it. A seat minted into a machine with no room is a
             # consumed enrolment nothing registers on, and `--mint-tries` is finite.
             if _no_room(wave, room, len(live)):
+                wave.cycle.note_divvy(stopped="no slot: no memory room for another child")
                 sleep(poll)
                 continue
             # PRD-36 D9: the delegation mints the BOUND seat the child will register on, so
@@ -2571,6 +2591,7 @@ def _loop(
             # and the key the scope's ceiling counts it against. The wave's own on a
             # one-scope run.
             seat_prd, seat_line = flags.get("bind") or (prd, line)
+            _note_delegation(wave, flags)
             if drain is not None and seed is not None:
                 seated_under[seed] = str(seat_line or seat_prd or "")
             for refused_item, why in flags.get("refused", ()):
@@ -3143,6 +3164,27 @@ def _unreviewed_rows(rows: list[dict], live: list, seen: dict[str, set[str]]) ->
             and str(r.get("id") or "") not in mine and str(r.get("key") or "") not in mine]
 
 
+def _note_delegation(wave: Wave, flags: dict) -> None:
+    """Put one `_delegate_next` pass's silent skips on the cycle's ledger (GRPH-2816).
+
+    `outside_repo` and `touchpoints_missing` events are said once per change, and the lease's
+    refusal once per change with no item, so a later cycle would have no event to go by.
+    """
+    ledger = ledger_mod.of(wave)
+    if ledger is None:
+        return
+    known = sorted({i for ids in ledger.ready.values() for i in ids})
+    ledger.note_unread(ledger_mod.DELEGATION, [
+        {**row, "items": row.get("items") or known} for row in flags.get("unread") or ()])
+    for item in flags.get("outside_repo") or ():
+        ledger.note_skip(item, "held: none of its touchpoints is in this repository")
+    for row in flags.get("touchpoints_missing") or ():
+        ledger.note_skip(row["item"], "held: "
+                         + outcome_mod.touchpoints_name_no_file(row.get("paths") or []))
+    for item in flags.get("lease_refused") or ():
+        ledger.note_skip(item, "held: this host was not granted its cluster's lease")
+
+
 def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
     """A service's last word this cycle: one call carrying its agent id (GRPH-1649).
 
@@ -3209,6 +3251,17 @@ def _finish(
                 reason = outcome_mod.STUCK
                 exit_code = 1
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
+    ledger = ledger_mod.of(wave)
+    if ledger is not None and ledger.unread_rows() and (
+            reason in ("idle", "idle-with-waits")
+            or (stuck and {row["item"] for row in stuck} <= ledger.unread_items())):
+        # GRPH-2816. A read the server never answered found nothing out. `idle` over it is
+        # how a ready item waited for hours with the drain reporting itself healthy. `stuck`
+        # stands when an item that WAS read is stuck too.
+        reason = "server_unreachable"
+        exit_code = 1
+        stuck = None
+        waiting_detail = ledger.unread_sentence()
     wave.reason = reason
     if review is None:
         try:

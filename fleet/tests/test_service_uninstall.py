@@ -142,18 +142,41 @@ def test_an_unreachable_server_says_the_key_is_live_and_exits_non_zero(
 def test_a_failed_revoke_keeps_the_file_and_a_rerun_revokes_it(git_repo: Path, monkeypatch,
                                                                capsys, kind):
     name = "GRPH-P9"
-    _installed(monkeypatch, git_repo, kind, name, key_id="key_09")
+    unit = _installed(monkeypatch, git_repo, kind, name, key_id="key_09")
+    # The default login is another server than the unit's `--server` (GRPH-2800).
+    monkeypatch.setattr(client_mod, "gban_url", lambda: "http://default.invalid")
     keys = _server(monkeypatch, FakeKeys(revoke_fails=True))
     keys.add("key_09", PREFIX)
     env = service.env_path_for(name)
     assert main(["service", "uninstall", "--name", name]) == 1
-    assert env.exists()
+    assert env.exists() and not unit.exists()
     capsys.readouterr()
 
     keys.revoke_fails = False
     assert main(["service", "uninstall", "--name", name]) == 0
     assert keys.revoked == ["key_09"]
+    assert keys.opened == ["http://gb.invalid"] * 2, "the retry asked another server"
     assert not env.exists() and not drain.key_id_path(name).exists()
+    assert not service.revoke_server_path(name).exists()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_retry_with_no_record_of_the_server_asks_none(git_repo: Path, monkeypatch, capsys,
+                                                        kind):
+    """A key file kept by an earlier version has no unit and no saved server (GRPH-2800)."""
+    name = "GRPH-PY"
+    unit = _installed(monkeypatch, git_repo, kind, name, key_id="key_10")
+    monkeypatch.setattr(client_mod, "gban_url", lambda: "http://default.invalid")
+    keys = _server(monkeypatch, FakeKeys())
+    keys.add("key_10", PREFIX)
+    env = service.env_path_for(name)
+    unit.unlink()
+
+    assert main(["service", "uninstall", "--name", name]) == 1
+    err = capsys.readouterr().err
+    assert keys.opened == [], "a server was guessed"
+    assert "still LIVE" in err and "which server" in err
+    assert env.exists() and drain.key_id_path(name).exists()
 
 
 @pytest.mark.parametrize("kind", KINDS)
