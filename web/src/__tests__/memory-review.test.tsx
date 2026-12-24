@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MemoryReviewView } from "@/features/memory/MemoryReviewView";
 import { MemoryRouter } from "react-router-dom";
@@ -338,5 +338,48 @@ describe("a judge that cannot answer (GRPH-995)", () => {
 
     await screen.findAllByText(/Agent guess: batch writes/);
     expect(screen.queryByTestId("judge-falling-back")).not.toBeInTheDocument();
+  });
+});
+
+// GRPH-2944: rows enter once, fading and rising 4px; under prefers-reduced-motion they render still.
+describe("row entrance motion (GRPH-2944)", () => {
+  const original = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  function mockReducedMotion(reduce: boolean) {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: reduce && q.includes("prefers-reduced-motion: reduce"),
+        media: q, onchange: null,
+        addListener: vi.fn(), removeListener: vi.fn(),
+        addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+      }),
+    });
+  }
+  afterEach(() => {
+    if (original) Object.defineProperty(window, "matchMedia", original);
+    else delete (window as { matchMedia?: unknown }).matchMedia;
+  });
+
+  const firstRow = async () => {
+    await screen.findAllByText(/Agent guess: batch writes/);
+    return within(screen.getByRole("listbox")).getAllByRole("option")[0];
+  };
+
+  it("fades a row in and rises 4px when motion is allowed", async () => {
+    mockReducedMotion(false);
+    const { container } = renderView();
+    const row = await firstRow();
+    expect(row.style.animation).toMatch(/memRowEnter/);
+    expect(container.querySelector("style")?.textContent).toMatch(/translateY\(4px\)/);
+  });
+
+  it("renders rows with no animation under prefers-reduced-motion", async () => {
+    mockReducedMotion(true);
+    const { container } = renderView();
+    const row = await firstRow();
+    expect(row.style.animation).toBe("");
+    // A mid-session switch to reduced motion is caught by the stylesheet too.
+    expect(container.querySelector("style")?.textContent).toMatch(/prefers-reduced-motion: reduce\)\{\[data-row-enter\]\{animation:none/);
   });
 });
