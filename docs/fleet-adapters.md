@@ -1133,6 +1133,16 @@ It follows a grok banner only (`grok <version>`). Another program's `--version`
 is not a build: GNU `true` prints `true (GNU coreutils) 9.4`, and that 9.4 is
 not grok 2.x.
 
+A refused child exits 0 in about 7 seconds (measured twice on 2.0.21: 6.2 s and 7.2 s,
+two model turns). Its stdout is an error result record (`is_error: true`, `stopReason:
+"cancelled"`) whose `result` is the model's own opening sentence, not an error. The drain
+used to quote that sentence as the reason: `grok is dead this run (grok: I'll register on
+the bound seat, …)`. Since GRPH-2716 the `child_exit_unregistered` row reads `reason:
+vendor_permission`, its `said` is the `permission required:` line from stderr, and
+`ran_seconds` is how long the child ran. `adapter_dead` and `adapter_fallback` quote the
+same line. Three such exits in a row still mark grok dead for the run: the launch is
+what needs fixing, and the next child would be refused the same way.
+
 From 1.0.116, and from build 2.0, the adapter passes `--allow` for `Read`, `Edit`,
 `Grep`, `Bash`, and `MCPTool(<name>__*)` for `graphban` and every other server in
 the seat. `--allow` can name those tools. `--permission-mode` and `--always-approve`
