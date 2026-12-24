@@ -10111,6 +10111,84 @@ def section_pieces(text: str) -> tuple[str, list[tuple[str, str]]]:
     return preamble, real
 
 
+#: Any markdown heading line, `#` to `######`: what ends a section's own acceptance list.
+_ANY_HEADING = re.compile(r"^#{1,6}\s+\S")
+
+
+def own_acceptance_split(body: str) -> tuple[list[str], str]:
+    """`(clauses, rest)`: the section's own acceptance list, and its body without it.
+
+    GRPH-2809. A section of GRPH-P136 ends with a `### Acceptance` heading and its own
+    bullets (GitLab 8, Origin 11). Decompose sized it on the `## Acceptance criteria`
+    clauses routed to it only, so GitLab measured 0 and Origin 0, and the split cut the
+    list off as a piece whose bare bullets `parse_acceptance` cannot read: "only 0 of 2
+    pieces has a clause of its own". The list is the section's clauses. `rest` is what a
+    split cuts into pieces, so no piece carries the whole list as its own text.
+
+    Only a sub-heading (`###`–`######`) whose title is an acceptance title opens the
+    list, and the next heading of any level ends it; a bold `- **Sabotage:**` bullet
+    inside it stays a clause rather than starting a piece. Text in a code fence is never
+    a heading. `([], body)` when the section has no such list.
+    """
+    clauses: list[str] = []
+    kept: list[str] = []
+    block: list[str] | None = None
+    in_fence = False
+
+    def close() -> None:
+        nonlocal block
+        if block is not None:
+            clauses.extend(parse_acceptance_text("\n".join(block)))
+        block = None
+
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        fence = stripped.startswith(("```", "~~~"))
+        if fence:
+            in_fence = not in_fence
+        elif not in_fence and _ANY_HEADING.match(stripped):
+            close()
+            sub = _SUBHEADING.match(stripped)
+            if sub and _section_key(sub.group(1)) in _ACCEPTANCE_SECTION_KEYS:
+                block = ["## Acceptance"]
+                continue
+        if block is None:
+            kept.append(line)
+        elif not (fence or in_fence):
+            # A fenced example inside the list is no clause.
+            block.append(line)
+    close()
+    if not clauses:
+        return [], body
+    return clauses, "\n".join(kept).strip()
+
+
+def parse_acceptance_text(text: str) -> list[str]:
+    from app.services.fleet import parse_acceptance
+
+    return list(parse_acceptance(text)[0])
+
+
+#: How much of an own-list bullet a routed clause must say to be the same clause
+#: (GRPH-2809). Stricter than `_DUP_COVER`: two bullets of one list differ by a word or
+#: two ("passes … green" and "fails … red" share 0.75), and both are clauses.
+_SAME_CLAUSE_COVER = 0.9
+
+
+def restated_by(clause: str, others: list[str]) -> bool:
+    """Every sentence of `clause` is said by one of `others`: nine tenths of its words."""
+    sentences = clause_sentences(clause)
+    if not others or not sentences:
+        return False
+    other_words = [_dup_words(o) for o in others]
+    for sentence in sentences:
+        want = _dup_words(sentence)
+        if not want or not any(len(want & have) / len(want) >= _SAME_CLAUSE_COVER
+                               for have in other_words):
+            return False
+    return True
+
+
 def measure_size(body: str, clauses: list[str], touchpoints: list[str]) -> dict:
     """The three size signals, each with the value that was measured.
 
@@ -12653,13 +12731,21 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             blocker = (f"{blocker}\nthe code graph placed none of: "
                        f"{', '.join(unplaced_nouns)}").strip()
         clock = _lap("touchpoints", clock)
-        size = measure_size(body, clauses, tps)
-        preamble, real = section_pieces(body)
+        # GRPH-2809. The section's own `### Acceptance` list is its clauses too. A bullet
+        # a routed `## Acceptance criteria` clause already says is not counted twice; the
+        # routed clause is still carried.
+        own_list, split_body = own_acceptance_split(body)
+        own_new = [c for c in own_list if not restated_by(c, clauses)]
+        accepted = [*clauses, *own_new]
+        size = measure_size(body, accepted, tps)
+        # A split cuts the body without that list: its bullets are placed on the piece
+        # each is about, as the routed section-level clauses are, never carried whole.
+        preamble, real = section_pieces(split_body)
         sub_items: list[dict] = []
         # What each piece claimed of the caller's list, read before the UI filter strips
         # web/ off it, so a path the UI twin took is not also reported as unclaimed.
         claimed_by_pieces: list[list[str]] = []
-        level = section_level.get(p["section"], [])
+        level = [*section_level.get(p["section"], []), *own_new]
         # Suggested only once the section is already too big. A short section with two
         # headings is still one child; the caller is not offered a split it did not need.
         # Filled only when a split was offered: the section-level clauses no piece's text
@@ -12759,12 +12845,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         # on the section's acceptance when it carried none of its own.
                         # Otherwise "The web page" splits into CLI commands again.
                         piece_ev = _layer_touchpoints(
-                            db, prd, p["section"], gbody, own or clauses, piece_ev)
+                            db, prd, p["section"], gbody, own or accepted, piece_ev)
                         # GRPH-2767. The layer pass above is the section's: "Test"
                         # is not the page, so a piece whose own text is the web
                         # button kept only the CLI path the section placed.
                         piece_ev = _piece_named_layers(
-                            db, prd, heading, gbody, own or clauses, piece_ev)
+                            db, prd, heading, gbody, own or accepted, piece_ev)
                         sub_tps = [e["path"] for e in piece_ev]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
@@ -12980,7 +13066,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # text over the body limit is still refused (GRPH-1900): its size is the problem.
         exceeded = {s["signal"] for s in size["size"] if s["exceeded"]}
         if (size["oversized"] and not sub_items and not no_partition
-                and len(clauses) == 1 and exceeded == {"touchpoint_areas"}):
+                and len(accepted) == 1 and exceeded == {"touchpoint_areas"}):
             no_partition = (
                 f"{size['oversized_reason']}; one acceptance clause, so a split partitions "
                 "nothing and the section is offered whole")
@@ -13055,7 +13141,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "blocked": (bool(gate and gate["blocked"]) or no_clause or no_tp
                         or (bool(split_refused) and not no_partition)),
             "blocker": blocker,
-            "acceptance": clauses,
+            "acceptance": accepted,
             "fidelity": reading["fidelity"],
             "fidelity_terms": reading["terms"],
             # Surfaced on the proposal so a dry run shows them before anything is created.

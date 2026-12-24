@@ -254,3 +254,163 @@ def test_p118_split_pieces_take_the_clauses_their_headings_lead(client, auth, mo
             if sub.get("remainder"):
                 assert not _starting(sub["clauses"], "Planner mark"), (section, sub)
                 assert not _starting(sub["clauses"], "Claude effort"), (section, sub)
+
+
+# GRPH-2809. GRPH-P136's sections each end with a `### Acceptance` list of their own; the
+# PRD's framing `## Acceptance criteria` routes only a few clauses to each. Decompose
+# sized GitLab at 0 clauses and refused to split Origin ("only 0 of 2 pieces has a
+# clause of its own"). Shaped like P136 (same structure and counts, trimmed wording).
+_GITLAB = "GitLab"
+_ORIGIN = "Origin"
+_GITLAB_OWN = [
+    "Connecting a GitLab project stores its token encrypted and never shows it again.",
+    "A merge request opened in GitLab appears on the item it names within a minute.",
+    "A pipeline that fails on a merge request marks the item's CI red.",
+    "A pipeline that passes on a merge request marks the item's CI green.",
+    "Merging the merge request moves the item to done with the merge commit as evidence.",
+    "A GitLab webhook signed with the wrong secret is refused and logged.",
+    "Disconnecting the project removes the webhook from GitLab.",
+    "A self-managed GitLab host is accepted by its base URL.",
+]
+_ORIGIN_PARAS = [
+    "Every item keeps an origin record: the system it was first written in, the address "
+    "of that first copy, the person who wrote it there and the moment Graphban captured "
+    "it. The origin record is written once, when the item is created, and it is stored "
+    "beside the item rather than in its description, so editing the description can "
+    "never lose it. An item typed into Graphban itself has the origin Graphban, with the "
+    "person who typed it and no external address. The record is small on purpose: it "
+    "says where the words came from, not what happened to them afterwards, which is the "
+    "history's job. Nothing else in the product writes to it after creation.",
+    "Importing from GitHub sets the origin from the issue. The imported item's origin "
+    "system is GitHub, its address is the issue's web URL, its author is the GitHub login "
+    "that opened the issue, and the capture time is the moment of the import, not the "
+    "moment the issue was opened on GitHub. Re-importing the same GitHub issue finds the "
+    "item by that recorded issue URL and updates the item; it never files a second item "
+    "and it never rewrites the recorded origin of the first one. A GitHub issue "
+    "transferred to another repository keeps the item it already has.",
+    "Importing from Linear sets the origin from the Linear issue in the same way: system "
+    "Linear, the Linear issue URL, the Linear member who created it, and the Linear "
+    "identifier such as ENG-42 kept alongside so a person can search by it. A Linear "
+    "issue that was itself synced from GitHub keeps Linear as its origin, because "
+    "Linear is where the Graphban import read it, and its GitHub link is shown as a "
+    "related link instead. Linear workspaces with several teams record the team key "
+    "with the identifier.",
+    "The item page shows the origin under the title as a small badge naming the system, "
+    "with the address as a link that opens the first copy in a new tab. Hovering the "
+    "origin badge shows the author and the capture time. An item whose origin is "
+    "Graphban shows no badge at all, so the page stays quiet for the common case. The "
+    "badge is read-only on the item page; there is no control anywhere that edits an "
+    "origin, and the item page's edit form does not list it among the fields.",
+    "The REST API returns the origin on every item as an object with system, url, author "
+    "and captured_at fields, null for url when there is none. The CSV export writes the "
+    "same four values as four columns at the end of each row, so a spreadsheet can sort "
+    "and filter by where work came from. The MCP get_item_details reply carries the "
+    "origin object too. Filtering the backlog by origin system is supported on the API "
+    "with an origin query parameter that accepts one system name.",
+    "Moving an item to another project keeps its origin record exactly as it was. "
+    "Splitting an item gives each new piece the origin of the item it was split from, "
+    "because the words still came from there. Merging two duplicate items keeps the "
+    "origin of the one that survives and records the other's origin in the merge note. "
+    "Restoring an archived item restores its origin with it.",
+]
+_ORIGIN_OWN = [
+    "A new item typed into Graphban records the origin Graphban, its author and the capture time.",
+    "Editing an item's description leaves its origin record unchanged.",
+    "Importing a GitHub issue records origin GitHub, the issue URL and the opening login.",
+    "Re-importing the same GitHub issue updates the item and files no second item.",
+    "Importing a Linear issue records origin Linear, its URL and the ENG-42 style identifier.",
+    "A Linear issue synced from GitHub records Linear as origin and shows the GitHub link as related.",
+    "The item page shows an origin badge linking to the first copy, with author and capture time on hover.",
+    "An item whose origin is Graphban shows no origin badge on the item page.",
+    "The REST API returns origin with system, url, author and captured_at fields on every item.",
+    "The CSV export writes the four origin columns at the end of each row.",
+    "Moving an item to another project keeps its origin record exactly as it was.",
+]
+
+
+def _bullets(clauses):
+    return "".join(f"- {c}\n" for c in clauses)
+
+
+_P136_SHAPE = (
+    "# Connectors on the record\n\n"
+    "## Problem\n\nWork arrives from other systems and loses where it came from.\n\n"
+    f"## {_GITLAB}\n\n"
+    "The GitLab connector reads merge requests and pipelines from a GitLab project and "
+    "writes what it sees onto the items they name, as the GitHub connector does.\n\n"
+    f"### Acceptance\n\n{_bullets(_GITLAB_OWN)}\n"
+    f"## {_ORIGIN}\n\n" + "\n\n".join(_ORIGIN_PARAS) + "\n\n"
+    f"### Acceptance\n\n{_bullets(_ORIGIN_OWN)}\n"
+    "## Acceptance criteria\n\n"
+    "- Billing invoices are unaffected by any connector.\n"
+)
+
+
+def test_a_sections_own_acceptance_list_counts_as_its_clauses(client, auth, monkeypatch):
+    """GitLab's own eight bullets are its clauses: sized at 8, not 0, and every one is on
+    the proposal's `acceptance`."""
+    by = _dry_body(client, auth, monkeypatch, _P136_SHAPE)
+    gitlab = by[_GITLAB]
+    size = {s["signal"]: s["value"] for s in gitlab["size"]}
+    assert size["acceptance_clauses"] == 8
+    assert gitlab["acceptance"] == _GITLAB_OWN
+
+
+def test_an_oversized_section_whose_only_acceptance_is_its_own_list_splits(
+        client, auth, monkeypatch):
+    """Origin (11 own bullets, over the body limit) is offered pieces, not refused; each
+    bullet is on exactly one piece or listed unplaced, and no piece carries the list whole."""
+    by = _dry_body(client, auth, monkeypatch, _P136_SHAPE)
+    origin = by[_ORIGIN]
+    size = {s["signal"]: s["value"] for s in origin["size"]}
+    assert size["acceptance_clauses"] == 11
+    assert size["body_chars"] > 3000
+    assert origin["split_refused"] == ""
+    assert origin["oversized"] is True
+    pieces = origin["sub_items"]
+    assert len(pieces) >= 2
+    unplaced = origin["unplaced_clauses"] or []
+    for clause in _ORIGIN_OWN:
+        holders = [s["heading"] for s in pieces if clause in s["acceptance"]]
+        assert len(holders) + unplaced.count(clause) == 1, (clause, holders)
+    for piece in pieces:
+        # The section's list is not copied into every piece's text.
+        assert len([c for c in _ORIGIN_OWN if c in piece["description"]]) < len(_ORIGIN_OWN)
+
+
+def test_a_routed_clause_the_own_list_restates_is_carried_and_counted_once(
+        client, auth, monkeypatch):
+    routed = _GITLAB_OWN[2]
+    body = _P136_SHAPE.replace(
+        "- Billing invoices are unaffected by any connector.\n",
+        f"- Billing invoices are unaffected by any connector.\n- {_GITLAB}: {routed}\n")
+    gitlab = _dry_body(client, auth, monkeypatch, body)[_GITLAB]
+    size = {s["signal"]: s["value"] for s in gitlab["size"]}
+    assert size["acceptance_clauses"] == 8
+    assert len(gitlab["acceptance"]) == 8
+    assert any(routed in c for c in gitlab["acceptance"])
+    assert gitlab["description"].count(routed) >= 1
+
+
+def test_a_section_with_no_list_and_no_routed_clause_is_still_no_acceptance(
+        client, auth, monkeypatch):
+    body = _P136_SHAPE.replace(
+        "## Acceptance criteria",
+        "## Webhooks\n\nWebhooks are received on one endpoint per connector.\n\n"
+        "## Acceptance criteria")
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "P136", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert "Webhooks" in dry["no_acceptance"]
+    assert _GITLAB not in dry["no_acceptance"] and _ORIGIN not in dry["no_acceptance"]
+
+
+def test_own_acceptance_split_keeps_bold_bullets_and_ends_at_the_next_heading():
+    body = ("Lead text.\n\n### Acceptance\n\n- **Sabotage:** break it and a test fails.\n"
+            "- second clause\n\n```\n### Acceptance\n- not a clause\n```\n\n"
+            "### Notes\n\nmore prose\n")
+    clauses, rest = prd_svc.own_acceptance_split(body)
+    assert clauses == ["**Sabotage:** break it and a test fails.", "second clause"]
+    assert "### Notes" in rest and "second clause" not in rest
+    assert prd_svc.own_acceptance_split("no list here") == ([], "no list here")
