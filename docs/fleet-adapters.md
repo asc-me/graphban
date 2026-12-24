@@ -985,6 +985,12 @@ plus the unit's `ThrottleInterval`, which is the wait `kickstart -k` would have
 blocked on). A `launchctl print` that does not say which is reported as unknown, not
 as running.
 
+A drain with children running stops them before it exits, and launchd refuses to load the
+unit again until it has. The restart waits for that, up to 90 seconds. If launchd still
+does not have the job then, the command prints `installed but NOT loaded`, exits 1, and
+names `gbfleet service install --name <name>`, which loads the unit already on disk. Run
+it: nothing else will start that drain (GRPH-2790).
+
 ## After the drain: `gbfleet teardown` (GRPH-1296)
 
 When a PRD drain is finished, `gbfleet teardown --name <service> [--prd <id>] [--dry-run]

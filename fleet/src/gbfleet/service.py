@@ -46,7 +46,7 @@ import time
 # bandit B405/B314: ET only parses back the unit THIS process rendered (`secrets_in`), never
 # input from anyone else, so there is no untrusted XML for an entity attack to ride in on.
 import xml.etree.ElementTree as ET  # nosec B405
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -143,6 +143,13 @@ SETTLE = 2.0
 #: `until` is still running at the end of the window, so the cost is this long on success.
 HEALTH_WINDOW = 8.0
 HEALTH_POLL = 1.0
+
+#: How long a reload waits for launchd to let go of the job it booted out, and for the
+#: bootstrap after it to take (GRPH-2790). `launchctl bootout` returns while the old process
+#: is still exiting, and a drain with children reaps them first. launchd's own default
+#: `ExitTimeOut` is 20s, after which it kills; this leaves room past that.
+UNLOAD_WINDOW = 90.0
+UNLOAD_POLL = 1.0
 
 
 def err_reason(name: str, *, limit: int = 400) -> str:
@@ -1375,7 +1382,10 @@ def _status_after_load(name: str, kind: str) -> Status:
 
 
 def _load_existing(name: str, kind: str, path: Path) -> str:
-    """Hand the supervisor the unit file that is already written. Do not render another."""
+    """Hand the supervisor the unit file that is already written. Do not render another.
+
+    The return is the supervisor's own words. Whether it took is `status`'s to say.
+    """
     if kind == "launchd":
         domain = _launchd_gui_domain()
         if domain is None:
@@ -1384,12 +1394,8 @@ def _load_existing(name: str, kind: str, path: Path) -> str:
                 "cannot be bootstrapped")
         # The plist path is the job. No bootout first: this is the not-loaded case,
         # and bootout of a label launchd does not have is not the load.
-        code, out = _run(["launchctl", "bootstrap", domain, str(path)])
-        if code != 0:
-            # A job that is already loaded answers non-zero. One retry covers the
-            # asynchronous gap the installer already knows; status is the verdict.
-            code, out = _run(["launchctl", "bootstrap", domain, str(path)])
-        return out
+        # A job launchd already has is left alone, and status is the verdict on it.
+        return _bootstrap_launchd(domain, label_for(name), path, booted_out=False)[1]
     if kind == "schtasks":
         tn = task_name(name)
         # `/Create /F` re-registers the task from the XML already on disk. It does
@@ -1500,7 +1506,14 @@ def install(plan: Plan, api_key: str, *,
         restrict_to_owner(runner)
         detail = _load_schtasks(plan)
     elif plan.kind == "launchd":
-        detail = _load_launchd(plan)
+        loaded, detail = _load_launchd(plan)
+        if not loaded:
+            # Not asked of `status` alone: a job still being torn down is listed with a pid,
+            # and that is the OLD drain, which nothing will start again (GRPH-2790).
+            state = replace(status(plan.name, kind=plan.kind), running=False, last_exit=None,
+                            not_loaded=True)
+            return Installed(plan=plan, running=False, detail=detail, warnings=warnings,
+                             state=state)
     else:
         detail = _load_systemd(plan)
     # A beat before asking, then the health window (GRPH-1312). One reading is a coin flip
@@ -1721,7 +1734,47 @@ def stop_restarting(name: str) -> str:
     return found.why
 
 
-def _bootout_and_bootstrap(label: str, unit: Path) -> str:
+def _launchd_lacks(printed: str) -> bool:
+    """`launchctl print` looked and the job is not there, as opposed to not answering."""
+    return "could not find service" in printed.lower()
+
+
+def _bootstrap_launchd(domain: str, label: str, unit: Path, *,
+                       booted_out: bool) -> tuple[bool, str]:
+    """Bootstrap `unit` once launchd no longer has `label`. `(loaded, launchctl's words)`.
+
+    BOOTOUT IS ASYNCHRONOUS. A bootstrap while the old job is still exiting fails with a
+    message that names the wrong problem ("Bad request", "service already loaded"), and an
+    immediate retry fails the same way when the old job is a drain reaping its children
+    (GRPH-2790). So after a bootout this polls ``launchctl print`` until the label is gone,
+    then bootstraps, and retries a refused bootstrap, all inside `UNLOAD_WINDOW`.
+
+    With ``booted_out=False`` a label launchd already has is simply loaded.
+    """
+    deadline = time.monotonic() + UNLOAD_WINDOW
+    gone = not booted_out
+    while True:
+        code, printed = _run(["launchctl", "print", f"{domain}/{label}"])
+        # An exit 0 that describes nothing is not a job.
+        if code == 0 and printed.strip():
+            if gone:
+                # The old job had left, so this one is ours, whatever bootstrap exited with.
+                return True, printed
+            said = f"launchd still has the old job {UNLOAD_WINDOW:.0f}s after bootout"
+        else:
+            # A print that could not answer is not proof the old job left, so it does not
+            # set `gone`. Trying the bootstrap is harmless either way: launchd refuses it.
+            gone = gone or _launchd_lacks(printed)
+            code, said = _run(["launchctl", "bootstrap", domain, str(unit)])
+            if code == 0:
+                return True, said
+            said = said or f"launchctl bootstrap exited {code}"
+        if time.monotonic() >= deadline:
+            return False, said
+        time.sleep(UNLOAD_POLL)
+
+
+def _bootout_and_bootstrap(label: str, unit: Path) -> tuple[bool, str]:
     """Replace a launchd job with the unit on disk. Never ``kickstart``.
 
     ``launchctl kickstart -k`` on a job whose state is ``spawn scheduled`` blocks
@@ -1729,6 +1782,9 @@ def _bootout_and_bootstrap(label: str, unit: Path) -> str:
     by default, and there is no ``until`` process while launchd waits, so the
     command looks hung (GRPH-2592). ``bootout`` drops the scheduled spawn;
     ``bootstrap`` loads the plist again and ``RunAtLoad`` starts it without that wait.
+
+    False means launchd does not have the new job. Nothing will load it later: KeepAlive
+    does not apply to a job that was booted out, so the caller has to say so.
     """
     domain = _launchd_gui_domain()
     if domain is None:
@@ -1737,17 +1793,19 @@ def _bootout_and_bootstrap(label: str, unit: Path) -> str:
             "cannot be bootstrapped")
     # Idempotent: booting out something that is not loaded is not interesting.
     _run(["launchctl", "bootout", f"{domain}/{label}"])
-    code, out = _run(["launchctl", "bootstrap", domain, str(unit)])
-    if code != 0:
-        # BOOTOUT IS ASYNCHRONOUS. Bootstrapping into the gap fails with a message that names
-        # the wrong problem ("service already loaded"), and an identical retry a moment later
-        # succeeds. The server's installer learned this the same way.
-        code, out = _run(["launchctl", "bootstrap", domain, str(unit)])
-    return out
+    return _bootstrap_launchd(domain, label, unit, booted_out=True)
 
 
-def _load_launchd(plan: Plan) -> str:
+def _load_launchd(plan: Plan) -> tuple[bool, str]:
     return _bootout_and_bootstrap(plan.label, plan.unit_path)
+
+
+def not_loaded_line(name: str, kind: str, unit: Path | None, why: str) -> str:
+    """A reload that left the unit on disk with no job behind it, and what fixes it."""
+    # launchctl answers over several lines; this is one.
+    said = " ".join(why.split()) or "the supervisor gave no reason"
+    return (f"{name}: installed but NOT loaded, so it will not restart ({kind}, {unit}) — "
+            f"{said}. Run `gbfleet service install --name {name}`")
 
 
 #: What ``launchctl print`` says while KeepAlive is waiting out ThrottleInterval.
@@ -1792,7 +1850,9 @@ class Restarted:
 def restart(name: str = DEFAULT_NAME, *, kind: str = "") -> Restarted:
     """Reload an installed service and return without waiting on a spawn throttle.
 
-    On launchd this is bootout then bootstrap, then one ``launchctl print``. A job
+    On launchd this is bootout, a wait of at most `UNLOAD_WINDOW` for the old job to
+    leave, bootstrap, then one ``launchctl print``. A job launchd does not have at the end
+    is reported as not loaded and is never `accepted` (GRPH-2790). A job
     still in ``spawn scheduled`` is reported with its next start (now plus the
     unit's ``ThrottleInterval``). It does not call ``kickstart -k`` (GRPH-2592).
     """
@@ -1819,11 +1879,19 @@ def restart(name: str = DEFAULT_NAME, *, kind: str = "") -> Restarted:
 
 def _restart_launchd(name: str, path: Path) -> Restarted:
     label = label_for(name)
-    _bootout_and_bootstrap(label, path)
+    loaded, said = _bootout_and_bootstrap(label, path)
+    if not loaded:
+        # No print here: while the old job is still exiting, print describes that one.
+        return _restarted_not_loaded(name, path, said)
     domain = _launchd_gui_domain()
     target = f"{domain}/{label}" if domain else label
     code, printed = _run(["launchctl", "print", target])
     return _restarted_from_launchd_print(name, path, code, printed)
+
+
+def _restarted_not_loaded(name: str, path: Path, why: str) -> Restarted:
+    return Restarted(name=name, kind="launchd", running=False, unit_path=path,
+                     detail=not_loaded_line(name, "launchd", path, why))
 
 
 def _launchctl_value(text: str, key: str) -> str:
@@ -1874,6 +1942,8 @@ def _restarted_from_launchd_print(name: str, path: Path, code: int, printed: str
         return Restarted(name=name, kind="launchd", running=False, scheduled=True,
                          accepted=True, next_start=_next_start_utc(path), unit_path=path,
                          detail=printed)
+    if code != 0 and _launchd_lacks(printed):
+        return _restarted_not_loaded(name, path, printed)
     why = printed or f"launchctl print exited {code}"
     return Restarted(name=name, kind="launchd", running=None, unit_path=path, detail=why)
 
