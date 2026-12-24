@@ -147,7 +147,11 @@ def test_the_report_after_the_step_carries_the_bridge_token(monkeypatch):
     setup_mod.harness_step(LOCAL, which=lambda b: "/bin/claude", installer=_installer([]),
                            healthy=lambda port, token: harness_mod.RUNNING,
                            prober=lambda name: {"state": "available", "detail": ""})
-    monkeypatch.setattr(machine_mod, "_harnesses", lambda: [])
+    # payload forwards probe_offered; the double has to take it or the token is never read.
+    monkeypatch.setattr(machine_mod, "_harnesses", lambda chosen=None, **_kw: [])
+    monkeypatch.setattr(machine_mod, "roster", lambda: {
+        "entries": [], "source": "gban", "version": "0.8.x",
+        "note": "list from gban 0.8.x — install gbfleet for the full list"})
     monkeypatch.setattr(machine_mod, "_gbfleet_version", lambda: "")
 
     assert machine_mod.payload("core", [])["bridge_token"] == harness_mod.stored_token()
@@ -166,7 +170,7 @@ def test_setup_runs_the_step_before_it_reports(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_mod, "harness_step",
                         lambda url, install=True: order.append(("step", url)) or [])
     monkeypatch.setattr(machine_mod, "send",
-                        lambda url, project, lines: order.append(("send", url)) or [])
+                        lambda url, project, lines, **kw: order.append(("send", url)) or [])
 
     assert cli_mod.main(["--server", LOCAL, "--project", "core", "setup"]) == 0
     assert order == [("step", LOCAL), ("send", LOCAL)]

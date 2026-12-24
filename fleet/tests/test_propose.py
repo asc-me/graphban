@@ -29,7 +29,7 @@ class _Gh:
         self.reopen_ok = reopen_ok
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         self.calls.append(argv)
         verb = " ".join(argv[1:3])
         if verb == "pr view":
@@ -47,6 +47,11 @@ class _Gh:
             if not self.create_ok:
                 return subprocess.CompletedProcess(argv, 1, "", "pull request create failed")
             return subprocess.CompletedProcess(argv, 0, f"{self.url}\n", "")
+        # The merged scan is a conditional REST GET. These rows are the `pr list`
+        # answer the scan used to get, gh-shaped, so nothing is filtered out of them.
+        if (argv[0] == "gh" and "api" in argv[1:4] and "pulls" in " ".join(argv)
+                and "-X" not in argv and "POST" not in argv):
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.listed), "")
         raise AssertionError(f"unexpected gh call: {argv}")
 
 
@@ -304,6 +309,9 @@ class _Forge:
                 self.pr["state"] = "MERGED"
                 self.pr["mergeCommit"] = {"oid": MERGE_OID}
             return subprocess.CompletedProcess(argv, 0, "", "")
+        if (argv[0] == "gh" and "api" in argv[1:4] and "pulls" in " ".join(argv)
+                and "-X" not in argv and "POST" not in argv):
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.listed), "")
         raise AssertionError(f"unexpected gh call: {argv}")
 
 
@@ -1503,12 +1511,12 @@ _REAL_RUN = subprocess.run
 class _GhOverGit(_Gh):
     """`_Gh` for `gh`, the real `git` for `git` — the ancestry question is asked of a repo."""
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         if argv[0] == "git":
             return _REAL_RUN(argv, cwd=cwd, capture_output=capture_output, text=text,
-                             timeout=timeout)
+                             timeout=timeout, **kw)
         return super().__call__(argv, cwd=cwd, capture_output=capture_output, text=text,
-                                timeout=timeout)
+                                timeout=timeout, **kw)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1618,14 +1626,14 @@ class _GhCompare(_GhOverGit):
         super().__init__(**kw)
         self.status = status
 
-    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
         if argv[0] == "gh" and argv[1:2] == ["api"] and "/compare/" in argv[2]:
             self.calls.append(argv)
             if self.status is None:
                 return subprocess.CompletedProcess(argv, 1, "", "HTTP 404: Not Found")
             return subprocess.CompletedProcess(argv, 0, f"{self.status}\n", "")
         return super().__call__(argv, cwd=cwd, capture_output=capture_output, text=text,
-                                timeout=timeout)
+                                timeout=timeout, **kw)
 
 
 OLD_HEAD = "8ffdb5f3" + "1" * 32   # #1863's head: on the forge, not in this clone

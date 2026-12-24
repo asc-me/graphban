@@ -48,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1203,6 +1204,8 @@ def handle_completion(body: dict, timeout: float | None = None, run=_exec) -> tu
 
 #: The machine report's probe (GRPH-P106 Detection, `machine._probe_bridge`).
 PROBE_PATH = "/v1/harnesses/{name}/probe"
+#: The web Test button asks the bridge for the same run as `gban harness test` (GRPH-2763).
+TEST_PATH = "/v1/harnesses/{name}/test"
 #: A probe is one tiny answer; it gives up well before the report's own wait on it.
 PROBE_TIMEOUT = 30.0
 PROBE_PROMPT = "Reply with the single word: ok"
@@ -1237,4 +1240,746 @@ def handle_probe(body: dict, timeout: float | None = None, run=_exec) -> tuple[i
 
 
 def chat_routes() -> dict:
-    return {("POST", COMPLETIONS_PATH): handle_completion, ("GET", PROBE_PATH): handle_probe}
+    return {("POST", COMPLETIONS_PATH): handle_completion, ("GET", PROBE_PATH): handle_probe,
+            ("POST", TEST_PATH): handle_harness_test}
+
+
+# --------------------------------------------------------------------------- `gban harness test` (GRPH-2762)
+
+
+#: The bridge already gives up at 30s. A test that runs longer is `error`, never `available`.
+TEST_TIMEOUT = PROBE_TIMEOUT
+#: One short round trip. Not a seated child instruction and not a bench.
+TEST_PROMPT = "Reply with the single word: ok. Do not use tools."
+_TEST_DIR = "harness-tests"
+_NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+class TestCouldNotStart(Exception):
+    """The test never reached the harness: no home, or the spawn was refused."""
+
+
+def no_reply_reason(timeout: float) -> str:
+    """Part 6. The default limit is the bridge's 30s, and the sentence says so."""
+    shown = int(timeout) if float(timeout).is_integer() else timeout
+    return f"no reply in {shown:g} s"
+
+
+def _result(state: str, reply: str, seconds: float, detail: str) -> dict:
+    return {"state": state, "reply": reply, "seconds": round(seconds, 3),
+            "detail": detail[:300]}
+
+
+def _first_line(text: str) -> str:
+    for line in (text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def format_test_result(result: dict) -> str:
+    """The line a person reads: state, the reply's first line, and the time — or the error."""
+    if result.get("state") == "available":
+        return f"available  {result.get('reply') or ''}  {float(result.get('seconds') or 0):.2f}s"
+    return f"{result.get('state') or 'error'}  {result.get('detail') or ''}".rstrip()
+
+
+def _public(stored: dict) -> dict:
+    return _result(str(stored.get("state") or "error"), str(stored.get("reply") or ""),
+                   float(stored.get("seconds") or 0), str(stored.get("detail") or ""))
+
+
+def _safe_name(name: str) -> str | None:
+    text = str(name or "").strip()
+    if not text or len(text) > 64 or any(ch not in _NAME_OK for ch in text):
+        return None
+    return text
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+# A visible lock with no pid file is a holder interrupted mid-rmtree (the pid
+# is already unlinked, the token is not) or a directory the old mkdir-first
+# code left behind. Stealing it in that first moment races the holder still
+# deleting the token. After this many seconds nobody is coming back for it.
+_PIDLESS_GRACE_S = 3.0
+
+
+def _lock_holder_dead(lock: Path) -> bool:
+    """True when nobody is still running this test.
+
+    A missing pid file counts only once the directory is older than
+    `_PIDLESS_GRACE_S`. Before that it is the teardown window. Treating it
+    as dead makes the joiner give up while the steal still refuses, and the
+    test reports that it could not take the lock."""
+    if not lock.exists():
+        return True
+    return _pid_observed_dead(lock, _read_pid_text(lock))
+
+
+def _pid_text_dead(text: str | None) -> bool:
+    """True when `text` names a pid that is not running.
+
+    None is not dead. The text has no age, and a missing read is how a second
+    caller used to steal a live holder whose pid file was not written yet.
+    A pidless lock becomes dead through `_pidless_stale`, which can see the
+    directory's mtime."""
+    if text is None:
+        return False
+    try:
+        pid = int(text.strip() or "0")
+    except ValueError:
+        return True
+    return not _pid_alive(pid)
+
+
+def _pidless_stale(lock: Path) -> bool:
+    """True when `lock` has sat without a pid file longer than the grace."""
+    try:
+        age = time.time() - lock.stat().st_mtime
+    except OSError:
+        return False
+    return age > _PIDLESS_GRACE_S
+
+
+def _pid_observed_dead(lock: Path, text: str | None) -> bool:
+    """The holder named by `text` is gone. A missing pid needs the grace."""
+    if text is None:
+        return _pidless_stale(lock)
+    return _pid_text_dead(text)
+
+
+def _read_pid_text(lock: Path) -> str | None:
+    try:
+        return (lock / "pid").read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _lock_token(lock: Path) -> str | None:
+    try:
+        text = (lock / "token").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    # None, not "": bandit B105 reads `token = ""` as a hardcoded password.
+    return text or None
+
+
+def _result_token(path: Path) -> str | None:
+    text = str(config._read(path).get("token") or "").strip()
+    return text or None
+
+
+def _result_for_token(path: Path, token: str | None) -> dict | None:
+    if not token:
+        return None
+    got = config._read(path)
+    if got.get("token") != token or not got.get("state"):
+        return None
+    return _public(got)
+
+
+def _claim(lock: Path, token: str) -> bool:
+    """Publish `lock` with its pid and token already inside. False if the name is taken.
+
+    Renaming a private directory into place is what makes the lock visible.
+    mkdir of the lock path itself left a window with no pid file, and a
+    concurrent test treated that window as a dead holder."""
+    staging = lock.with_name(f".{lock.name}.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        staging.mkdir()
+        (staging / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        (staging / "token").write_text(token, encoding="utf-8")
+        os.rename(staging, lock)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _restore_lock(grave: Path, lock: Path) -> None:
+    try:
+        os.rename(grave, lock)
+    except OSError:
+        shutil.rmtree(grave, ignore_errors=True)
+
+
+def _take_dead(lock: Path) -> bool:
+    """Remove a dead holder's lock. False if a live holder has the name.
+
+    The directory is renamed aside and deleted only when its pid is still the
+    dead one that was read. A lock a new holder claimed in between is put back.
+    A directory with no pid file is dead only after `_PIDLESS_GRACE_S`: the
+    publish and teardown window stays, and a leftover older than that is taken.
+    """
+    if not lock.exists():
+        return True
+    pid_text = _read_pid_text(lock)
+    if not _pid_observed_dead(lock, pid_text):
+        return False
+    grave = lock.with_name(f".{lock.name}.{os.getpid()}.{uuid.uuid4().hex}.dead")
+    try:
+        os.rename(lock, grave)
+    except OSError:
+        return False
+    grave_pid = _read_pid_text(grave)
+    if grave_pid != pid_text or not _pid_observed_dead(grave, grave_pid):
+        _restore_lock(grave, lock)
+        return False
+    shutil.rmtree(grave, ignore_errors=True)
+    return True
+
+
+def _try_lock(lock: Path, token: str) -> bool:
+    """Take `lock`, or steal it when the holder is gone. False means a live holder."""
+    if _claim(lock, token):
+        return True
+    if not _take_dead(lock):
+        return False
+    return _claim(lock, token)
+
+
+def _join_running(lock: Path, result_path: Path, timeout: float) -> dict | None:
+    """The result of the test that holds `lock`, or None when that holder is gone
+    and wrote nothing — the caller then starts its own. A holder that outlives
+    `timeout` is `no reply`, not a second spawn.
+
+    The token is read into a local as soon as the lock publishes it. The holder
+    writes the result before it removes the lock, so a joiner that has the token
+    still returns that result after the directory is gone. A joiner that never
+    saw the token returns a result only when the file's token changed after it
+    arrived — that is the run it just missed, not the previous one left on disk.
+    """
+    deadline = time.monotonic() + timeout + 1.0
+    token = _lock_token(lock)
+    # None, not "": bandit B105 reads `token = ""` as a hardcoded password.
+    prior = None if token else _result_token(result_path)
+    while time.monotonic() < deadline:
+        if not token:
+            token = _lock_token(lock)
+        done = _result_for_token(result_path, token)
+        if done is not None:
+            return done
+        if not lock.exists() or _lock_holder_dead(lock):
+            if not token:
+                token = _lock_token(lock)
+            done = _result_for_token(result_path, token)
+            if done is not None:
+                return done
+            if not token:
+                appeared = _result_token(result_path)
+                if appeared and appeared != prior:
+                    return _result_for_token(result_path, appeared)
+            return None
+        time.sleep(0.02)
+    done = _result_for_token(result_path, token)
+    if done is not None:
+        return done
+    return _result("error", "", timeout, no_reply_reason(timeout))
+
+
+def _wait_run(adapter, prompt: str, home: Path, timeout: float) -> str:
+    """`adapter.run` or TimeoutExpired when it is still going at `timeout`.
+
+    A fake that never returns, and a real process that ignores its own deadline,
+    both end here. The caller turns that into `no reply`, never `available`."""
+    box: dict = {}
+
+    def target() -> None:
+        try:
+            box["text"] = adapter.run(prompt, home, timeout)
+        except BaseException as exc:  # noqa: BLE001 — handed back to the caller
+            box["exc"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise subprocess.TimeoutExpired(getattr(adapter, "name", "harness"), timeout)
+    if "exc" in box:
+        raise box["exc"]
+    return str(box.get("text") or "")
+
+
+def _run_once(name: str, adapter, timeout: float) -> dict:
+    started = time.monotonic()
+    try:
+        home_cm = tempfile.TemporaryDirectory(prefix="gban-harness-test-")
+    except OSError as exc:
+        return _result("error", "", 0.0, f"test could not start: {exc}")
+    try:
+        with home_cm as home:
+            if adapter is None:
+                adapter = adapter_for_test(name)
+            text = _wait_run(adapter, TEST_PROMPT, Path(home), timeout)
+    except TestCouldNotStart as exc:
+        reason = str(exc).strip() or "spawn refused"
+        if not reason.startswith("test could not start:"):
+            reason = f"test could not start: {reason}"
+        return _result("error", "", time.monotonic() - started, reason)
+    except subprocess.TimeoutExpired:
+        return _result("error", "", time.monotonic() - started, no_reply_reason(timeout))
+    except OSError as exc:
+        return _result("error", "", time.monotonic() - started, f"test could not start: {exc}")
+    except HarnessError as exc:
+        state = "not_signed_in" if exc.kind == NOT_SIGNED_IN else "error"
+        return _result(state, "", time.monotonic() - started, str(exc))
+    elapsed = time.monotonic() - started
+    reply = _first_line(text)
+    if not reply:
+        return _result("error", "", elapsed, f"{name} returned no text answer")
+    return _result("available", reply, elapsed, reply)
+
+
+def run_harness_test(name: str, *, adapter=None, timeout: float | None = None) -> dict:
+    """One short prompt through `name`, in a fresh temporary home.
+
+    A second call for the same name, while the first is still running, prints that
+    run's result instead of starting another. Different names run side by side:
+    each has its own home and its own lock. `adapter` is what a test substitutes.
+    The default is `adapter_for_test` — the fleet adapter, in this home."""
+    timeout = TEST_TIMEOUT if timeout is None else float(timeout)
+    safe = _safe_name(name)
+    if safe is None:
+        return _result("error", "", 0.0, f"test could not start: bad harness name {name!r}")
+    root = config.home() / _TEST_DIR
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _result("error", "", 0.0, f"test could not start: {exc}")
+    lock = root / f"{safe}.lock"
+    result_path = root / f"{safe}.json"
+    for _ in range(2):
+        token = uuid.uuid4().hex
+        if not _try_lock(lock, token):
+            joined = _join_running(lock, result_path, timeout)
+            if joined is not None:
+                return joined
+            continue
+        try:
+            outcome = _run_once(safe, adapter, timeout)
+            try:
+                config._write(result_path, {**outcome, "token": token})
+            except OSError:
+                pass
+            return outcome
+        finally:
+            shutil.rmtree(lock, ignore_errors=True)
+    return _result("error", "", 0.0, "test could not start: could not take the test lock")
+
+
+def _answer_text(stdout: str) -> str:
+    """The reply a one-shot printed: a JSON result's text when that is what came
+    back, otherwise the raw output. Empty stays empty — it is not an answer."""
+    raw = (stdout or "").strip()
+    if not raw:
+        return ""
+    try:
+        got = json.loads(raw)
+    except ValueError:
+        got = None
+    if isinstance(got, dict):
+        for key in ("result", "text", "content", "response"):
+            value = got.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return raw
+
+
+def _discard_seat(path: Path, home: Path) -> None:
+    """Remove the seat file this test wrote. Never a path outside the test home
+    or the temp directory — a vendor config in the operator's home is not ours."""
+    try:
+        resolved = path.resolve()
+        roots = {home.resolve(), Path(tempfile.gettempdir()).resolve()}
+    except OSError:
+        return
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _run_prompt_in_home(adapter: HarnessAdapter, prompt: str, home: Path,
+                        timeout: float) -> str:
+    """The bridge's one-shot, with `home` as its working directory.
+
+    Used only when gbfleet is not installed, so there is no fleet adapter to ask.
+    Grok still gets an empty HOME (it loads the operator's skills from HOME); every
+    other harness keeps the caller's environment, which is where its login lives."""
+    binary = adapter.find()
+    text = adapter.prompt("", prompt)
+    prompt_file = home / ".prompt"
+    prompt_file.write_text(text, encoding="utf-8")
+    env = adapter.env(home) if adapter.isolate_home else None
+    try:
+        # Looked up at call time so a test can replace `_exec`.
+        code, out, err = _exec(adapter.argv(binary, "", prompt_file), adapter.stdin(text),
+                               str(home), timeout, env)
+    except subprocess.TimeoutExpired:
+        raise
+    except OSError as exc:
+        raise TestCouldNotStart(str(exc)) from exc
+    if code != 0:
+        raise adapter.classify(code, out, err)
+    parsed, _usage = adapter.parse(out)
+    return parsed
+
+
+def _load_fleet():
+    """The fleet pieces a child is started with, or ImportError when gbfleet is absent.
+
+    Absent is not "no harnesses": claude and grok still have the bridge one-shot.
+    It is "this machine cannot start a child", which the other names report as such."""
+    from gbfleet.adapters import ADAPTERS, AdapterError  # type: ignore[import-not-found]
+    from gbfleet.seat import Seat  # type: ignore[import-not-found]
+    from gbfleet import seat as seat_mod  # type: ignore[import-not-found]
+    from gbfleet.spawn import inherited_environment  # type: ignore[import-not-found]
+    from gbfleet.worktree import Worktree  # type: ignore[import-not-found]
+    return ADAPTERS, AdapterError, Seat, seat_mod.write, inherited_environment, Worktree
+
+
+class ChildPrompt:
+    """One short prompt the way a fleet child of `name` is started.
+
+    Same adapter: `launch` builds the argv. Same isolated home: a fresh directory
+    is the worktree, and the environment is the one `inherited_environment` would
+    hand that launch — the operator's login stays, the bridge's directory and any
+    running child's worktree are not this cwd."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def run(self, prompt: str, home: Path, timeout: float) -> str:
+        try:
+            adapters, adapter_error, seat_cls, write_seat, environment, worktree_cls = _load_fleet()
+        except ImportError:
+            bridge = HARNESS_ADAPTERS.get(self.name)
+            if bridge is None:
+                raise TestCouldNotStart(
+                    "gbfleet is not installed, so this harness cannot be started "
+                    "the way a child is") from None
+            return _run_prompt_in_home(bridge, prompt, home, timeout)
+        impl = adapters.get(self.name)
+        if impl is None:
+            raise TestCouldNotStart(f"no adapter named {self.name!r}")
+        binary_name = getattr(impl, "binary", "") or self.name
+        binary = shutil.which(binary_name)
+        if not binary:
+            raise TestCouldNotStart(f"{binary_name!r} is not on PATH")
+        prompt_path = home / "prompt.txt"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        seat = seat_cls(code="harness-test", server_url="http://127.0.0.1:9", api_key="harness-test")
+        tree = worktree_cls(path=home, branch="harness-test", repo=home)
+        try:
+            launch = impl.launch(seat, tree, prompt_path, Path(binary))
+        except adapter_error as exc:
+            raise TestCouldNotStart(str(exc)) from exc
+        except OSError as exc:
+            raise TestCouldNotStart(str(exc)) from exc
+        seat_path = Path(getattr(launch, "seat_path", home / "seat"))
+        try:
+            try:
+                write_seat(seat_path, getattr(launch, "config", {}) or {},
+                           getattr(launch, "seat_format", "json"))
+            except OSError as exc:
+                raise TestCouldNotStart(str(exc)) from exc
+            stdin = None
+            stdin_file = getattr(launch, "stdin_file", None)
+            if stdin_file is not None:
+                try:
+                    stdin = Path(stdin_file).read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise TestCouldNotStart(str(exc)) from exc
+            try:
+                env = environment(launch)
+            except OSError as exc:
+                raise TestCouldNotStart(str(exc)) from exc
+            try:
+                code, out, err = _exec(list(launch.argv), stdin, str(home), timeout, env)
+            except subprocess.TimeoutExpired:
+                raise
+            except OSError as exc:
+                raise TestCouldNotStart(str(exc)) from exc
+        finally:
+            _discard_seat(seat_path, home)
+        if code != 0:
+            detail = _first_line(err) or _first_line(out) or f"exited {code}"
+            raise HarnessError(HARNESS_ERROR, f"{self.name} exited {code}: {detail[:300]}")
+        text = _answer_text(out)
+        if not text.strip():
+            raise HarnessError(HARNESS_ERROR, f"{self.name} returned no text answer")
+        return text
+
+
+def adapter_for_test(name: str) -> ChildPrompt:
+    """The adapter `gban harness test` runs. A test replaces this."""
+    return ChildPrompt(name)
+
+
+def handle_harness_test(body: dict) -> tuple[int, dict]:
+    """One `gban harness test` for `body["name"]`, answered as JSON.
+
+    `tested_at` is when this bridge finished it. The box stores that separately from
+    the time the reply arrived, so a result that sat on the machine does not read as
+    if it had just run."""
+    name = str((body or {}).get("name") or "")
+    result = run_harness_test(name)
+    tested_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return 200, {**result, "name": name, "tested_at": tested_at}
+
+
+def uninstalled_install(name: str) -> str | None:
+    """The install command when `name` is on the roster and its binary is not on PATH.
+
+    None when the roster does not name it — that is not "not installed", and the test
+    still runs so the failure says why it could not start — or when the binary is there.
+    An empty install command is still a command to name (`no install command`), because
+    a missing line must not read as a harness that was tested."""
+    from gban import machine
+
+    entry = next((row for row in (machine.roster().get("entries") or [])
+                  if row.get("name") == name), None)
+    if entry is None:
+        return None
+    binary = str(entry.get("binary") or name)
+    if shutil.which(binary):
+        return None
+    return str(entry.get("install") or "").strip() or "no install command"
+
+
+def _print_result(result: dict, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({k: result[k] for k in ("state", "reply", "seconds", "detail")}))
+    else:
+        print(format_test_result(result))
+
+
+def test_command(name: str, *, server: str | None = None, project: str | None = None,
+                 as_json: bool = False) -> int:
+    """Print the test, remember it, and send it. A box that cannot be reached is an
+    UNKNOWN line naming that server; the result stays for the next machine report.
+
+    A harness the roster names that is not on PATH exits non-zero, names the install
+    command, and does not start a test: no home, no lock, no process, no report."""
+    from gban import doctor, machine
+
+    install = uninstalled_install(name)
+    if install is not None:
+        result = _result("error", "", 0.0, f"{name} is not installed — {install}")
+        _print_result(result, as_json=as_json)
+        return 1
+    result = run_harness_test(name)
+    _print_result(result, as_json=as_json)
+    for line in machine.publish_test(name, result, server=server, project=project):
+        print(doctor.render([line]))
+    return 0 if result["state"] == "available" else 1
+
+
+# --------------------------------------------------------------------------- list (GRPH-2764)
+
+
+#: The order a person reads tiers in. A tier the catalog has never named still prints,
+#: after these, so a new word is not dropped.
+_TIER_ORDER = ("cheap", "frontier", "s")
+
+
+def _forget_probe_cache() -> None:
+    """Drop the display cache so the next detect asks the bridge again.
+
+    A missing file is already fresh. A file that cannot be removed stays, and the
+    detect that follows shows that cached state — this does not pretend it was cleared."""
+    from gban import machine
+
+    path = config.home() / machine.PROBE_CACHE_FILE
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _order_harnesses(rows: list[dict]) -> list[dict]:
+    """Installed first, in roster order, then the ones that are not. Not-installed
+    coming last is the reading the command exists to give; roster order within each
+    group is the list's own order, not an alphabetical re-sort."""
+    return [row for row in rows if row.get("installed")] + [
+        row for row in rows if not row.get("installed")]
+
+
+def _tier_cells(body) -> list[dict] | None:
+    """The cells, or None when this body is not a tier map.
+
+    None is not an empty list. The catalog always has cells, so a reply without a
+    `cells` list was not read. An empty list is a map that names no cell."""
+    if not isinstance(body, dict) or not isinstance(body.get("cells"), list):
+        return None
+    return [cell for cell in body["cells"] if isinstance(cell, dict)]
+
+
+def _tiers_served(name: str, cells: list[dict]) -> list[dict]:
+    """The tiers `name` serves, cheap then frontier then s.
+
+    `effective_model` is what the fleet will run. A cell that names no tier is not a
+    service. The first cell for a tier wins: a second one would make the line depend
+    on which copy the reply listed last."""
+    found: dict[str, str] = {}
+    for cell in cells:
+        if cell.get("harness") != name:
+            continue
+        tier = cell.get("tier")
+        if not isinstance(tier, str) or not tier.strip() or tier in found:
+            continue
+        model = cell.get("effective_model")
+        if not isinstance(model, str):
+            raw = cell.get("model")
+            model = raw if isinstance(raw, str) else ""
+        found[tier] = model
+    order = [tier for tier in _TIER_ORDER if tier in found]
+    order += sorted(tier for tier in found if tier not in _TIER_ORDER)
+    return [{"tier": tier, "model": found[tier]} for tier in order]
+
+
+def _format_tiers(name: str, served: list[dict] | None) -> str:
+    """None means the map was not read. An empty list means it was, and this
+    harness serves no tier. Those two readings are not the same line."""
+    if served is None:
+        return "tier map not read"
+    if not served:
+        return "serves no tier"
+    parts = []
+    for row in served:
+        model = row["model"]
+        parts.append(f"{row['tier']} · {name}:{model}" if model else f"{row['tier']} · {name}")
+    return ", ".join(parts)
+
+
+def _format_harness_line(row: dict, tier_text: str) -> str:
+    """One harness: name, version or "not installed", state with the time of its
+    last test, the tier it serves, and — only when it is not installed — the
+    install command."""
+    name = str(row.get("name") or "")
+    if row.get("installed"):
+        version = str(row.get("version") or "").strip() or "version not reported"
+        head = f"{name}  {version}"
+    else:
+        head = f"{name}  not installed"
+    state = str(row.get("state") or "not_tested")
+    tested = row.get("tested_at")
+    if isinstance(tested, str) and tested.strip():
+        state_text = f"{state}  tested {tested.strip()}"
+    else:
+        state_text = state
+    line = f"{head}  {state_text}  {tier_text}"
+    if not row.get("installed"):
+        install = str(row.get("install") or "").strip() or "no install command"
+        line = f"{line}  {install}"
+    return line
+
+
+def _read_tier_map(url: str, project: str) -> tuple[list[dict] | None, str]:
+    """`(cells, reason)`. `cells` is None when the map was not read, and `reason`
+    says why. An empty list was read and names nothing."""
+    from gban import machine
+    from gban.client import NoSession, Refused, Unreachable
+
+    if not url:
+        return None, "no server configured"
+    if not project:
+        return None, "no project configured"
+    try:
+        client = machine.authenticated(url, act="harness list")
+        body = client.call(
+            "GET", "/api/fleet/tier-map?project_id=" + urllib.parse.quote(project, safe=""))
+    except NoSession as exc:
+        return None, str(exc)
+    except Refused as exc:
+        return None, str(exc.detail or exc)
+    except Unreachable as exc:
+        return None, str(exc)
+    except Exception as exc:  # noqa: BLE001 — the list still prints; the map is unread
+        return None, f"{type(exc).__name__}: {exc}"
+    cells = _tier_cells(body)
+    if cells is None:
+        return None, "the server's reply was not a tier map"
+    return cells, ""
+
+
+def list_command(*, server: str | None = None, project: str | None = None,
+                 rescan: bool = False, as_json: bool = False) -> int:
+    """Print one line per roster harness on this machine.
+
+    Installed harnesses come first. Each line names the version or "not installed",
+    the state and the time of the last test, and the tier this harness serves on the
+    current project. A tier map that was not read is that fact, not "serves no tier".
+    Not-installed lines end with the install command.
+
+    `--rescan` drops the probe cache, detects again, and sends a harness report.
+    The report is `harness_only`: this command did not run the doctor, and posting
+    `lines=[]` without that flag would store `unknown` and hide FAIL lines."""
+    from gban import doctor, machine
+
+    if rescan:
+        _forget_probe_cache()
+    chosen = machine.roster()
+    rows = _order_harnesses(machine._harnesses(chosen))
+    url = config.resolve(server, config.URL_ENV, "url")
+    project_id = config.resolve(project, config.PROJECT_ENV, "project") or ""
+    report_notes: list[dict] = []
+    if rescan:
+        if not url:
+            report_notes = [machine._unreported("(no server configured)", "no server configured")]
+        else:
+            report_notes = machine.send(
+                url, project_id, [], probe_offered=True, harness_only=True)
+    cells, why = _read_tier_map(url, project_id)
+    rendered: list[str] = []
+    public: list[dict] = []
+    for row in rows:
+        # None travels into the line. An empty list would say this harness serves
+        # nothing, which is the reassuring reading of a map nobody read.
+        served = None if cells is None else _tiers_served(str(row.get("name") or ""), cells)
+        tier_text = _format_tiers(str(row.get("name") or ""), served)
+        rendered.append(_format_harness_line(row, tier_text))
+        public.append({
+            "name": row.get("name") or "",
+            "installed": bool(row.get("installed")),
+            "version": row.get("version") or "",
+            "state": row.get("state") or "",
+            "tested_at": row.get("tested_at") or "",
+            "install": row.get("install") or "",
+            "tiers": served,
+        })
+    notes: list[dict] = []
+    if cells is None:
+        where = url or "(no server configured)"
+        notes.append(doctor._line(
+            "ledger", doctor.UNKNOWN, "tier map",
+            f"could not read the tier map from {where}: {why}"))
+    notes.extend(report_notes)
+    payload = {
+        "harnesses": public,
+        "roster": {"source": chosen["source"], "version": chosen["version"],
+                   "note": chosen["note"]},
+        "tier_map": {"read": cells is not None, "reason": why},
+        "report": [{"status": note["status"], "name": note["name"],
+                    "detail": note.get("detail", "")} for note in notes],
+    }
+    if as_json:
+        print(json.dumps(payload, indent=1, sort_keys=True))
+    else:
+        human = [chosen["note"], *rendered]
+        if notes:
+            human.append(doctor.render(notes))
+        print("\n".join(human))
+    return 0

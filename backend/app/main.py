@@ -98,6 +98,18 @@ async def lifespan(app: FastAPI):
             finally:
                 db.close()
 
+        # SQLite create_all never runs 0301's stamp; start the unowned window here so a
+        # key minted before owners still authenticates on the day this ships (GRPH-2722).
+        db = SessionLocal()
+        try:
+            from app.security.apikey import stamp_unowned_idle_windows
+
+            stamp_unowned_idle_windows(db)
+        except Exception:  # noqa: BLE001
+            logger.warning("unowned idle window stamp failed", exc_info=True)
+        finally:
+            db.close()
+
     # The installed rule pack (GRPH-1329): every worker re-verifies and registers it, since
     # the library is per-process. Never fatal: a pack that no longer verifies is refused with
     # its reason (shown in the Library group) and the server serves without it.
@@ -382,6 +394,17 @@ def _question_sweep_pass() -> None:
     db = SessionLocal()
     try:
         waits_svc.sweep_questions(db)
+    finally:
+        db.close()
+    # GRPH-P137: idle keys ride the same leader-only timer, in their own session — revoke
+    # what lapsed and tell a person- or org-key's owner 7 days ahead. A failure is logged.
+    from app.security import apikey as apikey_sec
+
+    db = SessionLocal()
+    try:
+        apikey_sec.sweep_idle(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("idle key sweep failed", exc_info=True)
     finally:
         db.close()
     # GRPH-P104 S5: the PRD-link stale alert rides the same leader-only timer, in its own

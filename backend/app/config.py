@@ -36,6 +36,18 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 30
     refresh_token_days: int = 14
+    # How long a session-owned agent key may go unused before it is revoked (GRPH-P137
+    # "Idle expiry and renewal"). 12 or 24 hours and nothing else; `gban` and `gbfleet`
+    # renew an idled-out key from the machine's session. Person- and org-owned keys are
+    # not on this window: theirs is 30 days (`security/apikey.OWNER_IDLE_DAYS`).
+    agent_key_idle_hours: int = 24
+
+    @field_validator("agent_key_idle_hours")
+    @classmethod
+    def _agent_key_idle_hours(cls, v: int) -> int:
+        if v not in (12, 24):
+            raise ValueError("AGENT_KEY_IDLE_HOURS accepts 12 or 24")
+        return v
 
     # How long after a PR is linked an item must wait before it can be completed
     # (GRPH-567, PRD-26 §PR cooldown). Long enough that CI has had time to run, so an
@@ -191,10 +203,11 @@ class Settings(BaseSettings):
     # Stripe live on the control plane, not on this product (GBC-35).
     hosted_mode: bool = False
 
-    # GRPH-2400 (P122 "Spend"): this deployment's ceiling on what any one drain spends, in
-    # tokens over a rolling 24 hours (the unit of `gbfleet --cap` and the entitlement
-    # `token_budget`). Unset is "the deployment states none", never zero: the org's, the
-    # drain's and the scope's limits still apply, and the lowest of them binds.
+    # GRPH-2400 (P122 "Spend"): this deployment's ceiling, in tokens over a rolling 24 hours
+    # (the unit of `gbfleet --cap` and the entitlement `token_budget`). It binds every drain
+    # and every standing watcher (GRPH-2746): an org on a hosted deployment sees it as its
+    # ceiling, and the lowest stated limit wins. Unset is "the deployment states none",
+    # never zero — with no limit stated at any level a drain or a watcher has no ceiling.
     fleet_spend_cap: int | None = None
 
     # Operator console (AL-94). Comma-separated emails that may use /api/admin/* on

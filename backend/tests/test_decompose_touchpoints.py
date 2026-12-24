@@ -233,8 +233,13 @@ def test_no_dependency_comes_from_a_create_beside_an_existing_package(client, au
 
     # No section waits on another through a create nobody proposed: before GRPH-2247,
     # "Partial baselines" and "Quick sample" each depended on "Drain" for `bench.py`.
-    assert {p["section"]: p["depends_on"] for p in proposals} == {
-        "Drain: one task per idle tick": [], "Partial baselines": [], "Quick sample": []}
+    # A shared-file edge (GRPH-2751) is a different reason: those sections edit the
+    # same bench module, so the later one may wait on the earlier.
+    for p in proposals:
+        for dep in p["depends_on"]:
+            assert "shares files with" in (dep.get("why") or ""), (p["section"], dep)
+            assert "bench.py" not in (dep.get("matched") or "")
+            assert "create" not in (dep.get("why") or "").lower()
     assert dry["unowned_creates"] == []
 
 
@@ -903,3 +908,352 @@ def test_grph_p2_body_proposes_a_web_touchpoint_for_every_section(
     diagram = by["Diagram blocks"]
     assert _MD in diagram["touchpoints"], diagram["touchpoint_evidence"]
     _assert_not_a_read_path(diagram)
+
+
+# ── GRPH-2712: a library, a request the box resolves, and a sibling test are
+# touchpoints; a caller list that omits a placed file adds to it, on every piece.
+
+
+_MANIFESTS = [
+    {"path": "web/package.json", "kind": "config", "name": "package.json",
+     "summary": "The web package manifest."},
+    {"path": "web/pnpm-lock.yaml", "kind": "config", "name": "pnpm-lock.yaml",
+     "summary": "The web lockfile."},
+]
+_MD_TEST = {
+    "path": "web/src/lib/markdown.test.tsx", "kind": "file", "name": "markdown tests",
+    "summary": "Tests the shared markdown renderer.",
+}
+_CLIENTS = [
+    {"path": "web/src/lib/api.ts", "kind": "file", "name": "api",
+     "summary": "The web client calls the box through this module."},
+    {"path": "web/src/lib/queries.ts", "kind": "file", "name": "queries",
+     "summary": "The web client's query hooks."},
+]
+
+
+def _decompose_body(client, auth, monkeypatch, body, title, extra_nodes=None):
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": title, "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph() + list(extra_nodes or []))
+    return client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+
+
+def test_a_web_section_that_adds_a_library_gets_the_manifest_and_lockfile(
+        client, auth, monkeypatch):
+    """Add the mermaid library: the web manifest and lockfile are touchpoints.
+
+    Sabotage: skip the `_NEW_LIBRARY` branch in `_augment_touchpoints`. The
+    section still places markdown.tsx and this test goes red.
+    """
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws a mermaid fence. Add the mermaid "
+        "library so the fence renders as a diagram.\n\n"
+        "## Acceptance\n- a mermaid fence renders\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "Library", _MANIFESTS)
+    diagram = _by_section(dry)["Diagram blocks"]
+    assert "web/package.json" in diagram["touchpoints"], diagram["touchpoint_evidence"]
+    assert "web/pnpm-lock.yaml" in diagram["touchpoints"], diagram["touchpoint_evidence"]
+    assert _MD in diagram["touchpoints"]
+
+
+def test_citations_get_a_router_and_the_web_client(client, auth, monkeypatch):
+    """GRPH-P2 Citations: one batched request is a router, and api.ts beside the web file.
+
+    Sabotage: skip the `_BOX_REQUEST` branch. The section keeps markdown.tsx and
+    this test goes red.
+    """
+    citations = next(text for title, text in prd_svc.section_bodies(_P2_BODY).items()
+                     if title == "Citations")
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        f"## Citations\n\n{citations}\n\n"
+        "## Acceptance\n"
+        "- all of a document's citations resolve in one request\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "Citations", _CLIENTS)
+    proposal = _by_section(dry)["Citations"]
+    routers = [t for t in proposal["touchpoints"] if t.startswith("backend/app/routers")]
+    assert routers, proposal["touchpoint_evidence"]
+    assert "web/src/lib/api.ts" in proposal["touchpoints"], proposal["touchpoints"]
+    assert "web/src/lib/queries.ts" in proposal["touchpoints"], proposal["touchpoints"]
+
+
+def test_a_placed_source_file_keeps_its_sibling_test(client, auth, monkeypatch):
+    """The graph describes markdown.test.tsx beside markdown.tsx, so the test is a touchpoint.
+
+    Sabotage: skip the sibling loop in `_augment_touchpoints`. The source file
+    stays and this test goes red.
+    """
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws both kinds.\n\n"
+        "## Acceptance\n- a diagram renders\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "Sibling", [_MD_TEST])
+    diagram = _by_section(dry)["Diagram blocks"]
+    assert _MD in diagram["touchpoints"]
+    assert "web/src/lib/markdown.test.tsx" in diagram["touchpoints"], diagram["touchpoint_evidence"]
+
+
+def test_an_extra_path_is_added_on_the_parent_and_every_piece(client, auth, monkeypatch):
+    """One extra path for a split section adds to the placed file, on every piece.
+
+    Sabotage: revert the override to replace (`tps = given`, `add_mode` false).
+    The parent loses markdown.tsx and this test goes red.
+    """
+    from app.db import SessionLocal
+
+    extra = "web/src/vendor/mermaid.ts"
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws a mermaid fence.\n\n"
+        "The shared Markdown component draws a sketch fence too.\n\n"
+        "## Acceptance\n"
+        "### Diagram blocks\n"
+        "- a mermaid fence renders\n"
+        "- a sketch fence renders\n"
+        "- a bad fence shows its source\n"
+    )
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "Extra", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p2_graph())
+    db = SessionLocal()
+    try:
+        dry = prd_svc.decompose(
+            db, prd_svc.get_prd(db, prd["id"]),
+            touchpoints={"Diagram blocks": [extra]})
+    finally:
+        db.close()
+    proposal = _by_section(dry)["Diagram blocks"]
+    assert proposal["sub_items"], proposal.get("split_refused")
+    assert _MD in proposal["touchpoints"], proposal["touchpoint_evidence"]
+    assert extra in proposal["touchpoints"], proposal["touchpoints"]
+    for sub in proposal["sub_items"]:
+        assert _MD in sub["touchpoints"], (sub["heading"], sub["touchpoints"])
+        assert extra in sub["touchpoints"], (sub["heading"], sub["touchpoints"])
+
+
+def test_manifest_and_sibling_test_come_from_code_nodes_when_the_disk_is_empty(
+        client, auth, monkeypatch, tmp_path):
+    """A deployed image has no checkout. `_REPO_ROOT` points at an empty directory.
+
+    The manifest, `markdown.test.tsx` and `backend/tests/test_widgets*.py` are
+    described nodes, and those are the touchpoints. `test_other.py` is a node
+    that is not a sibling. A disk read (`_on_disk`) is a failure: the box this
+    bug was found on has no `web/` and no `backend/tests`.
+
+    Sabotage: pass `[]` as the nodes of `_augment_touchpoints` from
+    `propose_touchpoints`. The described files disappear and this test goes red.
+    """
+    monkeypatch.setattr(prd_svc, "_REPO_ROOT", tmp_path, raising=False)
+
+    def _refuse_disk(rel: str) -> bool:
+        raise AssertionError(f"placement read the disk for {rel}")
+
+    monkeypatch.setattr(prd_svc, "_on_disk", _refuse_disk, raising=False)
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        "## Diagram blocks\n\n"
+        "The shared Markdown component draws a mermaid fence. Add the mermaid "
+        "library so the fence renders. Widgets are saved by "
+        "`backend/app/services/widgets.py`.\n\n"
+        "## Acceptance\n- a mermaid fence renders\n"
+    )
+    extra = [
+        *_MANIFESTS,
+        _MD_TEST,
+        {"path": "backend/app/services/widgets.py", "kind": "file", "name": "widgets",
+         "summary": "Saves a diagram widget."},
+        {"path": "backend/tests/test_widgets_draw.py", "kind": "file",
+         "name": "test_widgets_draw", "summary": "Tests the widget service."},
+        {"path": "backend/tests/test_other.py", "kind": "file", "name": "test_other",
+         "summary": "An unrelated test."},
+    ]
+    dry = _decompose_body(client, auth, monkeypatch, body, "No checkout", extra)
+    diagram = _by_section(dry)["Diagram blocks"]
+    touch = diagram["touchpoints"]
+    assert "web/package.json" in touch, diagram["touchpoint_evidence"]
+    assert "web/pnpm-lock.yaml" in touch, diagram["touchpoint_evidence"]
+    assert "web/src/lib/markdown.test.tsx" in touch, diagram["touchpoint_evidence"]
+    assert "backend/tests/test_widgets_draw.py" in touch, diagram["touchpoint_evidence"]
+    assert "backend/tests/test_other.py" not in touch, touch
+    assert _MD in touch
+
+
+def test_a_request_does_not_invent_client_files_the_graph_lacks(
+        client, auth, monkeypatch, tmp_path):
+    """The router is the directory the graph has. api.ts is not invented.
+
+    `_REPO_ROOT` is empty, so the server's own `web/src/lib/api.ts` cannot be
+    the reason the path appears. The graph describes `get_prd` under
+    `backend/app/routers` and no client module.
+    """
+    monkeypatch.setattr(prd_svc, "_REPO_ROOT", tmp_path, raising=False)
+    citations = next(text for title, text in prd_svc.section_bodies(_P2_BODY).items()
+                     if title == "Citations")
+    body = (
+        "# Diagrams\n\n"
+        "## Problem\n\n"
+        "The shared renderer (`web/src/lib/markdown.tsx`) draws headings.\n\n"
+        f"## Citations\n\n{citations}\n\n"
+        "## Acceptance\n"
+        "- all of a document's citations resolve in one request\n"
+    )
+    dry = _decompose_body(client, auth, monkeypatch, body, "No client")
+    proposal = _by_section(dry)["Citations"]
+    routers = [t for t in proposal["touchpoints"] if t.startswith("backend/app/routers")]
+    assert routers, proposal["touchpoint_evidence"]
+    assert "web/src/lib/api.ts" not in proposal["touchpoints"], proposal["touchpoints"]
+    assert "web/src/lib/queries.ts" not in proposal["touchpoints"], proposal["touchpoints"]
+
+
+# ── GRPH-2751: a read symbol places the behavior, and shared files across sections order ──
+
+_SPEND = "fleet/src/gbfleet/spend.py"
+_CONFIG = "backend/app/config.py"
+_ENTITLEMENTS = "backend/app/services/entitlements.py"
+_WORK = "backend/app/work.py"
+_OTHER = "backend/app/other.py"
+
+
+def _p139_limits_graph():
+    """Backend definitions of the limits P139 names, plus the fleet spend check."""
+    return [
+        {"path": _CONFIG, "kind": "file", "name": "config.py",
+         "summary": "deployment settings including fleet_spend_cap"},
+        {"path": f"{_CONFIG}::fleet_spend_cap", "kind": "symbol", "name": "fleet_spend_cap",
+         "summary": "the deployment spend cap"},
+        {"path": _ENTITLEMENTS, "kind": "file", "name": "entitlements.py",
+         "summary": "org entitlements and org_spend_limit"},
+        {"path": f"{_ENTITLEMENTS}::org_spend_limit", "kind": "symbol",
+         "name": "org_spend_limit", "summary": "the org spend limit drains read"},
+        {"path": "backend/tests/test_entitlements.py", "kind": "file",
+         "name": "test_entitlements.py", "summary": "entitlements tests"},
+        {"path": _SPEND, "kind": "file", "name": "spend.py",
+         "summary": ("What a wave spent, and the budget that ends it. The watcher's "
+                     "strict hold names every unreported attempt in the window.")},
+        {"path": "fleet/src/gbfleet/cli.py", "kind": "file", "name": "cli.py",
+         "summary": "the gbfleet command line"},
+    ]
+
+
+def test_a_fleet_section_that_reads_a_backend_config_field_gets_the_behavior_file(
+        client, auth, monkeypatch):
+    """P139 "Limits a watcher reads" names `fleet_spend_cap` and `org_spend_limit`.
+
+    Those are values the watcher compares against. The work is the spend check
+    in `fleet/src/gbfleet/spend.py`. Sabotage: skip `_place_behavior_of_reads`
+    in `propose_touchpoints`.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Watcher spend\n\n"
+        "## Limits a watcher reads\n\n"
+        "Each cycle, the watcher reads the org limit for its project from the "
+        "server, the same value drains read through `org_spend_limit`. It applies "
+        "the lower of that and its own `--cap`, if given. If neither is stated, "
+        "it starts work with no spend check. Spend in the window is still read "
+        "from the attempt records, so status can report what was spent.\n\n"
+        "The deployment's `fleet_spend_cap` binds both drains and watchers.\n\n"
+        "## Acceptance\n- a watcher with no cap starts past any spend total\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Watcher limits", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p139_limits_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    limits = _by_section(dry)["Limits a watcher reads"]
+    assert _SPEND in limits["touchpoints"], limits["touchpoint_evidence"]
+    assert any("reads or compares" in (e.get("evidence") or "")
+               for e in limits["touchpoint_evidence"]), limits["touchpoint_evidence"]
+
+
+def test_changing_the_config_field_still_places_its_file(client, auth, monkeypatch):
+    """The control: "Change `fleet_spend_cap`" is work on the definition."""
+    _quiet_search(monkeypatch)
+    body = (
+        "# Cap\n\n"
+        "## The setting\n\n"
+        "Change `fleet_spend_cap` so a deployment can state a default.\n\n"
+        "## Acceptance\n- the setting is stored\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Change the cap", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], _p139_limits_graph())
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    setting = _by_section(dry)["The setting"]
+    paths = {t.split("::", 1)[0] for t in setting["touchpoints"]}
+    assert _CONFIG in paths, setting["touchpoint_evidence"]
+
+
+def test_sections_that_share_a_file_are_ordered(client, auth, monkeypatch):
+    """Two sections editing one file, neither naming the other, are not parallel.
+
+    Sabotage: drop the `propose_shared_file_links` call from `decompose`.
+    """
+    _quiet_search(monkeypatch)
+    body = (
+        "# Shared file\n\n"
+        "## First change\n\n"
+        f"Edit `{_WORK}` to add the flag.\n\n"
+        "## Second change\n\n"
+        f"Edit `{_WORK}` to surface the flag.\n\n"
+        "## Acceptance\n"
+        "- First change: the flag is added\n"
+        "- Second change: the flag is surfaced\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Shared file", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], [
+        {"path": _WORK, "kind": "file", "name": "work.py", "summary": "the work flag"},
+    ])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = _by_section(dry)
+    assert _WORK in by["First change"]["touchpoints"], by["First change"]
+    assert _WORK in by["Second change"]["touchpoints"], by["Second change"]
+    deps = by["Second change"]["depends_on"]
+    assert any(d["section"] == "First change" for d in deps), deps
+    assert any("shares files with" in (d.get("why") or "") for d in deps), deps
+    assert by["First change"]["depends_on"] == []
+
+
+def test_sections_that_share_no_file_stay_unordered(client, auth, monkeypatch):
+    """The control: different files, no heading mention, no shared-file edge."""
+    _quiet_search(monkeypatch)
+    body = (
+        "# Separate files\n\n"
+        "## First change\n\n"
+        f"Edit `{_WORK}` to add the flag.\n\n"
+        "## Second change\n\n"
+        f"Edit `{_OTHER}` to record the result.\n\n"
+        "## Acceptance\n"
+        "- First change: the flag is added\n"
+        "- Second change: the result is recorded\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Separate files", "body": body},
+                      headers=auth).json()
+    _describe_prd(prd["id"], [
+        {"path": _WORK, "kind": "file", "name": "work.py", "summary": "the work flag"},
+        {"path": _OTHER, "kind": "file", "name": "other.py", "summary": "the result"},
+    ])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = _by_section(dry)
+    assert by["Second change"]["depends_on"] == [], by["Second change"]["depends_on"]
+    assert by["First change"]["depends_on"] == []

@@ -142,9 +142,27 @@ export function useInstancePosture(enabled = true) {
   return useQuery({ queryKey: ["setup-instance"], queryFn: () => api.instancePosture(), enabled, retry: false });
 }
 
-/** Settings → Machines and the dashboard Setup status card (GRPH-1442). */
+/** Settings → Machines and the dashboard Setup status card (GRPH-1442).
+
+ *  The machines page has no live push (GRPH-2763). Regaining focus refetches, and the
+ *  app-wide 15s stale window would swallow a result that arrived while the tab was away. */
 export function useMachines() {
-  return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
+  return useQuery({
+    queryKey: ["machines"],
+    queryFn: () => api.machines(),
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
+}
+
+/** The project page's connected repositories (GRPH-2692). Keyed under `machines` so a machine
+ *  removal refreshes it too. */
+export function useConnectedRepos(projectId: string) {
+  return useQuery({
+    queryKey: ["machines", "repos", projectId],
+    queryFn: () => api.connectedRepos(projectId),
+    enabled: !!projectId,
+  });
 }
 
 /** The local harnesses this server may offer — AI settings and the new-project wizard's Model
@@ -171,6 +189,34 @@ export function useRemoveMachine() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["machines"] });
       qc.invalidateQueries({ queryKey: ["setup"] });
+    },
+  });
+}
+
+/** Settings → Machines: the caller's sign-ins (GRPH-P137 Sessions). User-scoped like
+ *  `machines` — no project id belongs in the key. */
+export function useSessions() {
+  return useQuery({ queryKey: ["sessions"], queryFn: () => api.sessions() });
+}
+
+/** Sign out one session row. Invalidates the list so the row reads revoked at once. */
+export function useRevokeSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.revokeSession(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sessions"] });
+    },
+  });
+}
+
+/** One web Test (GRPH-2763). The list refetches when it returns, focus or not. */
+export function useTestMachineHarness() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: string; name: string }) => api.testMachineHarness(v.id, v.name),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["machines"] });
     },
   });
 }
@@ -1619,6 +1665,23 @@ export function useAcceptLicense() {
 
 export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
+}
+
+/** Every diagram citation in one document, one request (GRPH-2705).
+ *
+ *  `retry` is off: a failed check is "could not check", and a retry that later
+ *  succeeded would show resolved for a request that had already failed. No refetch
+ *  on focus either — the document's tokens are the key, so a new body is a new request.
+ */
+export function useDiagramCitations(projectId: string, tokens: readonly string[]) {
+  return useQuery({
+    queryKey: ["diagram-citations", projectId, tokens],
+    queryFn: () => api.resolveDiagramCitations(projectId, [...tokens]),
+    enabled: projectId !== "" && tokens.length > 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: Infinity,
+  });
 }
 
 /** The caller's seats, including `access` (`write` | `read` | `none`). */

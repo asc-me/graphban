@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -6,10 +7,32 @@ from app.db import get_db
 from app.errors import Refused
 from app.mcp_server import manifest_tool_count
 from app.models import ApiKey, Prd, Project, User
-from app.schemas import ApiKeyCreate, ApiKeyCreated, ApiKeyOut, ApiKeyRotate
+from app.schemas import (
+    ApiKeyAdoptConfirmOut,
+    ApiKeyAdoptFailedIn,
+    ApiKeyAdoptIn,
+    ApiKeyAdoptOut,
+    ApiKeyCreate,
+    ApiKeyCreated,
+    ApiKeyOut,
+    ApiKeyRotate,
+)
 from app.security import authz
-from app.security.apikey import generate_api_key
-from app.security.deps import get_current_user
+from app.security.apikey import (
+    SESSION_ORIGINS,
+    SETUP_ORIGINS,
+    AdoptionRefused,
+    RenewRefused,
+    adopt_key,
+    generate_api_key,
+    is_unowned,
+    live_setup_key,
+    mark_revoked,
+    renew_idle_key,
+    report_adoption_failure,
+    revoke_lapsed_keys,
+)
+from app.security.deps import get_agent_key, get_current_user
 from app.services import events as events_svc
 from app.services import keys as keys_svc
 
@@ -22,16 +45,80 @@ def _out(row: ApiKey) -> ApiKeyOut:
     existing key the moment it deploys."""
     out = ApiKeyOut.model_validate(row)
     out.tool_count = manifest_tool_count(row)
+    out.unowned = is_unowned(row)
     return out
 
 
 @router.get("", response_model=list[ApiKeyOut])
 def list_keys(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    # GRPH-2722: a key that lapsed for want of use is revoked before it is listed, so a
+    # key nothing calls any more does not keep reading as live under "No owner".
+    revoke_lapsed_keys(db, user.id)
     return [_out(row) for row in db.scalars(select(ApiKey).where(ApiKey.user_id == user.id))]
 
 
+@router.post("/adopt", response_model=ApiKeyAdoptOut)
+def adopt(body: ApiKeyAdoptIn, request: Request, db: Session = Depends(get_db),
+          user: User = Depends(get_current_user)):
+    """Swap a key minted before owners for one owned by the caller's session (GRPH-2722).
+
+    gban and gbfleet call this with the key from the machine's key file. The old key stays
+    live: the successor's first successful call revokes it (`/adopt/confirm` is that call).
+    `owned` means the key already has an owner and nothing was minted."""
+    try:
+        out = adopt_key(db, user_id=user.id, session_id=getattr(request.state, "session_id", None),
+                        raw=body.key)
+    except AdoptionRefused as exc:
+        raise HTTPException(exc.status, exc.reason)
+    if out["state"] == "minted":
+        events_svc.record_user(db, user, action="adopt_api_key", target_type="api_key",
+                               target_id=out["adopts_key_id"], project_id=None,
+                               meta={"successor_id": out["id"]})
+    return out
+
+
+@router.post("/adopt/failed", response_model=ApiKeyOut)
+def adopt_failed(body: ApiKeyAdoptFailedIn, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    """Record why an adoption failed on the OLD key, so the keys page marks it 'adoption
+    failing' with the last error. No retry follows: the next run tries again."""
+    try:
+        row = report_adoption_failure(db, user_id=user.id, raw=body.key, error=body.error)
+    except AdoptionRefused as exc:
+        raise HTTPException(exc.status, exc.reason)
+    return _out(row)
+
+
+@router.post("/adopt/confirm", response_model=ApiKeyAdoptConfirmOut)
+def adopt_confirm(key: ApiKey = Depends(get_agent_key)):
+    """Called WITH the successor key: its first successful call, which is what revokes the
+    key it adopts (`verify_api_key` did that before this body ran). gban writes the new
+    key into the key file only after this answers."""
+    return {"id": key.id, "adopted": key.adopts_key_id}
+
+
+def _assign_owner(body: ApiKeyCreate, db: Session, user: User, request: Request,
+                  project_id: str | None) -> tuple[str, str, str | None]:
+    """`(owner_kind, owner_id, session_id)` for a key minted on this request."""
+    sid = getattr(request.state, "session_id", None)
+    if body.origin in SESSION_ORIGINS:
+        if not sid:
+            raise HTTPException(422, "a session-owned key needs a signed-in session")
+        return "session", sid, sid
+    if body.owner == "org":
+        if not project_id:
+            raise HTTPException(422, "an org-owned key must target one project")
+        project = db.get(Project, project_id)
+        if project is None or not project.org_id:
+            raise HTTPException(422, "an org-owned key needs a project that belongs to an org")
+        authz.require_org_admin(db, user.id, project.org_id)
+        return "org", project.org_id, None
+    return "person", user.id, None
+
+
 @router.post("", response_model=ApiKeyCreated, status_code=201)
-def create_key(body: ApiKeyCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def create_key(body: ApiKeyCreate, request: Request, db: Session = Depends(get_db),
+               user: User = Depends(get_current_user)):
     prd = None
     if body.prd_id is not None:
         # A key limited to one PRD (GRPH-1973): one per drain, so a leaked one cannot claim
@@ -74,11 +161,21 @@ def create_key(body: ApiKeyCreate, db: Session = Depends(get_db), user: User = D
     # A PRD-limited key is a drain's key, so it carries the fleet tools.
     tiers = (list(dict.fromkeys([*body.tool_tiers, "fleet"])) if prd is not None
              else body.tool_tiers)
+    owner_kind, owner_id, session_id = _assign_owner(
+        body, db, user, request, body.project_id)
+    replaced = None
+    if body.origin in SETUP_ORIGINS and session_id:
+        replaced = live_setup_key(db, session_id, body.project_id)
     row, plaintext = generate_api_key(
         db, user.id, body.name, body.scopes, body.project_id, body.expires_in_days,
         tool_tiers=tiers, origin=body.origin, commit=False,
+        owner_kind=owner_kind, owner_id=owner_id, session_id=session_id,
     )
     row.prd_id = prd.id if prd is not None else None
+    if replaced is not None:
+        # A second `gban setup` on this machine replaces the session's live key
+        # rather than leaving two beside each other (GRPH-P137 Key owners §6).
+        mark_revoked(replaced, "adoption", successor_id=row.id)
     db.commit()
     db.refresh(row)
     events_svc.record_user(db, user, action="create_api_key", target_type="api_key",
@@ -87,6 +184,41 @@ def create_key(body: ApiKeyCreate, db: Session = Depends(get_db), user: User = D
                                  "tool_tiers": row.tool_tiers, "prd_id": row.prd_id})
     out = ApiKeyCreated.model_validate({**_out(row).model_dump(), "plaintext": plaintext})
     return out
+
+
+class ApiKeyRenew(BaseModel):
+    """The idled-out key's plaintext. The holder has nothing else: it never knew the id."""
+
+    key: str
+
+
+RENEW_RULE = "keys.renew_only_an_idled_out_key"
+
+
+@router.post("/renew", response_model=ApiKeyCreated, status_code=201)
+def renew_key(body: ApiKeyRenew, request: Request, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Renew an idled-out agent key from this machine's session (GRPH-P137).
+
+    `gban` and `gbfleet` call this when a call is refused with `revoked_act: idle`, write
+    the new key where the old one was, and carry on. The box links the old key to the new
+    (`successor_id`), so the chain is the audit trail. Never rotates a live key.
+    """
+    try:
+        old, row, plaintext = renew_idle_key(
+            db, user, getattr(request.state, "session_id", None), body.key)
+    except RenewRefused as exc:
+        db.rollback()
+        if exc.status == 409:
+            raise Refused(409, exc.message, rule_id=RENEW_RULE) from None
+        raise HTTPException(exc.status, exc.message) from None
+    db.commit()
+    db.refresh(row)
+    events_svc.record_user(db, user, action="renew_api_key", target_type="api_key",
+                           target_id=old.id, project_id=row.project_id,
+                           meta={"name": row.name, "new_id": row.id,
+                                 "session_id": row.session_id})
+    return ApiKeyCreated.model_validate({**_out(row).model_dump(), "plaintext": plaintext})
 
 
 @router.delete("/{key_id}", status_code=204)
@@ -112,10 +244,17 @@ def revoke_key(key_id: str, db: Session = Depends(get_db), user: User = Depends(
     if row is None or row.user_id != user.id:
         raise HTTPException(404, "key not found")
     project_id, name = row.project_id, row.name
-    row.revoked = True
+    mark_revoked(row, "person", user_id=user.id)
     db.commit()
+    # GRPH-2632 (P134 owner decision 7): a revoked drain credential takes its outstanding
+    # GitHub installation tokens with it, so a lost host's token dies at once.
+    from app.services import drains as drains_svc
+
+    tokens = drains_svc.revoke_github_tokens_for_key(db, key_id)
     events_svc.record_user(db, user, action="revoke_api_key", target_type="api_key",
-                           target_id=key_id, project_id=project_id, meta={"name": name})
+                           target_id=key_id, project_id=project_id,
+                           meta={"name": name, "github_tokens_revoked": tokens["revoked"],
+                                 "github_token_revoke_problems": tokens["problems"]})
 
 
 ROTATE_RULE = "keys.rotate_only_where_it_replaces"
@@ -152,13 +291,18 @@ def rotate_key(key_id: str, body: ApiKeyRotate, db: Session = Depends(get_db),
         row, plaintext = generate_api_key(
             db, user.id, old.name, list(old.scopes or []), old.project_id, body.expires_in_days,
             tool_tiers=list(old.tool_tiers) if old.tool_tiers else None, origin=old.origin,
-            roles=list(old.roles or []), posture=old.posture, commit=False)
+            roles=list(old.roles or []), posture=old.posture, commit=False,
+            owner_kind=old.owner_kind, owner_id=old.owner_id, session_id=old.session_id)
         row.prd_id = old.prd_id  # GRPH-1973: a replacement keeps the old key's PRD bound
-        old.revoked = True
+        mark_revoked(old, "person", user_id=user.id, successor_id=row.id)
         db.commit()
     except Exception:
         db.rollback()
         raise
+    # GRPH-2632: the old credential is revoked, so its outstanding GitHub tokens go with it.
+    from app.services import drains as drains_svc
+
+    drains_svc.revoke_github_tokens_for_key(db, old.id)
     db.refresh(row)
     events_svc.record_user(db, user, action="rotate_api_key", target_type="api_key",
                            target_id=old.id, project_id=row.project_id,

@@ -215,6 +215,8 @@ DEPENDENCY = (
     "function — that is a blocker to report, never code to copy in. Do not cherry-pick, merge "
     "or re-type another item's work. Block the item with a one-line reason naming what is "
     "missing, and carry on with the rest.\n"
+    "Merging origin/main into this item's own branch is allowed. That trunk is the base the "
+    "drain cuts from, not another item's work.\n"
 )
 
 #: GRPH-1031. After a bounce the next child used to land on a fresh cut from main, and

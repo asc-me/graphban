@@ -1399,6 +1399,11 @@ def _measured_block(db: Session, project_id: str | None, routing_project) -> dic
     """`measured`, `routing_guidance` and `probe_suggestions` for `fleet_status` (GRPH-2301).
 
     The expensive half of the roster, split out so `view=roster` can skip it whole.
+
+    GRPH-2792: both reads are memoised in this process (`delegation.measured`,
+    `delegation.probe_suggestions`). A repeat call inside the ceiling re-reads the
+    attempt watermark and does not rebuild the matrix. The guidance text is graded
+    from that memo, so it stays with the cells it was graded from.
     """
     from app.services import delegation as delegation_svc
 
@@ -3214,14 +3219,58 @@ class AttestedAnUnknownCommit(Exception):
     """The reviewer attested a commit that is not a known head of the item (GRPH-1282)."""
 
 
+def _carries_pr_url(item: Item, evidence) -> bool:
+    """Whether the item has a pull/merge request URL, on the row or in evidence."""
+    if items_svc.recorded_pr_url(item):
+        return True
+    return any(isinstance(e, dict) and items_svc.is_pr_url(str(e.get("url") or ""))
+               for e in evidence or [])
+
+
+def hand_pushed_heads(item: Item, evidence) -> list[str]:
+    """Commits a hand-opened PR's passing ``suite_green`` covers on this item's branch.
+
+    GRPH-2739. A person, or a user's own agent, merges the trunk into the item's
+    branch and opens the PR. No ``gbfleet: head is`` note names the new head, and
+    the URL receipt carries no commit. CI still greened that head: the run's
+    ``commit`` is often a merge ref, and the branch head the reviewer checked out
+    is a commit in the run's ``range``. ``_suite_green_releases`` already reads
+    both; ``known_heads`` used to read only ``commit``, so sign-off at the branch
+    head was refused.
+
+    The head counts only when all three hold: the item carries a PR URL, the
+    attestation's ``branch`` is the item's branch, and ``suite_green`` passed.
+    A green run on some other branch does not name a head of this one, and a PR
+    with no passing ``suite_green`` does not either. ``known_heads`` already
+    keeps an attestation's own ``commit``; the range is what this function adds.
+    """
+    branch = (getattr(item, "branch", None) or "").strip()
+    if not branch or not _carries_pr_url(item, evidence):
+        return []
+    out: list[str] = []
+    for e in items_svc.attestation_receipts(evidence):
+        if str(e.get("branch") or "").strip() != branch:
+            continue
+        if _suite_green_flag(e) is not True:
+            continue
+        covered = [str(e.get("commit") or "")] + [str(c) for c in (e.get("range") or [])]
+        for sha in covered:
+            c = sha.strip().lower()
+            if items_svc._SHA.fullmatch(c) and c not in out:
+                out.append(c)
+    return out
+
+
 def known_heads(item: Item, extra=None) -> list[str]:
     """Every commit the ledger already knows this item's work by, newest-known first.
 
     The adapter-observed head (`head_commit`), any commit an attestation other than a
     sign-off names (CI, `fleet.worktree`'s is a base and is excluded by `cut_from_commits`
     being checked first), a PR receipt's commit, the builder's `gbfleet: committed`
-    notes, and the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
-    reaped build, GRPH-2429). `extra` is evidence arriving with the call (a CI receipt posted with the
+    notes, the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
+    reaped build, GRPH-2429), and a hand-opened PR's branch head that a passing
+    `suite_green` on this item's branch covers in its commit or range (GRPH-2739).
+    `extra` is evidence arriving with the call (a CI receipt posted with the
     sign-off). Empty means nobody reported one, and the head check cannot run.
     """
     out: list[str] = []
@@ -3248,6 +3297,11 @@ def known_heads(item: Item, extra=None) -> list[str]:
     # `committed` note for that commit; the reap's build outcome and the supervisor's own
     # trunk merge are the records that name it.
     for sha in items_svc.recorded_heads(evidence):
+        add(sha)
+    # GRPH-2739: the branch head a hand-opened PR's green CI covered. Dropping this
+    # call leaves `hand_pushed_heads` correct and unused — sign-off at that head is
+    # refused again, which is the sabotage the test names.
+    for sha in hand_pushed_heads(item, evidence):
         add(sha)
     return out
 
@@ -6757,9 +6811,73 @@ def release_reservations(db: Session, *, item_id: str | None = None,
 FLEET_KEY_DAYS = 1
 
 
+#: What an asking key with no owner is told. Names the way out, which is a session.
+MINT_NO_OWNER = "this credential has no owner; run `gban login` and mint from that session"
+
+_MINT_FROM_SESSION = "run `gban login` and mint from that session, or mint in the Fleet view"
+
+#: The rule a key's fleet mint is refused under (`services/rules.py`).
+FLEET_MINT_RULE = "keys.fleet_mint_within_asking_key"
+
+
+class FleetMintRefused(Exception):
+    """An API key asked the fleet mint for more than the key itself holds."""
+
+    hint = _MINT_FROM_SESSION
+
+
+def _fleet_mint_owner(asking_key) -> tuple[str, str, str | None]:
+    """`(owner_kind, owner_id, session_id)` copied from the key that asked (GRPH-2779).
+
+    A key from before owners has no `owner_kind`. Minting from it would create another
+    ownerless key, which P137 "Key owners" forbids, so it is refused with the way out.
+    """
+    kind, oid = asking_key.owner_kind, asking_key.owner_id
+    if kind == "session":
+        oid = oid or asking_key.session_id
+        if oid:
+            return "session", oid, asking_key.session_id or oid
+    elif kind in ("person", "org") and oid:
+        return kind, oid, None
+    raise ValueError(MINT_NO_OWNER)
+
+
+def _check_fleet_mint_within(asking_key, wanted: Sequence[str], scopes: Sequence[str]) -> None:
+    """Refuse a mint that would give the new key more than the key that asked holds.
+
+    A key never out-ranks its minter (`authz.key_writable_ids`). A session mint is a person
+    spending their own authority. A key mint is a credential spending its own, and the
+    route opened to keys by GRPH-2779 had no such bound: a worker-only wave key asked for
+    `all-in-one` and was handed a planner. Three bounds, each refused rather than narrowed,
+    because a key quietly minted with less than was asked is a credential that fails later
+    for a reason nobody was told.
+    """
+    if asking_key.origin == "fleet" or (asking_key.fleet_wave or "").strip():
+        # A wave key is what a mint hands OUT. One that could mint would renew itself past
+        # its one day and into a wave name End wave does not sweep.
+        raise FleetMintRefused("a fleet wave key cannot mint fleet keys")
+    held = eligible_roles(asking_key)
+    asked = ROLES if ALL_IN_ONE in wanted else tuple(dict.fromkeys(wanted))
+    over = [r for r in asked if r not in held]
+    if over:
+        raise FleetMintRefused(
+            f"the asking key is eligible for {', '.join(held)}; it cannot mint a key "
+            f"permitting {', '.join(over)}")
+    missing = [s for s in scopes if s not in (asking_key.scopes or [])]
+    if missing:
+        raise FleetMintRefused(
+            f"the asking key does not carry the {', '.join(missing)} scope the minted key "
+            f"would; a key never out-ranks the key that minted it")
+
+
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
-                   wave: str, label: str = "", also: Sequence[str] = ()) -> tuple:
+                   wave: str, label: str = "", also: Sequence[str] = (),
+                   session_id: str | None = None, asking_key=None) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
+
+    `session_id` is the signed-in session that asked and becomes the key's owner.
+    `asking_key` is the API key that asked instead (GRPH-2779): the mint copies that key's
+    owner, and stays inside what that key itself holds (`_check_fleet_mint_within`).
 
     `roles` is the ceiling from D2, so an agent on this key cannot register into a role
     outside it however its client is configured. The wave tag is what lets "End wave" revoke
@@ -6830,9 +6948,27 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # which reads as them not existing rather than as a missing grant — the same argument the
     # single-role case makes, applied to the ceiling instead of to the role.
     tiers = ["fleet", "prd"] if any(r in ("planner", ALL_IN_ONE) for r in wanted) else []
+    if asking_key is not None:
+        # Every refusal comes before anything is minted. The owner first: a key from before
+        # owners is told to sign in whatever else it asked for.
+        owner_kind, owner_id, session_id = _fleet_mint_owner(asking_key)
+        _check_fleet_mint_within(asking_key, wanted, scopes)
+    else:
+        owner_kind, owner_id = ("session" if session_id else None), session_id
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
-        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet")
+        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet", commit=False,
+        owner_kind=owner_kind, owner_id=owner_id, session_id=session_id)
+    if asking_key is not None:
+        # The two bounds that are carried rather than refused, because carrying them still
+        # mints a key that does what was asked. A key limited to one PRD mints a key limited
+        # to the same PRD (GRPH-1973), and a key that ends sooner than a day mints one that
+        # ends with it.
+        row.prd_id = asking_key.prd_id
+        ends = asking_key.expires_at
+        if ends is not None:
+            ends = ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)
+            row.expires_at = min(row.expires_at, ends)
     # `all-in-one` mints an UNNARROWED credential — all three roles — which is what makes an
     # agent registering on it unrestricted. It is still wave-tagged, so "End wave" sweeps it
     # like any other: the posture differs, the lifecycle does not.
@@ -7270,9 +7406,17 @@ def revoke_expired_keys(db: Session, *, project_id: str) -> int:
                              ApiKey.expires_at.isnot(None))).all()
         if r.expires_at and (r.expires_at.replace(tzinfo=timezone.utc)
                              if r.expires_at.tzinfo is None else r.expires_at) <= now]
+    from app.security.apikey import mark_revoked
+
     for r in rows:
-        r.revoked = True
+        # A fixed expires_at passing is not idleness: nothing measured use here (GRPH-2780).
+        mark_revoked(r, "expiry")
     db.commit()
+    # GRPH-2632: a dead credential must not leave live GitHub tokens behind (owner decision 7).
+    from app.services import drains as drains_svc
+
+    for r in rows:
+        drains_svc.revoke_github_tokens_for_key(db, r.id)
     return len(rows)
 
 
@@ -7386,14 +7530,24 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
         # role it named is moot now. The session_expired directive needs no seeding here — it
         # is derived from the seat, so revoking the seat below IS the notification.
         a.role_acked_at = a.role_assigned_at
+    from app.security.apikey import mark_revoked
+
     for k in keys:
-        k.revoked = True
+        # The wave ended; no person pressed Revoke on these rows (GRPH-2780).
+        mark_revoked(k, "wave_ending")
     for s in seats:
         s.revoked = True
     db.commit()
+    # GRPH-2632: revoke every GitHub token minted on the wave's credentials, so a lost host's
+    # token dies with the credential rather than living out its hour (owner decision 7).
+    from app.services import drains as drains_svc
+
+    github_tokens_revoked = sum(
+        drains_svc.revoke_github_tokens_for_key(db, k.id)["revoked"] for k in keys)
     _record_claim_release_events(db, cleared, "end_wave")
     return {"keys_revoked": len(keys), "seats_revoked": len(seats), "agents": len(agents),
-            "leases_released": len(released), "reservations_released": reservations}
+            "leases_released": len(released), "reservations_released": reservations,
+            "github_tokens_revoked": github_tokens_revoked}
 
 
 def retire_wave(db: Session, *, minter_id: str, project_id: str | None,

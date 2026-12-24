@@ -2,8 +2,9 @@
 
 A watcher polls. Each cycle it reads the server's current state and decides from that state
 alone, so a network blip or a restart costs one cycle and loses nothing. It has no model in
-its loop: it starts `gbfleet until --prd X` as a child process, the same command a person
-would type, under the watcher's own project credential.
+its loop. `--on prd-approved` keeps one drain record and starts `gbfleet until --drain
+<record>` for every opted-in PRD on it (GRPH-2729), the same command a person would type,
+under the watcher's own project credential.
 
 The one thing kept on the box is a pidfile per started drain. That is not memory of events —
 it answers "is a drain for this PRD running right now", which the server cannot see. Under
@@ -19,9 +20,28 @@ drain killed the moment it was started. So the watcher keeps cycling in-process,
 `--every` seconds, for as long as a drain it started is alive, and exits only once none is —
 then the service's own restart delay is the poll interval, as for any other drain.
 
-**One `until` per clone.** `until` holds a per-repository lock (lock.py), so a second drain in
-the same clone is refused at start. The watcher therefore starts at most one drain, and none
-while any drain — its own or one a person started — is live in this repository.
+**One shared drain per clone (GRPH-2729).** `until` holds a per-repository lock (lock.py), so a
+second drain in the same clone is refused at start. Rather than start one `until --prd` per PRD
+and let the first hold every later one, the watcher puts every approved, opted-in PRD with tasks
+on ONE drain record it owns (`add_to_drain`) and starts a single `until --drain <record>` child
+for them all: one supervisor, one `--max-workers` and one spend cap across the PRDs, colliding
+items waiting on the reservation item by item. Each cycle it adds newly eligible PRDs to the
+record and takes off ones a person turned off or that are no longer approved — the running child
+re-reads the record every cycle, so an added PRD is seated without a restart and a removed one is
+seated no more, its in-flight children left to finish. The child is started with
+`--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle, so a
+PRD that opts in or withdraws while the drain is running is landed or not on the next cycle.
+It starts nothing while another supervisor holds this clone.
+
+**Adopting the records a previous watcher left (GRPH-2753).** Before the shared record, this
+watcher started `until --prd X --wave watch-<event>-X`, which recorded a drain named X. The
+server will not put X on the shared record while that drain still holds it, and the old
+`until` no longer runs, so X stopped being drained. On each cycle the watcher moves every
+opted-in PRD it still finds on one of those records — a drain named X whose only PRD scope
+is X, and a `{X}.pid` file in this watcher's state directory, which is the proof this
+watcher started that command — onto the shared record, and logs the move. A record it did
+not create (another name, another wave, another credential) is left alone. A PRD it still
+cannot add raises a drain notice naming the PRD and the record that holds it.
 """
 from __future__ import annotations
 
@@ -88,9 +108,12 @@ ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {
 ANSWER_SEAT = (" Register with register_agent using the enrolment code in the file {seat_file}: "
                "it is a seat minted for this wait, so read it and never print it.")
 
-#: The reads a watcher makes, and nothing else.
+#: The tools a watcher calls, and nothing else. The prd-approved watcher also writes its one
+#: drain record (GRPH-2729): `add_to_drain` / `remove_from_drain` are planner-gated, so it
+#: registers itself (`register_agent`) to carry the identity those writes need.
 WATCHER_TOOLS: frozenset[str] = frozenset(
-    {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent"})
+    {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent",
+     "add_to_drain", "remove_from_drain"})
 
 _OPEN = ("backlog", "next", "in_progress", "review", "blocked")
 
@@ -649,6 +672,55 @@ def person_act(row: dict) -> str:
     return ""
 
 
+#: A PRD key and the pin that names one state of it, as the backend's `items._LEDGER_PRD` /
+#: `items._LEDGER_PIN` (GRPH-2006). Fleet does not import the backend, so they are repeated.
+_LEDGER_PRD = re.compile(r"\b(?:PRD-\d+|[A-Z][A-Z0-9]*-P\d+)\b")
+_LEDGER_PIN = re.compile(
+    r"\b(?:[0-9a-f]{16}|v\d+(?:\.\d+)*|version\s+\d+(?:\.\d+)*)\b", re.IGNORECASE)
+
+
+def _ledger_only(row: dict) -> bool:
+    """The server's `items.is_ledger_only`: no touchpoints and a receipt naming a PRD version
+    as the artifact (GRPH-2006). Such an item's deliverable is ledger state, not code, so it
+    never gets a PR and `pr_unlinked` does not hold it."""
+    if [t for t in row.get("touchpoints") or [] if str(t).strip()]:
+        return False
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") == "attestation":
+            continue
+        detail = str(e.get("detail") or "")
+        if _LEDGER_PRD.search(detail) and _LEDGER_PIN.search(_LEDGER_PRD.sub(" ", detail)):
+            return True
+    return False
+
+
+def pr_unlinked(row: dict) -> bool:
+    """Whether `claim_review` withholds this review row `pr_unlinked` (GRPH-1730, GRPH-2738).
+
+    The server's `fleet._review_pr_unlinked`, read from the row a review listing carries: a
+    branch (or a head the builder reported) with no PR url anywhere on the row, no owner-close
+    `on_base` receipt, and no `done` refusal but `pr_missing`. `sign_off` would refuse such a
+    row `pr_missing`, so the server withholds it until a PR url is recorded — and a watcher
+    that spawns a reviewer for it spends a seat that can only come back empty.
+
+    The listing renders no `head_commit`, so the reported head is read from the build-outcome
+    note (`review_head`), the same spelling the supervisor stamps. A row with neither a branch
+    nor a reported head is not this hold (the server's `nothing_to_read` is a different rule).
+    """
+    from .supervisor import _owner_closed_on_base
+    from .until_merge import _pr_missing_is_the_only_refusal, _recorded_pr_url
+
+    if _recorded_pr_url(row):
+        return False
+    if _ledger_only(row):
+        return False
+    if not str(row.get("branch") or "").strip() and not review_head(row):
+        return False
+    if _owner_closed_on_base(row):
+        return False
+    return _pr_missing_is_the_only_refusal(row)
+
+
 def ci_in_progress(row: dict) -> bool:
     """CI has started on the row's current head and not yet finished: an attestation at that
     head carries `ci_in_progress` and none carries `suite_green`. Read from the row alone."""
@@ -746,10 +818,24 @@ def until_option(name: str) -> str:
 _UNTIL_OPTIONS: frozenset[str] | None = None
 
 
-def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
-               merge: bool = False) -> list[str]:
-    """The watcher's own `until` argv with `--on` swapped for `--prd PRD`, and `--wave` set to
-    this watcher's tag so the drain's seats are counted against its cap."""
+def drain_record_name(event: str) -> str:
+    """The one drain record this watcher owns (GRPH-2729): its wave tag without the trailing
+    dash. Deterministic per event, so a restarted watcher finds the same record, and two boxes
+    watching the same event on one credential share it (as they share the cap)."""
+    return wave_tag(event).rstrip("-")
+
+
+def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED) -> list[str]:
+    """The watcher's own `until` argv with `--on` swapped for `--drain RECORD`, and `--wave` set
+    under this watcher's tag so the drain's seats are counted against its cap (GRPH-2729).
+
+    The child always gets `--merge --follow-watcher-merge`. It re-reads each PRD scope's
+    `watcher_merge` every cycle, including a PRD that was not on the record at spawn and one
+    whose owner turns the opt-in off later. A frozen `--prd-merge` list would miss both: this
+    child lives as long as the record has work. Merging is the PRD owner's choice, not the
+    watcher installer's, so any `--merge` / `--prd-merge` / `--follow-watcher-merge` on the
+    installer argv is dropped and replaced by those two flags. The live flag does not share a
+    prefix with `--merge`, so `--merg` stays the unambiguous abbreviation of `--merge`."""
     out: list[str] = []
     skip = False
     for arg in argv:
@@ -758,30 +844,120 @@ def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
         if skip:
             skip = False
         elif name == "--include-unopted":
-            # A watcher's choice of which PRDs to take; the drain it starts has one PRD.
+            # A watcher's choice of which PRDs to take; the record it keeps is its own answer.
+            continue
+        elif name == "--strict-spend":
+            # A watcher's spend hold (GRPH-2713); the drain it starts has no watcher gate.
             continue
         elif name in ("--on", "--cap", "--wave"):
             skip = not eq
-        elif name == "--merge":
-            # Merging is the PRD owner's choice, not the watcher installer's: a drain a
-            # watcher starts opens PRs and stops unless the PRD's opt-in says merge.
+        elif name in ("--merge", "--follow-watcher-merge"):
             continue
+        elif name == "--prd-merge":
+            skip = not eq
         else:
             out.append(arg)
-    if merge:
-        out.append("--merge")
-    return [*out, "--prd", prd, "--wave", f"{wave_tag(event)}{prd}"]
+    out += ["--merge", "--follow-watcher-merge"]
+    return [*out, "--drain", record, "--wave", f"{wave_tag(event)}shared"]
 
 
-def spawn_drain(argv: list[str], directory: Path, prd: str,
-                event: str = PRD_APPROVED, merge: bool = False) -> subprocess.Popen:
+def spawn_drain(argv: list[str], directory: Path, record: str,
+                event: str = PRD_APPROVED) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
-           "until", *child_argv(argv, prd, event, merge)]
+           "until", *child_argv(argv, record, event)]
     proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
                  env=child_environment())
-    (directory / f"{prd}.pid").write_text(str(proc.pid))
+    (directory / f"{record}.pid").write_text(str(proc.pid))
     return proc
+
+
+class RecordView(Protocol):
+    """The one drain record a prd-approved watcher owns (GRPH-2729), as `cycle` reads it.
+
+    `prds()` is the record's PRD scope keys now, or None when the record could not be read (an
+    unread record is not an empty one: nothing is taken off it on a guess). `add`/`remove` raise
+    the client's refusal (`ToolFailed`/`ProtocolError`) for the cycle to report."""
+
+    name: str
+
+    def prds(self) -> list[str] | None:
+        ...
+
+    def add(self, prd: str, *, drain: str | None = None) -> None:
+        """Put `prd` on `drain` (this record, when `drain` is omitted)."""
+
+    def remove(self, prd: str, *, drain: str | None = None) -> None:
+        """Take `prd` off `drain` (this record, when `drain` is omitted)."""
+
+
+class ServerRecord:
+    """`RecordView` through the watcher's own credential.
+
+    `add_to_drain`/`remove_from_drain` are planner-gated, and on a credential running a fleet an
+    unidentified caller is refused (GRPH-2473), so the watcher registers itself as a planner —
+    once per process, only when it first writes, since every registration is a new roster row
+    and a service restarts this process every poll interval."""
+
+    def __init__(self, client: Graphban, name: str, *, label: str) -> None:
+        self.client, self.name, self.label = client, name, label
+        self.agent_id = ""
+
+    def _identity(self) -> str:
+        if not self.agent_id:
+            got = self.client.call("register_agent", label=self.label, role_hint="planner")
+            off = set(got.get("tools_off_limits") or [])
+            if "add_to_drain" in off:
+                raise ToolFailed("register_agent", "forbidden",
+                                 "this key cannot add_to_drain: a prd-approved watcher needs a "
+                                 "planner credential to keep its drain record")
+            if not got.get("agent_id"):
+                raise ToolFailed("register_agent", "error", "no agent_id returned")
+            self.agent_id = str(got["agent_id"])
+        return self.agent_id
+
+    def prds(self) -> list[str] | None:
+        try:
+            got = self.client.call("fleet_status")
+        except (ToolFailed, ProtocolError):
+            return None
+        drains = got.get("drains") if isinstance(got, dict) else None
+        if not isinstance(drains, list):
+            return None  # a server that keeps no drain records: not "no scopes"
+        for row in drains:
+            if isinstance(row, dict) and self.name in (row.get("name"), row.get("id")):
+                return [str(s["scope"]) for s in row.get("scopes") or []
+                        if isinstance(s, dict) and s.get("scope") and s.get("kind") != "line"]
+        return []  # the record does not exist yet; the first add creates it
+
+    def rows(self) -> tuple[list[dict], list[dict]] | None:
+        """Every drain record and the roster, or None when `fleet_status` could not be read.
+
+        None is not an empty project: `cycle` takes nothing off a record it could not see.
+        The roster is how a scope's `added_by` is told apart from this credential. Registering
+        first is what puts `agent_id` on this object before that comparison: it stays empty
+        until the first write, and the old record is recognised before any write. A
+        registration the server refuses does not hide the drains."""
+        try:
+            self._identity()
+        except (ToolFailed, ProtocolError):
+            pass
+        try:
+            got = self.client.call("fleet_status")
+        except (ToolFailed, ProtocolError):
+            return None
+        if not isinstance(got, dict) or not isinstance(got.get("drains"), list):
+            return None
+        return ([d for d in got["drains"] if isinstance(d, dict)],
+                [a for a in (got.get("agents") or []) if isinstance(a, dict)])
+
+    def add(self, prd: str, *, drain: str | None = None) -> None:
+        self.client.call("add_to_drain", drain=drain or self.name, scope=prd,
+                         agent_id=self._identity())
+
+    def remove(self, prd: str, *, drain: str | None = None) -> None:
+        self.client.call("remove_from_drain", drain=drain or self.name, scope=prd,
+                         agent_id=self._identity())
 
 
 #: Vendors whose headless one-shot prompt the watcher knows how to start without a template:
@@ -808,7 +984,8 @@ def answer_command(adapter: str, binary: str | None = None,
             "{reason}, {prd} and {seat_file} (stuck) for the rest.")
     found = resolve(vendor, binary=binary, model=model)
     # GRPH-2309: the result record is where the child's tokens are read from at reap. Plain
-    # text carries none, and an attempt with no tokens blocks the watcher's next start.
+    # text carries none: an attempt with no tokens is spend unknown — warned about by default,
+    # or blocking the watcher's next start under --strict-spend (GRPH-2713).
     return [str(found.binary), *found.adapter.model_argv(model), "--output-format", "json"]
 
 
@@ -909,8 +1086,9 @@ def report_attempts(directory: Path, post: Callable[..., object],
 
     `post(**payload)` is `Graphban.post_attempt`, which answers None when the post did not
     land: the record is kept and posted next cycle. Tokens the child's stdout did not report
-    are left out, never sent as zero, so the server keeps them null and the spend cap blocks
-    the next start with a notice naming the attempt (GRPH-P115 D2)."""
+    are left out, never sent as zero, so the server keeps them null: spend unknown, warned
+    about once per attempt and counted as 0 toward the cap, or — under `--strict-spend` —
+    blocking the next start with a notice naming the attempt (GRPH-P115 D2, GRPH-2713)."""
     from .adapters import result_facts
 
     done: list[str] = []
@@ -936,7 +1114,8 @@ def report_attempts(directory: Path, post: Callable[..., object],
             continue
         if facts.get("tokens_in") is None and facts.get("tokens_out") is None:
             log(f"watcher: {subject}'s child reported no tokens; its attempt is recorded "
-                "with none, which blocks new starts until a person clears it")
+                "with none — spend unknown, counted as 0 toward the cap (with --strict-spend "
+                "it blocks new starts until a person clears it)")
         else:
             log(f"watcher: {subject}'s attempt posted "
                 f"({int(facts.get('tokens_in') or 0) + int(facts.get('tokens_out') or 0)} "
@@ -1001,6 +1180,145 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
 ALL_PRDS = "*"
 
 
+def started_per_prd(directory: Path, prd: str) -> bool:
+    """True when this watcher started `until --prd PRD` and the pid file is still here.
+
+    `spawn_drain` used to write `{prd}.pid` for that child (it now writes the shared
+    record's name). Nothing else writes this directory, and the file is not removed when
+    the child exits, so it still marks a record the previous watcher created. A person's
+    `until --prd` does not write it."""
+    try:
+        return (directory / f"{prd}.pid").is_file()
+    except OSError:
+        return False
+
+
+def _other_credential(added_by, agents: list | None, own_agent_id: str) -> bool:
+    """True when `added_by` is an agent on a different credential from `own_agent_id`.
+
+    False when it cannot be told apart: no roster, this process has not registered, or
+    `added_by` is a key name rather than an agent id (what `add_to_drain` stored when the
+    old `until --prd` passed no agent). An unknown creator is not proof of someone else."""
+    if not added_by or not own_agent_id or not agents:
+        return False
+    own_prefix = None
+    other = None
+    for agent in agents:
+        if not isinstance(agent, dict):
+            continue
+        ident = str(agent.get("id") or "")
+        if ident == own_agent_id or str(agent.get("key") or "") == own_agent_id:
+            own_prefix = agent.get("credential") or own_prefix
+        if ident == str(added_by):
+            other = agent
+    if other is None or not own_prefix:
+        return False
+    prefix = other.get("credential")
+    return bool(prefix) and prefix != own_prefix
+
+
+def legacy_drain(drains: list | None, prd: str, *, event: str, directory: Path,
+                 agents: list | None = None, own_agent_id: str = "") -> str | None:
+    """The name of this watcher's own old per-PRD record holding `prd`, or None.
+
+    `until --prd X --wave watch-<event>-X` (no service name) recorded a drain named X
+    whose only PRD scope is X. The pid file in `directory` is the proof this watcher
+    started that command. None means "not that record": a different name, the shared
+    record, a line, more than one PRD, a wave that is not `watch-<event>-X`, or a scope
+    added by another credential. The caller leaves those where they are."""
+    if not drains or not started_per_prd(directory, prd):
+        return None
+    expected = f"{wave_tag(event)}{prd}"
+    shared = drain_record_name(event)
+    for row in drains:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "")
+        if not name or name == shared or name != prd:
+            continue
+        scopes = [s for s in (row.get("scopes") or []) if isinstance(s, dict)]
+        prd_scopes = [s for s in scopes if s.get("scope") and s.get("kind") != "line"]
+        if len(prd_scopes) != 1 or str(prd_scopes[0]["scope"]) != prd:
+            continue
+        wave = row.get("wave")
+        if wave not in (None, "") and str(wave) != expected:
+            continue
+        if _other_credential(prd_scopes[0].get("added_by"), agents, own_agent_id):
+            continue
+        return name
+    return None
+
+
+def holding_drain(drains: list | None, prd: str, *, own: str) -> str | None:
+    """The drain other than `own` that holds `prd`, named so a notice can quote it.
+
+    None when no row holds it or the list could not be read. An id is included when the
+    row has one, because `remove_from_drain` takes either and the two are different strings."""
+    if not drains:
+        return None
+    for row in drains:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "")
+        if not name or name == own:
+            continue
+        for scope in row.get("scopes") or []:
+            if not isinstance(scope, dict) or scope.get("kind") == "line":
+                continue
+            if str(scope.get("scope") or "") != prd:
+                continue
+            did = str(row.get("id") or "")
+            if did and did != name:
+                return f"{name} ({did})"
+            return name
+    return None
+
+
+def _with_holder(why: str, holder: str | None) -> str:
+    """`why`, plus the drain that holds the PRD when `why` does not already name that record.
+
+    The old per-PRD record is named after the PRD, so the PRD id appearing in `why` is not
+    the record being named. The parenthetical id is, and so is a `drain <name>` phrase."""
+    if not holder:
+        return why
+    if "(" in holder and holder.endswith(")"):
+        ident = holder[holder.rfind("(") + 1:-1].strip()
+        if ident and ident in why:
+            return why
+    else:
+        quoted = (f"drain {holder}", f"drain '{holder}'", f'drain "{holder}"')
+        if any(phrase in why for phrase in quoted):
+            return why
+    return f"{why}; held by drain {holder}"
+
+
+def _record_rows(record: RecordView) -> tuple[list, list] | None:
+    reader = getattr(record, "rows", None)
+    if reader is None:
+        return None
+    got = reader()
+    if not got:
+        return None
+    drains, agents = got
+    return drains, agents
+
+
+def _legacy_of(record: RecordView, prd: str, directory: Path, event: str) -> str | None:
+    got = _record_rows(record)
+    if got is None:
+        return None
+    drains, agents = got
+    return legacy_drain(drains, prd, event=event, directory=directory, agents=agents,
+                        own_agent_id=str(getattr(record, "agent_id", "") or ""))
+
+
+def _holder_of(record: RecordView, prd: str) -> str | None:
+    got = _record_rows(record)
+    if got is None:
+        return None
+    return holding_drain(got[0], prd, own=record.name)
+
+
 def refuse(prd: str, reason: str, notify: Callable[[str, str], None] | None,
            log: Callable[[str], None] = print) -> None:
     """The server refused this PRD: log it, post one notice naming the PRD and the refusal, and
@@ -1020,23 +1338,38 @@ def refuse(prd: str, reason: str, notify: Callable[[str, str], None] | None,
         log(f"watcher: {label} refusal notice not posted: {exc}")
 
 
-def cycle(view: View, *, directory: Path, start: Callable[[str], object],
+def cycle(view: View, *, directory: Path, start: Callable[..., object],
+          record: RecordView,
           log: Callable[[str], None] = print,
           busy: Callable[[], str | None] = lambda: None,
           notify: Callable[[str, str], None] | None = None,
           gate: Callable[[], str] = lambda: "",
-          unopted: bool = False) -> list[str]:
-    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started.
+          unopted: bool = False,
+          event: str = PRD_APPROVED) -> list[str]:
+    """One poll. Keeps the watcher's one drain record in step with the eligible PRDs and starts
+    one `until --drain` child for them all (GRPH-2729); returns the PRDs added to the record this
+    cycle. A second eligible PRD no longer waits on the first: they share the record, the
+    supervisor lock, `--max-workers` and the spend cap, and colliding items wait on the
+    reservation item by item inside the drain.
 
     `unopted` (`--include-unopted`, GRPH-2585) also takes an approved PRD with open work that
     was never opted in, on the same terms as an opted-in one. A PRD a person turned off
     (`watcher_opt_in_source` is `person`) stays skipped either way. A reply that does not
     carry `watcher_opt_in_source` at all is not "not a person": under the flag that PRD is
     skipped, because a missing answer cannot prove a person left it alone. The flag never
-    turns on merging: a drain merges only when that PRD's own `watcher_merge` says so."""
-    started: list[str] = []
-    held: str | None = None
-    checked = False
+    turns on merging: the child re-reads each PRD's `watcher_merge` every cycle and lands
+    only the ones that are on.
+
+    A PRD already on the record that is no longer approved or opted in is taken off it; its
+    in-flight children are left to finish (the drain seats a removed scope no more). A PRD with
+    no tasks is left to the drain's own scope pass, not removed here. An unreadable record takes
+    nothing off on a guess.
+
+    An opted-in PRD that still sits on this watcher's own old per-PRD record (GRPH-2753) is
+    taken off that record and added here, and the log says it moved. A record this watcher did
+    not create is not touched. An add the server still refuses raises a notice naming the PRD
+    and the record that holds it."""
+    added: list[str] = []
     try:
         prds = view.prds()
     except (ToolFailed, ProtocolError) as exc:
@@ -1044,7 +1377,9 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
         # named. That is a refusal too: say so, start nothing, and read again next cycle rather
         # than exit the watcher (GRPH-2290).
         refuse(ALL_PRDS, str(exc), notify, log)
-        return started
+        return added
+    eligible: list[dict] = []
+    off: list[str] = []
     for prd in prds:
         pid = prd["id"]
         if prd.get("refused"):
@@ -1052,12 +1387,14 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
             continue
         if prd.get("status") != "approved":
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
+            off.append(pid)
             continue
         if not prd.get("watcher_opt_in"):
             source = prd.get("watcher_opt_in_source") or ""
             if source == OPT_IN_SOURCE_PERSON:
                 log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
                     "a person turned it off")
+                off.append(pid)
                 continue
             # The key's absence is a different fact from an empty source. An empty
             # source means the server looked and nobody recorded one. No key means
@@ -1066,32 +1403,89 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
             if unopted and "watcher_opt_in_source" not in prd:
                 log(f"watcher: {pid} skipped: not opted in to a standing watcher; "
                     "the server did not say who set it")
+                off.append(pid)
                 continue
             if not unopted:
                 log(f"watcher: {pid} skipped: not opted in to a standing watcher")
+                off.append(pid)
                 continue
         if not prd.get("task_count"):
             log(f"watcher: {pid} skipped: no tasks filed")
             continue
-        if drain_running(directory, pid):
-            log(f"watcher: {pid} skipped: a drain is already running")
+        eligible.append(prd)
+
+    current = record.prds()
+    if current is None:
+        log(f"watcher: could not read its drain record {record.name!r}; taking nothing off it")
+    for prd in eligible:
+        pid = prd["id"]
+        if current is not None and pid in current:
             continue
-        if not checked:
-            held, checked = busy(), True
-        if held:
-            log(f"watcher: {pid} waiting: one until per clone, and {held}")
+        legacy = _legacy_of(record, pid, directory, event)
+        if legacy:
+            try:
+                record.remove(pid, drain=legacy)
+            except (ToolFailed, ProtocolError) as exc:
+                refuse(pid, _with_holder(
+                    f"could not leave its old drain {legacy}: {exc}", legacy), notify, log)
+                continue
+        try:
+            record.add(pid)
+        except (ToolFailed, ProtocolError) as exc:
+            # add_to_drain refuses an unapproved/gapped PRD or one already in another drain.
+            # Never silent: the notice names the PRD and the record that holds it, and the
+            # next cycle asks again. A scope already taken off its old record is put back,
+            # so a failed add does not leave the PRD in no drain.
+            if legacy:
+                try:
+                    record.add(pid, drain=legacy)
+                except (ToolFailed, ProtocolError) as back:
+                    log(f"watcher: {pid} left drain {legacy} and could not be put back: {back}")
+            refuse(pid, _with_holder(str(exc), _holder_of(record, pid) or legacy), notify, log)
             continue
-        if (stop := gate()):
-            log(f"watcher: {pid} waiting: {stop}")
-            break
-        if prd.get("watcher_merge"):
-            start(pid, merge=True)
+        if legacy:
+            log(f"watcher: {pid} moved from drain {legacy} to drain {record.name}")
         else:
-            start(pid)
-        log(f"watcher: {pid} started a PRD drain")
-        started.append(pid)
-        held = f"{pid}'s drain was started this cycle"
-    return started
+            log(f"watcher: {pid} added to drain {record.name}")
+        added.append(pid)
+    if current is not None:
+        for pid in current:
+            if pid not in off:
+                continue
+            try:
+                record.remove(pid)
+            except (ToolFailed, ProtocolError) as exc:
+                log(f"watcher: {pid} could not be taken off drain {record.name}: {exc}")
+                continue
+            log(f"watcher: {pid} taken off drain {record.name}; its running children finish")
+
+    if not eligible:
+        return added
+    # An add that the server refused is not on the record. Starting `until --drain` for a
+    # record that holds none of these PRDs exits `config` and looks like the watcher ran.
+    on_record = set(added)
+    if current is not None:
+        on_record.update(pid for pid in current if pid not in off)
+    if not any(p["id"] in on_record for p in eligible):
+        return added
+    if drain_running(directory, record.name):
+        # Said, so a cycle that starts nothing is not "nobody looked". The child re-reads
+        # the record, so the adds and removals above reach it without a second `until`.
+        log(f"watcher: drain {record.name} is already running; it re-reads its record "
+            "and each PRD's merge choice each cycle")
+        return added
+    if (held := busy()):
+        log(f"watcher: waiting: one until per clone, and {held}")
+        return added
+    if (stop := gate()):
+        log(f"watcher: waiting: {stop}")
+        return added
+    # The merge set is not passed. The child re-reads `watcher_merge` every cycle, so a
+    # PRD that opts in after this spawn — or one whose owner turns it off — is not stuck
+    # with the set this cycle happens to see.
+    start(record.name)
+    log(f"watcher: started drain {record.name} for {', '.join(p['id'] for p in eligible)}")
+    return added
 
 
 def _finish(children: list[tuple[str, subprocess.Popen]],
@@ -1121,7 +1515,24 @@ def paused_now(paused: Callable[[], bool], log: Callable[[str], None]) -> bool:
     return stop
 
 
-def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Popen],
+def open_cycle(gate: Callable[[], str], log: Callable[[str], None] = print) -> None:
+    """One poll: drop the cached spend ceiling, then say the start line once.
+
+    The ceiling is fetched inside the gate, once per `begin_cycle`. A gate that is a plain
+    callable (tests, a watcher with no spend gate) has neither hook and this does nothing.
+    The start line is empty after the first cycle, so a later poll does not repeat it.
+    """
+    begin = getattr(gate, "begin_cycle", None)
+    if begin:
+        begin()
+    say = getattr(gate, "start_line", None)
+    if say:
+        text = say()
+        if text:
+            log(text)
+
+
+def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen],
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
           sleep: Callable[[float], None] | None = None,
@@ -1132,7 +1543,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           announce: Callable[[str, str], None] = lambda kind, subject: None,
           report: Callable[[], None] = lambda: None,
           settle: Callable[[], object] = lambda: None,
-          unopted: bool = False) -> None:
+          unopted: bool = False,
+          record: RecordView | None = None) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -1163,6 +1575,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         settled()
         stop = paused_now(paused, log)
         if not stop:
+            open_cycle(gate, log)
             try:
                 report()
             except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
@@ -1177,12 +1590,13 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: begin(wait, start(wait)))
         else:
-            # The PRD's own merge choice reaches `start`; dropping it here raised a TypeError
-            # for any PRD whose opt-in says merge.
-            cycle(view, directory=directory, busy=busy, log=log, notify=notify, gate=gate,
-                  unopted=unopted,
-                  start=lambda prd, merge=False: begin(
-                      prd, start(prd, merge=True) if merge else start(prd)))
+            # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
+            # PRD's merge choice; the watcher does not freeze it into the spawn.
+            if record is None:
+                raise ValueError("a prd-approved watcher needs its drain record (record=)")
+            cycle(view, directory=directory, record=record, busy=busy, log=log, notify=notify,
+                  gate=gate, unopted=unopted, event=event,
+                  start=lambda rec: begin(rec, start(rec)))
         children = _finish(children, announce)
         if not children:
             settled()
@@ -1642,6 +2056,12 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                        "stale": "its hold names an old head; waiting on the server to release it",
                        }.get(kind, "waiting on a person")
             log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")
+        elif pr_unlinked(row):
+            # GRPH-2738. The server withholds this row from `claim_review` (pr_unlinked), so a
+            # seat minted for it comes back empty. Skip it like the other server-side holds;
+            # it is not `unsafe` — the server enforces the rule on the child itself.
+            log(f"watcher: {iid} skipped: its branch has no linked PR (pr_unlinked); "
+                "claim_review withholds it until a PR url is recorded")
         elif drain_running(directory, f"review-{iid}"):
             log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
         elif (left := launch_failed_recently(directory, iid)):
@@ -1979,6 +2399,7 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
 
     while True:
         if not paused_now(paused, log):
+            open_cycle(gate, log)
             review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
                          busy=busy, log=log, gate=gate, start=begin)
         running = []

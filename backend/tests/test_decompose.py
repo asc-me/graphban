@@ -267,6 +267,39 @@ def _until(read, timeout: float = 20.0):
         time.sleep(0.05)
 
 
+def _await_job(job_id: str, what: str, status: str = "done"):
+    """The job row once it reads `status`.
+
+    A fresh heartbeat means the writer is still inside a locked outcome update
+    (GRPH-2789), so the wait is that write, not a wall clock that expires while
+    the file is locked. A stale `running` row is the timeout, and it names the
+    job status. It does not hand back false for the caller to subscript.
+    """
+    from datetime import datetime, timezone
+
+    while True:
+        row = _job_row(job_id)
+        if row is None:
+            raise AssertionError(f"{what} job {job_id} is gone; wanted {status}")
+        got = row.status
+        beat = row.heartbeat_at
+        if got == status:
+            return row
+        if got != "running":
+            raise AssertionError(f"{what} job {job_id} is {got}; wanted {status}")
+        if beat is None:
+            raise AssertionError(
+                f"{what} timed out: job {job_id} is running with no heartbeat; wanted {status}")
+        if beat.tzinfo is None:
+            beat = beat.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - beat).total_seconds()
+        if age > decompose_svc.STALE_SECONDS:
+            raise AssertionError(
+                f"{what} timed out: job {job_id} still {got}, heartbeat {age:.0f}s old; "
+                f"wanted {status}")
+        time.sleep(0.05)
+
+
 def test_a_resend_and_a_poll_on_another_worker_find_the_job(client, auth, monkeypatch):
     """THE CALL, as the box makes it. A resent `create=true` that reaches a worker which
     does not run the job joins it and files nothing more, and the GET answers from every
@@ -430,12 +463,48 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     assert _until(lambda: calls == [False, True])
 
     gate.set()
-    done = _until(lambda: (r := client.post(create_url, headers=auth).json())
-                  and not r.get("pending") and r)
+    # The row, not a 20s poll of the reply. Under a shard the done UPDATE can sit
+    # on `database is locked` past that poll; subscripting the false wait was the
+    # TypeError (GRPH-2789). A timeout from `_await_job` names the job status.
+    _await_job(created["job"], "create")
+    done = client.post(create_url, headers=auth).json()
+    assert done.get("pending") is not True, done
     assert done["job"] == created["job"] and len(done["created"]) == 2
-    dry_done = _until(lambda: (r := client.post(dry_url, headers=auth).json())
-                      and not r.get("pending") and r)
+    _await_job(dry["job"], "dry run")
+    dry_done = client.post(dry_url, headers=auth).json()
+    assert dry_done.get("pending") is not True, dry_done
     assert dry_done["job"] == dry["job"] and not dry_done.get("created")
     assert calls == [False, True]
     items = client.get("/api/items?project_id=core", headers=auth).json()
     assert len([i for i in items if i.get("prd_id") == prd["id"]]) == 2
+
+
+def test_a_locked_done_update_still_reaches_done(client, auth, monkeypatch):
+    """The outcome write that hits SQLite `database is locked` is retried, and the
+    row reaches done. Swallowing that error leaves the job `running`."""
+    from sqlalchemy.exc import OperationalError
+
+    prd = _prd(client, auth, "# S\n\n## Ingest\nread the feed\n")
+    gate, calls = threading.Event(), []
+    _slow_decompose(monkeypatch, gate, calls)
+    real = decompose_svc._write_outcome
+    fired = {"n": 0}
+
+    def locked_once(job_id, values):
+        fired["n"] += 1
+        if fired["n"] == 1 and values.get("status") == "done":
+            raise OperationalError(
+                "UPDATE decompose_jobs", {}, Exception("database is locked"))
+        return real(job_id, values)
+
+    monkeypatch.setattr(decompose_svc, "_write_outcome", locked_once)
+    url = f"/api/prds/{prd['id']}/decompose"
+    body = client.post(url, headers=auth).json()
+    assert body["pending"] is True
+    job = body["job"]
+    gate.set()
+    _await_job(job, "dry run")
+    assert fired["n"] >= 2
+    done = client.post(url, headers=auth).json()
+    assert done.get("pending") is not True, done
+    assert done["job"] == job and not done.get("created")

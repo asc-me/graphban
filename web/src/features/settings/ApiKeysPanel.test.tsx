@@ -107,11 +107,20 @@ async function mint(kind: "Agent key" | "Link key" | "Gate key", name = "github-
 beforeEach(() => {
   keyList = [];
   listFails = null;
+  listKeys.mockImplementation(async () => {
+    if (listFails) throw new Error(JSON.stringify({ detail: listFails }));
+    return [...keyList];
+  });
   createApiKey.mockClear();
   rotateApiKey.mockClear();
   revokeApiKey.mockReset();
   revokeApiKey.mockResolvedValue(undefined);
 });
+
+function badgeDigits(): string {
+  const el = screen.getByTestId("keys-count");
+  return el.childNodes[0]?.textContent ?? "";
+}
 
 describe("tabs", () => {
   it("opens on Set up with the gban block and three collapsed mint cards", async () => {
@@ -131,7 +140,58 @@ describe("tabs", () => {
   it("counts only keys not marked revoked on the Keys tab", async () => {
     keyList = [key({ id: "a", name: "live" }), key({ id: "b", name: "dead", revoked: true })];
     view();
-    await waitFor(() => expect(screen.getByTestId("keys-count")).toHaveTextContent("1"));
+    await waitFor(() => expect(badgeDigits()).toBe("1"));
+  });
+
+  it("renders no digit on the Keys badge while the list is loading", async () => {
+    let release: (rows: ApiKey[]) => void = () => {};
+    listKeys.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
+    view();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Keys" }));
+    // The project list resolves on its own. Wait for its heading so this
+    // assertion is about the key list still pending. The tab exists while
+    // project context is loading, and projectsLoading hides the badge then,
+    // so an earlier assertion passed with the keys-pending guard removed.
+    expect(await screen.findByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading keys" })).toBeInTheDocument();
+    const tab = screen.getByRole("tab", { name: /Keys/ });
+    expect(tab.textContent ?? "").not.toMatch(/\d/);
+    expect(screen.queryByTestId("keys-count")).toBeNull();
+    release([key({ id: "a", name: "live" })]);
+    await waitFor(() => expect(badgeDigits()).toBe("1"));
+  });
+
+  it("shows this project's keys and global keys, not another project's", async () => {
+    keyList = [
+      key({ id: "mine", name: "mine-key", project_id: "core" }),
+      key({ id: "glob", name: "global-key", project_id: null }),
+      key({ id: "theirs", name: "other-key", project_id: "other" }),
+      key({ id: "dead", name: "dead-key", project_id: "core", revoked: true }),
+    ];
+    view();
+    const user = await keysTab();
+    expect(await screen.findByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+    expect(screen.getByText("mine-key")).toBeInTheDocument();
+    expect(screen.getByText("global-key")).toBeInTheDocument();
+    // A revoked key for this project stays visible. It is not a working key.
+    expect(screen.getByText("dead-key")).toBeInTheDocument();
+    expect(screen.queryByText("other-key")).toBeNull();
+    expect(badgeDigits()).toBe("2");
+    await user.click(screen.getByRole("button", { name: "Show every project's keys" }));
+    expect(screen.getByRole("heading", { name: "Every project" })).toBeInTheDocument();
+    expect(screen.getByText("other-key")).toBeInTheDocument();
+    // The badge stays on this project and All projects, the same count as the top bar.
+    expect(badgeDigits()).toBe("2");
+    await user.click(screen.getByRole("button", { name: "Show this project only" }));
+    expect(screen.queryByText("other-key")).toBeNull();
+    expect(screen.getByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
+  });
+
+  it("names gban agents as the command that says which key an agent is on", async () => {
+    view();
+    const line = await screen.findByText(/Which key is that agent on/);
+    expect(line.querySelector("code")?.textContent).toBe("gban agents");
   });
 
   it("keeps the two header links where they went", async () => {
@@ -750,5 +810,64 @@ describe("row layout (GRPH-2696)", () => {
       await user.click(minted);
       await user.click(toggle);
     }
+  });
+});
+
+describe("ApiKeysPanel — keys minted before owners (GRPH-2722)", () => {
+  beforeEach(() => {
+    keyList = [];
+    listFails = null;
+    revokeApiKey.mockClear();
+  });
+
+  it("lists a live unowned key under No owner, once, with last used, origin and only Revoke", async () => {
+    keyList = [
+      key({ id: "u", name: "agentledger delegation", unowned: true, origin: "gban_setup",
+            last_used: new Date().toISOString() }),
+      key({ id: "o", name: "owned-agent", owner_kind: "session" }),
+    ];
+    view();
+    await keysTab();
+    const section = await screen.findByRole("region", { name: "No owner (minted before sessions)" });
+    const row = within(section).getByTestId("unowned-key");
+    expect(within(row).getByText("agentledger delegation")).toBeInTheDocument();
+    expect(within(row).getByText("via gban setup")).toBeInTheDocument();
+    expect(within(row).queryByText("never used")).toBeNull();
+    expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Revoke"]);
+    expect(within(section).queryByText("owned-agent")).toBeNull();
+    // Listed once: not again in Agent keys.
+    expect(screen.getAllByText("agentledger delegation")).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "Agent keys" })).getByText("owned-agent")).toBeInTheDocument();
+  });
+
+  it("marks an unowned key 'adoption failing' with the last error", async () => {
+    keyList = [key({ id: "u", name: "laptop key", unowned: true,
+                     adoption_error: "the new key's first call failed: timed out",
+                     adoption_failed_at: "2026-12-22T10:00:00Z" })];
+    view();
+    await keysTab();
+    const row = await screen.findByTestId("unowned-key");
+    expect(within(row).getByText("adoption failing")).toBeInTheDocument();
+    expect(within(row).getByText(/Last error: the new key's first call failed: timed out/)).toBeInTheDocument();
+  });
+
+  it("revokes an unowned key through the revoke dialog", async () => {
+    keyList = [key({ id: "u", name: "old key", unowned: true })];
+    view();
+    const user = await keysTab();
+    const row = await screen.findByTestId("unowned-key");
+    await user.click(within(row).getByRole("button", { name: "Revoke" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke key" }));
+    await waitFor(() => expect(revokeApiKey).toHaveBeenCalledWith("u"));
+  });
+
+  it("never lists a key whose owner ended under No owner, and says why it was revoked", async () => {
+    keyList = [key({ id: "e", name: "ended-key", unowned: false, owner_kind: "person",
+                     revoked: true, revoked_act: "owner_ending" })];
+    view();
+    await keysTab();
+    await screen.findByText("ended-key");
+    expect(screen.queryByRole("region", { name: "No owner (minted before sessions)" })).toBeNull();
+    expect(screen.getByText("revoked · owner ended")).toBeInTheDocument();
   });
 });

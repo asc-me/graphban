@@ -14,6 +14,7 @@ test fails with it: a reviewer is minted before the attestation lands.
 """
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from gbfleet import until, until_merge
@@ -202,4 +203,144 @@ def test_the_loop_starts_no_reviewer_until_suite_green_lands(
     assert "mint" not in order[:landed], order       # nobody while CI had not answered
     assert order[landed + 1] == "mint", order        # one reviewer on the next pass
     assert order[:landed].count("sleep") == 30       # it waited, rather than exiting
+    assert result.spawned >= 1
+
+
+# --- a bounced head's green is not the rework's (GRPH-2777) -------------------------------
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def _commit(repo: Path, name: str, msg: str) -> str:
+    (repo / name).write_text(msg + "\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_a_bounced_heads_green_starts_no_reviewer_while_the_rework_is_local(
+        git_repo: Path, monkeypatch):
+    """The incident: the item bounced at a head with a passing `suite_green`; the rework
+    child committed locally and moved the item to review while GitHub still named the
+    bounced head. The gate read that head's old green and started a reviewer against work
+    that was not pushed.
+
+    Sabotage: drop the moved-past check in `_ledger_gate` (let `ledger != "waiting"`
+    return the green unchanged) and this fails: the row is spawnable.
+    """
+    _git(git_repo, "checkout", "-qb", "gb/x")
+    bounced = _commit(git_repo, "first.py", "the bounced build")
+    rework = _commit(git_repo, "fix.py", "the rework, local only")
+    _rollup(monkeypatch, "green", head=bounced)
+    seen = _events(monkeypatch)
+    row = _row(_att([{"name": "ci_in_progress", "passed": True}], commit=bounced),
+               _att([{"name": "suite_green", "passed": True}], commit=bounced),
+               head_commit=bounced)
+    logged: set = set()
+    assert _ci_attested([row], git_repo, logged, planner=_Planner()) == ([], [row], [])
+    (event, kw), = seen
+    assert event == "review_waits_on_ci" and kw["commit"] == rework
+    assert bounced[:12] in kw["detail"]
+    # However often it is polled, the old green never releases it, and it says so once.
+    for _ in range(20):
+        assert _ci_attested([row], git_repo, logged, planner=_Planner()) == ([], [row], [])
+    assert len(seen) == 1
+    # The push and CI's answer on the rework are what release it.
+    _rollup(monkeypatch, "green", head=rework)
+    row["evidence"].append(_att([{"name": "suite_green", "passed": True}], commit=rework))
+    row["head_commit"] = rework
+    assert _ci_attested([row], git_repo, logged, planner=_Planner()) == ([row], [], [])
+
+
+def test_no_reviewer_while_the_reworks_supervisor_is_still_proposing(
+        git_repo: Path, monkeypatch):
+    """The supervisor's merge of main before pushing is local too: the tip moves past the
+    attested head again, and the gate still waits (the 14:10:48 merge in GRPH-2777)."""
+    _git(git_repo, "checkout", "-qb", "gb/x")
+    bounced = _commit(git_repo, "first.py", "the bounced build")
+    _commit(git_repo, "fix.py", "the rework")
+    _git(git_repo, "checkout", "-q", "main")
+    _commit(git_repo, "trunk.py", "main moves on")
+    _git(git_repo, "checkout", "-q", "gb/x")
+    _git(git_repo, "merge", "-q", "--no-edit", "main")
+    merged = _git(git_repo, "rev-parse", "HEAD")
+    _rollup(monkeypatch, "green", head=bounced)
+    seen = _events(monkeypatch)
+    row = _row(_att([{"name": "suite_green", "passed": True}], commit=bounced),
+               head_commit=bounced)
+    assert _ci_attested([row], git_repo, set(), planner=_Planner()) == ([], [row], [])
+    assert seen[0][1]["commit"] == merged
+
+
+def test_the_attested_head_at_the_branch_tip_still_starts_a_reviewer(
+        git_repo: Path, monkeypatch):
+    """The control: a real branch whose tip IS the attested head is the normal case, and
+    the moved-past check must not hold it."""
+    _git(git_repo, "checkout", "-qb", "gb/x")
+    head = _commit(git_repo, "first.py", "the build")
+    _rollup(monkeypatch, "green", head=head)
+    row = _row(_att([{"name": "suite_green", "passed": True}], commit=head),
+               head_commit=head)
+    assert _ci_attested([row], git_repo, set(), planner=_Planner()) == ([row], [], [])
+
+
+def test_a_local_branch_behind_the_pushed_head_is_not_a_wait(
+        git_repo: Path, monkeypatch):
+    """GitHub ahead of this clone is the pushed, attested work — the green answers for it.
+    Only a tip that descends PAST the attested head is unpushed work."""
+    _git(git_repo, "checkout", "-qb", "gb/x")
+    _commit(git_repo, "first.py", "the bounced build")
+    _git(git_repo, "checkout", "-qb", "pushed")
+    pushed = _commit(git_repo, "fix.py", "the rework, pushed")
+    _git(git_repo, "checkout", "-q", "gb/x")
+    _rollup(monkeypatch, "green", head=pushed)
+    row = _row(_att([{"name": "suite_green", "passed": True}], commit=pushed),
+               head_commit=pushed)
+    assert _ci_attested([row], git_repo, set(), planner=_Planner()) == ([row], [], [])
+
+
+def test_the_loop_starts_no_reviewer_on_a_bounced_heads_green(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """The whole order through `run`: bounced head green in the ledger, rework commit
+    local only, item in review. Nobody is minted until the rework is pushed and CI
+    attests it; the next pass starts the reviewer."""
+    _git(git_repo, "checkout", "-qb", "gb/p-9")
+    bounced = _commit(git_repo, "first.py", "the bounced build")
+    rework = _commit(git_repo, "fix.py", "the rework, local only")
+    _git(git_repo, "checkout", "-q", "main")
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("green", bounced, ""))
+    green_old = _att([{"name": "suite_green", "passed": True}], commit=bounced)
+    green_new = _att([{"name": "suite_green", "passed": True}], commit=rework)
+    row = {"id": "GRPH-9", "status": "review", "branch": "gb/p-9",
+           "head_commit": bounced, "claimed_by": "GRPH-A1", "review_claimed_by": "",
+           "evidence": [green_old]}
+    order: list[str] = []
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, review=[row],
+                                   on_mint=lambda role: order.append("mint"))
+
+    def sleep(_seconds):
+        order.append("sleep")
+        if order.count("sleep") == 30 and green_new not in row["evidence"]:
+            # The supervisor pushed the rework and CI answered on it.
+            monkeypatch.setattr(until_merge, "ci_verdict",
+                                lambda *a: ("green", rework, ""))
+            row["evidence"].append(green_new)
+            row["head_commit"] = rework
+            order.append("pushed")
+
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=sleep, empty_ticks=3,
+        limits=Limits(max_workers=1),
+    )
+    assert "pushed" in order, order
+    landed = order.index("pushed")
+    assert "mint" not in order[:landed], order       # nobody on the bounced head's green
+    assert order[landed + 1] == "mint", order        # one reviewer once the rework is green
     assert result.spawned >= 1

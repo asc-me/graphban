@@ -3385,23 +3385,24 @@ def _seat_line_id(db: Session, project_id: str | None, asked: str | None) -> str
 def _scope_id(db: Session, project_id: str | None, asked: str | None) -> str | None:
     """Resolve a PRD scope the caller typed into the stored id the columns hold (GRPH-827).
 
-    An agent quotes KEYS — `SA-P11` — and `Item.prd_id` holds a frozen stored id. Those two
-    agree at issue time and diverge permanently the moment a project is retagged, which this
-    project has been (AL to GRPH). So a scope that reads correct would match nothing on a
-    retagged project, and "matches nothing" for a SEAT means a child that can claim no work at
-    all while its wave reports as scoped.
+    An agent quotes KEYS — `SA-P11`, or `GRPH-P2` when the console stored `PRD-2` — and
+    `Enrolment.prd_id` holds a frozen stored id. Those two agree at issue time and diverge
+    when a project is retagged or the console allocates the id (GRPH-2718). A scope that
+    reads correct and then fails `db.get(Prd, stored_id)` — because another project holds
+    the same stored id — means a child that can claim no work while its wave reports as
+    scoped.
 
-    An unknown PRD is refused rather than dropped. Dropping it is the failure this whole item
-    is about: a scope the operator set that quietly stops applying one layer down.
+    The scope has to belong to the item's project. Another project's display key is not
+    this project's stored id. An unknown PRD is refused rather than dropped: a scope the
+    operator set that quietly stops applying one layer down is the failure GRPH-827 names.
+
+    Sabotage (GRPH-2718): put `db.get(Prd, asked)` back in place of `resolve_prd_in` and
+    the display key, the stored id and the number all refuse.
     """
-    resolved = _prd_ref(db, project_id, asked)
-    if resolved is None:
+    if not asked:
         return None
-    if db.get(Prd, resolved) is None:
-        # Refused rather than stored as given, which is where this parts company with an
-        # item's `prd_id`. A dangling REFERENCE on an item is recoverable and reads as
-        # dangling; a dangling SCOPE reads as a correctly scoped wave whose children can
-        # claim nothing, and the operator finds out as an idle fleet.
+    resolved = keys.resolve_prd_in(db, asked, project_id)
+    if resolved is None:
         raise errors.Validation(
             f"unknown PRD scope: {asked!r}",
             hint="pass a PRD key from this project, or omit it for no scope")
@@ -3491,6 +3492,23 @@ def _builder_head_on_branch(db: Session, _key: ApiKey, args: dict, _session_id: 
     if item is None:
         return False
     return items_svc.declared_head_on_branch(item, str(args.get("head_commit") or ""))
+
+
+def _ci_gate_key(key: ApiKey) -> bool:
+    """The swamp CI credential (`GRAPHBAN_GATE_KEY`), not every key that carries `gate`.
+
+    Fleet workers also carry `gate` so they can attest, and tests mint gate keys with no
+    registered agent to call `create_item`. Boxing those would refuse ordinary creates.
+    The secret CI already holds is the one swamp mints: origin `gban_swamp_setup`, or the
+    name `{project} swamp gate` that migration 0177 classifies the same way. A registered
+    agent on that key does not widen it — a pull request can call `register_agent`.
+    """
+    if "gate" not in (key.scopes or []):
+        return False
+    if key.origin == "gban_swamp_setup":
+        return True
+    pid = key.project_id or ""
+    return bool(pid) and key.name == f"{pid} swamp gate"
 
 
 def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
@@ -3925,6 +3943,38 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             if p.id in readable and (args.get("include_archived") or p.archived_at is None)
         ]}
     if name == "create_item":
+        # GRPH-2771. The CI gate key may only find or file the shard-weight refresh
+        # item, so the planner key never has to live in GitHub. The sentinel is
+        # recognised from the title and tag the script already sends; the stored row
+        # is the canonical one, not whatever the caller put in the other fields.
+        # Returned before the idempotency cache: a repeat must find the open item,
+        # not a previously cached create of something else.
+        if items_svc.shard_weight_request(args) or _ci_gate_key(key):
+            projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
+        if items_svc.shard_weight_request(args):
+            if "gate" not in (key.scopes or []):
+                raise errors.Refused(
+                    403,
+                    "filing the shard-weight refresh item needs the gate scope; "
+                    "CI uses GRAPHBAN_GATE_KEY",
+                    rule_id="gate.shard_weight_refresh",
+                    hint="mint a key with the gate scope, or send a different title",
+                )
+            result = items_svc.ensure_shard_weight_refresh(db, pid)
+            out = _item_dict(result["item"])
+            # Reply-only, like line_defaulted: the manifest has no room for it, and a
+            # later read of the item does not say whether this call filed it.
+            out["created"] = result["created"]
+            return out
+        if _ci_gate_key(key):
+            raise errors.Refused(
+                403,
+                "the CI gate key may only find or file the shard-weight refresh item",
+                rule_id="gate.shard_weight_refresh",
+                hint="send create_item with title 'Refresh backend shard weights' and "
+                     "tags bug, maintenance, shard-weight; other item writes need a "
+                     "planner key, which does not belong in GitHub",
+            )
         cached = _idempotent_get(db, args, "create_item", Item)
         if cached is not None:
             return _item_dict(cached)
@@ -3998,9 +4048,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             through_link=filing,
             waiting_item_id=waiting,
             repo=args.get("repo"),
+            # Same transaction as the item (GRPH-2788). A decision wait stays
+            # uncommitted until attach_to_claim; the key rides that commit too.
+            idempotency_key=args.get("idempotency_key") or None,
         )
         wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
-        _idempotent_remember(db, args, "create_item", item.id)
         out = _item_dict(item)
         if item.id in db.info.get("line_defaulted", ()):
             # GRPH-1798. Reply-only, like touchpoint_warnings: the manifest has no room

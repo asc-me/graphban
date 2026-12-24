@@ -36,13 +36,15 @@ say "signed off" about the attempt that bounced.
 from __future__ import annotations
 
 import contextvars
+import copy
 import fnmatch
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.errors import Refused
@@ -66,11 +68,29 @@ S_TAG = "tier:s"
 #: `s` itself is here: a failed S attempt is retried on S with no cap (owner decision).
 ESCALATES_TO_S = ("frontier", "s")
 FAILED_OUTCOMES = ("bounced", "blocked", "released")
+#: GRPH-2778. The drain handed the child a base from before the dependency merged, and
+#: the child blocked asking for a re-cut. That is the drain's stale slot, not a failed
+#: attempt: it is recorded, and it does not escalate the next tier.
+STALE_BASE_OUTCOME = "stale_base"
 STATES = ("open", "claimed", "finished", "expired", "closed")
 BASES = ("none", "bounced", "blocked", "released", "previous")
 CLOSE_REASONS = ("withdrawn", "superseded")
-OUTCOMES = ("signed_off", "bounced", "blocked", "released")
+OUTCOMES = ("signed_off", "bounced", "blocked", "released", STALE_BASE_OUTCOME)
 CHECKLISTS = ("mcp_tool", "migration", "frontend", "docs")
+
+
+def stale_base_block(text: str) -> bool:
+    """True when a block says the drain handed the child a base that predates the merge.
+
+    The incident's child wrote that a person had to re-cut the branch from current main.
+    "stale base" is the same fact said in the words the acceptance uses. A block about
+    the work itself does not match, and still escalates.
+    """
+    low = " ".join((text or "").lower().split())
+    if "stale base" in low or "stale slot" in low:
+        return True
+    recut = "re-cut" in low or "recut" in low
+    return recut and ("current main" in low or "origin/main" in low)
 UNDECLARED = "undeclared"
 
 #: D17: the brief's caps. Response size never touches the manifest ceiling.
@@ -354,10 +374,13 @@ def _s_tier_basis(db: Session, item: Item) -> str:
     bounced, blocked or lost its lease; else `planner` — whoever asked for S without that history
     chose it (GRPH-P118). Rows with no outcome (withdrawn, superseded, expired, open) taught
     nothing, so a re-delegation after a withdraw still reads the failure behind it."""
-    last = db.scalars(select(Delegation).where(Delegation.item_id == item.id,
-                                               Delegation.outcome.is_not(None))
-                      .order_by(Delegation.created_at.desc(), Delegation.id.desc())
-                      .limit(1)).first()
+    last = db.scalars(select(Delegation).where(
+        Delegation.item_id == item.id,
+        Delegation.outcome.is_not(None),
+        # A stale-base block taught nothing about the work (GRPH-2778). The failure
+        # behind it, if there is one, is still what escalates.
+        Delegation.outcome != STALE_BASE_OUTCOME,
+    ).order_by(Delegation.created_at.desc(), Delegation.id.desc()).limit(1)).first()
     if (last is not None and last.requested_tier in ESCALATES_TO_S
             and last.outcome in FAILED_OUTCOMES):
         return "escalation"
@@ -397,6 +420,9 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
             if suggested is not None:
                 return suggested
         return {"value": "cheap", "basis": "none"}
+    if previous.outcome == STALE_BASE_OUTCOME:
+        # The drain's stale cut. Same tier again; nothing was learned about the work.
+        return {"value": previous.requested_tier, "basis": "previous"}
     if previous.outcome in FAILED_OUTCOMES:
         if previous.requested_tier in ESCALATES_TO_S:
             return {"value": "s", "basis": "escalation"}
@@ -985,8 +1011,93 @@ def _empty_cell() -> dict:
             "tokens_in": 0, "tokens_out": 0, "tokens_reported": 0, "signed_off_reported": 0}
 
 
+#: GRPH-2792. A warm `measured` / `probe_suggestions` re-reads this watermark and
+#: returns the memo. Rollups, priors and harness constants are not in the watermark;
+#: they are picked up when the memo is older than this. Each API worker has its own
+#: dict — nothing here is shared across processes, and a stale worker is still correct
+#: once an attempt finishes or the ceiling passes.
+MEASURED_CACHE_CEILING_S = 60.0
+
+_measured_cache: dict[tuple, tuple[tuple, float, list]] = {}
+_measured_cache_lock = threading.Lock()
+
+
+def _cache_clock() -> float:
+    return time.monotonic()
+
+
+def forget_measured_cache() -> None:
+    """Drop the process-local memos. Tests restore one database template per test, so
+    two tests can share a watermark; the suite calls this between them."""
+    with _measured_cache_lock:
+        _measured_cache.clear()
+
+
+def _attempt_watermark(db: Session, project_id: str | None) -> tuple:
+    """One statement: max id, max finish time, and count for finished delegations and
+    for derived attempt-telemetry rows.
+
+    `max(id)` alone does not move on every insert — both id columns are random strings,
+    so a new row often sorts below the current max. The count does. `finished_at` lives
+    on the delegation; telemetry's finish mark is `derived_at` (indexed with the project).
+    """
+    from app.models import AttemptTelemetry
+
+    d_pred = [Delegation.outcome.is_not(None)]
+    t_pred = [AttemptTelemetry.derived_at.is_not(None)]
+    if project_id:
+        d_pred.append(Delegation.project_id == project_id)
+        t_pred.append(AttemptTelemetry.project_id == project_id)
+
+    def sub(*cols, model, pred):
+        return select(*cols).select_from(model).where(*pred).scalar_subquery()
+
+    row = db.execute(select(
+        sub(func.max(Delegation.id), model=Delegation, pred=d_pred),
+        sub(func.max(Delegation.finished_at), model=Delegation, pred=d_pred),
+        sub(func.count(Delegation.id), model=Delegation, pred=d_pred),
+        sub(func.max(AttemptTelemetry.id), model=AttemptTelemetry, pred=t_pred),
+        sub(func.max(AttemptTelemetry.derived_at), model=AttemptTelemetry, pred=t_pred),
+        sub(func.count(AttemptTelemetry.id), model=AttemptTelemetry, pred=t_pred),
+    )).one()
+    return tuple(str(v) for v in row)
+
+
+def _memoised(key: tuple, db: Session, project_id: str | None, compute) -> list:
+    """Return the memo for `key` while its watermark holds and it is inside the ceiling.
+
+    The watermark is read on every call, including a hit. The aggregate that builds the
+    matrix runs only on a miss.
+    """
+    mark = _attempt_watermark(db, project_id)
+    now = _cache_clock()
+    with _measured_cache_lock:
+        hit = _measured_cache.get(key)
+    if hit is not None and hit[0] == mark and (now - hit[1]) < MEASURED_CACHE_CEILING_S:
+        return copy.deepcopy(hit[2])
+    value = compute()
+    stored = copy.deepcopy(value)
+    with _measured_cache_lock:
+        _measured_cache[key] = (mark, now, stored)
+    return value
+
+
 def measured(db: Session, project_id: str | None, *, window_days: int | None = None) -> list[dict]:
     """What finished attempts say, keyed on vendor × model × binary_version × capability.
+
+    GRPH-2792: memoised in this process per (project_id, window) while the attempt
+    watermark is unchanged, for at most MEASURED_CACHE_CEILING_S. A hit re-reads the
+    watermark and does not rebuild the matrix. Each API worker keeps its own memo.
+    """
+    days = WINDOW_DAYS if window_days is None else window_days
+    return _memoised(
+        ("measured", project_id, days), db, project_id,
+        lambda: _measured_uncached(db, project_id, window_days=window_days))
+
+
+def _measured_uncached(db: Session, project_id: str | None, *,
+                       window_days: int | None = None) -> list[dict]:
+    """The matrix rebuild. `measured` holds the result; callers use that.
 
     PRD-41 D3/D5: lane and tier left the key; binary_version stayed (criterion 25). Each
     cell names which layer produced it (`project | org | platform | prior`) so a score
@@ -1230,7 +1341,18 @@ def measured_for_lane(db: Session, item: Item, caps: list[str]) -> list[dict]:
 def probe_suggestions(db: Session, project_id: str | None) -> list[dict]:
     """A declared vendor/model/binary_version that is new, or newly versioned, is a probe
     suggestion. A supervisor-side release that leaves those three unchanged is not
-    (criterion 25). Nothing here starts a probe — S3 does that."""
+    (criterion 25). Nothing here starts a probe — S3 does that.
+
+    GRPH-2792: memoised like `measured`, per project, on the same attempt watermark and
+    ceiling. This read has no window; the key is the project.
+    """
+    return _memoised(
+        ("probe", project_id), db, project_id,
+        lambda: _probe_suggestions_uncached(db, project_id))
+
+
+def _probe_suggestions_uncached(db: Session, project_id: str | None) -> list[dict]:
+    """The probe-suggestion rebuild. `probe_suggestions` holds the result."""
     from app.models import AttemptTelemetry
 
     stmt = select(AttemptTelemetry).where(AttemptTelemetry.derived_at.is_not(None))

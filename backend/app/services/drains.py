@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
+import httpx
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -36,7 +37,8 @@ from sqlalchemy.orm import Session, selectinload
 from app import tagging
 from app.config import settings as app_settings
 from app.models import Agent, AttemptTelemetry, Item, Line, Prd, Project
-from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope
+from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope, DrainToken
+from app.security import secrets as secret_store
 from app.services import keys as keys_svc
 from app.services.delegation import LANES, TIERS
 
@@ -130,13 +132,25 @@ SPEND_WINDOW = timedelta(hours=24)
 
 def _spend_limits(db: Session, project_id: str) -> dict:
     """The deployment's and the org's limits — the same for every drain in the project."""
+    return project_spend_limits(db, project_id)
+
+
+def project_spend_limits(db: Session, project_id: str) -> dict:
+    """The deployment's and the org's ceilings for one project (GRPH-2746).
+
+    `{deployment, org, org_basis}`. Null is "looked, and none is stated", never "not read":
+    a caller that could not load this is the unread answer, and must not treat a missing
+    call as no ceiling. Reads no items — spend in the window is a different route. Drains
+    and watchers both bind to this, so a watcher cannot see a deployment ceiling a drain
+    does not, or the other way around.
+    """
     from app.services import entitlements as entitlements_svc
 
     project = db.get(Project, project_id)
     org = entitlements_svc.org_spend_limit(db, project.org_id if project is not None else None)
     deployment = app_settings.fleet_spend_cap
-    return {"deployment": deployment if isinstance(deployment, int) and deployment >= 0
-            else None,
+    return {"deployment": deployment if isinstance(deployment, int) and not isinstance(deployment, bool)
+            and deployment >= 0 else None,
             "org": org["limit"], "org_basis": org["basis"]}
 
 
@@ -426,14 +440,35 @@ def update_settings(db: Session, *, project_id: str, ref: str, settings: dict,
     return payload(db, drain)
 
 
-def _resolve_scope(db: Session, ref: str) -> tuple[str, Prd | Line]:
+def _resolve_scope(db: Session, ref: str, project_ids=None) -> tuple[str, Prd | Line]:
+    """The PRD or line `ref` names.
+
+    `project_ids`, when given, disambiguates a stored id or a number inside the
+    caller's projects first (GRPH-2718: `db.get(Prd, "PRD-2")` is None once two
+    projects hold that id). A display key is then resolved globally, so a drain
+    can still hold a sibling project's PRD on the same repo (GRPH-2398). A stored
+    id that is unique across the box still names that sibling; an ambiguous one
+    is not a guess. A number with no project is not a stored id.
+    """
     ref = (ref or "").strip()
     if not ref:
         raise DrainRefused("scope is required: a PRD key or a line key")
-    prd_id = keys_svc.resolve_prd(db, ref)
-    prd = db.get(Prd, prd_id) if prd_id else None
-    if prd is not None:
-        return "prd", prd
+    ids = [p for p in (project_ids or []) if p]
+    if ids:
+        prd = keys_svc.prd_for_ref(db, ref, ids)
+        if prd is not None:
+            return "prd", prd
+    parsed = tagging.parse(ref)
+    if parsed and parsed[1] == "prd":
+        row = keys_svc.find(db, ref, "prd")
+        if row is not None:
+            return "prd", row
+    elif not ref.isdigit():
+        sid = keys_svc.resolve_prd_in(db, ref, None)
+        if sid:
+            row = db.get(Prd, sid)
+            if row is not None:
+                return "prd", row
     line_id = keys_svc.resolve_line(db, ref)
     line = db.get(Line, line_id) if line_id else None
     if line is not None:
@@ -513,7 +548,12 @@ def add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str
 def _add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str,
                   settings: dict | None, added_by: str | None,
                   allowed_project_ids: Iterable[str] | None) -> dict:
-    kind, target = _resolve_scope(db, scope_ref)
+    # The caller's projects first, so a console id shared with another project
+    # still names this drain's own PRD. A sibling display key misses that and
+    # is resolved globally inside `_resolve_scope`.
+    scope_projects = (
+        list(allowed_project_ids) if allowed_project_ids is not None else [project_id])
+    kind, target = _resolve_scope(db, scope_ref, scope_projects)
     if allowed_project_ids is not None and target.project_id not in set(allowed_project_ids):
         raise DrainNotFound(f"unknown scope {scope_ref!r}: not a PRD or line key")
     parsed = _scope_settings(settings)
@@ -642,7 +682,7 @@ def _lease_drain_for_scope(db: Session, scope_ref: str,
         raise DrainRefused("name the drain, or the scope the merger runs on")
     unknown = DrainNotFound(f"unknown scope {ref!r}: not a PRD or line key")
     try:
-        kind, target = _resolve_scope(db, ref)
+        kind, target = _resolve_scope(db, ref, allowed)
     except DrainNotFound:
         raise unknown from None
     row = _scope_row(db, kind, target.id)
@@ -1975,3 +2015,182 @@ def list_cycles(db: Session, project_id: str) -> dict:
     rows = [_cycle_payload(cycle, drain) for drain in drains for cycle in drain.cycles]
     rows.sort(key=lambda row: row["finished_at"] or "")
     return {"governed": True, "cycles": rows, "project_id": project_id}
+
+
+# ---- GitHub installation tokens (GRPH-2632, P134 "Tokens for drain hosts") -------------------
+#
+# A drain host asks the box for a token for the repository its drain is pinned to, on the
+# credential it already declares with. The box mints it from the connected App (GRPH-2631),
+# scoped to that one repository and the App's permissions, valid at most one hour, and records
+# which host asked and when. The token goes to the asking host only: it is stored encrypted
+# until it expires so that revoking the credential can revoke every outstanding token on
+# GitHub at once (owner decision 2026-12-17). No read surface returns it.
+
+#: GitHub's own ceiling for an installation token. The box records no longer life even if
+#: GitHub's answer names one.
+TOKEN_TTL = timedelta(hours=1)
+_TOKEN_TIMEOUT = 10.0
+
+
+def _token_repository(db: Session, drain: Drain) -> tuple[str, str, str]:
+    """`(host, owner, name)` of the repository this drain covers, or a refusal naming why not.
+
+    The drain's pinned repo, or its project's when the drain was made before the project said
+    (`_pin_repo`'s two sources). A drain covers one repo, so the token is scoped to it without
+    the host naming one — a host cannot ask for a repository its drain does not cover.
+    """
+    repo = drain.repo
+    if repo is None:
+        project = db.get(Project, drain.project_id)
+        repo = project.repo_url if project is not None else None
+    match = re.match(r"^([^/]+)/([^/]+)/([^/]+)$", (repo or "").strip())
+    if match is None:
+        raise DrainRefused(
+            "this drain has no repository recorded, so there is nothing to scope a token to")
+    return match.group(1), match.group(2), match.group(3)
+
+
+def _mint_installation_token(jwt_token: str, installation_id: str, repo_name: str,
+                             now: datetime) -> tuple[str, datetime]:
+    """One repository-scoped installation token from GitHub, and its expiry capped at an hour."""
+    from app.services import github_app
+
+    try:
+        resp = httpx.post(
+            f"{github_app.API}/app/installations/{installation_id}/access_tokens",
+            headers={"Authorization": f"Bearer {jwt_token}",
+                     "Accept": "application/vnd.github+json"},
+            json={"repositories": [repo_name], "permissions": dict(github_app.PERMISSIONS)},
+            timeout=_TOKEN_TIMEOUT)
+    except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+        raise DrainRefused(
+            f"the box could not reach GitHub to mint a token: {type(exc).__name__}") from exc
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status not in (200, 201):
+        raise DrainRefused(f"GitHub refused the token mint ({status})")
+    try:
+        body = resp.json()
+    except (ValueError, TypeError) as exc:
+        raise DrainRefused("GitHub's answer could not be read") from exc
+    token = str(body.get("token") or "") if isinstance(body, dict) else ""
+    raw_expiry = str(body.get("expires_at") or "") if isinstance(body, dict) else ""
+    if not token or not raw_expiry:
+        raise DrainRefused("GitHub's answer carried no token or expiry")
+    try:
+        expires = datetime.fromisoformat(raw_expiry.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise DrainRefused("GitHub's answer carried an unreadable expiry") from exc
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return token, min(expires, now + TOKEN_TTL)
+
+
+def grant_github_token(db: Session, *, project_id: str, agent_id: str, api_key_id: str,
+                       drain_ref: str = "", scope_ref: str = "", host: str,
+                       host_id: str | None = None,
+                       allowed_project_ids: Iterable[str] | None = None,
+                       now: datetime | None = None) -> dict:
+    """Mint one installation token for a drain host, on its drain credential.
+
+    Refusals name which gate failed: no App connected, a repository the App does not reach
+    (`not_installed` is GitHub saying no; a failure to ask is said as that, never as "no"),
+    a drain with no repository, or a host that did not declare itself. The grant is recorded
+    with the host, the credential and the time; the token itself is returned here only.
+    """
+    from app.services import github_app
+
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    if (drain_ref or "").strip():
+        drain = get(db, project_id, drain_ref)
+    elif (scope_ref or "").strip():
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
+        if drain is None:
+            raise DrainNotFound(f"{key} is in no drain")
+    else:
+        raise DrainRefused("name the drain, or the scope this host serves")
+    name = (host or "").strip()[:128]
+    if not name:
+        raise DrainRefused("declare the host this token is for")
+    row = github_app.get_row(db)
+    if not github_app.connected(row):
+        raise DrainRefused(
+            "no GitHub App is connected to this box — connect one in Settings → GitHub")
+    rhost, owner, rname = _token_repository(db, drain)
+    if rhost != "github.com":
+        raise DrainRefused(f"{rhost} is not GitHub, so a GitHub App cannot reach it")
+    try:
+        jwt_token = github_app.app_jwt(row)
+    except github_app.GitHubAppError as exc:
+        raise DrainRefused(str(exc)) from exc
+    answer = github_app.ask_installation(jwt_token, owner, rname)
+    if answer["state"] == "not_installed":
+        raise DrainRefused(f"the App is not installed on {owner}/{rname}")
+    if answer["state"] != "reachable":
+        raise DrainRefused(
+            f"could not ask GitHub whether the App reaches {owner}/{rname}: {answer['detail']}")
+    token, expires = _mint_installation_token(jwt_token, answer["installation_id"], rname, now)
+    # Expired rows are dead on GitHub's side; the table holds only what revocation can act on.
+    # synchronize_session=False: SQLite hands the column back naive, and the in-Python
+    # evaluator cannot compare it against an aware `now` (the SQL side compares fine).
+    db.execute(delete(DrainToken).where(DrainToken.expires_at <= now)
+               .execution_options(synchronize_session=False))
+    db.add(DrainToken(
+        id=f"dtk_{uuid.uuid4().hex[:12]}", drain_id=drain.id, api_key_id=api_key_id,
+        agent_id=agent_id, host=name, host_id=_host_id_token(host_id) or None,
+        repository=f"{owner}/{rname}", installation_id=answer["installation_id"],
+        token=secret_store.encrypt(token), granted_at=now, expires_at=expires))
+    db.commit()
+    return {
+        "token": token,
+        "expires_at": expires.isoformat(),
+        "repository": f"{owner}/{rname}",
+        "kind": "app",
+        "identity": f"{row.slug}[bot]" if row.slug else f"app:{row.app_id}",
+        "app": {"slug": row.slug, "name": row.name, "owner": row.owner},
+    }
+
+
+def revoke_github_tokens_for_key(db: Session, key_id: str, *,
+                                 now: datetime | None = None) -> dict:
+    """Revoke on GitHub every unexpired token minted on this credential (owner decision 7).
+
+    Best effort per token: a GitHub failure must not undo the credential's revocation, and a
+    token GitHub would not revoke is left UNREVOKED with the problem named — a failed revoke
+    must not read as a dead token. Expired rows are swept: GitHub has already killed them.
+    """
+    from app.services import github_app
+
+    now = now or datetime.now(timezone.utc)
+    rows = db.scalars(select(DrainToken).where(
+        DrainToken.api_key_id == key_id, DrainToken.revoked_at.is_(None),
+        DrainToken.expires_at > now)).all()
+    revoked, problems = 0, []
+    for row in rows:
+        token = secret_store.decrypt(row.token)
+        if not token:
+            row.revoke_problem = ("the stored token could not be read — "
+                                  "SECRET_ENCRYPTION_KEY may have been rotated")
+            problems.append(f"{row.repository}: {row.revoke_problem}")
+            continue
+        try:
+            resp = httpx.delete(
+                f"{github_app.API}/installation/token",
+                headers={"Authorization": f"token {token}",
+                         "Accept": "application/vnd.github+json"},
+                timeout=_TOKEN_TIMEOUT)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            detail = ""
+        except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+            status, detail = 0, f"the box could not reach GitHub: {type(exc).__name__}"
+        if status == 204:
+            row.revoked_at = now
+            row.revoke_problem = ""
+            revoked += 1
+        else:
+            row.revoke_problem = detail or f"GitHub answered {status}"
+            problems.append(f"{row.repository}: {row.revoke_problem}")
+    db.execute(delete(DrainToken).where(DrainToken.expires_at <= now)
+               .execution_options(synchronize_session=False))
+    db.commit()
+    return {"revoked": revoked, "failed": len(problems), "problems": problems}

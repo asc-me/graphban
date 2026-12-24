@@ -70,9 +70,7 @@ def _weight_gaps(files, weights, limit=25):
     it (GRPH-2630): `partition` already gives an unknown file the median, so a typed median
     changes nothing about the split and only silences this nudge. The median of an odd table
     is one of its entries, so a measured file can sit there too — the message says "possibly"."""
-    at = round(median(weights.values()), 2) if weights else None
-    missing = [f for f in files if f not in weights]
-    at_median = [f for f in files if f in weights and round(weights[f], 2) == at]
+    missing, at_median, at = sharding.unweighted_split(files, weights)
     if len(missing) + len(at_median) <= limit:
         return None
     return (f"{len(missing) + len(at_median)} files are unweighted (limit {limit}); "
@@ -82,19 +80,84 @@ def _weight_gaps(files, weights, limit=25):
             "into shard_weights.json does not count as a weight.")
 
 
+def _decoy_weights():
+    """Measured stand-ins whose median is 51.0, so a fixture file is not sitting on it."""
+    return {f"tests/test_ref_{i}.py": float(i) for i in range(1, 102)}
+
+
 def test_every_test_file_has_a_weight():
-    """Not a correctness rule (unknown files get the median), a freshness nudge: a file
-    with no weight means the weights are due a refresh from a timed run. Reads the committed
-    Postgres table, not the SQLite overlay."""
-    weights = json.loads(Path(sharding.__file__).with_name("shard_weights.json").read_text())
-    gaps = _weight_gaps(_FILES, weights)
-    assert gaps is None, gaps
+    """A pull request is not failed by main's unweighted count (GRPH-2771).
+
+    Main already has 25 unweighted files — the old limit — and the PR adds one more with
+    no weight. The head is 26, which is what used to fail this test for a change the PR
+    did not cause. The verdict stays green and the summary names only the new file.
+    Sabotage: in `pr_weight_verdict`, set `failed = head_count > limit` and this assert
+    on `failed` goes red.
+    """
+    base = [f"tests/test_main_{i}.py" for i in range(25)]
+    new = "tests/test_added_by_pr.py"
+    weights = _decoy_weights()
+    verdict = sharding.pr_weight_verdict(base, [*base, new], weights, weights)
+    assert verdict["failed"] is False
+    assert verdict["main_unweighted_count"] == 25
+    assert verdict["main_over_limit"] is False
+    assert verdict["head_unweighted_count"] == 26
+    assert verdict["new_unweighted"] == [new]
+    summary = sharding.weight_summary(verdict)
+    assert new in summary and "not failed" in summary
+    assert "test_main_0.py" not in summary
+
+
+def test_main_past_25_does_not_fail_the_pr():
+    """Passing 25 is more than 25, and it still does not fail the pull request.
+
+    It is the signal CI uses to file one refresh item. The PR's new file is named; main's
+    twenty-six are not listed as the PR's."""
+    base = [f"tests/test_main_{i}.py" for i in range(26)]
+    new = "tests/test_added_by_pr.py"
+    weights = _decoy_weights()
+    verdict = sharding.pr_weight_verdict(base, [*base, new], weights, weights)
+    assert verdict["failed"] is False
+    assert verdict["main_unweighted_count"] == 26
+    assert verdict["main_over_limit"] is True
+    assert verdict["new_unweighted"] == [new]
+    summary = sharding.weight_summary(verdict, item_key="GRPH-L-refresh")
+    assert "Refresh item: GRPH-L-refresh" in summary
+    assert "Main has 26 unweighted" in summary
+    # Nothing named, and no note, must not read as "no item was needed".
+    assert "No refresh item was named" in sharding.weight_summary(verdict)
+
+
+def test_a_new_file_typed_at_the_median_is_named_and_a_measured_one_is_not():
+    weights = _decoy_weights()
+    at = round(median(weights.values()), 2)
+    typed = "tests/test_typed_median.py"
+    measured = "tests/test_measured_new.py"
+    head_weights = {**weights, typed: at, measured: 7.25}
+    assert round(median(head_weights.values()), 2) == at
+    verdict = sharding.pr_weight_verdict(
+        [], [typed, measured], weights, head_weights)
+    assert verdict["failed"] is False
+    assert verdict["new_unweighted"] == [typed]
+    assert measured not in sharding.weight_summary(verdict)
+
+
+def test_ci_warns_about_shard_weights_without_failing_the_gate():
+    """The warning is a step in the existing `ci` job, not a new job, and it cannot turn
+    a green suite red: `continue-on-error` plus a script that exits 0."""
+    yml = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml").read_text()
+    start = yml.index("name: Warn when shard weights are stale")
+    step = yml[start:yml.index("name: Record the commit this run observed", start)]
+    assert "scripts/shard_weight_refresh.py" in step
+    assert "if: always()" in step
+    assert "continue-on-error: true" in step
+    assert "${{" not in step.split("run:", 1)[1]
 
 
 def test_a_typed_median_counts_as_unweighted():
     """GRPH-2630: more than 25 files entered at exactly the median fail the check; the same
     files at measured values do not count. Sabotage: drop the median comparison in
-    `_weight_gaps` and the first assert fails."""
+    `unweighted_split` and the first assert fails."""
     base = {f"tests/test_ref_{i}.py": float(i) for i in range(1, 102)}  # median 51.0
     typed = [f"tests/test_typed_{i}.py" for i in range(26)]
     guessed = {**base, **{f: 51.0 for f in typed}}

@@ -461,6 +461,9 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
             if request.url.path == "/api/fleet/watcher-attempts":
                 calls.append(("watcher-attempts", dict(request.url.params)))
                 return httpx.Response(200, json={"attempts": []})
+            if request.url.path == "/api/fleet/spend-limits":
+                return httpx.Response(200, json={"deployment": None, "org": None,
+                                                 "org_basis": "none stated"})
             return httpx.Response(200, json={})
         body = json.loads(request.content)
         if request.url.path == "/api/fleet/attempts":
@@ -594,7 +597,7 @@ def test_main_on_stuck_needs_a_project(git_repo, monkeypatch, capsys):
     from gbfleet import service as service_mod
 
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
-    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a: "")
+    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a, **k: "")
     code = cli.main(["until", "--on", "stuck", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--adapter", "claude"])
     assert code == 2 and "--project is required" in capsys.readouterr().err

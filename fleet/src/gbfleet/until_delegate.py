@@ -1246,7 +1246,8 @@ def _joined(cluster: dict) -> list[str]:
 
 def plan(planner: Graphban, prd: str | None, max_workers: int,
          repo: Path | None = None, base: str = "", line: str | None = None,
-         acknowledge_reach: set[str] | None = None) -> dict:
+         acknowledge_reach: set[str] | None = None, *,
+         host: str = "", wave: str = "wave") -> dict:
     """What this wave WOULD delegate, without delegating it (GRPH-819).
 
     Reported after a real wave: "you cannot ask what a wave would delegate before it does —
@@ -1266,6 +1267,12 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     free, blocked = _free_and_blocked(clusters)
     would = [c for c in free[:max_workers]]
     outside_rows, no_file_rows = _scope_rows(planner, free, repo, base)
+    # GRPH-2776. The names a cut in this clone would take, one per seat the plan
+    # would hand out. Present only when the caller names the host: a plan with no
+    # host still prints what it printed before. Two clones of one machine pass the
+    # same host id and get disjoint names, because the clone id is part of each.
+    branches = (wt_mod.planned_branches(repo, wave or "wave", host, len(would))
+                if repo is not None and host else None)
     return {
         "prd": prd or None,
         "line": line or None,
@@ -1315,6 +1322,7 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
             "acknowledge_reach": sorted(
                 {str(i).strip() for i in acknowledge_reach if str(i).strip()}),
         }),
+        **({} if branches is None else {"branches": branches}),
     }
 
 
@@ -1696,9 +1704,16 @@ def _recheck_holds(planner: Graphban, held: dict[str, list[str]], delegated: set
     Still missing stays held. A dependency that is not done stays held too
     (GRPH-1605): reopen_on_red drops it out of the done-but-unmerged set, and that
     absence used to read as "in origin/main".
+
+    GRPH-2778. The forge can say MERGED while this clone's `origin/main` is still the
+    commit from wave start. Fetch that ref before the check, so "in origin/main" is the
+    commit the cut will rev-parse, not a stale tracking ref the PR state papered over.
     """
     if not base or repo is None:
         return
+    remote = wt_mod.remote_for(repo)
+    if remote and base.startswith(f"{remote}/"):
+        wt_mod.refresh_ref(repo, remote, base)
     for item_id in list(held):
         rework = _dependencies_not_done(planner, item_id)
         if rework:
@@ -2168,6 +2183,26 @@ def _session_holder(details: dict, live: list | None) -> object | None:
     return None
 
 
+def _candidate_in_merge_set(merger: Merger, details: dict) -> bool:
+    """Whether this candidate may name a dependency as a merge (GRPH-2729).
+
+    `scopes is None` is a `--prd` or `--line` wave: a hold outside that one scope
+    is still the merge that clears it. A drain replaces `scopes` every cycle from
+    the merge choice, including the empty set when no PRD opted into
+    `watcher_merge`. A candidate outside that set opens a PR and does not merge,
+    so its dependency is not handed to the merger.
+    """
+    scopes = merger.scopes
+    if scopes is None:
+        return True
+    prds, lines = scopes
+    line = str(details.get("line_id") or "")
+    if line and line in lines:
+        return True
+    prd = str(details.get("prd_id") or "")
+    return bool(prd) and prd in prds
+
+
 def _delegate_next(
     planner: Graphban,
     agent_id: str,
@@ -2426,7 +2461,11 @@ def _delegate_next(
                 delegated.add(candidate)
                 if held is not None:
                     held[candidate] = [str(d.get("id") or "") for d in absent]
-                if merger is not None:
+                # GRPH-2729. A candidate whose own PRD is outside the drain's merge set
+                # does not hand its dependency to the merger. The merger is enabled on
+                # every shared drain (`--merge --follow-watcher-merge`); naming the hold
+                # anyway landed a PRD that never opted in.
+                if merger is not None and _candidate_in_merge_set(merger, details):
                     merger.note_hold(absent)
                 continue
             for row in unknown:

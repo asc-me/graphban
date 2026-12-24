@@ -1,5 +1,6 @@
 import { BoxNotice } from "@/features/home/BoxHealth";
 import { LinkedProjectsCard } from "@/features/home/LinkedProjectsCard";
+import { ConnectedReposCard } from "@/features/settings/ConnectedReposCard";
 import { StartupPromptsWidget, graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
 import {
   Activity,
@@ -285,6 +286,8 @@ export function ProjectHome() {
             lessons={lessons}
             online={online}
           />
+
+          <ConnectedReposCard projectId={projectId} />
 
           {hosted && (
             <Dependencies

@@ -63,7 +63,13 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0295"]
+    assert script.get_heads() == ["0301"]
+    assert script.get_revision("0301").down_revision == "0300"  # GRPH-2722, key adoption
+    assert script.get_revision("0300").down_revision == "0299"  # GRPH-2720, key owners
+    assert script.get_revision("0299").down_revision == "0298"  # GRPH-2719, sign-in sessions
+    assert script.get_revision("0298").down_revision == "0297"  # GRPH-2715, attempt token source
+    assert script.get_revision("0297").down_revision == "0296"  # GRPH-2632, drain installation tokens
+    assert script.get_revision("0296").down_revision == "0295"  # GRPH-2656, archive posted bench scratch
     assert script.get_revision("0295").down_revision == "0294"  # GRPH-2689, project repositories
     assert script.get_revision("0294").down_revision == "0293"  # GRPH-2690, item repo
     assert script.get_revision("0293").down_revision == "0292"  # GRPH-2633, drain GitHub rate limits

@@ -48,6 +48,7 @@ import time
 import xml.etree.ElementTree as ET  # nosec B405
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .hostos import WINDOWS, is_owner_only, restrict_to_owner, user_tag
 from .state import repo_root
@@ -766,12 +767,33 @@ _NOTHING_TO_RUN = (
 )
 
 
-def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+def _silent_cap_refusal(adapter: str, able: list[str]) -> str:
+    return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+            "reached and would only look like protection. "
+            + (f"Adapters that report: {', '.join(able)}" if able else ""))
+
+
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
+                    cap_required: bool = True) -> str:
     """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
 
-    One event per watcher, a spend cap chosen by the person installing it (no default, so
-    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
-    cap over a vendor that prints no result record can never be reached.
+    One event per watcher. `cap_required` (the default) is the old install refusal: an
+    adapter that reports tokens had to name `--cap`. `make_plan` passes `cap_required=False`
+    (GRPH-2750), and `gbfleet until --on` does the same (GRPH-2746). With no `--cap` the
+    deployment and org limits bind, and with none stated there is no ceiling. Deleting
+    that argument from `make_plan` puts the required-cap sentence back.
+
+    A known adapter that does not report tokens, with no `--cap`, installs and runs
+    (GRPH-2747). There is no ceiling to pretend to enforce, and its attempts stay
+    unreported rather than a measured zero. `--cap` on that adapter is still refused:
+    a cap over a vendor that prints no result record can never be reached. An unknown
+    name is not that case — it is still refused, with or without a cap.
+
+    An org or deployment ceiling is not known here. The spend gate reads it each cycle.
+    While one is in force on this adapter, the gate pauses and posts a notice naming
+    the limit, instead of counting the window as zero and spending past it unseen
+    (GRPH-2749). A limit that was absent when the process started and appears on a
+    later cycle is that pause, not a second refusal at argv time.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
@@ -782,15 +804,19 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
-    if not cap or cap < 1:
+    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
+    vendor = adapter.partition(":")[0]
+    reports = reports_tokens(vendor)
+    silent = vendor in ADAPTERS and not reports
+    stated = bool(cap) and cap >= 1
+    able = sorted(n for n in ADAPTERS if reports_tokens(n))
+    if stated and not reports:
+        return _silent_cap_refusal(adapter, able)
+    if cap_required and not stated and not silent:
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")
-    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
-    if not reports_tokens(adapter.partition(":")[0]):
-        able = sorted(n for n in ADAPTERS if reports_tokens(n))
-        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
-                "reached and would only look like protection. "
-                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    if not reports and not silent:
+        return _silent_cap_refusal(adapter, able)
     return ""
 
 
@@ -842,9 +868,16 @@ def make_plan(
         cap = _value_of(until_args, "--cap")
         problem = watcher_refusal(
             ons, int(cap) if cap and cap.isdigit() else None,
-            _value_of(until_args, "--adapter") or "")
+            _value_of(until_args, "--adapter") or "",
+            cap_required=False)
         if problem:
             raise Refused(problem)
+    if "--strict-spend" in until_args and not ons:
+        # `until` refuses the flag without --on at every start; a unit carrying it would be
+        # a service that fails on every restart (GRPH-2713).
+        raise Refused(
+            "--strict-spend needs --on: it changes a standing watcher's spend hold, and a "
+            "unit without --on drains one scope and has none")
     if _value_of(until_args, "--drain") and (
             _value_of(until_args, "--prd") is not None or "--line" in until_args
             or any(a.startswith("--line=") for a in until_args)):
@@ -1375,7 +1408,36 @@ def _load_existing(name: str, kind: str, path: Path) -> str:
     return out
 
 
-def install(plan: Plan, api_key: str) -> Installed:
+def _print_err(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def push_check(repo: Path) -> tuple[bool | None, str]:
+    """GRPH-2640. Can `repo` create a branch on its remote? `(answer, line to print)`.
+
+    The same probe `until` runs at start (`doctor.probe_push`): a dry-run push of a new
+    ref. None when there is no remote to ask. The line is a fixed sentence plus the remedy;
+    none of git's text, which can carry a credential.
+    """
+    # Imported here: doctor imports this module.
+    from . import doctor as doctor_mod
+    from .worktree import remote_for
+
+    try:
+        remote = remote_for(repo)
+    except Exception:  # noqa: BLE001 - a check that cannot run is said, never raised
+        remote = ""
+    if not remote:
+        return None, f"push check: {repo} has no remote to push to; not checked"
+    probe = doctor_mod.probe_push(repo, remote)
+    if probe.ok:
+        return True, f"push check: {remote} accepts a new branch from {repo}"
+    return False, (f"push check FAILED ({probe.cause}): {probe.detail}. A drain here spawns "
+                   f"no builder until it can push. {probe.remedy}")
+
+
+def install(plan: Plan, api_key: str, *,
+            report: Callable[[str], None] | None = None) -> Installed:
     """Write, load, and then ask the supervisor whether it is actually running.
 
     **Accepted is not running**, on both platforms. `launchctl bootstrap` returning 0 means
@@ -1417,9 +1479,16 @@ def install(plan: Plan, api_key: str) -> Installed:
             "refusing to write a unit that would carry a credential: "
             + "; ".join(leaked)
             + ". A unit file is world-readable; the key belongs in the environment file")
+    # GRPH-2640. Before anything is written: a drain whose push credential is read-only
+    # fails every new-branch spawn, and nothing said so. Reported, not refused — a
+    # review-only drain needs no push — and printed now, then again as a warning.
+    pushable, push_line = push_check(plan.repo)
+    (report or _print_err)(push_line)
     # A borrowed credential is never written: the file belongs to the service that owns it,
     # and a second copy of the same key is what `--credential` exists to avoid (GRPH-2293).
     warnings = [] if plan.credential else write_env(plan, api_key)
+    if pushable is False:
+        warnings.append(push_line)
     plan.log_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.write_bytes(unit)
@@ -2313,7 +2382,7 @@ def value_of(args: list[str], flag: str) -> str | None:
     return _value_of(args, flag)
 
 
-def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
+def uninstall(name: str = DEFAULT_NAME, *, kind: str = "", keep_env: bool = False) -> list[str]:
     """Stop it and remove what was written. Returns what was actually removed.
 
     **The environment file goes too** — when this unit wrote it. It exists only to feed this
@@ -2322,6 +2391,11 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     another service's file, and deleting it would break that service: it is left alone, and
     so is any `<name>.env` the borrowing unit never wrote. On Windows the cmd runner that
     sources it is removed with it.
+
+    This deletes files only; it never asks the server anything. `uninstall_revoking` is the
+    command's path: it revokes the key this service was minted first (GRPH-2697), and passes
+    `keep_env=True` when that revoke did not happen, so the file is not deleted while the key
+    it holds is still live.
     """
     found = host()
     kind = kind or found.kind
@@ -2340,7 +2414,7 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
         _run(["schtasks", "/Delete", "/TN", task_name(name), "/F"])
     else:
         _run(["systemctl", "--user", "disable", "--now", unit_name(name)])
-    paths = [unit] if borrowed else [unit, env_path_for(name)]
+    paths = [unit] if borrowed or keep_env else [unit, env_path_for(name)]
     if kind == "schtasks":
         paths.append(runner_path_for(name))
     for path in paths:
@@ -2350,3 +2424,106 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     if kind == "systemd":
         _run(["systemctl", "--user", "daemon-reload"])
     return removed
+
+
+@dataclass
+class Uninstalled:
+    """What `uninstall_revoking` did. `lines` go to stdout, `problems` to stderr; any problem
+    means the service's own key is still live and the command exits non-zero."""
+
+    removed: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def uninstall_revoking(name: str = DEFAULT_NAME, *, kind: str = "") -> Uninstalled:
+    """`gbfleet service uninstall`: revoke the key minted for this service, then remove it.
+
+    GRPH-2697. Deleting `<name>.env` without asking the server left a credential with no
+    expiry valid for anyone holding a copy. So, before the file goes:
+
+    - **Only a key gbfleet minted for this service is revoked**, named by the id `drain
+      create` recorded beside it (`<name>.key-id`), through the same checks `drain remove`
+      uses (`drain.resolve_key_id`). A key from `$GBFLEET_API_KEY` has no record: it is the
+      person's own, and is never revoked. A borrowed credential (`--credential`) belongs to
+      another service and is neither revoked nor removed. A key another installed service's
+      env file also holds is not revoked: that would stop the other service.
+    - **Revoke, then delete.** When the revoke cannot happen — no server, no session, a
+      record that does not check out — the unit is still stopped and removed, but the env
+      file and its record are kept, the problem says the key is still live and how to revoke
+      it, and the caller exits non-zero. Running uninstall again retries.
+    """
+    found = host()
+    kind = kind or found.kind
+    if not kind:
+        raise Refused(found.why)
+    from . import client as client_mod
+    from . import drain as drain_mod
+
+    done = Uninstalled()
+    env = env_path_for(name)
+    # Read BEFORE the unit goes: the borrowing and the server both live in it.
+    borrowed = borrowed_credential(name, kind)
+    record = drain_mod.key_id_path(name)
+    recorded = "" if borrowed else drain_mod._recorded_key_id(name)
+    keep_env = False
+    if borrowed:
+        done.lines.append(f"key: borrowed from {borrowed!r}; not revoked, and its file is "
+                          "left alone")
+    elif not recorded:
+        if env.exists():
+            done.lines.append(f"key: not revoked: no {record.name} records a key gbfleet "
+                              "minted for this service, so the key in its file is yours "
+                              f"(from ${API_KEY_ENV}). Revoke it in Settings > API keys if "
+                              "nothing else uses it")
+    else:
+        key = drain_mod._read_key(env)
+        others = drain_mod.sharers(name, key, kind) if key else []
+        if others:
+            done.lines.append(f"key: {recorded} NOT revoked: the env file of "
+                              f"{', '.join(others)} holds the same key, and revoking it "
+                              "would stop them")
+        else:
+            args = until_args_of(name, kind) or []
+            server = value_of(args, "--server") or client_mod.gban_url()
+            why = _revoke_recorded(drain_mod, client_mod, server, name, key, kind, done)
+            if why:
+                keep_env = True
+                done.problems.append(
+                    f"key {recorded} was NOT revoked and is still LIVE: {why}. Revoke it in "
+                    f"Settings > API keys, or run `gbfleet service uninstall --name {name}` "
+                    f"again once that is fixed. {env} is kept until then")
+        key = ""
+    done.removed = uninstall(name, kind=kind, keep_env=keep_env)
+    if not keep_env and not borrowed:
+        try:
+            record.unlink()
+            done.removed.append(str(record))
+        except OSError:
+            pass
+    return done
+
+
+def _revoke_recorded(drain_mod, client_mod, server: str, name: str, key: str, kind: str,
+                     done: Uninstalled) -> str:
+    """Revoke `name`'s recorded key on `server`. "" when revoked, else why it was not."""
+    try:
+        ledger = drain_mod.open_ledger(server)
+    except client_mod.NoSession as exc:
+        return f"{exc}; run `gban --server {server} login` first"
+    except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+        return f"cannot reach the server: {exc}"
+    lookup = drain_mod.resolve_key_id(ledger, name, key, kind)
+    if not lookup.key_id:
+        return lookup.why
+    try:
+        ledger.revoke_key(lookup.key_id)  # type: ignore[attr-defined]
+    except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+        return f"the revoke failed: {exc}"
+    shown = f", prefix {lookup.prefix}" if lookup.prefix else ""
+    done.lines.append(f"key: revoked {lookup.key_id}{shown}")
+    return ""

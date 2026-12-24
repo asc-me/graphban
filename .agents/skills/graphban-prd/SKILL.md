@@ -27,6 +27,8 @@ Recording an answer with `update_prd` replaces markdown and leaves the PRD in `d
 
 `decompose_prd` with `create` false first. One proposed task per uncovered section. The task carries the section's framing, so the worker does not also read the PRD. Framing sections are tasks only when `include_prose` is true. `create` true files them once the grill has approved the PRD.
 
+A decompose bug adds the PRD body to `backend/tests/fixtures/prds/` and a rule if none catches it. Do that in the same pull request as the fix, when you file the bug. `gban prd export GRPH-Pnnn --corpus` writes the approved baseline; a later revision of the PRD does not change the file. Add the rule in `backend/tests/decompose_rules.py` only when none of the existing rules catches the miss. A separate one-PRD decompose test file is refused in review. A reviewer bounces a decompose fix whose pull request does not add the corpus file. Adding the file is required, not a recommendation.
+
 ## Rebaseline
 
 `request_rebaseline(reason_type, reason)` in your own words. `reason_type` is `learning`, `scope-change`, or `correction`. It reopens the grill. The current baseline governs until a new one is earned. Adding a section is a new PRD. A closed PRD is refused.

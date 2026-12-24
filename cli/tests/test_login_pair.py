@@ -27,19 +27,29 @@ def test_pair_prints_code_then_stores_the_approvers_session(home, monkeypatch, c
     answers = iter([{"status": "pending"},
                     {"status": "approved", "refresh_token": "r", "access_token": "a",
                      "email": "approver@example.com"}])
+    seen: list[dict] = []
+
+    def poll(url, dev, **kw):
+        seen.append(kw)
+        return next(answers)
+
     monkeypatch.setattr(cli_mod, "pair_start", lambda url: START)
-    monkeypatch.setattr(cli_mod, "pair_poll", lambda url, dev: next(answers))
+    monkeypatch.setattr(cli_mod, "pair_poll", poll)
     assert main(["--server", "http://gb.invalid", "login", "--pair"]) == 0
     err = capsys.readouterr().err
     assert "ABCD-EFGH" in err
     assert config.session()["refresh_token"] == "r"
     assert config.session()["user"] == "approver@example.com"
+    from gban import machine as machine_mod
+    ident = machine_mod.identity()
+    assert seen and seen[0]["machine_id"] == ident["machine_id"]
+    assert seen[0]["label"] == ident["label"]
 
 
 def test_pair_refused_code_stores_nothing(home, monkeypatch):
     monkeypatch.setattr(cli_mod, "pair_start", lambda url: START)
 
-    def boom(url, dev):
+    def boom(url, dev, **_k):
         raise Refused(400, "expired")
     monkeypatch.setattr(cli_mod, "pair_poll", boom)
     assert main(["--server", "http://gb.invalid", "login", "--pair"]) == 1

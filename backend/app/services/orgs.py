@@ -270,6 +270,14 @@ def remove_member(db: Session, org_id: str, user_id: str, *, actor: User) -> dic
             dropped.append(m.project_id)
             db.delete(m)
     db.delete(seat)
+    from app.security.apikey import revoke_person_keys
+    from app.services import sessions as sessions_svc
+
+    # Spec: removing a person revokes their sessions and the keys those sessions
+    # and that person own. Org-owned keys keep working. Person keys first, so
+    # the act recorded is owner_ending rather than the session sign-out that follows.
+    revoke_person_keys(db, user_id, org_id=org_id, commit=False)
+    sessions_svc.revoke_all(db, user_id)
     db.commit()
     return {"removed_role": seat.role, "projects_revoked": dropped}
 
@@ -702,6 +710,11 @@ def leave_org(db: Session, org_id: str, user: User) -> dict:
             db.delete(m)
     role = seat.role
     db.delete(seat)
+    from app.security.apikey import revoke_person_keys
+    from app.services import sessions as sessions_svc
+
+    revoke_person_keys(db, user.id, org_id=org_id, commit=False)
+    sessions_svc.revoke_all(db, user.id)
     db.commit()
     return {"removed_role": role, "projects_revoked": dropped}
 
@@ -741,3 +754,26 @@ def set_org_handle(db: Session, org: Organization, user: User, handle: str) -> O
     handles_svc.write_holds(db, user, old, [org.id])
     db.commit()
     return seat
+
+
+def delete_org(db: Session, org_id: str) -> dict:
+    """Delete an organization and revoke every org-owned key at once (GRPH-P137).
+
+    Projects keep their rows with `org_id` cleared so the tenant's work is not
+    destroyed with the org; memberships and the org row go. Org-owned keys are
+    revoked before the row disappears, so a key used minutes before fails its
+    next call with `owner_ending`.
+    """
+    from app.security.apikey import revoke_org_keys
+
+    org = db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(404, "organization not found")
+    revoked = revoke_org_keys(db, org_id, commit=False)
+    for project in db.scalars(select(Project).where(Project.org_id == org_id)):
+        project.org_id = None
+    for seat in list(db.scalars(select(OrgMembership).where(OrgMembership.org_id == org_id))):
+        db.delete(seat)
+    db.delete(org)
+    db.commit()
+    return {"id": org_id, "keys_revoked": revoked}

@@ -65,6 +65,8 @@ def _wire(monkeypatch, gh):
     monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose_mod, "_gh", fake_gh)
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a, **k: 2)
+    monkeypatch.setattr(sup.wt_mod, "count_beyond_base", lambda *a, **k: 2)
+    monkeypatch.setattr(sup.wt_mod, "branch_ref", lambda repo, branch: branch)
     monkeypatch.setattr(propose_mod, "title_subject", lambda *a, **k: "subject")
     monkeypatch.setattr(sup, "_branch_head", lambda *a: REVIEWED)
     monkeypatch.setattr(observe, "emit", lambda event, **kw: events.append((event, kw)))
@@ -133,7 +135,16 @@ def test_a_rate_limited_create_leaves_the_item_for_the_reset(monkeypatch):
     shown = datetime.fromtimestamp(reset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def gh(args):
-        if args[:2] == ("pr", "create") or args[:1] == ("api",):
+        if args[:2] == ("pr", "create"):
+            return _rate(args, reset)
+        if args[:1] == ("api",):
+            if "pulls?state=" in " ".join(args):
+                # The merged listing is a conditional REST read (GRPH-2635). Answer it
+                # readably empty — the PR really is absent — so the create is attempted
+                # and dies on the limit, which is what this test is about. A rate-limited
+                # listing would legitimately withhold the create (GRPH-1752).
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0, 'HTTP/2.0 200 OK\r\nETag: "e"\r\n\r\n[]', "")
             return _rate(args, reset)
         return subprocess.CompletedProcess(
             ["gh", *args], 1, "", 'no pull requests found for branch "gb/p133-2628"')

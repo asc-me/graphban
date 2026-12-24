@@ -941,15 +941,63 @@ def test_an_older_roster_is_judged_by_what_the_agent_authored(
 # `adopt.sweep`, which is what `gc` is and what `up`/`until`/`mcp` run at startup.
 
 
+# GRPH-2485. Every `_dead_pid()` child stays referenced until its test has finished.
+# On Windows the pid of an exited process is not handed out again while a handle to it
+# is open, and `Popen` holds one until the object is collected — so dropping it on
+# return let Windows give that pid to the next process on the runner (an xdist
+# neighbour's child, a `git` call, `tasklist` itself), and `_reap_one` then rightly kept
+# the tree for a "live" pid. tasklist does not list an exited process whose handle is
+# still open, so the pinned pid reads as dead. POSIX has no equivalent: the wait() has
+# already reaped it, and an unreaped zombie would answer `kill(pid, 0)` as alive.
+_PINNED_DEAD: list[subprocess.Popen] = []
+
+
+@pytest.fixture(autouse=True)
+def _release_dead_pids():
+    yield
+    _PINNED_DEAD.clear()
+
+
 def _dead_pid() -> int:
-    """A pid that was ours and is not any more.
+    """A pid that was ours and is not any more — and, on Windows, cannot become anybody
+    else's before the test's assertions have run (see `_PINNED_DEAD`).
 
     The takeover tests above plant a made-up large number, which answers the same
     question. A real exited child is what `gc` actually meets, so that is what these use.
     """
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait(timeout=30)
+    _PINNED_DEAD.append(proc)
     return proc.pid
+
+
+def _why_left(lines: list[str], tree) -> str:
+    """The sweep's own reason for the tree, for the FIRST line of a failure.
+
+    A CI bounce carries only pytest's `FAILED <id> - <first line>`, and four different
+    paths in `adopt._sweep_records`/`_reap_one` leave a tree standing. Lines naming this
+    tree's branch or path come first; with none, every line the sweep wrote.
+    """
+    mine = [ln for ln in lines if tree.branch in ln or str(tree.path) in ln]
+    picked = mine or lines
+    if not picked:
+        return "(the sweep wrote no line at all: it never reached this repository)"
+    return " | ".join(picked)
+
+
+def _record_sweeps(monkeypatch) -> list[str]:
+    """Every line every `adopt.sweep` call returned. `up` and `until` send them to
+    `observe.emit`, which is not where a failing assertion can read them."""
+    seen: list[str] = []
+    real = adopt.sweep
+
+    def recording(*args, **kwargs):
+        swept = real(*args, **kwargs)
+        seen.extend(swept.lines)
+        return swept
+
+    monkeypatch.setattr(adopt, "sweep", recording)
+    return seen
 
 
 def _snap(tree, pid: int, slot: str = "1", log_dir: str = "") -> Snapshot:
@@ -1460,7 +1508,7 @@ def test_gc_leaves_a_path_git_does_not_list_as_a_worktree(
 
 
 def test_up_sweeps_the_repositories_it_does_not_own(
-    git_repo: Path, other_repo: Path, tmp_path: Path, scripts, state: Path
+    git_repo: Path, other_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch
 ):
     """THE CALL, for `up`. The sweep walks the state directory rather than `--repo`,
     because the trees that need it belong to the clone this supervisor was never started
@@ -1476,17 +1524,18 @@ def test_up_sweeps_the_repositories_it_does_not_own(
     theirs.mkdir()
     tree = create(other_repo, theirs / "wave-1", "wave", "1")
     save(adopt.children_path(other_repo, state), [_snap(tree, _dead_pid())])
+    swept = _record_sweeps(monkeypatch)
 
     up(git_repo, _seats(1), _factory(scripts, "works_then_exits"), _server(workspace),
        limits=Limits(max_workers=1), state=state, workspace=workspace, poll=0.05)
 
     assert not tree.path.exists(), (
-        f"up left {other_repo.name}'s abandoned tree standing — the sweep never reached "
-        "a repository other than its own --repo")
+        f"up left {other_repo.name}'s abandoned tree standing; sweep said: "
+        f"{_why_left(swept, tree)}")
 
 
 def test_until_sweeps_the_repositories_it_does_not_own(
-    git_repo: Path, other_repo: Path, tmp_path: Path, scripts, state: Path
+    git_repo: Path, other_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch
 ):
     """THE CALL, for `until`. Note there is no takeover here: the sweep is NOT inside the
     `acquired.takeover` branch, because the clone whose trees need it is by definition
@@ -1503,6 +1552,7 @@ def test_until_sweeps_the_repositories_it_does_not_own(
     theirs.mkdir()
     tree = create(other_repo, theirs / "wave-1", "wave", "1")
     save(adopt.children_path(other_repo, state), [_snap(tree, _dead_pid())])
+    swept = _record_sweeps(monkeypatch)
 
     def sleep_fn(_dt: float) -> None:
         raise _StopLoop()
@@ -1518,11 +1568,13 @@ def test_until_sweeps_the_repositories_it_does_not_own(
     except _StopLoop:
         pass
 
-    assert not tree.path.exists(), "until left the other clone's abandoned tree standing"
+    assert not tree.path.exists(), (
+        f"until left the other clone's abandoned tree standing; sweep said: "
+        f"{_why_left(swept, tree)}")
 
 
 def test_mcp_sweeps_the_repositories_it_does_not_own(
-    git_repo: Path, other_repo: Path, tmp_path: Path, monkeypatch
+    git_repo: Path, other_repo: Path, tmp_path: Path, monkeypatch, capsys
 ):
     """THE CALL, for `mcp`. `mcp` takes no `--state`, so this resolves the state
     directory the way the command does; the conftest fixture is what keeps that off the
@@ -1548,8 +1600,15 @@ def test_mcp_sweeps_the_repositories_it_does_not_own(
         "--project", "test", "--workspace", str(workspace),
     ])
 
-    assert code == 0
-    assert not tree.path.exists(), "mcp left the other clone's abandoned tree standing"
+    err = capsys.readouterr().err
+    prefix = "gbfleet mcp: gc: "
+    gc_lines = [ln.split(prefix, 1)[1] for ln in err.splitlines() if prefix in ln]
+    assert code == 0, err
+    # The sweep's own reason first: what reaches a seat that cannot read the CI log is
+    # this line and nothing else (GRPH-2485).
+    assert not tree.path.exists(), (
+        f"mcp left the other clone's abandoned tree standing; sweep said: "
+        f"{_why_left(gc_lines, tree)}")
 
 
 def test_the_gc_command_reports_what_it_reaped(git_repo: Path, tmp_path: Path, capsys):

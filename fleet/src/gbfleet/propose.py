@@ -1,8 +1,14 @@
-"""Propose a reaped branch for merge (GRPH-804).
+"""Propose a pushed branch for merge (GRPH-804, GRPH-2758).
 
 The other half of "done does not mean merged". GRPH-798 made the supervisor HOLD an item whose
 dependency's commit is not in the base; this is what makes that hold clear on its own, because
 nothing in the loop ever proposed the merge.
+
+The same draft is opened when a running child pushes its own branch while it still holds
+the claim (GRPH-2758). CI runs on a pull request, so waiting until reap left a migration
+item unable to collect `suite_green` until the child had already exited. Reap still
+proposes a child that never pushed, and a branch this already opened reads "already
+proposed" rather than a sibling.
 
 Reported from super-arc: SA-417 reached `done` with its commit only on `origin/gb/p11-m1-4`,
 while SA-416 — which only reached `review` — did have a PR. **The more complete item is the one
@@ -72,13 +78,17 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
-    from . import github_rate
+    from . import github_budget, github_rate, github_token
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
+    # GRPH-2632. While the box's App token is in use it is the credential this call acts
+    # as (GH_TOKEN outranks the host's stored gh login); None keeps the person's login.
     done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=github_token.env())
     github_rate.note(done, repo=repo)
+    github_budget.note_call(args)
+    github_budget.note_result(done)
     return done
 
 
@@ -808,6 +818,9 @@ def _existing_any(repo: Path, branch: str, head: str = "",
         "url": str(row.get("url") or ""),
         "state": str(row.get("state") or "").upper(),
         "number": row.get("number"),
+        # The merged head, so a branch that has moved past it can open a new PR
+        # instead of treating the merged one as this head's (GRPH-2776).
+        "head": str(row.get("headRefOid") or ""),
     }, ""
 
 
@@ -822,7 +835,20 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
     A listing that cannot be read still answers [] to callers of `open_prs` /
     `merged_prs`. The line is how `propose` tells "GitHub said nothing" from "GitHub
     refused to say", and only the second one stops a create.
+
+    The merged listing is the one every cycle re-read in full over GraphQL (GRPH-2635).
+    It is a conditional REST GET: a 304 costs no quota and returns the rows already read.
     """
+    if state == "merged":
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(repo, "merged", fields, 200, run=_run)
+        if line:
+            return [], line
+        return rows or [], ""
     done = _gh(repo, "pr", "list", "--state", state, "--limit", "200", "--json", fields)
     if _graphql_rate_limited(done):
         return [], _rate_limit_line(done)
@@ -894,6 +920,43 @@ def _carries_item(pr: dict, item: str) -> bool:
     if lines:
         return any(_names(line, item) for line in lines)
     return _names(str(pr.get("title") or ""), item)
+
+
+def _commit_of(repo: Path, ref: str) -> str:
+    """The commit `ref` names, or "" when this clone cannot resolve it."""
+    if not ref:
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if done.returncode != 0:
+        return ""
+    return (done.stdout or "").strip()
+
+
+def _moved_past_merged(repo: Path, branch: str, prior: dict, head: str) -> bool:
+    """True when this branch's tip is a different commit from the merged PR's head.
+
+    GRPH-2776. A merged PR whose head is this tip is still that head's PR: another
+    PR for the same commit is the defect (GRPH-1031, GRPH-1709). A branch that
+    continued after the merge — new commits on the same name — has no PR for the
+    new tip, and treating the merged one as its PR is how the item sat in review
+    with nothing for CI to run on.
+    """
+    merged = _oid(str(prior.get("head") or ""))
+    # No recorded head: this is the pre-GRPH-2776 answer (the merged PR stands).
+    # Do not ask git first — a lookup with nothing to compare against is not
+    # "the tip moved", and callers that stub `gh` do not answer `git`.
+    if not merged:
+        return False
+    tip = _oid(head) or _oid(_commit_of(repo, branch))
+    if not tip:
+        return False
+    return not same_commit(merged, tip)
 
 
 def _oid(value: str) -> str:
@@ -1039,9 +1102,11 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
 
     A branch whose head already has a PR — open, closed, or merged — is not given a
     sibling (GRPH-1031). Open: the push already updated it. Closed: reopen, or say why
-    not. Merged: say so; another PR for the same head is the defect. The merged half is asked
-    twice, by branch and then by COMMIT (GRPH-1709): a branch-keyed answer is "" whenever
-    `gh` did not exit zero, and which head landed is a fact about a commit, not about a ref.
+    not. Merged at this tip: say so; another PR for the same head is the defect. Merged
+    at an earlier tip, with new commits on the branch: open a PR for the new tip
+    (GRPH-2776). The merged half is asked twice, by branch and then by COMMIT
+    (GRPH-1709): a branch-keyed answer is "" whenever `gh` did not exit zero, and which
+    head landed is a fact about a commit, not about a ref.
 
     A GraphQL rate limit is not "no PR" (GRPH-1752). A lookup that dies on that text
     returns not-ok and does not create. `gh pr create` dying on it opens the same draft
@@ -1067,7 +1132,10 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             state = prior.get("state") or ""
             url = prior.get("url") or ""
             number = prior.get("number")
-            if state == "MERGED":
+            # GRPH-2776. The merged PR covers this tip only when the tip IS that
+            # head. New commits on the branch need their own PR.
+            moved = state == "MERGED" and _moved_past_merged(repo, branch, prior, head)
+            if state == "MERGED" and not moved:
                 return Proposed(
                     branch=branch, url=url, skipped=True,
                     reason=f"head already merged as PR #{number}; not opening a sibling",
@@ -1085,9 +1153,11 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     branch=branch, url=url, skipped=True,
                     reason=f"branch already has closed PR #{number}; not opening a sibling",
                 )
-            if url:
+            if url and not moved:
                 return Proposed(branch=branch, url=url, skipped=True,
                                 reason="already proposed")
+            # `moved`: the merged PR is an earlier tip. Fall through and open one
+            # for the commits it does not carry.
         if head:
             # GRPH-1396: another branch whose open PR already carries this commit (a salvage
             # of a stopped child, a re-reap). A second PR for the same commit is the defect.

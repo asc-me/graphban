@@ -689,6 +689,50 @@ def _tier_id(t) -> str:
     return str(t)
 
 
+def _list_api_keys(client: Client) -> list[dict] | None:
+    """`GET /api/api-keys` as the session. None when the list cannot be read.
+
+    An unread list is not "every key has an owner": reuse and the copies guard both
+    treat None as unknown and refuse to keep an unowned key in place (GRPH-2722).
+    """
+    try:
+        listed = client.call("GET", "/api/api-keys")
+    except (Unreachable, Refused):
+        return None
+    if not isinstance(listed, list):
+        return None
+    return [row for row in listed if isinstance(row, dict)]
+
+
+def _key_ownership(listed: list[dict] | None, key: str) -> str:
+    """`owned`, `unowned`, `dead`, or `unknown` for `key`, matched by the list prefix.
+
+    The list never returns the plaintext. The prefix is the mint prefix plus four
+    characters (`backend/app/security/apikey.py`). An unread list, or a key the list
+    does not name, is `unknown` — treating that as owned would reuse a key minted
+    before owners.
+    """
+    if listed is None or not key:
+        return "unknown"
+    prefix = key[:10]
+    live: list[dict] = []
+    dead = False
+    for row in listed:
+        if str(row.get("prefix") or "") != prefix:
+            continue
+        if row.get("revoked"):
+            dead = True
+        else:
+            live.append(row)
+    if any(row.get("unowned") for row in live):
+        return "unowned"
+    if live:
+        return "owned"
+    if dead:
+        return "dead"
+    return "unknown"
+
+
 def existing_key(path: Path, scope: str, repo: Path) -> str:
     """The key already configured here, if any. Idempotence rests on this: a second run that
     re-minted would leave a live orphan credential behind on every invocation."""
@@ -918,6 +962,8 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
 
     key, reused, minted_id = "", False, None
     lacked: list[str] = []
+    unowned = False
+    listed = _list_api_keys(client) if seen else None
     for candidate in seen:
         checks = verify(url, candidate, project)
         if all(c["status"] == PASS for c in checks):
@@ -927,6 +973,12 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
             if gap:
                 lacked = gap
                 continue
+            # GRPH-2722: a key minted before owners still verifies. Reusing it is how
+            # `gban setup` kept the same unowned key in supervisor.json, the harness
+            # config and the drain env, and the copies guard then had nothing to swap.
+            if _key_ownership(listed, candidate) != "owned":
+                unowned = True
+                continue
             key, reused = candidate, True
             break
     if seen and not reused:
@@ -935,6 +987,12 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
                 "config", UNKNOWN, "credential",
                 f"the configured credential works but lacks {_tier_phrase(lacked)}, "
                 "which is fixed at mint, so it is being replaced"))
+        elif unowned:
+            lines.append(_line(
+                "config", UNKNOWN, "credential",
+                "the configured credential has no owner (it was minted before sessions), "
+                "so a session-owned one is being minted; reload any drain still on the "
+                "old key"))
         else:
             # A key that cannot do the job is replaced, never patched: `tool_tiers` are fixed at
             # mint and there is no route that changes them. The observations refusal, when that
@@ -1216,6 +1274,124 @@ def stale_drain_lines(stored: str, project: str) -> list[dict]:
                          f"until reloaded: `gban fleet service install --name {owner}`"))
     if not out:
         out.append(_line("local", PASS, "stale drain", f"no installed drain for {project} is on an old key"))
+    return out
+
+
+#: A failed adoption is retried on a later run, but not on every keystroke: once an hour per
+#: key, the cadence the playbook poll already rides (GRPH-2722).
+ADOPTION_RETRY_S = 3600
+
+
+def _other_copies(project: str, key: str) -> list[str]:
+    """Where else on this machine `key` is written: harness configs in the repositories setup
+    recorded for `project`, and installed drains' env files. Swapping only `supervisor.json`
+    would revoke the key those still hold, so adoption leaves such a key to `gban setup`."""
+    found: list[str] = []
+    row = config.supervisor_projects().get(project) or {}
+    for repo in row.get("repos") or []:
+        path = Path(str(repo))
+        if path.is_dir():
+            try:
+                if key in doctor_mod._harness_supervisor_keys(path):
+                    found.append(f"a harness config for {path}")
+            except Exception:  # noqa: BLE001 — an unreadable config is a copy we cannot rule out
+                found.append(f"a harness config for {path} (unreadable)")
+    config_dir = Path.home() / ".config" / "gbfleet"
+    for name in _installed_drains():
+        if _env_file_key(config_dir / f"{name}.env") == key:
+            found.append(f"drain {name}")
+    return found
+
+
+def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
+    """Swap each key `supervisor.json` holds that was minted before owners for one owned by
+    this machine's session (GRPH-2722 owner decision 2026-12-21). Returns lines to print.
+
+    Order: refuse a key that is also written elsewhere (before any mint), mint the
+    successor, make its first call (which revokes the old key on the box), and only then
+    write it into `supervisor.json`. A failure keeps the old key, is recorded on the box
+    ("adoption failing" on the keys page), and is tried again on a later run — never a
+    retry loop, never a refusal of the command the person typed. No session here means
+    nothing is tried: the next run after `gban login` does it."""
+    from gban.client import NoSession, authenticated
+
+    now = time.time() if now is None else now
+    pending = {p: k for p, k in config.stored_supervisor_keys().items()
+               if not config.key_settled(k)
+               and now - config.adoption_tried_at(k) >= ADOPTION_RETRY_S}
+    if not pending or not config.session().get("refresh_token"):
+        return []
+    try:
+        session = authenticated(url)
+    except (NoSession, Unreachable, Refused):
+        return []
+    out: list[str] = []
+    listed: list[dict] | None = None
+    listed_read = False
+    for project, key in pending.items():
+        copies = _other_copies(project, key)
+        if copies:
+            # Copies first, as gbfleet does: minting here left an unused successor
+            # to idle out on every refused run (GRPH-2722).
+            if not listed_read:
+                listed = _list_api_keys(session)
+                listed_read = True
+            ownership = _key_ownership(listed, key)
+            if ownership in ("owned", "dead"):
+                config.settle_key(key)
+                continue
+            error = (f"this key is also written into {', '.join(copies)}; run `gban setup` "
+                     "there to replace it, then reload the drains")
+            config.note_adoption_tried(key, now)
+            try:
+                session.call("POST", "/api/api-keys/adopt/failed",
+                             {"key": key, "error": error}, timeout=15)
+            except (Refused, Unreachable):
+                pass  # the command carries on regardless; a later run tries again
+            out.append(f"key adoption failed for {project}: {error}")
+            continue
+        try:
+            reply = session.call("POST", "/api/api-keys/adopt", {"key": key}, timeout=15)
+        except Unreachable:
+            return out
+        except Refused as exc:
+            if exc.status in (404, 410):
+                config.settle_key(key)  # dead on the box: nothing to adopt
+            else:
+                config.note_adoption_tried(key, now)
+                out.append(f"key adoption failed for {project}: {exc.detail}")
+            continue
+        if reply.get("state") != "minted" or not reply.get("plaintext"):
+            config.settle_key(key)
+            continue
+        new = str(reply["plaintext"])
+        error = ""
+        try:
+            Client(url, api_key=new).call("POST", "/api/api-keys/adopt/confirm", timeout=15)
+        except (Refused, Unreachable) as exc:
+            error = f"the new key's first call failed: {exc}"
+        if error:
+            config.note_adoption_tried(key, now)
+            try:
+                session.call("POST", "/api/api-keys/adopt/failed",
+                             {"key": key, "error": error}, timeout=15)
+            except (Refused, Unreachable):
+                pass  # the command carries on regardless; a later run tries again
+            out.append(f"key adoption failed for {project}: {error}")
+            continue
+        try:
+            swapped = config.replace_supervisor_key(project, key, new)
+        except OSError as exc:
+            swapped = False
+            out.append(f"key adoption for {project}: the old key is revoked but the new one "
+                       f"could not be written ({exc}); run `gban setup`")
+            continue
+        if swapped:
+            out.append(f"adopted the {project} key (minted before owners) for this machine's "
+                       "session; supervisor.json now holds the new key")
+        else:
+            out.append(f"key adoption for {project}: supervisor.json changed meanwhile and was "
+                       "left as it is; run `gban setup` if its key no longer works")
     return out
 
 

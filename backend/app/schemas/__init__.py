@@ -37,6 +37,12 @@ def _key(alias: str, **kw):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+    # The machine `gban` keeps in its home directory (GRPH-P137 Sessions). Present = a CLI
+    # sign-in, and the session names that machine; absent = a browser sign-in (the web
+    # login form sends neither, and an older gban's password login reads as one until it
+    # upgrades — the row still exists, only the kind is the quieter guess).
+    machine_id: str = ""
+    label: str = ""
 
 
 class PasswordChangeIn(BaseModel):
@@ -1207,6 +1213,10 @@ class ApiKeyCreate(BaseModel):
     # Limit the key to one PRD (GRPH-1973): its id or key, in the caller's project. The key
     # is pinned to that PRD's project and may claim only that PRD's items. None = unlimited.
     prd_id: str | None = None
+    # Who owns a web-minted key (GRPH-2720). `person` = the caller; `org` = the project's
+    # org, and only an org admin may mint one. Session-owned mints ignore this: origin
+    # decides (`gban_setup`, `gban_swamp_setup`, `fleet`).
+    owner: Literal["person", "org"] = "person"
 
     @field_validator("tool_tiers")
     @classmethod
@@ -1256,6 +1266,46 @@ class ApiKeyOut(ORMModel):
     origin: str | None = None
     # The PRD this key is limited to (GRPH-1973). Null = unlimited.
     prd_id: str | None = None
+    session_id: str | None = None
+    owner_kind: str | None = None
+    owner_id: str | None = None
+    revoked_act: str | None = None
+    revoked_at: datetime | None = None
+    revoked_by_user_id: str | None = None
+    successor_id: str | None = None
+    # Adoption (GRPH-2722). `unowned` = minted before owners: listed under "No owner" and
+    # adopted in place by the next gban/gbfleet run on the machine holding it.
+    # `adoption_error` set on a live unowned key = "adoption failing", with the last error.
+    unowned: bool = False
+    adopts_key_id: str | None = None
+    adoption_error: str | None = None
+    adoption_failed_at: datetime | None = None
+
+
+class ApiKeyAdoptIn(BaseModel):
+    """The unowned key to adopt, in plaintext: possession is the proof (GRPH-2722)."""
+    key: str = Field(min_length=1, max_length=200)
+
+
+class ApiKeyAdoptOut(BaseModel):
+    #: `owned` — the key already has an owner; nothing was minted. `minted` — a successor
+    #: owned by the caller's session; `plaintext` is returned once.
+    state: Literal["owned", "minted"]
+    id: str
+    adopts_key_id: str | None = None
+    plaintext: str | None = None
+
+
+class ApiKeyAdoptFailedIn(BaseModel):
+    key: str = Field(min_length=1, max_length=200)
+    error: str = Field(min_length=1, max_length=2000)
+
+
+class ApiKeyAdoptConfirmOut(BaseModel):
+    #: The successor (the caller's key) and the key it adopted, now revoked. `adopted` is
+    #: null when the caller's key adopts nothing.
+    id: str
+    adopted: str | None = None
 
 
 class ApiKeyRotate(BaseModel):

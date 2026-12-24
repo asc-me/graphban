@@ -97,7 +97,31 @@ branch nobody can review, and the failure surfaces at reap rather than at setup.
 
 Doctor runs that dry-run too. "the remote rejected the key (permission denied)" means GitHub
 refused the deploy key; "the remote is ahead of this clone (fetch first)" means authentication
-worked and the clone is stale (`git pull --rebase`).
+worked and the clone is stale (`git pull --rebase`); "the remote accepted the key but it is
+read-only" means the deploy key was added without write access (next section).
+
+### A drain's deploy key must have write access
+
+GitHub creates a deploy key read-only unless "Allow write access" is ticked when it is added
+(repository Settings > Deploy keys). A read-only key clones and fetches, so the drain starts and
+looks alive, but every child that needs a new branch fails to start: GitHub answers
+`ERROR: Permission to you/yourrepo.git denied to deploy key`. Either tick "Allow write access"
+on the key (delete and re-add it if it was created without), or push over https with the
+host's `gh` login instead of the key:
+
+```bash
+gh auth login                       # as the service user
+gh auth setup-git                   # git uses gh's token for https remotes
+git -C ~/drain remote set-url --push origin https://github.com/you/yourrepo.git
+git -C ~/drain push --dry-run origin HEAD:refs/heads/gbfleet/push-probe   # must succeed
+```
+
+The drain checks this itself. `until` dry-runs a push of a new branch when it starts on a host
+that builds; if the remote refuses, it spawns no builder, logs one `push_denied` event naming
+the cause (`read_only_deploy_key`, `no_credential` or `other`), raises a `stalled` drain notice
+(`gbfleet service status` shows it), and keeps serving the review and merge work it can do.
+`gbfleet service install` and `gbfleet drain create` run the same check before installing and
+print `push check: ...`; a failure is printed again as a `WARNING`, and the install goes ahead.
 
 One GitHub deploy key cannot be attached to two repositories. Two clones on one host with two
 deploy keys need two SSH `Host` aliases in `~/.ssh/config` (each with `HostName github.com` and
@@ -157,20 +181,45 @@ Two things the install prints that are worth reading rather than scrolling past:
 ### A standing PRD watcher starts only opted-in PRDs
 
 The unit above drains whatever is ready. `gbfleet until --on prd-approved` is a different job:
-a standing watcher that starts `until --prd` for a PRD, one PRD at a time per clone.
+a standing watcher that puts every approved, opted-in PRD with tasks on ONE drain record it
+owns and starts a single `until --drain <record>` for them all (GRPH-2729). One supervisor,
+one `--max-workers`, and one spend ceiling when a limit is stated, across the PRDs; colliding
+items wait on the reservation item by item, so a stalled or long PRD does not hold a later one
+back.
 
 ```bash
 gbfleet service install --name grph-prd --every 300 -- \
     --repo /home/you/drain --server http://localhost:8080 \
-    --project graphban --adapter claude --on prd-approved --cap 50000000
+    --project graphban --adapter claude --on prd-approved
 ```
 
-- **`--cap TOKENS` is required with `--on`, and it has no default.** It is the tokens the
-  watcher's children may spend in any rolling 24 hours. Without it `install` and `until` both
-  refuse.
-- **Each cycle starts a drain only for a PRD that is `approved`, has `watcher_opt_in` set, and
-  has tasks filed**, and only when no drain for it is already running. Every other PRD is
-  skipped, one log line each, naming why:
+- **`--cap TOKENS` is optional.** `install` and `until` both accept a standing watcher
+  without it. With no limit stated anywhere — not on the install, not by the org, not by
+  the deployment — the watcher has no spend cap. To set one on this install, add
+  `--cap TOKENS` after `--`. When both `--cap` and the org's limit are set, the lower of
+  it and the org's limit binds. At that limit the watcher starts nothing new, posts a
+  notice naming which limit stopped it (the org or `--cap`), and lets running children
+  finish.
+- **A child that finishes with no token report is a warning, not a hold (GRPH-2713).** Its
+  spend is unknown: the watcher counts it as 0 toward the cap, posts one notice naming the
+  attempt and item ("spend unknown for one child … counted as 0 toward the cap"), and keeps
+  starting work. The count of unknown-spend children is a log line in each pass, not a
+  notice — it repeats every check, so it never fires the `--on-notify` hook. One silent child
+  does not stop every PRD on the watcher. Pass `--strict-spend` (after `--`, next to
+  `--cap` when you set one) to opt into the hold: every unreported attempt in the window
+  then blocks new starts until a
+  person clears them. The notice names how many there are and lists every attempt id (the first
+  few, plus a count, when there are many). One call clears all of them:
+  `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
+  `gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the window
+  and clears nothing (GRPH-2737). A stated limit still blocks at the lower of `--cap`
+  and the org's limit either way.
+- **Each cycle keeps the record in step with every PRD that is `approved`, has `watcher_opt_in` set, and
+  has tasks filed**, and starts one shared drain for them when none is already running.
+  A newly eligible PRD is added to the record and seated by the running child without a restart;
+  a PRD a person turns off or that is no longer approved is taken off the record on the next
+  cycle, its in-flight children left to finish. Every other PRD is skipped, one log line each,
+  naming why:
 
   ```
   watcher: GRPH-P41 skipped: status is 'review', not approved
@@ -180,6 +229,11 @@ gbfleet service install --name grph-prd --every 300 -- \
 
   Approval does not opt a PRD in. A person sets it on the PRD, or the project's
   `watcher_opt_in_on_approval` sets it when the PRD is approved.
+- **Merging stays each PRD owner's choice.** The shared drain is started with
+  `--merge --follow-watcher-merge` and re-reads each PRD's `watcher_merge` every cycle.
+  A PRD that opts in while the drain is already running is landed on the next cycle; one
+  whose owner turns merge off is not. A PRD without merge opens PRs and stops. The
+  installer's own `--merge` or `--prd-merge` does not freeze the choice.
 - **A cycle that starts nothing exits 0.** That is not a drain of every approved PRD. A log of
   nothing but `skipped` lines, followed by exit 0, means the watcher found no PRD it was allowed
   to start. Read the reasons before reading the exit code.

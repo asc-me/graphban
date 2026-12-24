@@ -525,19 +525,20 @@ def test_notify_rate_limit_posts_once_clears_and_retries(monkeypatch):
 
 
 def test_wave_prs_is_gated_and_records_its_own_limit(monkeypatch, tmp_path: Path):
-    """CALL. The prune's `gh pr list` is a GitHub call too: gated while held, and its own
-    death on the limit is recorded."""
+    """CALL. The prune's listing is a conditional REST read (GRPH-2635), so it draws on
+    the REST budget: gated while that is held, and its own death on the limit is
+    recorded. A spent GraphQL side does not hold it (GRPH-1752's two budgets)."""
     github_rate._budget.identity = "octocat"
-    github_rate.note(_limited(), now=NOW)
+    github_rate.note(_limited(kind="rest"), now=NOW)
 
     def boom(*_a, **_k):
-        raise AssertionError("gh pr list called while the identity is held")
+        raise AssertionError("the prune listing called GitHub while the REST budget is held")
 
     monkeypatch.setattr(until_notices.subprocess, "run", boom)
     assert until_notices._wave_prs(tmp_path) is None
 
     github_rate.reset()
-    monkeypatch.setattr(until_notices.subprocess, "run", lambda *a, **k: _limited())
+    monkeypatch.setattr(until_notices.subprocess, "run", lambda *a, **k: _limited(kind="rest"))
     assert until_notices._wave_prs(tmp_path) is None
     assert github_rate.active(now=NOW), "the listing's own rate-limit death was not recorded"
 

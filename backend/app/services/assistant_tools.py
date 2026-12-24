@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.providers.toolcall import ToolCall, ToolResult, ToolSpec
 from app.security import authz
+from app.services import diagram_edit
 from app.services import items as items_svc
 from app.services import links as links_svc
 from app.services import mcp_proxy
@@ -86,6 +87,29 @@ def _create_item(ctx: ToolContext, inp: dict) -> str:
     item = items_svc.create_item(ctx.db, title=title, description=inp.get("description", ""),
                                  project_id=ctx.project_id)
     return f"created {item.id}: {item.title}"
+
+
+def _edit_diagram(ctx: ToolContext, inp: dict) -> str:
+    """Write the planned body. A refusal raises so dispatch marks the result an error
+    and apply leaves the proposal pending instead of recording a change that did not happen."""
+    # An approved PRD's diagram is the frozen baseline. Checked here, on the apply path,
+    # so approving the card cannot write a copy even if update_prd would also refuse a
+    # body edit that stays approved.
+    frozen = diagram_edit.approved_refusal(ctx.db, ctx.entity_type, ctx.entity_id)
+    if frozen:
+        raise ValueError(frozen)
+    planned = diagram_edit.plan_for(ctx.db, ctx.entity_type, ctx.entity_id, inp)
+    if isinstance(planned, str):
+        raise ValueError(planned)
+    if ctx.entity_type == "prd":
+        prd = prd_svc.update_prd(ctx.db, ctx.entity_id, body=planned.new_body)
+        if prd is None:
+            raise ValueError(f"prd not found: {ctx.entity_id}")
+    else:
+        item = items_svc.update_item(ctx.db, ctx.entity_id, description=planned.new_body)
+        if item is None:
+            raise ValueError(f"item not found: {ctx.entity_id}")
+    return f"updated the {planned.after_lang or 'new'} diagram on {ctx.entity_id}"
 
 
 def _update_prd(ctx: ToolContext, inp: dict) -> str:
@@ -245,6 +269,18 @@ _TOOLS: dict[str, _Tool] = {
         ToolSpec("update_prd", "Update THIS PRD's body or status.",
                  {"type": "object", "properties": {"body": _STR, "status": _STR}}),
         "write", _update_prd, entity_types=("prd",)),
+    "edit_diagram": _Tool(
+        ToolSpec(
+            "edit_diagram",
+            "Propose a diagram change on THIS item or PRD. Nothing is written until the person "
+            "approves. convert=\"sketch_to_mermaid\" turns the first sketch into a flowchart with "
+            "one node per shape and one edge per arrow; convert=\"mermaid_to_sketch\" turns the "
+            "first flowchart back into a sketch. Or pass lang (\"mermaid\" or \"sketch\") and source "
+            "(the block text, fences optional) to replace that block, or to add one when there is none.",
+            {"type": "object", "properties": {"convert": _STR, "lang": _STR, "source": _STR}},
+        ),
+        "write", _edit_diagram, entity_types=("item", "prd"),
+    ),
     "add_memory": _Tool(
         ToolSpec("add_memory", "Propose a memory shard (enters review as a candidate).",
                  {"type": "object", "properties": {"text": _STR}, "required": ["text"]}),

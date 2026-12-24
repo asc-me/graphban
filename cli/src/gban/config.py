@@ -221,6 +221,24 @@ def save_supervisor_key(project: str, key: str, *, remotes: list[str] | None = N
     return _write(home() / SUPERVISOR_KEYS_FILE, {**blob, "keys": keys, "projects": where})
 
 
+def replace_agent_key(old: str, new: str) -> list[str]:
+    """Write a renewed key where the idled-out one was (GRPH-P137): every project whose
+    stored key is `old` now holds `new`. Returns those projects; empty when `old` was not
+    stored here (it came from the environment), and then nothing is written."""
+    old, new = _agent_key(old), _agent_key(new)
+    if not old or not new:
+        return []
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
+    hit = [project for project, value in keys.items() if value == old]
+    if not hit:
+        return []
+    for project in hit:
+        keys[project] = new
+    _write(home() / SUPERVISOR_KEYS_FILE, {**blob, "keys": keys})
+    return hit
+
+
 def supervisor_projects() -> dict[str, dict]:
     """`{project: {remotes, names, repos}}` for every project setup stored a key for."""
     blob = _read(home() / SUPERVISOR_KEYS_FILE)
@@ -235,6 +253,71 @@ def stored_supervisor_key(project: str) -> str:
     blob = _read(home() / SUPERVISOR_KEYS_FILE)
     keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
     return _agent_key(str(keys.get(project) or ""))
+
+
+def stored_supervisor_keys() -> dict[str, str]:
+    """`{project: key}` for every agent key setup stored."""
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
+    return {p: k for p, k in ((p, _agent_key(str(v or ""))) for p, v in keys.items()) if p and k}
+
+
+def key_print(key: str) -> str:
+    """A key's fingerprint for the adoption bookkeeping below. Never the key itself."""
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+#: GRPH-2722 bookkeeping in `supervisor.json`, by fingerprint: keys that need no adoption
+#: (already owned, or dead on the server) and when an adoption of a key was last tried.
+_SETTLED = "settled_keys"
+_TRIED = "adoption_tried_at"
+
+
+def key_settled(key: str) -> bool:
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    return key_print(key) in [str(x) for x in (blob.get(_SETTLED) or [])]
+
+
+def settle_key(key: str) -> None:
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    have = [str(x) for x in (blob.get(_SETTLED) or [])]
+    mark = key_print(key)
+    if mark not in have:
+        _write(home() / SUPERVISOR_KEYS_FILE, {**blob, _SETTLED: (have + [mark])[-200:]})
+
+
+def adoption_tried_at(key: str) -> float:
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    tried = blob.get(_TRIED) if isinstance(blob.get(_TRIED), dict) else {}
+    try:
+        return float(tried.get(key_print(key)) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def note_adoption_tried(key: str, when: float) -> None:
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    tried = blob.get(_TRIED) if isinstance(blob.get(_TRIED), dict) else {}
+    _write(home() / SUPERVISOR_KEYS_FILE, {**blob, _TRIED: {**tried, key_print(key): when}})
+
+
+def replace_supervisor_key(project: str, old: str, new: str) -> bool:
+    """Swap `old` for `new` under `project`, only if the file still holds `old` (GRPH-2722).
+
+    Atomic like every write here. False when another process changed the entry meanwhile —
+    the file decides which key is used, and a newer write wins over this swap."""
+    new = _agent_key(new)
+    blob = _read(home() / SUPERVISOR_KEYS_FILE)
+    keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
+    if not new or str(keys.get(project) or "") != old:
+        return False
+    keys[project] = new
+    have = [str(x) for x in (blob.get(_SETTLED) or [])]
+    settled = have + ([key_print(new)] if key_print(new) not in have else [])
+    _write(home() / SUPERVISOR_KEYS_FILE, {**blob, "keys": keys, _SETTLED: settled[-200:]})
+    return True
 
 
 def resolve(flag: str | None, env: str, key: str) -> str:
