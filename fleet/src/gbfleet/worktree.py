@@ -17,6 +17,7 @@ the tool this PRD refused, running slower.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -1031,6 +1032,44 @@ def push_rejected(text: str) -> bool:
     return any(marker in low for marker in _REJECTED_MARKERS)
 
 
+#: GRPH-2824. GitHub's answer to a push that changes a workflow file with a token that may
+#: not: "refusing to allow a Personal Access Token to create or update workflow `<file>`
+#: without `workflow` scope". An OAuth token is refused in the same words; a GitHub App is
+#: refused for the `workflows` permission.
+_WORKFLOW_SCOPE = re.compile(
+    r"refusing to allow .{0,80}? to create or update workflow .{0,300}? without "
+    r"[`'\"]?workflows?[`'\"]? (?:scope|permission)", re.IGNORECASE | re.DOTALL)
+#: The line git prints for a refused ref: `! [remote rejected] a -> b (why)`.
+_REFUSED_REF = re.compile(r"^\s*!\s*(\[[^\]]*rejected\]).*?\s\((.+)\)\s*$", re.MULTILINE)
+#: Lines that carry the remote URL and no cause.
+_PUSH_NOISE = re.compile(r"^\s*(?:To \S+|error: failed to push some refs to .*)\s*$", re.MULTILINE)
+#: `_git`'s own prefix: the command and the directory, which pushed the cause past the cut.
+_GIT_PREFIX = re.compile(r"\Agit push .*? failed in .*? \(-?\d+\): ", re.DOTALL)
+#: How much of a refusal is kept on the item.
+_REFUSAL_CHARS = 300
+
+
+def needs_workflow_scope(text: str) -> bool:
+    """True when a push was refused because the token may not change workflow files.
+
+    The same token is refused the same way on every retry, whoever built the branch, so
+    this waits on a person and not on another push (GRPH-2824).
+    """
+    return bool(_WORKFLOW_SCOPE.search(text or ""))
+
+
+def push_refusal(text: str) -> str:
+    """The part of a failed push's output that says why, short enough to store (GRPH-2824).
+
+    The remote's parenthesised cause comes first. Cutting the raw text at 200 characters
+    kept the command and the URL and ended at `! [remote`, before the cause.
+    """
+    body = _GIT_PREFIX.sub("", (text or "").strip())
+    causes = [f"{m.group(1)} ({m.group(2)})" for m in _REFUSED_REF.finditer(body)]
+    rest = _PUSH_NOISE.sub("", _REFUSED_REF.sub("", body))
+    return " ".join(" ".join([*causes, rest]).split())[:_REFUSAL_CHARS]
+
+
 def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tuple[bool, str]:
     """`(ok, error)`: create the full ref name `ref` at `sha` on `remote`, only if absent.
 
@@ -1043,7 +1082,7 @@ def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tup
     )
     if proc.returncode == 0:
         return True, ""
-    return False, (proc.stderr or proc.stdout or "push failed").strip().replace("\n", " ")[:300]
+    return False, push_refusal(proc.stderr or proc.stdout) or "push failed"
 
 
 def slot_ref(branch: str) -> str:
@@ -1274,7 +1313,7 @@ def move_to_free_name(repo: Path | str, branch: str, item: str = "") -> Pushed:
                 last = err
                 if push_rejected(err):
                     continue
-                return Pushed(branch=name, remote=remote, reason=f"push refused: {err[:200]}")
+                return Pushed(branch=name, remote=remote, reason=f"push refused: {err}")
         if not local:
             _git(repo, "branch", name, sha)
         return Pushed(branch=name, remote=remote, ok=True, moved_from=branch)
@@ -1974,7 +2013,7 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
         # Loud, never silent. A branch that did not reach the remote is invisible to review,
         # and a supervisor that swallowed the failure would leave the reviewer to infer it
         # from an empty diff — which is exactly the defect this exists to close.
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     # GRPH-2479. The branch itself now holds the name on the remote; the claim is spent.
     release_remote_name(repo, branch)
@@ -2345,6 +2384,41 @@ def foreign_commits(repo: Path | str, branch: str, base: str,
             if ids and item not in ids]
 
 
+def carried_for_others(repo: Path | str, branch: str, base: str,
+                       item: str) -> list[tuple[str, list[str]]]:
+    """The commits that make `branch` another item's, when it holds none of `item`'s (GRPH-2832).
+
+    A line or wave slot name (`gb/<line>-1`) is the same for every item built in that slot,
+    and an item's `branch` field keeps the name from an earlier attempt. A resume by that
+    name took the remote branch as the item's own prior work while it held only another
+    item's unmerged commits, in review under its own PR, and the push would have moved
+    that PR's head.
+
+    `[(sha, ids)]` of the commits attributed to an item that is not `item`, when at least
+    one is and none names `item`. `[]` otherwise: no commits beyond `base`, any commit
+    naming `item` (the branch carries this item's work, mixed or not), nothing attributed,
+    or a history that cannot be read. The branch is fetched when it is only on the remote.
+    """
+    if not branch or not item:
+        return []
+    repo = Path(repo)
+    try:
+        _ensure_local_branch(repo, branch)
+    except (ResumeFailed, GitError):
+        return []
+    rows = attributed_commits(repo, branch, base or "HEAD", [item])
+    if any(item in ids for _sha, ids in rows):
+        return []
+    return [(sha, ids) for sha, ids in rows if ids]
+
+
+def describe_commits(rows: list[tuple[str, list[str]]], limit: int = 5) -> str:
+    """`88200a0d0 (GRPH-2824), 7e79dedc1 (GRPH-2824)` — short shas with the ids they name."""
+    shown = [f"{sha[:9]} ({', '.join(ids)})" if ids else sha[:9] for sha, ids in rows[:limit]]
+    more = len(rows) - len(shown)
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
 def first_item_run(repo: Path | str, branch: str, base: str,
                    items) -> tuple[str, str, list[str]]:
     """`(item, last_sha, later_items)`: the leading run of `branch` that belongs to ONE item.
@@ -2390,7 +2464,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     try:
         _git(repo, "push", "-q", remote, f"{sha}:refs/heads/{branch}")
     except GitError as exc:
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     release_remote_name(repo, branch)  # GRPH-2479: the head holds the name now
     return Pushed(branch=branch, remote=remote, ok=True)
@@ -2589,16 +2663,56 @@ def resume(repo: Path, path: Path, orphan: Orphan) -> Worktree:
     return Worktree(path=path, branch=orphan.branch, repo=repo, base=sha)
 
 
-def bounce_branch_of(row: dict | None) -> str:
+def _restart_key(branch: str) -> str:
+    return f"branch.{branch}.gbfleetstartover"
+
+
+def _reason_digest(row: dict) -> str:
+    reason = str(row.get("bounce_reason") or "").strip()
+    return hashlib.sha256(reason.encode("utf-8")).hexdigest()[:16]
+
+
+def starts_over(row: dict | None, repo: Path | str | None = None) -> bool:
+    """Does this item's bounce ask for a fresh branch, and has it not had one yet?
+
+    A bounce reason saying "start over" is the explicit choice to drop the recorded
+    branch. The ledger never clears `bounce_reason` (GRPH-378), so the words are still
+    there once the fresh branch has been cut and built on. `mark_restarted` records on
+    that branch which reason it answered; with `repo`, a recorded branch that already
+    answered this reason is continued like any other. The mark is in this clone's git
+    config, so another host that picks the item up cuts once more; no commit is deleted.
+    """
+    if not row or "start over" not in str(row.get("bounce_reason") or "").lower():
+        return False
+    branch = str(row.get("branch") or "").strip()
+    if repo is None or not branch:
+        return True
+    marked = _git(repo, "config", "--get", _restart_key(branch), check=False).strip()
+    return marked != _reason_digest(row)
+
+
+def mark_restarted(repo: Path | str, branch: str, row: dict) -> None:
+    """Record that `branch` is the fresh cut `row`'s "start over" bounce asked for.
+
+    Deleting the branch deletes the mark with it. Best effort: without the mark the next
+    delegation cuts fresh again.
+    """
+    _git(repo, "config", _restart_key(branch), _reason_digest(row), check=False)
+
+
+def bounce_branch_of(row: dict | None, repo: Path | str | None = None) -> str:
     """The recorded branch of a bounced item, or "".
 
     A bounce of a pushed PR is not a salvage: `bounce_reason` is what `was_bounced`
     reads, and `branch` is the head the next spawn must resume. Either missing is
-    not a bounce-resume — cutting from the base is then the first-spawn path.
+    not a bounce-resume — cutting from the base is then the first-spawn path. So is a
+    bounce that says "start over" (`starts_over`, GRPH-2904).
     """
     if not row:
         return ""
     if not str(row.get("bounce_reason") or "").strip():
+        return ""
+    if starts_over(row, repo):
         return ""
     return str(row.get("branch") or "").strip()
 
@@ -2762,7 +2876,7 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
     """
     if not row or str(row.get("status") or "") in ("done", "review"):
         return PriorResume("")
-    if "start over" in str(row.get("bounce_reason") or "").lower():
+    if starts_over(row, repo):
         return PriorResume("")
     branch = str(row.get("branch") or "").strip()
     if not branch or not base:
@@ -2910,9 +3024,10 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
     `next`, and `create` would cut a sibling from main — which is how reviewed work
     was rebuilt and regressed. Never force, never auto-suffix, never rebase.
 
-    Merge conflicts stay in the tree. The history is this item's own work; the child
-    is told so and resolves them. Aborting to a fresh cut from `base` is the defect
-    this exists to close.
+    A merge that would conflict is not left half done: the worktree stays at the bounced
+    head and `behind_conflicts` names the files, which the child's brief repeats. The
+    history is this item's own work, so the child merges and resolves. Falling back to a
+    fresh cut from `base` is the defect this exists to close.
     """
     repo = Path(repo)
     path = Path(path)
@@ -2967,8 +3082,18 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
             subprocess.run(["git", "merge", "--abort"], cwd=str(path),
                            capture_output=True, text=True)
             raise ResumeFailed(f"regeneration failed: {reason}")
-        subprocess.run(["git", "merge", "--abort"], cwd=str(path),
-                       capture_output=True, text=True)
+        # GRPH-2904. `conflicts` is None when merge-tree could not be asked (a git older
+        # than 2.38), so the merge itself is what finds the conflict. Read the files before
+        # the abort: the child is told them, the same as when merge-tree named them.
+        clashed = sorted({ln.strip() for ln in _git(
+            path, "diff", "--name-only", "--diff-filter=U", check=False).splitlines()
+            if ln.strip()})
+        aborted = subprocess.run(["git", "merge", "--abort"], cwd=str(path),
+                                 capture_output=True, text=True)
+        if clashed and aborted.returncode == 0:
+            return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
+                            behind_ref=merge_from, behind_conflicts=clashed,
+                            resumed_head=head)
         raise ResumeFailed(
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
@@ -3651,10 +3776,12 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     from . import github_rate, github_token, observe
 
     observe.touch_loop()
-    # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
-    # budget is spent it is not asked again before the reset, and the answer is unread, not
-    # a lost credential — the same reading a real rate-limited listing gives.
-    if github_rate.gate(repo, limit="graphql") is not None:
+    # GRPH-2633. The probe is a GitHub call too: while its budget is spent it is not asked
+    # again before the reset, and the answer is unread, not a lost credential — the same
+    # reading a real rate-limited listing gives. GRPH-2828: it lists over REST, so a spent
+    # GraphQL allowance (shared by every drain on the account) no longer costs this host
+    # its `gh` declaration and with it the merger lease.
+    if github_rate.gate(repo, limit="rest") is not None:
         return None
     try:
         if not remote_for(repo):
@@ -3663,7 +3790,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         return None
     try:
         done = subprocess.run(
-            ["gh", "pr", "list", "--limit", "1", "--json", "number"],
+            ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"],
             cwd=str(repo), capture_output=True, text=True, timeout=timeout,
             env=github_token.env(),
         )
@@ -3671,7 +3798,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         return None
     from . import github_budget
     github_rate.note(done, repo=repo)
-    github_budget.note_call(("pr", "list"))
+    github_budget.note_call(("api", "repos/{owner}/{repo}/pulls?per_page=1"))
     github_budget.note_result(done)
     if done.returncode == 0:
         return True
@@ -4066,3 +4193,164 @@ def _merged_into(repo: Path | str, wave: str, trunk: str) -> set[str]:
         # Unknown is not "in trunk": every branch then needs a PR head to go.
         return set()
     return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+# GRPH-2903: two things a builder can see before review that each cost a whole review
+# cycle when it does not — a branch that conflicts with the trunk, and a bandit finding
+# CI's `scans_clean` would fail. `gbfleet prereview` runs both from the child's checkout,
+# while the child is alive and before its own `update_item status=review`.
+
+
+@dataclass
+class Prereview:
+    """What `prereview` found. `not_run` is a check that could not run — never clean."""
+
+    ref: str = ""
+    conflicts: list[str] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
+    not_run: list[str] = field(default_factory=list)
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.conflicts or self.findings)
+
+
+def bandit_argv() -> list[str] | None:
+    """How to run bandit here: on PATH, else in this interpreter's environment, else None."""
+    import importlib.util
+    import shutil
+    import sys
+
+    found = shutil.which("bandit")
+    if found:
+        return [found]
+    if importlib.util.find_spec("bandit") is not None:
+        return [sys.executable, "-m", "bandit"]
+    return None
+
+
+def _bandit_config(comp: Path) -> dict | None:
+    """The `[tool.bandit]` table of `comp/pyproject.toml`, or None when it has none."""
+    import tomllib
+
+    cfg = comp / "pyproject.toml"
+    if not cfg.is_file():
+        return None
+    try:
+        doc = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    table = (doc.get("tool") or {}).get("bandit")
+    return table if isinstance(table, dict) else None
+
+
+def _bandit_component(root: Path, rel: str) -> tuple[Path, dict] | None:
+    """The nearest directory above `rel` (inside `root`) whose pyproject configures bandit."""
+    parts = PurePosixPath(rel).parts[:-1]
+    for depth in range(len(parts), -1, -1):
+        comp = root.joinpath(*parts[:depth])
+        table = _bandit_config(comp)
+        if table is not None:
+            return comp, table
+    return None
+
+
+def _excluded(rel_in_comp: str, exclude_dirs: list[str]) -> bool:
+    """Does the component's `exclude_dirs` cover this path, as bandit would read it?"""
+    parts = PurePosixPath(rel_in_comp).parts
+    for raw in exclude_dirs or []:
+        want = PurePosixPath(str(raw).strip("./").rstrip("/")).parts
+        if not want:
+            continue
+        if parts[:len(want)] == want:
+            return True
+        # bandit matches a bare name as any path segment (`migrations` anywhere).
+        if len(want) == 1 and want[0] in parts[:-1]:
+            return True
+    return False
+
+
+def bandit_findings(worktree: Path | str, base: str, *,
+                    bandit: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """Bandit on the python files changed since `base`: (findings, not_run).
+
+    A finding reads `path:line RULE text`. Runs each component at its own config (the
+    nearest `pyproject.toml` with `[tool.bandit]`, as `scripts/scan_ci.py` does) and drops
+    files that config's `exclude_dirs` covers, so it raises what CI would. No bandit, output
+    that cannot be read, or files bandit could not scan land in `not_run` — not read as clean.
+    """
+    import json
+
+    root = Path(worktree).resolve()
+    changed = changed_paths(root, base, "HEAD")
+    if changed is None:
+        return [], [f"bandit: could not list the files changed since {base}"]
+    groups: dict[Path, list[str]] = {}
+    for rel in changed:
+        if not rel.endswith(".py") or not (root / rel).is_file():
+            continue
+        got = _bandit_component(root, rel)
+        if got is None:
+            continue
+        comp, table = got
+        inner = PurePosixPath(rel).relative_to(PurePosixPath(*comp.relative_to(root).parts)) \
+            if comp != root else PurePosixPath(rel)
+        if _excluded(str(inner), list(table.get("exclude_dirs") or [])):
+            continue
+        groups.setdefault(comp, []).append(str(inner))
+    if not groups:
+        return [], []
+    argv = bandit if bandit is not None else bandit_argv()
+    if not argv:
+        return [], ["bandit: not installed here (not on PATH, not importable); "
+                    "the scan CI runs was NOT checked"]
+    findings: list[str] = []
+    not_run: list[str] = []
+    for comp, files in groups.items():
+        where = comp.relative_to(root).as_posix() if comp != root else "."
+        try:
+            proc = subprocess.run([*argv, "-c", "pyproject.toml", "-f", "json", "-q", *files],
+                                  cwd=str(comp), capture_output=True, text=True, timeout=300)
+            data = json.loads(proc.stdout)
+            results = data["results"]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+            not_run.append(f"bandit in {where}: output unreadable ({type(exc).__name__})")
+            continue
+        for r in results:
+            name = str(r.get("filename") or "").removeprefix("./")
+            shown = (PurePosixPath(where) / name).as_posix() if where != "." else name
+            findings.append(f"{shown}:{r.get('line_number')} {r.get('test_id')} "
+                            f"{r.get('issue_text')}")
+        for err in data.get("errors") or []:
+            name = str((err or {}).get("filename") or "?").removeprefix("./")
+            not_run.append(f"bandit in {where} could not scan {name}: "
+                           f"{(err or {}).get('reason', '')}".rstrip(": "))
+    return findings, not_run
+
+
+def prereview(checkout: Path | str, base_ref: str = "", *,
+              bandit: list[str] | None = None) -> Prereview:
+    """Fetch the trunk, merge-tree HEAD against it, and bandit the changed files (GRPH-2903)."""
+    root = Path(checkout)
+    out = Prereview()
+    remote = remote_for(root)
+    ref = base_ref or default_ref(root, remote)
+    out.ref = ref
+    if not ref:
+        out.not_run.append("trunk conflict check: no remote default branch; pass --base")
+        return out
+    if not refresh_ref(root, remote, ref):
+        out.not_run.append(f"trunk conflict check: could not fetch {ref}")
+    else:
+        files = conflicted_paths(root, ref, "HEAD")
+        if files is None:
+            out.not_run.append(f"trunk conflict check: merge-tree against {ref} could not run")
+        else:
+            out.conflicts = files
+    base = _git(root, "merge-base", "HEAD", ref, check=False).strip()
+    if not base:
+        out.not_run.append(f"bandit: no merge base between HEAD and {ref}")
+        return out
+    out.findings, more = bandit_findings(root, base, bandit=bandit)
+    out.not_run.extend(more)
+    return out

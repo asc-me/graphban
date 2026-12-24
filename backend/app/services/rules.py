@@ -224,6 +224,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "first; a repository GitHub could not be asked about is `unknown`, not this refusal.",
          "enforced", _src("app/routers/settings.py", "check_github_app_reach"), "code",
          scope="org", risk="standard"),
+    Rule("installation.unsupported_read_only", "build",
+         "A connector this version does not know is read-only",
+         "A cached catalog row whose connector this box does not know is shown read-only and "
+         "labelled as unsupported. A local save over it is refused, naming the connector, "
+         "even one that names a connector the box does know: the box never turns the "
+         "console's row into one it can mint for.",
+         "enforced", _src("app/routers/settings.py", "save_installation"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
@@ -283,7 +291,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "removed link refuses a read or a filing with the gone sentence; an update after "
          "removal stays the scope sentence. An adopted link rule on the linking project "
          "narrows that reach and never widens it; an act outside the adopted allow list "
-         "is refused naming that rule (GRPH-2577, GRPH-2578, GRPH-2580).",
+         "is refused naming that rule. A fix can be filed in either direction: the linked "
+         "project may file a fix on the linking project, read it back and add a note, edit "
+         "or withdraw it until that project claims it, and reach nothing else of it "
+         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806).",
          "enforced", _src("app/security/authz.py", "through_link"), "code",
          risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
@@ -342,7 +353,8 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "lets a receiving agent; unlinking is always a person's (needs_person). While the two "
          "projects have an open project link (either direction), a PRD link between them is "
          "accepted on request, naming that project link, and a receiving agent may accept one "
-         "still pending; a removed project link does not count (GRPH-2805). The first decision "
+         "still pending; a removed project link does not count, and a pair that was ever declined "
+         "or unlinked waits for a person again (GRPH-2805). The first decision "
          "wins; a later one is refused already_decided.",
          "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org",
          risk="standard"),
@@ -560,6 +572,7 @@ LIBRARY_RISK: dict[str, str] = {
     "review.sign_off_before_done": "high",    # done without review
     "build.undeclared_files": "high",         # a change outside declared files
     "plan.exclusive_areas": "high",           # two items on one single-writer path
+    "plan.review_holds": "high",              # a path git cannot merge, built under a review
     # standard: the record was incomplete, or the rule shapes process.
     "review.evidence_attached": "standard",   # missing evidence
     "review.distinct_vendor": "standard",

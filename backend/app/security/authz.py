@@ -202,8 +202,71 @@ def _link_notes_only(evidence) -> bool:
     )
 
 
+#: The hint a call back across a link carries (GRPH-2806). A link A→B lets B file a
+#: fix on A; nothing else of A's is reached from B.
+REVERSE_FIX_HINT = (
+    f"{LINK_REACH_RULE}: a project link lets either side file a fix (kind=fix) on "
+    "the other. The linked side may read back and add a note to a fix it filed, and "
+    "edit or withdraw it until the linking project claims it; it does not read the linking "
+    "project's other items, PRDs or specs, and does not file a feature or a chore there"
+)
+
+
+def filed_kind(args: dict) -> str:
+    """The kind `create_item` will store for these args: sent, else `fix` for a bug tag."""
+    kind = args.get("kind")
+    if kind is not None:
+        return str(kind)
+    tags = args.get("tags") or []
+    if any(isinstance(t, str) and t.strip().lower() == "bug" for t in tags):
+        return "fix"
+    return ""
+
+
+def _through_reverse(db: Session, back, home: str, target: str, tool: str,
+                     kind: str | None) -> str | None:
+    """What a link target→home lets a key on `home` do in `target` (GRPH-2806).
+
+    The linked side files a fix back (`file`), reads an item it filed
+    (`read_filed` — `_scoped_item` checks the item), and edits, withdraws or
+    notes that item (`edit` — `linked_item_write` checks the field). A removed
+    link refuses a filing and a read with the gone sentence. Anything else on a
+    live link is refused naming the rule.
+    """
+    from app.services import project_links as project_links_svc
+
+    if back.removed_at is not None:
+        if tool in LINKED_READ_TOOLS or tool == "create_item":
+            raise Refused(
+                403, project_links_svc.filing_block(db, target, home) or "",
+                rule_id=LINK_REACH_RULE,
+            )
+        return None
+    if tool == "create_item":
+        if (kind or "") != "fix":
+            raise Refused(
+                403,
+                f"a link from {target} to {home} lets {home} file only a fix on "
+                f"{target} (kind is {kind or 'empty'!r})",
+                rule_id=LINK_REACH_RULE,
+                hint=REVERSE_FIX_HINT,
+            )
+        return "file"
+    if tool == "get_item_details":
+        return "read_filed"
+    if tool == "update_item":
+        return "edit"
+    raise Refused(
+        403,
+        f"a link from {target} to {home} does not allow {tool} from {home}",
+        rule_id=LINK_REACH_RULE,
+        hint=REVERSE_FIX_HINT,
+    )
+
+
 def through_link(db: Session, key: ApiKey, tool: str,
-                 target_project_id: str | None) -> str | None:
+                 target_project_id: str | None, *,
+                 kind: str | None = None) -> str | None:
     """What a live outbound link lets `tool` do in `target_project_id`.
 
     ``None`` when this key has no home project, the target is that home, or
@@ -212,7 +275,9 @@ def through_link(db: Session, key: ApiKey, tool: str,
 
     A removed row, for a read or a filing, raises the gone sentence (`filing_block`).
     ``update_item`` on a live link returns ``edit``; `linked_item_write` then
-    decides the field. Any other tool on a live link raises naming the link and
+    decides the field. With no live row this way but a link target→home, the
+    reverse reach decides (`_through_reverse`, GRPH-2806): a fix (`kind`) files
+    back, and only the item home filed is read or edited. Any other tool on a live link raises naming the link and
     the tool. Direct only: a link A→B does not reach what B links to. Membership
     of the target was checked when the link was created and is not checked again.
     """
@@ -223,6 +288,10 @@ def through_link(db: Session, key: ApiKey, tool: str,
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
+    if row is None or row.removed_at is not None:
+        back = project_links_svc.find(db, target, home)
+        if back is not None and (row is None or back.removed_at is None):
+            return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
         return None
     if row.removed_at is not None:
@@ -247,7 +316,9 @@ def through_link(db: Session, key: ApiKey, tool: str,
         f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
         "filing an item, a dependency from one of your own items, and — until "
         "the linked project claims an item this project filed — editing its "
-        "description, acceptance and touchpoints, withdrawing it, or adding a note",
+        "description, acceptance and touchpoints, withdrawing it, or adding a note. "
+        "A fix can be filed in either direction: the linked project may file a "
+        "fix back on the linking project",
     )
 
 
@@ -274,6 +345,22 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     target = target_project_id.strip() if isinstance(target_project_id, str) else ""
     if not home or not target or target == home:
         return None
+    from app.services import project_links as project_links_svc
+
+    # GRPH-2896: a live link target→home already lets this key file a fix in
+    # `target`, so the caller knows the link exists. Saying "there is no project
+    # link" here contradicts the filing it just made; name the link and what it
+    # reaches instead.
+    if project_links_svc.find(db, home, target) is None:
+        back = project_links_svc.find(db, target, home)
+        if back is not None and back.removed_at is None:
+            return (
+                f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
+                f"{home} file a fix on {target} and read back, edit or note only the "
+                f"items {home} filed there; {tool} on any other {target} item needs a "
+                f"link from {home} to {target}, which a planner on {home} creates with "
+                f"create_project_link(to_project_id={target!r})"
+            )
     if tool == "link_items":
         if (link_type or "dependency") != "dependency":
             return None
@@ -281,8 +368,6 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
         return None
     if target not in writable_project_ids(db, key.user_id):
         return None
-    from app.services import project_links as project_links_svc
-
     if project_links_svc.find(db, home, target) is not None:
         return None
     return (

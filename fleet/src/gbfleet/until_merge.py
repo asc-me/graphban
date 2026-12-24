@@ -18,6 +18,7 @@ from . import drain_outcome as outcome_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
+from . import warm as warm_mod
 from . import watchdog as watchdog_mod
 from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
@@ -950,8 +951,61 @@ def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
     return True
 
 
+#: Tail of the blocker `block_unpushable` writes (GRPH-2824). The server reads it too
+#: (`delegation.PUSH_HOLD_MARK`): this block is about the drain's token, so it does not end
+#: the builder's attempt as a failure.
+PUSH_HOLD_MARK = "[gbfleet push hold]"
+
+#: What the server's `unpushed` note says (`fleet._observation_receipt`).
+_UNPUSHED_NOTE = "was never pushed and the push failed"
+
+
+def push_hold_text(detail: str, remedy: str) -> str:
+    """The blocker a person reads when the token may not push the branch."""
+    return f"needs a person: {detail}; {remedy} {PUSH_HOLD_MARK}"
+
+
+def block_unpushable(client, item: str, branch: str, reason: str, agent_id: str = "") -> bool:
+    """Block `item` when `reason` is a push refused for workflow scope (GRPH-2824).
+
+    True when the block landed. The token is refused the same way on every retry, so a PR
+    wait never ends and a bounce sends back work that is not at fault. False for any other
+    refusal, and when the write was refused: the caller then reports it as before.
+    """
+    from . import doctor
+    probe = doctor.explain_push(1, reason)
+    if probe.cause != doctor.PUSH_WORKFLOW_SCOPE or client is None or not item:
+        return False
+    args: dict = {
+        "id": item,
+        "status": "blocked",
+        "blocker": push_hold_text(probe.detail, probe.remedy),
+        "evidence": [{"kind": "note", "detail": (
+            f"gbfleet: blocked, `{branch}` could not be pushed ({probe.cause}): "
+            f"{probe.detail}; {probe.remedy}. Not returned to the author.")}],
+    }
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        client.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("push_refused_unrecorded", item=item, branch=branch,
+                     detail=f"{item}: {probe.detail}; block refused: {exc}")
+        return False
+    observe.emit("push_refused_blocked", item=item, branch=branch, cause=probe.cause,
+                 detail=f"{item}: {branch} not pushed: {probe.detail}; {probe.remedy}")
+    return True
+
+
+def _refused_before(row: dict, branch: str) -> bool:
+    """Whether the row carries an `unpushed` note for `branch`, from this drain or another."""
+    return any(f"`{branch}` {_UNPUSHED_NOTE}" in str(entry.get("detail") or "")
+               for entry in row.get("evidence") or [] if isinstance(entry, dict))
+
+
 def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planner,
-                           logged: set, rows_moved: dict | None = None) -> str:
+                           logged: set, rows_moved: dict | None = None,
+                           refused: bool = False) -> str:
     """Push `branch` when it exists only in this clone (GRPH-1891). "" when fine, else why not.
 
     `gh pr create` on an unpushed branch dies with `Head ref must be a branch`, and the
@@ -966,19 +1020,32 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
     A push the remote refuses because the name carries another item's commits (GRPH-2479)
     is moved to a free name, the item's branch is pointed there, and the new name is put
     in `rows_moved[item]` so the caller proposes it instead of the other item's ref.
+
+    `refused` says an earlier push of this branch was refused. Until the remote is seen to
+    have the branch, that stands: a remote that did not answer, or a clone without the
+    branch, is not a reason to run `gh pr create` on it (GRPH-2824).
     """
     if rows_moved is None:
         rows_moved = {}
+    attempt_key = ("push_refused", item, branch)
+    refused = refused or attempt_key in logged
+    standing = (f"branch {branch} is not known to be on the remote and its last push was "
+                "refused") if refused else ""
+    pushed = None
     try:
-        if not wt_mod.branch_exists(repo, branch):
+        here = wt_mod.branch_exists(repo, branch)
+        if not here and not refused:
             return ""
         remote = wt_mod.remote_name(repo, branch)
         if not remote.known:
-            return ""
+            return standing
+        if not here:
+            return "" if remote.exists else standing
         # GRPH-2479. A name on the remote is not the same as this branch on the remote:
         # `create` reserves the name at the base, and another clone may have pushed its
         # own item under it. Only a remote tip that IS this tip needs no push.
         if remote.exists and remote.sha == _tip(repo, branch):
+            logged.discard(attempt_key)
             return ""
         pushed = wt_mod.push_branch(repo, branch, base)
         if pushed.rejected and item:
@@ -988,10 +1055,16 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
                     _record_moved(planner, item, branch, moved, repo, logged)
                     rows_moved[item] = moved.branch
                 return ""
+            if wt_mod.needs_workflow_scope(moved.reason):
+                pushed = moved
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
-        return ""
+        # A push that was refused stays refused when the move to a free name raised.
+        if pushed is None:
+            return standing
     if pushed.ok or pushed.skipped:
+        logged.discard(attempt_key)
         return ""
+    logged.add(attempt_key)
     why = (pushed.reason or "").strip() or "the push failed"
     key = ("unpushed", item, branch)
     if planner is not None and item and key not in logged:
@@ -1052,8 +1125,12 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
             ready.append(row)
             continue
         moved: dict = {}
-        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved)
+        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved,
+                                          refused=_refused_before(row, branch))
         if unpushed:
+            # GRPH-2824. Out of `review`, so neither a wait nor a reviewer: a person acts.
+            if block_unpushable(planner, item, branch, unpushed, agent_id):
+                continue
             _note_pr_wait(logged, item, unpushed)
             waiting.append(row)
             continue
@@ -1331,6 +1408,35 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     return True
 
 
+def _unpushed_tip_past(repo: Path | None, branch: str, head: str) -> str:
+    """The branch tip when it descends strictly past `head`, else "" (GRPH-2777, GRPH-2920).
+
+    That tip is work the remote does not carry yet: a rework the builder committed and
+    handed back unpushed, or the supervisor's merge of the base before it proposes. A CI
+    verdict on `head` is the older head's, never the tip's.
+    """
+    head = (head or "").strip()
+    if repo is None or not branch or not head:
+        return ""
+    tip = _tip(repo, branch)
+    if not tip or _same_tip(tip, head) or not wt_mod.is_ancestor(repo, head, tip):
+        return ""
+    return tip
+
+
+def _wait_on_unpushed_tip(item: str, tip: str, red_head: str, job: str,
+                          logged: set) -> None:
+    """Log once per tip that a red on an older head is not charged to the tip (GRPH-2920)."""
+    key = ("review_waits_on_ci", item, tip)
+    if key in logged:
+        return
+    logged.add(key)
+    observe.emit("review_waits_on_ci", item=item, commit=tip, detail=(
+        f"{item}: branch tip {tip[:12]} is ahead of {red_head[:12]}, the head CI failed at "
+        f"({job or 'unknown check'}); that red is the old head's and is not charged to "
+        "this item — no reopen and no reviewer until the tip is pushed and CI answers it"))
+
+
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                  logged: set, *, repo: Path | None = None, branch: str = "",
                  planner: Graphban | None = None,
@@ -1371,7 +1477,14 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
         head = watcher_mod.review_head(row, tip=tip)
     if ledger == "red":
         m = _LEDGER_JOBS.search(detail)
-        return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
+        jobs = (m.group(1).strip() if m else "") or job or "suite_green"
+        # GRPH-2920. The red is on the head GitHub names; a tip past it is a rework the
+        # remote does not carry yet. Reopening now charges the old head's red to it.
+        past = _unpushed_tip_past(repo, branch, github_head)
+        if past:
+            _wait_on_unpushed_tip(item, past, github_head, jobs, logged)
+            return "pending", past, jobs
+        return "red", head, jobs
     if (ledger == "green" and github_head and tip
             and not _same_tip(tip, github_head)
             and wt_mod.is_ancestor(repo, github_head, tip)):
@@ -1450,7 +1563,8 @@ def _bounce_review(planner, item: str, head: str, reason: str, agent_id: str,
     if planner is None or not item:
         return False
     # Absent kind is stored as NULL and left out of the review gate rows (GRPH-2369).
-    args: dict = {"id": item, "reason": reason, "kind": "defect"}
+    args: dict = {"id": item, "reason": reason, "kind": "defect",
+                  "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
     try:
@@ -1614,6 +1728,13 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             _take_external_red(row, item, head, job, logged, planner, agent_id,
                                ready, waiting, blocked)
             continue
+        if state == "red" and (past := _unpushed_tip_past(repo, branch, head)):
+            # GRPH-2920. GitHub's red is on the remote head; the item reached review on a
+            # newer local tip nobody has pushed yet. Wait for that tip by name: only a red
+            # on the head under review sends the item back.
+            _wait_on_unpushed_tip(item, past, head, job, logged)
+            waiting.append(row)
+            continue
         if state == "red":
             key = ("review_ci_red", item, head)
             if key not in logged:
@@ -1679,7 +1800,7 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
             return []
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
@@ -1964,9 +2085,9 @@ def failed_test_summary(repo: Path, branch: str) -> str:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
-            return ("failing test names unavailable: gh pr view failed "
+            return ("failing test names unavailable: the PR's checks could not be read "
                     f"({(done.stderr or '').strip()[:200]})")
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -2058,11 +2179,18 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
-def ci_red_reopen_note(head: str, job: str, tests: str = "") -> str:
-    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471)."""
+def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "") -> str:
+    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
+
+    `standing` is the item's bounce reason when this note is a hold and not a bounce
+    (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
+    note keeps it: the next spawn reads from that whether the hold or the bounce came last.
+    """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
             "back to review.")
+    if standing:
+        lead = f"{lead} {warm_mod.hold_mark(standing)}"
     if tests:
         return f"{lead}\nFailing tests:\n{tests}"
     return lead
@@ -2096,9 +2224,11 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
             details = None
         reason = details.get("bounce_reason") if isinstance(details, dict) else ""
     if str(reason or "").startswith(CI_RED_BOUNCE):
-        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch)
+        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
+                             standing=str(reason))
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}"}
+    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}",
+                  "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
     try:
@@ -2112,14 +2242,18 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
 
 
 def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
-                  *, repo: Path | None = None, branch: str = "") -> bool:
+                  *, repo: Path | None = None, branch: str = "",
+                  standing: str = "") -> bool:
     """Reopen a review row to `next` when its CI is red. False when the write was refused.
 
     GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
     back with the failing tests named, not a sentence that nothing hands out.
+
+    `standing` is the bounce reason the item carried when this hold was decided
+    (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests)
+    note = ci_red_reopen_note(head, job, tests, standing=standing)
     args: dict = {
         "id": item,
         "status": "next",

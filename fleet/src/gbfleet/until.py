@@ -110,7 +110,9 @@ from .until_review import (
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
-    forget_review_reads, REVIEW_REFUSED,
+    _return_unfinished_blocks,
+    forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
+    settle_owed,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -136,8 +138,9 @@ from .until_merge import (
     _BUILDER_CI_STATUSES, _BUILDER_CI_LIMIT, _BUILDER_CI_BLOCKER, _in_wave_scope, _has_wait_tag,
     is_builder_ci_blocker, _builder_ci_misblocked_rows, _apply_builder_ci_blockers,
 )
+from .pieces import lanes_for as piece_lanes
 from .until_delegate import (
-    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, _effort_of, _fall_back,
+    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, block_lane, _effort_of, _fall_back,
     notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
     _ENTITLEMENT_USABLE, _aware, _rung_of,
     _adapter_vendors, _refresh_entitlement_registry, _ledger_row_for_record, _budget_spent_row,
@@ -1833,6 +1836,8 @@ def _loop(
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
+    #: GRPH-2842. The sibling rebases this run already made, and the ones to try again.
+    rebased = RebaseState()
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -1867,6 +1872,19 @@ def _loop(
         return (launch_for(res.winner.harness, res.winner.model,
                            **matrix_mod.cell_launch(res.winner.effort)),
                 (res.winner.harness, res.winner.model, res.winner.effort))
+
+    def piece_lane(tier: str):
+        """The matrix's `(adapter, model, effort)` for a piece's subagent at `tier`, or None
+        (GRPH-2838). Read with no item's capabilities: a piece has no brief of its own yet.
+        Nothing is logged or recorded as a resolution, because nothing is spawned here."""
+        if launch_for is None or matrix is None:
+            return None
+        res = matrix.resolve(tier=tier, profile=profile, policy=policy, measured=measured,
+                             installed=_skip_exhausted(wave, matrix_mod.installed_checker()),
+                             cap_measured=cap_measured)
+        if res.winner is None:
+            return None
+        return res.winner.harness, res.winner.model, res.winner.effort
 
     def _record_spawn_failed(seed: str, exc: BaseException) -> None:
         """One spawn exception, class and message, on the summary and the log."""
@@ -2466,7 +2484,23 @@ def _loop(
         if drain is not None:
             wave.capabilities = cap_cache.current(_offer_names(live))
         _declare_capabilities(live)
-        if merger.tick(wave):
+        landed = merger.tick(wave)
+        if rebased.owed and not landed:
+            # GRPH-2899. A handoff or a head note the server refused is written again on
+            # the next pass, not only when another merge lands. `rebase_siblings` does it
+            # itself on a pass that has one.
+            settle_owed(planner, repo, base, rebased, live=live, remote=remote,
+                        agent_id=agent_id)
+        if landed:
+            # GRPH-2842. Every open sibling that shares a file with what just merged is
+            # rebased onto the new trunk before its next CI run. One with a live child is
+            # left to that child; a conflict goes to a child with the hunks.
+            # `base` is the wave's ref as resolved, `origin/<branch>`, and is passed as is.
+            rebase_siblings(
+                planner, repo, base, wave.merged, live=live, remote=remote,
+                owns=(drain.owns if drain is not None
+                      else (lambda r: _in_wave_scope(r, prd, line))),
+                agent_id=agent_id, state=rebased)
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
             # or holds it on whatever is still missing. A dependency that is not done
@@ -2703,6 +2737,17 @@ def _loop(
                 # GRPH-1458: a reopen_on_red item reaches its next child with the failing
                 # tests named, not just the failing jobs.
                 name_red_tests(planner, repo, seed, agent_id)
+            block = flags.get("block")
+            if seed is not None and block is not None and not code:
+                # GRPH-2837. An unbound child claims what the divvy gives it, so it might not
+                # hold this block. Not spawned.
+                why = "the server returned no bound seat, which a block parent needs"
+                observe.emit("delegate_refused", item=seed, detail=why)
+                _remember_refused(wave, seed, why, "bound_seat_refused")
+                _note_refused(wave, seed, why)
+                _withdraw_spawn(seed, want or "frontier")
+                sleep(poll)
+                continue
             if seed is None:
                 # No takeable work this tick. Fall through to the idle counter below.
                 pass
@@ -2712,10 +2757,14 @@ def _loop(
                             code=code, server_url=server, api_key=current_key(api_key),
                             role="worker",
                             item=seed, bound_only=bool(flags.get("bound_only")),
-                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()))
+                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()),
+                            block=block,
+                            lanes=(piece_lanes(tiers, piece_lane) if block is not None
+                                   else ()))
                 minted += 1
                 factory = launch_factory
                 chosen = (adapter, "")
+                gone = ""
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
                     factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
@@ -2756,9 +2805,22 @@ def _loop(
                         )
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
+                        if block is not None:
+                            # GRPH-2837. A plain item goes on to this run's own adapter. A
+                            # block does not: nothing says that adapter is frontier.
+                            gone = f"no model at tier {want} for a block parent: {res.refused}"
                 # GRPH-2118. Never spawn on an adapter this run called dead.
-                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
-                                       launch_for=launch_for, launch_factory=launch_factory)
+                if block is not None:
+                    live_lane = block_lane(chosen, factory, wave=wave, tiers=tiers,
+                                           launch_for=launch_for)
+                    if live_lane is None:
+                        # This item cannot be staffed; the run's plain items still can.
+                        gone = gone or (f"{chosen[0]} is dead this run and no other lane at "
+                                        "frontier or above can take a block parent")
+                        live_lane = (factory, chosen)
+                else:
+                    live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
+                                           launch_for=launch_for, launch_factory=launch_factory)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -2766,7 +2828,7 @@ def _loop(
                 factory, chosen = live_lane
                 # GRPH-2281. A row the box knows its harness no longer offers is refused here,
                 # before any spawn, with the reason. No other model is tried in its place.
-                gone = _unavailable_reason(planner, chosen)
+                gone = gone or _unavailable_reason(planner, chosen)
                 if gone:
                     observe.emit("delegate_refused", item=seed, detail=gone)
                     _remember_refused(wave, seed, gone, "unavailable")
@@ -2917,6 +2979,9 @@ def _loop(
         # open is retried while that other reviewer is live. `claim_review` withholds
         # the row (`pr_unlinked`) until the PR is linked, so the spawned seat cannot
         # take it; the skip on the seat names the same ids.
+        if unheld_review and need <= 0:
+            unheld_review = _return_unfinished_blocks(
+                planner, unheld_review, repo, waits, agent_id)
         if unheld_review and need <= 0:
             unheld_review, pr_waiting = _pr_opened(
                 unheld_review, repo, base, ci_logged, planner=planner,
@@ -3251,6 +3316,16 @@ def _finish(
                 reason = outcome_mod.STUCK
                 exit_code = 1
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
+    if reason in ("idle", "idle-with-waits") and wave.touchpoints_missing:
+        # GRPH-2912. A ready item skipped because its touchpoints name no file in this
+        # repo is never built until someone edits it. On a `--line` or whole-board drain
+        # nothing above reads the items, so the pass ended `idle` and exit 0 over it: a
+        # healthy idle for an item that will never move. `stuck`, naming each one.
+        reason = outcome_mod.STUCK
+        exit_code = 1
+        stuck = [{"item": str(row.get("item") or ""),
+                  "reason": outcome_mod.touchpoints_name_no_file(list(row.get("paths") or []))}
+                 for row in wave.touchpoints_missing if row.get("item")]
     ledger = ledger_mod.of(wave)
     if ledger is not None and ledger.unread_rows() and (
             reason in ("idle", "idle-with-waits")

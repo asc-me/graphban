@@ -105,7 +105,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc12` | **exactly `0.18.78rc12`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc15` | **exactly `0.18.78rc15`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -147,8 +147,9 @@ it, and two boxes on the same release can route differently by design. `gbfleet 
 ## The S cells (GRPH-P118, GRPH-2340)
 
 Tier `s` sits above `frontier`: work reaches it by
-escalation after a frontier attempt bounced, blocked or lost its lease, or because the planner
-marked the item S-class. A row may carry an `effort`, checked against the adapter at load the
+escalation after a frontier attempt failed on the work (a reviewer bounce or a block),
+or because the planner marked the item S-class. A lost lease or a gbfleet delivery
+bounce keeps the tier that was asked; S retries are capped at 2 (GRPH-2786). A row may carry an `effort`, checked against the adapter at load the
 same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S rows:
 
 | harness | model | effort | status | order |
@@ -1224,6 +1225,11 @@ conflict at merge time. A project that still has a single-writer path lists it o
 `held_by`, and the drain logs a `contention` line saying it is spawning alongside that lease
 instead of "Not spawning". Refusals that do fire (`claim_cluster`, a bound seat) name only
 the hard pairs.
+
+An item in `review` is treated the same way (GRPH-2841): a sibling that shares its files is
+spawned, with or without a live reviewer, and the `contention` line names the item, the files and
+the reviewer. Only a path on the project's `plan.review_holds` list (migrations and generated
+files by default) keeps the sibling waiting until the item leaves review.
 
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
 and left for CI to attest the new head before merging. When that PR's new migration has a

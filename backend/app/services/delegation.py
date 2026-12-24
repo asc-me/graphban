@@ -68,10 +68,23 @@ S_BASES = ("escalation", "planner")
 #: The tag a planner puts on an item it knows is S-class work (GRPH-P118): its first
 #: delegation suggests `s` with basis `planner`, and the tier scorer is not asked.
 S_TAG = "tier:s"
-#: An attempt at one of these tiers that bounced, blocked or lost its lease escalates to `s`.
-#: `s` itself is here: a failed S attempt is retried on S with no cap (owner decision).
+#: An attempt at one of these tiers that failed ON THE WORK escalates to `s`.
+#: `s` itself is here. A lost lease (`released`) and a gbfleet delivery bounce (CI red,
+#: conflict with the base, no PR / no commits, stale base) keep the tier that was asked.
+#: Owner decision 2026-12-23: S retries are capped at 2 finished unsigned attempts per item.
+#: Only attempts that failed on the work count toward that cap (GRPH-2902).
 ESCALATES_TO_S = ("frontier", "s")
-FAILED_OUTCOMES = ("bounced", "blocked", "released")
+#: Outcomes that can escalate. `released` is not among them (GRPH-2786). A bounce
+#: escalates only when `failure_class` is not `delivery`.
+FAILED_OUTCOMES = ("bounced", "blocked")
+FAILURE_WORK = "work"
+FAILURE_DELIVERY = "delivery"
+FAILURE_CLASSES = (FAILURE_WORK, FAILURE_DELIVERY)
+S_ATTEMPT_CAP = 2
+#: Refusal detail key that `gbfleet until` matches as `s_attempt_cap=`.
+S_CAP_FIELD = "s_attempt_cap"
+#: The one option on the cap wait. Any answer lifts the cap for the attempts it listed.
+S_CAP_ALLOW = f"allow {S_ATTEMPT_CAP} more S attempts"
 #: GRPH-2778. The drain handed the child a base from before the dependency merged, and
 #: the child blocked asking for a re-cut. That is the drain's stale slot, not a failed
 #: attempt: it is recorded, and it does not escalate the next tier.
@@ -81,6 +94,17 @@ BASES = ("none", "bounced", "blocked", "released", "previous")
 CLOSE_REASONS = ("withdrawn", "superseded")
 OUTCOMES = ("signed_off", "bounced", "blocked", "released", STALE_BASE_OUTCOME)
 CHECKLISTS = ("mcp_tool", "migration", "frontend", "docs")
+
+
+#: GRPH-2824. The tail of the blocker gbfleet writes when the remote refuses the drain's own
+#: token for a finished branch (`gbfleet.until_merge.PUSH_HOLD_MARK`). The work is built and
+#: unreviewed, so the attempt has not ended: it stays open for the sign-off or bounce to come.
+PUSH_HOLD_MARK = "[gbfleet push hold]"
+
+
+def push_hold_block(text: str) -> bool:
+    """True when a block is the drain's, for a branch its token may not push."""
+    return PUSH_HOLD_MARK in (text or "")
 
 
 def stale_base_block(text: str) -> bool:
@@ -400,9 +424,10 @@ def _first_delegation_tier_basis(db: Session, item: Item,
 
 def _s_tier_basis(db: Session, item: Item) -> str:
     """`escalation` when the item's latest FINISHED attempt was a frontier or S one that
-    bounced, blocked or lost its lease; else `planner` — whoever asked for S without that history
-    chose it (GRPH-P118). Rows with no outcome (withdrawn, superseded, expired, open) taught
-    nothing, so a re-delegation after a withdraw still reads the failure behind it."""
+    failed on the work (a reviewer bounce or a block); else `planner` — whoever asked for S
+    without that history chose it (GRPH-P118). A lost lease and a delivery bounce are not
+    work failures (GRPH-2786). Rows with no outcome (withdrawn, superseded, expired, open)
+    taught nothing, so a re-delegation after a withdraw still reads the failure behind it."""
     last = db.scalars(select(Delegation).where(
         Delegation.item_id == item.id,
         Delegation.outcome.is_not(None),
@@ -410,8 +435,7 @@ def _s_tier_basis(db: Session, item: Item) -> str:
         # behind it, if there is one, is still what escalates.
         Delegation.outcome != STALE_BASE_OUTCOME,
     ).order_by(Delegation.created_at.desc(), Delegation.id.desc()).limit(1)).first()
-    if (last is not None and last.requested_tier in ESCALATES_TO_S
-            and last.outcome in FAILED_OUTCOMES):
+    if last is not None and last.requested_tier in ESCALATES_TO_S and _work_failure(last):
         return "escalation"
     return "planner"
 
@@ -428,16 +452,18 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
     """The suggestion, with its evidence. `none` when there is no history — cheap first.
     With `db` and `item`, an item with no previous delegation asks the `delegation.tier`
     decider (GRPH-P105 D3) after `needs` and the failure rule, and before the default.
-    A prior attempt that ended in a bounce, a block or a lost lease suggests one tier up.
-    Any other prior attempt (withdrawn, superseded, expired) suggests what was asked last
-    time, because nothing was learned from it.
+    A prior work failure (a reviewer bounce or a block on the work) suggests one tier up.
+    A lost lease, a delivery bounce, a stale-base block, and any other prior attempt
+    (withdrawn, superseded, expired) suggest what was asked last time.
 
     `needs` is the tier the last bounce NAMED (GRPH-933). It outranks every inference, and its
     basis is `needs_tier` so a harness can tell a reviewer's statement from a suggestion.
 
-    GRPH-P118: a failed `frontier` or `s` attempt suggests `s` with basis `escalation` (a failed
-    cheap one still suggests `frontier`), and S retries have no cap. An item a planner tagged
-    `tier:s` starts at `s` with basis `planner`, and the decider is never asked for it."""
+    GRPH-2786: a work failure at `frontier` or `s` suggests `s` with basis `escalation` (a
+    cheap work failure still suggests `frontier`). A lost lease, a delivery bounce, and a
+    stale-base block suggest the same tier, basis `previous`. S retries are capped at 2.
+    An item a planner tagged `tier:s` starts at `s` with basis `planner`, and the decider
+    is never asked for it."""
     if needs:
         return {"value": needs, "basis": "needs_tier"}
     if previous is None:
@@ -452,11 +478,26 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
     if previous.outcome == STALE_BASE_OUTCOME:
         # The drain's stale cut. Same tier again; nothing was learned about the work.
         return {"value": previous.requested_tier, "basis": "previous"}
+    if previous.outcome == "released":
+        # A crash or a handed-back lease says nothing about the work (GRPH-2786).
+        return {"value": previous.requested_tier, "basis": "previous"}
+    if previous.outcome == "bounced" and previous.failure_class == FAILURE_DELIVERY:
+        # gbfleet delivery bounce, keyed on the stored class, not the reason prose.
+        return {"value": previous.requested_tier, "basis": "previous"}
     if previous.outcome in FAILED_OUTCOMES:
         if previous.requested_tier in ESCALATES_TO_S:
             return {"value": "s", "basis": "escalation"}
         return {"value": "frontier", "basis": previous.outcome}
     return {"value": previous.requested_tier, "basis": "previous"}
+
+
+def _work_failure(row: Delegation) -> bool:
+    """True when this finished attempt failed on the work, so the next tier may escalate."""
+    if row.outcome == "blocked":
+        return True
+    if row.outcome == "bounced":
+        return row.failure_class != FAILURE_DELIVERY
+    return False
 
 
 # ---- state (D9) ----------------------------------------------------------------------------
@@ -515,6 +556,8 @@ def row_dict(row: Delegation, *, item_key: str | None = None,
         "agent_id": row.agent_id,
         "linked_by": row.linked_by,
         "outcome": row.outcome,
+        "failure_class": row.failure_class,
+        "bounce_reason": row.bounce_reason or "",
         "closed_reason": row.closed_reason,
         "closed_by": row.closed_by,
         "note": row.note or "",
@@ -549,6 +592,8 @@ def _attempt(row: Delegation) -> dict:
         "declared_tier": (row.declared_tier or (UNDECLARED if row.agent_id else None)),
         "outcome": row.outcome,
         "state": state(row),
+        "failure_class": row.failure_class,
+        "bounce_reason": row.bounce_reason or "",
     }
 
 
@@ -1543,6 +1588,116 @@ def withdraw(db: Session, *, agent: Agent, item: Item) -> str | None:
     return withdrew
 
 
+def _s_cap_waits(db: Session, item: Item) -> list[Item]:
+    """The S-cap waits this item depends on, oldest first. One is marked by the
+    `s_attempt_cap` payload `_file_s_cap_wait` writes on its decision, not by its title."""
+    from app.models import Link
+
+    waits = db.scalars(select(Item).join(Link, Link.b == Item.id).where(
+        Link.type == "dependency", Link.a == item.id,
+    ).order_by(Item.created_at, Item.id)).all()
+    return [w for w in waits if isinstance(w.decision, dict) and w.decision.get(S_CAP_FIELD)]
+
+
+def _s_cap_wait_open(wait: Item) -> bool:
+    return wait.status != "done" and not (wait.decision or {}).get("answer")
+
+
+def _unsigned_s_attempts(db: Session, item: Item) -> list[Delegation]:
+    """Finished S delegations on this item that failed on the work, oldest first.
+
+    GRPH-2902: the cap uses the same split as the tier rule (`_work_failure`). A lost lease
+    (`released`), a stale-base block, and a bounce stored with `failure_class=delivery` (a
+    conflict with the base, CI red outside the diff, a false-positive scan) did not fail on
+    the work, so they spend no capped attempt.
+
+    An attempt an ANSWERED cap wait listed is not counted again: a person read it and
+    allowed more, so the count restarts from that answer. Without this the answer
+    changes nothing, and the next `delegate` files the same wait again."""
+    allowed: set[str] = set()
+    for wait in _s_cap_waits(db, item):
+        if not _s_cap_wait_open(wait):
+            allowed.update(wait.decision[S_CAP_FIELD].get("attempts") or [])
+    rows = db.scalars(select(Delegation).where(
+        Delegation.item_id == item.id,
+        Delegation.requested_tier == "s",
+        Delegation.outcome.is_not(None),
+        Delegation.outcome != "signed_off",
+    ).order_by(Delegation.created_at, Delegation.id)).all()
+    return [row for row in rows if row.id not in allowed and _work_failure(row)]
+
+
+def _attempt_listing(row: Delegation) -> str:
+    model = row.declared_model or UNDECLARED
+    reason = (row.bounce_reason or "").strip() or "—"
+    return (f"{row.requested_tier} / {model} / {row.outcome} / {reason}")
+
+
+def _file_s_cap_wait(db: Session, item: Item, attempts: list[Delegation]) -> Item:
+    """Park the item on a wait:decision that lists the unsigned S attempts.
+
+    A cap wait that is still open is reused: an item moved out of `blocked` by hand, with
+    the question unanswered, is blocked on the same wait and no second one is filed."""
+    from app.services import items as items_svc
+    from app.services import links as links_svc
+
+    wait = next((w for w in _s_cap_waits(db, item) if _s_cap_wait_open(w)), None)
+    if wait is None:
+        listing = "\n".join(f"- {_attempt_listing(row)}" for row in attempts)
+        wait = items_svc.create_item(
+            db,
+            title=f"{item.key}: S attempt cap",
+            description=(
+                f"{item.key} has {len(attempts)} finished S delegations that were not "
+                f"signed off (cap {S_ATTEMPT_CAP}).\n\n"
+                f"Attempts (tier / model / outcome / bounce reason):\n{listing}\n\n"
+                f"Answering this allows {S_ATTEMPT_CAP} more S attempts: the attempts "
+                "listed here stop counting, and the item returns to `next`. The answer "
+                "is shown in the item's brief. To stop the work, close the item and "
+                "leave this unanswered."
+            ),
+            tags=["wait:decision"],
+            status="blocked",
+            project_id=item.project_id,
+            question=(f"{item.key} has used its {S_ATTEMPT_CAP} S attempts without a "
+                      f"sign-off. Allow {S_ATTEMPT_CAP} more?"),
+            options=[S_CAP_ALLOW],
+            prd_id=item.prd_id,
+            commit=False,
+        )
+        # Which attempts this wait covers, by id: an answer lifts the cap for exactly these.
+        wait.decision = {**(wait.decision or {}),
+                         S_CAP_FIELD: {"attempts": [row.id for row in attempts]}}
+        links_svc.create_link(
+            db, a=item.id, b=wait.id, type_="dependency",
+            reason="wait:decision", project_id=item.project_id)
+    item.status = "blocked"
+    item.blocker = wait.id  # the id, as `waits.attach_to_claim` stores it
+    db.commit()
+    db.refresh(wait)
+    db.refresh(item)
+    return wait
+
+
+def _refuse_s_attempt_cap(db: Session, item: Item) -> None:
+    """Refuse a delegation past the S cap and park the item on a wait (GRPH-2786).
+
+    Called once the item is known to be claimable: an item somebody holds, or one already
+    in review, is refused for that and is not moved to `blocked` under its holder."""
+    attempts = _unsigned_s_attempts(db, item)
+    if len(attempts) < S_ATTEMPT_CAP:
+        return
+    wait = _file_s_cap_wait(db, item, attempts)
+    named = "; ".join(_attempt_listing(row) for row in attempts)
+    raise DelegationRefused(
+        f"{item.key} has reached the S attempt cap of {S_ATTEMPT_CAP}: {named}",
+        hint=(f"answer {wait.key} before delegating again; "
+              "the item is blocked on that wait"),
+        # The attempts are in the message; repeating them here printed each one twice.
+        detail={S_CAP_FIELD: S_ATTEMPT_CAP, "wait": wait.key},
+    )
+
+
 def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
              note: str = "", lease_seconds: int, seat: bool = False, api_key=None,
              wave: str | None = None,
@@ -1593,6 +1748,8 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             f"{item.key} is not ready: status {item.status}"
             + (f", held by {item.claimed_by}" if item.claimed_by else ""),
             hint="only a claimable item can be delegated")
+    # Before the author's pin: a capped item is parked now, not after a lease of waiting.
+    _refuse_s_attempt_cap(db, item)
     holder = fleet_svc.bounce_pin_holder(item)
     if holder is not None and holder != agent.id:
         # GRPH-1332. A seat is minted NEW for this delegation, so it can never be the pin's
@@ -1765,18 +1922,37 @@ def on_claim(db: Session, item: Item, claimant_id: str) -> None:
         db.rollback()
 
 
-def on_outcome(db: Session, item: Item, outcome: str) -> None:
-    """Record how a linked attempt ended (D9). Flushes; the caller's transaction commits."""
+def on_outcome(db: Session, item: Item, outcome: str, *,
+               failure_class: str | None = None,
+               bounce_reason: str | None = None) -> None:
+    """Record how a linked attempt ended (D9). Flushes; the caller's transaction commits.
+
+    `failure_class` is stored on a bounce: `work` or `delivery`. Omitted on a bounce
+    stores `work`, so a reviewer bounce that named no class still escalates. A delivery
+    bounce must pass `delivery`; `tier_for` reads that field and does not match prose.
+    """
     if outcome not in OUTCOMES:
         return
     try:
         now = _now()
         rows = db.scalars(select(Delegation).where(Delegation.item_id == item.id)).all()
         finished = []
+        stored_class = None
+        stored_reason = ""
+        if outcome == "bounced":
+            stored_class = (failure_class if failure_class in FAILURE_CLASSES
+                            else FAILURE_WORK)
+            stored_reason = (bounce_reason if bounce_reason is not None
+                             else (item.bounce_reason or ""))
+        elif outcome == "blocked":
+            stored_class = FAILURE_WORK
         for row in rows:
             if row.agent_id and not row.outcome and not row.closed_reason:
                 row.outcome = outcome
                 row.finished_at = now
+                row.failure_class = stored_class
+                if stored_reason:
+                    row.bounce_reason = stored_reason
                 finished.append(row)
         db.flush()
         # PRD-38 D1: the attempt record is derived HERE, at the event, for the same reason

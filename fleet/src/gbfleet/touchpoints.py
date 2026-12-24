@@ -23,39 +23,44 @@ import re
 import subprocess
 from dataclasses import replace
 
-from .worktree import Worktree, default_ref, is_seat_relative, remote_for
+from .worktree import Worktree, default_ref, is_ancestor, is_seat_relative, remote_for
 
 # New-side hunk: `@@ -old +start[,count] @@`. A count of 0 is a deletion.
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def _own_base(tree: Worktree) -> str:
-    """The commit this branch's own work is counted from (GRPH-1376).
+def _git_merge_base(repo, a: str, b: str) -> str:
+    proc = subprocess.run(["git", "merge-base", a, b],
+                          cwd=str(repo), capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
-    `tree.base` is where the branch was cut. Once the branch has merged the trunk, a diff
-    from there also holds every file the trunk changed in between, none of it this worker's.
-    The merge-base with the trunk ref is the newest commit the branch shares with trunk, so
-    diffing from it leaves trunk's own changes out. It is used only when it is a descendant
-    of `tree.base`, i.e. the branch really did take trunk commits; otherwise (no remote, no
-    trunk ref, trunk not merged) the cut point stands.
+
+def own_base(tree: Worktree) -> str:
+    """The commit this branch's own work is counted from (GRPH-1376, GRPH-2888).
+
+    `tree.base` is where the branch was cut, or, on a resumed branch, the trunk commit the
+    resume meant to merge. Where that merge would conflict it is left to the child, so until
+    the child commits it `tree.base` is not in the branch at all, and a diff from it lists
+    everything the trunk changed as though this branch had reverted it. So the start is the
+    newest commit of `tree.base` the branch really holds.
+
+    Once the branch has merged the trunk, a diff from there also holds every file the trunk
+    changed in between, none of it this worker's. The merge-base with the trunk ref is the
+    newest commit the branch shares with trunk, and it is used unless the start already
+    contains it, i.e. unless the branch took no trunk commit since. That covers a base that
+    is the branch's own earlier head (a salvage resume), which no trunk commit descends from.
+    With no remote, no trunk ref or no merge-base, the start stands.
     """
+    start = _git_merge_base(tree.repo, tree.base, tree.branch) or tree.base
     ref = default_ref(tree.repo, remote_for(tree.repo))
-    if not ref:
-        return tree.base
-    proc = subprocess.run(["git", "merge-base", ref, tree.branch],
-                          cwd=str(tree.repo), capture_output=True, text=True)
-    mb = proc.stdout.strip() if proc.returncode == 0 else ""
-    if not mb or mb == tree.base:
-        return tree.base
-    ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", tree.base, mb],
-        cwd=str(tree.repo), capture_output=True, text=True,
-    )
-    return mb if ancestor.returncode == 0 else tree.base
+    shared = _git_merge_base(tree.repo, ref, tree.branch) if ref else ""
+    if not shared or is_ancestor(tree.repo, shared, start):
+        return start
+    return shared
 
 
 def measure(tree: Worktree) -> list[str]:
-    """Files this worker changed, from the commit its worktree was cut from.
+    """Files this worker changed, from the commit its own work starts at (`own_base`).
 
     Read from the BRANCH rather than the working directory, so it still answers after
     the worktree has been reaped — which is when the answer is wanted, and after salvage
@@ -73,7 +78,7 @@ def measure(tree: Worktree) -> list[str]:
         )
 
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{_own_base(tree)}..{tree.branch}"],
+        ["git", "diff", "--name-only", f"{own_base(tree)}..{tree.branch}"],
         cwd=str(tree.repo),
         capture_output=True,
         text=True,
@@ -92,7 +97,7 @@ def pushed_diff(tree: Worktree, branch: str = "") -> dict | None:
     whole: a failed read must never free a file (GRPH-2611). An empty `files` list
     is a diff that was read and changed nothing of this branch's own.
 
-    The left side is the trunk merge-base (`_own_base`), the same point
+    The left side is the trunk merge-base (`own_base`), the same point
     `gbfleet check-touchpoints` measures from. `cut...head` would count commits the
     branch picked up by merging main. Seat files are excluded. A deletion is stored
     as `[start, start - 1]` so the server treats that line as unplaced and keeps
@@ -109,7 +114,7 @@ def _pushed_diff(tree: Worktree, branch: str) -> dict | None:
     if not tree.base or not branch:
         return None
     stand = tree if branch == tree.branch else replace(tree, branch=branch)
-    left = _own_base(stand)
+    left = own_base(stand)
     if not left:
         return None
     spec = f"{left}...{branch}"
@@ -203,12 +208,14 @@ def _new_side_lines(diff: str) -> list[int]:
     return lines
 
 
-def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
-    """Public top-level functions and classes as `(name, start, end)`, or None on a parse error.
+def _symbol_ranges(text: str) -> list[tuple[str, int, int]] | None:
+    """Top-level functions and classes as `(name, start, end)`, or None on a parse error.
 
-    Same names the code map sends (`cli` `python_symbols`): skip a leading `_`. The range
-    is the whole def, so a method change belongs to its class. None means the file could
-    not be parsed, which the caller records as the whole file.
+    Private ones count too (GRPH-2813): skipping a leading `_` made a change in one private
+    helper reserve its whole file. This records what changed; whether the code map can place
+    the name is the server's question. The range is the whole def, so a method change
+    belongs to its class. None means the file could not be parsed, which the caller records
+    as the whole file.
     """
     try:
         tree = ast.parse(text)
@@ -217,8 +224,6 @@ def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
     out: list[tuple[str, int, int]] = []
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if node.name.startswith("_"):
             continue
         end = node.end_lineno or node.lineno
         out.append((node.name, node.lineno, end))
@@ -233,15 +238,15 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
     was read and no Python file in it changed a symbol — non-Python files are the file
     measure's job, not this one's.
 
-    A changed line inside a public top-level function or class records `path::name`,
+    A changed line inside a top-level function or class, private or not, records `path::name`,
     the tightest such range. A changed line outside every one of them, a file that does
-    not parse, or a file with no public symbol records the whole file. The code map has
+    not parse, or a file with no such symbol records the whole file. The code map has
     no line numbers, so the mapping is local; a name the map cannot place is the whole
     file again when the server clusters.
     """
     if not tree.base:
         return None
-    base = _own_base(tree)
+    base = own_base(tree)
     spec = f"{base}..{tree.branch}"
     names = subprocess.run(
         ["git", "diff", "--name-only", spec],
@@ -274,7 +279,7 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
         if show.returncode != 0:
             add(path)
             continue
-        ranges = _public_ranges(show.stdout)
+        ranges = _symbol_ranges(show.stdout)
         lines = _new_side_lines(diff.stdout)
         if ranges is None or not ranges or not lines:
             add(path)
@@ -502,9 +507,9 @@ def collide(a: list[str], b: list[str]) -> list[str]:
 
     Used by `until` to decide which siblings a merged-but-unsigned member holds. The server
     cannot see that case (it does not know the base), so the loop has to judge it, and it
-    judges it by the server's rule: equal, one under the other, a glob match, or a shared
-    parent directory when at least one side is not a named file. A filename pattern is not
-    its parent directory (GRPH-1848): it matches names, not every file beside it. Either
+    judges it by the server's rule: equal, one under the other, a glob match, a symbol and
+    its own file, or a shared parent directory when at least one side is not a named file.
+    A filename pattern is not its parent directory (GRPH-1848): it matches names, not every file beside it. Either
     side EMPTY collides with everything: "declared nothing" is not "disjoint".
     """
     import fnmatch
@@ -537,6 +542,8 @@ def collide(a: list[str], b: list[str]) -> list[str]:
                 continue
             if (nx == ny or nx.startswith(ny + "/") or ny.startswith(nx + "/")
                     or glob_hit(nx, ny)
+                    # The server's `symbol-file`: the whole file reserves every symbol in it.
+                    or _symbol_file(nx) == ny or _symbol_file(ny) == nx
                     or _directory_clause(x, nx, y, ny)):
                 out.append(x)
                 break
@@ -596,6 +603,58 @@ def measure_checkout(path: str) -> list[str]:
     names = set(git("diff", "--name-only", base or "HEAD").split())
     names |= set(git("ls-files", "--others", "--exclude-standard").split())
     return sorted(f for f in names if not is_seat_relative(f))
+
+
+def foreign_in_checkout(path: str, item: str) -> tuple[list[tuple[str, list[str]]], set[str]]:
+    """`(commits, files)` the checkout carries for an item other than `item` (GRPH-2832).
+
+    `commits` are first-parent commits since the trunk whose subjects name another id of
+    `item`'s project and not `item`. `files` are the paths ONLY those commits changed: a path
+    the item's own commits, unattributed commits or the uncommitted tree also touch is the
+    item's to declare. On GRPH-2823 the branch held GRPH-2824's two commits and the remedy
+    printed was to declare their ten files on GRPH-2823. `([], set())` when nothing is
+    attributed elsewhere, `item` is empty, or the history cannot be read.
+    """
+    from .worktree import attributed_commits
+
+    if not item:
+        return [], set()
+
+    def git(*a: str) -> str:
+        proc = subprocess.run(["git", *a], cwd=path, capture_output=True, text=True, check=False)
+        return proc.stdout if proc.returncode == 0 else ""
+
+    top = git("rev-parse", "--show-toplevel").strip()
+    if not top:
+        return [], set()
+    ref = default_ref(top, remote_for(top))
+    base = git("merge-base", ref, "HEAD").strip() if ref else ""
+    if not base:
+        return [], set()
+    rows = attributed_commits(top, "HEAD", base, [item])
+    foreign = [(sha, ids) for sha, ids in rows if ids and item not in ids]
+    if not foreign:
+        return [], set()
+
+    def touched(sha: str) -> set[str]:
+        return set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root",
+                       sha).split())
+
+    theirs: set[str] = set()
+    for sha, _ids in foreign:
+        theirs |= touched(sha)
+    ours: set[str] = set()
+    foreign_shas = {sha for sha, _ids in foreign}
+    for sha, _ids in rows:
+        if sha not in foreign_shas:
+            # A trunk merge on the first-parent line names nothing; its first-parent diff
+            # is the trunk's files, which `measure_checkout` does not count either.
+            if len(git("rev-list", "--parents", "-n", "1", sha).split()) > 2:
+                continue
+            ours |= touched(sha)
+    ours |= set(git("diff", "--name-only", "HEAD").split())
+    ours |= set(git("ls-files", "--others", "--exclude-standard").split())
+    return foreign, theirs - ours
 
 
 def gate_missing(measured: list[str], declared: list[str], *, ignore=None) -> list[str]:

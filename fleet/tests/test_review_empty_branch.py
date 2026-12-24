@@ -94,6 +94,7 @@ def test_an_empty_review_branch_releases_its_areas_in_one_cycle(
     assert result.reason == "idle", result.as_json()
     assert bounces and "GRPH-1377" in bounces[0]["reason"]
     assert "no commits" in bounces[0]["reason"]
+    assert bounces[0].get("failure_class") == "delivery"
     assert seen, "collision_clusters was never read after the release"
     last = seen[-1]["clusters"][0]
     assert not last.get("held_by")

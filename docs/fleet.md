@@ -137,6 +137,12 @@ gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphba
   running uninstall again retries. The retry asks the server the removed unit named, saved in
   `<name>.revoke-server`; with no unit and no such file (a key kept by an earlier version) it
   asks no server and says to revoke the key by hand (GRPH-2800).
+  `drain remove <name>` follows the same rule (GRPH-2814): it revokes before it deletes, and a
+  revoke that fails removes the unit, keeps the env file and `<name>.key-id`, saves the server
+  in `<name>.revoke-server` and exits 1, so running it again retries. With no unit it asks
+  that saved server (whichever command saved it); with no unit and no such file it refuses
+  (exit 2), asks no server and changes nothing. A key listing the server does not answer also
+  changes nothing. The saved server is deleted with `<name>.key-id`.
 - `service status` prints a `key:` line naming the file the unit loads and whose it is,
   never the key itself.
 
@@ -466,6 +472,12 @@ second host that is the unit you just installed.
 - **Catalog**: the harness × model × tier table is the committed matrix and is read-only here.
 - **Mix**: your share of recent spawns. Off means the scorer always picks the winner.
   Unregistered harnesses cannot take a share. Performance and rankings are on [harness.md](harness.md).
+- **S retries** (GRPH-2786): a work failure at `frontier` or `s` suggests `s` next. A
+  lost lease, a gbfleet delivery bounce (CI red, conflict with the base, no PR / no
+  commits), and a stale-base block keep the tier that was asked. Two finished `s`
+  attempts that were not signed off cap further delegation: the server refuses, parks
+  the item on a `wait:decision`, and `until` exits `idle-with-waits` rather than
+  retrying the spawn. Answering the wait allows two more S attempts.
 
 ## gbfleet bench
 

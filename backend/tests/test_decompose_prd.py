@@ -2575,16 +2575,16 @@ _P104_SHAPE = """\
 A message is a durable record kept in the message store.
 
 ## Sending
-Sending writes into the message store.
+Sending writes into the Message store section.
 
 ## Inbox
-The inbox reads from the message store.
+The inbox reads from the Message store section.
 
 ## Read receipts
-Read receipts mark what the inbox showed, using the message store.
+Read receipts mark what the inbox showed, using the Message store section.
 
 ## Retention
-Retention prunes the message store after Sending has written.
+Retention prunes what the Message store section holds, after Sending has written.
 
 ## Acceptance criteria
 ### Message store
@@ -4268,7 +4268,7 @@ _FULL_BOX_EDGES = [
 
 
 def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkeypatch):
-    """No touchpoint in any proposal, piece or filed item contains `::` (GRPH-2671).
+    """No touchpoint in any proposal, piece or filed plain item contains `::` (GRPH-2671).
 
     The config section splits, so its pieces are proposed and filed too; the repos
     section's view home survives the symbol placements beside it.
@@ -4295,6 +4295,8 @@ def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkey
     try:
         for iid in out["created"]:
             row = db.get(items_svc.Item, iid)
+            if "\n```block\n" in row.description:
+                continue  # a block's touchpoints are its pieces' symbols (GRPH-2887)
             assert not any("::" in t for t in (row.touchpoints or [])), (row.key, row.touchpoints)
     finally:
         db.close()
@@ -4305,7 +4307,8 @@ def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkey
     assert "fleet/src/gbfleet/client.py" not in config["touchpoints"], config["touchpoints"]
     assert "fleet/src/gbfleet/mcp.py" in config["touchpoints"], config["touchpoints"]
     repos = by["Several repositories per project"]
-    assert "web/src/features/settings/" in repos["touchpoints"], repos["touchpoints"]
+    # GRPH-2821: the view home is the settings screen file, not the feature directory.
+    assert "web/src/features/settings/page.tsx" in repos["touchpoints"], repos["touchpoints"]
 
 
 def test_a_plain_word_naming_an_entry_or_a_verb_places_no_owns_edge_file():
@@ -4333,7 +4336,8 @@ def test_a_plain_word_naming_an_entry_or_a_verb_places_no_owns_edge_file():
 def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
         client, auth, monkeypatch):
     """A section whose command and view placements gave `cli/src/gban/mcp.py` (create)
-    and `web/src/features/settings/` keeps both when symbol placements arrive (GRPH-2671).
+    and `web/src/features/settings/page.tsx` keeps both when symbol placements arrive
+    (GRPH-2671; the view home is a file since GRPH-2821).
 
     Five owns-edge files fill `_TP_MAX` before the create and the view home are reached;
     the old head-cut dropped both. Sabotage: restore the head-cut and this fails.
@@ -4372,9 +4376,158 @@ def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     serve = {p["section"]: p for p in dry["proposals"]}["Serve"]
     assert "cli/src/gban/mcp.py" in serve["touchpoints"], serve["touchpoints"]
-    assert "web/src/features/settings/" in serve["touchpoints"], serve["touchpoints"]
+    # GRPH-2821: the view home is the settings screen file, not the feature directory.
+    assert "web/src/features/settings/page.tsx" in serve["touchpoints"], serve["touchpoints"]
     ev = {e["path"]: e for e in serve["touchpoint_evidence"]}
     assert ev["cli/src/gban/mcp.py"]["create"] is True, ev["cli/src/gban/mcp.py"]
     # The symbol placements are files too, and the cap still bounds the weak tier.
     assert not any("::" in t for t in serve["touchpoints"]), serve["touchpoints"]
     assert len(serve["touchpoints"]) <= prd_svc._TP_MAX, serve["touchpoints"]
+
+
+# GRPH-2915. The four misses of the GRPH-P142 rerun, each on the smallest graph that
+# shows it. The corpus test (`test_p142_rerun_places_what_the_box_left_out`) runs the
+# same rules on the repository's own graph.
+def _files(*paths, summaries=None):
+    summaries = summaries or {}
+    return [SimpleNamespace(path=p, kind="file", name=p.rsplit("/", 1)[-1],
+                            summary=summaries.get(p, "")) for p in paths]
+
+
+def _owns(*pairs):
+    return [SimpleNamespace(src=f, dst=f"{f}::{n}", type="owns") for f, n in pairs]
+
+
+_LINKS_SVC = "backend/app/services/project_links.py"
+_SYNC_CLIENT = "backend/app/services/project_sync_client.py"
+_MCP = "backend/app/mcp_server.py"
+
+
+def _contract_graph():
+    nodes = _files(_LINKS_SVC, _SYNC_CLIENT, _MCP)
+    edges = _owns((_LINKS_SVC, "put_contract"), (_LINKS_SVC, "contract_between"),
+                  (_LINKS_SVC, "load_contract"), (_SYNC_CLIENT, "get_contract"),
+                  (_SYNC_CLIENT, "push_entities"), (_MCP, "tool_put_contract"),
+                  (_MCP, "tool_get_contract"))
+    return nodes, edges
+
+
+_CONTRACTS = ("Contracts for people\n`GET /project-links/{link_id}/contract` returns what "
+              "`get_contract` returns. `PUT` files the text as `put_contract` does.")
+
+
+def test_a_tool_name_goes_with_its_verb_sibling_not_the_same_named_function():
+    nodes, edges = _contract_graph()
+    placed = {p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, _CONTRACTS, edges)}
+    assert placed == {_LINKS_SVC}, placed
+
+
+def test_the_sibling_rule_is_what_drops_the_unrelated_definer(monkeypatch):
+    """Sabotage, run: without the family step `get_contract` lands on the sync client."""
+    monkeypatch.setattr(prd_svc, "_verb_sibling_placements", lambda rows, listed: rows)
+    nodes, edges = _contract_graph()
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, _CONTRACTS, edges)]
+    assert _SYNC_CLIENT in placed, placed
+
+
+def test_a_name_two_files_define_goes_where_its_sibling_went():
+    """Not a tool: `get_widget` in two files, `put_widget` in one of them."""
+    a, b = "backend/app/services/widgets.py", "backend/app/services/legacy.py"
+    nodes = _files(a, b)
+    edges = _owns((a, "put_widget"), (a, "get_widget"), (a, "widget_rows"),
+                  (b, "get_widget"))
+    text = "Widgets\n`get_widget` and `put_widget` both take the new field."
+    placed = {p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, text, edges)}
+    assert placed == {a}, placed
+
+
+def test_two_verbs_in_their_own_files_stay_apart():
+    """The control: a name with one definer that is not a tool keeps its file."""
+    a, b = "backend/app/services/reader.py", "backend/app/services/writer.py"
+    nodes = _files(a, b)
+    edges = _owns((a, "get_widget"), (b, "put_widget"), (b, "widget_rows"))
+    text = "Widgets\n`get_widget` and `put_widget` both change."
+    placed = {p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, text, edges)}
+    assert placed == {a, b}, placed
+
+
+_ROUTERS = ("backend/app/routers/documents.py", "backend/app/routers/prds.py",
+            "backend/app/routers/items.py")
+_CITATIONS = ("Citations in every body\nThe box resolves every citation in a document, "
+              "diagrams and prose together, in one request.")
+
+
+def test_a_request_places_the_router_that_serves_it_not_the_directory():
+    nodes = _files(*_ROUTERS, "web/src/lib/markdown.tsx")
+    edges = _owns((_ROUTERS[0], "resolve_citations"), (_ROUTERS[1], "resolve_prd_key"),
+                  (_ROUTERS[2], "list_items"))
+    entries = [{"path": "web/src/lib/markdown.tsx", "evidence": "", "create": False}]
+    out = [e["path"] for e in prd_svc._augment_touchpoints(
+        entries, _CITATIONS, nodes, edges, "Citations in every body")]
+    assert "backend/app/routers/documents.py" in out, out
+    assert not [p for p in out if p.endswith("/")], out
+
+
+def test_a_router_summary_that_serves_it_places_too():
+    nodes = _files(*_ROUTERS, summaries={
+        _ROUTERS[0]: "Documents; POST /citations/resolve resolves a document's citations."})
+    assert prd_svc._request_router(nodes, [], _CITATIONS, "Citations in every body",
+                                   "backend/app/routers")[0] == _ROUTERS[0]
+
+
+def test_no_serving_router_or_two_leave_the_directory():
+    nodes = _files(*_ROUTERS)
+    out = [e["path"] for e in prd_svc._augment_touchpoints([], _CITATIONS, nodes, [], "")]
+    assert out == ["backend/app/routers/"], out
+    edges = _owns((_ROUTERS[0], "resolve_citations"), (_ROUTERS[1], "resolve_citation"))
+    assert prd_svc._request_router(nodes, edges, _CITATIONS, "Citations in every body",
+                                   "backend/app/routers") is None
+
+
+_ROLE_GRAPH = _files(
+    "web/src/features/settings/ProjectLinksPanel.tsx",
+    "web/src/features/settings/ProjectLinksPanel.test.tsx",
+    "web/src/features/organization/LinkedPanel.tsx",
+    "web/src/features/prds/SyncStoragePanel.tsx",
+    "web/src/features/docs/content.ts",
+    "web/src/features/docs/DocsReader.tsx",
+    ".claude/skills/graphban-prd/SKILL.md",
+    ".agents/skills/graphban-prd/SKILL.md",
+    "cli/src/gban/skills/graphban-prd/SKILL.md",
+    "backend/app/services/sync_storage.py",
+    "backend/app/services/drive_sync.py",
+)
+
+
+def _role(text, body="", clauses=""):
+    return [p for p, _w in prd_svc._role_named_files(_ROLE_GRAPH, text, body, clauses)]
+
+
+def test_a_panel_named_by_role_places_its_file():
+    assert _role("The project links panel in settings shows the contract.") == [
+        "web/src/features/settings/ProjectLinksPanel.tsx"]
+    assert _role("It is reported on the storage panel.") == [
+        "web/src/features/prds/SyncStoragePanel.tsx"]
+    assert _role("The Specs storage panel names the adapter.") == [
+        "web/src/features/prds/SyncStoragePanel.tsx"]
+    assert _role("The settings panel lists keys.") == []
+
+
+def test_a_skill_named_in_backticks_places_its_text():
+    assert _role("The `graphban-prd` skill states the format.") == [
+        ".claude/skills/graphban-prd/SKILL.md"]
+    assert _role("The `graphban-nothing` skill states it.") == []
+
+
+def test_the_in_app_help_places_the_help_content():
+    assert _role("The in-app help page for Specs states it.") == [
+        "web/src/features/docs/content.ts"]
+
+
+def test_a_sync_run_places_the_module_the_prd_runs_it_from():
+    body = "`sync_storage.run` and `drive_sync.sync` take the adapter."
+    clause = "A sync run on a project writes `preamble.md` and `manifest.json`."
+    assert _role("Stored layout\nThe store holds files.", body, clause) == [
+        "backend/app/services/sync_storage.py"]
+    # A PRD that never writes `<module>.run` says nothing about which module runs.
+    assert _role("Stored layout\nThe store holds files.", "", clause) == []

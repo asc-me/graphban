@@ -38,6 +38,8 @@ from .heartbeat import keep as keep_leases
 from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
+from . import block as block_mod
+from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
@@ -337,6 +339,9 @@ class Wave:
     #: The supervisor still decides nothing on the ledger with it, but it does refuse to
     #: open a PR for such a branch (GRPH-949, `_refuse_proposal`).
     undeclared: dict[str, list[str]] = field(default_factory=dict)
+    #: branch -> the commit its `touched` was last measured from (GRPH-2888), so a hold can
+    #: say it. Absent means the measurement did not record one.
+    measured_from: dict[str, str] = field(default_factory=dict)
     #: id -> declared touchpoints, as they stood when work was handed out. NOT the operand
     #: `_note_touchpoints` compares against: that is the item as it stands at reap (GRPH-1025).
     #: This is the fallback for when the item cannot be read then.
@@ -550,6 +555,10 @@ class Wave:
     #: Branches whose last `undeclared_held` post the server refused (an older server does not
     #: know the kind). The item stayed in review, so without this every tick would repost it.
     undeclared_hold_refused: set[str] = field(default_factory=set)
+    #: item -> the head its unfinished block was last held at, and the head its pieces'
+    #: commits were last noted at (GRPH-2839). One post per head, not one per tick.
+    block_held: dict[str, str] = field(default_factory=dict)
+    block_noted: dict[str, str] = field(default_factory=dict)
     #: Set when this wave could not read an item's evidence, so it could not tell whether a
     #: commit of that item is already in the trunk (GRPH-1053). Empty means the check ran,
     #: or no push needed it. A push that went ahead anyway is not "nothing had landed".
@@ -1385,6 +1394,23 @@ def start_one(
     # outcome. `prepare` no-ops when `.gbagent.toml` has no [setup]; a setup that
     # fails refuses the spawn (SetupFailed ⊂ ConfigRefused).
     prepare(tree.path)
+    if seat.block is not None and seat.item:
+        # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
+        # one is told which pieces that one finished. GRPH-2839: what the last bounce sent
+        # back is reopened on the branch first.
+        unwritten = block_mod.reopen(tree.path, seat.item, seat.block)
+        if unwritten:
+            observe.emit("block_reopen_failed", item=seat.item, branch=tree.branch,
+                         detail=f"{seat.item}: the bounce sent back "
+                                f"{', '.join(seat.block.bounced)}, and that could not be "
+                                f"recorded on {tree.branch}: {unwritten}")
+        seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
+        if unwritten and seat.block_done:
+            seat = replace(seat, block_done=tuple(
+                p for p in seat.block_done if p not in seat.block.bounced))
+        seat = _hand_block_to(tree, seat, limits.subagents)
+    else:
+        _take_block_from(tree, seat)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1394,6 +1420,18 @@ def start_one(
         shim_dir=shim_mod.build(workspace / "shim", deny=deny, allow=allow),
     )
     child.role = seat.role
+    if seat.block is not None:
+        # Before `on_spawned`, which persists the child: a takeover has to read this cap.
+        child.wall_clock_cap = seat.block.wall_clock(limits.child_wall_clock)
+        done = seat.block_done
+        observe.emit(
+            "block_parent", item=seat.item or "", branch=tree.branch,
+            pieces=len(seat.block.pieces), done=None if done is None else list(done),
+            wall_clock=child.wall_clock_cap,
+            detail=(f"{seat.item}: block of {len(seat.block.pieces)} pieces, "
+                    + ("finished pieces unread" if done is None
+                       else f"{len(done)} already done")
+                    + f"; its parent may run {child.wall_clock_cap:.0f}s"))
     if on_spawned is not None:
         on_spawned(child)
     # Through `_roster`, not straight to the client: this is where the partition ceiling
@@ -1418,6 +1456,37 @@ def start_one(
         stop(child, Reason.SERVER_ERROR)
         raise
     return child
+
+
+def _hand_block_to(tree: Worktree, seat: Seat, subagents: int | None) -> Seat:
+    """Leave the block where `gbfleet piece` reads it in the parent's worktree (GRPH-2838).
+
+    The parent's shell has no credential to read the item with, so the block, the lanes its
+    subagents may run on and the run's cap are written beside the checkout. When that
+    cannot be written the seat goes on with no lanes: the parent is told its pieces cannot
+    be handed out, rather than told to run a command that has nothing to read.
+    """
+    try:
+        pieces_mod.write(tree.path, seat.item or "", seat.block, seat.lanes, subagents)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_unwritten", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item}: its pieces cannot be handed to subagents: {exc}")
+        return replace(seat, lanes=())
+    return seat
+
+
+def _take_block_from(tree: Worktree, seat: Seat) -> None:
+    """Remove the block an earlier item left beside this checkout (GRPH-2838).
+
+    A slot's worktree is used again, and `gbfleet piece` reads whatever is there: without
+    this the next child in the slot could hand out the last block's pieces.
+    """
+    try:
+        pieces_mod.clear(tree.path)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_left", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item or tree.branch}: an earlier block is still beside "
+                            f"this checkout, and `gbfleet piece` would read it: {exc}")
 
 
 def registration_window(limits: Limits, launch: Launch) -> float:
@@ -1774,6 +1843,10 @@ def _start(
             # stable. Resuming the item's main branch, or cutting from the wave
             # base, opens a PR into main that the merger will not land.
             resume_base = base
+            # GRPH-2904. A bounce saying "start over" takes neither the recorded branch nor
+            # a salvage of it below; the fresh cut is marked so that its own work is
+            # continued if this child stops short of review.
+            restart = wt_mod.starts_over(row, repo)
             conflict_branch, conflict_base = conflict_backport_resume(repo, row)
             if conflict_branch and not conflict_base:
                 wave.resume_misses.append(
@@ -1784,7 +1857,7 @@ def _start(
                 bounced = conflict_branch
                 resume_base = conflict_base
             else:
-                bounced = wt_mod.bounce_branch_of(row)
+                bounced = wt_mod.bounce_branch_of(row, repo)
                 if not bounced:
                     # GRPH-1390: a committed or salvaged prior attempt is continued, never
                     # rebuilt from the base. GRPH-2735: a `--late` divert whose tip descends
@@ -1817,6 +1890,22 @@ def _start(
                                 divert=name, divert_tip=tip, recorded_tip=recorded_tip,
                                 detail=detail,
                             )
+                if bounced and seat.item:
+                    # GRPH-2832. The recorded name is a slot name every item in the slot
+                    # shares. When its commits beyond the base name only another item, it
+                    # is that item's branch, not this one's prior attempt: resuming it
+                    # handed the child the other item's unmerged work and the push would
+                    # have moved that item's PR head. Cut a free name instead, and say so.
+                    foreign = wt_mod.carried_for_others(repo, bounced, resume_base,
+                                                        seat.item)
+                    if foreign:
+                        said = (f"{bounced}: not resumed for {seat.item}; its commits beyond "
+                                f"the base name only another item "
+                                f"({wt_mod.describe_commits(foreign)}); cutting a free name")
+                        wave.resume_misses.append(said)
+                        observe.emit("resume_foreign", branch=bounced, item=seat.item,
+                                     detail=said)
+                        bounced = ""
             if bounced and bounced in taken:
                 # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
                 # branch has no PR, and the item would go to review naming it, refused to
@@ -1877,7 +1966,7 @@ def _start(
                 # Bound seats resume only the salvage that names their item. An unbound
                 # seat still walks the list, skipping branches this wave already took.
                 orphan = None
-                while True:
+                while not restart:
                     candidate = wt_mod.take_resume(resumes, seat.item)
                     if candidate is None:
                         break
@@ -2008,6 +2097,8 @@ def _start(
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
+            if restart and tree.branch not in wave.resumed:
+                wt_mod.mark_restarted(repo, tree.branch, row)
             def remember(child: Child) -> None:
                 started.append(child)
                 wave.spawned.append(child)
@@ -2031,7 +2122,7 @@ def _start(
             )
             # BEFORE the child starts, so the base is on the record before anything it does
             # can attest against it (GRPH-970).
-            _record_cut_from(wave, client, seat.item, tree.branch, tree.base)
+            _record_cut_from(wave, client, seat.item, tree.branch, tree.base, repo=tree.repo)
             refused = _report_event(wave, ledger, seat, "spawn_start")
             if refused:
                 raise NotAdmitted(
@@ -3142,6 +3233,13 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
     for item_id in child.held_items:
         if _lease_holder(client, item_id) != child.agent_id:
             continue
+        unfinished = block_unfinished(client, repo, child.branch, item_id)
+        if unfinished:
+            # GRPH-2839. Green CI on a half-reworked block is not a finished block: released,
+            # so the next parent carries on with the pieces that are left.
+            observe.emit("block_unfinished", item=item_id, branch=child.branch,
+                         detail=unfinished)
+            continue
         try:
             client.call("update_item", id=item_id, status="review", agent_id=child.agent_id,
                         evidence=[{"kind": "note", "detail":
@@ -3236,7 +3334,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
         # Measured AFTER the salvage, deliberately, exactly as `_reap_all` does: measuring
         # first would miss the work that was most at risk of being lost.
         try:
-            git_paths = tp_mod.measure(tree)
+            git_paths = _measure(wave, tree)
         except (ValueError, OSError) as exc:
             wave.failures.append(f"{child.branch}: {exc}")
             git_paths = None
@@ -3298,6 +3396,12 @@ def _note_staleness(wave: Wave, tree: Worktree, client: Graphban | None = None) 
     if not wave.stale and not wt_mod.refresh_ref(tree.repo, remote, ref):
         wave.stale_unmeasured = f"could not fetch {ref}"
         return
+    # The branch's earlier finding is dropped first, and only here, where a new measurement
+    # replaces it (GRPH-2839). One drain holds one wave across every attempt at an item, so a
+    # conflict the next attempt had merged away still refused the PR and sent the item back.
+    for found in (wave.stale, wave.behind_clean, wave.behind_block, wave.behind_merge,
+                  wave.behind_conflict):
+        found.pop(tree.branch, None)
     behind = wt_mod.behind_ref(tree.repo, tree.base, ref)
     if behind:
         wave.stale[tree.branch] = (behind, ref)
@@ -3469,6 +3573,20 @@ def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
                  kind="behind_conflict", branch=branch, reason=brief)
 
 
+def _measure(wave: Wave, tree: Worktree) -> list[str]:
+    """`touchpoints.measure`, remembering which commit it measured from (GRPH-2888)."""
+    wave.measured_from.pop(tree.branch, None)
+    measured = tp_mod.measure(tree)
+    wave.measured_from[tree.branch] = tp_mod.own_base(tree)
+    return measured
+
+
+def _from_base(wave: Wave, branch: str) -> str:
+    """What a hold message adds to say its base, or "" when none was recorded."""
+    base = wave.measured_from.get(branch) or ""
+    return f" (measured from {base[:12]})" if base else ""
+
+
 def _held_for_undeclared(wave: Wave, child: Child, repo: Path, items: list[str],
                          client: Graphban | None) -> bool:
     """Whether a RUNNING child's item in `review` was sent back for undeclared files (GRPH-1591).
@@ -3487,13 +3605,12 @@ def _held_for_undeclared(wave: Wave, child: Child, repo: Path, items: list[str],
     """
     tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
     try:
-        measured = tp_mod.measure(tree)
+        measured = _measure(wave, tree)
     except (ValueError, OSError) as exc:
         _note_once(wave, f"{child.branch}: touchpoints not measured before review ({exc})")
         return False
     wave.touched[child.branch] = tp_mod.including_stream(
         child.adapter, measured, child.stdout_text())
-    wave.undeclared.pop(child.branch, None)
     _note_touchpoints(wave, child, client)
     missing = wave.undeclared.get(child.branch) or []
     mode, observing = _undeclared_rule(client)
@@ -3539,7 +3656,8 @@ def _hold_undeclared(wave: Wave, client: Graphban | None, items: list[str], bran
     ids = ", ".join(items)
     brief = (
         f"Branch {branch} changed file(s) outside every declared touchpoint: "
-        f"{_shown(missing)}. No PR is opened for it, so {ids} cannot be reviewed. "
+        f"{_shown(missing)}{_from_base(wave, branch)}. No PR is opened for it, "
+        f"so {ids} cannot be reviewed. "
         "Remove the file(s) from the branch and commit, or, if they belong to the item, "
         "declare them with update_item(touchpoints=[...]) and a note; run "
         "`gbfleet check-touchpoints` and move the item to review again."
@@ -3574,7 +3692,12 @@ def _note_touchpoints(wave: Wave, child: Child, client: Graphban | None = None) 
     Both findings are recorded on the wave and printed by `report`. The supervisor writes
     nothing to the ledger with them — what "collides" means belongs to the server — but an
     UNDECLARED branch is not proposed as a PR (GRPH-949, `_refuse_proposal`).
+
+    The branch's earlier finding is dropped first (GRPH-2888). A running child is measured
+    at its push and again at reap, and a finding that only ever got set outlived the head it
+    was about: a branch measured clean at reap was refused for what an earlier head changed.
     """
+    wave.undeclared.pop(child.branch, None)
     measured = wave.touched.get(child.branch) or []
     if not measured:
         return
@@ -3638,7 +3761,8 @@ def _undeclared_on(wave: Wave, client: Graphban | None, child, branch: str,
         # A wait naming the files, so the planner can widen the touchpoints.
         observe.emit("wait", branch=branch, kind="proposal_held_undeclared",
                      detail="held back from a PR: changed file(s) outside every "
-                            "declared touchpoint: " + ", ".join(missing[:8]))
+                            "declared touchpoint: " + ", ".join(missing[:8])
+                            + _from_base(wave, branch))
     return missing
 
 
@@ -4218,6 +4342,8 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             # Not marked tried: the builder fixes the branch (or only its declaration, which
             # moves no head) and moves the item to review again, and that is re-judged here.
             continue
+        if any([_held_for_block(wave, client, repo, child.branch, i) for i in items]):
+            continue  # GRPH-2839. Not marked tried, for the same reason.
         wave.review_publish_tried[child.branch] = head
         origin = _salvage_items(child)
         item = next((i for i in origin if i in items), items[0])
@@ -4274,6 +4400,8 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
         if pushed.ok:
             wave.published_in_review[child.branch] = head
             wave.review_unreadable.pop(child.branch, None)
+            for i in items:
+                _note_block_pieces(wave, client, repo, child.branch, i)
             # The release, and only on a real push: `publish_pending` withholds the item from
             # `claim_review` until this lands, so posting it for a branch that did not reach
             # the remote would hand a reviewer exactly the 404 it exists to prevent.
@@ -4287,6 +4415,7 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+            _block_unpushable(client, items, pushed, in_review)
 
 
 #: How long a running child's committed-but-unpushed head is left before `ls-remote` is asked
@@ -4372,6 +4501,15 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             # The child is still building and may still declare. Opening the draft now
             # would hand CI a branch the reap gate would have withheld (GRPH-949).
             continue
+        if any(block_unfinished(client, repo, child.branch, i) for i in items):
+            # GRPH-2839. A block gets its PR when every piece is done, not at its first push.
+            # Asked again after the recheck interval; the reap says it out loud.
+            continue
+        if _behind_before_push_propose(wave, child, repo, client):
+            # An earlier attempt was refused for being behind, and this head is not clear of
+            # it yet. Its child holds the claim and is resolving it: a send-back now would
+            # take that claim away. The reap classifies the branch again and says so.
+            continue
         base = proposal_base(child.branch, base_branch)
         propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
         got = wave.proposed.get(child.branch)
@@ -4380,6 +4518,25 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
             wave.proposed_on_push[child.branch] = head
             if first:
                 _note_push_ci_wait(wave, client, items, child.branch, head)
+
+
+def _behind_before_push_propose(wave: Wave, child: Child, repo: Path,
+                                client: Graphban | None) -> bool:
+    """Whether an earlier attempt's behind finding still holds a running child's push (GRPH-2839).
+
+    A resumed branch is on the remote the moment its child starts, so the push-propose runs
+    before the child has done anything, with whatever the last attempt's reap recorded. Only
+    a branch with such a finding is measured again; a first push stays classified at reap.
+    Counted from the trunk commit the branch holds now (`own_base`), so a merge the child
+    made itself clears it. A branch that needs the trunk merged in waits for the reap, since
+    the child is still writing this tree.
+    """
+    branch = child.branch
+    if branch not in wave.stale:
+        return False
+    tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
+    _note_staleness(wave, replace(tree, base=tp_mod.own_base(tree)), client)
+    return branch in wave.stale and branch not in wave.behind_clean
 
 
 def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
@@ -4393,13 +4550,12 @@ def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
     """
     tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
     try:
-        measured = tp_mod.measure(tree)
+        measured = _measure(wave, tree)
     except (ValueError, OSError) as exc:
         _note_once(wave, f"{child.branch}: touchpoints not measured before push-propose ({exc})")
         return True  # unread is not a clean declaration
     wave.touched[child.branch] = tp_mod.including_stream(
         child.adapter, measured, child.stdout_text())
-    wave.undeclared.pop(child.branch, None)
     _note_touchpoints(wave, child, client)
     missing = wave.undeclared.get(child.branch) or []
     if not missing:
@@ -4534,7 +4690,7 @@ def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
             continue
         tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
         try:
-            measured = tp_mod.measure(tree)
+            measured = _measure(wave, tree)
         except (ValueError, OSError) as exc:
             _note_once(wave, f"{branch}: touchpoints not measured before review ({exc})")
             continue
@@ -4607,6 +4763,25 @@ def _move_if_rejected(wave: Wave, client: Graphban | None, repo: Path, branch: s
              branch=moved.branch, commit=_branch_head(repo, moved.branch) or None,
              reason=reason)
     return moved
+
+
+def _block_unpushable(client: Graphban | None, items: Sequence[str], pushed: wt_mod.Pushed,
+                      in_review: set[str] | None = None) -> None:
+    """Block items in review whose push the token may never make (GRPH-2824).
+
+    `until` does this for a review row with no PR. A rework whose item already has one is
+    not on that path: its new head stays local and the row waits on CI for ever. Only an
+    item the ledger reads `review` is touched, and only by a client that may write it.
+    """
+    if (client is None or pushed.ok or not wt_mod.needs_workflow_scope(pushed.reason)
+            or "update_item" not in (getattr(client, "allowed", None) or frozenset())):
+        return
+    from .until_merge import block_unpushable
+    if in_review is None:
+        in_review = _ids_in_review(client) or set()
+    for item in items:
+        if item in in_review:
+            block_unpushable(client, item, pushed.branch, pushed.reason)
 
 
 def _first_item_tip(repo: Path, branch: str, base: str,
@@ -4714,6 +4889,7 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     wave.published[target] = pushed
     if not pushed.ok and not pushed.skipped:
         wave.failures.append(f"{target}: {pushed.reason}")
+        _block_unpushable(client, [item] if item else [], pushed)
     # A diverted push is not the branch the seat advertised, and it is not a PR. Saying
     # "published" about the original ref would hand a reviewer a tip that moved past the
     # fix, which is the push this guard exists to refuse.
@@ -4850,7 +5026,8 @@ def _record_resume_merge(wave: Wave, client, item_id: str | None, tree: Worktree
              kind="merged_trunk", branch=tree.branch, reason=note, commit=head or None)
 
 
-def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base: str) -> None:
+def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base: str,
+                     *, repo: Path | str | None = None) -> None:
     """Tell the ledger which commit this branch started at (GRPH-970).
 
     The one fact about a child that the child is the worst possible source for. A reviewer
@@ -4871,11 +5048,38 @@ def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base:
     Never fatal. A wave is not broken by a missing receipt — but unlike the salvage note, the
     absence is visible: `sign_off` reports that no base was compared rather than passing
     silently, so a lost receipt degrades to the old behaviour and says so.
+
+    The note says "carries none of this item's work" only when the branch head IS the
+    base (GRPH-2832). A resumed branch holds commits beyond it, and on GRPH-2823 those were
+    another item's while the note said the opposite. Those commits go in `reason`, and the
+    server names them in the note instead. The base stays the base either way: `sign_off`
+    still refuses to attest it.
     """
     if client is None or not item_id or not base:
         return
+    beyond = _commits_beyond(repo, branch, base, item_id) if repo is not None else []
+    extra = {"reason": wt_mod.describe_commits(beyond, limit=8)} if beyond else {}
     _observe(wave, client, item_id, "base not recorded",
-             kind="cut_from", branch=branch, base=base)
+             kind="cut_from", branch=branch, base=base, **extra)
+
+
+def _commits_beyond(repo: Path | str, branch: str, base: str,
+                    item: str) -> list[tuple[str, list[str]]]:
+    """`[(sha, ids)]` on `branch`'s first-parent line beyond `base`, oldest first.
+
+    The ids are read with `item`'s project tag; a commit naming none still counts. `[]`
+    when the head is the base, or when the history cannot be read.
+    """
+    try:
+        rows = wt_mod.attributed_commits(repo, branch, base, [item])
+        if rows:
+            return rows
+        # No project tag on `item` reads nothing above; the commits are still beyond it.
+        out = wt_mod._git(repo, "rev-list", "--first-parent", "--reverse",
+                          f"{base}..{branch}", check=False)
+    except (OSError, wt_mod.GitError):
+        return []
+    return [(sha, []) for sha in out.split() if sha]
 
 
 UNDECLARED_RULE = "build.undeclared_files"
@@ -4927,7 +5131,8 @@ def _refuse_proposal(wave: Wave, branch: str, *, undeclared_mode: str = "hold") 
     missing = wave.undeclared.get(branch) or []
     if missing and undeclared_mode != "warn":
         shown = ", ".join(missing[:5]) + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else "")
-        reasons.append(f"changed file(s) outside every declared touchpoint: {shown} "
+        reasons.append(f"changed file(s) outside every declared touchpoint: {shown}"
+                       f"{_from_base(wave, branch)} "
                        "(declare them with update_item(touchpoints=[...]) and a note; "
                        "`gbfleet check-touchpoints` runs this gate before the child exits)")
     stale = wave.stale.get(branch)
@@ -5000,6 +5205,19 @@ def propose_branch(wave: Wave, repo: Path, branch: str, items: list[str], *,
             _hold_undeclared(wave, client, items, branch, missing)
         _send_back_conflicted(wave, client, items, branch)
         return
+    unfinished = "; ".join(filter(None, (
+        block_unfinished(client, repo, branch, i) for i in items)))
+    if unfinished:
+        wave.proposed[branch] = propose_mod.Proposed(
+            branch=branch, skipped=True, reason=unfinished)
+        wave.unproposed[branch] = unfinished
+        wave.failures.append(f"{branch}: not proposed — {unfinished}")
+        _record_withheld(wave, client, items, branch, unfinished)
+        in_review = _ids_in_review(client) or set()
+        for i in items:
+            if i in in_review:
+                _held_for_block(wave, client, repo, branch, i)
+        return
     if len(items) > 1:
         _propose_per_item(wave, repo, branch, items, base, client=client)
         return
@@ -5013,6 +5231,81 @@ def propose_branch(wave: Wave, repo: Path, branch: str, items: list[str], *,
         _record_withheld(wave, client, items, branch, mixed)
         return
     _open_pr(wave, repo, branch, items, base, subj, client=client)
+
+
+def _read_block(client: Graphban | None, item: str) -> "block_mod.Block | None":
+    """The block `item` is, read from the ledger now, or None for a plain item (GRPH-2839).
+
+    Raises `BlockUnreadable` when the record cannot be read. An item nobody can read answers
+    None, as `_recorded_merge` does: most items are plain, and a ledger that did not answer
+    must not withhold every PR. The drain asks again before it staffs a reviewer.
+    """
+    if client is None or not item or "get_item_details" not in (
+            getattr(client, "allowed", frozenset()) or frozenset()):
+        return None
+    try:
+        details = client.call("get_item_details", id=item)
+    except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+        observe.emit("block_unread", item=item,
+                     detail=f"{item}: not read, so whether it is an unfinished block is not "
+                            f"known: {exc}")
+        return None
+    return block_mod.block_of(details if isinstance(details, dict) else None)
+
+
+def block_unfinished(client: Graphban | None, repo: Path, branch: str, item: str) -> str:
+    """Why `item` is a block that may not have its PR yet, or "" (GRPH-2839)."""
+    try:
+        block = _read_block(client, item)
+    except block_mod.BlockUnreadable as exc:
+        return f"{item}'s block record cannot be read ({exc})"
+    if block is None:
+        return ""
+    return block_mod.unfinished_reason(repo, item, block, branch)
+
+
+def _held_for_block(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                    item: str) -> bool:
+    """Whether an item in `review` is an unfinished block, which is sent back (GRPH-2839).
+
+    The server returns it to `in_progress` for its parent, with the unfinished pieces named.
+    """
+    why = block_unfinished(client, repo, branch, item)
+    if not why:
+        wave.block_held.pop(item, None)
+        return False
+    head = _branch_head(repo, branch) or ""
+    if wave.block_held.get(item) != head:
+        wave.block_held[item] = head
+        observe.emit("wait", item=item, branch=branch, kind="block_held", detail=why)
+        _observe(wave, client, item, "block hold not recorded",
+                 kind="block_held", branch=branch, reason=why)
+    return True
+
+
+def _note_block_pieces(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                       item: str) -> str:
+    """Say on the item which commits delivered each piece of its block (GRPH-2839).
+
+    Returns that line, or "" for a plain item. The reviewer reads the block piece by piece
+    from it. Posted once per head.
+    """
+    try:
+        block = _read_block(client, item)
+    except block_mod.BlockUnreadable:
+        return ""
+    if block is None:
+        return ""
+    commits = block_mod.piece_commits(repo, item, block, branch)
+    if commits is None:
+        return ""
+    line = block_mod.pieces_line(block, commits)
+    head = _branch_head(repo, branch) or ""
+    if wave.block_noted.get(item) != head:
+        wave.block_noted[item] = head
+        _observe(wave, client, item, "block pieces not recorded",
+                 kind="block_pieces", branch=branch, reason=line)
+    return line
 
 
 def _carries_another_item(repo: Path, branch: str, base: str, items: list[str]) -> str:
@@ -5177,6 +5470,10 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         # PR, not the supervisor's stdout, so a clean-but-behind branch that says so
         # only in the log is a branch whose staleness the reviewer never sees.
         body = body.rstrip() + "\n\n" + note + "\n"
+    for item_id in items:
+        pieces = _note_block_pieces(wave, client, repo, branch, item_id)
+        if pieces:
+            body = body.rstrip() + f"\n\nBlock pieces and their commits: {pieces}\n"
     got = propose_mod.propose(repo, branch, base, title=title, body=body,
                               head=_branch_head(repo, branch) or "", items=items)
     wave.proposed[branch] = got
@@ -5194,6 +5491,35 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         # an evidence array would be `update_item`, which this client may not call.
         _observe(wave, client, item_id, "PR opened but not recorded",
                  kind="pr_opened", branch=branch, url=got.url)
+    _note_merged_before(wave, client, items, branch, got)
+
+
+def merged_before_note(got: propose_mod.Proposed) -> str:
+    """The sentence an item carries when its new PR follows one that already merged.
+
+    GRPH-2834. A bounce that lands after the item's PR merged leaves the reviewed work on
+    the trunk and the rework on the same branch. Without this the item named only the
+    merged PR, and a reader could not tell the bounced work had already landed.
+    """
+    if not (got.url and got.merged_before):
+        return ""
+    return (f"PR {got.merged_before} for this branch had already merged, so the work it "
+            f"carried is on the trunk; any bounce after that merge is reworked on top of "
+            f"it, and the commits beyond it are proposed as {got.url}")
+
+
+def _note_merged_before(wave: Wave, client: Graphban | None, items: list[str],
+                        branch: str, got: propose_mod.Proposed) -> None:
+    """Say on each item that its new PR follows a merged one (GRPH-2834). Never fatal."""
+    note = merged_before_note(got)
+    if not note:
+        return
+    observe.emit("wait", branch=branch, kind="proposed_after_merged_pr", detail=note)
+    for item_id in items:
+        # `merged_trunk` is the one free-prose note kind about a merge into the trunk.
+        # No commit: a head marker here would read as an attestation of this head.
+        _observe(wave, client, item_id, "merged-before note not recorded",
+                 kind="merged_trunk", branch=branch, reason=note)
 
 
 def _warn_undeclared(wave: Wave, client: Graphban | None, items: list[str],
@@ -5689,6 +6015,7 @@ class Merger:
     #: which keys the merge line: a limit that has not reset must not be said again
     #: on every tick, and saying it must not swallow the merge line.
     _rate_said: dict[str, str] = field(default_factory=dict, repr=False)
+    _base_fetch_said: set[str] = field(default_factory=set, repr=False)
     #: The ref children are cut from, and the remote it lives on — re-fetched after a
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
@@ -5706,7 +6033,11 @@ class Merger:
     #: The last thing said about the lease, so a refused host logs a change, not every tick.
     lease_said: str = ""
     #: Item ids already discovered as candidates, so we do not re-scan them every tick.
+    #: An id leaves it when a done listing no longer carries the item (GRPH-2833).
     _seen: set[str] = field(default_factory=set, repr=False)
+    #: GRPH-2833. item id -> its PR selector, and the last "merge skipped" line said.
+    _prs: dict[str, str] = field(default_factory=dict, repr=False)
+    _skip_said: dict[str, str] = field(default_factory=dict, repr=False)
     #: JSON of item id → merge receipt. A fresh process loads it so a merge already
     #: verified is not said again (GRPH-1645). None keeps the first-sighting report
     #: the in-process tests already pin.
@@ -5779,6 +6110,7 @@ class Merger:
         # GRPH-2599. The call. A measured list without `gh` does not open a PR and
         # does not take a signed-off item out of `done`. None is not that list.
         if not propose_mod.opens_prs(getattr(wave, "capabilities", None)):
+            self._skip_watched("this host has no gh")
             self._notice_missing_gh(wave)
             return False
         self._notice_missing_gh(wave)
@@ -5795,12 +6127,17 @@ class Merger:
                 # unread rule must not read as an absent one — so nothing is asked.
                 release = self._release()
                 if release is None:
+                    self._skip_watched("the release ref could not be read")
                     break
             # GRPH-2398: asked before EVERY merge, not once a tick — that is the renewal, and
             # a host whose lease lapsed mid-tick stops at the next PR instead of racing the
             # host that took over. Refused or unread: nothing merges and nothing is stamped,
             # so the item is still due the moment this host holds the lease.
             if not self._hold_merge_lease():
+                # The expiry moves at every renewal. Left in, the line would repeat.
+                self._skip_watched(
+                    re.sub(r" \(lease until [^)]*\)", "", self.lease_said)
+                    or "this host does not hold the merger lease")
                 break
             self.asked_at[item_id] = stamp
             got = self._attempt(wave, item_id, release)
@@ -6008,6 +6345,15 @@ class Merger:
             self.client.items[item_id].setdefault("evidence", []).append(
                 {"kind": "url", "detail": f"draft PR opened by gbfleet for {branch}",
                  "url": prop.url})
+        note = merged_before_note(prop)
+        if note:
+            try:
+                self.client.post_observation(
+                    item_id=item_id, kind="merged_trunk", branch=branch, reason=note)
+            except Exception as exc:  # noqa: BLE001 — the PR exists; the note is best-effort
+                observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff",
+                             detail=f"proposed {prop.url} but could not say it follows "
+                                    f"a merged PR: {exc}")
         observe.emit("wait", item=item_id, branch=branch, kind="gh_handoff_opened",
                      detail=f"{item_id} was left without a PR; proposed {prop.url}")
         return True
@@ -6033,6 +6379,10 @@ class Merger:
         if rows is None:
             return
         listed = {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)}
+        # GRPH-2833. An item that left `done` (bounced, blocked, reopened) is a new
+        # candidate when it is signed off again. Kept in `_seen`, this process would
+        # never ask about its PR again, and nothing would say so.
+        self._seen.intersection_update(listed)
         # A scoped listing does not return a watched item whose scope left the
         # merge set. `_drop_outside_merge_set` needs that row: unread is not a
         # withdrawal, so without the read a turned-off opt-in would keep landing.
@@ -6116,6 +6466,7 @@ class Merger:
             if not propose_mod.pr_selector(row):
                 continue
             self._seen.add(item_id)
+            self._prs[item_id] = propose_mod.pr_selector(row)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
         self._drop_outside_merge_set(listed)
 
@@ -6175,6 +6526,7 @@ class Merger:
                 return None
             except ToolFailed as exc:
                 if unscoped or not (scoped and _scope_arg_refused(exc)):
+                    observe.emit("merge_unread", detail=f"done items unread: {exc}")
                     return None
                 unscoped = True
                 continue
@@ -6211,6 +6563,7 @@ class Merger:
             if (str(row.get("prd_id") or "") in prds
                     or str(row.get("line_id") or "") in lines):
                 continue
+            self._skip_line(item_id, "its PRD or line left this drain's merge set")
             self.watching.pop(item_id, None)
             self.holds.discard(item_id)
             self._seen.discard(item_id)
@@ -6333,6 +6686,7 @@ class Merger:
             return None
         except (ToolFailed, ServerUnreachable) as exc:
             observe.emit("merge_unread", item=item_id, detail=str(exc))
+            self._skip_line(item_id, f"the item could not be read: {exc}")
             return None
         status = str(item.get("status") or "")
         if status != "done":
@@ -6571,7 +6925,8 @@ class Merger:
         caller, the item stays `done`, and the PR remains mergeable.
         """
         try:
-            self.client.call("bounce", id=item_id, reason=got.reason, agent_id=self.agent_id)
+            self.client.call("bounce", id=item_id, reason=got.reason, agent_id=self.agent_id,
+                             failure_class="delivery")
             self.watching.pop(item_id, None)
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             if isinstance(exc, ToolFailed) and NO_MERGE_PENDING in str(exc):
@@ -6665,11 +7020,24 @@ class Merger:
         base = (self.base or "").strip()
         if not base or not got.commit:
             return got
+        refreshed = True
         if self.remote:
             # A squash SHA that just landed is not in this clone until the base is fetched.
             # Skipping this reads a good merge as absent and takes the item back out of done.
-            wt_mod.refresh_ref(self.repo, self.remote, self.base)
+            refreshed = wt_mod.refresh_ref(self.repo, self.remote, self.base)
         verdict = commit_on_default(self.repo, got.commit, base)
+        if verdict is False and not refreshed:
+            # GRPH-2909. The fetch failed, so `base` is whatever this clone last saw, and
+            # a squash SHA that landed since is not an object here. "Not an ancestor" would
+            # be a guess about a ref we could not read: keep the merge, say why, once.
+            if got.item not in self._base_fetch_said:
+                self._base_fetch_said.add(got.item)
+                observe.emit(
+                    "merge_unchecked", item=got.item,
+                    detail=(f"{got.item}: fetching {base} failed, so merge commit "
+                            f"{got.commit[:12]} could not be checked against it; "
+                            f"the merge is kept"))
+            return got
         if verdict is False:
             return replace(
                 got, ok=False, skipped=True,
@@ -6690,7 +7058,8 @@ class Merger:
         reason = got.reason or "merge did not land"
         observe.emit("merge_left_done", item=item_id, detail=f"{item_id}: {reason}")
         try:
-            self.client.call("bounce", id=item_id, reason=reason, agent_id=self.agent_id)
+            self.client.call("bounce", id=item_id, reason=reason, agent_id=self.agent_id,
+                             failure_class="delivery")
         except (NotPermitted, ToolFailed, ServerUnreachable):
             try:
                 self.client.call("update_item", id=item_id, status="blocked",
@@ -6828,7 +7197,28 @@ class Merger:
     def _said_key(got: "propose_mod.Merged") -> str:
         return f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
 
+    def _skip_line(self, item_id: str, reason: str, selector: str = "") -> None:
+        """One log line naming the item, the PR and why it is unmerged (GRPH-2833).
+
+        Said again only when the reason changes."""
+        selector = selector or self._prs.get(item_id, "")
+        line = (f"merge skipped {item_id} {propose_mod._pr_ref(None, selector)}: "
+                f"{' '.join(reason.split())}")
+        if self._skip_said.get(item_id) == line:
+            return
+        self._skip_said[item_id] = line
+        observe.emit("merge_skipped", item=item_id, detail=line)
+
+    def _skip_watched(self, reason: str) -> None:
+        """The pass is stopping short: every PR still watched is named (GRPH-2833)."""
+        for item_id in list(self.watching):
+            self._skip_line(item_id, reason)
+
     def _say(self, item_id: str, got: "propose_mod.Merged") -> None:
+        # A recorded or already-MERGED PR is not one left unmerged.
+        if not (got.ok or got.uncovered or got.checked == ("merge-receipt",)):
+            self._skip_line(item_id, got.reason or "no reason given",
+                            got.url or got.selector)
         key = self._said_key(got)
         if self.said.get(item_id) == key:
             return
@@ -6838,6 +7228,7 @@ class Merger:
                      checked=list(got.checked), release=got.release, detail=got.reason)
 
     def _disable(self, why: str) -> None:
+        self._skip_watched(f"merging disabled: {why}")
         self.disabled_because = why
         observe.emit("merge_disabled", detail=why)
 
@@ -7429,7 +7820,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
         # left uncommitted, so the branch now holds the whole of what it did. Measuring
         # before would miss exactly the work that was most at risk.
         try:
-            git_paths = tp_mod.measure(tree)
+            git_paths = _measure(wave, tree)
         except ValueError as exc:
             # Not silently empty. "We could not measure" and "it changed nothing" are
             # different answers and only one of them is reassuring.

@@ -22,6 +22,7 @@ from . import observe
 from . import watchdog as watchdog_mod
 from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, TickReads,
                      ToolFailed)
+from . import block as block_mod
 from . import seat as seat_mod
 from . import worktree as wt_mod
 from .seat import Seat
@@ -1108,6 +1109,19 @@ def _free_and_blocked(clusters: dict) -> tuple[list[dict], list[dict]]:
     return free, blocked
 
 
+def _nobody_waits(cluster: dict) -> bool:
+    """A review cluster that keeps no sibling out (GRPH-2841).
+
+    The server lists the siblings each review hold strips in `held`. All empty means the
+    cluster is only the review items themselves, which are not build work: nothing is waiting,
+    so it is not contention. A row without `held` (an older server) is unknown, not empty."""
+    if set(cluster.get("held_by") or []) != {"review"}:
+        return False
+    rows = [h for h in cluster.get("held_because") or []
+            if isinstance(h, dict) and h.get("reserved") == "review"]
+    return bool(rows) and all(h.get("held") == [] for h in rows)
+
+
 def _holders_key(blocked: list[dict]) -> str:
     """What makes a contention report NEW: who holds it and how much. Deliberately excludes
     the countdown, which changes every second and would defeat the deduplication."""
@@ -1141,7 +1155,8 @@ def _waiting(blocked: list[dict], *, repeat: int = 0) -> str:
             + review
             + _merged_on(blocked)
             + "".join(f"; {h}" for c in blocked for h in _held_files(c))
-            + ". Not spawning into work that cannot be claimed")
+            + (". No other item waits on it" if blocked and all(map(_nobody_waits, blocked))
+               else ". Not spawning into work that cannot be claimed"))
 
 
 def _review_hold_clause(blocked: list[dict]) -> str:
@@ -1192,14 +1207,28 @@ def _overlapping(free: list[dict]) -> str:
     Soft is the default: git reports a real conflict at merge time, and a conflict there
     bounces the item naming the files, so the drain spawns rather than idling. Said, so the
     log shows two waves sharing a file on purpose rather than a lock that failed to hold.
+
+    GRPH-2818, GRPH-2841: an overlap the server marks `review` is an item in review. It is
+    said the same way, naming the item and its live reviewer, or that it has none, rather
+    than as a lease.
     """
     shared = [c for c in free if c.get("soft_overlap")]
-    holders = sorted({str(o.get("by")) for c in shared for o in c["soft_overlap"]
-                      if isinstance(o, dict)})
-    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for c in shared
-             for o in c["soft_overlap"] if isinstance(o, dict)][:3]
-    return (f"{len(shared)} cluster(s) overlap soft leases held by "
-            f"{', '.join(holders) or 'another agent'} ({', '.join(pairs)}). Spawning anyway: "
+    rows = [o for c in shared for o in c["soft_overlap"] if isinstance(o, dict)]
+    leases = sorted({str(o.get("by")) for o in rows if not o.get("review")})
+    reviews = sorted({str(o.get("by")) for o in rows
+                      if o.get("review") and not o.get("live_holder")})
+    reviewed = sorted({f"{o.get('by')} by {o['live_holder']}" for o in rows
+                       if o.get("review") and o.get("live_holder")})
+    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for o in rows][:3]
+    whom = []
+    if leases:
+        whom.append(f"soft leases held by {', '.join(leases)}")
+    if reviews:
+        whom.append(f"items in review with no live reviewer ({', '.join(reviews)})")
+    if reviewed:
+        whom.append(f"items in review with a live reviewer ({', '.join(reviewed)})")
+    whom_said = " and ".join(whom) or "soft leases held by another agent"
+    return (f"{len(shared)} cluster(s) overlap {whom_said} ({', '.join(pairs)}). Spawning anyway: "
             "git reports a real conflict at merge, and a conflict bounces the item")
 
 
@@ -1229,7 +1258,11 @@ def _held_files(cluster: dict) -> list[str]:
     out = []
     for h in cluster.get("held_because") or []:
         if isinstance(h, dict) and "holds" in h:
-            out.append(_holds_sentence(str(h.get("by") or "?"), list(h.get("holds") or [])))
+            holds = list(h.get("holds") or [])
+            # No files is two answers: the item holds none, or it declared none. The server's
+            # `rule` says which (GRPH-2841).
+            out.append(str(h["rule"]) if not holds and h.get("rule")
+                       else _holds_sentence(str(h.get("by") or "?"), holds))
     return out
 
 
@@ -1784,6 +1817,19 @@ def _normalise_touchpoint(tp: str) -> str:
     return path.lstrip("/").rstrip("/")
 
 
+def _created_paths(details: dict) -> set[str]:
+    """The touchpoints this item declares it creates: each `creates:<path>` tag (GRPH-2912)."""
+    tag = outcome_mod.CREATES_TAG
+    out: set[str] = set()
+    for raw in details.get("tags") or []:
+        text = str(raw).strip()
+        if text.startswith(tag):
+            path = _normalise_touchpoint(text[len(tag):])
+            if path:
+                out.add(path)
+    return out
+
+
 def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
     """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
     path = _normalise_touchpoint(tp)
@@ -1846,6 +1892,13 @@ def _classify_touchpoints(details: dict,
         return "here", []
     files, dirs = tree
     if any(_touchpoint_present(tp, files, dirs) for tp in tps):
+        return "here", []
+    # GRPH-2912. A touchpoint the item declares it creates (`creates:<path>`) names a file
+    # that does not exist yet, by design: a new module with its test, under a new directory.
+    # It belongs here when its top-level directory does. Only the paths the tag names are
+    # excused, so a mistyped path to a file that should exist is still `no_file`.
+    created = _created_paths(details)
+    if any(_normalise_touchpoint(tp) in created and _top_level_here(tp, dirs) for tp in tps):
         return "here", []
     if all(not _top_level_here(tp, dirs) for tp in tps):
         return "outside", tps
@@ -1963,7 +2016,42 @@ def _tier_for(details: dict, request: str | None) -> str:
     want = str(request or suggested.get("value") or "cheap")
     if suggested.get("basis") == "needs_tier" and suggested.get("value"):
         want = str(suggested["value"])
+    if block_mod.is_block(details):
+        want = block_mod.parent_tier(want)
     return want
+
+
+def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.Block | None":
+    """The item's block, with every path of it declared on the item (GRPH-2837).
+
+    The reservation the parent holds is the item's touchpoints, so a piece's path missing
+    from them would be a file the block edits and nobody holds. Raises `BlockUnreadable`
+    for a block record that cannot be read, and what the client raises when the
+    declaration does not land.
+    """
+    block = block_mod.block_of(details)
+    if block is None:
+        return None
+    declared = _touchpoints_of(details)
+    missing = [t for t in block.touchpoints if t not in declared]
+    if missing:
+        planner.call("update_item", id=item_id, touchpoints=missing)
+        details["touchpoints"] = [*declared, *missing]
+    return block_mod.with_bounce(block, details)
+
+
+def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
+    """`(factory, chosen)` for a block parent whose adapter may be dead, or None.
+
+    `_live_lane` falls back to any configured lane. A block parent falls back only to
+    another lane at frontier or above; with none, it is not spawned.
+    """
+    if not wave.adapters.is_dead(chosen[0]):
+        return factory, chosen
+    high = {n: lane for n, lane in (tiers.lanes if tiers is not None else {}).items()
+            if n in block_mod.PARENT_TIERS}
+    return _live_lane(wave, chosen, factory, adapter="", tiers=TierTable(lanes=high),
+                      launch_for=launch_for, launch_factory=factory)
 
 
 def _reach_of(details: dict) -> str:
@@ -1985,8 +2073,12 @@ def _carries_prior_work(details: dict,
     repository and so is the caller's to supply). Such an item is resumed on THAT branch by
     a seat of its own. As a batch mate it would be built on a new branch cut from the trunk:
     reviewed work rebuilt from nothing and a second PR opened for it (GRPH-1031).
+
+    A bounce saying "start over" is still not a mate (GRPH-2904): its own seat cuts the
+    fresh branch and marks it (`worktree.mark_restarted`), which a batch cut does not.
     """
-    if wt_mod.bounce_branch_of(details):
+    if (str(details.get("bounce_reason") or "").strip()
+            and str(details.get("branch") or "").strip()):
         return True
     return bool(prior is not None and prior(details))
 
@@ -2016,7 +2108,8 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     that needs the repository) is not a mate: it keeps its own seat, which resumes it.
     """
     cap = BATCH_CAP if cap is None else cap
-    if cap <= 1 or seed not in details_for:
+    if cap <= 1 or seed not in details_for or block_mod.is_block(details_for[seed]):
+        # A block parent holds its block and nothing else (GRPH-2837).
         return []
     mine = _touchpoints_of(details_for[seed])
     if not mine:
@@ -2025,7 +2118,7 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     key = (_tier_for(details_for[seed], request), _reach_of(details_for[seed]))
     mates: list[str] = []
     for other in ranked:
-        if other == seed or other not in details_for:
+        if other == seed or other not in details_for or block_mod.is_block(details_for[other]):
             continue
         theirs = _touchpoints_of(details_for[other])
         if not theirs or not tp_mod.collide(theirs, mine):
@@ -2557,6 +2650,30 @@ def _delegate_next(
                              detail=f"{candidate}: last bounce needs_tier={suggested['value']}; "
                                     f"requesting it instead of {want}")
                 want = str(suggested["value"])
+            # GRPH-2837. A block goes to one parent at frontier or above, whatever `--tier`
+            # or the brief says. One whose record cannot be read is refused by name rather
+            # than built as a plain item.
+            try:
+                block = _block_ready(planner, candidate, details)
+            except block_mod.BlockUnreadable as exc:
+                why = f"block record unreadable: {exc}"
+                observe.emit("delegate_refused", item=candidate, detail=f"{candidate}: {why}")
+                if refused_text is not None:
+                    refused_text[candidate] = _refusal_print(details)
+                if bound_out is not None:
+                    bound_out.setdefault("refused", []).append((candidate, why))
+                delegated.add(candidate)
+                continue
+            except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                observe.emit("delegate_refused", item=candidate,
+                             detail=f"{candidate}: its block's paths were not declared: {exc}")
+                _missed(f"update_item({candidate})", [candidate], exc)
+                continue
+            if block is not None and block_mod.parent_tier(want) != want:
+                observe.emit("tier_raised", item=candidate,
+                             detail=f"{candidate}: a block of {len(block.pieces)} pieces; "
+                                    f"requesting frontier instead of {want}")
+                want = block_mod.parent_tier(want)
             # GRPH-2665. A tier whose only model is usage-limited is not delegated until
             # the vendor's reset. The next candidate — another model on the same adapter —
             # is still seated. Not marked delegated: after the reset the same walk offers it.
@@ -2624,6 +2741,19 @@ def _delegate_next(
                         if pin_line not in lines:
                             lines.append(pin_line)
                     continue
+                if "s_attempt_cap=" in str(exc):
+                    # GRPH-2786. The server parked the item on a wait:decision after two
+                    # unsigned S attempts. A wait, not a spawn failure, and not retried
+                    # this cycle: the item is blocked, and `delegate_refused` would turn
+                    # an idle-with-waits exit into `stalled`.
+                    observe.emit("delegate_s_cap", item=candidate, detail=str(exc))
+                    if bound_out is not None:
+                        cap_line = f"{candidate}: S attempt cap"
+                        lines = bound_out.setdefault("pin_waits", [])
+                        if cap_line not in lines:
+                            lines.append(cap_line)
+                    delegated.add(candidate)
+                    continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
                 if refused_text is not None:
                     # GRPH-2430. What was refused, so a later pass can tell an edit.
@@ -2643,6 +2773,7 @@ def _delegate_next(
                 continue
             seed = candidate
             if bound_out is not None:
+                bound_out["block"] = block
                 # GRPH-2447. What a rework of this item needs, from the details read above —
                 # before the spawn's launch post, after which the server answers "no session".
                 bound_out["rework"] = warm_mod.read(candidate, details)
@@ -3043,7 +3174,8 @@ def _wanted_workers(
     # GRPH-1832: a review hold nobody is reviewing is a wait for a reviewer, which the
     # unheld-review branch staffs. It still spawns no builder, but it is not contention.
     blocked_all = blocked
-    blocked = [c for c in blocked if not c.get("review_unstaffed")]
+    # GRPH-2841: nor is a review cluster that keeps nobody out.
+    blocked = [c for c in blocked if not c.get("review_unstaffed") and not _nobody_waits(c)]
     if total <= 0:
         if blocked:
             # Reported ON CHANGE, not every tick (GRPH-817). This loop polls once a second, so

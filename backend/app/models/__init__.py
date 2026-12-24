@@ -3605,6 +3605,15 @@ class Delegation(Base):
     # `stale_base` is a drain that handed the child a base from before a dependency
     # merged (GRPH-2778). It is not a failed attempt and does not escalate.
     outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: GRPH-2786. `work` (a reviewer's bounce or a block on the work) or `delivery`
+    #: (gbfleet CI red, conflict with the base, no PR / no commits). NULL on a bounce
+    #: is unread as delivery: `tier_for` escalates it, the same as a work bounce.
+    #: Released and stale-base rows leave this NULL; those outcomes already keep the tier.
+    failure_class: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The bounce reason copied at the outcome, so a later bounce cannot rewrite this
+    #: attempt's listing (the S-attempt cap names each attempt's reason). Empty when
+    #: the attempt did not bounce.
+    bounce_reason: Mapped[str] = mapped_column(String, default="")
     # withdrawn (the owner re-delegated) | superseded (someone else claimed the item).
     closed_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
     closed_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -5590,6 +5599,92 @@ class ProjectLink(Base):
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
         CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),
         Index("ix_project_links_to_project_id", "to_project_id"),
+    )
+
+
+class Installation(Base):
+    """One connector on one shelf for the org, granted onto projects (GRPH-P136 "The installation").
+
+    `connector` is a plain string: the known list is checked in code
+    (`services/projects.py:KNOWN_CONNECTORS`), so a console newer than this box can hand over a
+    row this box does not know and it is still stored, never refused. `shelf` NULL is `unknown`
+    — the other side omitted it — and is never filled in as `forge`. `holder` is `box` or `org`;
+    `holder_deployment_id` names the box that holds the key when the holder is a box.
+    `local_copy` is true only when a person kept a copy after the org became the holder.
+    `key_fingerprint` is set only when this box has seen the key. No key is stored here.
+    """
+
+    __tablename__ = "installations"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # ins_... or the console's id
+    shelf: Mapped[str | None] = mapped_column(String, nullable=True)
+    connector: Mapped[str] = mapped_column(String)
+    account_label: Mapped[str] = mapped_column(String, default="", server_default="")
+    permissions: Mapped[list] = mapped_column(JSON, default=list)
+    key_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
+    holder: Mapped[str | None] = mapped_column(String, nullable=True)
+    holder_deployment_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    local_copy: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    #: The console's version of this row (`base_hash` in `docs/installations-contract.md`).
+    #: NULL: the console holds no version of it — a local save that was never published, so a
+    #: snapshot does not replace it. "": a catalog row whose version the console did not say.
+    base_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: `org_secret_missing` or `unknown_installation`: what the org answered a token pull
+    #: with. While set, no token pull is made for this row (GRPH-2846). A pull that brings the
+    #: row back at another `base_hash` clears it; the box never starts the consent.
+    token_stop: Mapped[str | None] = mapped_column(String, nullable=True)
+    token_stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                              nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+    grants: Mapped[list["InstallationGrant"]] = relationship(
+        back_populates="installation", cascade="all, delete-orphan",
+        order_by="InstallationGrant.id")
+
+
+class InstallationCatalog(Base):
+    """What this box knows about the org's installations catalog (GRPH-2846, GRPH-P136).
+
+    One row (`id="instance"`); no row means the box never tried a pull. The catalog is
+    `unknown` until a pull succeeds (`pulled_at` NULL) and again after one fails (`failure`
+    says why) — the cached `installations` rows stay either way. `revision` is the `since`
+    the next pull sends; NULL sends none, which asks for a snapshot. `deployment` is the
+    credential the cache was pulled with: a pull as another deployment sends no `since`.
+    """
+
+    __tablename__ = "installation_catalog"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default="instance")
+    revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deployment: Mapped[str] = mapped_column(String, default="", server_default="")
+    pulled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure: Mapped[str] = mapped_column(String, default="", server_default="")
+
+
+class InstallationGrant(Base):
+    """One project and repository an installation is granted onto (GRPH-P136).
+
+    `repo_url` is `host/owner/name`, the spelling `projects.normalize_repo_url` produces.
+    `reach` is `reachable`, `unreachable` or `unknown`; `unknown` until something has asked.
+    """
+
+    __tablename__ = "installation_grants"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
+    repo_url: Mapped[str] = mapped_column(String, default="", server_default="")
+    reach: Mapped[str] = mapped_column(String(16), default="unknown", server_default="unknown")
+
+    installation: Mapped[Installation] = relationship(back_populates="grants")
+
+    __table_args__ = (
+        UniqueConstraint("installation_id", "project_id", "repo_url",
+                         name="uq_installation_grant"),
     )
 
 

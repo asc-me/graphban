@@ -38,14 +38,21 @@ _RUN = subprocess.run
 
 def reset() -> None:
     """Drop the run's auth answers, listing cache, and call counts."""
+    from . import github_pulls
+
     _auth.clear()
     _listings.clear()
     _calls.clear()
+    github_pulls.clear()
 
 
 def begin_cycle() -> None:
-    """A new cycle's call list. A confirmed login and listings last the whole run."""
+    """A new cycle's call list. A confirmed login and listings last the whole run; a PR
+    status read lasts the cycle (GRPH-2828)."""
+    from . import github_pulls
+
     _calls.clear()
+    github_pulls.clear()
 
 
 def host_of(repo: Path | str) -> str:
@@ -260,9 +267,47 @@ def cost_fields(before, after, calls: dict) -> dict:
     return fields
 
 
+#: Below this share of an allowance left, the cycle writes the budget line (GRPH-2828).
+LOW_SHARE = 0.20
+
+
+def low_fields(after) -> dict | None:
+    """The budget line's fields when GraphQL or REST is below `LOW_SHARE` left, else None.
+
+    Both allowances are named whichever one is low: the line exists so the next
+    exhaustion is seen before merges stop, and the other side says where reads can go.
+    Unread is not low.
+    """
+    if not isinstance(after, dict):
+        return None
+    low: list[str] = []
+    fields: dict = {}
+    for name in ("graphql", "rest"):
+        bucket = after.get(name)
+        if not isinstance(bucket, dict):
+            fields[f"{name}_remaining"] = None
+            fields[f"{name}_limit"] = None
+            continue
+        limit = int(bucket.get("limit") or 0)
+        remaining = int(bucket.get("remaining") or 0)
+        fields[f"{name}_remaining"] = remaining
+        fields[f"{name}_limit"] = limit
+        if limit > 0 and remaining < LOW_SHARE * limit:
+            low.append(name)
+    if not low:
+        return None
+    fields["low"] = low
+    fields["detail"] = (f"github budget below {int(LOW_SHARE * 100)}% left: "
+                        + ", ".join(f"{n} {fields[f'{n}_remaining']}/{fields[f'{n}_limit']}"
+                                    for n in ("graphql", "rest")
+                                    if fields.get(f"{n}_limit") is not None))
+    return fields
+
+
 @contextmanager
 def meter(repo: Path | str | None):
-    """Log this cycle's GitHub spend when the cycle ends, including on an exception."""
+    """Log this cycle's GitHub spend when the cycle ends, including on an exception, and
+    the remaining budget when either allowance is below `LOW_SHARE` (GRPH-2828)."""
     from . import observe
 
     begin_cycle()
@@ -270,7 +315,11 @@ def meter(repo: Path | str | None):
     try:
         yield
     finally:
-        observe.emit("cycle", **cost_fields(before, snapshot(repo), dict(_calls)))
+        after = snapshot(repo)
+        observe.emit("cycle", **cost_fields(before, after, dict(_calls)))
+        low = low_fields(after)
+        if low is not None:
+            observe.emit("github_budget_low", **low)
 
 
 def _clean(text: str) -> str:
@@ -306,6 +355,8 @@ def _as_gh(row: dict) -> dict:
         "body": row.get("body"),
         "headRefName": head.get("ref") or row.get("headRefName"),
         "headRefOid": head.get("sha") or row.get("headRefOid"),
+        "baseRefName": ((row.get("base") or {}).get("ref") if isinstance(row.get("base"), dict)
+                        else None) or row.get("baseRefName"),
         "state": state,
         "isDraft": row.get("draft") if "draft" in row else row.get("isDraft"),
         "mergeCommit": {"oid": merge_sha} if merge_sha else row.get("mergeCommit"),
@@ -341,7 +392,7 @@ def _enough(rows: list, kind: str, limit: int) -> bool:
 def _endpoint(kind: str, page: int) -> str:
     # REST has no state=merged. Merged pulls are closed pulls with merged_at set.
     # sort=updated so a page-1 304 means nothing in the listing was updated.
-    state = "closed" if kind == "merged" else "all"
+    state = {"merged": "closed", "open": "open"}.get(kind, "all")
     return (
         f"repos/{{owner}}/{{repo}}/pulls?state={state}"
         f"&per_page={PER_PAGE}&page={page}&sort=updated&direction=desc"

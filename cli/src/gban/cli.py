@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
@@ -1836,20 +1837,80 @@ def cmd_swamp(args) -> int:
     return code
 
 
+def _key_projects(url: str, key: str) -> list[dict]:
+    """The projects an API key can read, with their repositories, over MCP.
+
+    `list_projects` does not say which repository a project owns, and `get_context` does, so
+    each is asked: matching on the name alone could pick a project the remote contradicts.
+    """
+    call = codemap.mcp_caller(Client(url, api_key=key), "")
+    rows = []
+    for row in call("list_projects", {}).get("results") or []:
+        ctx = call("get_context", {"project_id": row["id"]})
+        rows.append({**row, "repo_url": ctx.get("repo_url")})
+    return rows
+
+
+def _writing_project(args, start: Path, url: str) -> tuple[str, str]:
+    """`(project, how)` for a verb that WRITES what it read from the checkout at `start`
+    (GRPH-2892): `code map`, its service, `stack map`, `scan`.
+
+    A project named by flag or environment, else the one the checkout belongs to, by the rule
+    `gban setup` uses. Unlike `_reading_project` there is no fall back to the default `gban
+    login` stored: that is usually another repository's, and mapping onto it retires that
+    project's nodes. Raises `setup.Unresolved` when the checkout names no project.
+
+    The session lists the projects when there is one; an unattended box has only a key.
+    """
+    named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    if named:
+        return named, "named by --project or $" + config.PROJECT_ENV
+    if not url:
+        raise setup_mod.Unresolved("there is no server to ask which project this directory is")
+    try:
+        # The whole repository is mapped, so its top is the directory that decides.
+        here = codemap_service.repo_toplevel(start)
+    except codemap_service.Refused:
+        here = start.resolve()
+    stored = _stored_project()
+    no_session = None
+    if config.session().get("refresh_token"):
+        try:
+            return setup_mod.resolve_project(authenticated(url), here, "", stored)
+        except NoSession as exc:  # expired: a key may still answer
+            no_session = exc
+    key = ((os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+           or doctor_mod.resolve_supervisor_key("", start))
+    if not key:
+        raise setup_mod.Unresolved(
+            f"no session{f' ({no_session})' if no_session else ''} and no API key to ask which "
+            f"project this directory is. Name one with --project, or run `{PROG} login`")
+    try:
+        return setup_mod.match_directory(_key_projects(url, key), here, stored)
+    except codemap.MapError as exc:
+        raise setup_mod.Unresolved(f"could not list the projects this key can read: {exc}. "
+                                   "Name one with --project") from exc
+
+
 def cmd_code(args) -> int:
     """Build or refresh the code graph from HEAD (GRPH-1706)."""
     if args.act != "map":
         print(f"{PROG}: usage: {PROG} code map [--dry-run] [--repo DIR]", file=sys.stderr)
         return EXIT_REFUSED
     start = Path(args.repo).expanduser() if args.repo else Path.cwd()
-    project = (config.resolve(args.project, config.PROJECT_ENV, "project") or "").strip()
     url = config.resolve(args.server, config.URL_ENV, "url")
     if getattr(args, "map_sub", None) == "service":
-        return _code_map_service(args, start, url, project)
+        return _code_map_service(args, start, url)
     if not url:
         print(f"{PROG}: no server. Pass --server, set ${config.URL_ENV}, or run `{PROG} login "
               f"--server …` once.", file=sys.stderr)
         return EXIT_REFUSED
+    try:
+        project, how = _writing_project(args, start, url)
+    except setup_mod.Unresolved as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"{PROG}: project {project} ({how})")
     key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
     if not key:
         key = doctor_mod.resolve_supervisor_key(project, start)
@@ -1880,7 +1941,7 @@ def cmd_code(args) -> int:
     return 0
 
 
-def _code_map_service(args, start: Path, url: str, project: str) -> int:
+def _code_map_service(args, start: Path, url: str) -> int:
     """`code map service install|status|uninstall|run` (GRPH-1821)."""
     svc = codemap_service
     try:
@@ -1892,16 +1953,32 @@ def _code_map_service(args, start: Path, url: str, project: str) -> int:
             removed = svc.uninstall(svc.service_id(top))
             print(f"{PROG}: removed {', '.join(removed) if removed else 'nothing (not installed)'}")
             return 0
-        key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
-        if not key:
-            key = doctor_mod.resolve_supervisor_key(project, start)
+        top = svc.repo_toplevel(start)
         if args.svc_act == "install":
             kind = svc.host_kind()
-            top = svc.repo_toplevel(start)
             if svc.installed(svc.service_id(top), kind):
                 print(f"{PROG}: already installed for this repo; not adding another unit")
                 print("\n".join(svc.status_lines(start, kind)))
                 return 0
+        try:
+            project, how = _writing_project(args, start, url)
+        except (setup_mod.Unresolved, Unreachable, Refused, NoSession) as exc:
+            if args.svc_act == "run":
+                # Nobody watches a unit: `service status` reads the log, so the refusal goes there.
+                now = datetime.now()
+                svc.append_log(svc.service_id(top), {
+                    "outcome": "failed", "stage": "project", "reason": str(exc),
+                    "ts": now.timestamp(), "at": now.isoformat(timespec="seconds")})
+            if not isinstance(exc, setup_mod.Unresolved):
+                raise
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        # stderr: `run` prints its record, one JSON line, on stdout.
+        print(f"{PROG}: project {project} ({how})", file=sys.stderr)
+        key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+        if not key:
+            key = doctor_mod.resolve_supervisor_key(project, start)
+        if args.svc_act == "install":
             plan = svc.make_plan(start, url=url, project=project, hourly=args.hourly_at,
                                  nightly=args.nightly_at, kind=kind)
             for warning in svc.install(plan, key):
@@ -1913,7 +1990,6 @@ def _code_map_service(args, start: Path, url: str, project: str) -> int:
         if not (url and key):
             print(f"{PROG}: code map service run: no server or API key", file=sys.stderr)
             return EXIT_REFUSED
-        top = svc.repo_toplevel(start)
         nightly = svc.parse_nightly(args.nightly_at)
         call = codemap.mcp_caller(Client(url, api_key=key), project)
         rec = svc.record_run(svc.service_id(top), top, call, nightly,
@@ -1966,12 +2042,17 @@ def _code_map_since(args, start: Path, url: str, key: str, project: str) -> int:
 def cmd_scan(args) -> int:
     """Run the installed scanners at a sha and record them (GRPH-1827)."""
     start = Path(args.repo).expanduser() if args.repo else Path.cwd()
-    project = (config.resolve(args.project, config.PROJECT_ENV, "project") or "").strip()
     url = config.resolve(args.server, config.URL_ENV, "url")
     if not url:
         print(f"{PROG}: no server. Pass --server, set ${config.URL_ENV}, or run `{PROG} login "
               f"--server …` once.", file=sys.stderr)
         return EXIT_REFUSED
+    try:
+        project, how = _writing_project(args, start, url)
+        print(f"{PROG}: project {project} ({how})")
+    except setup_mod.Unresolved:
+        # `scan.check_repo` compares the project with the checkout and refuses by naming both.
+        project = _stored_project()
     key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
     if not key:
         key = doctor_mod.resolve_supervisor_key(project, start)
@@ -2005,7 +2086,17 @@ def cmd_stack(args) -> int:
         print(f"{PROG}: usage: {PROG} stack map [--dry-run] [--repo DIR]", file=sys.stderr)
         return EXIT_REFUSED
     start = Path(args.repo).expanduser() if args.repo else Path.cwd()
-    project = (config.resolve(args.project, config.PROJECT_ENV, "project") or "").strip()
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    project, unresolved = "", ""
+    try:
+        project, how = _writing_project(args, start, url)
+        print(f"{PROG}: project {project} ({how})", file=sys.stderr)
+    except setup_mod.Unresolved as exc:
+        unresolved = str(exc)
+    except (Unreachable, Refused, NoSession) as exc:
+        if not args.dry_run:  # a dry run needs no server
+            raise
+        unresolved = str(exc)
     try:
         record, warnings, coverage = stackmap.build_record(start, project_id=project)
     except stackmap.MapError as exc:
@@ -2018,14 +2109,15 @@ def cmd_stack(args) -> int:
     text = stackmap.canonical(record)
     if args.dry_run:
         sys.stdout.write(text)
+        if unresolved:
+            print(f"{PROG}: the record names no project: {unresolved}", file=sys.stderr)
         print(f"{PROG}: dry run, nothing posted", file=sys.stderr)
         return 0
     if not project:
-        print(f"{PROG}: `{PROG} stack map` needs a project to post. Pass --project, set "
-              f"${config.PROJECT_ENV}, or add --dry-run to print the record only.",
+        print(f"{PROG}: `{PROG} stack map` needs a project to post: {unresolved}. Pass "
+              f"--project, set ${config.PROJECT_ENV}, or add --dry-run to print the record only.",
               file=sys.stderr)
         return EXIT_REFUSED
-    url = config.resolve(args.server, config.URL_ENV, "url")
     if not url:
         print(f"{PROG}: no server. Pass --server, set ${config.URL_ENV}, or run `gban login "
               f"--server …` once.", file=sys.stderr)
@@ -2573,6 +2665,10 @@ def _poll(args) -> None:
         # `harness serve` runs under a service: it must not rewrite agent files on a start.
         # `gban mcp` is started by Grok/Codex in whatever repository they open (GRPH-2686):
         # the same rule, and a pack write there would land in every adopted checkout.
+        return
+    if args.command == "prd":
+        # `prd export --corpus` writes one file (GRPH-2829). The pack would plant skills and the
+        # receipt in the target checkout, which `git add -A` then commits.
         return
     if args.command == "clean" and not args.apply:
         return  # a dry run changes nothing, agent files included

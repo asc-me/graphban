@@ -432,3 +432,161 @@ def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
     total = time.perf_counter() - started
     assert total <= BUDGET_S, _over_budget(total, slowest, seed_s)
     assert not failures, "\n".join(failures)
+
+
+# GRPH-2886. What four pieces of GRPH-P136 were filed with. Every one of these is in the
+# repo graph; the summaries are the words that brought in the files whose path says
+# nothing about a machine or a harness.
+_P136_NOISE = {
+    "backend/alembic/versions/0014_code_refs.py": "code refs; bridge table",
+    "backend/alembic/versions/0124_fleet_profile_mix.py": "profile mix per harness",
+    "backend/alembic/versions/0133_harness_surfaces.py": "",
+    "backend/alembic/versions/0136_tier_overrides.py": "tier overrides per harness",
+    "backend/alembic/versions/0191_machines.py": "",
+    "backend/alembic/versions/0243_machine_bridge_token.py": "",
+    "backend/alembic/versions/0245_bench_requests.py": "bench requests to a machine",
+    "backend/alembic/versions/0255_harness_model_inventory.py": "",
+    "backend/app/providers/local_harness.py": "",
+    "backend/app/routers/harness.py": "",
+    "backend/app/routers/machines.py": "",
+    "backend/app/services/code_graph.py": "code graph; bridge between areas",
+    "backend/app/services/fleet_profiles.py": "profiles per harness",
+    "backend/app/services/harness.py": "",
+    "backend/app/services/harness_models.py": "",
+    "backend/app/services/harness_rules.py": "",
+    "backend/app/services/harness_surface.py": "",
+    "backend/app/services/machines.py": "",
+}
+
+
+def test_p136_pieces_are_not_given_the_machine_and_harness_files(client, auth):
+    """"A user API key is refused at install" is not the machines API (GRPH-2886).
+
+    Origin places nothing as a section, so each of its pieces is blocked for having no
+    touchpoints. Every path any piece does carry says where it came from.
+
+    Sabotage: let ``_API_OR_BRIDGE`` match a bare "API" and take every file that says
+    machine, harness or bridge whatever the piece says. The files are back.
+    """
+    from app.db import SessionLocal
+    from app.models import CodeNode
+
+    _id, _version, body = read_corpus(CORPUS / "GRPH-P136.md")
+    prd = client.post("/api/prds", json={"title": "Marketplace", "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    db = SessionLocal()
+    try:
+        rows = db.query(CodeNode).filter(
+            CodeNode.project_id == prd["project_id"],
+            CodeNode.path.in_(list(_P136_NOISE))).all()
+        # A file that has moved would make the assertion below pass on nothing.
+        assert {r.path for r in rows} == set(_P136_NOISE)
+        for row in rows:
+            row.summary = _P136_NOISE[row.path]
+        db.commit()
+    finally:
+        db.close()
+    result = _dry_run(client, auth, prd["id"], "GRPH-P136",
+                      time.perf_counter() + BUDGET_S, ("", 0.0))
+    by = {p["section"]: p for p in result["proposals"]}
+    for section in ("Origin", "Linear on the record"):
+        subs = by[section]["sub_items"]
+        assert subs, f"{section} was not split, so no piece was checked"
+        for sub in subs:
+            files = {t.split("::", 1)[0] for t in sub["touchpoints"]}
+            assert not files & set(_P136_NOISE), (section, sub["heading"], sorted(files))
+    assert by["Origin"]["touchpoints"] == [], by["Origin"]["touchpoint_evidence"]
+    for sub in by["Origin"]["sub_items"]:
+        assert sub["touchpoints"] or "no touchpoints" in sub["blocker"], sub["heading"]
+    assert any("no touchpoints" in s["blocker"] for s in by["Origin"]["sub_items"])
+    for proposal in result["proposals"]:
+        for sub in proposal["sub_items"]:
+            assert [e["path"] for e in sub["touchpoint_evidence"]] == sub["touchpoints"], (
+                proposal["section"], sub["heading"])
+            assert all(e["evidence"].strip() for e in sub["touchpoint_evidence"])
+
+
+def seed_owns_edges(project_id: str, under: str = "backend/app/") -> int:
+    """The producer's `owns` edges for every top-level function and class under `under`.
+
+    The box's graph carries them (`gban codemap`); the file-only seed does not. A name
+    two files define, and a router that serves a request, are only visible with them.
+    """
+    from sqlalchemy import delete
+
+    from app.db import SessionLocal
+    from app.models import CodeEdge, utcnow
+
+    rows = []
+    seen: set[str] = set()
+    now = utcnow()
+    for path in _tracked_paths():
+        if not path.startswith(under) or not path.endswith(".py"):
+            continue
+        tree = ast.parse((REPO / path).read_text(encoding="utf-8"))
+        for node in tree.body:
+            name = f"{path}::{getattr(node, 'name', '')}"
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                    and name not in seen:
+                seen.add(name)
+                rows.append({"project_id": project_id, "src": path,
+                             "dst": f"{path}::{node.name}", "type": "owns",
+                             "created_at": now})
+    db = SessionLocal()
+    try:
+        db.execute(delete(CodeEdge).where(CodeEdge.project_id == project_id))
+        for start in range(0, len(rows), 400):
+            db.bulk_insert_mappings(CodeEdge, rows[start:start + 400])
+        db.commit()
+    finally:
+        db.close()
+    return len(rows)
+
+
+def test_p142_rerun_places_what_the_box_left_out(client, auth):
+    """GRPH-2915: the four misses of the GRPH-P142 rerun, on the repo graph with its symbols.
+
+    - "Stored layout" (a sync run writes files the storage panel reports on) gets
+      `sync_storage.py` and `SyncStoragePanel.tsx` and is not blocked.
+    - "Contracts for people" places `put_contract`'s service, and not the console sync
+      client that happens to define a function named `get_contract`.
+    - "Citations in every body" gets the router that serves `POST /citations/resolve`,
+      and no touchpoint ends in `/`.
+    - "the project links panel" and "the `graphban-prd` skill" place their files.
+
+    Sabotage: drop the `_role_named_files` loop in `propose_touchpoints` and "Stored
+    layout" is blocked again; return None from `_request_router` and
+    `backend/app/routers/` comes back.
+    """
+    path = CORPUS / "GRPH-P142.md"
+    _id, _version, body = read_corpus(path)
+    prd = client.post("/api/prds", json={"title": "P142", "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    assert seed_owns_edges(prd["project_id"]) > 1000
+    result = _dry_run(client, auth, prd["id"], "GRPH-P142",
+                      time.perf_counter() + BUDGET_S, ("", 0.0))
+    by = {p["section"]: p for p in result["proposals"]}
+
+    layout = by["Stored layout"]
+    assert "backend/app/services/sync_storage.py" in layout["touchpoints"], layout
+    assert "web/src/features/prds/SyncStoragePanel.tsx" in layout["touchpoints"], layout
+    assert "no touchpoints" not in (layout.get("blocker") or ""), layout["blocker"]
+
+    contracts = by["Contracts for people"]
+    files = {t.split("::", 1)[0] for t in contracts["touchpoints"]}
+    assert "backend/app/services/project_links.py" in files, contracts["touchpoint_evidence"]
+    assert "backend/app/services/project_sync_client.py" not in files, files
+    assert "web/src/features/settings/ProjectLinksPanel.tsx" in files, files
+    for sub in contracts.get("sub_items") or []:
+        assert "backend/app/services/project_sync_client.py" not in sub["touchpoints"]
+
+    citations = by["Citations in every body"]
+    assert "backend/app/routers/documents.py" in citations["touchpoints"], (
+        citations["touchpoint_evidence"])
+    for piece in [citations, *(citations.get("sub_items") or [])]:
+        assert not [t for t in piece["touchpoints"] if t.endswith("/")], piece["touchpoints"]
+
+    assert ".claude/skills/graphban-prd/SKILL.md" in by["Guidance"]["touchpoints"]
+    assert "web/src/features/docs/content.ts" in by["Guidance"]["touchpoints"]

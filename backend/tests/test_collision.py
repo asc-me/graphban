@@ -130,8 +130,9 @@ def test_clusters_for_project_withholds_items_with_manual_blocker(db, monkeypatc
 
 def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     """GRPH-886 CALL. Move the seed to review and drop its reservation. The sibling
-    that shares the glob must not be startable: not in an unheld cluster, and not a
-    member `claim_cluster` can take.
+    that shares a path git cannot merge must not be startable: not in an unheld cluster,
+    and not a member `claim_cluster` can take. (Any other shared file is an overlap since
+    GRPH-2841, so the shared path here is a migration.)
 
     Sabotage: delete the `_occupy_review_globs` call in `clusters_for_project`. This
     fails — the sibling is back in a free cluster and until would seed it.
@@ -142,9 +143,16 @@ def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     from app.services import fleet as fleet_svc
 
     _no_code_hits(monkeypatch)
-    review_item = _item(db, "In Review", touchpoints=["backend/app/spanner.py"])
-    sibling = _item(db, "Sibling", touchpoints=["backend/app/spanner.py"])
+    path = "backend/alembic/versions/0886_spanner.py"
+    review_item = _item(db, "In Review", touchpoints=[path])
+    sibling = _item(db, "Sibling", touchpoints=[path])
+    _item(db, "Elsewhere", touchpoints=["backend/app/elsewhere886.py"])
     items_svc.update_item(db, review_item.id, status="review")
+    from app.models import Item
+    row = db.get(Item, review_item.id)
+    row.review_claimed_by = "CORE-A886R"
+    row.review_claimed_at = items_svc.utcnow()
+    db.commit()
 
     agent = Agent(id="CORE-A886", project_id="core", number=1886, label="886",
                   active_role="worker")
@@ -152,7 +160,7 @@ def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     db.commit()
     fleet_svc.reserve_areas(
         db, agent_id=agent.id, item_id=review_item.id,
-        areas=["backend/app/spanner.py"],
+        areas=[path],
         expires_at=items_svc.utcnow() + timedelta(seconds=600),
         predicted=False,
     )

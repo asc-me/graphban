@@ -7,6 +7,7 @@ while multi-project callers can still be explicit.
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, select
@@ -16,6 +17,8 @@ from app import tagging
 from app.models import (
     Agent,
     Event,
+    Installation,
+    InstallationGrant,
     Item,
     LegacyEntityKey,
     Membership,
@@ -841,6 +844,9 @@ _UNLINKED_PROJECT_REFS = (
     ("alerts", "project_id"),
     ("code_sync_state", "project_id"),
     ("document_chunks", "project_id"),
+    # A grant onto a project that is gone grants nothing; the installation itself stays, it is
+    # the org's (GRPH-2845). No foreign key: a pulled catalog can name a project this box lacks.
+    ("installation_grants", "project_id"),
     ("prd_link_messages", "project_id"),
     # No foreign key at all: the append-only old→new map would outlive its project.
     ("prd_renumbers", "project_id"),
@@ -952,3 +958,266 @@ def delete_project(db: Session, project: Project) -> dict:
         raise
     db.expire_all()
     return info
+
+
+# ---- installations (GRPH-2845 / GRPH-P136 "The installation") ------------------------------
+
+#: Connectors this version knows. Checked in code, never stored as a flag: a row whose
+#: connector is not here is still kept (it came from a newer console) and is never refused on
+#: a pull — only a local save refuses it.
+KNOWN_CONNECTORS = ("github", "gitlab", "origin", "linear")
+SHELVES = ("forge", "tracker", "destination")
+HOLDERS = ("box", "org")
+REACH_STATES = ("reachable", "unreachable", "unknown")
+#: What a field the other side omitted reads as. Never filled in with a guess such as `forge`.
+UNKNOWN = "unknown"
+
+
+#: The label a row carries while its connector is not in `KNOWN_CONNECTORS` (GRPH-2848).
+UNSUPPORTED_LABEL = "a connector this version does not support"
+
+
+class UnknownConnector(ValueError):
+    """A local save named a connector this box does not know. The message names it."""
+
+    def __init__(self, connector: str):
+        self.connector = connector
+        super().__init__(f"unknown connector {connector!r}: this box knows "
+                         f"{', '.join(KNOWN_CONNECTORS)}")
+
+
+class ReadOnlyInstallation(ValueError):
+    """A local save named a cached row whose connector this box does not know (GRPH-2848).
+
+    The row is the console's and is shown read-only: the box neither edits it nor turns it
+    into an installation of a connector it does know. The message names the connector."""
+
+    def __init__(self, installation_id: str, connector: str):
+        self.installation_id, self.connector = installation_id, connector
+        super().__init__(f"installation {installation_id!r} is {connector!r}, "
+                         f"{UNSUPPORTED_LABEL}: it is shown read-only and this box does not "
+                         f"save over it")
+
+
+def _clean_grants(grants: list[dict] | None, *, strict: bool) -> list[dict]:
+    """`{project_id, repo_url, reach}` rows, repo_url normalized, duplicates dropped.
+
+    `strict` (a local save) refuses a missing project or an unknown reach; a catalog row reads
+    an omitted or unrecognised reach as `unknown` and keeps the grant.
+    """
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in grants or []:
+        raw = raw if isinstance(raw, dict) else {}
+        project_id = str(raw.get("project_id") or "").strip()
+        if not project_id:
+            if strict:
+                raise ValueError("a grant needs a project_id")
+            continue
+        repo = raw.get("repo_url")
+        try:
+            repo_url = normalize_repo_url(str(repo) if repo is not None else None) or ""
+        except ValueError:
+            if strict:
+                raise
+            repo_url = str(repo).strip()
+        reach = raw.get("reach")
+        if reach not in REACH_STATES:
+            if strict and reach is not None:
+                raise ValueError(f"reach {reach!r} must be one of {', '.join(REACH_STATES)}")
+            reach = UNKNOWN
+        if (project_id, repo_url) in seen:
+            continue
+        seen.add((project_id, repo_url))
+        out.append({"project_id": project_id, "repo_url": repo_url, "reach": reach})
+    return out
+
+
+def _apply_installation(db: Session, inst: Installation, fields: dict, grants: list[dict]) -> None:
+    """Write the fields and bring the grants to `grants`, in place.
+
+    A grant that is still there keeps its row and takes the new reach; one that is gone is
+    deleted; a new one is added. Replacing the whole list would insert the kept grants before
+    deleting their old rows, and the unique constraint refuses that on the second pull.
+    """
+    for key, value in fields.items():
+        setattr(inst, key, value)
+    wanted = {(g["project_id"], g["repo_url"]): g for g in grants}
+    for grant in list(inst.grants):
+        keep = wanted.pop((grant.project_id, grant.repo_url), None)
+        if keep is None:
+            inst.grants.remove(grant)
+        else:
+            grant.reach = keep["reach"]
+    for g in wanted.values():
+        inst.grants.append(InstallationGrant(**g))
+    db.flush()
+
+
+def save_installation(db: Session, *, connector: str, shelf: str, account_label: str = "",
+                      permissions: list[str] | None = None, key_fingerprint: str | None = None,
+                      holder: str = "box", holder_deployment_id: str | None = None,
+                      local_copy: bool = False, grants: list[dict] | None = None,
+                      installation_id: str | None = None) -> Installation:
+    """A local save of one installation. Refuses what this box does not know, naming it.
+
+    A connector outside `KNOWN_CONNECTORS` raises `UnknownConnector` and nothing is written —
+    it is not stored as a forge. An `installation_id` naming a cached row whose own connector
+    this box does not know raises `ReadOnlyInstallation`: that row is read-only here, whatever
+    connector the save names. A box holder records the deployment that holds the key (this
+    box when none is named). `local_copy` is only meaningful once the org is the holder.
+    Flushes; the caller commits.
+    """
+    connector = (connector or "").strip()
+    if connector not in KNOWN_CONNECTORS:
+        raise UnknownConnector(connector)
+    if shelf not in SHELVES:
+        raise ValueError(f"shelf {shelf!r} must be one of {', '.join(SHELVES)}")
+    if holder not in HOLDERS:
+        raise ValueError(f"holder {holder!r} must be one of {', '.join(HOLDERS)}")
+    if local_copy and holder != "org":
+        raise ValueError("local_copy is a copy kept after the org became the holder")
+    if holder == "box" and not holder_deployment_id:
+        from app.services.registration import deployment_id
+        holder_deployment_id = deployment_id(db)
+    clean = _clean_grants(grants, strict=True)
+    inst = db.get(Installation, installation_id) if installation_id else None
+    if inst is not None and inst.connector not in KNOWN_CONNECTORS:
+        raise ReadOnlyInstallation(inst.id, inst.connector)
+    if inst is None:
+        inst = Installation(id=installation_id or "ins_" + uuid.uuid4().hex[:12])
+        db.add(inst)
+    _apply_installation(db, inst, {
+        "connector": connector, "shelf": shelf, "account_label": account_label or "",
+        "permissions": [str(p) for p in permissions or []],
+        "key_fingerprint": key_fingerprint or None, "holder": holder,
+        "holder_deployment_id": holder_deployment_id if holder == "box" else None,
+        "local_copy": bool(local_copy),
+    }, clean)
+    return inst
+
+
+def installation_fields_from_catalog(row: dict, *, local_projects: dict[str, str] | None = None,
+                                     ) -> tuple[dict, list[dict]]:
+    """Read one catalog row from the console into stored fields, inventing nothing.
+
+    The names are the wire's (`docs/installations-contract.md`): `account`, `fingerprint`,
+    `holder_deployment`, `base_hash`, and `grants` of `{project, repo, reach}`. This box's own
+    column names are read too, the wire's first. `project` is the console's project id;
+    `local_projects` maps it to this box's project, and a project this box does not have
+    keeps the console's id.
+
+    An omitted `shelf` or `holder` is stored NULL and reads as `unknown` — never `forge`. A
+    connector this box does not know is kept as given (the console is newer than this box).
+    Omitted reach is `unknown`. An omitted `local_copy` is None, not false. An omitted
+    `base_hash` is "": a catalog row whose version the console did not say. Raises
+    `ValueError` only for a row with no id or no connector, which cannot name an installation
+    at all.
+    """
+    ins_id = str(row.get("id") or "").strip()
+    connector = str(row.get("connector") or "").strip()
+    if not ins_id or not connector:
+        raise ValueError("a catalog row needs an id and a connector")
+    shelf = row.get("shelf")
+    holder = row.get("holder")
+    base_hash = row.get("base_hash")
+    fields = {
+        "id": ins_id,
+        "connector": connector,
+        "shelf": str(shelf) if shelf else None,
+        "account_label": str(row.get("account") or row.get("account_label") or ""),
+        "permissions": [str(p) for p in row.get("permissions") or []],
+        "key_fingerprint": row.get("fingerprint") or row.get("key_fingerprint") or None,
+        "holder": str(holder) if holder else None,
+        "holder_deployment_id": (row.get("holder_deployment") or row.get("holder_deployment_id")
+                                 or None) if holder == "box" else None,
+        # None = the row did not say. The copy is this box's own fact, so a pull that is
+        # silent about it leaves what the box has (`cache_catalog_row`).
+        "local_copy": bool(row["local_copy"]) if row.get("local_copy") is not None else None,
+        "base_hash": str(base_hash) if base_hash else "",
+    }
+    grants = []
+    for raw in row.get("grants") or []:
+        raw = raw if isinstance(raw, dict) else {}
+        project = str(raw.get("project") or raw.get("project_id") or "").strip()
+        grants.append({"project_id": (local_projects or {}).get(project, project),
+                       "repo_url": raw.get("repo") if raw.get("repo") is not None
+                       else raw.get("repo_url"),
+                       "reach": raw.get("reach")})
+    return fields, _clean_grants(grants, strict=False)
+
+
+def cache_catalog_row(db: Session, row: dict, *,
+                      local_projects: dict[str, str] | None = None) -> Installation:
+    """Store (or replace) one pulled catalog row. Never refused for an unknown connector or
+    shelf. A row that arrives at another `base_hash` than the one a token pull was stopped at
+    lifts the stop: the console's row changed, so the next token pull asks again. Flushes; the
+    caller commits."""
+    fields, grants = installation_fields_from_catalog(row, local_projects=local_projects)
+    inst = db.get(Installation, fields["id"])
+    if inst is None:
+        inst = Installation(id=fields["id"])
+        db.add(inst)
+    elif inst.token_stop and fields["base_hash"] != (inst.base_hash or ""):
+        inst.token_stop, inst.token_stopped_at = None, None
+    if fields["local_copy"] is None:
+        fields["local_copy"] = bool(inst.local_copy)
+    # A copy is one kept after the org became the holder; under any other holder it is not one.
+    fields["local_copy"] = fields["local_copy"] and fields["holder"] == "org"
+    _apply_installation(db, inst, {k: v for k, v in fields.items() if k != "id"}, grants)
+    return inst
+
+
+def iso_utc(dt: datetime | None) -> str | None:
+    """ISO 8601 with an offset. SQLite hands a stored UTC time back naive."""
+    if dt is None:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+
+
+#: What the page says once the org has answered that it cannot mint (GRPH-2846).
+ORG_SECRET_GONE = ("The org secret is gone. A person starts a new consent on the console; "  # nosec B105 — a message shown to a person, not a credential
+                   "this box does not start it.")
+
+
+def installation_view(inst: Installation) -> dict:
+    """The installation as a reader sees it. `supported` is worked out here from the known
+    list and never stored, so an upgrade that learns the connector needs no change to the row.
+    `holders` names both the org and this box when a person kept a local copy. `token_stop` is
+    set once the org answered a token pull with `org_secret_missing` or `unknown_installation`.
+    An unsupported row is `read_only` and carries `unsupported_label`: the box shows it, and
+    never mints, calls or saves for it (GRPH-2848)."""
+    supported = inst.connector in KNOWN_CONNECTORS
+    holder = inst.holder or UNKNOWN
+    holders = [holder]
+    if holder == "org" and inst.local_copy:
+        holders = ["org", "box"]
+    return {
+        "id": inst.id,
+        "shelf": inst.shelf or UNKNOWN,
+        "connector": inst.connector,
+        "supported": supported,
+        "read_only": not supported,
+        "unsupported_label": None if supported else UNSUPPORTED_LABEL,
+        "account_label": inst.account_label or "",
+        "permissions": list(inst.permissions or []),
+        "key_fingerprint": inst.key_fingerprint,
+        "holder": holder,
+        "holder_deployment_id": inst.holder_deployment_id,
+        "local_copy": bool(inst.local_copy),
+        "holders": holders,
+        "grants": [{"project_id": g.project_id, "repo_url": g.repo_url,
+                    "reach": g.reach or UNKNOWN} for g in inst.grants],
+        # None: the console holds no version of this row; it was saved on this box.
+        "base_hash": inst.base_hash,
+        # None: nothing stopped token pulls. Else the org's own answer and what it means.
+        "token_stop": {"reason": inst.token_stop, "detail": ORG_SECRET_GONE,
+                       "at": iso_utc(inst.token_stopped_at)}
+        if inst.token_stop else None,
+    }
+
+
+def list_installations(db: Session) -> list[Installation]:
+    """Every installation on this box, by shelf then connector."""
+    return list(db.scalars(select(Installation).order_by(
+        Installation.shelf, Installation.connector, Installation.id)))

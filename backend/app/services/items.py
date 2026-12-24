@@ -393,9 +393,14 @@ def _open_overlaps(db: Session, *, line_id: str | None, prd_id: str | None,
 
 
 def check_duplicates(db: Session, *, line_id: str | None, prd_id: str | None,
-                     touchpoints, distinct_from, exclude=()) -> list[tuple[Item, str]]:
+                     touchpoints, distinct_from, exclude=(),
+                     describe: bool = False) -> list[tuple[Item, str]]:
     """Refuse a fix overlapping an open item on its scope unless every overlap is named in
-    `distinct_from` with a reason. Returns the (item, reason) pairs to link."""
+    `distinct_from` with a reason. Returns the (item, reason) pairs to link.
+
+    `describe` (GRPH-2896): the filer came through a project link and may not be able to
+    read the items it is told to distinguish, so the refusal carries each one's title and
+    touchpoints — enough to write the reason without a read the link does not allow."""
     named: list[tuple[Item, str]] = []
     for entry in distinct_from or []:
         ref = entry.get("id") if isinstance(entry, dict) else None
@@ -411,9 +416,15 @@ def check_duplicates(db: Session, *, line_id: str | None, prd_id: str | None,
                               exclude=exclude)
     left = [o for o in overlaps if o.id not in {n.id for n, _ in named}]
     if left:
+        if describe:
+            named_list = "; ".join(
+                f"{o.key} {o.title!r} (touchpoints: {', '.join(o.touchpoints or []) or 'none'})"
+                for o in left)
+        else:
+            named_list = ", ".join(o.key for o in left)
         raise ValueError(
             "possible duplicate: open items on this scope already touch the same files: "
-            + ", ".join(o.key for o in left)
+            + named_list
             + ". Resubmit with distinct_from=[{id, reason}] naming each, with why the fix is "
             "not the same work")
     return named
@@ -800,7 +811,8 @@ def create_item(
                 db, line_id=lines_svc_resolve(db, line_id, project_id) if line_id else None,
                 prd_id=_stored_prd_id(db, prd_id, project_id), touchpoints=touchpoints,
                 distinct_from=distinct_from,
-                exclude=[x.id for x in (blocked, origin) if x is not None])
+                exclude=[x.id for x in (blocked, origin) if x is not None],
+                describe=through_link is not None)
     elif blocks:
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
@@ -3346,7 +3358,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             if delegation_svc.stale_base_block(str(blocker_text))
             else "blocked"
         )
-        delegation_svc.on_outcome(db, item, outcome)
+        # GRPH-2824: a push hold is the drain's token, not the build. No outcome is written.
+        if not delegation_svc.push_hold_block(str(blocker_text)):
+            delegation_svc.on_outcome(db, item, outcome)
     # THE CALL (GRPH-636). Observe answers live on this write, not a helper the
     # handler might forget. Deleting this leaves PATCH 200 and siblings still waiting.
     from app.services import gitops as gitops_svc
@@ -3739,7 +3753,7 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if not has_section and not has_contract:
             raise ValueError("ack_section_drift needs an item linked to a PRD section")
         if has_section:
-            item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+            item.prd_section_ack = prd_svc.item_fingerprint(prd.body or "", item)
         if has_contract:
             # The same flag acknowledges the contract the item started against.
             # A later version is a new hash and flags again. Nothing is closed.
@@ -5649,9 +5663,14 @@ def stamp_baseline_at_start(db: Session, item: Item) -> None:
         return
     wrote = False
     if not item.baseline_at_claim and item.prd_id:
+        from app.models import Prd
         from app.services import prds as prd_svc  # local: prds imports this module
 
-        base = prd_svc.baseline_of(db, item.prd_id)
+        # The item's own project's PRD when it holds that stored id: by id alone this stamped
+        # the newest baseline of whichever project shares it (GRPH-2830).
+        own = db.get(Prd, (item.project_id, item.prd_id)) is not None
+        base = prd_svc.baseline_of(
+            db, item.prd_id, project_id=item.project_id if own else None)
         if base is not None:
             item.baseline_at_claim = base.version
             wrote = True

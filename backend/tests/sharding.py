@@ -180,6 +180,50 @@ the unweighted count at 26. Three serial Postgres passes beside the same 34
 reference files (committed sum 63.26), 265 passed each pass: 3.532/2.952/2.971s.
 The references ran at 0.7641x, 0.7826x and 0.7694x, so each pass divided by
 that pass's ratio is 4.623/3.772/3.861, median 3.86.
+
+On 2026-12-24 the 24 files that still had no entry were put on that same
+scale, not appended raw (GRPH-2901). One serial Postgres session held those
+24 plus 34 reference files in the 1.2-3.0 band nearest 1.88s (committed sum
+63.18). `tests/test_bench_snapshot_terms.py` was collected first, so session
+setup landed on a reference. Three passes, 531 passed each: the references ran
+at 2.4614x, 1.3302x and 1.3087x (the first pass shared a loaded host). Each new
+file's setup+call was divided by that pass's ratio, and the committed figure is
+the median of the three.
+
+- `tests/test_approved_diagram.py`: 0.496/0.209/0.201s, scaled 0.201/0.157/0.153, median 0.16.
+- `tests/test_background_loop_names.py`: 2.120/0.904/1.256s, scaled 0.861/0.680/0.960, median 0.86.
+- `tests/test_blocks.py`: 6.138/3.798/2.364s, scaled 2.494/2.855/1.807, median 2.49.
+- `tests/test_brief_query_count.py`: 11.111/7.075/4.741s, scaled 4.514/5.319/3.623, median 4.51.
+- `tests/test_ci_workflow.py`: 1.820/1.257/1.295s, scaled 0.739/0.945/0.989, median 0.95.
+- `tests/test_clustering_symbols.py`: 1.449/0.838/0.983s, scaled 0.589/0.630/0.751, median 0.63.
+- `tests/test_collision_review_hold.py`: 4.314/3.242/3.882s, scaled 1.753/2.437/2.966, median 2.44.
+- `tests/test_decompose_blocks.py`: 2.810/1.407/2.315s, scaled 1.142/1.057/1.769, median 1.14.
+- `tests/test_decompose_corpus.py`: 28.235/21.907/20.131s, scaled 11.471/16.469/15.382, median 15.38.
+- `tests/test_decompose_example_symbols.py`: 2.761/1.881/1.228s, scaled 1.122/1.414/0.939, median 1.12.
+- `tests/test_installations_record.py`: 2.605/2.063/1.058s, scaled 1.058/1.551/0.809, median 1.06.
+- `tests/test_items_prd_project.py`: 1.716/2.020/0.777s, scaled 0.697/1.519/0.594, median 0.70.
+- `tests/test_judge_refresh_lock.py`: 3.303/3.129/1.336s, scaled 1.342/2.352/1.021, median 1.34.
+- `tests/test_key_adoption.py`: 7.807/6.020/3.554s, scaled 3.172/4.526/2.716, median 3.17.
+- `tests/test_key_idle.py`: 5.862/5.461/2.382s, scaled 2.381/4.105/1.821, median 2.38.
+- `tests/test_key_owners.py`: 10.533/8.707/4.622s, scaled 4.279/6.546/3.532, median 4.28.
+- `tests/test_measured_cache.py`: 7.559/3.926/1.787s, scaled 3.071/2.951/1.366, median 2.95.
+- `tests/test_prd_shared_stored_id.py`: 15.315/8.788/3.472s, scaled 6.222/6.606/2.653, median 6.22.
+- `tests/test_project_sync_flush_budget_raw.py`: 3.437/2.008/1.049s, scaled 1.396/1.510/0.802, median 1.40.
+- `tests/test_project_sync_payload_bulk.py`: 13.524/9.511/5.991s, scaled 5.494/7.150/4.577, median 5.49.
+- `tests/test_red_hold_bounce.py`: 4.147/3.078/1.570s, scaled 1.685/2.314/1.199, median 1.68.
+- `tests/test_sessions.py`: 8.120/6.627/2.986s, scaled 3.299/4.982/2.282, median 3.30.
+- `tests/test_shard_refresh_item.py`: 4.199/4.198/1.953s, scaled 1.706/3.156/1.493, median 1.71.
+- `tests/test_watcher_opt_in_default.py`: 4.225/3.075/1.562s, scaled 1.716/2.312/1.194, median 1.72.
+
+On 2026-12-24 `tests/test_installation_sync.py` (GRPH-2846) was the one file on main
+with no entry (GRPH-2907). Main's count was 3 then, not over 25: that file plus two
+measured files sitting on the median 2.9. Three serial Postgres passes beside the same
+34 reference files (committed sum 63.18), `tests/test_get_prd.py` collected first, 322
+passed each pass: 6.182/8.526/7.554s. The references ran at 1.2209x, 1.5385x and
+1.3667x, so each pass divided by that pass's ratio is 5.064/5.542/5.527, median 5.53.
+The entry makes the table 720 long, so its median moves from 2.9 to 2.91 and the count
+is 2: `tests/test_tls_ca.py` and `tests/test_watcher_opt_in_on_approval.py`, both
+measured in the 2026-12-11 refresh.
 """
 from __future__ import annotations
 

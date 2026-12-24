@@ -420,9 +420,9 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
 
     pool = items_svc.list_items(db, project_id=project_id, status=status)
     if status is None:
-        # GRPH-886: include items in `review` so they still occupy their glob. Reservations
-        # are released on the way to review, so area holds are not the occupation — see
-        # `_occupy_review_globs`, which strips claimable siblings and marks the cluster held.
+        # GRPH-886: include items in `review`. Reservations are released on the way to review,
+        # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
+        # cannot merge. Every other shared file is said as an overlap (GRPH-2841).
         pool = [it for it in pool if items_svc.claimable(it, lease_seconds=lease_seconds)
                 or it.status == "review"]
     if prd_id:
@@ -456,7 +456,9 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     clusters = _partition([it.id for it in pool], areas, predicted, hards, shared)
     # Review holds BEFORE reservations: splitting a cluster changes its areas, and a
     # reservation check run on the unsplit cluster would hold the freed siblings anyway.
-    clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards, shared)
+    from app.services import rule_toggles
+    clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards, shared,
+                                    rule_toggles.review_hold_patterns(db, project_id))
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
     by_id = {it.id: it for it in pool}
     clusters = _with_drain_order(clusters, by_id, ctx)
@@ -532,96 +534,164 @@ def _scoped_order(clusters: list[dict], by_id: dict[str, Item], ctx,
     return sorted(clusters, key=key)
 
 
+def _held_in_review(area: str, hards: tuple[str, ...] | list[str] | None,
+                    patterns: tuple[str, ...] | list[str]) -> bool:
+    """An area an item in review keeps, reviewer or not (GRPH-2818, GRPH-2841): one on the
+    project's `plan.review_holds` list (migrations and generated files by default), or one of
+    its exclusive areas."""
+    from app.services import fleet as fleet_svc
+    from app.services.rules import matches_shared
+    return ((bool(patterns) and matches_shared(area, patterns))
+            or (bool(hards) and fleet_svc.is_hard_area(area, hards)))
+
+
 def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                          areas: dict[str, list[str]] | None = None,
                          predicted: dict[str, bool] | None = None,
                          hards: tuple[str, ...] | list[str] | None = None,
-                         shared: tuple[str, ...] | list[str] = ()) -> list[dict]:
-    """A member in `review` occupies ITS OWN areas after its reservation is gone (GRPH-886,
-    GRPH-951).
+                         shared: tuple[str, ...] | list[str] = (),
+                         patterns: tuple[str, ...] | list[str] = ()) -> list[dict]:
+    """Take review members out of the work, and hold from their siblings only what git cannot
+    merge (GRPH-886, GRPH-951, GRPH-2818, GRPH-2841).
 
-    `sign_off` / `release_item` / `bounce` drop area reservations, and moving to `review`
-    does not keep one. Co-clustering the review row with its siblings is not a hold:
-    `_with_reservations` only sets `held_by` from live reservations, so with none the
-    sibling is a free seed and `claim_cluster` takes it. So a sibling whose areas collide with
-    a review member's is stripped (not claimable), and the review members are marked held (so
-    `until` does not seed the review id itself).
+    The review members of a cluster become a cluster of their own, marked held, so `until` does
+    not seed the review id itself. Every sibling goes back into the pool, re-partitioned by the
+    same rule as everything else — with or without a live reviewer. A file it shares with the
+    review member is an overlap like a soft lease: the sibling builds, and rebases when the
+    reviewed item merges. The overlap is named on its cluster's `soft_overlap`, with the
+    reviewer (`live_holder`) when there is one.
 
-    Only THOSE siblings. The hold used to take the whole cluster, and a cluster can be joined
-    by transitivity through members that share nothing with the one in review: SA-576 in
-    review, held by a reviewer that had exited, idled a wave of screens whose files it never
-    named. A sibling disjoint from every review member goes back into the pool, re-partitioned
-    by the same rule as everything else.
+    The exception is a HARD hold: an area on the project's `plan.review_holds` list
+    (`patterns`) or an exclusive area (`hards`). A sibling sharing one is stripped (not
+    claimable) until the item leaves review, and named in the review cluster's `held`. That is
+    asked of the WHOLE pool, not only of the review member's cluster: a generated file is a
+    shared pattern, so two items that share nothing else are never in one cluster.
     """
     from app.services import fleet as fleet_svc
 
     by_id = {it.id: it for it in pool}
     areas = areas if areas is not None else {it.id: list(it.touchpoints or []) for it in pool}
     predicted = predicted if predicted is not None else {}
-    out: list[dict] = []
+
+    reviews = [it.id for it in pool if it.status == "review"]
+    if not reviews:
+        return clusters
+    reads = {r: fleet_svc.review_hold_read(by_id[r]) for r in reviews}
+    kept = {r: [a for a in areas.get(r, []) if _held_in_review(a, hards, patterns)]
+            for r in reviews}
+    kept_by: dict[str, set[str]] = {}
+    for r, mine in kept.items():
+        for a in mine:
+            kept_by.setdefault(a, set()).add(r)
+
+    # Asked once per distinct area: a pool names far fewer paths than it has item pairs.
+    memo: dict[str, set[str]] = {}
+
+    def _holders(area: str) -> set[str]:
+        if area not in memo:
+            # Raw areas, not `_comparable`: a generated file is a shared pattern, and the hold
+            # exists precisely for the paths the partition stops comparing.
+            memo[area] = {r for k, rs in kept_by.items()
+                          if fleet_svc.areas_collide([area], [k]) for r in rs}
+        return memo[area]
+
+    def _stuck_on(sib: str, together: list[str]) -> set[str]:
+        """The review items holding `sib`; `together` are those in its own cluster."""
+        theirs = areas.get(sib, [])
+        out = set().union(*(_holders(a) for a in theirs)) if theirs else set()
+        for r in together:
+            # No areas at all is "nobody looked", not "disjoint": held by a hard hold.
+            # Two different files under one exclusive prefix share no area (GRPH-1742).
+            if kept[r] and (not theirs or (hards is not None
+                                           and fleet_svc.shared_exclusive_prefixes(
+                                               theirs, kept[r], hards))):
+                out.add(r)
+        return out
+
+    split: list[tuple[dict, list[str], list[str]]] = []
+    held: dict[str, list[str]] = {r: [] for r in reviews}
     for cluster in clusters:
         ids = [i for i in (cluster.get("items") or []) if isinstance(i, str)]
-        review_ids = [i for i in ids if by_id.get(i) is not None and by_id[i].status == "review"]
+        review_ids = [i for i in ids if i in kept]
+        siblings = [i for i in ids if i not in kept]
+        free = []
+        for i in siblings:
+            on = _stuck_on(i, review_ids)
+            for r in on:
+                held[r].append(by_id[i].key)
+            if not on:
+                free.append(i)
+        split.append((cluster, review_ids, free))
+
+    out: list[dict] = []
+    for cluster, review_ids, free in split:
         if not review_ids:
-            out.append(cluster)
+            if len(free) == len(cluster.get("items") or []):
+                out.append(cluster)
+            elif free:
+                out.extend(_partition(free, areas, predicted, hards, shared))
             continue
-        held_areas = sorted({a for r in review_ids for a in areas.get(r, [])})
-        siblings = [i for i in ids if i not in review_ids]
-        # A sibling with no areas at all collides with nothing we can name, and freeing it on
-        # that basis would read "nobody looked" as "disjoint". Held, like one that overlaps.
-        # A review member with no areas names nothing to hold by, so it holds all of them.
-        stuck = [i for i in siblings
-                 if not held_areas or not areas.get(i)
-                 or fleet_svc.areas_collide(
-                     _comparable(areas.get(i, []), shared),
-                     _comparable(held_areas, shared))
-                 or (hards is not None and fleet_svc.shared_exclusive_prefixes(
-                     _comparable(areas.get(i, []), shared),
-                     _comparable(held_areas, shared), hards))]
-        free = [i for i in siblings if i not in stuck]
+
+        # The overlap a freed sibling has with a review member, said rather than held.
+        overlaps: dict[str, list[dict]] = {}
+        for i in free:
+            theirs = _comparable(areas.get(i, []), shared)
+            for r in review_ids:
+                for y in _comparable(areas.get(r, []), shared):
+                    hit = fleet_svc.areas_collide(theirs, [y])
+                    if hit:
+                        overlaps.setdefault(i, []).append({
+                            "area": hit[0], "reserved": y, "by": by_id[r].key,
+                            "review": True, "live_holder": reads[r]["holder"],
+                        })
 
         occupied = dict(cluster)
         occupied["items"] = review_ids
-        occupied["areas"] = held_areas
+        occupied["areas"] = sorted({a for r in review_ids for a in kept[r]}
+                                   or {a for r in review_ids for a in areas.get(r, [])})
         occupied["because"] = [m for m in (cluster.get("because") or [])
                                if set(m.get("items") or []) <= set(review_ids)]
-        holders = set(occupied.get("held_by") or [])
-        holders.add("review")
-        occupied["held_by"] = sorted(holders)
+        occupied["held_by"] = sorted(set(occupied.get("held_by") or []) | {"review"})
         held_because = list(occupied.get("held_because") or [])
         for r in review_ids:
-            mine = areas.get(r, [])
             key = by_id[r].key
             # Who is actually reviewing, and when that claim lapses (GRPH-1290). `held_by`
             # is the word "review" and this occupation has no reservation clock, so a drain
             # logged "no expiry reported" for a hold that had already ended. The read is
             # `review_hold_read`, the same one `item_dict` uses.
-            hold = fleet_svc.review_hold_read(by_id[r])
-            held_because.append({
+            hold = reads[r]
+            who = (f"live reviewer {hold['holder']}" if hold["holder"] else "no live reviewer")
+            if kept[r]:
+                rule = (f"{key} is in review with {who} and holds only "
+                        f"{', '.join(kept[r])}, which git cannot merge")
+            else:
+                rule = f"{key} is in review with {who}, so it holds none of its files"
+            row = {
                 "area": "",
                 "reserved": "review",
                 "by": key,
                 # The files, named (GRPH-951). "A member is in review" left the reader to
                 # work out which files that meant; this is the sentence they needed.
-                "holds": mine,
-                "held": sorted(by_id[i].key for i in stuck
-                               if not mine or not areas.get(i)
-                               or fleet_svc.areas_collide(
-                                   _comparable(areas.get(i, []), shared),
-                                   _comparable(mine, shared))
-                               or (hards is not None and fleet_svc.shared_exclusive_prefixes(
-                                   _comparable(areas.get(i, []), shared),
-                                   _comparable(mine, shared), hards))),
-                "rule": (f"{key} is in review and holds {', '.join(mine)}" if mine else
-                         f"{key} is in review and declares no areas, so it holds its cluster"),
+                "holds": kept[r],
+                "held": sorted(held[r]),
+                "rule": rule,
                 "live_holder": hold["holder"],
                 "lapse": hold["lapse"],
                 "lapses_in": hold["lapses_in"],
-            })
+            }
+            if kept[r]:
+                # Lasts until the item leaves review, whoever is or is not reviewing it. A
+                # drain must not lift it for a review it cannot staff (GRPH-2426).
+                row["hard"] = True
+            held_because.append(row)
         occupied["held_because"] = held_because
         out.append(occupied)
         if free:
-            out.extend(_partition(free, areas, predicted, hards, shared))
+            for part in _partition(free, areas, predicted, hards, shared):
+                said = [o for i in part["items"] for o in overlaps.get(i, [])]
+                if said:
+                    part["soft_overlap"] = said[:3]
+                out.append(part)
     out.sort(key=lambda c: (-len(c["items"]), c["items"][0]))
     return out
 
@@ -690,7 +760,8 @@ def _with_reservations(db: Session, clusters: list[dict], project_id: str | None
                                   if soonest is not None else None)
             cluster["held_because"] = list(cluster.get("held_because") or []) + blocking
         elif sharing:
-            cluster["soft_overlap"] = sharing
+            # Merged: a review member's overlap (GRPH-2818) may already be here.
+            cluster["soft_overlap"] = (list(cluster.get("soft_overlap") or []) + sharing)[:3]
     return clusters
 
 

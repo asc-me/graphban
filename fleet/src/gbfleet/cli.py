@@ -680,6 +680,55 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--item", default="", help="the item id, for the printed update_item call")
     chk.add_argument("--path", default=".", help="the checkout to measure (default: here)")
 
+    pre = sub.add_parser(
+        "prereview",
+        help="before moving an item to review: trunk conflicts and the bandit scan CI runs",
+        description=(
+            "Fetches the trunk and runs `git merge-tree --write-tree` of HEAD against it, then\n"
+            "runs bandit (at each component's [tool.bandit] config) on the python files this\n"
+            "checkout changed (GRPH-2903). Exit 1 names the conflicted files or each finding\n"
+            "as file:line rule; fix them before update_item status=review. Exit 2 when a check\n"
+            "could not run: that is not clean, say so in the item's evidence. 0 when clean."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pre.add_argument("--path", default=".", help="the checkout to check (default: here)")
+    pre.add_argument("--base", default="",
+                     help="the trunk ref, e.g. origin/main (default: the remote's HEAD)")
+
+    pc = sub.add_parser(
+        "piece",
+        help="hand a block's pieces to subagents, from the block parent's worktree (plan, run)",
+        description=(
+            "For a block parent. Reads the block the drain left in this checkout.\n"
+            "`plan` prints which pieces would run together and at which tier, and starts\n"
+            "nothing. `run` starts one subagent per piece on its tier's lane (cheap unless\n"
+            "the piece is marked higher), runs pieces whose touchpoints do not collide at\n"
+            "the same time and the rest one after another, commits each finished piece with\n"
+            "its Block-Piece line, and stops the subagents running when a file outside\n"
+            "their pieces' paths changes. `run` exits 0 when every piece it was asked for\n"
+            "is done, 1 when any came back or was not started, 2 when it could not run."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pc_do = pc.add_subparsers(dest="act", metavar="ACT")
+    for name, text in (("plan", "print the order and tiers; start nothing"),
+                       ("run", "start the subagents and wait for every piece")):
+        one = pc_do.add_parser(name, help=text)
+        one.add_argument("pieces", nargs="*", metavar="PIECE",
+                         help="piece ids (default: every piece that may go to a subagent "
+                              "and is not done)")
+        one.add_argument("--path", default=".", help="the block's worktree (default: here)")
+        one.add_argument("--tier", action="append", default=[], metavar="PIECE=TIER",
+                         help="run this piece's subagent at TIER (cheap, frontier or s)")
+        if name == "run":
+            one.add_argument("--note", action="append", default=[], metavar="PIECE=TEXT",
+                             help="the parent's notes for this piece's brief")
+            one.add_argument("--widen", action="append", default=[], metavar="PIECE=PATH",
+                             help="add PATH to this piece's paths for this run")
+            one.add_argument("--wall-clock", type=float, default=None, metavar="SECONDS",
+                             help="stop a subagent that runs longer (default 1800)")
+
     qled = sub.add_parser(
         "qwen-ledger",
         help="back-fill unreported qwen-code tokens from Qwen's usage ledger",
@@ -2640,6 +2689,35 @@ def _recover(args) -> int:
     return 0
 
 
+def _prereview(args) -> int:
+    """`gbfleet prereview` (GRPH-2903). 0 clean, 1 something to fix, 2 a check did not run."""
+    from . import worktree as wt_mod
+
+    got = wt_mod.prereview(Path(args.path), args.base)
+    print(prereview_report(got))
+    if got.blocked:
+        return 1
+    return 2 if got.not_run else 0
+
+
+def prereview_report(got) -> str:
+    """What the child reads. Every line names a file, or a check that did not run."""
+    lines: list[str] = []
+    if got.conflicts:
+        lines.append(f"prereview: HEAD conflicts with {got.ref} in {len(got.conflicts)} file(s); "
+                     f"merge {got.ref} in and resolve before moving to review: "
+                     + ", ".join(got.conflicts))
+    if got.findings:
+        lines.append(f"prereview: bandit has {len(got.findings)} finding(s) CI's scans_clean "
+                     "would fail; fix each or add `# nosec <rule>` with its reason:")
+        lines.extend(f"  {f}" for f in got.findings)
+    for why in got.not_run:
+        lines.append(f"prereview: NOT RUN — {why}")
+    if not lines:
+        lines.append(f"prereview: merges clean into {got.ref}; no bandit findings")
+    return "\n".join(lines)
+
+
 def _check_touchpoints(args) -> int:
     from . import touchpoints as tp_mod
     from .supervisor import is_generated
@@ -2669,7 +2747,8 @@ def _check_touchpoints(args) -> int:
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
     )
-    said = gate_report(missing, item_id=args.item)
+    foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
+    said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
@@ -2677,21 +2756,119 @@ def _check_touchpoints(args) -> int:
     return 1 if said else 0
 
 
-def gate_report(missing: list[str], *, item_id: str = "") -> str:
+def _pairs(flags: list[str], what: str) -> list[tuple[str, str]]:
+    out = []
+    for flag in flags or []:
+        key, sep, value = flag.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise ValueError(f"{what} {flag!r}: expected PIECE=<value>")
+        out.append((key.strip(), value.strip()))
+    return out
+
+
+def _piece(args, *, start=None) -> int:
+    """`gbfleet piece plan|run` (GRPH-2838). `start` replaces the vendor launch in tests."""
+    import signal
+    import subprocess
+
+    from . import block as block_mod
+    from . import pieces as pieces_mod
+
+    def stopped(signum, _frame):
+        # `run` stops its subagents on the way out; the default action would not.
+        raise SystemExit(128 + signum)
+
+    if args.act not in ("plan", "run"):
+        print("gbfleet piece: say `plan` or `run`", file=sys.stderr)
+        return 2
+    try:
+        marks = dict(_pairs(args.tier, "--tier"))
+        if bad := sorted(t for t in marks.values() if t not in pieces_mod.TIERS):
+            raise ValueError(f"--tier: {', '.join(bad)} is not one of "
+                             f"{', '.join(pieces_mod.TIERS)}")
+        tree = Path(args.path).resolve()
+        handout = pieces_mod.read(tree)
+        done = block_mod.done_pieces(tree, handout.item, handout.block)
+        if args.act == "plan":
+            print(pieces_mod.plan_text(handout, done, marks))
+            return 0
+        if done is None:
+            # Not "nothing is done": a finished piece would be handed out again.
+            raise ValueError("the branch could not be read for finished pieces")
+        notes: dict[str, str] = {}
+        for pid, text in _pairs(args.note, "--note"):
+            notes[pid] = (notes[pid] + "\n" + text) if pid in notes else text
+        more: dict[str, list[str]] = {}
+        for pid, path in _pairs(args.widen, "--widen"):
+            more.setdefault(pid, []).append(path)
+        known = {p.id for p in handout.block.pieces}
+        if unknown := sorted({*marks, *notes, *more} - known):
+            raise ValueError(f"{handout.item} has no piece {', '.join(unknown)}")
+        wanted, refused = pieces_mod.select(handout, done, list(args.pieces))
+        wanted = [pieces_mod.widened(p, more) for p in wanted]
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(tree),
+                                capture_output=True, text=True).stdout.strip()
+        before = signal.signal(signal.SIGTERM, stopped)
+        try:
+            results = refused + pieces_mod.run(
+                handout, tree, wanted, start=start or pieces_mod.adapter_start(tree, branch),
+                marks=marks, notes=notes,
+                wall_clock=(pieces_mod.WALL_CLOCK if args.wall_clock is None
+                            else args.wall_clock),
+                say=lambda line: print(line, flush=True))
+        finally:
+            signal.signal(signal.SIGTERM, before)
+    except (pieces_mod.PiecesError, ValueError) as exc:
+        print(f"gbfleet piece: {exc}", file=sys.stderr)
+        return 2
+    pieces_mod.report(results)
+    if not results:
+        print(f"{handout.item}: no piece is waiting for a subagent")
+    return 0 if all(r.state == pieces_mod.DONE for r in results) else 1
+
+
+def gate_report(missing: list[str], *, item_id: str = "",
+                foreign: list[tuple[str, list[str]]] | None = None,
+                theirs: set[str] | None = None) -> str:
     """What to tell a child whose branch the touchpoint gate would refuse (GRPH-1393).
 
     Names the files and the exact call that declares them; that call's `evidence` note is the
     record of the declaration. "" when nothing is outside.
+
+    `foreign` are commits on the branch attributed to another item and `theirs` the files only
+    those commits changed (GRPH-2832). Those files are named as that item's and left out of the
+    `update_item` call: declaring them on the held item is how a branch carrying another item's
+    unmerged work would have been proposed under this one.
     """
     if not missing:
         return ""
+    theirs = theirs or set()
+    others = [f for f in missing if f in theirs]
+    own = [f for f in missing if f not in theirs]
     shown = ", ".join(missing)
-    return (
+    lines = [(
         f"touchpoint gate: {len(missing)} changed file(s) are outside every declared touchpoint "
-        f"and the supervisor will NOT open a PR for this branch: {shown}\n"
-        f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={missing!r}, "
-        f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: {shown}\"}}])"
-    )
+        f"and the supervisor will NOT open a PR for this branch: {shown}"
+    )]
+    if foreign and others:
+        from .worktree import describe_commits
+
+        named = sorted({i for _sha, ids in foreign for i in ids})
+        lines.append(
+            f"{len(others)} of them come only from commit(s) attributed to "
+            f"{', '.join(named)}, not {item_id or 'this item'}: {describe_commits(foreign)} "
+            f"({', '.join(others)}). Do NOT declare them here: this branch carries another "
+            "item's work. Rebuild on a branch cut from the base, or block the item naming "
+            "the commits."
+        )
+    if own:
+        own_shown = ", ".join(own)
+        lines.append(
+            f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={own!r}, "
+            f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: "
+            f"{own_shown}\"}}])"
+        )
+    return "\n".join(lines)
 
 
 def _teardown(args) -> int:
@@ -3232,6 +3409,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check-touchpoints":
         return _check_touchpoints(args)
+    if args.command == "prereview":
+        return _prereview(args)
+
+    if args.command == "piece":
+        return _piece(args)
 
     if args.command == "qwen-ledger":
         return _qwen_ledger(args)
