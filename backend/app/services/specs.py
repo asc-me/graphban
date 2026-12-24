@@ -47,12 +47,14 @@ def _reassemble(doc: Document) -> str:
 
 def prd_facts(db: Session, project_id: str, prd_id: str) -> dict:
     """Hashes for the reader's header, and the PRD's design set when one exists."""
-    prd = prd_svc.get_prd(db, prd_id)
+    # Inside the project: a stored id two projects share names nobody by itself (GRPH-2537).
+    prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
     if prd is None or prd.project_id != project_id:
         raise errors.NotFound(f"prd not found in this project: {prd_id}")
-    base = prd_svc.baseline_of(db, prd.id)
-    ds = db.scalars(select(DesignSet).where(DesignSet.prd_id == prd.id)
-                    .order_by(DesignSet.created_at.desc())).first()
+    base = prd_svc.baseline_of(db, prd.id, project_id=project_id)
+    ds = db.scalars(select(DesignSet).where(
+        DesignSet.project_id == project_id, DesignSet.prd_id == prd.id)
+        .order_by(DesignSet.created_at.desc())).first()
     return {
         "prd_id": prd.id, "status": prd.status, "version": prd.version,
         "content_hash": content_hash(prd.body or ""),
@@ -168,7 +170,7 @@ def library(db: Session, project_id: str) -> dict:
     }
     prd_rows = []
     for prd in prd_svc.list_prds(db, project_id=project_id):
-        base = prd_svc.baseline_of(db, prd.id)
+        base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
         state = sync_by.get(prd.id, {}).get("sync_state", "unknown")
         prd_rows.append({
             "id": prd.key,

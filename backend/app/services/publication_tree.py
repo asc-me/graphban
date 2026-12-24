@@ -235,7 +235,7 @@ def load_earned(db: Session, *, rules: RulesPull | None = None) -> Earned:
     specs = []
     for prd in db.scalars(select(Prd).order_by(Prd.id)).all():
         local_only = prd.project_id not in publishing
-        base = prd_svc.baseline_of(db, prd.id)
+        base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
         specs.append(Spec(
             project_id=prd.project_id,
             prd_id=prd.id,
