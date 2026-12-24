@@ -1443,7 +1443,8 @@ def replay_onto(repo: Path, base: str, commits: list[str], *,
                         f"{tail[-1][:160] if tail else added.returncode}")
         for sha in commits:
             picked = subprocess.run(
-                ["git", "-c", "commit.gpgsign=false", "cherry-pick", "--ff", sha],
+                ["git", "-c", "commit.gpgsign=false", "cherry-pick", "--ff", "--allow-empty",
+                 sha],
                 cwd=str(wt), capture_output=True, text=True, env=env)
             if picked.returncode != 0:
                 subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(wt),

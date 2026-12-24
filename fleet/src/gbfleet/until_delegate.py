@@ -2037,7 +2037,7 @@ def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.B
     if missing:
         planner.call("update_item", id=item_id, touchpoints=missing)
         details["touchpoints"] = [*declared, *missing]
-    return block
+    return block_mod.with_bounce(block, details)
 
 
 def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
