@@ -111,6 +111,7 @@ from .until_review import (
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
+    settle_owed,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -2468,7 +2469,14 @@ def _loop(
         if drain is not None:
             wave.capabilities = cap_cache.current(_offer_names(live))
         _declare_capabilities(live)
-        if merger.tick(wave):
+        landed = merger.tick(wave)
+        if rebased.owed and not landed:
+            # GRPH-2899. A handoff or a head note the server refused is written again on
+            # the next pass, not only when another merge lands. `rebase_siblings` does it
+            # itself on a pass that has one.
+            settle_owed(planner, repo, base, rebased, live=live, remote=remote,
+                        agent_id=agent_id)
+        if landed:
             # GRPH-2842. Every open sibling that shares a file with what just merged is
             # rebased onto the new trunk before its next CI run. One with a live child is
             # left to that child; a conflict goes to a child with the hunks.
