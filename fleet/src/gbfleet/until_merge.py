@@ -1667,7 +1667,7 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
             return []
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
@@ -1952,9 +1952,9 @@ def failed_test_summary(repo: Path, branch: str) -> str:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
-            return ("failing test names unavailable: gh pr view failed "
+            return ("failing test names unavailable: the PR's checks could not be read "
                     f"({(done.stderr or '').strip()[:200]})")
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
     except (OSError, subprocess.SubprocessError, ValueError) as exc:

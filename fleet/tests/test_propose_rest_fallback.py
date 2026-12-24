@@ -37,7 +37,10 @@ class _Gh:
         if argv[1] == "api" and "pulls" in " ".join(argv) and "-X" not in argv:
             # The merged listing, not the REST create. A rate-limited one still stops
             # the create; any other answer is an empty listing.
-            if self.limited == "merged_prs":
+            if self.limited == "merged_prs" and "state=closed" in " ".join(argv):
+                return subprocess.CompletedProcess(argv, 1, "", RATE)
+            # GRPH-2828: the open listing is a REST GET too.
+            if self.limited == "open_prs" and "state=open" in " ".join(argv):
                 return subprocess.CompletedProcess(argv, 1, "", RATE)
             return subprocess.CompletedProcess(argv, 0, "[]", "")
         if argv[1] == "api":
