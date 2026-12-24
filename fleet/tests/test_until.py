@@ -70,6 +70,7 @@ def _clients(
     cluster_items: list | None = None,
     delegations: list | None = None,
     delegate_fails: str | None = None,
+    delegate_fail_message: str | None = None,
     calls: list | None = None,
     bound_seats: bool = False,
     bound_refused: bool | str = False,
@@ -198,7 +199,8 @@ def _clients(
         if tool == "delegate":
             taken.add(str(args.get("id")))
             if delegate_fails:
-                return _error(delegate_fails, f"refused ({delegate_fails})", rid)
+                return _error(delegate_fails,
+                              delegate_fail_message or f"refused ({delegate_fails})", rid)
             if bound_refused and args.get("seat"):
                 return _error("conflict", bound_refused if isinstance(bound_refused, str)
                               else "areas are reserved by GRPH-A9", rid)

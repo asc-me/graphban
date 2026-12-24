@@ -6610,7 +6610,8 @@ class Merger:
         caller, the item stays `done`, and the PR remains mergeable.
         """
         try:
-            self.client.call("bounce", id=item_id, reason=got.reason, agent_id=self.agent_id)
+            self.client.call("bounce", id=item_id, reason=got.reason, agent_id=self.agent_id,
+                             failure_class="delivery")
             self.watching.pop(item_id, None)
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             if isinstance(exc, ToolFailed) and NO_MERGE_PENDING in str(exc):
@@ -6729,7 +6730,8 @@ class Merger:
         reason = got.reason or "merge did not land"
         observe.emit("merge_left_done", item=item_id, detail=f"{item_id}: {reason}")
         try:
-            self.client.call("bounce", id=item_id, reason=reason, agent_id=self.agent_id)
+            self.client.call("bounce", id=item_id, reason=reason, agent_id=self.agent_id,
+                             failure_class="delivery")
         except (NotPermitted, ToolFailed, ServerUnreachable):
             try:
                 self.client.call("update_item", id=item_id, status="blocked",
