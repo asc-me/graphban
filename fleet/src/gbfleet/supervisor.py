@@ -4283,6 +4283,7 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+            _block_unpushable(client, items, pushed, in_review)
 
 
 #: How long a running child's committed-but-unpushed head is left before `ls-remote` is asked
@@ -4605,6 +4606,25 @@ def _move_if_rejected(wave: Wave, client: Graphban | None, repo: Path, branch: s
     return moved
 
 
+def _block_unpushable(client: Graphban | None, items: Sequence[str], pushed: wt_mod.Pushed,
+                      in_review: set[str] | None = None) -> None:
+    """Block items in review whose push the token may never make (GRPH-2824).
+
+    `until` does this for a review row with no PR. A rework whose item already has one is
+    not on that path: its new head stays local and the row waits on CI for ever. Only an
+    item the ledger reads `review` is touched, and only by a client that may write it.
+    """
+    if (client is None or pushed.ok or not wt_mod.needs_workflow_scope(pushed.reason)
+            or "update_item" not in (getattr(client, "allowed", None) or frozenset())):
+        return
+    from .until_merge import block_unpushable
+    if in_review is None:
+        in_review = _ids_in_review(client) or set()
+    for item in items:
+        if item in in_review:
+            block_unpushable(client, item, pushed.branch, pushed.reason)
+
+
 def _first_item_tip(repo: Path, branch: str, base: str,
                     child: Child) -> tuple[str, str, list[str]]:
     """`(sha, owner, later)` when `branch` carries more than one item's commits (GRPH-1407).
@@ -4710,6 +4730,7 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     wave.published[target] = pushed
     if not pushed.ok and not pushed.skipped:
         wave.failures.append(f"{target}: {pushed.reason}")
+        _block_unpushable(client, [item] if item else [], pushed)
     # A diverted push is not the branch the seat advertised, and it is not a PR. Saying
     # "published" about the original ref would hand a reviewer a tip that moved past the
     # fix, which is the push this guard exists to refuse.

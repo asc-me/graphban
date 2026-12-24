@@ -1031,6 +1031,44 @@ def push_rejected(text: str) -> bool:
     return any(marker in low for marker in _REJECTED_MARKERS)
 
 
+#: GRPH-2824. GitHub's answer to a push that changes a workflow file with a token that may
+#: not: "refusing to allow a Personal Access Token to create or update workflow `<file>`
+#: without `workflow` scope". An OAuth token is refused in the same words; a GitHub App is
+#: refused for the `workflows` permission.
+_WORKFLOW_SCOPE = re.compile(
+    r"refusing to allow .{0,80}? to create or update workflow .{0,300}? without "
+    r"[`'\"]?workflows?[`'\"]? (?:scope|permission)", re.IGNORECASE | re.DOTALL)
+#: The line git prints for a refused ref: `! [remote rejected] a -> b (why)`.
+_REFUSED_REF = re.compile(r"^\s*!\s*(\[[^\]]*rejected\]).*?\s\((.+)\)\s*$", re.MULTILINE)
+#: Lines that carry the remote URL and no cause.
+_PUSH_NOISE = re.compile(r"^\s*(?:To \S+|error: failed to push some refs to .*)\s*$", re.MULTILINE)
+#: `_git`'s own prefix: the command and the directory, which pushed the cause past the cut.
+_GIT_PREFIX = re.compile(r"\Agit push .*? failed in .*? \(-?\d+\): ", re.DOTALL)
+#: How much of a refusal is kept on the item.
+_REFUSAL_CHARS = 300
+
+
+def needs_workflow_scope(text: str) -> bool:
+    """True when a push was refused because the token may not change workflow files.
+
+    The same token is refused the same way on every retry, whoever built the branch, so
+    this waits on a person and not on another push (GRPH-2824).
+    """
+    return bool(_WORKFLOW_SCOPE.search(text or ""))
+
+
+def push_refusal(text: str) -> str:
+    """The part of a failed push's output that says why, short enough to store (GRPH-2824).
+
+    The remote's parenthesised cause comes first. Cutting the raw text at 200 characters
+    kept the command and the URL and ended at `! [remote`, before the cause.
+    """
+    body = _GIT_PREFIX.sub("", (text or "").strip())
+    causes = [f"{m.group(1)} ({m.group(2)})" for m in _REFUSED_REF.finditer(body)]
+    rest = _PUSH_NOISE.sub("", _REFUSED_REF.sub("", body))
+    return " ".join(" ".join([*causes, rest]).split())[:_REFUSAL_CHARS]
+
+
 def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tuple[bool, str]:
     """`(ok, error)`: create the full ref name `ref` at `sha` on `remote`, only if absent.
 
@@ -1043,7 +1081,7 @@ def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tup
     )
     if proc.returncode == 0:
         return True, ""
-    return False, (proc.stderr or proc.stdout or "push failed").strip().replace("\n", " ")[:300]
+    return False, push_refusal(proc.stderr or proc.stdout) or "push failed"
 
 
 def slot_ref(branch: str) -> str:
@@ -1274,7 +1312,7 @@ def move_to_free_name(repo: Path | str, branch: str, item: str = "") -> Pushed:
                 last = err
                 if push_rejected(err):
                     continue
-                return Pushed(branch=name, remote=remote, reason=f"push refused: {err[:200]}")
+                return Pushed(branch=name, remote=remote, reason=f"push refused: {err}")
         if not local:
             _git(repo, "branch", name, sha)
         return Pushed(branch=name, remote=remote, ok=True, moved_from=branch)
@@ -1974,7 +2012,7 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
         # Loud, never silent. A branch that did not reach the remote is invisible to review,
         # and a supervisor that swallowed the failure would leave the reviewer to infer it
         # from an empty diff — which is exactly the defect this exists to close.
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     # GRPH-2479. The branch itself now holds the name on the remote; the claim is spent.
     release_remote_name(repo, branch)
@@ -2390,7 +2428,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     try:
         _git(repo, "push", "-q", remote, f"{sha}:refs/heads/{branch}")
     except GitError as exc:
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     release_remote_name(repo, branch)  # GRPH-2479: the head holds the name now
     return Pushed(branch=branch, remote=remote, ok=True)
