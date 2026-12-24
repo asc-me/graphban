@@ -84,6 +84,10 @@ _work_summary_v2_seen = False
 #: GBC-652 (GRPH-2910): the receipt capability that lets a pushed rule carry `level`.
 RULE_LEVEL_CAPABILITY = "rule_level"
 _rule_level_seen = False
+#: GRPH-2911: the capability that lets an `applied` outcome for a `create` proposal name the
+#: item it created (`item_id`). Same seen-capabilities state as `box_build`.
+PROPOSAL_ITEM_CAPABILITY = "proposal_item_id"
+_proposal_item_seen = False
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -106,8 +110,9 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
-    global _work_summary_seen, _work_summary_v2_seen, _rule_level_seen
+    global _work_summary_seen, _work_summary_v2_seen, _rule_level_seen, _proposal_item_seen
     _rule_level_seen = False
+    _proposal_item_seen = False
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
@@ -440,9 +445,9 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
 def _read_receipt(resp: object) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
-    `work_summary` and `rule_level`."""
+    `work_summary`, `work_summary_v2`, `rule_level` and `proposal_item_id`."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
-    global _rule_level_seen
+    global _rule_level_seen, _proposal_item_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -454,11 +459,17 @@ def _read_receipt(resp: object) -> None:
     _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
     _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
     _rule_level_seen = listed and RULE_LEVEL_CAPABILITY in caps
+    _proposal_item_seen = listed and PROPOSAL_ITEM_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:
     """Has the latest box-push receipt listed `assignable_self`? Until it has, no `self`."""
     return _assignable_self_seen
+
+
+def proposal_item_seen() -> bool:
+    """Has the latest box-push receipt listed `proposal_item_id`? Until it has, no `item_id`."""
+    return _proposal_item_seen
 
 
 def work_summary_seen() -> bool:
