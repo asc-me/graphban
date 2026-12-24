@@ -579,6 +579,38 @@ def test_an_unplaced_symbol_reserves_the_file_and_only_that_file(client, auth, d
     }
 
 
+def test_tsx_symbols_from_the_code_map_producer_split_a_file(client, auth, db, monkeypatch):
+    """GRPH-2923. `gban code map`'s own edges for a `.tsx` file place its functions, so two
+    items on two components are two clusters. A file it cannot parse still reserves whole."""
+    import importlib
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "cli" / "src"
+    if not src.exists():
+        pytest.skip("the CLI source is not in this checkout")
+    monkeypatch.syspath_prepend(str(src))
+    codemap = importlib.import_module("gban.codemap")
+    good = ("import x from 'x'\nexport function Foo() {\n  return <p>Don't</p>\n}\n"
+            "function Bar() {}\nexport const useBaz = () => 1\n")
+    texts = {"a.tsx": good, "bad.tsx": good.replace("</p>", "</q>")}
+    edges = [e for path, text in texts.items() for e in codemap.symbol_edges(path, text)]
+
+    _no_code_hits(monkeypatch)
+    pid, _agents = _symbol_project(client, auth, db, "SymTsx")
+    code_graph.describe_code(db, project_id=pid, prune=False, edges=edges,
+                             nodes=[{"path": p, "kind": "file"} for p in texts])
+    index = code_graph.symbol_index(db, pid)
+    for name in ("Foo", "Bar", "useBaz"):
+        assert code_graph.resolve_symbol_areas([f"a.tsx::{name}"], index) == [f"a.tsx::{name}"]
+    assert code_graph.resolve_symbol_areas(["bad.tsx::Foo"], index) == ["bad.tsx"]
+    foo = _next(db, pid, "foo", ["a.tsx::Foo"])
+    bar = _next(db, pid, "bar", ["a.tsx::Bar"])
+    bad_foo = _next(db, pid, "bad foo", ["bad.tsx::Foo"])
+    bad_bar = _next(db, pid, "bad bar", ["bad.tsx::Bar"])
+    assert _cluster_sets(db, pid) == {
+        frozenset([foo.id]), frozenset([bar.id]), frozenset([bad_foo.id, bad_bar.id])}
+
+
 def test_a_symbol_touchpoint_warns_as_its_file():
     """The warning compares file paths. `path::name` is asked as `path`."""
     from app.routers.items import _warning_areas
