@@ -8422,6 +8422,15 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not _CUT_BASE.fullmatch(sha):
             raise ObservationError(
                 422, "cut_from base must be 7–40 lowercase hex characters")
+        beyond = (reason or "").strip()
+        if beyond:
+            # GRPH-2832. The branch head is not the base: a resume, holding commits beyond
+            # it. Saying it carries none of the item's work was the opposite of the fact.
+            # The base sha still follows the marker first, so `cut_from_commits` reads it.
+            return {"kind": "note", "detail": (
+                f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base; the branch "
+                f"holds commit(s) beyond it: {beyond}"
+            )}
         return {"kind": "note", "detail": (
             f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base, which "
             "carries none of this item's work"

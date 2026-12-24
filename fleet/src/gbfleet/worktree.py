@@ -2383,6 +2383,41 @@ def foreign_commits(repo: Path | str, branch: str, base: str,
             if ids and item not in ids]
 
 
+def carried_for_others(repo: Path | str, branch: str, base: str,
+                       item: str) -> list[tuple[str, list[str]]]:
+    """The commits that make `branch` another item's, when it holds none of `item`'s (GRPH-2832).
+
+    A line or wave slot name (`gb/<line>-1`) is the same for every item built in that slot,
+    and an item's `branch` field keeps the name from an earlier attempt. A resume by that
+    name took the remote branch as the item's own prior work while it held only another
+    item's unmerged commits, in review under its own PR, and the push would have moved
+    that PR's head.
+
+    `[(sha, ids)]` of the commits attributed to an item that is not `item`, when at least
+    one is and none names `item`. `[]` otherwise: no commits beyond `base`, any commit
+    naming `item` (the branch carries this item's work, mixed or not), nothing attributed,
+    or a history that cannot be read. The branch is fetched when it is only on the remote.
+    """
+    if not branch or not item:
+        return []
+    repo = Path(repo)
+    try:
+        _ensure_local_branch(repo, branch)
+    except (ResumeFailed, GitError):
+        return []
+    rows = attributed_commits(repo, branch, base or "HEAD", [item])
+    if any(item in ids for _sha, ids in rows):
+        return []
+    return [(sha, ids) for sha, ids in rows if ids]
+
+
+def describe_commits(rows: list[tuple[str, list[str]]], limit: int = 5) -> str:
+    """`88200a0d0 (GRPH-2824), 7e79dedc1 (GRPH-2824)` — short shas with the ids they name."""
+    shown = [f"{sha[:9]} ({', '.join(ids)})" if ids else sha[:9] for sha, ids in rows[:limit]]
+    more = len(rows) - len(shown)
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
 def first_item_run(repo: Path | str, branch: str, base: str,
                    items) -> tuple[str, str, list[str]]:
     """`(item, last_sha, later_items)`: the leading run of `branch` that belongs to ONE item.

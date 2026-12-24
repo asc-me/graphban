@@ -48,6 +48,7 @@ from app.models import Agent, ApiKey, Item  # noqa: E402
 from app.services import fleet as fleet_svc  # noqa: E402
 from app.services.items import (  # noqa: E402
     COMMITTED_MARKER, CUT_FROM_MARKER, DEFAULT_LEASE_SECONDS, _aware, claimable,
+    cut_from_commits,
 )
 
 BASE = "7ea90ebebe2b88d263dcae8ca77f84b69cb00300"
@@ -1318,3 +1319,25 @@ def test_get_context_reports_the_roles_the_observations_route_decides_on(client,
     refused = _post(client, created["plaintext"],
                     item_id="__gbfleet_probe_no_such_item__", kind="cut_from")
     assert refused.status_code == 403, refused.text
+
+
+def test_a_cut_from_with_commits_beyond_the_base_names_them():
+    """GRPH-2832. A resumed branch is not "the base, which carries none of this item's work".
+
+    The supervisor sends the commits beyond the base as `reason`; the note names them, and
+    the base still follows the marker first so `cut_from_commits` reads it.
+
+    Sabotage: ignore `reason` in the cut_from receipt and the note claims none again.
+    """
+    beyond = "88200a0d0 (GRPH-2824), 7e79dedc1 (GRPH-2824)"
+    got = fleet_svc._observation_receipt(
+        "cut_from", branch="gb/obs", base=BASE, url=None, commit=None, reason=beyond)
+    assert got["detail"] == (
+        f"{CUT_FROM_MARKER}{BASE} (`gb/obs`) — the base; the branch holds commit(s) "
+        f"beyond it: {beyond}"
+    )
+    assert "carries none" not in got["detail"]
+    assert cut_from_commits([got]) == [BASE]
+    plain = fleet_svc._observation_receipt(
+        "cut_from", branch="gb/obs", base=BASE, url=None, commit=None, reason=None)
+    assert plain["detail"].endswith("the base, which carries none of this item's work")

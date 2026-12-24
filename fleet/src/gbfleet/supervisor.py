@@ -1817,6 +1817,22 @@ def _start(
                                 divert=name, divert_tip=tip, recorded_tip=recorded_tip,
                                 detail=detail,
                             )
+                if bounced and seat.item:
+                    # GRPH-2832. The recorded name is a slot name every item in the slot
+                    # shares. When its commits beyond the base name only another item, it
+                    # is that item's branch, not this one's prior attempt: resuming it
+                    # handed the child the other item's unmerged work and the push would
+                    # have moved that item's PR head. Cut a free name instead, and say so.
+                    foreign = wt_mod.carried_for_others(repo, bounced, resume_base,
+                                                        seat.item)
+                    if foreign:
+                        said = (f"{bounced}: not resumed for {seat.item}; its commits beyond "
+                                f"the base name only another item "
+                                f"({wt_mod.describe_commits(foreign)}); cutting a free name")
+                        wave.resume_misses.append(said)
+                        observe.emit("resume_foreign", branch=bounced, item=seat.item,
+                                     detail=said)
+                        bounced = ""
             if bounced and bounced in taken:
                 # GRPH-2563. Taken by this wave: never fall through to a fresh cut. A fresh
                 # branch has no PR, and the item would go to review naming it, refused to
@@ -2031,7 +2047,7 @@ def _start(
             )
             # BEFORE the child starts, so the base is on the record before anything it does
             # can attest against it (GRPH-970).
-            _record_cut_from(wave, client, seat.item, tree.branch, tree.base)
+            _record_cut_from(wave, client, seat.item, tree.branch, tree.base, repo=tree.repo)
             refused = _report_event(wave, ledger, seat, "spawn_start")
             if refused:
                 raise NotAdmitted(
@@ -4871,7 +4887,8 @@ def _record_resume_merge(wave: Wave, client, item_id: str | None, tree: Worktree
              kind="merged_trunk", branch=tree.branch, reason=note, commit=head or None)
 
 
-def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base: str) -> None:
+def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base: str,
+                     *, repo: Path | str | None = None) -> None:
     """Tell the ledger which commit this branch started at (GRPH-970).
 
     The one fact about a child that the child is the worst possible source for. A reviewer
@@ -4892,11 +4909,38 @@ def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base:
     Never fatal. A wave is not broken by a missing receipt — but unlike the salvage note, the
     absence is visible: `sign_off` reports that no base was compared rather than passing
     silently, so a lost receipt degrades to the old behaviour and says so.
+
+    The note says "carries none of this item's work" only when the branch head IS the
+    base (GRPH-2832). A resumed branch holds commits beyond it, and on GRPH-2823 those were
+    another item's while the note said the opposite. Those commits go in `reason`, and the
+    server names them in the note instead. The base stays the base either way: `sign_off`
+    still refuses to attest it.
     """
     if client is None or not item_id or not base:
         return
+    beyond = _commits_beyond(repo, branch, base, item_id) if repo is not None else []
+    extra = {"reason": wt_mod.describe_commits(beyond, limit=8)} if beyond else {}
     _observe(wave, client, item_id, "base not recorded",
-             kind="cut_from", branch=branch, base=base)
+             kind="cut_from", branch=branch, base=base, **extra)
+
+
+def _commits_beyond(repo: Path | str, branch: str, base: str,
+                    item: str) -> list[tuple[str, list[str]]]:
+    """`[(sha, ids)]` on `branch`'s first-parent line beyond `base`, oldest first.
+
+    The ids are read with `item`'s project tag; a commit naming none still counts. `[]`
+    when the head is the base, or when the history cannot be read.
+    """
+    try:
+        rows = wt_mod.attributed_commits(repo, branch, base, [item])
+        if rows:
+            return rows
+        # No project tag on `item` reads nothing above; the commits are still beyond it.
+        out = wt_mod._git(repo, "rev-list", "--first-parent", "--reverse",
+                          f"{base}..{branch}", check=False)
+    except (OSError, wt_mod.GitError):
+        return []
+    return [(sha, []) for sha in out.split() if sha]
 
 
 UNDECLARED_RULE = "build.undeclared_files"
