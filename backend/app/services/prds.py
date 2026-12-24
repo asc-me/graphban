@@ -4118,16 +4118,24 @@ def invalidate_approval(db: Session, prd: Prd, *, reason: str) -> Prd:
     baseline that approval froze. The grill TURNS are deliberately kept — the author
     really did answer those questions, and re-grilling should not make them retype it.
 
+    Every read and delete here names the project: a stored id is unique per project only,
+    so by id alone this also deleted another project's baseline and verdicts (GRPH-2807).
+
     Audited as a system event, because silently un-approving something is exactly the
     kind of act that has to leave a trace.
     """
-    for row in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all():
+    for row in db.scalars(select(GrillDimension).where(
+        GrillDimension.project_id == prd.project_id, GrillDimension.prd_id == prd.id,
+    )).all():
         db.delete(row)
-    for row in db.scalars(
-        select(PrdVersion).where(PrdVersion.prd_id == prd.id, PrdVersion.is_baseline.is_(True))
-    ).all():
+    for row in db.scalars(select(PrdVersion).where(
+        PrdVersion.project_id == prd.project_id, PrdVersion.prd_id == prd.id,
+        PrdVersion.is_baseline.is_(True),
+    )).all():
         db.delete(row)
-    prd.status = "review" if grill_state(db, prd.id)["answers"] else "draft"
+    window = grill_window(db, prd.id, project_id=prd.project_id)
+    turns = grill_turns(db, prd.id, since=window, project_id=prd.project_id)
+    prd.status = "review" if any(t.role == "user" for t in turns) else "draft"
     prd.version = "v0.1"
     db.commit()
     from app.services import documents as documents_svc
