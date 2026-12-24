@@ -72,6 +72,7 @@ S_TAG = "tier:s"
 #: `s` itself is here. A lost lease (`released`) and a gbfleet delivery bounce (CI red,
 #: conflict with the base, no PR / no commits, stale base) keep the tier that was asked.
 #: Owner decision 2026-12-23: S retries are capped at 2 finished unsigned attempts per item.
+#: Only attempts that failed on the work count toward that cap (GRPH-2902).
 ESCALATES_TO_S = ("frontier", "s")
 #: Outcomes that can escalate. `released` is not among them (GRPH-2786). A bounce
 #: escalates only when `failure_class` is not `delivery`.
@@ -1603,7 +1604,12 @@ def _s_cap_wait_open(wait: Item) -> bool:
 
 
 def _unsigned_s_attempts(db: Session, item: Item) -> list[Delegation]:
-    """Finished S delegations on this item that were not signed off, oldest first.
+    """Finished S delegations on this item that failed on the work, oldest first.
+
+    GRPH-2902: the cap uses the same split as the tier rule (`_work_failure`). A lost lease
+    (`released`), a stale-base block, and a bounce stored with `failure_class=delivery` (a
+    conflict with the base, CI red outside the diff, a false-positive scan) did not fail on
+    the work, so they spend no capped attempt.
 
     An attempt an ANSWERED cap wait listed is not counted again: a person read it and
     allowed more, so the count restarts from that answer. Without this the answer
@@ -1618,7 +1624,7 @@ def _unsigned_s_attempts(db: Session, item: Item) -> list[Delegation]:
         Delegation.outcome.is_not(None),
         Delegation.outcome != "signed_off",
     ).order_by(Delegation.created_at, Delegation.id)).all()
-    return [row for row in rows if row.id not in allowed]
+    return [row for row in rows if row.id not in allowed and _work_failure(row)]
 
 
 def _attempt_listing(row: Delegation) -> str:
