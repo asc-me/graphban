@@ -762,6 +762,9 @@ class KeyLookup:
     #: The person's live keys as (id, label), for the revoke-it-yourself guidance. Ids and
     #: labels only: the listing's prefix is never carried, let alone a value.
     candidates: list[tuple[str, str]] = field(default_factory=list)
+    #: The recorded key's display prefix as the listing shows it, when `key_id` is set. The
+    #: server's own fragment, never read from the env file (GRPH-2697).
+    prefix: str = ""
 
 
 def resolve_key_id(ledger: object, name: str, key: str, kind: str = "") -> KeyLookup:
@@ -811,7 +814,7 @@ def resolve_key_id(ledger: object, name: str, key: str, kind: str = "") -> KeyLo
         return KeyLookup(why=f"the recorded key {recorded} may be the key drain(s) "
                              f"{', '.join(alike)} hold (same display prefix)",
                          candidates=live)
-    return KeyLookup(key_id=recorded)
+    return KeyLookup(key_id=recorded, prefix=prefix)
 
 
 def print_left_alive(lookup: KeyLookup, out: TextIO) -> None:

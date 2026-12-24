@@ -126,6 +126,15 @@ gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphba
   itself. Uninstalling a borrower removes its unit (and Task Scheduler runner) and leaves the
   borrowed file, so removing a PRD drain cannot break the line drain. Uninstalling the lender
   still deletes its own file, and every borrower then fails at startup until reinstalled.
+- **Uninstall revokes the service's own key** (GRPH-2697). Before the env file goes,
+  `service uninstall` revokes on the server the key minted for that service — the one whose id
+  `drain create` recorded in `<name>.key-id` — and prints `key: revoked <id>, prefix <prefix>`.
+  It never revokes a borrowed key, a key another installed service's env file also holds, or a
+  key with no record (one you installed from `$GBFLEET_API_KEY` is yours; it says so and
+  points at Settings → API keys). When the revoke cannot happen (server unreachable, no `gban`
+  session, a record that does not match), the unit is still removed but the env file and its
+  record are kept, it prints that the key is still live and how to revoke it, and exits 1;
+  running uninstall again retries.
 - `service status` prints a `key:` line naming the file the unit loads and whose it is,
   never the key itself.
 
