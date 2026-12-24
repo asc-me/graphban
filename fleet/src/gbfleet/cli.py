@@ -314,7 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
             "reloads the unit already written for X — the command `status` prints when "
             "that unit is installed but not loaded — and refuses when no such unit exists.\n\n"
             "`restart <name>` reloads that unit with bootout and bootstrap and returns "
-            "in a few seconds. `launchctl kickstart -k` on a job in \"spawn scheduled\" "
+            "in a few seconds, or once a busy drain has stopped its children (it waits up to "
+            f"{service_mod.UNLOAD_WINDOW:.0f}s, then exits 1 and says the unit is not loaded). "
+            "`launchctl kickstart -k` on a job in \"spawn scheduled\" "
             "hangs until ThrottleInterval (the poll) elapses, with no `until` process; "
             "do not use it.\n\n"
             "The API key is read from $" + API_KEY_ENV + " at install time and written to an "
@@ -2325,6 +2327,11 @@ def _service(args) -> int:
         # Not idle, and not a crash either: say which, and do not fail the install.
         print(f"{done.state.line()}. Next run in {plan.every}s")
         return 0
+    if done.state is not None and done.state.not_loaded:
+        # GRPH-2790. No job at all, so there is no last exit and no log to send anyone to.
+        print(service_mod.not_loaded_line(plan.name, plan.kind, plan.unit_path, done.detail),
+              file=sys.stderr)
+        return 1
     code = "unknown" if done.state is None or done.state.last_exit is None \
         else done.state.last_exit
     # GRPH-1312: the err log's last line is the drain's own reason; the loader's output
