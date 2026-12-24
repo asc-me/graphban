@@ -215,8 +215,10 @@ jobs:
         working-directory: backend
     env:
       GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
-      # One worker per core would be 16 here, on a host shared with other jobs. Four matches
-      # the hosted runners this suite was tuned on (see backend-postgres).
+      # One worker per core would be 16 here (32 on ms-s1-ubt), on a host shared with other
+      # jobs. Four matches the hosted runners this suite was tuned on (see backend-postgres),
+      # and it is the worker count the per-runner memory budget in docs/ci-runners.md was
+      # sized for (GRPH-2961): test_ci_shape.py fails if the two disagree.
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
@@ -362,7 +364,8 @@ jobs:
       GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
       # `-n auto` would start one worker per core (16 here). Several jobs share a host, and
       # 16 workers each cloning a database exhausts Postgres's lock table ("out of shared
-      # memory"). Four is what the 4-core hosted runners gave this suite.
+      # memory"). Four is what the 4-core hosted runners gave this suite, and what the
+      # per-runner memory budget in docs/ci-runners.md assumes (GRPH-2961).
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
