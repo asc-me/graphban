@@ -472,8 +472,9 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     gate.set()
     deadline = time.monotonic() + decompose_svc.STALE_SECONDS
     for job, worker in workers:
-        if worker is not None:
-            assert worker.done.wait(deadline - time.monotonic()), f"job {job} did not finish"
+        # Both workers are parked on the closed gate, so both are still local.
+        assert worker is not None, f"job {job} left this process before the gate opened"
+        assert worker.done.wait(deadline - time.monotonic()), f"job {job} did not finish"
 
     # A worker also signals completion on failure. Check both durable results
     # before a resend can consume either job.
