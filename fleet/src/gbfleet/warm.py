@@ -32,7 +32,9 @@ on the item's branch as committed and pushed.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -86,36 +88,64 @@ class Rework:
     session: dict | None = None
     #: Every earlier attempt's notes, oldest first, as the item's evidence holds them.
     notes: tuple[str, ...] = ()
-    #: False when the latest attempt did not end in a bounce (GRPH-2920): `reason` then says
-    #: what held the item and at which head, and the stale bounce reason is labelled history.
+    #: False when a red-CI hold, not a bounce, is what sent the item back last (GRPH-2920):
+    #: `reason` then says what held the item and at which head, and the bounce that was
+    #: already standing when the hold was written is labelled history.
     bounced: bool = True
 
 
 #: The prefix of the note `until_merge.ci_red_reopen_note` writes when review is held on red
-#: CI and the item reopened to `next` without a bounce. Kept literal: `until_merge` imports
-#: from the supervisor stack, and this module must stay importable on its own.
+#: CI and the item reopened to `next` without a bounce.
 HOLD_NOTE_PREFIX = "gbfleet.review_ci_red:"
 
+_HOLD_MARK = re.compile(r"bounce reason sha256 ([0-9a-f]{12}) was already standing")
 
-def _not_a_bounce(outcome: str, old_reason: str, notes: tuple[str, ...]) -> str:
-    """This turn's reason when the latest attempt ended `outcome`, not `bounced` (GRPH-2920).
+
+def bounce_mark(reason: str) -> str:
+    """Twelve hex digits naming one `bounce_reason` text (GRPH-2920). Not a secret."""
+    return hashlib.sha256((reason or "").strip().encode("utf-8")).hexdigest()[:12]
+
+
+def hold_mark(standing: str) -> str:
+    """The sentence a hold note carries to say which bounce it came AFTER (GRPH-2920).
+
+    A bounce is not evidence and evidence rows carry no time, so nothing else on the record
+    orders a hold note against a bounce. The ledger never clears `bounce_reason` and every
+    bounce replaces it: a hold note naming the reason that still stands was written after
+    the last bounce, and one naming an older reason was written before it.
+    """
+    return (f"This is a hold, not a bounce: bounce reason sha256 {bounce_mark(standing)} "
+            "was already standing when it was written.")
+
+
+def _hold_since_bounce(reason: str, notes: tuple[str, ...]) -> str:
+    """The newest hold note, when a hold is what sent the item back last, else "".
+
+    True only when some hold note names the bounce reason that still stands. A hold note
+    with no mark, or with an older bounce's mark, proves nothing about the order: the
+    bounce reason then stays this turn's reason, as it was before GRPH-2920. An attempt
+    that lost its lease or crashed after a bounce answered nothing, whatever its outcome.
+    """
+    if not reason:
+        return ""
+    mark = bounce_mark(reason)
+    holds = [n for n in notes if n.startswith(HOLD_NOTE_PREFIX)]
+    if not any(mark in _HOLD_MARK.findall(n) for n in holds):
+        return ""
+    return holds[-1]
+
+
+def _not_a_bounce(hold: str, old_reason: str) -> str:
+    """This turn's reason when a hold came after the last bounce (GRPH-2920).
 
     The ledger never clears `bounce_reason`, so after a hold the item still carries the
-    bounce an earlier attempt already answered. Presenting it as this turn's reason sends
+    bounce the held attempt was the answer to. Presenting it as this turn's reason sends
     the builder to redo work for a red that belonged to an older head.
     """
-    hold = next((n for n in reversed(notes) if n.startswith(HOLD_NOTE_PREFIX)), "")
-    lead = f"This turn follows a hold, not a bounce: the previous attempt ended `{outcome}`."
-    if hold:
-        lead += f" What held the item, and the head it judged:\n{hold}"
-    else:
-        lead += (" No hold note names what sent it back: read the notes below and the CI "
-                 "result on the branch's head.")
-    if old_reason:
-        lead += ("\n\nThe item's bounce reason is from an attempt before that, which already "
-                 f"answered it unless the notes say otherwise. It is history, not this turn's "
-                 f"reason:\n{old_reason}")
-    return lead
+    return ("This turn follows a hold, not a bounce. What held the item, and the head it "
+            f"judged:\n{hold}\n\nThe item's bounce reason is older than that hold: the "
+            "attempt the hold judged was the answer to it. It is history, not this turn's "
+            f"reason:\n{old_reason}")
 
 
 @dataclass(frozen=True)
@@ -160,12 +190,10 @@ def read(item_id: str, details: dict | None) -> Rework | None:
         if isinstance(row, dict) and row.get("kind") == "note"
         and str(row.get("detail") or "").strip()
     )
-    previous = brief.get("previous") if isinstance(brief.get("previous"), dict) else {}
-    outcome = str(previous.get("outcome") or "").strip()
-    if outcome and outcome != "bounced" and (reason or any(
-            n.startswith(HOLD_NOTE_PREFIX) for n in notes)):
-        # GRPH-2920. The latest attempt was not bounced: the item came back on a hold.
-        return Rework(item=item_id, reason=_not_a_bounce(outcome, reason, notes),
+    hold = _hold_since_bounce(reason, notes)
+    if hold:
+        # GRPH-2920. The hold is newer than the last bounce: it is what this turn answers.
+        return Rework(item=item_id, reason=_not_a_bounce(hold, reason),
                       session=session, notes=notes, bounced=False)
     return Rework(item=item_id, reason=reason, session=session, notes=notes)
 

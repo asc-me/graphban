@@ -121,37 +121,123 @@ def test_a_local_branch_behind_the_red_head_is_charged(git_repo: Path, monkeypat
 
 
 # --- the respawn after a hold is not presented as the old bounce ------------------------
+#
+# A bounce is not evidence and evidence rows carry no time, so the hold note itself says
+# which bounce reason was standing when it was written (`warm.hold_mark`). Only a hold note
+# naming the reason that STILL stands is newer than the last bounce.
+#
+# Sabotage: make `_hold_since_bounce` return the newest hold note whatever it names and
+# `test_an_old_hold_then_a_newer_bounce_keeps_the_bounce_reason` and
+# `test_a_hold_note_naming_no_bounce_keeps_the_bounce_reason` fail. Make it return "" and
+# `test_a_respawn_after_a_hold_names_the_hold_not_the_old_bounce` and
+# `test_the_hold_the_gate_writes_is_the_hold_the_respawn_reads` fail.
 
 OLD_BOUNCE = ("gbfleet CI red: gbfleet.review_ci_red: CI red at d045b17ccf70 — failing "
               "check: suite_green. not_yet_unchanged")
-HOLD = ("gbfleet.review_ci_red: CI red at 04079fc9b123 — failing check: suite_green. "
-        "gbfleet held review until the branch is green; fix on the branch, then move "
-        "back to review.")
+HOLD = until_merge.ci_red_reopen_note("04079fc9b123aaaa", "suite_green", "tests/t.py::a",
+                                      standing=OLD_BOUNCE)
+#: The same hold as `_block_ci_red` wrote it before GRPH-2920, and still writes it for a
+#: builder blocked on a missing local engine: it names no bounce.
+UNMARKED_HOLD = until_merge.ci_red_reopen_note("04079fc9b123aaaa", "suite_green")
+REVIEWER_BOUNCE = "Fix X: the retry path drops item_id."
 
 
-def _details(outcome: str, *notes: str) -> dict:
-    return {"bounce_reason": OLD_BOUNCE,
+def _details(reason: str, outcomes: list, *notes: str) -> dict:
+    return {"bounce_reason": reason,
             "evidence": [{"kind": "note", "detail": n} for n in notes],
-            "brief": {"previous": {"outcome": outcome, "bounce_reason": ""},
-                      "attempts": [{"outcome": "bounced"}, {"outcome": outcome}],
+            "brief": {"previous": {"outcome": outcomes[-1], "bounce_reason": ""},
+                      "attempts": [{"outcome": o} for o in outcomes],
                       "session": None}}
 
 
-def test_a_respawn_after_a_hold_names_the_hold_not_the_old_bounce():
-    rework = warm.read("GRPH-1", _details("released", "built at 04079fc9b", HOLD))
-    assert rework is not None and rework.bounced is False
-    assert rework.reason.startswith("This turn follows a hold, not a bounce")
-    assert HOLD in rework.reason and "04079fc9b123" in rework.reason
-    assert rework.reason.index(HOLD) < rework.reason.index(OLD_BOUNCE)
-    fresh = warm.fresh_notes(rework)
-    assert "sent back with this reason" not in fresh
+def _is_the_bounce(rework, reason: str) -> None:
+    assert rework is not None and rework.bounced is True and rework.reason == reason
+    assert f"It was sent back with this reason:\n{reason}" in warm.fresh_notes(rework)
     turn = warm.resume_turn(rework, worktree="/w", branch="gb/x", instruction="REGISTER")
-    assert "The bounce." not in turn and "The hold." in turn
+    assert f"The bounce. The item was sent back with this reason:\n{reason}" in turn
+    assert "The hold." not in turn and "not a bounce" not in turn.replace(reason, "")
+
+
+def test_a_respawn_after_a_hold_names_the_hold_not_the_old_bounce():
+    """The incident's last step. The held attempt's outcome is whatever the ledger had when
+    the drain read it: `released` when the reap came after the hold, nothing when the hold
+    came after the reap. Neither decides it; the hold note does."""
+    for outcome in ("released", None):
+        rework = warm.read("GRPH-1", _details(
+            OLD_BOUNCE, ["bounced", outcome], "built at 04079fc9b", HOLD))
+        assert rework is not None and rework.bounced is False
+        assert rework.reason.startswith("This turn follows a hold, not a bounce")
+        assert HOLD in rework.reason and "04079fc9b123" in rework.reason
+        assert rework.reason.index(HOLD) < rework.reason.rindex(OLD_BOUNCE)
+        assert "It is history, not this turn's reason" in rework.reason
+        fresh = warm.fresh_notes(rework)
+        assert "sent back with this reason" not in fresh
+        turn = warm.resume_turn(rework, worktree="/w", branch="gb/x", instruction="REGISTER")
+        assert "The bounce." not in turn and "The hold." in turn
 
 
 def test_a_respawn_after_a_bounce_keeps_the_bounce_reason():
-    details = _details("bounced")
-    details["brief"]["previous"]["bounce_reason"] = OLD_BOUNCE
-    rework = warm.read("GRPH-1", details)
-    assert rework is not None and rework.bounced is True and rework.reason == OLD_BOUNCE
-    assert f"It was sent back with this reason:\n{OLD_BOUNCE}" in warm.fresh_notes(rework)
+    _is_the_bounce(warm.read("GRPH-1", _details(OLD_BOUNCE, ["bounced"])), OLD_BOUNCE)
+
+
+def test_bounced_then_released_with_no_hold_note_keeps_the_bounce_reason():
+    """The reviewer's case: attempt 1 bounced, attempt 2 lost its lease and answered
+    nothing. Attempt 3 is told the bounce, not that the bounce is history. The same for an
+    attempt that ended `blocked` or on a stale base."""
+    for outcome in ("released", "blocked", "stale_base"):
+        rework = warm.read("GRPH-1", _details(
+            REVIEWER_BOUNCE, ["bounced", outcome],
+            "attempt 2: lease lost, nothing committed"))
+        _is_the_bounce(rework, REVIEWER_BOUNCE)
+        assert "history" not in warm.fresh_notes(rework)
+
+
+def test_an_old_hold_then_a_newer_bounce_keeps_the_bounce_reason():
+    """A CI bounce, a hold after it, then a reviewer's bounce, then an attempt that was
+    released: the hold note is still on the item, but it names the OLDER bounce, so the
+    reviewer's bounce is what this turn answers."""
+    rework = warm.read("GRPH-1", _details(
+        REVIEWER_BOUNCE, ["bounced", "released", "bounced", "released"],
+        "built at 04079fc9b", HOLD, "built at 0a1b2c3d4", "attempt 4: lease lost"))
+    _is_the_bounce(rework, REVIEWER_BOUNCE)
+
+
+def test_a_hold_note_naming_no_bounce_keeps_the_bounce_reason():
+    """A hold note that does not say which bounce it followed proves nothing about the
+    order, so nothing is called history on its word."""
+    rework = warm.read("GRPH-1", _details(
+        REVIEWER_BOUNCE, ["bounced", "released"], UNMARKED_HOLD))
+    _is_the_bounce(rework, REVIEWER_BOUNCE)
+
+
+def test_a_later_unmarked_hold_after_a_marked_one_is_the_hold_shown():
+    """Once a hold is known to follow the standing bounce, the newest hold note is the one
+    that sent the item back last."""
+    later = until_merge.ci_red_reopen_note("5e6f7a8b9c0daaaa", "fleet-tests")
+    rework = warm.read("GRPH-1", _details(OLD_BOUNCE, ["bounced", "released", "blocked"],
+                                          HOLD, later))
+    assert rework is not None and rework.bounced is False
+    assert later in rework.reason and "5e6f7a8b9c0d" in rework.reason
+
+
+def test_the_hold_the_gate_writes_is_the_hold_the_respawn_reads(git_repo: Path, monkeypatch):
+    """Both halves through the real writer: a second red, on the head under review, of an
+    item whose CI bounce is standing is reopened with a note, and the next spawn's rework
+    reads that note as the hold and names its head."""
+    _old, new = _branch(git_repo)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", new, "fleet-tests"))
+    _quiet(monkeypatch)
+    planner = _Planner()
+    row = {**_row(new), "bounce_reason": OLD_BOUNCE}
+    assert _ci_attested([row], git_repo, set(), planner=planner) == ([], [], [row])
+    (tool, args), = planner.calls
+    assert tool == "update_item" and args["status"] == "next"
+    note = args["evidence"][0]["detail"]
+    rework = warm.read("GRPH-1", _details(OLD_BOUNCE, ["bounced", None], note))
+    assert rework is not None and rework.bounced is False
+    assert new[:12] in rework.reason and rework.reason.index(note) < rework.reason.rindex(
+        OLD_BOUNCE)
+    # A reviewer's bounce after that hold replaces the reason: the note is then the older.
+    after = warm.read("GRPH-1", _details(REVIEWER_BOUNCE, ["bounced", "released", "bounced"],
+                                         note))
+    _is_the_bounce(after, REVIEWER_BOUNCE)

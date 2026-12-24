@@ -18,6 +18,7 @@ from . import drain_outcome as outcome_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
+from . import warm as warm_mod
 from . import watchdog as watchdog_mod
 from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
@@ -2178,11 +2179,18 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
-def ci_red_reopen_note(head: str, job: str, tests: str = "") -> str:
-    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471)."""
+def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "") -> str:
+    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
+
+    `standing` is the item's bounce reason when this note is a hold and not a bounce
+    (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
+    note keeps it: the next spawn reads from that whether the hold or the bounce came last.
+    """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
             "back to review.")
+    if standing:
+        lead = f"{lead} {warm_mod.hold_mark(standing)}"
     if tests:
         return f"{lead}\nFailing tests:\n{tests}"
     return lead
@@ -2216,7 +2224,8 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
             details = None
         reason = details.get("bounce_reason") if isinstance(details, dict) else ""
     if str(reason or "").startswith(CI_RED_BOUNCE):
-        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch)
+        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
+                             standing=str(reason))
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
     args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}",
                   "failure_class": "delivery"}
@@ -2233,14 +2242,18 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
 
 
 def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
-                  *, repo: Path | None = None, branch: str = "") -> bool:
+                  *, repo: Path | None = None, branch: str = "",
+                  standing: str = "") -> bool:
     """Reopen a review row to `next` when its CI is red. False when the write was refused.
 
     GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
     back with the failing tests named, not a sentence that nothing hands out.
+
+    `standing` is the bounce reason the item carried when this hold was decided
+    (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests)
+    note = ci_red_reopen_note(head, job, tests, standing=standing)
     args: dict = {
         "id": item,
         "status": "next",
