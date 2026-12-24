@@ -6973,6 +6973,116 @@ def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
     return out
 
 
+#: A prose compound: "sign-off", "dry-run". Two letter runs joined by one hyphen.
+_HYPHEN_COMPOUND = re.compile(r"(?<![\w-])([A-Za-z]{2,}-[A-Za-z]{2,})(?![\w-])")
+
+
+def _hyphen_compound_files(text: str, edges) -> list[tuple[str, str]]:
+    """`(path, evidence)` for a hyphenated compound the section keeps returning to,
+    whose underscore spelling is a function or class exactly one source file defines.
+
+    GRPH-2821. P143's "Re-review of conflicted hunks" is about the sign-off: "the
+    sign-off no longer attests the new head", "A reviewer's sign-off on a rebased head",
+    "in its sign-off". `sign_off` is defined once, in the fleet service, and the section
+    got no backend path at all. One mention is a word in passing; a section that says
+    it twice or more is about that thing. A field (`Class.name`), a test, or a name two
+    files define places nothing. Quoted examples, backticks and fenced code are not
+    prose.
+    """
+    body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
+    body = _BACKTICK_SPAN.sub(lambda m: " " * (m.end() - m.start()), body)
+    counts: dict[str, int] = {}
+    for match in _HYPHEN_COMPOUND.finditer(body):
+        low = match.group(1).lower()
+        counts[low] = counts.get(low, 0) + 1
+    if not counts:
+        return []
+    defined: dict[str, list[str]] = {}
+    for file, name in _edge_symbols(edges):
+        if "." in name:
+            continue
+        low = name.lower()
+        if file not in defined.setdefault(low, []):
+            defined[low].append(file)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for compound, n in counts.items():
+        if n < 2:
+            continue
+        name = compound.replace("-", "_")
+        source = [p for p in defined.get(name, []) if not _definition_rank(p)]
+        if len(source) != 1 or source[0] in seen:
+            continue
+        seen.add(source[0])
+        out.append((f"{source[0]}::{name}",
+                    f"the section says \"{compound}\" {n} times; `{name}` is a name in "
+                    "this file's symbol list"))
+    return out
+
+
+#: A symbol a framing sentence glosses in parentheses: "it holds its files
+#: (`_occupy_review_globs`)". Group 1 is the phrase back to the last punctuation.
+_GLOSSED_SYMBOL = re.compile(r"([^.;:!?()\n`,]{1,80})\(\s*`([A-Za-z_]\w*)`\s*\)")
+
+
+def _framing_symbol_glosses(body: str) -> list[tuple[str, str, set[str], set[str]]]:
+    """`(symbol, phrase, phrase words, name words)` for symbols framing glosses (GRPH-2821).
+
+    P143's Problem says an item in review "holds its files (`_occupy_review_globs`)".
+    The section that changes that hold is headed "Spawning through a review hold" and
+    never writes the name again. A framing section's parenthesised symbol is what the
+    phrase before it means.
+    """
+    out: list[tuple[str, str, set[str], set[str]]] = []
+    seen: set[str] = set()
+    for title, text in section_bodies(body or "").items():
+        if is_implementable_section(title, text):
+            continue
+        for match in _GLOSSED_SYMBOL.finditer(_FENCED_BLOCK.sub(" ", text)):
+            symbol = match.group(2)
+            if symbol in seen or not _is_symbol_name(symbol):
+                continue
+            phrase = " ".join(match.group(1).split())
+            words = {w for w in _content_words(phrase) if len(w) >= 3}
+            name = {_stem(w) for w in symbol.lower().split("_") if len(w) >= 3}
+            if not words or not name:
+                continue
+            seen.add(symbol)
+            out.append((symbol, phrase, words, name))
+    return out
+
+
+def _glossed_symbol_files(nodes, edges, section: str, prd_body: str) -> list[tuple[str, str]]:
+    """`(path::symbol, evidence)` for a framing-glossed symbol this section's heading names.
+
+    The heading has to carry a word of the gloss ("hold" of "holds its files") AND a
+    word of the symbol's own name that the gloss does not ("review" of
+    `_occupy_review_globs`). Either alone is common: "Rebase after the reviewed item
+    merges" shares nothing with the gloss, and a heading that only says "files" names
+    no hold. The symbol places the one file the graph says defines it.
+    """
+    heading = {w for w in _content_words(section) if len(w) >= 3}
+    if not heading:
+        return []
+    out: list[tuple[str, str]] = []
+    for symbol, phrase, words, name in _framing_symbol_glosses(prd_body):
+        if not heading & words or not heading & (name - words):
+            continue
+        low = symbol.lower()
+        files = [f for f, name in _edge_symbols(edges) if name.lower() == low]
+        files += [_node_file(n) for n in nodes
+                  if (getattr(n, "kind", "") or "") == "symbol"
+                  and low in {(getattr(n, "name", "") or "").strip().lower(),
+                              (getattr(n, "path", "") or "").partition("::")[2].lower()}]
+        files = list(dict.fromkeys(f for f in files if f and not _definition_rank(f)))
+        if len(files) != 1:
+            continue
+        out.append((f"{files[0]}::{symbol}",
+                    f"the heading names what the framing calls \"{phrase}\" "
+                    f"(`{symbol}`), which this file defines"))
+    return out
+
+
 #: A verb that asks for a change to what follows it (GRPH-2105): `_WRITE_CUE` plus the
 #: words a section uses about a command or file it changes.
 _CHANGE_CUE = re.compile(
@@ -7936,6 +8046,12 @@ def _view_homes(nodes, text: str, gone=frozenset(),
     known = {_dir_of(_node_file(n)) for n in nodes}
     for word in re.split(r"[^a-z0-9]+", match.group(1).lower()):
         if word and f"{home}/{word}" in known:
+            # GRPH-2821. The feature directory reserves every file in it; the view is
+            # the screen file there that carries the view's word.
+            screen = _feature_screen_file(nodes, f"{home}/{word}", word, match.group(2))
+            if screen:
+                return [(screen, f"{why}; `{screen}` is that view's screen in "
+                                 f"`{home}/{word}`", False)]
             return [(f"{home}/{word}/", f"{why}; `{home}/{word}` is that view's feature", False)]
     # GRPH-1988. The bare screens directory names no work: it reserves every screen, and
     # a UI piece filed on it collides with all of them. The view gets a file of its own,
@@ -7980,6 +8096,34 @@ def _view_homes(nodes, text: str, gone=frozenset(),
         return []
     return [(path, f"create: {why}; a new screen under `{home}/`, which holds the web "
                    "screens", True)]
+
+
+def _feature_screen_file(nodes, feature: str, word: str, noun: str) -> str:
+    """The live web file directly in `feature/` that is the view named by `word` (GRPH-2821).
+
+    "The fleet status view shows …" with `web/src/features/fleet/` in the graph is
+    `FleetView.tsx`, not the directory: a directory touchpoint reserves every screen in
+    the feature. A file carrying the view's word wins, then one ending in the view's
+    noun ("View" for a view, "Page" for a page), then any screen, then the shortest.
+    "" when the directory holds no web source file.
+    """
+    want = _name_word(word)
+    suffix = (noun or "").strip().lower()
+    best = ""
+    best_rank: tuple | None = None
+    for n in nodes:
+        path = _node_file(n)
+        if (not path or _dir_of(path) != feature or not _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path) or "::" in (getattr(n, "path", "") or "")
+                or not path.endswith((".tsx", ".ts", ".jsx", ".js", ".vue", ".svelte"))):
+            continue
+        stem = _node_stem(path)
+        rank = (want not in {_name_word(w) for w in _view_path_words(stem)},
+                not (suffix and stem.lower().endswith(suffix)), not _screenish(path),
+                len(path), path)
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, path
+    return best
 
 
 def _existing_view_file(nodes, home: str, words: list[str]) -> str:
@@ -9796,7 +9940,10 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     thing that does the work, defined by one source file, places that file.
     A common noun that equals a symbol ("the wire contract names") does not, and
     neither does a model field the section only compares or gives a value (GRPH-2808).
-    A section that names a new library also gets that
+    A hyphenated compound the section repeats ("sign-off") places the one file that
+    defines its underscore spelling, and a symbol a framing section glosses ("holds its
+    files (`_occupy_review_globs`)") places its file on a section whose heading names
+    that thing (GRPH-2821). A section that names a new library also gets that
     area's manifest and lockfile when the project's graph has them; one that says the
     box answers, resolves or serves a request gets the router directory the graph's
     own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
@@ -9929,6 +10076,15 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # nothing.
     for path, evidence in _prose_subsystem_files(raw, edges):
         add(path, evidence)
+    # GRPH-2821. "sign-off" said throughout a section is `sign_off`; a framing gloss
+    # ("holds its files (`_occupy_review_globs`)") is what the heading's hold means.
+    for path, evidence in _hyphen_compound_files(raw, edges):
+        if path.split("::", 1)[0] not in found:
+            add(path, evidence)
+    for path, evidence in _glossed_symbol_files(nodes, edges, section,
+                                                getattr(prd, "body", "") or ""):
+        if path.split("::", 1)[0] not in found:
+            add(path, evidence)
     for path, evidence, create in _record_homes(nodes, raw, creates):
         add(path, evidence, create)
     # GRPH-2634. "the hosts view (GRPH-2600)" names an open item that builds that view.
