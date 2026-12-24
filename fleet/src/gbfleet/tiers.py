@@ -84,7 +84,7 @@ LANE_TIER_NAMES = ("cheap", "frontier", "s")
 
 @dataclass(frozen=True)
 class LaneTiers:
-    """Per-lane tier requests for one drain (GRPH-2913): `--lane-tier frontend=frontier`.
+    """Per-lane tier preferences for one drain (GRPH-2913): `--lane-tier frontend=frontier`.
 
     `--request` applies to every delegation the drain writes and `--tier` maps a tier name
     to a model for every lane, so neither lets an operator say "frontend work is frontier,
@@ -127,7 +127,7 @@ class LaneTiers:
 
 def choose_tier(brief: dict | None, lane: str, request: str | None,
                 lane_tiers: "LaneTiers | None" = None) -> tuple[str, str]:
-    """`(tier, basis)` a drain requests for one item, before block and S-cell adjustments.
+    """`(tier, basis)` a drain asks for on one item, before block and S-cell adjustments.
 
     Order: a bounce's `needs_tier` (GRPH-933), then the lane preference, then `--request`,
     then the brief's suggestion, then `cheap`. `basis` names the rule that set the tier, so
