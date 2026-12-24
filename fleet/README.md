@@ -715,7 +715,13 @@ claims the item server-side, so the child holds it from its first call and never
 frontier=claude:opus` — fixed for the life of the process, and an explicit `adapter`
 overrides it. `gbfleet until` takes the same `--tier` table plus `--request cheap|frontier`
 for what its own delegations ask, and mints bound seats for the seeds it delegates, so the
-divvy no longer decides what its children claim. The outcome comes back through the ledger
+divvy no longer decides what its children claim. `--lane-tier frontend=frontier`
+(repeatable, GRPH-2913) requests one lane at a named tier while every other lane keeps
+`--request`, else the brief; a bounce's `needs_tier` and a block parent still outrank it.
+The drain logs the lane tiers in force at startup (`preferences`), and a delegation a lane
+preference set carries `tier <t> by lane_preference <lane>=<t>` in its note. Without a
+preference, the brief itself suggests `frontier` (basis `fidelity`) for a first-attempt
+high-fidelity frontend item. The outcome comes back through the ledger
 — the item moving on the board — never as a reply in the parent's context.
 
 **The preference matrix (PRD-37).** A tier with no `--tier` flag resolves through

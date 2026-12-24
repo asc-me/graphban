@@ -76,3 +76,74 @@ class TierTable:
         return {name: {"adapter": lane.adapter, "model": lane.model,
                        **({"effort": lane.effort} if lane.effort else {})}
                 for name, lane in sorted(self.lanes.items())}
+
+
+#: The tiers a lane preference may name. The same set `--request` and a delegation accept.
+LANE_TIER_NAMES = ("cheap", "frontier", "s")
+
+
+@dataclass(frozen=True)
+class LaneTiers:
+    """Per-lane tier requests for one drain (GRPH-2913): `--lane-tier frontend=frontier`.
+
+    `--request` applies to every delegation the drain writes and `--tier` maps a tier name
+    to a model for every lane, so neither lets an operator say "frontend work is frontier,
+    the rest follows the brief". A lane named here is requested at its tier; every other
+    lane keeps `--request`, else the brief's suggestion. A bounce that NAMED the tier the
+    work needs (GRPH-933) and a block parent (GRPH-2837) still outrank it, as they outrank
+    `--request`. Immutable for the life of the process, like the tier table.
+    """
+    lanes: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, specs: list[str] | None) -> "LaneTiers":
+        """`lane=tier`, one per `--lane-tier`. Refuses at startup, naming the spec."""
+        lanes: dict[str, str] = {}
+        for spec in specs or []:
+            lane, sep, tier = str(spec).partition("=")
+            lane, tier = lane.strip().lower(), tier.strip().lower()
+            if not sep or not lane or not tier:
+                raise ValueError(f"--lane-tier {spec!r}: expected lane=tier "
+                                 f"(e.g. frontend=frontier)")
+            if tier not in LANE_TIER_NAMES:
+                raise ValueError(f"--lane-tier {spec!r}: tier must be one of "
+                                 f"{', '.join(LANE_TIER_NAMES)}")
+            if lanes.get(lane, tier) != tier:
+                raise ValueError(f"--lane-tier {spec!r}: lane {lane!r} is already "
+                                 f"{lanes[lane]}")
+            lanes[lane] = tier
+        return cls(lanes=lanes)
+
+    def for_lane(self, lane: str) -> str | None:
+        return self.lanes.get(str(lane or "").strip().lower())
+
+    def describe(self) -> str:
+        """One line for the startup log: what is in force, or that nothing is."""
+        if not self.lanes:
+            return "lane tiers: none (every lane follows --request, else the brief)"
+        pairs = ", ".join(f"{lane}={tier}" for lane, tier in sorted(self.lanes.items()))
+        return f"lane tiers: {pairs} (other lanes follow --request, else the brief)"
+
+
+def choose_tier(brief: dict | None, lane: str, request: str | None,
+                lane_tiers: "LaneTiers | None" = None) -> tuple[str, str]:
+    """`(tier, basis)` a drain requests for one item, before block and S-cell adjustments.
+
+    Order: a bounce's `needs_tier` (GRPH-933), then the lane preference, then `--request`,
+    then the brief's suggestion, then `cheap`. `basis` names the rule that set the tier, so
+    the drain's log says why an item ran where it did: `needs_tier`, `lane_preference
+    frontend=frontier`, `request`, or the brief's own basis (`none`, `previous`, `fidelity`,
+    a failed outcome, `escalation`, `planner`, `decider`, ...).
+    """
+    brief = brief if isinstance(brief, dict) else {}
+    suggested = brief.get("tier") if isinstance(brief.get("tier"), dict) else {}
+    if suggested.get("basis") == "needs_tier" and suggested.get("value"):
+        return str(suggested["value"]), "needs_tier"
+    preferred = lane_tiers.for_lane(lane) if lane_tiers is not None else None
+    if preferred:
+        return preferred, f"lane_preference {str(lane).strip().lower()}={preferred}"
+    if request:
+        return str(request), "request"
+    if suggested.get("value"):
+        return str(suggested["value"]), str(suggested.get("basis") or "brief")
+    return "cheap", "none"
