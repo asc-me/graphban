@@ -100,6 +100,11 @@ def _prd_row(db: Session, prd_id: str, project_id: str | None = None) -> Prd | N
     return get_prd(db, prd_id)
 
 
+def _item_prd(db: Session, item: Item) -> Prd | None:
+    """The PRD an item is filed on: its own project's, when two projects share the stored id."""
+    return db.get(Prd, (item.project_id, item.prd_id)) or db.get(Prd, item.prd_id)
+
+
 def create_prd(
     db: Session,
     *,
@@ -389,7 +394,8 @@ def link_request(db: Session, prd: Prd, request_id: str, add: bool = True) -> Pr
 def linked_requests(db: Session, prd: Prd) -> list[Request]:
     return list(db.scalars(
         select(Request).join(PrdRequestLink, PrdRequestLink.request_id == Request.id)
-        .where(PrdRequestLink.prd_id == prd.id).order_by(Request.number)).all())
+        .where(PrdRequestLink.project_id == prd.project_id,
+               PrdRequestLink.prd_id == prd.id).order_by(Request.number)).all())
 
 
 def request_rollups(db: Session, prd_ids: list[str]) -> dict[str, dict]:
@@ -434,7 +440,8 @@ def request_suggestions(db: Session, prd: Prd, *, threshold: float = SUGGESTION_
     `{available: false}` — an empty list would read as "nothing matches"."""
     from app.providers import get_embedder
 
-    linked = select(PrdRequestLink.request_id).where(PrdRequestLink.prd_id == prd.id)
+    linked = select(PrdRequestLink.request_id).where(
+        PrdRequestLink.project_id == prd.project_id, PrdRequestLink.prd_id == prd.id)
     cands = db.scalars(select(Request).where(
         Request.project_id == prd.project_id, Request.id.not_in(linked))).all()
     try:
@@ -1702,7 +1709,7 @@ def acceptance_outstanding(db: Session, prd: Prd | None) -> str:
     PRD approved without an acceptance list would otherwise be one no rebaseline could
     ever complete — the dead end this rule exists to prevent, moved one step later.
     """
-    if prd is None or baseline_of(db, prd.id) is not None:
+    if prd is None or baseline_of(db, prd.id, project_id=prd.project_id) is not None:
         return ""
     return missing_acceptance(prd.body)
 
@@ -2268,7 +2275,7 @@ def rebaseline_scope(db: Session, prd: Prd) -> list[str]:
     pending = prd.pending_rebaseline or {}
     if not pending:
         return []
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return []
     diff = diff_sections(base.body or "", prd.body or "")
@@ -2457,7 +2464,7 @@ def intent_diff(db: Session, prd: Prd) -> dict:
     `governed: False` when there is no baseline — nothing to diff against, which is a
     different statement from "nothing changed".
     """
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return {"governed": False, "baseline_version": None, "sections": [], "pending": None}
 
@@ -2531,7 +2538,7 @@ def baseline_drift(db: Session, prd: Prd) -> dict:
     "never had agreed intent to drift from" are different facts, and reporting the second
     as the first is exactly the misleading green PRD-12 exists to stop.
     """
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return {"governed": False, "baseline_version": None}
     d = diff_sections(base.body, prd.body)
@@ -2616,7 +2623,7 @@ def completeness(db: Session, prd: Prd) -> dict:
     planned and has not shipped" are different failures with different owners, and merging
     them into one red count would tell a PM nothing about which they have.
     """
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         # Same contract as `baseline_drift`: never a zero. "Complete" and "never had
         # agreed intent to be complete against" are different facts.
@@ -2734,7 +2741,7 @@ def validate_citation(db: Session, prd: Prd, citation: dict) -> tuple[bool, str]
         return (True, "") if found else (False, f"no such code node: {ref}")
 
     if kind == "intent":
-        base = baseline_of(db, prd.id)
+        base = baseline_of(db, prd.id, project_id=prd.project_id)
         if base is None:
             return False, "the PRD has no baseline to cite intent from"
         if ref in parse_sections(base.body):
@@ -2824,7 +2831,7 @@ def evidence_rollup(db: Session, prd: Prd) -> dict:
       unfalsifiable receipts is named, because that is the case a reader most needs and
       is exactly what a total would hide.
     """
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return {"governed": False, "baseline_version": None, "sections": [],
                 "unsupported": [], "uncorroborated": []}
@@ -2979,8 +2986,8 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     # A resolved item did no work (GRPH-1671); a framing close built nothing to judge.
     if not item.prd_id or not item.delivered or item.resolution:
         return None
-    prd = db.get(Prd, item.prd_id)
-    base = baseline_of(db, item.prd_id) if prd is not None else None
+    prd = _item_prd(db, item)
+    base = baseline_of(db, prd.id, project_id=prd.project_id) if prd is not None else None
     if prd is None or base is None:
         return None  # no agreed intent to judge against
 
@@ -3050,9 +3057,10 @@ def mark_classifications_stale(db: Session, prd: Prd) -> int:
     not: the marker is the single source of truth, and the eager path below is a warm-up
     on the lazy one rather than a second design that could disagree with it.
     """
-    rows = list(db.scalars(select(WorkClassification).where(
-        WorkClassification.prd_id == prd.id)).all())
-    base = baseline_of(db, prd.id)
+    rows = list(db.scalars(select(WorkClassification).join(
+        Item, Item.id == WorkClassification.item_id).where(
+        Item.project_id == prd.project_id, WorkClassification.prd_id == prd.id)).all())
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     stale = [r for r in rows if base is None or r.baseline_version != base.version]
     for r in stale:
         r.stale = True
@@ -3075,7 +3083,9 @@ def classifications(db: Session, prd: Prd, *, refresh: bool = True) -> list[dict
     for a large rebaseline's recompute, so the write path stays fast and the numbers a
     reader sees are never quietly out of date.
     """
-    rows = list(db.scalars(select(WorkClassification).where(
+    rows = list(db.scalars(select(WorkClassification).join(
+        Item, Item.id == WorkClassification.item_id).where(
+        Item.project_id == prd.project_id,
         WorkClassification.prd_id == prd.id).order_by(WorkClassification.id)).all())
     if refresh:
         for r in [r for r in rows if r.stale]:
@@ -3083,7 +3093,9 @@ def classifications(db: Session, prd: Prd, *, refresh: bool = True) -> list[dict
             if it is not None:
                 classify_work(db, it, force=True)
         db.expire_all()
-        rows = list(db.scalars(select(WorkClassification).where(
+        rows = list(db.scalars(select(WorkClassification).join(
+            Item, Item.id == WorkClassification.item_id).where(
+            Item.project_id == prd.project_id,
             WorkClassification.prd_id == prd.id).order_by(WorkClassification.id)).all())
     out, seen = [], set()
     for r in rows:
@@ -3191,7 +3203,7 @@ def close_report(db: Session, prd: Prd) -> dict:
     So there is no verdict field here, no score, and no percentage — the counts describe
     what happened, and the judgement belongs to the reader.
     """
-    chain = baseline_chain(db, prd.id)
+    chain = baseline_chain(db, prd.id, project_id=prd.project_id)
     if not chain:
         return {"governed": False, "original_version": None, "sections": [],
                 "dropped": [], "expanded_scope": [], "added_after_approval": []}
@@ -3295,11 +3307,11 @@ def audit_brief(db: Session, prd: Prd) -> dict:
     evidence and open questions; the judgement belongs to the agent, and shipping a house
     opinion inside it would make every auditor agree with us by construction.
     """
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return {"governed": False, "prd_id": prd.key, "sections": []}
 
-    chain = baseline_chain(db, prd.id)
+    chain = baseline_chain(db, prd.id, project_id=prd.project_id)
     done = completeness(db, prd)
     rollup = evidence_rollup(db, prd)
     graded = {c["item"]: c for c in classifications(db, prd)}
@@ -3365,7 +3377,7 @@ def audit_coverage(db: Session, prd: Prd) -> dict:
     way. Framing sections are excluded: they describe the work rather than being it, and
     demanding a verdict on "Problem" would train an auditor to emit filler.
     """
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return {"governed": False, "covered": [], "uncovered": []}
     _base_bodies = section_bodies(base.body)
@@ -3605,7 +3617,7 @@ def record_verdict(
     if not check["ok"]:
         raise MalformedVerdict("; ".join(check["problems"]))
     if section is not None:
-        base = baseline_of(db, prd.id)
+        base = baseline_of(db, prd.id, project_id=prd.project_id)
         known = set(parse_sections(base.body)) if base is not None else set()
         known |= {new for _old, new in diff_sections(base.body, prd.body)["renamed"]} \
             if base is not None else set()
@@ -3616,9 +3628,10 @@ def record_verdict(
 
     sep = separation_of_duties(db, prd, signer=signed_by, api_key_id=api_key_id)
     overlap = sep["items"]
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     row = Verdict(
         prd_id=prd.id,
+        project_id=prd.project_id,
         baseline_version=base.version if base is not None else "",
         section=section,
         outcome=outcome,
@@ -3641,7 +3654,8 @@ def verdicts(db: Session, prd: Prd) -> list[Verdict]:
     supersedes an earlier one by being later, and nothing overwrites what was claimed
     before — the same rule the baseline chain follows, for the same reason."""
     return list(db.scalars(
-        select(Verdict).where(Verdict.prd_id == prd.id).order_by(Verdict.id)
+        select(Verdict).where(
+            Verdict.project_id == prd.project_id, Verdict.prd_id == prd.id).order_by(Verdict.id)
     ).all())
 
 
@@ -3767,11 +3781,12 @@ def _prd_intent_hold(db: Session, item: Item) -> dict | None:
         # Work that started before this was recorded. Saying nothing is the honest answer;
         # assuming it targeted the current baseline would invent the very fact in doubt.
         return None
-    base = baseline_of(db, item.prd_id)
+    prd = _item_prd(db, item)
+    base = baseline_of(db, prd.id, project_id=prd.project_id) if prd is not None else None
     if base is None or base.version == item.baseline_at_claim:
         return None
 
-    prior = next((v for v in baseline_chain(db, item.prd_id)
+    prior = next((v for v in baseline_chain(db, prd.id, project_id=prd.project_id)
                   if v.version == item.baseline_at_claim), None)
     changed = diff_sections(prior.body, base.body) if prior is not None else None
     return {
@@ -3831,9 +3846,9 @@ def _dropped_or_raise(db: Session, prd: Prd, sections: list[str]) -> list[str]:
     if not sections:
         raise ValueError("name at least one section to promote")
     droppable = set(dropped_intent(db, prd))
-    if not droppable and not baseline_of(db, prd.id):
+    if not droppable and not baseline_of(db, prd.id, project_id=prd.project_id):
         raise ValueError(f"{prd.key} has no baseline — there is no agreed intent to drop")
-    baselined = set(parse_sections(baseline_of(db, prd.id).body))
+    baselined = set(parse_sections(baseline_of(db, prd.id, project_id=prd.project_id).body))
     unknown = [s for s in sections if s not in baselined]
     if unknown:
         raise ValueError(f"not in the governing baseline: {', '.join(sorted(unknown))}")
@@ -3852,7 +3867,7 @@ def promote_to_item(db: Session, prd: Prd, section: str, *, title: str = "") -> 
     not shipped, which is the honest new state.
     """
     _dropped_or_raise(db, prd, [section])
-    body = section_bodies(baseline_of(db, prd.id).body).get(section, "")
+    body = section_bodies(baseline_of(db, prd.id, project_id=prd.project_id).body).get(section, "")
     return items_svc.create_item(
         db,
         title=title or section,
@@ -3881,7 +3896,7 @@ def promote_to_prd(db: Session, prd: Prd, sections: list[str], *, title: str = "
     launder them in through a successor instead.
     """
     promoted = _dropped_or_raise(db, prd, sections)
-    bodies = section_bodies(baseline_of(db, prd.id).body)
+    bodies = section_bodies(baseline_of(db, prd.id, project_id=prd.project_id).body)
     heading = title or f"{prd.title} — dropped scope"
     body = f"# {heading}\n\nPromoted from {prd.key}, which did not deliver these.\n\n" + "\n\n".join(
         f"## {s}\n\n{bodies.get(s, '').strip()}" for s in promoted
@@ -3908,7 +3923,8 @@ def lineage(db: Session, prd: Prd) -> dict:
     """
     seen, ancestors, cur = {prd.id}, [], prd
     while cur.supersedes_prd_id and len(ancestors) < 50:
-        parent = db.get(Prd, cur.supersedes_prd_id)
+        parent = (db.get(Prd, (cur.project_id, cur.supersedes_prd_id))
+                  or db.get(Prd, cur.supersedes_prd_id))
         if parent is None or parent.id in seen:
             break
         seen.add(parent.id)
@@ -3917,7 +3933,8 @@ def lineage(db: Session, prd: Prd) -> dict:
         cur = parent
 
     successors = db.scalars(
-        select(Prd).where(Prd.supersedes_prd_id == prd.id).order_by(Prd.number)
+        select(Prd).where(
+            Prd.project_id == prd.project_id, Prd.supersedes_prd_id == prd.id).order_by(Prd.number)
     ).all()
     return {
         # Nearest first, so `ancestors[0]` is the PRD this was promoted out of.
@@ -3971,7 +3988,7 @@ def scope_drift(db: Session, prd: Prd) -> dict:
     and is not what the criterion forbids: they undid the drift. Only rebaselining is
     barred from lowering it, because only rebaselining could launder it.
     """
-    chain = baseline_chain(db, prd.id)
+    chain = baseline_chain(db, prd.id, project_id=prd.project_id)
     if not chain:
         # Same contract as `baseline_drift` and `completeness`: never a zero. A PRD with
         # no agreed intent has not "not drifted".
@@ -4133,9 +4150,8 @@ def invalidate_approval(db: Session, prd: Prd, *, reason: str) -> Prd:
         PrdVersion.is_baseline.is_(True),
     )).all():
         db.delete(row)
-    window = grill_window(db, prd.id, project_id=prd.project_id)
-    turns = grill_turns(db, prd.id, since=window, project_id=prd.project_id)
-    prd.status = "review" if any(t.role == "user" for t in turns) else "draft"
+    grill = grill_state(db, prd.id, project_id=prd.project_id)
+    prd.status = "review" if grill["answers"] else "draft"
     prd.version = "v0.1"
     db.commit()
     from app.services import documents as documents_svc
@@ -4156,15 +4172,16 @@ def invalidate_approval(db: Session, prd: Prd, *, reason: str) -> Prd:
 REBASELINE_REASONS = ("learning", "scope-change", "correction")
 
 
-def baseline_chain(db: Session, prd_id: str) -> list[PrdVersion]:
+def baseline_chain(db: Session, prd_id: str, *,
+                   project_id: str | None = None) -> list[PrdVersion]:
     """Every baseline this PRD has had, oldest first. Never one row — the chain IS the
     record, and reading it is how you tell a spec that was corrected from one that kept
-    moving."""
-    return list(db.scalars(
-        select(PrdVersion)
-        .where(PrdVersion.prd_id == prd_id, PrdVersion.is_baseline.is_(True))
-        .order_by(PrdVersion.created_at, PrdVersion.id)
-    ).all())
+    moving. `project_id` scopes it as in `baseline_of`."""
+    stmt = (select(PrdVersion)
+            .where(PrdVersion.prd_id == prd_id, PrdVersion.is_baseline.is_(True)))
+    if project_id:
+        stmt = stmt.where(PrdVersion.project_id == project_id)
+    return list(db.scalars(stmt.order_by(PrdVersion.created_at, PrdVersion.id)).all())
 
 
 class RebaselineExpandsScope(ValueError):
@@ -4184,7 +4201,7 @@ def rebaseline_added_sections(db: Session, prd: Prd, body: str | None = None) ->
     """
     if not prd.pending_rebaseline:
         return []
-    base = baseline_of(db, prd.id)
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return []
     return diff_sections(base.body, body if body is not None else prd.body)["added"]
@@ -4322,17 +4339,18 @@ def sync_status(db: Session, prd: Prd) -> Prd:
     return prd
 
 
-def grill_state(db: Session, prd_id: str) -> dict:
+def grill_state(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:
     """What the server knows about this PRD's grill, with no client involved. The shape
     AL-297 hangs per-dimension outcomes off, and what proves this item works: a fresh
     session can answer it."""
-    turns = grill_turns(db, prd_id)
-    window = grill_window(db, prd_id)
-    prd = get_prd(db, prd_id)
+    turns = grill_turns(db, prd_id, project_id=project_id)
+    window = grill_window(db, prd_id, project_id=project_id)
+    prd = _prd_row(db, prd_id, project_id)
     # The last attempt's grading outcome, not this call's — nothing is re-graded on a
     # read. FALSE means the dimensions below were not judged against the newest answer.
     reason = (prd.grill_ungraded_reason or "") if prd is not None else ""
-    done = completion(db, prd_id, graded=not reason, ungraded_reason=reason)
+    done = completion(db, prd_id, graded=not reason, ungraded_reason=reason,
+                      project_id=project_id)
     return {
         "prd_id": prd_id,
         "turns": [{"seq": t.seq, "role": t.role, "text": t.text,
@@ -4360,11 +4378,11 @@ def grill_state(db: Session, prd_id: str) -> dict:
         # Answers that moved nothing (GRPH-P15 follow-up). A grill can be perfectly
         # healthy and still be going nowhere; nothing before this could say so, so the
         # author was left to notice it themselves after the fourth or fifth round.
-        "stall": stall(db, prd_id),
+        "stall": stall(db, prd_id, project_id=project_id),
         # Whether the BODY has caught up with what the grill settled (GRPH-430). A finished
         # grill and a stale document look identical from every downstream surface, so the
         # one place that knows both says so.
-        "absorption": grill_absorption(db, prd_id),
+        "absorption": grill_absorption(db, prd_id, project_id=project_id),
     }
 
 
@@ -5228,7 +5246,8 @@ def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list
     covers the section — which clauses were added is then unknowable, and reporting
     every current clause would invent unfiled work.
     """
-    rows = list(db.scalars(select(Item).where(Item.prd_id == prd.id)).all())
+    rows = list(db.scalars(select(Item).where(
+        Item.project_id == prd.project_id, Item.prd_id == prd.id)).all())
     _fixes, rows = _split_blocking_fixes(db, rows)
     by_section: dict[str, list] = {}
     for it in rows:
@@ -5261,7 +5280,7 @@ def _held_section_clauses(db: Session, prd: Prd, bodies: dict[str, str]) -> list
     if not held:
         return []
 
-    chain = {v.version: v for v in baseline_chain(db, prd.id)}
+    chain = {v.version: v for v in baseline_chain(db, prd.id, project_id=prd.project_id)}
     order = {s: i for i, s in enumerate(bodies)}
     current = _section_acceptance(prd.body or "", list(held), bodies)
     # Per baseline body, so two items that started together share one read.
@@ -12243,7 +12262,7 @@ def _covering_items(db: Session, prd: Prd, cov: dict,
         return {}
     keys = {k for s in cov["sections"] if s["section"] in sections for k in s["item_ids"]}
     out: dict[str, list[tuple[str, str]]] = {}
-    rows = db.scalars(select(Item).where(Item.prd_id == prd.id,
+    rows = db.scalars(select(Item).where(Item.project_id == prd.project_id, Item.prd_id == prd.id,
                                          Item.prd_section.in_(sorted(sections))))
     for it in sorted(rows, key=lambda r: r.number or 0):
         if (it.key not in keys or _is_resolved(it)
@@ -12281,7 +12300,8 @@ def _resplittable_sections(db: Session, prd: Prd, cov: dict,
         if not p["covering_count"]:
             continue
         rows = [it for it in db.scalars(select(Item).where(
-            Item.prd_id == prd.id, Item.prd_section == p["section"]))
+            Item.project_id == prd.project_id, Item.prd_id == prd.id,
+            Item.prd_section == p["section"]))
             if it.key in p["item_ids"] and not _is_resolved(it)]
         if not rows or not all(_is_refused_oversized(it) for it in rows):
             continue
@@ -12398,7 +12418,8 @@ def _file_walk_item(db: Session, prd: Prd, walks: list[str], build_ids: list[str
     if not walks:
         return None
     item = db.scalars(select(Item).where(
-        Item.prd_id == prd.id, Item.blocker == _WALK_BLOCKER)).first()
+        Item.project_id == prd.project_id, Item.prd_id == prd.id,
+        Item.blocker == _WALK_BLOCKER)).first()
     if item is None:
         description = (
             f"The walk of {prd.key}: acceptance a person meets on a live system after the "
@@ -12773,7 +12794,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         follows: list[str] = []
         if follow_up:
             follows = [row.key for row in sorted(
-                db.scalars(select(Item).where(Item.prd_id == prd.id,
+                db.scalars(select(Item).where(Item.project_id == prd.project_id,
+                                              Item.prd_id == prd.id,
                                               Item.prd_section == p["section"])),
                 key=lambda r: r.number or 0)
                 if row.key in p["item_ids"] and not _is_resolved(row)]
