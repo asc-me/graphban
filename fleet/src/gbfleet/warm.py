@@ -86,6 +86,36 @@ class Rework:
     session: dict | None = None
     #: Every earlier attempt's notes, oldest first, as the item's evidence holds them.
     notes: tuple[str, ...] = ()
+    #: False when the latest attempt did not end in a bounce (GRPH-2920): `reason` then says
+    #: what held the item and at which head, and the stale bounce reason is labelled history.
+    bounced: bool = True
+
+
+#: The prefix of the note `until_merge.ci_red_reopen_note` writes when review is held on red
+#: CI and the item reopened to `next` without a bounce. Kept literal: `until_merge` imports
+#: from the supervisor stack, and this module must stay importable on its own.
+HOLD_NOTE_PREFIX = "gbfleet.review_ci_red:"
+
+
+def _not_a_bounce(outcome: str, old_reason: str, notes: tuple[str, ...]) -> str:
+    """This turn's reason when the latest attempt ended `outcome`, not `bounced` (GRPH-2920).
+
+    The ledger never clears `bounce_reason`, so after a hold the item still carries the
+    bounce an earlier attempt already answered. Presenting it as this turn's reason sends
+    the builder to redo work for a red that belonged to an older head.
+    """
+    hold = next((n for n in reversed(notes) if n.startswith(HOLD_NOTE_PREFIX)), "")
+    lead = f"This turn follows a hold, not a bounce: the previous attempt ended `{outcome}`."
+    if hold:
+        lead += f" What held the item, and the head it judged:\n{hold}"
+    else:
+        lead += (" No hold note names what sent it back: read the notes below and the CI "
+                 "result on the branch's head.")
+    if old_reason:
+        lead += ("\n\nThe item's bounce reason is from an attempt before that, which already "
+                 f"answered it unless the notes say otherwise. It is history, not this turn's "
+                 f"reason:\n{old_reason}")
+    return lead
 
 
 @dataclass(frozen=True)
@@ -130,6 +160,13 @@ def read(item_id: str, details: dict | None) -> Rework | None:
         if isinstance(row, dict) and row.get("kind") == "note"
         and str(row.get("detail") or "").strip()
     )
+    previous = brief.get("previous") if isinstance(brief.get("previous"), dict) else {}
+    outcome = str(previous.get("outcome") or "").strip()
+    if outcome and outcome != "bounced" and (reason or any(
+            n.startswith(HOLD_NOTE_PREFIX) for n in notes)):
+        # GRPH-2920. The latest attempt was not bounced: the item came back on a hold.
+        return Rework(item=item_id, reason=_not_a_bounce(outcome, reason, notes),
+                      session=session, notes=notes, bounced=False)
     return Rework(item=item_id, reason=reason, session=session, notes=notes)
 
 
@@ -334,8 +371,13 @@ def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
             f"Run `git merge {ref}` (no rebase, no force-push), resolve keeping both sides, "
             "and commit, before anything else.")
         step += 1
-    lead = "Then, the bounce" if conflicts else "The bounce"
-    parts.append(f"{step}. {lead}. The item was sent back with this reason:\n{rework.reason}")
+    if rework.bounced:
+        lead = "Then, the bounce" if conflicts else "The bounce"
+        parts.append(f"{step}. {lead}. The item was sent back with this reason:\n"
+                     f"{rework.reason}")
+    else:
+        lead = "Then, the hold" if conflicts else "The hold"
+        parts.append(f"{step}. {lead}. {rework.reason}")
     if changed is not None:
         parts.append(_changed_part(changed))
     parts.append(
@@ -362,8 +404,10 @@ def fresh_notes(rework: Rework | None) -> str:
     lines = [f"{rework.item} is not new: earlier attempts left a record on it. You are a "
              "fresh child: you have no earlier session, and the work so far is what is "
              "committed on the item's branch."]
-    if rework.reason:
+    if rework.reason and rework.bounced:
         lines.append(f"It was sent back with this reason:\n{rework.reason}")
+    elif rework.reason:
+        lines.append(rework.reason)
     if rework.notes:
         lines.append("The notes of every earlier attempt, oldest first, as the item's "
                      "evidence holds them:\n" + "\n".join(f"- {_clip(n)}" for n in rework.notes))
