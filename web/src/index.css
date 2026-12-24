@@ -131,6 +131,9 @@
   --duration-press: 120ms;
   --duration-ui: 180ms;
   --duration-overlay: 240ms;
+  /* Travel (PRD-144): only a ticket changing stage and a hand-off use it. Under
+     prefers-reduced-motion it is 0ms — travel becomes a cut. */
+  --duration-travel: 1100ms;
 
   --animate-fade: alFade var(--duration-ui) var(--ease-out) both;
   --animate-slide-up: alSlideUp var(--duration-overlay) var(--ease-out) both;
@@ -305,6 +308,7 @@ body::before {
    moving, rather than hiding presence from anyone who asked for less motion.
    Spatial transforms go to 0 everywhere; opacity/colour ≤200ms may remain. */
 @media (prefers-reduced-motion: reduce) {
+  :root { --duration-travel: 0ms; }
   .blink { animation: none; }
   .hold-pulse { animation: none; opacity: 0.575; }
 
