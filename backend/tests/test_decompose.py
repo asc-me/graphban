@@ -278,8 +278,22 @@ def _await_job(job_id: str, what: str, status: str = "done"):
     """
     from datetime import datetime, timezone
 
+    locked_since = None
     while True:
-        row = _job_row(job_id)
+        try:
+            row = _job_row(job_id)
+        except Exception as exc:
+            # The outcome writer holds the SQLite file: that is the write being waited
+            # on, not an answer (GRPH-2949). Read again; a lock held past STALE_SECONDS
+            # is not a shard hiccup and is raised.
+            if not decompose_svc._sqlite_locked(exc):
+                raise
+            locked_since = locked_since or time.monotonic()
+            if time.monotonic() - locked_since > decompose_svc.STALE_SECONDS:
+                raise
+            time.sleep(0.05)
+            continue
+        locked_since = None
         if row is None:
             raise AssertionError(f"{what} job {job_id} is gone; wanted {status}")
         got = row.status
