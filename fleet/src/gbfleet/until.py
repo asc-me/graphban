@@ -3312,6 +3312,16 @@ def _finish(
                 reason = outcome_mod.STUCK
                 exit_code = 1
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
+    if reason in ("idle", "idle-with-waits") and wave.touchpoints_missing:
+        # GRPH-2912. A ready item skipped because its touchpoints name no file in this
+        # repo is never built until someone edits it. On a `--line` or whole-board drain
+        # nothing above reads the items, so the pass ended `idle` and exit 0 over it: a
+        # healthy idle for an item that will never move. `stuck`, naming each one.
+        reason = outcome_mod.STUCK
+        exit_code = 1
+        stuck = [{"item": str(row.get("item") or ""),
+                  "reason": outcome_mod.touchpoints_name_no_file(list(row.get("paths") or []))}
+                 for row in wave.touchpoints_missing if row.get("item")]
     ledger = ledger_mod.of(wave)
     if ledger is not None and ledger.unread_rows() and (
             reason in ("idle", "idle-with-waits")

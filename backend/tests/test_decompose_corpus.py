@@ -505,3 +505,88 @@ def test_p136_pieces_are_not_given_the_machine_and_harness_files(client, auth):
             assert [e["path"] for e in sub["touchpoint_evidence"]] == sub["touchpoints"], (
                 proposal["section"], sub["heading"])
             assert all(e["evidence"].strip() for e in sub["touchpoint_evidence"])
+
+
+def seed_owns_edges(project_id: str, under: str = "backend/app/") -> int:
+    """The producer's `owns` edges for every top-level function and class under `under`.
+
+    The box's graph carries them (`gban codemap`); the file-only seed does not. A name
+    two files define, and a router that serves a request, are only visible with them.
+    """
+    from sqlalchemy import delete
+
+    from app.db import SessionLocal
+    from app.models import CodeEdge, utcnow
+
+    rows = []
+    seen: set[str] = set()
+    now = utcnow()
+    for path in _tracked_paths():
+        if not path.startswith(under) or not path.endswith(".py"):
+            continue
+        tree = ast.parse((REPO / path).read_text(encoding="utf-8"))
+        for node in tree.body:
+            name = f"{path}::{getattr(node, 'name', '')}"
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                    and name not in seen:
+                seen.add(name)
+                rows.append({"project_id": project_id, "src": path,
+                             "dst": f"{path}::{node.name}", "type": "owns",
+                             "created_at": now})
+    db = SessionLocal()
+    try:
+        db.execute(delete(CodeEdge).where(CodeEdge.project_id == project_id))
+        for start in range(0, len(rows), 400):
+            db.bulk_insert_mappings(CodeEdge, rows[start:start + 400])
+        db.commit()
+    finally:
+        db.close()
+    return len(rows)
+
+
+def test_p142_rerun_places_what_the_box_left_out(client, auth):
+    """GRPH-2915: the four misses of the GRPH-P142 rerun, on the repo graph with its symbols.
+
+    - "Stored layout" (a sync run writes files the storage panel reports on) gets
+      `sync_storage.py` and `SyncStoragePanel.tsx` and is not blocked.
+    - "Contracts for people" places `put_contract`'s service, and not the console sync
+      client that happens to define a function named `get_contract`.
+    - "Citations in every body" gets the router that serves `POST /citations/resolve`,
+      and no touchpoint ends in `/`.
+    - "the project links panel" and "the `graphban-prd` skill" place their files.
+
+    Sabotage: drop the `_role_named_files` loop in `propose_touchpoints` and "Stored
+    layout" is blocked again; return None from `_request_router` and
+    `backend/app/routers/` comes back.
+    """
+    path = CORPUS / "GRPH-P142.md"
+    _id, _version, body = read_corpus(path)
+    prd = client.post("/api/prds", json={"title": "P142", "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    assert seed_owns_edges(prd["project_id"]) > 1000
+    result = _dry_run(client, auth, prd["id"], "GRPH-P142",
+                      time.perf_counter() + BUDGET_S, ("", 0.0))
+    by = {p["section"]: p for p in result["proposals"]}
+
+    layout = by["Stored layout"]
+    assert "backend/app/services/sync_storage.py" in layout["touchpoints"], layout
+    assert "web/src/features/prds/SyncStoragePanel.tsx" in layout["touchpoints"], layout
+    assert "no touchpoints" not in (layout.get("blocker") or ""), layout["blocker"]
+
+    contracts = by["Contracts for people"]
+    files = {t.split("::", 1)[0] for t in contracts["touchpoints"]}
+    assert "backend/app/services/project_links.py" in files, contracts["touchpoint_evidence"]
+    assert "backend/app/services/project_sync_client.py" not in files, files
+    assert "web/src/features/settings/ProjectLinksPanel.tsx" in files, files
+    for sub in contracts.get("sub_items") or []:
+        assert "backend/app/services/project_sync_client.py" not in sub["touchpoints"]
+
+    citations = by["Citations in every body"]
+    assert "backend/app/routers/documents.py" in citations["touchpoints"], (
+        citations["touchpoint_evidence"])
+    for piece in [citations, *(citations.get("sub_items") or [])]:
+        assert not [t for t in piece["touchpoints"] if t.endswith("/")], piece["touchpoints"]
+
+    assert ".claude/skills/graphban-prd/SKILL.md" in by["Guidance"]["touchpoints"]
+    assert "web/src/features/docs/content.ts" in by["Guidance"]["touchpoints"]
