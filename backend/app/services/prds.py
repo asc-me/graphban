@@ -9471,12 +9471,20 @@ def _under_prefix(paths: list[str], prefix: str) -> bool:
     return False
 
 
-def _sibling_tests(path: str, files: set[str] | None = None) -> list[str]:
+#: GRPH-2815. `test_fleet*.py` is 34 files; a child needs the ones that cover its work.
+_SIBLING_TEST_MAX = 3
+
+
+def _sibling_tests(path: str, files: set[str] | None = None, text: str = "") -> list[str]:
     """Test files the project's code graph has beside `path`.
 
     `x.tsx` → `x.test.tsx` when that path is a node. `services/y.py` → every
     `backend/tests/test_y*.py` node. `files` is the live graph; nothing on this
     server's disk counts, so an empty graph proposes no sibling.
+
+    At most `_SIBLING_TEST_MAX` backend tests per source file (GRPH-2815): the
+    file's own `test_y.py` first, then those whose name `text` uses the most words
+    of, then the shortest names.
     """
     known = files or set()
     norm = (path or "").split("::", 1)[0].replace("\\", "/").lstrip("./")
@@ -9493,10 +9501,72 @@ def _sibling_tests(path: str, files: set[str] | None = None) -> list[str]:
     svc = re.match(r"^backend/app/services/([^/]+)\.py$", norm)
     if svc:
         pattern = f"backend/tests/test_{svc.group(1)}*.py"
-        for rel in sorted(known):
-            if fnmatch.fnmatch(rel, pattern) and rel not in out:
-                out.append(rel)
+        words = set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+        stem = svc.group(1)
+        exact = f"backend/tests/test_{stem}.py"
+
+        def rank(rel: str) -> tuple:
+            suffix = rel[len(f"backend/tests/test_{stem}"):-len(".py")]
+            used = sum(1 for w in set(suffix.split("_")) if w and w in words)
+            return (rel != exact, -used, len(rel), rel)
+
+        matches = [rel for rel in known if fnmatch.fnmatch(rel, pattern) and rel not in out]
+        out.extend(sorted(matches, key=rank)[:_SIBLING_TEST_MAX])
     return out
+
+
+# GRPH-2815. What a supervisor process does, said in prose: P141's "The block parent"
+# and "Subagents" name no file or symbol, and their work is all in `fleet/`. Each entry
+# is (what the section says, what the graph calls it in a file's stem, entry or symbols).
+_SUPERVISOR_CUES = (
+    (re.compile(r"\bwall[- ]clock\b", re.IGNORECASE),
+     ("wall_clock", "wall clock", "wall-clock")),
+    (re.compile(r"\bsalvag\w*", re.IGNORECASE), ("salvage",)),
+    (re.compile(r"\bsub-?agents?\b", re.IGNORECASE), ("subagent", "spawn")),
+    (re.compile(r"\bdrain (?:log|delegates)\b", re.IGNORECASE),
+     ("drain_outcome", "drain log", "delegat")),
+    (re.compile(r"\boutside\b[^.\n]{0,60}\btouchpoints\b", re.IGNORECASE), ("touchpoint",)),
+)
+_SUPERVISOR_LOG = re.compile(r"\bdrain log\b", re.IGNORECASE)
+_SUPERVISOR_TREE = "fleet/src/"
+_SUPERVISOR_FILES = 2
+
+
+def _supervisor_files(nodes, edges, section: str, body: str) -> list[tuple[str, str]]:
+    """`(path, evidence)` for the `fleet/src/` files a supervisor-behaviour section changes.
+
+    The section qualifies when its heading carries a cue, its text carries two different
+    ones, or it names the drain log. One passing "cheap subagent" is not enough. Files are
+    ranked by how many of the section's cues their stem, entry or symbols answer. A graph
+    with no `fleet/src/` file places nothing.
+    """
+    text = f"{section}\n{body}"
+    cued = [(pattern, names) for pattern, names in _SUPERVISOR_CUES if pattern.search(text)]
+    if not (len(cued) >= 2 or _SUPERVISOR_LOG.search(text)
+            or any(pattern.search(section) for pattern, _ in cued)):
+        return []
+    held: dict[str, list[str]] = {}
+    for node in nodes:
+        path = _node_file(node)
+        if path.startswith(_SUPERVISOR_TREE) and not _definition_rank(path):
+            held.setdefault(path, [_node_stem(path)]).extend(
+                [getattr(node, "summary", "") or "",
+                 (getattr(node, "path", "") or "").partition("::")[2]])
+    for path, name in _edge_symbols(edges):
+        if path in held:
+            held[path].append(name)
+    ranked: list[tuple[int, int, str, str]] = []
+    for path, parts in held.items():
+        blob = " ".join(parts).lower()
+        stem = _node_stem(path).lower()
+        said = [pattern.search(text).group(0) for pattern, names in cued
+                if any(name in blob for name in names)]
+        if said:
+            in_stem = sum(1 for _, names in cued if any(name in stem for name in names))
+            ranked.append((-len(said), -in_stem, path, ", ".join(f"`{w}`" for w in said)))
+    return [(path, f"the section describes supervisor behaviour ({said}), "
+                   "which this file's graph entry covers")
+            for _, _, path, said in sorted(ranked)[:_SUPERVISOR_FILES]]
 
 
 def _web_clients(files: set[str]) -> list[str]:
@@ -9556,7 +9626,7 @@ def _augment_touchpoints(entries: list[dict], text: str, nodes) -> list[dict]:
                     "the section resolves a request and changes a web file, so the client "
                     f"calls it through {base}")
     for path in paths:
-        for sib in _sibling_tests(path, files):
+        for sib in _sibling_tests(path, files, text):
             add(sib, f"sibling test of `{path}`")
     return out
 
@@ -9704,7 +9774,9 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     box answers, resolves or serves a request gets the router directory the graph's
     own layout has, and the web client files (`api.ts`, `queries.ts`) the graph has,
     when it already changes a web file. A source file whose sibling test is a node
-    (`x.test.tsx`, or `backend/tests/test_y*.py`) gets that test too (GRPH-2712).
+    (`x.test.tsx`, or `backend/tests/test_y*.py`) gets that test too (GRPH-2712), at
+    most `_SIBLING_TEST_MAX` backend tests per source. A section that describes what
+    the supervisor does in prose gets the `fleet/src/` files that do it (GRPH-2815).
     None of these are read off the server's disk.
 
     What the section named is collected before search runs and keeps its order, so
@@ -9862,6 +9934,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         add(path, evidence)
     for path, evidence, create in _mcp_home(nodes, raw):
         add(path, evidence, create)
+    # GRPH-2815. Only when nothing above placed a supervisor file.
+    if not any(p.startswith(_SUPERVISOR_TREE) for p in found):
+        for path, evidence in _supervisor_files(nodes, edges, section, body or ""):
+            surface_paths.add(path)
+            add(path, evidence)
     owned_records = new_record_owners(getattr(prd, "body", "") or "").get(section, [])
     for entry in _listed_record_homes(nodes, owned_records):
         add(entry["path"], entry["evidence"], entry["create"])
