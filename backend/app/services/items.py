@@ -1538,6 +1538,9 @@ _COMMIT = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
 #: may not call `update_item`.
 CUT_FROM_MARKER = "gbfleet: branch cut from "
 
+#: The end of a cut-from note for a branch whose head IS the base. `cut_without_work` reads it.
+CUT_EMPTY = "carries none of this item's work"
+
 _SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
 
 
@@ -1610,6 +1613,55 @@ def recorded_heads(evidence) -> list[str]:
         if m:
             out.append(m.group(1))
     return out
+
+
+#: The three supervisor notes that name a branch AND the commit an attempt left on it.
+_BRANCH_HEAD_NOTES = (
+    re.compile(r"^gbfleet: committed (?P<sha>[0-9a-f]{7,40}) on `(?P<branch>[^`\s]+)`"),
+    re.compile(r"^gbfleet: build outcome: (?:committed|stranded)\b[^`]*`(?P<branch>[^`\s]+)`"
+               r"(?: `(?P<sha>[0-9a-f]{7,40})`)?"),
+    re.compile(r"^gbfleet: branch moved to `(?P<branch>[^`\s]+)`(?P<sha>)"),
+)
+
+
+def branch_heads(evidence) -> list[tuple[int, str, str]]:
+    """`(row index, branch, sha)` of each head an attempt left, oldest first (GRPH-2959).
+
+    The fleet's `warm.heads_in` reads the same notes for the spawn; keep the two in step.
+    """
+    out: list[tuple[int, str, str]] = []
+    for i, e in enumerate(evidence or []):
+        if not isinstance(e, dict) or e.get("kind") != "note":
+            continue
+        detail = str(e.get("detail") or "").strip()
+        for pattern in _BRANCH_HEAD_NOTES:
+            m = pattern.match(detail)
+            if not m:
+                continue
+            sha = (recorded_heads([e]) or [m.group("sha")])[0]
+            if sha:
+                out.append((i, m.group("branch"), sha))
+            break
+    return out
+
+
+def cut_without_work(evidence, branch: str) -> bool:
+    """Whether `branch` was cut from the base and nothing since says it got a commit.
+
+    Reads the newest cut-from note for `branch` (GRPH-2959). False when there is none, when
+    it says the branch already held commits, or when any later row names the branch: that
+    row may be its commit, its PR or its CI run, and only silence is read as empty.
+    """
+    rows = [e for e in (evidence or []) if isinstance(e, dict)]
+    named = re.compile(rf"(?<![\w/-]){re.escape(branch)}(?![\w/-])")
+    for i in range(len(rows) - 1, -1, -1):
+        detail = str(rows[i].get("detail") or "")
+        said = bool(named.search(detail))
+        if CUT_FROM_MARKER in detail and said:
+            return CUT_EMPTY in detail
+        if said or named.search(str(rows[i].get("url") or "")) or rows[i].get("branch") == branch:
+            return False
+    return False
 
 
 def committed_commits(evidence) -> list[str]:
