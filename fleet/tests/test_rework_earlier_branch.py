@@ -152,6 +152,19 @@ def test_an_unreadable_earlier_head_is_named_to_a_fresh_child(bounced, drain):  
     assert any(n == "rework_without_earlier_work" for n, _kw in drain.events)
 
 
+def test_an_earlier_head_its_branch_no_longer_holds_is_not_resumed(bounced, drain):  # noqa: F811
+    """The branch was reset after the attempt: the commit object is still here, but resuming
+    that branch would hand the child none of the item's work."""
+    repo, head, _move = bounced
+    _git(repo, "branch", "-f", BRANCH, "main")
+    _git(repo, "push", "-q", "--force", "origin", BRANCH)
+    _git(repo, "fetch", "-q", "origin")
+    child, _wave = drain(repo, _details(head, branch=""), {})
+    assert child.branch != BRANCH
+    assert f"on `{BRANCH}` at `{head}`" in _brief(child)
+    assert not any(n == "rework_earlier_branch" for n, _kw in drain.events)
+
+
 def test_an_unreadable_earlier_head_is_named_to_a_resumed_session(
     bounced, drain, fake, monkeypatch,  # noqa: F811
 ):
