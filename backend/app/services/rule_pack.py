@@ -51,7 +51,7 @@ from app.version import __version__
 
 #: The primitive API this server provides. Bump the minor for additive changes, the major for
 #: a removed primitive or a new required param; the pinned fixtures then fail the PR (below).
-PRIMITIVE_API = "1.14.0"
+PRIMITIVE_API = "1.15.0"
 
 #: Raw Ed25519 public keys (hex) whose signatures are trusted. The graphban-rules signing job
 #: holds the matching private key; it never enters this repo. An empty tuple would refuse every pack.
@@ -190,6 +190,12 @@ register_primitive(Primitive(
     {"paths": Param("list", comparator="superset_loosens"),
      "generator": Param("str")},
     stage="Plan", on_direction="loosen"))
+# GRPH-2841. `checked`: clustering withholds a sibling that shares one of these paths with an item
+# in review. A longer `paths` list keeps more work waiting, so it tightens.
+register_primitive(Primitive(
+    "review_holds", "checked",
+    Enforcer("graphban_source", "app/services/collision.py"),
+    {"paths": Param("list", comparator="superset_tightens")}, stage="Plan"))
 # GRPH-1496. `checked`: the delegation brief reads one glob list per path class for its lane
 # and task class and names the glob that matched; the server refuses nothing on it.
 register_primitive(Primitive(

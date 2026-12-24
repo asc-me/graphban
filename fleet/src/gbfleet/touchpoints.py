@@ -23,39 +23,44 @@ import re
 import subprocess
 from dataclasses import replace
 
-from .worktree import Worktree, default_ref, is_seat_relative, remote_for
+from .worktree import Worktree, default_ref, is_ancestor, is_seat_relative, remote_for
 
 # New-side hunk: `@@ -old +start[,count] @@`. A count of 0 is a deletion.
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def _own_base(tree: Worktree) -> str:
-    """The commit this branch's own work is counted from (GRPH-1376).
+def _git_merge_base(repo, a: str, b: str) -> str:
+    proc = subprocess.run(["git", "merge-base", a, b],
+                          cwd=str(repo), capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
-    `tree.base` is where the branch was cut. Once the branch has merged the trunk, a diff
-    from there also holds every file the trunk changed in between, none of it this worker's.
-    The merge-base with the trunk ref is the newest commit the branch shares with trunk, so
-    diffing from it leaves trunk's own changes out. It is used only when it is a descendant
-    of `tree.base`, i.e. the branch really did take trunk commits; otherwise (no remote, no
-    trunk ref, trunk not merged) the cut point stands.
+
+def own_base(tree: Worktree) -> str:
+    """The commit this branch's own work is counted from (GRPH-1376, GRPH-2888).
+
+    `tree.base` is where the branch was cut, or, on a resumed branch, the trunk commit the
+    resume meant to merge. Where that merge would conflict it is left to the child, so until
+    the child commits it `tree.base` is not in the branch at all, and a diff from it lists
+    everything the trunk changed as though this branch had reverted it. So the start is the
+    newest commit of `tree.base` the branch really holds.
+
+    Once the branch has merged the trunk, a diff from there also holds every file the trunk
+    changed in between, none of it this worker's. The merge-base with the trunk ref is the
+    newest commit the branch shares with trunk, and it is used unless the start already
+    contains it, i.e. unless the branch took no trunk commit since. That covers a base that
+    is the branch's own earlier head (a salvage resume), which no trunk commit descends from.
+    With no remote, no trunk ref or no merge-base, the start stands.
     """
+    start = _git_merge_base(tree.repo, tree.base, tree.branch) or tree.base
     ref = default_ref(tree.repo, remote_for(tree.repo))
-    if not ref:
-        return tree.base
-    proc = subprocess.run(["git", "merge-base", ref, tree.branch],
-                          cwd=str(tree.repo), capture_output=True, text=True)
-    mb = proc.stdout.strip() if proc.returncode == 0 else ""
-    if not mb or mb == tree.base:
-        return tree.base
-    ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", tree.base, mb],
-        cwd=str(tree.repo), capture_output=True, text=True,
-    )
-    return mb if ancestor.returncode == 0 else tree.base
+    shared = _git_merge_base(tree.repo, ref, tree.branch) if ref else ""
+    if not shared or is_ancestor(tree.repo, shared, start):
+        return start
+    return shared
 
 
 def measure(tree: Worktree) -> list[str]:
-    """Files this worker changed, from the commit its worktree was cut from.
+    """Files this worker changed, from the commit its own work starts at (`own_base`).
 
     Read from the BRANCH rather than the working directory, so it still answers after
     the worktree has been reaped — which is when the answer is wanted, and after salvage
@@ -73,7 +78,7 @@ def measure(tree: Worktree) -> list[str]:
         )
 
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{_own_base(tree)}..{tree.branch}"],
+        ["git", "diff", "--name-only", f"{own_base(tree)}..{tree.branch}"],
         cwd=str(tree.repo),
         capture_output=True,
         text=True,
@@ -92,7 +97,7 @@ def pushed_diff(tree: Worktree, branch: str = "") -> dict | None:
     whole: a failed read must never free a file (GRPH-2611). An empty `files` list
     is a diff that was read and changed nothing of this branch's own.
 
-    The left side is the trunk merge-base (`_own_base`), the same point
+    The left side is the trunk merge-base (`own_base`), the same point
     `gbfleet check-touchpoints` measures from. `cut...head` would count commits the
     branch picked up by merging main. Seat files are excluded. A deletion is stored
     as `[start, start - 1]` so the server treats that line as unplaced and keeps
@@ -109,7 +114,7 @@ def _pushed_diff(tree: Worktree, branch: str) -> dict | None:
     if not tree.base or not branch:
         return None
     stand = tree if branch == tree.branch else replace(tree, branch=branch)
-    left = _own_base(stand)
+    left = own_base(stand)
     if not left:
         return None
     spec = f"{left}...{branch}"
@@ -241,7 +246,7 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
     """
     if not tree.base:
         return None
-    base = _own_base(tree)
+    base = own_base(tree)
     spec = f"{base}..{tree.branch}"
     names = subprocess.run(
         ["git", "diff", "--name-only", spec],

@@ -136,6 +136,13 @@ SHARED_FILES_RULE = "plan.shared_files"
 SHARED_FILES_DEFAULT: tuple[str, ...] = (
     "docs/**", "AGENTS.md", "README.md", "**/uv.lock", "**/pnpm-lock.yaml",
 )
+#: GRPH-2841: what an item in `review` still holds, because git cannot merge it: a migration (two
+#: new heads conflict with no marker), wherever the repo keeps them. While the project has not
+#: set its own list, its `build.generated_files` paths are held too (`review_hold_patterns`).
+REVIEW_HOLDS_RULE = "plan.review_holds"
+REVIEW_HOLDS_DEFAULT: tuple[str, ...] = (
+    "**/alembic/versions", "**/alembic/versions/*", "**/migrations", "**/migrations/*",
+)
 #: GRPH-1971: library rules whose pack-template params are this repository's own paths
 #: (`alembic/versions/`, `.agents/skills/`, ...). On another project such a default is not the
 #: project's value, so a rules import compares against nothing (`repo_path_default`).
@@ -499,6 +506,29 @@ def shared_file_patterns(db: Session, project_id: str | None) -> tuple[str, ...]
         if path not in base:
             base.append(path)
     return tuple(base)
+
+
+def review_hold_patterns(db: Session, project_id: str | None) -> tuple[str, ...]:
+    """Paths an item in review keeps from its siblings until it leaves review (GRPH-2841).
+
+    Every other file is a soft overlap: the sibling is built and rebased. A project (or org)
+    that set `plan.review_holds` gets exactly its list. One that has not — or a box whose pack
+    does not carry the rule — gets the default migrations plus its `build.generated_files`.
+    Switched off or observing, the rule holds nothing; `plan.exclusive_areas` still does.
+    """
+    default = REVIEW_HOLDS_DEFAULT
+    if REVIEW_HOLDS_RULE in LIBRARY:
+        if observing_since(db, REVIEW_HOLDS_RULE, project_id):
+            return ()
+        state = resolve(db, REVIEW_HOLDS_RULE, project_id)
+        if not state["on"]["value"]:
+            return ()
+        paths = (state["params"]["value"] or {}).get("paths")
+        if isinstance(paths, list) and all(isinstance(p, str) for p in paths):
+            if state["params"]["source"] != "platform default":
+                return tuple(paths)
+            default = tuple(paths)
+    return tuple(dict.fromkeys((*default, *generated_files(db, project_id))))
 
 
 def shared_file_generator(db: Session, project_id: str | None) -> str:

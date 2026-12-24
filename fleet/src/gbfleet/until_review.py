@@ -154,7 +154,8 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
       occupies its areas, and the review branch staffs it), but flagged
       `review_unstaffed` so `_wanted_workers` does not report it as contention.
 
-    A cluster held by any reservation other than review is left as the server sent it.
+    A cluster held by any reservation other than review is left as the server sent it, and so
+    is one whose WITHHELD item keeps siblings on a `hard` hold (GRPH-2841).
     """
     if not isinstance(got, dict):
         return got
@@ -179,6 +180,12 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
                 planner, h, rows.get(str(h.get("by") or "").strip())) for h in reviews]
         kinds = {k for k, _ in read}
         if not reviews or "" in kinds:
+            out.append(cluster)
+            continue
+        if any(k == HOLD_WITHHELD and h.get("hard") and h.get("held")
+               for h, (k, _) in zip(reviews, read)):
+            # GRPH-2841. The server holds these siblings on a path git cannot merge, until the
+            # item leaves review. That no reviewer may take it now does not end the hold.
             out.append(cluster)
             continue
         notes.extend(w for _, w in read)

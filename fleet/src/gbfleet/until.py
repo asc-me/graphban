@@ -137,7 +137,7 @@ from .until_merge import (
     is_builder_ci_blocker, _builder_ci_misblocked_rows, _apply_builder_ci_blockers,
 )
 from .until_delegate import (
-    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, _effort_of, _fall_back,
+    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, block_lane, _effort_of, _fall_back,
     notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
     _ENTITLEMENT_USABLE, _aware, _rung_of,
     _adapter_vendors, _refresh_entitlement_registry, _ledger_row_for_record, _budget_spent_row,
@@ -2713,6 +2713,17 @@ def _loop(
                 # GRPH-1458: a reopen_on_red item reaches its next child with the failing
                 # tests named, not just the failing jobs.
                 name_red_tests(planner, repo, seed, agent_id)
+            block = flags.get("block")
+            if seed is not None and block is not None and not code:
+                # GRPH-2837. An unbound child claims what the divvy gives it, so it might not
+                # hold this block. Not spawned.
+                why = "the server returned no bound seat, which a block parent needs"
+                observe.emit("delegate_refused", item=seed, detail=why)
+                _remember_refused(wave, seed, why, "bound_seat_refused")
+                _note_refused(wave, seed, why)
+                _withdraw_spawn(seed, want or "frontier")
+                sleep(poll)
+                continue
             if seed is None:
                 # No takeable work this tick. Fall through to the idle counter below.
                 pass
@@ -2722,10 +2733,12 @@ def _loop(
                             code=code, server_url=server, api_key=current_key(api_key),
                             role="worker",
                             item=seed, bound_only=bool(flags.get("bound_only")),
-                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()))
+                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()),
+                            block=block)
                 minted += 1
                 factory = launch_factory
                 chosen = (adapter, "")
+                gone = ""
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
                     factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
@@ -2766,9 +2779,22 @@ def _loop(
                         )
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
+                        if block is not None:
+                            # GRPH-2837. A plain item goes on to this run's own adapter. A
+                            # block does not: nothing says that adapter is frontier.
+                            gone = f"no model at tier {want} for a block parent: {res.refused}"
                 # GRPH-2118. Never spawn on an adapter this run called dead.
-                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
-                                       launch_for=launch_for, launch_factory=launch_factory)
+                if block is not None:
+                    live_lane = block_lane(chosen, factory, wave=wave, tiers=tiers,
+                                           launch_for=launch_for)
+                    if live_lane is None:
+                        # This item cannot be staffed; the run's plain items still can.
+                        gone = gone or (f"{chosen[0]} is dead this run and no other lane at "
+                                        "frontier or above can take a block parent")
+                        live_lane = (factory, chosen)
+                else:
+                    live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
+                                           launch_for=launch_for, launch_factory=launch_factory)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -2776,7 +2802,7 @@ def _loop(
                 factory, chosen = live_lane
                 # GRPH-2281. A row the box knows its harness no longer offers is refused here,
                 # before any spawn, with the reason. No other model is tried in its place.
-                gone = _unavailable_reason(planner, chosen)
+                gone = gone or _unavailable_reason(planner, chosen)
                 if gone:
                     observe.emit("delegate_refused", item=seed, detail=gone)
                     _remember_refused(wave, seed, gone, "unavailable")

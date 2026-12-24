@@ -284,6 +284,21 @@ publishes the branch and simply has nobody to hand the receipt to. A tree whose 
 uncommitted file was the seat is still not published: `ONLY_CREDENTIAL` is not `SALVAGED`, and
 a pushed empty branch per dead child would make every crash look like work.
 
+### Blocks
+
+A block is one item whose description carries a fenced `block` section: JSON with `pieces`, each
+with an `id`, a `job`, `touchpoints`, a `check` and an `owner` (`parent` or `subagent`) — the
+shape decompose proposes. The drain hands it to one child, the block parent:
+
+- at tier `frontier` or above, whatever `--tier` or the brief says. With no lane there, the item
+  is refused by name; it is never run on a cheap lane, and never batched with another item.
+- with every piece's path declared on the item first, so its reservation covers the block.
+- with a wall clock of `--child-wall-clock` plus half of it again per piece, up to six times it.
+
+The commit that finishes a piece ends with `Block-Piece: <item>/<piece>`. A parent that is
+stopped is salvaged like any child, and the next one resumes the branch and is told which pieces
+those lines mark done. A `block` section that cannot be read is refused, not built as a plain item.
+
 ### Worktrees nobody is supervising any more
 
 Adoption only reaches the trees of the lock it takes. `reap` runs inside the supervisor that

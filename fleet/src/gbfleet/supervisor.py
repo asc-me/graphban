@@ -38,6 +38,7 @@ from .heartbeat import keep as keep_leases
 from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
+from . import block as block_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
@@ -337,6 +338,9 @@ class Wave:
     #: The supervisor still decides nothing on the ledger with it, but it does refuse to
     #: open a PR for such a branch (GRPH-949, `_refuse_proposal`).
     undeclared: dict[str, list[str]] = field(default_factory=dict)
+    #: branch -> the commit its `touched` was last measured from (GRPH-2888), so a hold can
+    #: say it. Absent means the measurement did not record one.
+    measured_from: dict[str, str] = field(default_factory=dict)
     #: id -> declared touchpoints, as they stood when work was handed out. NOT the operand
     #: `_note_touchpoints` compares against: that is the item as it stands at reap (GRPH-1025).
     #: This is the fallback for when the item cannot be read then.
@@ -1385,6 +1389,10 @@ def start_one(
     # outcome. `prepare` no-ops when `.gbagent.toml` has no [setup]; a setup that
     # fails refuses the spawn (SetupFailed ⊂ ConfigRefused).
     prepare(tree.path)
+    if seat.block is not None and seat.item:
+        # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
+        # one is told which pieces that one finished.
+        seat = replace(seat, block_done=block_mod.done_pieces(tree.path, seat.item, seat.block))
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1394,6 +1402,18 @@ def start_one(
         shim_dir=shim_mod.build(workspace / "shim", deny=deny, allow=allow),
     )
     child.role = seat.role
+    if seat.block is not None:
+        # Before `on_spawned`, which persists the child: a takeover has to read this cap.
+        child.wall_clock_cap = seat.block.wall_clock(limits.child_wall_clock)
+        done = seat.block_done
+        observe.emit(
+            "block_parent", item=seat.item or "", branch=tree.branch,
+            pieces=len(seat.block.pieces), done=None if done is None else list(done),
+            wall_clock=child.wall_clock_cap,
+            detail=(f"{seat.item}: block of {len(seat.block.pieces)} pieces, "
+                    + ("finished pieces unread" if done is None
+                       else f"{len(done)} already done")
+                    + f"; its parent may run {child.wall_clock_cap:.0f}s"))
     if on_spawned is not None:
         on_spawned(child)
     # Through `_roster`, not straight to the client: this is where the partition ceiling
@@ -3252,7 +3272,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
         # Measured AFTER the salvage, deliberately, exactly as `_reap_all` does: measuring
         # first would miss the work that was most at risk of being lost.
         try:
-            git_paths = tp_mod.measure(tree)
+            git_paths = _measure(wave, tree)
         except (ValueError, OSError) as exc:
             wave.failures.append(f"{child.branch}: {exc}")
             git_paths = None
@@ -3485,6 +3505,20 @@ def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
                  kind="behind_conflict", branch=branch, reason=brief)
 
 
+def _measure(wave: Wave, tree: Worktree) -> list[str]:
+    """`touchpoints.measure`, remembering which commit it measured from (GRPH-2888)."""
+    wave.measured_from.pop(tree.branch, None)
+    measured = tp_mod.measure(tree)
+    wave.measured_from[tree.branch] = tp_mod.own_base(tree)
+    return measured
+
+
+def _from_base(wave: Wave, branch: str) -> str:
+    """What a hold message adds to say its base, or "" when none was recorded."""
+    base = wave.measured_from.get(branch) or ""
+    return f" (measured from {base[:12]})" if base else ""
+
+
 def _held_for_undeclared(wave: Wave, child: Child, repo: Path, items: list[str],
                          client: Graphban | None) -> bool:
     """Whether a RUNNING child's item in `review` was sent back for undeclared files (GRPH-1591).
@@ -3503,13 +3537,12 @@ def _held_for_undeclared(wave: Wave, child: Child, repo: Path, items: list[str],
     """
     tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
     try:
-        measured = tp_mod.measure(tree)
+        measured = _measure(wave, tree)
     except (ValueError, OSError) as exc:
         _note_once(wave, f"{child.branch}: touchpoints not measured before review ({exc})")
         return False
     wave.touched[child.branch] = tp_mod.including_stream(
         child.adapter, measured, child.stdout_text())
-    wave.undeclared.pop(child.branch, None)
     _note_touchpoints(wave, child, client)
     missing = wave.undeclared.get(child.branch) or []
     mode, observing = _undeclared_rule(client)
@@ -3555,7 +3588,8 @@ def _hold_undeclared(wave: Wave, client: Graphban | None, items: list[str], bran
     ids = ", ".join(items)
     brief = (
         f"Branch {branch} changed file(s) outside every declared touchpoint: "
-        f"{_shown(missing)}. No PR is opened for it, so {ids} cannot be reviewed. "
+        f"{_shown(missing)}{_from_base(wave, branch)}. No PR is opened for it, "
+        f"so {ids} cannot be reviewed. "
         "Remove the file(s) from the branch and commit, or, if they belong to the item, "
         "declare them with update_item(touchpoints=[...]) and a note; run "
         "`gbfleet check-touchpoints` and move the item to review again."
@@ -3590,7 +3624,12 @@ def _note_touchpoints(wave: Wave, child: Child, client: Graphban | None = None) 
     Both findings are recorded on the wave and printed by `report`. The supervisor writes
     nothing to the ledger with them — what "collides" means belongs to the server — but an
     UNDECLARED branch is not proposed as a PR (GRPH-949, `_refuse_proposal`).
+
+    The branch's earlier finding is dropped first (GRPH-2888). A running child is measured
+    at its push and again at reap, and a finding that only ever got set outlived the head it
+    was about: a branch measured clean at reap was refused for what an earlier head changed.
     """
+    wave.undeclared.pop(child.branch, None)
     measured = wave.touched.get(child.branch) or []
     if not measured:
         return
@@ -3654,7 +3693,8 @@ def _undeclared_on(wave: Wave, client: Graphban | None, child, branch: str,
         # A wait naming the files, so the planner can widen the touchpoints.
         observe.emit("wait", branch=branch, kind="proposal_held_undeclared",
                      detail="held back from a PR: changed file(s) outside every "
-                            "declared touchpoint: " + ", ".join(missing[:8]))
+                            "declared touchpoint: " + ", ".join(missing[:8])
+                            + _from_base(wave, branch))
     return missing
 
 
@@ -4410,13 +4450,12 @@ def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
     """
     tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
     try:
-        measured = tp_mod.measure(tree)
+        measured = _measure(wave, tree)
     except (ValueError, OSError) as exc:
         _note_once(wave, f"{child.branch}: touchpoints not measured before push-propose ({exc})")
         return True  # unread is not a clean declaration
     wave.touched[child.branch] = tp_mod.including_stream(
         child.adapter, measured, child.stdout_text())
-    wave.undeclared.pop(child.branch, None)
     _note_touchpoints(wave, child, client)
     missing = wave.undeclared.get(child.branch) or []
     if not missing:
@@ -4551,7 +4590,7 @@ def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
             continue
         tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
         try:
-            measured = tp_mod.measure(tree)
+            measured = _measure(wave, tree)
         except (ValueError, OSError) as exc:
             _note_once(wave, f"{branch}: touchpoints not measured before review ({exc})")
             continue
@@ -4992,7 +5031,8 @@ def _refuse_proposal(wave: Wave, branch: str, *, undeclared_mode: str = "hold") 
     missing = wave.undeclared.get(branch) or []
     if missing and undeclared_mode != "warn":
         shown = ", ".join(missing[:5]) + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else "")
-        reasons.append(f"changed file(s) outside every declared touchpoint: {shown} "
+        reasons.append(f"changed file(s) outside every declared touchpoint: {shown}"
+                       f"{_from_base(wave, branch)} "
                        "(declare them with update_item(touchpoints=[...]) and a note; "
                        "`gbfleet check-touchpoints` runs this gate before the child exits)")
     stale = wave.stale.get(branch)
@@ -7574,7 +7614,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
         # left uncommitted, so the branch now holds the whole of what it did. Measuring
         # before would miss exactly the work that was most at risk.
         try:
-            git_paths = tp_mod.measure(tree)
+            git_paths = _measure(wave, tree)
         except ValueError as exc:
             # Not silently empty. "We could not measure" and "it changed nothing" are
             # different answers and only one of them is reassuring.

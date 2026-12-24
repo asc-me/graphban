@@ -32,6 +32,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import block as block_mod
 from .hostos import restrict_to_owner
 
 #: PRD-22 D-b. A spawned child is a separate PROCESS, not a subagent inside the
@@ -149,6 +150,12 @@ class Seat:
     #: is then byte-identical. Last field, so a seat built positionally anywhere keeps its
     #: meaning.
     batch: tuple = ()
+    #: The block this seat's item is (GRPH-2837), and the pieces its branch already records as
+    #: finished: None when the branch could not be read. Set by the drain from the item, and
+    #: by `start_one` from the worktree. None on a plain item, whose instruction is then
+    #: byte-identical. Last fields, so a seat built positionally anywhere keeps its meaning.
+    block: "block_mod.Block | None" = None
+    block_done: tuple | None = ()
 
     def mcp_config(self, name: str = "graphban") -> dict:
         """The vendor-neutral core of every adapter's config file.
@@ -598,6 +605,8 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                  f"{', '.join(conflicts)}. It was not merged. Before anything else run "
                  f"`git merge {behind_ref or 'main'}` (no rebase, no force-push), resolve "
                  "keeping both sides, and commit. Your copy of AGENTS.md may be stale until you do.")
+    if seat.block is not None and seat.item:
+        text += "\n\n" + block_mod.clause(seat.block, seat.item, seat.block_done, subagents)
     clause = subagent_clause(subagents, batch=bool(batch))
     if clause:
         text += "\n\n" + clause

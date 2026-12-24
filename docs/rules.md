@@ -183,6 +183,32 @@ template arrives. The rule reaches a box through the signed rule-pack feed (prim
 stage Plan, default `on`, `paths` = the list above, `generator` = `""`); the feed lives outside
 this repo and needs that template added. The primitive exists from primitive API 1.14.0.
 
+## `plan.review_holds` — what an item in review keeps from its siblings (GRPH-2841)
+
+An item in `review` does not stop another item that shares its files from being built, whether or
+not a reviewer is on it. The overlap is reported on the sibling's cluster (`soft_overlap`, with
+`review: true` and the `live_holder`), and the drain logs it and spawns. The exception is a path
+git cannot merge. A sibling that shares one is not claimable until the item leaves review, and the
+review cluster names it under `held`.
+
+A per-project library rule (stage Plan, level `checked`) with one param, `paths`: exact paths, a
+`/`-ending prefix, or globs. A project that sets it gets exactly its list. One that has not gets
+`**/alembic/versions`, `**/alembic/versions/*`, `**/migrations` and `**/migrations/*`, plus its own
+`build.generated_files` list, which on Graphban's own project includes
+`backend/tests/shard_weights.json`. The hold is on the overlap: two items that each add a
+*different* migration file still build together, and the merger renumbers them (GRPH-2608). Switched
+off or observing, the rule holds nothing; `plan.exclusive_areas` still holds its own paths.
+
+The hold is computed over the work a read covers, so a `--prd` or `--line` drain sees the review
+items of that scope only.
+
+A box whose pack does not carry the rule reads the default. Until the pack does, a project changes
+the list through `build.generated_files` (what else is held) and `plan.exclusive_areas`. The rule
+reaches a box through the signed rule-pack feed (primitive `review_holds`, level `checked`,
+enforcer `app/services/collision.py`; template `plan.review_holds`, stage Plan, default `on`,
+`paths` = the four globs above); the feed lives outside this repo and needs that template added.
+The primitive exists from primitive API 1.15.0.
+
 ## `merge.done_predicates` — predicates `done` requires (GRPH-1426)
 
 Stage Merge, primitive `done_predicates` (enforced), one param, `predicates` (a list of names).
@@ -280,12 +306,13 @@ A project can only *change* a rule once the box's pack carries it.
 | `plan.path_classes` | 0.5.0 | 1.9.0 | the first release carrying GRPH-1496 |
 | `memory.write_mode` (`mode`) | 0.6.0 | 1.10.0 | 2026.11.35 |
 | `plan.shared_files` | not in a pack yet | 1.14.0 | the first release carrying GRPH-2610 |
+| `plan.review_holds` | not in a pack yet | 1.15.0 | the first release carrying GRPH-2841 |
 
 `gitops.merge_method` is a gitops field, not a library rule, and needs no template.
 
 ## Primitive stage and direction (P91 S1)
 
-Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.14.0)
+Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.15.0)
 declares a `stage` (one of the seven) and an `on_direction`: whether switching the rule on
 `tighten`s or `loosen`s what agents may do (`generated_files` and `shared_files` loosen; the rest
 tighten). A param
