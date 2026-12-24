@@ -83,6 +83,11 @@ class User(Base):
     # refresh token stops working immediately instead of living to its 14d expiry (AL-59).
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Quick-start UI progress (GRPH-P67 §6): {quickstart_finished_at, quickstart_dismissed_at,
+    # tour_completed_at, tour_skipped_stops, org_requested_at}. NULL = a new user who has not
+    # started. It is progress of the DIALOG only — a setup step's tick is read from server
+    # state (services/setup.py), never from this.
+    onboarding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     memberships: Mapped[list[Membership]] = relationship(back_populates="user")
     api_keys: Mapped[list[ApiKey]] = relationship(back_populates="user")
@@ -150,6 +155,9 @@ class Project(Base):
     share_global_memory: Mapped[bool] = mapped_column(Boolean, default=True)
     auto_extract: Mapped[bool] = mapped_column(Boolean, default=True)
     mcp_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # The human decisions guided setup cannot read from state (GRPH-P67 §6): {workspace_confirmed_at,
+    # offline, server: {where, address}}. Written only by POST /projects/{id}/setup/confirm.
+    setup_decisions: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # The credential this project uses for chat, overriding the deployment default (PRD-25).
     # S1 creates the column and never writes it: the resolver honours it so the ordering is
@@ -562,6 +570,11 @@ class Item(Base):
     #: which is enforced by which ROUTE carries the field rather than by a check: the REST
     #: patch takes a bearer JWT and no agent credential reaches it.
     reach: Mapped[str] = mapped_column(String, default="repo", server_default="repo")
+    #: What KIND of change this is: `feature`, `fix`, `chore`, or empty = NOT RECORDED
+    #: (GRPH-1358), so a release can say which of its changes are new features. Empty is not
+    #: "not a feature": rows that predate the column stay empty, because guessing would put a
+    #: confident wrong answer in the release notes. Values: `services/items.py:KINDS`.
+    kind: Mapped[str] = mapped_column(String, default="", server_default="")
     effort: Mapped[int] = mapped_column(Integer, default=0)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     blocker: Mapped[str] = mapped_column(String, default="")
@@ -2295,7 +2308,7 @@ class TrackerMirror(Base):
     The hub stores the latest snapshot of each mirrored issue. Reconcile diffs
     incoming Linear state against this to detect external edits. Tracker-owned
     fields (title, description, status, assignee) apply on the hub immediately;
-    AgentLedger-only fields (local links, provenance, memory) are never overwritten.
+    Graphban-only fields (local links, provenance, memory) are never overwritten.
     """
 
     __tablename__ = "tracker_mirror"
@@ -3200,10 +3213,10 @@ class LlmCallSpan(Base):
 
 
 class TrackerLink(Base):
-    """A link between an external tracker (Linear, later Jira) and an AgentLedger
+    """A link between an external tracker (Linear, later Jira) and a Graphban
     project, scoped to the org (PRD-10 / GRPH-186).
 
-    When linked, the tracker is AUTHORITATIVE: AgentLedger mirrors read-heavy and
+    When linked, the tracker is AUTHORITATIVE: Graphban mirrors read-heavy and
     writes back only canonical status transitions, comments/links, and the
     triage-board assignee. The authority flag and field-mapping config live per link.
 
@@ -3223,12 +3236,12 @@ class TrackerLink(Base):
     tracker_team_id: Mapped[str] = mapped_column(String)
     # Display name cached from the tracker (e.g. "Platform Eng").
     tracker_team_name: Mapped[str] = mapped_column(String, default="")
-    # When true, the tracker is authoritative — AgentLedger mirrors read-heavy and
+    # When true, the tracker is authoritative — Graphban mirrors read-heavy and
     # writes back only the constrained set (status, comments/links, assignee).
     authority: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=true(), nullable=False
     )
-    # Per-link field mapping: which tracker fields map to which AgentLedger fields.
+    # Per-link field mapping: which tracker fields map to which Graphban fields.
     # Explicitly lossy and configurable. Empty dict = defaults.
     field_mapping: Mapped[dict] = mapped_column(JSON, default=dict)
     # Whether write-backs post a Linear comment attributing the acting human.

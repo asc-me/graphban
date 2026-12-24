@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 339 of the 339. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 342 of the 342. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -42,6 +42,8 @@ Five public surfaces are mounted on the org host: `/{path_id}/feedback`,
 | POST | `/api/auth/me/password` | JWT | Change the caller's password. Bumps `token_version`, so every previously issued token stops working, including the caller's, and returns a fresh pair so the caller stays signed in |
 | GET | `/api/auth/me` | JWT | Current user |
 | GET | `/api/auth/me/memberships` | JWT | Current user's project access |
+| GET | `/api/auth/me/onboarding` | JWT | `{onboarding}`: the caller's quick-start progress (`quickstart_finished_at`, `quickstart_dismissed_at`, …), readable before any project exists. `null` is a new user, which is what opens the quick-start dialog; existing users were backfilled as finished. UI progress only — no setup step reads it (GRPH-1361) |
+| PATCH | `/api/auth/me/onboarding` | JWT | `{mark: quickstart_finished\|quickstart_dismissed\|tour_completed}` stamps `<mark>_at` and returns the merged document. Finish clears the top-bar chip; Finish later stops the dialog opening by itself. `tour_completed` (the app tour's Finish) also takes `skipped_stops`, the `data-tour` ids that user's nav had no anchor for, stored as `tour_skipped_stops` (at most 20 ids of 1–40 characters; GRPH-1363). Any other mark or field, or `skipped_stops` with another mark, is 422 (GRPH-1361) |
 | GET | `/api/auth/me/preferences` | JWT | This user's UI preference document (PRD-60 D1): `{saved, preferences}`. `saved: false` means the server has never held one — **not** the same answer as `saved: true` with `{}`, which means an empty document was written on purpose. The document comes back exactly as stored, with no server-side defaults filled in |
 | PUT | `/api/auth/me/preferences` | JWT | Replace the whole document; last write wins across devices. Keys: `nav.collapsed`, `plan.condensed`, `tracker.layout` (`board`\|`list`), `tracker.board.columns` (`{status: shown\|collapsed\|hidden}`, keyed by real item statuses), `views.{tracker,prds}.saved[]` (`{id,label,status,window,hide}`) and `views.{tracker,prds}.default`. An unknown key — at any depth — or a value outside its vocabulary is 422 naming the field. A key not sent stays absent rather than materialising as a default. **Migration contract for clients:** the server copy wins. If `saved` is false, upload your localStorage values once and then stop writing them locally; if it is true, upload nothing and read the server copy — which is what stops a second device flattening the first one's layout. Not reachable with an agent API key: these are a human's UI settings |
 
@@ -55,6 +57,8 @@ Five public surfaces are mounted on the org host: `/{path_id}/feedback`,
 | GET | `/api/projects/tag-suggestion` | JWT | A free tag derived from a project name (`?name=`). Prefills the creation form |
 | GET | `/api/projects/tag-check` | JWT | `{tag, available, reason}` for live form feedback (`?tag=`) |
 | GET | `/api/projects/{id}/counts` | JWT | The badge numbers the shell renders, a few integers instead of the four full lists |
+| GET | `/api/projects/{id}/setup` | JWT | The quick-start checklist, steps ⓪–④ plus step 5 (③ Connect your agent: ✓ only when a live `quickstart`-origin key for the project has `last_used`, with `proof: first_call`; `setup_project` still shows ①–④ only), each as `{step, status, detail, how}` with `status` done\|pending\|unknown (a check that could not run is `unknown` with a `reason`, never `done`), plus `offline` and the caller's `onboarding`. Ticks are server state; `onboarding` is dialog progress only (GRPH-1360) |
+| POST | `/api/projects/{id}/setup/confirm` | JWT (write) | Stores one human decision: `{decision: workspace}`, `{decision: offline}` or `{decision: server, where: this_computer\|dedicated_server, address}`. Anything else is 422. Each is audited as a `setup_confirm` event (GRPH-1360) |
 | POST | `/api/projects/{id}/retag` | JWT (write) | Move the project's tag. One UPDATE + one tag-history row + one audit event; **no other row in the database changes**. Retired tags are never reusable |
 | PATCH | `/api/projects/{id}` | JWT | Update project config. **Not** the tag — changing that has to record tag history |
 | GET | `/api/projects/{id}/members` | JWT | List members (role/access) |
@@ -565,8 +569,8 @@ an edit there would be undone by the next recompute.
 
 ## Tracker links (hosted only, PRD-10 / GRPH-186)
 
-A link between an external tracker (Linear first) and an AgentLedger project, scoped to the
-org. When linked, the tracker is authoritative: AgentLedger mirrors read-heavy and writes
+A link between an external tracker (Linear first) and a Graphban project, scoped to the
+org. When linked, the tracker is authoritative: Graphban mirrors read-heavy and writes
 back only canonical status transitions, comments/links, and the triage-board assignee.
 
 | Method | Path | Purpose |
@@ -650,7 +654,7 @@ Two response fields carry a distinction the UI depends on:
 | Method | Path | Auth |
 | --- | --- | --- |
 | GET | `/api/api-keys` | JWT |
-| POST | `/api/api-keys` | JWT (plaintext returned once). Optional `origin`: `web`, `gban_setup`, `gban_swamp_setup` or `fleet` (anything else is 422); omitted stores NULL (unknown), and the key is returned with `origin` on every read |
+| POST | `/api/api-keys` | JWT (plaintext returned once). Optional `origin`: `web`, `gban_setup`, `gban_swamp_setup`, `fleet` or `quickstart` (anything else is 422); omitted stores NULL (unknown), and the key is returned with `origin` on every read |
 | POST | `/api/api-keys/{id}/rotate` | JWT — body `{expires_in_days}`; mints an identical replacement (name, scopes, roles, tool_tiers, posture, project, origin) and revokes the old row in ONE transaction; plaintext returned once. 404 for another user's or a missing row; 409 for a revoked row, a `sync` row, a fleet-wave row, or a `gban_setup` / `gban_swamp_setup` row (rerun the command instead) |
 | DELETE | `/api/api-keys/{id}` | JWT — **revokes**; the row stays, marked `revoked`, and authenticates no one |
 

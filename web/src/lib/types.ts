@@ -1,5 +1,7 @@
 export type Status = "backlog" | "next" | "in_progress" | "review" | "done" | "blocked";
 export type Fidelity = "low" | "high";
+/** What kind of change an item is (GRPH-1358); `""` = not recorded, NOT "not a feature". */
+export type ItemKind = "feature" | "fix" | "chore" | "";
 /**
  * Where an item's work lands (GRPH-832). `repo` changes files in a worktree; `deploy` acts on
  * a running system and is refused to every spawned agent, on every path. Only a signed-in
@@ -74,6 +76,50 @@ export interface AppConfig {
   hosted_mode: boolean;
   signup_mode: SignupMode;
 }
+
+/**
+ * The caller's quick-start progress (GRPH-P67 D6/D8). UI facts only — never evidence that a
+ * setup step happened. `null` is a new user who has not started; existing users were
+ * backfilled with `quickstart_finished_at`.
+ */
+export interface Onboarding {
+  quickstart_finished_at?: string;
+  quickstart_dismissed_at?: string;
+  tour_completed_at?: string;
+  tour_skipped_stops?: string[];
+  org_requested_at?: string;
+}
+
+export type OnboardingMark = "quickstart_finished" | "quickstart_dismissed";
+
+/** Three states, never two: `unknown` is a check that could not run, and is never shown ✓. */
+export type SetupStatus = "done" | "pending" | "unknown";
+
+/** One step of GET /api/projects/{id}/setup. Steps 0–4 are server state (GRPH-1360). */
+export interface SetupStep {
+  step: number;
+  name: string;
+  status: SetupStatus;
+  detail: string;
+  how: string;
+  /** Present when `status` is `unknown`: why the check could not run. */
+  reason?: string;
+  /** Step 5 (③ Connect) only, when done: what proved it. */
+  proof?: "first_call";
+}
+
+export interface ProjectSetup {
+  project_id: string;
+  /** "Stay offline" was chosen and recorded — a decision, not an unset default. */
+  offline: boolean;
+  steps: SetupStep[];
+  onboarding: Onboarding | null;
+}
+
+export type SetupConfirm =
+  | { decision: "workspace" }
+  | { decision: "offline" }
+  | { decision: "server"; where: "this_computer" | "dedicated_server"; address?: string };
 
 /** GET /api/platform/update-check (P32). `unknown` is not current. */
 export type UpdateCheckState = "current" | "available" | "unknown";
@@ -649,6 +695,8 @@ export interface Item {
   prd_id: string | null;
   prd_section: string;
   fidelity: Fidelity;
+  /** Always sent by the server; optional only so fixtures predating it still type-check. */
+  kind?: ItemKind;
   /** Where this item's work lands (GRPH-832). `deploy` is refused to every spawned agent. */
   reach: Reach;
   created_at: string;
@@ -1097,7 +1145,7 @@ export interface ApiKey {
   origin?: ApiKeyOrigin | null;
 }
 
-export type ApiKeyOrigin = "web" | "gban_setup" | "gban_swamp_setup" | "fleet";
+export type ApiKeyOrigin = "web" | "gban_setup" | "gban_swamp_setup" | "fleet" | "quickstart";
 
 export interface ApiKeyCreated extends ApiKey {
   plaintext: string;
