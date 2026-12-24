@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from gbfleet import block as block_mod, mcp, observe, propose as propose_mod, supervisor as sup
+from gbfleet import block as block_mod, mcp, observe
+from gbfleet import pieces as pieces_mod, propose as propose_mod, supervisor as sup
 from gbfleet.block import block_of, bounced_pieces, done_pieces, reopen, with_bounce
 from gbfleet.client import ToolFailed
 from gbfleet.seat import (BATCH_INSTRUCTION, BLOCK_REVIEW, BOUND_INSTRUCTION,
@@ -43,6 +44,8 @@ def _text(*ids) -> str:
     return f"Build.\n\n```block\n{json.dumps({'pieces': _pieces(*ids)})}\n```\n"
 
 
+HANDED = [{**p, "owner": "subagent", "check": {"kind": "test", "path": "t.py"}}
+          for p in _pieces("P1", "P2")]
 DESCRIBED = {"description": _text("P1", "P2", "P3")}
 BLOCK = block_of(DESCRIBED)
 
@@ -111,6 +114,19 @@ def test_only_the_named_piece_is_reopened_and_only_once_per_bounce(git_repo):
     assert reopen(git_repo, ITEM, with_bounce(
         BLOCK, _bounced("Pieces: P2", ("bounced", "bounced")))) == ""
     assert done_pieces(git_repo, ITEM, BLOCK) == ("P1", "P3")
+
+
+def test_a_reopened_piece_may_go_to_a_subagent_again_and_a_finished_one_may_not(git_repo):
+    """`gbfleet piece run` reads the same record, so it needs no word from the bounce."""
+    text = f"```block\n{json.dumps({'pieces': HANDED})}\n```\n"
+    block = block_of({"description": text})
+    _finish(git_repo, "P1", "P2")
+    reopen(git_repo, ITEM, with_bounce(block, _bounced("Pieces: P2")))
+    handout = pieces_mod.Handout(item=ITEM, block=block, lanes=())
+    done = done_pieces(git_repo, ITEM, block)
+    assert [p.id for p in pieces_mod.select(handout, done, [])[0]] == ["P2"]
+    wanted, [refused] = pieces_mod.select(handout, done, ["P1"])
+    assert wanted == [] and refused.piece == "P1"
 
 
 def test_a_reopen_takes_nothing_the_index_holds_and_a_bounce_naming_none_reopens_none(git_repo):

@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
+from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
@@ -1407,6 +1408,9 @@ def start_one(
         if unwritten and seat.block_done:
             seat = replace(seat, block_done=tuple(
                 p for p in seat.block_done if p not in seat.block.bounced))
+        seat = _hand_block_to(tree, seat, limits.subagents)
+    else:
+        _take_block_from(tree, seat)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
@@ -1452,6 +1456,37 @@ def start_one(
         stop(child, Reason.SERVER_ERROR)
         raise
     return child
+
+
+def _hand_block_to(tree: Worktree, seat: Seat, subagents: int | None) -> Seat:
+    """Leave the block where `gbfleet piece` reads it in the parent's worktree (GRPH-2838).
+
+    The parent's shell has no credential to read the item with, so the block, the lanes its
+    subagents may run on and the run's cap are written beside the checkout. When that
+    cannot be written the seat goes on with no lanes: the parent is told its pieces cannot
+    be handed out, rather than told to run a command that has nothing to read.
+    """
+    try:
+        pieces_mod.write(tree.path, seat.item or "", seat.block, seat.lanes, subagents)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_unwritten", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item}: its pieces cannot be handed to subagents: {exc}")
+        return replace(seat, lanes=())
+    return seat
+
+
+def _take_block_from(tree: Worktree, seat: Seat) -> None:
+    """Remove the block an earlier item left beside this checkout (GRPH-2838).
+
+    A slot's worktree is used again, and `gbfleet piece` reads whatever is there: without
+    this the next child in the slot could hand out the last block's pieces.
+    """
+    try:
+        pieces_mod.clear(tree.path)
+    except pieces_mod.PiecesError as exc:
+        observe.emit("block_pieces_left", item=seat.item or "", branch=tree.branch,
+                     detail=f"{seat.item or tree.branch}: an earlier block is still beside "
+                            f"this checkout, and `gbfleet piece` would read it: {exc}")
 
 
 def registration_window(limits: Limits, launch: Launch) -> float:

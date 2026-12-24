@@ -156,6 +156,10 @@ class Seat:
     #: byte-identical. Last fields, so a seat built positionally anywhere keeps its meaning.
     block: "block_mod.Block | None" = None
     block_done: tuple | None = ()
+    #: `(tier, adapter, model, effort)` for each tier this run can start a piece's subagent
+    #: on (GRPH-2838). Set by the drain beside `block`; empty when it mapped none, and the
+    #: parent is then told its pieces cannot be handed out. Last field, as above.
+    lanes: tuple = ()
 
     def mcp_config(self, name: str = "graphban") -> dict:
         """The vendor-neutral core of every adapter's config file.
@@ -617,7 +621,8 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                  f"`git merge {behind_ref or 'main'}` (no rebase, no force-push), resolve "
                  "keeping both sides, and commit. Your copy of AGENTS.md may be stale until you do.")
     if seat.block is not None and seat.item:
-        text += "\n\n" + block_mod.clause(seat.block, seat.item, seat.block_done, subagents)
+        text += "\n\n" + block_mod.clause(seat.block, seat.item, seat.block_done, subagents,
+                                           seat.lanes)
     clause = subagent_clause(subagents, batch=bool(batch))
     if clause:
         text += "\n\n" + clause

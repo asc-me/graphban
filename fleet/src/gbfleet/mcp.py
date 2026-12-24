@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import block as block_mod
+from . import pieces as pieces_mod
 from . import worktree as wt_mod
 from .adapters import AdapterError, Tuning
 from .tiers import TierTable
@@ -747,7 +748,10 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                                          fleet.matrix, effort=effort)
         seat = Seat(shared=dict(fleet.shared or {}),
                     code=code, server_url=fleet.client.base_url, api_key=fleet.client.api_key,
-                    item=(args.get("item") or None), declare=declare, block=block)
+                    item=(args.get("item") or None), declare=declare, block=block,
+                    # GRPH-2838. The `--tier` lanes only: a spawn by hand resolves no
+                    # other tier than the one it was asked for.
+                    lanes=pieces_mod.lanes_for(fleet.tiers) if block is not None else ())
         # PRD-38 D3, the launch post: what this supervisor resolved, sent BEFORE the child
         # starts and keyed by the seat, because no delegation is linked yet. Fire-and-forget
         # inside the client — a measurement that could fail a spawn would be a bad bargain,
