@@ -83,6 +83,17 @@ OUTCOMES = ("signed_off", "bounced", "blocked", "released", STALE_BASE_OUTCOME)
 CHECKLISTS = ("mcp_tool", "migration", "frontend", "docs")
 
 
+#: GRPH-2824. The tail of the blocker gbfleet writes when the remote refuses the drain's own
+#: token for a finished branch (`gbfleet.until_merge.PUSH_HOLD_MARK`). The work is built and
+#: unreviewed, so the attempt has not ended: it stays open for the sign-off or bounce to come.
+PUSH_HOLD_MARK = "[gbfleet push hold]"
+
+
+def push_hold_block(text: str) -> bool:
+    """True when a block is the drain's, for a branch its token may not push."""
+    return PUSH_HOLD_MARK in (text or "")
+
+
 def stale_base_block(text: str) -> bool:
     """True when a block says the drain handed the child a base that predates the merge.
 

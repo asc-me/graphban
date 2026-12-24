@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.errors import Refused
+from app.services.delegation import PUSH_HOLD_MARK, push_hold_block
 from app.services.items import blocker_names_person_or_decision, refuse_unnamed_blocker
 
 FLEET = Path(__file__).resolve().parents[2] / "fleet" / "src" / "gbfleet"
@@ -38,6 +39,7 @@ KNOWN_WRITERS = {
     # sentence to the server rule.
     ("supervisor.py", "text"),
     ("until_merge.py", "external_hold_text(checks)"),
+    ("until_merge.py", "push_hold_text(probe.detail, probe.remedy)"),
     ("until_delegate.py", "text"),
     ("until_notices.py", "text"),
     ("until_review.py", "f'planner decision: duplicate or superseded — {detail}'"),
@@ -229,6 +231,18 @@ def test_external_check_hold_mark_is_a_gbfleet_hold():
     mark = _module_str("until_merge.py", "EXTERNAL_HOLD_MARK")
     assert _accepted(mark), mark
     assert _returns_use(_function("until_merge.py", "external_hold_text"), "EXTERNAL_HOLD_MARK")
+
+
+def test_push_hold_is_accepted_and_carries_the_mark_the_server_reads():
+    """GRPH-2824. `delegation.push_hold_block` keeps the builder's attempt open on this mark.
+    Two spellings would leave both suites green and record a failed attempt again."""
+    mark = _module_str("until_merge.py", "PUSH_HOLD_MARK")
+    assert mark == PUSH_HOLD_MARK
+    assert _returns_use(_function("until_merge.py", "push_hold_text"), "PUSH_HOLD_MARK")
+    text = _rendered("until_merge.py", "push_hold_text", {"PUSH_HOLD_MARK": mark})
+    assert blocker_names_person_or_decision(text), text
+    assert _accepted(text), text
+    assert push_hold_block(text), text
 
 
 def test_planner_decision_blocker_names_a_decision():

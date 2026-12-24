@@ -47,7 +47,7 @@ from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
 from .seat import codes_from_text, parse_seat_line
 from .state import NotARepository, UnsupportedPlatform, repo_root, state_root
-from .worktree import SEAT_FILES, _tracked_at
+from .worktree import SEAT_FILES, _tracked_at, needs_workflow_scope
 
 PASS = "PASS"  # nosec B105 — a check verdict, not a password
 FAIL = "FAIL"
@@ -316,10 +316,19 @@ READ_ONLY_REMEDY = ("allow write access on the deploy key (repository Settings >
                     "https remote URL; see docs/fleet-remote.md")
 KEY_REMEDY = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
 
+#: GRPH-2824. The fixed sentences for a push refused because it changes a workflow file and
+#: the token may not. The drain writes them as an item's blocker, so they must not read as a
+#: builder waiting on CI (`until_merge.is_builder_ci_blocker`), which reopens the item.
+WORKFLOW_SCOPE_DETAIL = ("the remote refuses this host's token for a branch that changes a "
+                         "workflow file (the token has no `workflow` scope)")
+WORKFLOW_SCOPE_REMEDY = ("give the drain's token the `workflow` scope (for a GitHub App, the "
+                         "Workflows write permission), or have a person push the branch")
+
 #: Causes `probe_push` names, in the words `until` logs on `push_denied`.
 PUSH_OK = "ok"
 PUSH_READ_ONLY = "read_only_deploy_key"
 PUSH_NO_CREDENTIAL = "no_credential"
+PUSH_WORKFLOW_SCOPE = "no_workflow_scope"
 PUSH_OTHER = "other"
 
 
@@ -330,10 +339,15 @@ def _read_only_answer(low: str) -> bool:
 
 
 def classify_push(returncode: int, text: str) -> tuple[str, str]:
-    """(status, detail) for a `git push --dry-run`. Fixed sentences only: git's own text can
-    carry a remote URL with a credential in it, so none of it is echoed."""
+    """(status, detail) for a `git push`. Fixed sentences only: git's own text can carry a
+    remote URL with a credential in it, so none of it is echoed.
+
+    The workflow-scope answer only comes from a real push: GitHub does not refuse a
+    `--dry-run` for it, so a passing probe does not rule it out (GRPH-2824)."""
     if returncode == 0:
         return PASS, "git push --dry-run succeeded"
+    if needs_workflow_scope(text):
+        return FAIL, WORKFLOW_SCOPE_DETAIL
     low = text.lower()
     if _read_only_answer(low):
         # GRPH-2640. Before the generic case: GitHub says "Permission to x denied to deploy
@@ -369,6 +383,8 @@ def check_push(report: Report, root: Path | None) -> None:
     remedy = ""
     if status == FAIL and detail == READ_ONLY_DETAIL:
         remedy = READ_ONLY_REMEDY
+    elif status == FAIL and detail == WORKFLOW_SCOPE_DETAIL:
+        remedy = WORKFLOW_SCOPE_REMEDY
     elif status == FAIL and "key" in detail:
         remedy = KEY_REMEDY
     elif status == FAIL:
@@ -417,11 +433,18 @@ def probe_push(root: Path, remote: str) -> PushProbe:
         return PushProbe(PUSH_OTHER,
                          f"git push --dry-run could not run ({type(exc).__name__})",
                          "run `gbfleet doctor` in the clone")
-    status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
+    return explain_push(proc.returncode, proc.stdout + proc.stderr)
+
+
+def explain_push(returncode: int, text: str) -> PushProbe:
+    """The cause, sentence and remedy for a push that already ran."""
+    status, detail = classify_push(returncode, text)
     if status == PASS:
         return PushProbe(PUSH_OK, detail)
     if detail == READ_ONLY_DETAIL:
         return PushProbe(PUSH_READ_ONLY, detail, READ_ONLY_REMEDY)
+    if detail == WORKFLOW_SCOPE_DETAIL:
+        return PushProbe(PUSH_WORKFLOW_SCOPE, detail, WORKFLOW_SCOPE_REMEDY)
     if "rejected the key" in detail:
         return PushProbe(PUSH_NO_CREDENTIAL,
                          "the remote refused this host's credential (no key or login it accepts)",
