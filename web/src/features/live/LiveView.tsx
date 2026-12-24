@@ -6,9 +6,11 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { Avatar } from "@/components/ui/avatar";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
-import { useConfig, useLive, useLiveFeed } from "@/lib/queries";
+import { useConfig, useEvents, useFleet, useLive, useLiveFeed } from "@/lib/queries";
 import { projectPath } from "@/lib/routes";
 import type {
+  Event,
+  FleetOverview,
   LiveAgent,
   LiveBoard,
   LiveDelegationRow,
@@ -39,6 +41,10 @@ export function LiveView() {
   const [params] = useSearchParams();
   const user = params.get("user");
   const { data, isLoading, isError, refetch } = useLive(activeId, user);
+  const { data: fleet } = useFleet(activeId);
+  const { data: events } = useEvents(activeId);
+  const [focusedAgent, setFocusedAgent] = React.useState<string | null>(null);
+  const [paused, setPaused] = React.useState(false);
   const fleetTo = config?.hosted_mode && active?.tag
     ? projectPath(active.tag, "fleet.v1")
     : "/fleet.v1";
@@ -47,6 +53,9 @@ export function LiveView() {
   const censusTotal = data?.user_counts.reduce((n, c) => n + c.total, 0) ?? 0;
   const emptyProject = !!data && data.users.length === 0 && !user;
   const emptyFilter = !!data && data.users.length === 0 && !!user;
+
+  const allAgents = data?.users.flatMap((u) => u.agents) ?? [];
+  const onlineAgents = allAgents.filter((a) => a.state !== "offline");
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -130,10 +139,28 @@ export function LiveView() {
             description="This person has credentials on the project but no agent has registered under their name yet."
           />
         ) : (
-          <div className="mx-auto flex max-w-3xl flex-col gap-5 p-5">
-            {data.users.map((u) => (
-              <UserBlock key={u.user_id ?? "unattributed"} user={u} board={data} projectId={activeId} />
-            ))}
+          <div className="flex flex-col gap-5 p-5">
+            <PresenceStrip
+              agents={onlineAgents}
+              servedAt={data.served_at}
+              focused={focusedAgent}
+              onFocus={setFocusedAgent}
+            />
+            <KpiRow board={data} fleet={fleet} agents={allAgents} />
+            <PlannerDesk fleet={fleet} agents={allAgents} />
+            <TicketsInMotion events={events?.results ?? []} servedAt={data.served_at} />
+            <EventStream
+              events={events?.results ?? []}
+              agents={allAgents}
+              focusedAgent={focusedAgent}
+              paused={paused}
+              onTogglePause={() => setPaused((p) => !p)}
+            />
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
+              {data.users.map((u) => (
+                <UserBlock key={u.user_id ?? "unattributed"} user={u} board={data} projectId={activeId} />
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -177,6 +204,454 @@ function offlineKind(a: LiveAgent): OfflineKind {
     return "held";
   }
   return a.branch_orphaned ? "orphan" : "quiet";
+}
+
+// ── PRD-47 S11: Observe planner desk ─────────────────────────────────────────
+
+/** Presence strip: one chip per online agent, role-coloured, click to focus. */
+function PresenceStrip({
+  agents, servedAt, focused, onFocus,
+}: {
+  agents: LiveAgent[];
+  servedAt: string;
+  focused: string | null;
+  onFocus: (id: string | null) => void;
+}) {
+  if (agents.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="online agents">
+      {agents.map((a) => {
+        const tone = ROLE_TONE[a.role ?? "all-in-one"] ?? "text-muted border-line-2";
+        const isFocused = focused === a.id;
+        return (
+          <button
+            key={a.id}
+            type="button"
+            aria-pressed={isFocused}
+            onClick={() => onFocus(isFocused ? null : a.id)}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition-all",
+              tone,
+              isFocused
+                ? "bg-surface-3 ring-1 ring-current"
+                : "hover:bg-surface-2",
+            )}
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 flex-none rounded-full",
+                a.state !== "offline" ? "bg-st-done hold-pulse" : "bg-faint",
+              )}
+              aria-hidden
+            />
+            <span className="truncate text-fg-2">
+              {a.label || a.id.slice(0, 8)}
+            </span>
+            <span className="max-w-[120px] truncate text-faint">
+              {a.status?.text || (a.last_call ? a.last_call.tool : "—")}
+            </span>
+            <span className="font-mono text-[9.5px] text-faint">
+              {ageLabel(a.last_seen_at, servedAt)}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** KPI row: online agents, in-progress, review queue, blocked. */
+function KpiRow({
+  board, fleet, agents,
+}: {
+  board: LiveBoard;
+  fleet: FleetOverview | undefined;
+  agents: LiveAgent[];
+}) {
+  const online = agents.filter((a) => a.state !== "offline").length;
+  const holdings = agents.flatMap((a) => a.holdings);
+  const inProgress = holdings.filter((h) => h.status === "in_progress").length;
+  const review = fleet?.review_queue?.length ?? holdings.filter((h) => h.status === "review").length;
+  const blocked = holdings.filter((h) => h.status === "blocked").length;
+
+  const kpis = [
+    { label: "online", value: online },
+    { label: "in progress", value: inProgress },
+    { label: "review", value: review },
+    { label: "blocked", value: blocked },
+  ];
+
+  return (
+    <div className="flex items-center gap-4" role="group" aria-label="key metrics">
+      {kpis.map((k) => (
+        <div key={k.label} className="flex items-baseline gap-1.5">
+          <span className="font-mono text-[18px] font-semibold text-fg">{k.value}</span>
+          <span className="font-mono text-[10px] uppercase tracking-wide text-faint">
+            {k.label}
+          </span>
+        </div>
+      ))}
+      <span className="font-mono text-[9.5px] text-faint">
+        window {durationLabel(board.window_seconds)}
+      </span>
+    </div>
+  );
+}
+
+/** Planner desk: worker-to-ticket allocations and collision clusters. */
+function PlannerDesk({
+  fleet, agents,
+}: {
+  fleet: FleetOverview | undefined;
+  agents: LiveAgent[];
+}) {
+  if (!fleet) {
+    return (
+      <div className="rounded-[11px] border border-dashed border-line-2 px-4 py-3 text-[12px] text-faint">
+        no fleet data
+      </div>
+    );
+  }
+
+  const workers = agents.filter(
+    (a) => a.state !== "offline" && (a.role === "worker" || a.role === "all-in-one"),
+  );
+  const withHoldings = workers.filter((a) => a.holdings.length > 0);
+  const collisions = (fleet.clusters ?? []).filter(
+    (c) => c.held_by && c.items.length > 1,
+  );
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between">
+        <h3 className="font-mono text-[10px] uppercase tracking-wide text-faint">
+          allocations
+        </h3>
+        {collisions.length > 0 && (
+          <span className="font-mono text-[10px] text-st-review">
+            {collisions.length} collision{collisions.length !== 1 ? "s" : ""}
+          </span>
+        )}
+      </div>
+
+      {withHoldings.length === 0 ? (
+        <div className="rounded-[11px] border border-dashed border-line-2 px-4 py-3 text-[12px] text-faint">
+          no active allocations
+        </div>
+      ) : (
+        <div className="flex flex-col gap-1.5">
+          {withHoldings.map((a) => (
+            <div
+              key={a.id}
+              className="flex flex-wrap items-center gap-2 rounded-[9px] border border-line-2 px-3 py-1.5"
+            >
+              <span
+                className={cn(
+                  "rounded-md border px-1.5 py-0.5 font-mono text-[10px]",
+                  ROLE_TONE[a.role ?? "all-in-one"] ?? "text-muted border-line-2",
+                )}
+              >
+                {a.label || a.id.slice(0, 8)}
+              </span>
+              <span className="font-mono text-[9.5px] text-faint">→</span>
+              {a.holdings.map((h) => (
+                <span
+                  key={h.id}
+                  className="rounded border border-line-2 px-1.5 py-0.5 font-mono text-[10.5px] text-fg-2"
+                >
+                  {h.id}
+                </span>
+              ))}
+              <span
+                className="ml-auto rounded border border-st-done/30 bg-st-done/10 px-1.5 py-0.5 font-mono text-[9.5px] text-st-done"
+              >
+                allocate
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {collisions.length > 0 && (
+        <Collisions clusters={collisions} fleet={fleet} />
+      )}
+    </div>
+  );
+}
+
+/** Held-back panel: which areas collide and who holds them. */
+function Collisions({
+  clusters, fleet,
+}: {
+  clusters: NonNullable<FleetOverview["clusters"]>;
+  fleet: FleetOverview;
+}) {
+  return (
+    <div className="rounded-[11px] border border-st-review/30 bg-st-review/[0.04] px-3.5 py-2.5">
+      <h4 className="mb-1.5 font-mono text-[9.5px] uppercase tracking-wide text-st-review">
+        held back
+      </h4>
+      <div className="flex flex-col gap-1.5">
+        {clusters.map((c, i) => {
+          const holder = c.held_by
+            ? fleet.agents.find((a) => a.id === c.held_by)
+            : null;
+          return (
+            <div key={`${c.held_by}-${i}`} className="flex flex-wrap items-center gap-2 text-[11.5px]">
+              {c.areas.length > 0 ? (
+                c.areas.map((area) => (
+                  <span key={area} className="rounded border border-line-2 px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                    {area}
+                  </span>
+                ))
+              ) : (
+                <span className="font-mono text-[10px] text-muted">
+                  {c.items.join(", ")}
+                </span>
+              )}
+              <span className="text-faint">held by</span>
+              <span className="font-mono text-[10.5px] text-fg-2">
+                {holder?.label || c.held_by || "?"}
+              </span>
+              {c.blocked_on && (
+                <>
+                  <span className="text-faint">waiting on</span>
+                  <span className="font-mono text-[10px] text-st-blocked">
+                    {c.blocked_on}
+                  </span>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+const TEN_MINUTES = 10 * 60 * 1000;
+
+/** Tickets in motion: one lane per ticket with events in the last 10 minutes. */
+function TicketsInMotion({
+  events, servedAt,
+}: { events: Event[]; servedAt: string }) {
+  const now = servedAt ? Date.parse(servedAt) : Date.now();
+  const recent = events.filter((e) => {
+    if (!e.ts) return false;
+    return now - Date.parse(e.ts) <= TEN_MINUTES;
+  });
+
+  const byTicket = new Map<string, Event[]>();
+  for (const e of recent) {
+    if (!e.target_id || !/^[A-Z][A-Z0-9]*-\d+$/.test(e.target_id)) continue;
+    const arr = byTicket.get(e.target_id);
+    if (arr) arr.push(e);
+    else byTicket.set(e.target_id, [e]);
+  }
+
+  if (byTicket.size === 0) {
+    return (
+      <div className="rounded-[11px] border border-dashed border-line-2 px-4 py-3 text-[12px] text-faint">
+        no tickets in motion
+      </div>
+    );
+  }
+
+  const lanes = [...byTicket.entries()]
+    .map(([id, evts]) => ({ id, events: evts.sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? "")) }))
+    .sort((a, b) => b.events.length - a.events.length);
+
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="font-mono text-[10px] uppercase tracking-wide text-faint">
+        tickets in motion
+      </h3>
+      <div className="flex flex-col gap-1.5">
+        {lanes.map((lane) => {
+          const last = lane.events[lane.events.length - 1];
+          return (
+            <div
+              key={lane.id}
+              className="flex items-center gap-3 rounded-[9px] border border-line-2 px-3 py-1.5"
+            >
+              <span className="w-20 flex-none font-mono text-[11px] text-fg-2">
+                {lane.id}
+              </span>
+              <div className="flex flex-1 items-center gap-0.5 overflow-hidden">
+                {lane.events.map((e, i) => (
+                  <span
+                    key={i}
+                    className={cn(
+                      "h-2 w-2 flex-none rounded-full",
+                      streamDotTone(e),
+                    )}
+                    title={`${e.action}${e.agent ? ` · ${e.agent}` : ""}`}
+                  />
+                ))}
+              </div>
+              <span className="w-28 flex-none truncate font-mono text-[10px] text-muted">
+                {last.action}
+              </span>
+              <span className="w-16 flex-none text-right font-mono text-[9.5px] text-faint">
+                {ageLabel(last.ts, servedAt)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+type StreamFilter = "all" | "writes" | "reads" | "planner" | "failures";
+const STREAM_FILTERS: StreamFilter[] = ["all", "writes", "reads", "planner", "failures"];
+
+function streamVerb(e: Event): StreamFilter {
+  const a = e.action;
+  if (/^(create|update|delete|set|add|remove|claim|release|bounce|sign_off|publish|reject|link|unlink|delegate|assign|mint|revoke|reorder)/.test(a)) return "writes";
+  if (/^(get|list|search|read|fetch|check|describe|claim_review|claim_next|claim_cluster)/.test(a)) return "reads";
+  if (/^(propose_allocation|decompose_prd|close_prd|create_prd|update_prd|grill|submit_verdict|retire_wave|assign_role)/.test(a)) return "planner";
+  return "reads";
+}
+
+function streamDotTone(e: Event): string {
+  if (!e.action) return "bg-faint";
+  const v = streamVerb(e);
+  switch (v) {
+    case "writes": return "bg-st-in_progress";
+    case "reads": return "bg-muted";
+    case "planner": return "bg-[#b794f6]";
+    default: return "bg-faint";
+  }
+}
+
+function streamVerbTone(v: StreamFilter): string {
+  switch (v) {
+    case "writes": return "bg-st-in_progress";
+    case "reads": return "bg-muted";
+    case "planner": return "bg-[#b794f6]";
+    case "failures": return "bg-st-blocked";
+    default: return "bg-faint";
+  }
+}
+
+/** Event stream with filters, honouring the focused agent. */
+function EventStream({
+  events, agents, focusedAgent, paused, onTogglePause,
+}: {
+  events: Event[];
+  agents: LiveAgent[];
+  focusedAgent: string | null;
+  paused: boolean;
+  onTogglePause: () => void;
+}) {
+  const [filter, setFilter] = React.useState<StreamFilter>("all");
+
+  const filtered = React.useMemo(() => {
+    let xs = events;
+    if (focusedAgent) {
+      xs = xs.filter((e) => e.agent === focusedAgent || e.actor_id === focusedAgent);
+    }
+    if (filter !== "all") {
+      xs = xs.filter((e) => {
+        if (filter === "failures") return false;
+        return streamVerb(e) === filter;
+      });
+    }
+    return xs.slice(0, 50);
+  }, [events, focusedAgent, filter]);
+
+  const agentMap = React.useMemo(() => {
+    const m = new Map<string, string>();
+    for (const a of agents) m.set(a.id, a.label || a.id.slice(0, 8));
+    return m;
+  }, [agents]);
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between">
+        <h3 className="font-mono text-[10px] uppercase tracking-wide text-faint">
+          stream
+        </h3>
+        <div className="flex items-center gap-2">
+          {focusedAgent && (
+            <span className="font-mono text-[10px] text-faint">
+              focused: {agentMap.get(focusedAgent) || focusedAgent.slice(0, 8)}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={onTogglePause}
+            className={cn(
+              "rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
+              paused
+                ? "border-st-review/40 bg-st-review/10 text-st-review"
+                : "border-line-2 text-muted hover:text-fg-2",
+            )}
+          >
+            {paused ? "resume" : "pause"}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="stream filter">
+        {STREAM_FILTERS.map((f) => (
+          <button
+            key={f}
+            type="button"
+            aria-pressed={filter === f}
+            onClick={() => setFilter(f)}
+            className={cn(
+              "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
+              filter === f
+                ? "border-line-hover bg-surface-3 text-fg"
+                : "border-line-2 text-muted hover:text-fg-2",
+            )}
+          >
+            {f !== "all" && (
+              <span className={cn("h-1.5 w-1.5 rounded-full", streamVerbTone(f))} aria-hidden />
+            )}
+            {f}
+          </button>
+        ))}
+      </div>
+
+      {!paused && filtered.length === 0 ? (
+        <div className="rounded-[11px] border border-dashed border-line-2 px-4 py-3 text-[12px] text-faint">
+          no events
+        </div>
+      ) : (
+        <ul className="flex flex-col gap-0.5 border-l border-line-2 pl-2.5" aria-label="event stream">
+          {filtered.map((e) => (
+            <li
+              key={e.id}
+              className="flex flex-wrap items-baseline gap-x-2 text-[11.5px]"
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 flex-none rounded-full",
+                  streamDotTone(e),
+                )}
+                aria-hidden
+              />
+              <span className="font-mono text-[10px] text-faint">
+                {e.ts ? ageLabel(e.ts, events[0]?.ts ?? new Date().toISOString()) : "—"}
+              </span>
+              <span className="font-mono text-fg-2">{e.action}</span>
+              {e.target_id && (
+                <span className="font-mono text-[10.5px] text-muted">
+                  {e.target_id}
+                </span>
+              )}
+              <span className="text-faint">
+                {agentMap.get(e.agent ?? e.actor_id) || e.actor_label || e.agent || "—"}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 function Collapsed({

@@ -91,6 +91,13 @@ vi.mock("@/lib/api", () => ({
       return board;
     }),
     liveFeed: vi.fn(async () => feed),
+    fleet: vi.fn(async () => ({
+      agents: [], online: 0, total: 0, by_role: {}, posture: "single-agent",
+      roles: [], presence_ttl_seconds: 150, heartbeat_interval_seconds: 50,
+      review_queue: [], clusters: [], seats: [], credentials: [], waves: [],
+      profile: null, policy: null, measured: [],
+    })),
+    events: vi.fn(async () => ({ results: [], total: 0, limit: 100, offset: 0, has_more: false })),
   },
 }));
 

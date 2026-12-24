@@ -411,7 +411,11 @@ export function useMcpTools() {
 }
 
 export function useEvents(projectId?: string) {
-  return useQuery({ queryKey: ["events", projectId], queryFn: () => api.events(projectId) });
+  return useQuery({
+    queryKey: ["events", projectId],
+    queryFn: () => api.events(projectId),
+    refetchInterval: 30_000,
+  });
 }
 
 export function useCodeMap(projectId?: string) {
