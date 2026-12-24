@@ -245,7 +245,9 @@ than guessing at it.
 ### Add or change an MCP tool
 1. Tool entry in `backend/app/mcp_server.py` `TOOLS` (description states purpose,
    invariants, and return shape — match `claim_next`/`describe_code` style) +
-   handler branch in `_call_tool` calling a service function.
+   its own public top-level handler `tool_<name>(call: ToolCall)` calling a service function,
+   registered in `TOOL_HANDLERS`. Never put a tool's behaviour in `_call_tool`: a change there
+   reserves the dispatcher for every other item (GRPH-2813).
 2. **Every tool needs an `outputSchema`** (asserted by `test_api.py`).
 3. No count assertions to update — `LIVE_TOOL_COUNT` is `len(TOOLS)`, so
    `test_api.py` and `test_phase4.py` follow automatically. The prose counts in

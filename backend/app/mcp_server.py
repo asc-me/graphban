@@ -27,6 +27,9 @@ import datetime as _dt
 import json
 import secrets
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -3029,70 +3032,19 @@ def _readable_prd(db, prd_id: str, readable, *, key=None, tool: str = "get_prd")
     return prd
 
 
-_PRD_LINK_TOOLS = frozenset({"request_prd_link", "decide_prd_link", "post_comment",
-                             "list_threads", "file_suggested_item"})
-
-
-def _link_caller(db, key: ApiKey, args: dict, session_id, readable) -> "links_svc.Caller":
+def _link_caller(call: ToolCall) -> "links_svc.Caller":
     """The `Caller` the PRD-link services take (GRPH-P104). An MCP call is always an agent's:
     a bare credential is a relay, never the person, so a person-only act stays `needs_person`.
     Signed with the agent's label (else the key's name) and the key's person's name — never
     an email or a seat id."""
-    agent_id = _agent_for_call(db, key, args, session_id)
+    db, key, readable = call.db, call.key, call.readable
+    agent_id = _agent_for_call(db, key, call.args, call.session_id)
     agent = db.get(Agent, agent_id) if agent_id else None
     user = db.get(User, key.user_id) if key.user_id else None
     writable = authz.key_writable_ids(db, key) if "write" in (key.scopes or []) else []
     return links_svc.Caller(readable=list(readable), writable=list(writable), is_agent=True,
                             label=(agent.label if agent and agent.label else "") or key.name or "",
                             owner=user.name if user else "")
-
-
-def _prd_link_tool(db, tool: str, args: dict, key: ApiKey, session_id, readable) -> dict:
-    from app.services import suggestions as suggestions_svc
-
-    caller = _link_caller(db, key, args, session_id, readable)
-    try:
-        if tool == "request_prd_link":
-            link = links_svc.request_prd_link(db, caller, args["prd"], args["other_prd"],
-                                              reason=args.get("reason", ""))
-            return links_svc.render_prd_link(db, caller, link)
-        if tool == "decide_prd_link":
-            decision = args["decision"]
-            if decision == "accept":
-                link = links_svc.accept_prd_link(db, caller, args["link"])
-            elif decision == "decline":
-                link = links_svc.decline_prd_link(db, caller, args["link"],
-                                                  reason=args.get("reason", ""))
-            elif decision == "unlink":
-                link = links_svc.unlink_prd_link(db, caller, args["link"])
-            else:
-                raise ValueError("decision is accept, decline or unlink")
-            return links_svc.render_prd_link(db, caller, link)
-        if tool == "post_comment":
-            if args["kind"] == "suggested_item":
-                if not isinstance(args.get("item"), dict):
-                    raise ValueError("a suggested_item carries `item` {title, ...}")
-                return suggestions_svc.suggest(db, caller, args["link"], args["item"],
-                                               reply_to=args.get("reply_to"))
-            return threads_svc.post(db, caller, args["link"], kind=args["kind"],
-                                    body=args.get("body", ""), cites=args.get("cites"),
-                                    reply_to=args.get("reply_to"))
-        if tool == "list_threads":
-            if args.get("link"):
-                return threads_svc.read_thread(db, caller, args["link"],
-                                               after=int(args.get("after") or 0))
-            return {"links": [links_svc.render_prd_link(db, caller, link)
-                              for link in links_svc.list_prd_links(db, caller, args.get("prd"))]}
-        # file_suggested_item
-        if args["decision"] == "file":
-            return suggestions_svc.file_suggestion(db, caller, args["link"], int(args["message"]))
-        if args["decision"] == "decline":
-            return suggestions_svc.decline_suggestion(db, caller, args["link"],
-                                                      int(args["message"]),
-                                                      reason=args.get("reason", ""))
-        raise ValueError("decision is file or decline")
-    except ValueError as e:
-        raise errors.Validation(str(e)) from e
 
 
 def _key_user_id(db, key: ApiKey) -> str | None:
@@ -3511,10 +3463,77 @@ def _ci_gate_key(key: ApiKey) -> bool:
     return bool(pid) and key.name == f"{pid} swamp gate"
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """One authorized tool call, as `_call_tool` hands it to the tool's handler.
+
+    Every handler takes this and nothing else, so a handler that starts reading another
+    field changes only its own lines. Handlers are public (`tool_<name>`) on purpose: the
+    code map sends public names only, and a changed function it cannot place reserves the
+    whole of this file (GRPH-2813).
+    """
+
+    db: Session
+    name: str
+    args: dict[str, Any]
+    key: ApiKey
+    session_id: str | None
+    defer: Any
+    scope_out: dict | None
+    # Projects the key may read, and the ones this call may act on (writable for a mutating
+    # tool, readable otherwise). `pid` is the project the call resolved to.
+    readable: list[str]
+    allowed: list[str]
+    pid: str | None
+
+
+def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: ApiKey,
+                          session_id: str | None, allowed: list[str]) -> tuple[str | None, bool]:
+    """`(project, decided)` for one call. `decided` is False when only sort order chose it."""
+    requested = args.get("project_id")
+    pid = (
+        requested
+        or (key.project_id if key.project_id in allowed else None)
+        or (allowed[0] if allowed else None)
+    )
+    # Whether something more authoritative than sort order chose the project below — the seat
+    # at registration, or the agent's own registration afterwards. Neither is a guess, and
+    # the GRPH-482 note must stay quiet for them or it teaches clients to ignore it.
+    decided = False
+    if name == "register_agent" and not requested and args.get("enrolment_code"):
+        # The seat names its project. A spawned child holds a code and a credential, not a
+        # project id, and on a key spanning several projects the guess below would land it
+        # on the wrong one and `consume_enrolment` would refuse the seat it was minted for.
+        # Only within the key's scope: a seat cannot widen a credential.
+        seat_pid = fleet_svc.project_of_enrolment_code(db, str(args.get("enrolment_code")))
+        if seat_pid and seat_pid in allowed:
+            pid = seat_pid
+            decided = True
+    elif not requested:
+        # A REGISTERED AGENT'S PROJECT WINS OVER THE KEY'S DEFAULT. The seat named the project
+        # at registration (above); every later call from that agent lands there too, or the
+        # guess below sends it to whichever project sorts first. Found on the PRD-39
+        # acceptance walk: three reviewers on a project-less credential each called
+        # `claim_review` without `project_id`, were served the key's default project's empty
+        # review queue, answered "no item awaiting a second pair of eyes", and exited — while
+        # the row they were spawned for sat in review one project over. A child never names
+        # a project; its seat did. Only within the key's scope, as with the seat.
+        _caller = _agent_for_call(db, key, args, session_id)
+        if _caller:
+            _row = db.get(Agent, _caller)
+            if _row is not None and _row.project_id in allowed:
+                pid = _row.project_id
+                decided = True
+    return pid, decided
+
+
 def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                session_id: str | None = None, defer=None,
                scope_out: dict | None = None, check_only: bool = False) -> Any:
-    """Authorize and dispatch one tool call.
+    """Authorize one tool call and dispatch it to its handler in TOOL_HANDLERS.
+
+    No tool's behaviour lives here: a change to what one tool does belongs in its own
+    `tool_<name>`, so two such changes do not reserve each other (GRPH-2813).
 
     `check_only` runs the caller's key limits — scopes, the PRD bound, the `gate` scope,
     project scope and the role gate — and returns None before quotas or dispatch. The hybrid
@@ -3635,39 +3654,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 hint=authz.missing_link_hint(db, key, name, requested,
                                              link_type=args.get("type")),
             )
-    pid = (
-        requested
-        or (key.project_id if key.project_id in allowed else None)
-        or (allowed[0] if allowed else None)
-    )
-    # Whether something more authoritative than sort order chose the project below — the seat
-    # at registration, or the agent's own registration afterwards. Neither is a guess, and
-    # the GRPH-482 note must stay quiet for them or it teaches clients to ignore it.
-    decided = False
-    if name == "register_agent" and not requested and args.get("enrolment_code"):
-        # The seat names its project. A spawned child holds a code and a credential, not a
-        # project id, and on a key spanning several projects the guess below would land it
-        # on the wrong one and `consume_enrolment` would refuse the seat it was minted for.
-        # Only within the key's scope: a seat cannot widen a credential.
-        seat_pid = fleet_svc.project_of_enrolment_code(db, str(args.get("enrolment_code")))
-        if seat_pid and seat_pid in allowed:
-            pid = seat_pid
-            decided = True
-    elif not requested:
-        # A REGISTERED AGENT'S PROJECT WINS OVER THE KEY'S DEFAULT. The seat named the project
-        # at registration (above); every later call from that agent lands there too, or the
-        # guess below sends it to whichever project sorts first. Found on the PRD-39
-        # acceptance walk: three reviewers on a project-less credential each called
-        # `claim_review` without `project_id`, were served the key's default project's empty
-        # review queue, answered "no item awaiting a second pair of eyes", and exited — while
-        # the row they were spawned for sat in review one project over. A child never names
-        # a project; its seat did. Only within the key's scope, as with the seat.
-        _caller = _agent_for_call(db, key, args, session_id)
-        if _caller:
-            _row = db.get(Agent, _caller)
-            if _row is not None and _row.project_id in allowed:
-                pid = _row.project_id
-                decided = True
+    pid, decided = _resolve_call_project(db, name, args, key, session_id, allowed)
     # SAY WHEN THE PROJECT WAS GUESSED (GRPH-482). The last clause above is an ordering:
     # a key spanning several projects, called without `project_id`, lands in whichever
     # sorts first — no error, and nothing in the response naming the project it chose.
@@ -3744,2035 +3731,2500 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     quotas.enforce_org_rate(_org_id)
     quotas.meter_call(db, _org_id)
 
-    if name == "get_context":
-        proj = db.get(Project, pid) if pid else None
-        view = gitops.resolve(db, pid)
-        return {
-            "project_id": pid,
-            "project_name": proj.name if proj else None,
-            # GRPH-2167. `gban scan` compares this to the checkout's origin before planning, so
-            # a key for this project cannot record another repository's scan on it. Null is
-            # "not set", never "any repo".
-            "repo_url": proj.repo_url if proj else None,
-            "key_project_id": key.project_id,  # None => global key; agent should pass project_id
-            # GRPH-1317. The roles this credential may hold. `planner` is what the
-            # supervisor's observations route requires, and `gban doctor`/`gban setup` read
-            # it here rather than learning it from a 403 mid-wave.
-            "eligible_roles": list(fleet_svc.eligible_roles(key)),
-            # GRPH-1300. `gban setup` reuses a key only when `fleet._supervisor_wave_key`
-            # would. That predicate admits a fleet-wave key with planner even when the
-            # key has no project, and `key_project_id` alone cannot tell those apart
-            # from the unscoped key the drain 403s. Empty is null, not omitted: an
-            # omitted field would read as "not a wave" and also as "the server did
-            # not say", which are different answers.
-            "fleet_wave": (key.fleet_wave or "").strip() or None,
-            "scopes": key.scopes,
-            "readable_projects": readable,
-            "writable_projects": authz.key_writable_ids(db, key),
-            "project_count": db.scalar(select(func.count()).select_from(Project)),
-            # The count the agent can actually call with this key — matches the
-            # scope-gated manifest it received, not the server-wide total (AL-78).
-            "tool_count": len(_visible_tools(key)),
-            # THE AFFORDANCE (GRPH-571). Tools this key was not shipped, and why.
-            #
-            # Without this, tiering ships the defect GRPH-580 was about: a capability that
-            # exists, works, and cannot be discovered — so it is never used, and the thing
-            # depending on it runs on a worse path that looks identical to the good one.
-            # An agent that cannot see `create_prd` has no way to learn the tool exists, let
-            # alone that a tier would give it back. It is told here, in the call every agent
-            # makes first, and told what each tier is FOR rather than only its name.
-            #
-            # Absent when the key holds everything, so a fully-tiered key pays nothing for a
-            # field that would only ever say "nothing is missing".
-            **({"missing_tiers": [
-                {"tier": name, "purpose": tool_tiers.TIER_PURPOSE[name],
-                 "tools": sorted(n for n, tier in tool_tiers.TOOL_TIERS.items()
-                                 if tier == name)}
-                for name in _missing_tiers(key)],
-                "widen_hint": "these tools are NOT forbidden — they are absent from your "
-                              "manifest to keep it small, and a call to one still works. "
-                              "Ask the operator to mint a key with the tier for a manifest "
-                              "that lists them."}
-               if _missing_tiers(key) else {}),
-            # First-run signal (AL-133): an empty project → call setup_project for a bootstrap.
-            "empty": setup_svc.is_empty(db, pid) if pid else False,
-            "gitops": gitops.for_agent(view),
-            # GRPH-1681. Null = the line has not been created, NOT "no bugs".
-            "maintenance_line": lines_svc.context_field(db, pid),
-            # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's
-            # PRDs. Reading here marks nothing: the directive on heartbeat/claim does.
-            "pending_prd_links": [
-                {**e, "prd": prd_id}
-                for prd_id in (db.scalars(select(Prd.id).where(Prd.project_id == pid)).all() if pid else [])
-                for e in link_delivery_svc.pending_for_prd(db, prd_id)],
-            # GRPH-2625. Reply-only, like `repo_url`: declaring it on the output schema
-            # moves CORE_TOKENS (GRPH-146). `gban` reads `/health` and gbfleet reads
-            # `initialize`; this is the same value for an agent that already called here.
-            # Anything other than stable or beta means the box did not say — not Stable.
-            "release_channel": fleet_svc.published_box_channel(),
-        }
-    if name == "create_project":
-        # An AUTHORITY gate, narrowly opened (PRD-14 D4). Both refusals below are the
-        # same rule: a project may only be conjured where doing so can't reach anyone
-        # else's tenant. `link_status` resolves the DB link then the env link, so a box
-        # linked from the UI, from env, OR from the CLI (AL-281) all answer truthfully —
-        # before AL-281 a CLI-linked instance reported unlinked and this would have
-        # FAILED OPEN on exactly the instances the gate exists for.
-        from app.services import code_sync
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        raise errors.Validation(f"unknown tool: {name}",
+                                hint="call tools/list for the available tools")
+    return handler(ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
+                            defer=defer, scope_out=scope_out, readable=readable,
+                            allowed=allowed, pid=pid))
 
-        if settings.hosted_mode:
-            raise authz.Forbidden(
-                "projects are created by an operator in hosted mode, not by an agent; "
-                "ask an org owner to create it"
-            )
-        link = code_sync.link_status(db)
-        if link["linked"]:
-            raise authz.Forbidden(
-                f"this instance is linked to a cloud org ({link['cloud_url']}, source: "
-                f"{link['source']}), so a project created here would reach that org's "
-                "tenant space and consume its quota; an org owner creates it"
-            )
-        try:
-            project = projects_svc.create_project(
-                db, name=args["name"], owner_user_id=key.user_id,
-                tag=args.get("tag"), description=args.get("description", ""),
-                accent2=args.get("accent2"),
-                pattern=args["pattern"] if "pattern" in args else "none",
-            )
-        except ValueError as e:
-            raise errors.Validation(str(e)) from e
-        events_svc.record(
-            db, actor_type="agent", actor_label=f"agent:{key.name or key.id}", surface="mcp",
-            action="create_project", target_type="project", target_id=project.id,
-            project_id=project.id, meta={"name": project.name, "tag": project.tag},
+
+def tool_get_context(call: ToolCall) -> Any:
+    db, key, readable, pid = call.db, call.key, call.readable, call.pid
+    proj = db.get(Project, pid) if pid else None
+    view = gitops.resolve(db, pid)
+    return {
+        "project_id": pid,
+        "project_name": proj.name if proj else None,
+        # GRPH-2167. `gban scan` compares this to the checkout's origin before planning, so
+        # a key for this project cannot record another repository's scan on it. Null is
+        # "not set", never "any repo".
+        "repo_url": proj.repo_url if proj else None,
+        "key_project_id": key.project_id,  # None => global key; agent should pass project_id
+        # GRPH-1317. The roles this credential may hold. `planner` is what the
+        # supervisor's observations route requires, and `gban doctor`/`gban setup` read
+        # it here rather than learning it from a 403 mid-wave.
+        "eligible_roles": list(fleet_svc.eligible_roles(key)),
+        # GRPH-1300. `gban setup` reuses a key only when `fleet._supervisor_wave_key`
+        # would. That predicate admits a fleet-wave key with planner even when the
+        # key has no project, and `key_project_id` alone cannot tell those apart
+        # from the unscoped key the drain 403s. Empty is null, not omitted: an
+        # omitted field would read as "not a wave" and also as "the server did
+        # not say", which are different answers.
+        "fleet_wave": (key.fleet_wave or "").strip() or None,
+        "scopes": key.scopes,
+        "readable_projects": readable,
+        "writable_projects": authz.key_writable_ids(db, key),
+        "project_count": db.scalar(select(func.count()).select_from(Project)),
+        # The count the agent can actually call with this key — matches the
+        # scope-gated manifest it received, not the server-wide total (AL-78).
+        "tool_count": len(_visible_tools(key)),
+        # THE AFFORDANCE (GRPH-571). Tools this key was not shipped, and why.
+        #
+        # Without this, tiering ships the defect GRPH-580 was about: a capability that
+        # exists, works, and cannot be discovered — so it is never used, and the thing
+        # depending on it runs on a worse path that looks identical to the good one.
+        # An agent that cannot see `create_prd` has no way to learn the tool exists, let
+        # alone that a tier would give it back. It is told here, in the call every agent
+        # makes first, and told what each tier is FOR rather than only its name.
+        #
+        # Absent when the key holds everything, so a fully-tiered key pays nothing for a
+        # field that would only ever say "nothing is missing".
+        **({"missing_tiers": [
+            {"tier": name, "purpose": tool_tiers.TIER_PURPOSE[name],
+             "tools": sorted(n for n, tier in tool_tiers.TOOL_TIERS.items()
+                             if tier == name)}
+            for name in _missing_tiers(key)],
+            "widen_hint": "these tools are NOT forbidden — they are absent from your "
+                          "manifest to keep it small, and a call to one still works. "
+                          "Ask the operator to mint a key with the tier for a manifest "
+                          "that lists them."}
+           if _missing_tiers(key) else {}),
+        # First-run signal (AL-133): an empty project → call setup_project for a bootstrap.
+        "empty": setup_svc.is_empty(db, pid) if pid else False,
+        "gitops": gitops.for_agent(view),
+        # GRPH-1681. Null = the line has not been created, NOT "no bugs".
+        "maintenance_line": lines_svc.context_field(db, pid),
+        # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's
+        # PRDs. Reading here marks nothing: the directive on heartbeat/claim does.
+        "pending_prd_links": [
+            {**e, "prd": prd_id}
+            for prd_id in (db.scalars(select(Prd.id).where(Prd.project_id == pid)).all() if pid else [])
+            for e in link_delivery_svc.pending_for_prd(db, prd_id)],
+        # GRPH-2625. Reply-only, like `repo_url`: declaring it on the output schema
+        # moves CORE_TOKENS (GRPH-146). `gban` reads `/health` and gbfleet reads
+        # `initialize`; this is the same value for an agent that already called here.
+        # Anything other than stable or beta means the box did not say — not Stable.
+        "release_channel": fleet_svc.published_box_channel(),
+    }
+
+
+def tool_create_project(call: ToolCall) -> Any:
+    db, args, key = call.db, call.args, call.key
+    # An AUTHORITY gate, narrowly opened (PRD-14 D4). Both refusals below are the
+    # same rule: a project may only be conjured where doing so can't reach anyone
+    # else's tenant. `link_status` resolves the DB link then the env link, so a box
+    # linked from the UI, from env, OR from the CLI (AL-281) all answer truthfully —
+    # before AL-281 a CLI-linked instance reported unlinked and this would have
+    # FAILED OPEN on exactly the instances the gate exists for.
+    from app.services import code_sync
+
+    if settings.hosted_mode:
+        raise authz.Forbidden(
+            "projects are created by an operator in hosted mode, not by an agent; "
+            "ask an org owner to create it"
         )
-        return {
-            "id": project.id, "name": project.name, "tag": project.tag,
-            "description": project.description,
-            "accent2": project.accent2, "pattern": project.pattern,
-            # A key PINNED to another project still can't write here — it was minted for
-            # one project and creating a second doesn't widen it. Say so, or the next
-            # call 403s and reads like a bug.
-            "usable_by_this_key": key.project_id is None,
-            "confirm": "ask a human to confirm this is the right workspace before "
-                       "bootstrapping into it",
+    link = code_sync.link_status(db)
+    if link["linked"]:
+        raise authz.Forbidden(
+            f"this instance is linked to a cloud org ({link['cloud_url']}, source: "
+            f"{link['source']}), so a project created here would reach that org's "
+            "tenant space and consume its quota; an org owner creates it"
+        )
+    try:
+        project = projects_svc.create_project(
+            db, name=args["name"], owner_user_id=key.user_id,
+            tag=args.get("tag"), description=args.get("description", ""),
+            accent2=args.get("accent2"),
+            pattern=args["pattern"] if "pattern" in args else "none",
+        )
+    except ValueError as e:
+        raise errors.Validation(str(e)) from e
+    events_svc.record(
+        db, actor_type="agent", actor_label=f"agent:{key.name or key.id}", surface="mcp",
+        action="create_project", target_type="project", target_id=project.id,
+        project_id=project.id, meta={"name": project.name, "tag": project.tag},
+    )
+    return {
+        "id": project.id, "name": project.name, "tag": project.tag,
+        "description": project.description,
+        "accent2": project.accent2, "pattern": project.pattern,
+        # A key PINNED to another project still can't write here — it was minted for
+        # one project and creating a second doesn't widen it. Say so, or the next
+        # call 403s and reads like a bug.
+        "usable_by_this_key": key.project_id is None,
+        "confirm": "ask a human to confirm this is the right workspace before "
+                   "bootstrapping into it",
+    }
+
+
+def tool_create_project_link(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    # Ends before membership: a self-link or a missing project is not a
+    # membership the caller was never going to be asked about.
+    to_id = project_links_svc.assert_ends(db, pid, args["to_project_id"])
+    authz.require_write_membership(db, key.user_id, to_id)
+    # Snapshot before the audit. record() commits, and a failed audit rolls
+    # the session back; the dict the caller already holds is unaffected.
+    link, created = project_links_svc.create(
+        db, from_project_id=pid, to_project_id=to_id,
+        agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+    )
+    payload = project_links_svc.as_dict(link)
+    if created:
+        # Both projects: Activity is read per project, so one event on the
+        # source leaves the target's ledger empty.
+        events_svc.record_project_link(
+            db, link, surface="mcp", key=key,
+            project_ids=(link.from_project_id, link.to_project_id),
+        )
+    return payload
+
+
+def tool_remove_project_link(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    # The key's project is the source. A planner on the target does not
+    # remove this direction: there is no link from the target back, and
+    # that is `not_found`, not a removal of someone else's outgoing link.
+    to_id = (args.get("to_project_id") or "").strip()
+    if pid == to_id:
+        raise errors.Validation("a project cannot link to itself")
+    found = project_links_svc.find(db, pid, to_id)
+    if found is None:
+        raise errors.NotFound(f"no link from {pid} to {to_id}")
+    authz.require_write_membership(db, key.user_id, found.to_project_id)
+    link, removed = project_links_svc.remove(
+        db, from_project_id=pid, to_project_id=to_id,
+        agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+    )
+    payload = project_links_svc.as_dict(link)
+    if removed:
+        events_svc.record_project_link(
+            db, link, surface="mcp", key=key, action="remove_project_link",
+            project_ids=(link.from_project_id, link.to_project_id),
+        )
+    return payload
+
+
+def tool_list_project_links(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    if db.get(Project, pid) is None:
+        raise errors.NotFound(f"project {pid!r} not found")
+    return {"results": project_links_svc.list_touching(db, pid)}
+
+
+def tool_put_contract(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    result = project_links_svc.put_contract(
+        db, home_project_id=pid,
+        counterparty_project_id=args["counterparty_project_id"],
+        body=args.get("body") or "",
+        link_id=(args.get("link_id") or None),
+        agent_id=_agent_for_call(db, key, args, session_id),
+        key_id=key.id,
+    )
+    if result.get("audit"):
+        link_id = (result["contract"] or {}).get("link_id")
+        meta = {
+            "from_project_id": result.get("audit_from"),
+            "to_project_id": result.get("audit_to"),
+            "link_id": link_id,
+            "edited": result["edited"],
+            "filed_id": (result.get("filed") or {}).get("id"),
         }
-    if name == "create_project_link":
-        # Ends before membership: a self-link or a missing project is not a
-        # membership the caller was never going to be asked about.
-        to_id = project_links_svc.assert_ends(db, pid, args["to_project_id"])
-        authz.require_write_membership(db, key.user_id, to_id)
-        # Snapshot before the audit. record() commits, and a failed audit rolls
-        # the session back; the dict the caller already holds is unaffected.
-        link, created = project_links_svc.create(
-            db, from_project_id=pid, to_project_id=to_id,
-            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
-        )
-        payload = project_links_svc.as_dict(link)
-        if created:
-            # Both projects: Activity is read per project, so one event on the
-            # source leaves the target's ledger empty.
-            events_svc.record_project_link(
-                db, link, surface="mcp", key=key,
-                project_ids=(link.from_project_id, link.to_project_id),
+        for project_id in (result.get("audit_from"), result.get("audit_to")):
+            if not project_id:
+                continue
+            events_svc.record_key(
+                db, key, action=result["audit_action"], target_type="project_link",
+                target_id=link_id or "", project_id=project_id, meta=meta,
             )
-        return payload
-    if name == "remove_project_link":
-        # The key's project is the source. A planner on the target does not
-        # remove this direction: there is no link from the target back, and
-        # that is `not_found`, not a removal of someone else's outgoing link.
-        to_id = (args.get("to_project_id") or "").strip()
-        if pid == to_id:
-            raise errors.Validation("a project cannot link to itself")
-        found = project_links_svc.find(db, pid, to_id)
-        if found is None:
-            raise errors.NotFound(f"no link from {pid} to {to_id}")
-        authz.require_write_membership(db, key.user_id, found.to_project_id)
-        link, removed = project_links_svc.remove(
-            db, from_project_id=pid, to_project_id=to_id,
-            agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
-        )
-        payload = project_links_svc.as_dict(link)
-        if removed:
-            events_svc.record_project_link(
-                db, link, surface="mcp", key=key, action="remove_project_link",
-                project_ids=(link.from_project_id, link.to_project_id),
-            )
-        return payload
-    if name == "list_project_links":
-        if db.get(Project, pid) is None:
-            raise errors.NotFound(f"project {pid!r} not found")
-        return {"results": project_links_svc.list_touching(db, pid)}
-    if name == "put_contract":
-        result = project_links_svc.put_contract(
-            db, home_project_id=pid,
-            counterparty_project_id=args["counterparty_project_id"],
-            body=args.get("body") or "",
-            link_id=(args.get("link_id") or None),
-            agent_id=_agent_for_call(db, key, args, session_id),
-            key_id=key.id,
-        )
-        if result.get("audit"):
-            link_id = (result["contract"] or {}).get("link_id")
-            meta = {
-                "from_project_id": result.get("audit_from"),
-                "to_project_id": result.get("audit_to"),
-                "link_id": link_id,
-                "edited": result["edited"],
-                "filed_id": (result.get("filed") or {}).get("id"),
-            }
-            for project_id in (result.get("audit_from"), result.get("audit_to")):
-                if not project_id:
-                    continue
-                events_svc.record_key(
-                    db, key, action=result["audit_action"], target_type="project_link",
-                    target_id=link_id or "", project_id=project_id, meta=meta,
-                )
-        return {k: result[k] for k in ("edited", "reason", "contract", "filed")}
-    if name == "get_contract":
-        return project_links_svc.contract_between(
-            db, pid, args["counterparty_project_id"], args.get("link_id") or None)
-    if name == "setup_project":
-        return setup_svc.agent_view(db, pid)
-    if name == "list_projects":
-        return {"results": [
-            {"id": p.id, "name": p.name, "tag": p.tag, "accent": p.accent,
-             "accent2": p.accent2, "pattern": p.pattern,
-             "description": p.description, "archived": p.archived_at is not None}
-            for p in db.scalars(select(Project).order_by(Project.name)).all()
-            if p.id in readable and (args.get("include_archived") or p.archived_at is None)
-        ]}
-    if name == "create_item":
-        # GRPH-2771. The CI gate key may only find or file the shard-weight refresh
-        # item, so the planner key never has to live in GitHub. The sentinel is
-        # recognised from the title and tag the script already sends; the stored row
-        # is the canonical one, not whatever the caller put in the other fields.
-        # Returned before the idempotency cache: a repeat must find the open item,
-        # not a previously cached create of something else.
-        if items_svc.shard_weight_request(args) or _ci_gate_key(key):
-            projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
-        if items_svc.shard_weight_request(args):
-            if "gate" not in (key.scopes or []):
-                raise errors.Refused(
-                    403,
-                    "filing the shard-weight refresh item needs the gate scope; "
-                    "CI uses GRAPHBAN_GATE_KEY",
-                    rule_id="gate.shard_weight_refresh",
-                    hint="mint a key with the gate scope, or send a different title",
-                )
-            result = items_svc.ensure_shard_weight_refresh(db, pid)
-            out = _item_dict(result["item"])
-            # Reply-only, like line_defaulted: the manifest has no room for it, and a
-            # later read of the item does not say whether this call filed it.
-            out["created"] = result["created"]
-            return out
-        if _ci_gate_key(key):
+    return {k: result[k] for k in ("edited", "reason", "contract", "filed")}
+
+
+def tool_get_contract(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return project_links_svc.contract_between(
+        db, pid, args["counterparty_project_id"], args.get("link_id") or None)
+
+
+def tool_setup_project(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    return setup_svc.agent_view(db, pid)
+
+
+def tool_list_projects(call: ToolCall) -> Any:
+    db, args, readable = call.db, call.args, call.readable
+    return {"results": [
+        {"id": p.id, "name": p.name, "tag": p.tag, "accent": p.accent,
+         "accent2": p.accent2, "pattern": p.pattern,
+         "description": p.description, "archived": p.archived_at is not None}
+        for p in db.scalars(select(Project).order_by(Project.name)).all()
+        if p.id in readable and (args.get("include_archived") or p.archived_at is None)
+    ]}
+
+
+def tool_create_item(call: ToolCall) -> Any:
+    db, args, key, session_id = call.db, call.args, call.key, call.session_id
+    allowed, pid = call.allowed, call.pid
+    # GRPH-2771. The CI gate key may only find or file the shard-weight refresh
+    # item, so the planner key never has to live in GitHub. The sentinel is
+    # recognised from the title and tag the script already sends; the stored row
+    # is the canonical one, not whatever the caller put in the other fields.
+    # Returned before the idempotency cache: a repeat must find the open item,
+    # not a previously cached create of something else.
+    if items_svc.shard_weight_request(args) or _ci_gate_key(key):
+        projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
+    if items_svc.shard_weight_request(args):
+        if "gate" not in (key.scopes or []):
             raise errors.Refused(
                 403,
-                "the CI gate key may only find or file the shard-weight refresh item",
+                "filing the shard-weight refresh item needs the gate scope; "
+                "CI uses GRAPHBAN_GATE_KEY",
                 rule_id="gate.shard_weight_refresh",
-                hint="send create_item with title 'Refresh backend shard weights' and "
-                     "tags bug, maintenance, shard-weight; other item writes need a "
-                     "planner key, which does not belong in GitHub",
+                hint="mint a key with the gate scope, or send a different title",
             )
-        cached = _idempotent_get(db, args, "create_item", Item)
-        if cached is not None:
-            return _item_dict(cached)
-        # GRPH-1650. A decision wait filed by an agent holding a claim is stored, linked and
-        # blocks that claim in ONE transaction: the row is left uncommitted until
-        # `attach_to_claim` has written the link and the block. The caller is resolved the
-        # way every attributed call is (an `agent_id` on THIS credential, else the
-        # connection's single live agent) — a schema-following agent sends no agent_id.
-        is_wait = bool(args.get("question")) or any(
-            str(t).strip().lower() == "wait:decision" for t in (args.get("tags") or []))
-        caller = _agent_for_call(db, key, args, session_id) if is_wait else None
-        projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
-        held: list = []
-        if args.get("kind") == "fix" or any(
-                str(t).strip().lower() == "bug" for t in (args.get("tags") or [])):
-            who = _agent_for_call(db, key, args, session_id)
-            if who:
-                held = list(db.scalars(select(Item).where(
-                    Item.claimed_by == who, Item.status == "in_progress")).all())
-        # A second check, so the handler is a caller of through_link and not only
-        # the dispatcher. Filing does not re-check write membership of the target.
-        filing = None
-        waiting = args.get("waiting_item_id")
-        if key.project_id and pid and pid != key.project_id:
-            if authz.through_link(db, key, "create_item", pid) != "file":
-                raise errors.Refused(
-                    403,
-                    f"project {pid!r} is outside this key's write scope "
-                    f"(in scope: {', '.join(allowed) or 'none'})",
-                    rule_id=authz.LINK_REACH_RULE,
-                    hint=authz.missing_link_hint(db, key, "create_item", pid),
-                )
-            filing = {
-                "project_id": key.project_id,
-                "agent_id": _agent_for_call(db, key, args, session_id),
-                "key_id": key.id,
-            }
-        elif waiting:
-            raise ValueError(
-                "waiting_item_id is only for an item filed through a project link")
-        # GRPH-2622. The role is passed in: the service is principal-free, and a
-        # worker must not be able to mark `backport: stable` by omitting it.
-        _bp_role, _bp_agent = fleet_svc.role_for_call(
-            db, api_key=key, agent_id=args.get("agent_id"))
-        item = items_svc.create_item(
-            db,
-            commit=not is_wait,
-            actor_role=_bp_role,
-            submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
-            distinct_from=args.get("distinct_from"),
-            found_during=args.get("found_during"),
-            held=held,
-            title=args["title"],
-            description=args.get("description", ""),
-            tags=args.get("tags", []),
-            effort=args.get("effort", 0),
-            status=args.get("status", "backlog"),
-            fidelity=args.get("fidelity", "low"),
-            kind=args.get("kind"),
-            project_id=pid,
-            touchpoints=args.get("touchpoints"),
-            prd_id=args.get("prd_id"),
-            prd_section=args.get("prd_section", ""),
-            question=args.get("question"),
-            options=args.get("options"),
-            line_id=args.get("line_id"),
-            severity=args.get("severity", ""),
-            blocks=args.get("blocks"),
-            agent_create=True,
-            reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
-            through_link=filing,
-            waiting_item_id=waiting,
-            repo=args.get("repo"),
-            # Same transaction as the item (GRPH-2788). A decision wait stays
-            # uncommitted until attach_to_claim; the key rides that commit too.
-            idempotency_key=args.get("idempotency_key") or None,
+        result = items_svc.ensure_shard_weight_refresh(db, pid)
+        out = _item_dict(result["item"])
+        # Reply-only, like line_defaulted: the manifest has no room for it, and a
+        # later read of the item does not say whether this call filed it.
+        out["created"] = result["created"]
+        return out
+    if _ci_gate_key(key):
+        raise errors.Refused(
+            403,
+            "the CI gate key may only find or file the shard-weight refresh item",
+            rule_id="gate.shard_weight_refresh",
+            hint="send create_item with title 'Refresh backend shard weights' and "
+                 "tags bug, maintenance, shard-weight; other item writes need a "
+                 "planner key, which does not belong in GitHub",
         )
-        wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
-        out = _item_dict(item)
-        if item.id in db.info.get("line_defaulted", ()):
-            # GRPH-1798. Reply-only, like touchpoint_warnings: the manifest has no room
-            # for another property on every item tool, and a later read does not say it.
-            out["line_defaulted"] = True
-        if wait_link is not None:
-            out["wait_link"] = wait_link
-        # GRPH-1393: a touchpoint matching nothing in the code graph is named, with the
-        # closest real path, instead of being accepted silently.
-        tw = touchpoint_check.warnings(db, item.project_id, args.get("touchpoints"))
-        if tw:
-            out["touchpoint_warnings"] = tw
-        if filing is not None:
-            # One event on each ledger. record_key commits; the item already has.
+    cached = _idempotent_get(db, args, "create_item", Item)
+    if cached is not None:
+        return _item_dict(cached)
+    # GRPH-1650. A decision wait filed by an agent holding a claim is stored, linked and
+    # blocks that claim in ONE transaction: the row is left uncommitted until
+    # `attach_to_claim` has written the link and the block. The caller is resolved the
+    # way every attributed call is (an `agent_id` on THIS credential, else the
+    # connection's single live agent) — a schema-following agent sends no agent_id.
+    is_wait = bool(args.get("question")) or any(
+        str(t).strip().lower() == "wait:decision" for t in (args.get("tags") or []))
+    caller = _agent_for_call(db, key, args, session_id) if is_wait else None
+    projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
+    held: list = []
+    if args.get("kind") == "fix" or any(
+            str(t).strip().lower() == "bug" for t in (args.get("tags") or [])):
+        who = _agent_for_call(db, key, args, session_id)
+        if who:
+            held = list(db.scalars(select(Item).where(
+                Item.claimed_by == who, Item.status == "in_progress")).all())
+    # A second check, so the handler is a caller of through_link and not only
+    # the dispatcher. Filing does not re-check write membership of the target.
+    filing = None
+    waiting = args.get("waiting_item_id")
+    if key.project_id and pid and pid != key.project_id:
+        if authz.through_link(db, key, "create_item", pid) != "file":
+            raise errors.Refused(
+                403,
+                f"project {pid!r} is outside this key's write scope "
+                f"(in scope: {', '.join(allowed) or 'none'})",
+                rule_id=authz.LINK_REACH_RULE,
+                hint=authz.missing_link_hint(db, key, "create_item", pid),
+            )
+        filing = {
+            "project_id": key.project_id,
+            "agent_id": _agent_for_call(db, key, args, session_id),
+            "key_id": key.id,
+        }
+    elif waiting:
+        raise ValueError(
+            "waiting_item_id is only for an item filed through a project link")
+    # GRPH-2622. The role is passed in: the service is principal-free, and a
+    # worker must not be able to mark `backport: stable` by omitting it.
+    _bp_role, _bp_agent = fleet_svc.role_for_call(
+        db, api_key=key, agent_id=args.get("agent_id"))
+    item = items_svc.create_item(
+        db,
+        commit=not is_wait,
+        actor_role=_bp_role,
+        submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
+        distinct_from=args.get("distinct_from"),
+        found_during=args.get("found_during"),
+        held=held,
+        title=args["title"],
+        description=args.get("description", ""),
+        tags=args.get("tags", []),
+        effort=args.get("effort", 0),
+        status=args.get("status", "backlog"),
+        fidelity=args.get("fidelity", "low"),
+        kind=args.get("kind"),
+        project_id=pid,
+        touchpoints=args.get("touchpoints"),
+        prd_id=args.get("prd_id"),
+        prd_section=args.get("prd_section", ""),
+        question=args.get("question"),
+        options=args.get("options"),
+        line_id=args.get("line_id"),
+        severity=args.get("severity", ""),
+        blocks=args.get("blocks"),
+        agent_create=True,
+        reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
+        through_link=filing,
+        waiting_item_id=waiting,
+        repo=args.get("repo"),
+        # Same transaction as the item (GRPH-2788). A decision wait stays
+        # uncommitted until attach_to_claim; the key rides that commit too.
+        idempotency_key=args.get("idempotency_key") or None,
+    )
+    wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
+    out = _item_dict(item)
+    if item.id in db.info.get("line_defaulted", ()):
+        # GRPH-1798. Reply-only, like touchpoint_warnings: the manifest has no room
+        # for another property on every item tool, and a later read does not say it.
+        out["line_defaulted"] = True
+    if wait_link is not None:
+        out["wait_link"] = wait_link
+    # GRPH-1393: a touchpoint matching nothing in the code graph is named, with the
+    # closest real path, instead of being accepted silently.
+    tw = touchpoint_check.warnings(db, item.project_id, args.get("touchpoints"))
+    if tw:
+        out["touchpoint_warnings"] = tw
+    if filing is not None:
+        # One event on each ledger. record_key commits; the item already has.
+        meta = {
+            "from_project_id": filing["project_id"],
+            "to_project_id": item.project_id,
+            "agent_id": filing["agent_id"],
+            "waiting_item_id": item.filed_waiting_item_id,
+        }
+        for project_id in (filing["project_id"], item.project_id):
+            events_svc.record_key(
+                db, key, action="file_through_link", target_type="item",
+                target_id=item.id, project_id=project_id, meta=meta,
+            )
+    return out
+
+
+def tool_update_item(call: ToolCall) -> Any:
+    db, args, key, defer, allowed = call.db, call.args, call.key, call.defer, call.allowed
+    # GRPH-2578. A live link admits the row; the field check is here, before
+    # any write, and a refused call leaves the row as it was. Stripping the
+    # args is the second half: the rest of this handler must not see a
+    # status, a title, or any other field the link does not allow.
+    _link_item = _scoped_item(db, args["id"], allowed, key=key, tool="update_item")
+    _withdrawing = False
+    # The cross-project branch is the only place `withdraw` is a write. A key
+    # in the item's own project, or a key with no project, used to get 200 and
+    # a row that did not move — the same absence `reach` refuses (GRPH-832).
+    _cross_project = bool(key.project_id) and _link_item.project_id != key.project_id
+    if _cross_project:
+        _link_mode = authz.linked_item_write(db, key, _link_item, args)
+        _withdrawing = _link_mode == "withdraw"
+        _keep = {"id", "agent_id", "evidence"}
+        if _link_mode in ("text", "withdraw"):
+            _keep |= {"description", "touchpoints", "touchpoints_remove"}
+        for _k in list(args):
+            if _k not in _keep:
+                args.pop(_k, None)
+    elif args.get("withdraw") is True:
+        raise errors.Validation(
+            "withdraw only applies to an item this project filed in another "
+            "project through a link",
+            hint="send it on the item this project filed, from that project's key",
+        )
+    projects_svc.refuse_if_archived(  # GRPH-1955
+        db, _link_item.project_id,
+        "update_item")
+    if args.get("resolution") is not None:
+        return _resolve_item_call(db, args, key, allowed, defer)
+    if "reach" in args:
+        # GRPH-832. Refused rather than ignored. `reach` is not in `update_item`'s field
+        # whitelist, so passing it here would have written nothing and returned 200 — and
+        # a caller that believes it marked an item as ops, when it did not, is worse off
+        # than one that was told no. That is the absence-reads-as-clean failure this
+        # repository keeps paying for, in the tool that would produce it most quietly.
+        raise errors.Validation(
+            "reach is not an agent's to set: it says whether this item's work acts on a "
+            "running system, and only a signed-in person can declare or clear it.",
+            hint="a human sets it on the item in the UI")
+    if args.get("blocker") is not None:
+        # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
+        items_svc.refuse_unnamed_blocker(
+            db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
+            args.get("blocker"),
+            tags=args.get("tags"))
+    # GRPH-2497. Both before any write, so a refusal leaves the row and its claim as they
+    # were. An agent starting an item nobody holds takes the lease or is refused; a
+    # touchpoint add on the caller's own claim may not take an area another agent holds.
+    caller = fleet_svc.caller_identity(args.get("agent_id"), key)
+    # GRPH-2622. Same role the create path passes. `backport` itself is not
+    # advertised: the output ceiling has no room, and a progress write is the
+    # merger's. Unknown extras stay on `args`; this is the line that applies one.
+    _bp_role, _bp_agent = fleet_svc.role_for_call(
+        db, api_key=key, agent_id=args.get("agent_id"))
+    if args.get("status") == "in_progress":
+        items_svc.claim_for_in_progress(db, args["id"], caller)
+    if args.get("touchpoints"):
+        items_svc.refuse_held_touchpoints(db, args["id"], caller, args["touchpoints"])
+    # Captured BEFORE the write, because `union_touchpoints` mutates the stored list and
+    # the reply has to say what the caller's list left behind (GRPH-985).
+    before_all_tps = list(getattr(
+        _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
+        "touchpoints", None) or [])
+    before_tps = before_all_tps if args.get("touchpoints") is not None else []
+    item = items_svc.update_item(
+        db,
+        args["id"],
+        # The judge and the lesson extractor are MODEL calls, and an agent completing an
+        # item is single-threaded: waiting on them stops its heartbeat (GRPH-399).
+        defer=defer,
+        # Who is sending it (GRPH-848). Resolved the same way every fleet tool resolves
+        # its caller, so the string `sign_off` compares `built_by` against is the string
+        # this stamps: an agent id, or `key:<name>` for a bare credential.
+        submitted_by=caller,
+        actor_role=_bp_role,
+        status=args.get("status"),
+        title=args.get("title"),
+        description=args.get("description"),
+        tags=args.get("tags"),
+        effort=args.get("effort"),
+        blocker=args.get("blocker"),
+        fidelity=args.get("fidelity"),
+        kind=args.get("kind"),
+        touchpoints=args.get("touchpoints"),
+        touchpoints_remove=args.get("touchpoints_remove"),
+        remove_as_planner=_caller_is_planner(db, key, args.get("agent_id")),
+        prd_id=args.get("prd_id"),
+        prd_section=args.get("prd_section"),
+        head_commit=args.get("head_commit"),
+        ack_section_drift=args.get("ack_section_drift"),
+        evidence=args.get("evidence"),
+        branch=args.get("branch"),
+        repo=args.get("repo"),
+        clear_branch=args.get("clear_branch") is True,
+        severity=args.get("severity"),
+        # Only when sent: a None here would read as "clear the line".
+        **({"line_id": args["line_id"]} if "line_id" in args else {}),
+        **({"backport": args["backport"]} if "backport" in args else {}),
+    )
+    if item is None:
+        raise errors.NotFound(f"item not found: {args['id']}")
+    if _withdrawing:
+        # After the text write, so a description sent with the withdrawal is
+        # stored. The tag is the take-back; status stays whatever it was. The
+        # audit is this boundary's, on both ledgers, and only when the tag is
+        # new — a second withdraw is the same act and writes nothing.
+        changed = items_svc.withdraw_filed_item(db, item)
+        if changed:
+            stored_id = item.id
             meta = {
-                "from_project_id": filing["project_id"],
+                "from_project_id": item.filed_from_project_id,
                 "to_project_id": item.project_id,
-                "agent_id": filing["agent_id"],
+                "agent_id": item.filed_by_agent_id,
                 "waiting_item_id": item.filed_waiting_item_id,
             }
-            for project_id in (filing["project_id"], item.project_id):
+            for project_id in (item.filed_from_project_id, item.project_id):
                 events_svc.record_key(
-                    db, key, action="file_through_link", target_type="item",
-                    target_id=item.id, project_id=project_id, meta=meta,
+                    db, key, action="withdraw_through_link", target_type="item",
+                    target_id=stored_id, project_id=project_id, meta=meta,
                 )
-        return out
-    if name == "update_item":
-        # GRPH-2578. A live link admits the row; the field check is here, before
-        # any write, and a refused call leaves the row as it was. Stripping the
-        # args is the second half: the rest of this handler must not see a
-        # status, a title, or any other field the link does not allow.
-        _link_item = _scoped_item(db, args["id"], allowed, key=key, tool="update_item")
-        _withdrawing = False
-        # The cross-project branch is the only place `withdraw` is a write. A key
-        # in the item's own project, or a key with no project, used to get 200 and
-        # a row that did not move — the same absence `reach` refuses (GRPH-832).
-        _cross_project = bool(key.project_id) and _link_item.project_id != key.project_id
-        if _cross_project:
-            _link_mode = authz.linked_item_write(db, key, _link_item, args)
-            _withdrawing = _link_mode == "withdraw"
-            _keep = {"id", "agent_id", "evidence"}
-            if _link_mode in ("text", "withdraw"):
-                _keep |= {"description", "touchpoints", "touchpoints_remove"}
-            for _k in list(args):
-                if _k not in _keep:
-                    args.pop(_k, None)
-        elif args.get("withdraw") is True:
-            raise errors.Validation(
-                "withdraw only applies to an item this project filed in another "
-                "project through a link",
-                hint="send it on the item this project filed, from that project's key",
-            )
-        projects_svc.refuse_if_archived(  # GRPH-1955
-            db, _link_item.project_id,
-            "update_item")
-        if args.get("resolution") is not None:
-            return _resolve_item_call(db, args, key, allowed, defer)
-        if "reach" in args:
-            # GRPH-832. Refused rather than ignored. `reach` is not in `update_item`'s field
-            # whitelist, so passing it here would have written nothing and returned 200 — and
-            # a caller that believes it marked an item as ops, when it did not, is worse off
-            # than one that was told no. That is the absence-reads-as-clean failure this
-            # repository keeps paying for, in the tool that would produce it most quietly.
-            raise errors.Validation(
-                "reach is not an agent's to set: it says whether this item's work acts on a "
-                "running system, and only a signed-in person can declare or clear it.",
-                hint="a human sets it on the item in the UI")
-        if args.get("blocker") is not None:
-            # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
-            items_svc.refuse_unnamed_blocker(
-                db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
-                args.get("blocker"),
-                tags=args.get("tags"))
-        # GRPH-2497. Both before any write, so a refusal leaves the row and its claim as they
-        # were. An agent starting an item nobody holds takes the lease or is refused; a
-        # touchpoint add on the caller's own claim may not take an area another agent holds.
-        caller = fleet_svc.caller_identity(args.get("agent_id"), key)
-        # GRPH-2622. Same role the create path passes. `backport` itself is not
-        # advertised: the output ceiling has no room, and a progress write is the
-        # merger's. Unknown extras stay on `args`; this is the line that applies one.
-        _bp_role, _bp_agent = fleet_svc.role_for_call(
-            db, api_key=key, agent_id=args.get("agent_id"))
-        if args.get("status") == "in_progress":
-            items_svc.claim_for_in_progress(db, args["id"], caller)
-        if args.get("touchpoints"):
-            items_svc.refuse_held_touchpoints(db, args["id"], caller, args["touchpoints"])
-        # Captured BEFORE the write, because `union_touchpoints` mutates the stored list and
-        # the reply has to say what the caller's list left behind (GRPH-985).
-        before_all_tps = list(getattr(
-            _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
-            "touchpoints", None) or [])
-        before_tps = before_all_tps if args.get("touchpoints") is not None else []
-        item = items_svc.update_item(
-            db,
-            args["id"],
-            # The judge and the lesson extractor are MODEL calls, and an agent completing an
-            # item is single-threaded: waiting on them stops its heartbeat (GRPH-399).
-            defer=defer,
-            # Who is sending it (GRPH-848). Resolved the same way every fleet tool resolves
-            # its caller, so the string `sign_off` compares `built_by` against is the string
-            # this stamps: an agent id, or `key:<name>` for a bare credential.
-            submitted_by=caller,
-            actor_role=_bp_role,
-            status=args.get("status"),
-            title=args.get("title"),
-            description=args.get("description"),
-            tags=args.get("tags"),
-            effort=args.get("effort"),
-            blocker=args.get("blocker"),
-            fidelity=args.get("fidelity"),
-            kind=args.get("kind"),
-            touchpoints=args.get("touchpoints"),
-            touchpoints_remove=args.get("touchpoints_remove"),
-            remove_as_planner=_caller_is_planner(db, key, args.get("agent_id")),
-            prd_id=args.get("prd_id"),
-            prd_section=args.get("prd_section"),
-            head_commit=args.get("head_commit"),
-            ack_section_drift=args.get("ack_section_drift"),
-            evidence=args.get("evidence"),
-            branch=args.get("branch"),
-            repo=args.get("repo"),
-            clear_branch=args.get("clear_branch") is True,
-            severity=args.get("severity"),
-            # Only when sent: a None here would read as "clear the line".
-            **({"line_id": args["line_id"]} if "line_id" in args else {}),
-            **({"backport": args["backport"]} if "backport" in args else {}),
-        )
-        if item is None:
-            raise errors.NotFound(f"item not found: {args['id']}")
-        if _withdrawing:
-            # After the text write, so a description sent with the withdrawal is
-            # stored. The tag is the take-back; status stays whatever it was. The
-            # audit is this boundary's, on both ledgers, and only when the tag is
-            # new — a second withdraw is the same act and writes nothing.
-            changed = items_svc.withdraw_filed_item(db, item)
-            if changed:
-                stored_id = item.id
-                meta = {
-                    "from_project_id": item.filed_from_project_id,
-                    "to_project_id": item.project_id,
-                    "agent_id": item.filed_by_agent_id,
-                    "waiting_item_id": item.filed_waiting_item_id,
-                }
-                for project_id in (item.filed_from_project_id, item.project_id):
-                    events_svc.record_key(
-                        db, key, action="withdraw_through_link", target_type="item",
-                        target_id=stored_id, project_id=project_id, meta=meta,
-                    )
-                item = db.get(Item, stored_id) or item
-        out = _item_dict(item)
-        removed_now: list[str] = []
-        rm_req = args.get("touchpoints_remove")
-        if rm_req:
-            # GRPH-1398. Say what came off, so a no-match is visible rather than silent.
-            asked = list(dict.fromkeys(
-                x.strip() for x in ([rm_req] if isinstance(rm_req, str) else rm_req)
-                if isinstance(x, str) and x.strip()))
-            removed_now = [q for q in asked
-                           if q not in (item.touchpoints or []) and q in before_all_tps]
-            out["touchpoints_removed"] = removed_now
-            # GRPH-1441. An empty `touchpoints_removed` read as "nothing was attempted". Name
-            # what was asked for and matched no stored entry (removal is by exact string).
-            unmatched = [q for q in asked if q not in removed_now]
-            if unmatched:
-                out["touchpoints_remove_unmatched"] = unmatched
-        if args.get("evidence") is not None:
-            # GRPH-839. A refused receipt used to show only as an `evidence` array that did
-            # not grow, and this tool is the one that moves an item to `review` — so the
-            # failure was an agent claiming proof-on-done in the same call that discarded it.
-            # Attached HERE and only when the call carried evidence: the counts on a payload
-            # nobody sent would read as a clean intake rather than as no intake at all.
-            out.update(items_svc.evidence_intake(args["evidence"]))
-        if args.get("touchpoints") is not None:
-            # GRPH-985. Same reason, worse silence: `union_touchpoints` cannot remove a path,
-            # so a narrowing write is accepted and then ignored with nothing in the reply to
-            # say so. `retained` names the stored paths this call did not, which is the only
-            # signal that the narrowing did not happen. Computed against `before`, captured
-            # before the write.
-            # GRPH-1441: a path removed by this same call is not "retained".
-            out.update(items_svc.touchpoint_intake(
-                [q for q in before_tps if q not in removed_now], args["touchpoints"]))
-            tw = touchpoint_check.warnings(db, item.project_id, args["touchpoints"])
-            if tw:
-                out["touchpoint_warnings"] = tw
-        return out
-    if name == "search_items":
-        # GRPH-2614. `scopes` is a drain record. When it is present, `prd_id` and
-        # `line_id` are not a second filter: the union is the whole question.
-        scope = _search_scope(db, pid, args)
-        asked_prd = args.get("prd_id")
-        stored_prd = (
-            _prd_ref(db, pid, str(asked_prd))
-            if scope is None and isinstance(asked_prd, str) and asked_prd.strip() else None
-        )
-        stored_line = None
-        if scope is None and args.get("line_id"):
-            stored_line = _backlog_line(db, pid, args.get("line_id"))
-        # The wait pass asks once, with no status, and reads every open row in the
-        # scope. A caller that also names `status` keeps that narrower filter.
-        # `statuses` is explicit and wins: dropping it would return the wider page
-        # and the caller would read that as the filter matching (GRPH-1799).
-        open_statuses = _status_list(args.get("statuses"))
-        if open_statuses is None and args.get("cross_project_waits") and not args.get("status"):
-            open_statuses = ("next", "backlog", "blocked", "in_progress")
-        rows = items_svc.search_items(
-            db, args.get("query", ""), status=args.get("status"), project_id=pid,
-            tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
-            line_id=stored_line, scopes_union=scope, statuses=open_statuses,
-        )
-        if args.get("hold"):
-            # GRPH-2639. One context for the page, no brief. This is the read a
-            # --line cycle uses for stale review holds and line membership.
-            from app.services import prioritization
+            item = db.get(Item, stored_id) or item
+    out = _item_dict(item)
+    removed_now: list[str] = []
+    rm_req = args.get("touchpoints_remove")
+    if rm_req:
+        # GRPH-1398. Say what came off, so a no-match is visible rather than silent.
+        asked = list(dict.fromkeys(
+            x.strip() for x in ([rm_req] if isinstance(rm_req, str) else rm_req)
+            if isinstance(x, str) and x.strip()))
+        removed_now = [q for q in asked
+                       if q not in (item.touchpoints or []) and q in before_all_tps]
+        out["touchpoints_removed"] = removed_now
+        # GRPH-1441. An empty `touchpoints_removed` read as "nothing was attempted". Name
+        # what was asked for and matched no stored entry (removal is by exact string).
+        unmatched = [q for q in asked if q not in removed_now]
+        if unmatched:
+            out["touchpoints_remove_unmatched"] = unmatched
+    if args.get("evidence") is not None:
+        # GRPH-839. A refused receipt used to show only as an `evidence` array that did
+        # not grow, and this tool is the one that moves an item to `review` — so the
+        # failure was an agent claiming proof-on-done in the same call that discarded it.
+        # Attached HERE and only when the call carried evidence: the counts on a payload
+        # nobody sent would read as a clean intake rather than as no intake at all.
+        out.update(items_svc.evidence_intake(args["evidence"]))
+    if args.get("touchpoints") is not None:
+        # GRPH-985. Same reason, worse silence: `union_touchpoints` cannot remove a path,
+        # so a narrowing write is accepted and then ignored with nothing in the reply to
+        # say so. `retained` names the stored paths this call did not, which is the only
+        # signal that the narrowing did not happen. Computed against `before`, captured
+        # before the write.
+        # GRPH-1441: a path removed by this same call is not "retained".
+        out.update(items_svc.touchpoint_intake(
+            [q for q in before_tps if q not in removed_now], args["touchpoints"]))
+        tw = touchpoint_check.warnings(db, item.project_id, args["touchpoints"])
+        if tw:
+            out["touchpoint_warnings"] = tw
+    return out
 
-            block_scope = readable if pid in readable else [*readable, pid]
-            ctx = prioritization.context(db, pid) if rows else None
-            shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
-            return _paginate(shaped, args, fields=HOLD_FIELDS)
-        lean = not _full(args)
-        # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
-        # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
-        shape = _lean_item if lean else (lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
-        shaped = [_with_filed_from(shape(i), i) for i in rows]
-        # One context for the page, not one brief per row. `delegation.brief` is what
-        # made a drain's wait pass take ~7.5s times every open item (GRPH-2614).
-        if args.get("cross_project_waits") and rows:
-            from app.services import prioritization
 
-            ctx = prioritization.context(db, pid)
-            for shaped_row, item in zip(shaped, rows):
-                shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
-                    ctx, item)
-        return _paginate(shaped, args, fields=_fields_with_filing(
-            LEAN_FIELDS if lean else None, shaped))
-    if name == "add_memory":
-        cached = _idempotent_get(db, args, "add_memory", MemoryShard)
-        if cached is not None:
-            return _shard_dict(cached)
-        if args.get("item_id"):
-            _scoped_item(db, args["item_id"], allowed)
-        quotas.enforce_shard_quota(db, quotas.org_id_for_project(db, pid))
-        # Agent-written memory enters as a CANDIDATE — it reaches the trusted
-        # retrieval path only after a human publishes it (AL-49).
-        shard = mem_svc.add_memory(
-            db,
-            text_body=args["text"],
-            scope=args.get("scope", "global"),
-            item_id=args.get("item_id"),
-            project_id=pid,
-            status="candidate",
-            origin=f"agent:{key.name or key.id}",
-            actor_user_id=key.user_id,
-            attributed_project_id=pid,
-        )
-        _idempotent_remember(db, args, "add_memory", shard.id)
-        return _shard_dict(shard)
-    if name in ("publish_memory", "reject_memory"):
-        shard = db.get(MemoryShard, args["shard_id"])
-        if shard is None or shard.project_id not in allowed:
-            # Same message either way: whether a shard exists in a project you can't
-            # write to is not something a key should be able to probe.
-            raise errors.NotFound(f"shard not found: {args['shard_id']}")
-        if not mem_svc.agent_adjudication_enabled(db, shard.project_id):
-            raise authz.Forbidden(
-                f"project {shard.project_id!r} does not allow agents to adjudicate memory; "
-                "a human publishes candidates from Memory review, or an owner can enable "
-                "agent adjudication in project settings"
-            )
-        if shard.status != "candidate":
-            raise errors.Conflict(
-                f"shard {shard.id} is already {shard.status}; only a candidate is adjudicated"
-            )
-        origin = f"agent:{key.name or key.id}"
-        if name == "reject_memory":
-            return _shard_dict(mem_svc.agent_reject(db, shard, origin=origin))
-        try:
-            shard, verdict = mem_svc.agent_publish(db, shard, origin=origin)
-        except mem_svc.AdjudicationUnavailable as e:
-            # Degrade to the human boundary; never fall through to publishing.
-            raise errors.Unavailable(
-                str(e),
-                hint="the shard is unchanged and still a candidate; ask an operator to "
-                     "configure a chat provider, or leave it for human review",
-            ) from e
-        return {
-            "shard": _shard_dict(shard),
-            "verdict": {"kept": shard.status == "published",
-                        "quality": verdict["quality"], "reason": verdict.get("reason", "")},
-        }
-    if name == "search_memory":
-        top_k = args.get("top_k", 5)
-        hits = mem_svc.search_memory(
-            db, args["query"], top_k=top_k, project_id=pid,
-            include_candidates=bool(args.get("include_candidates", False)),
-        )
-        results = [
-            {
-                "id": s.id, "text": s.text, "scope": s.scope, "score": round(score, 4),
-                "item_id": s.item_key, "source": s.source, "project_id": s.project_id,
-                "status": s.status,
-            }
-            for s, score in hits
-        ]
-        return {"results": results, "returned": len(results), "top_k": top_k}
-    if name == "get_lessons":
-        readable_ids = set(readable)
-        if args.get("shard_id"):
-            row = mem_svc.get_lesson(
-                db, args["shard_id"],
-                readable_project_ids=readable_ids,
-                viewer_project_id=pid,
-            )
-            if row is None:
-                raise errors.NotFound(f"lesson not found: {args['shard_id']}")
-            payload = {
-                "enums": mem_svc.lesson_enums(),
-                "results": [row],
-                "total": 1,
-                "limit": 1,
-                "offset": 0,
-                "has_more": False,
-            }
-        else:
-            payload = mem_svc.list_lessons(
-                db, pid,
-                readable_project_ids=readable_ids,
-                filters={
-                    "trend": args.get("trend"),
-                    "caught_state": args.get("caught_state"),
-                    "eligibility": args.get("eligibility"),
-                    "lesson_class": args.get("lesson_class"),
-                },
-                limit=int(args["limit"]) if args.get("limit") is not None else 50,
-                offset=int(args["offset"]) if args.get("offset") is not None else 0,
-            )
-        return json.loads(json.dumps(payload, default=str))
-    if name == "get_backlog":
-        # Resolved here, compared in the service: a key the project does not have is an
-        # error, not an empty page, and an empty page is only "this line has no open items".
-        ranked = prio_svc.prioritized(
-            db, pid, statuses=("backlog", "next"), include_blocked=True,
-            line_id=_backlog_line(db, pid, args.get("line_id")))
-        # The ranking signal (ready/blocked_by/unblocks/votes/score) is the reason to
-        # call get_backlog, so it stays; only the fat item fields are opt-in (AL-78).
-        lean = not _full(args)
-        shape = _lean_item if lean else _item_dict
-        ranking = ("ready", "blocked_by", "blocker", "unblocks", "votes", "score")
-        # Reading B through a link: B's own blockers are part of that read.
+def tool_search_items(call: ToolCall) -> Any:
+    db, args, readable, pid = call.db, call.args, call.readable, call.pid
+    # GRPH-2614. `scopes` is a drain record. When it is present, `prd_id` and
+    # `line_id` are not a second filter: the union is the whole question.
+    scope = _search_scope(db, pid, args)
+    asked_prd = args.get("prd_id")
+    stored_prd = (
+        _prd_ref(db, pid, str(asked_prd))
+        if scope is None and isinstance(asked_prd, str) and asked_prd.strip() else None
+    )
+    stored_line = None
+    if scope is None and args.get("line_id"):
+        stored_line = _backlog_line(db, pid, args.get("line_id"))
+    # The wait pass asks once, with no status, and reads every open row in the
+    # scope. A caller that also names `status` keeps that narrower filter.
+    # `statuses` is explicit and wins: dropping it would return the wider page
+    # and the caller would read that as the filter matching (GRPH-1799).
+    open_statuses = _status_list(args.get("statuses"))
+    if open_statuses is None and args.get("cross_project_waits") and not args.get("status"):
+        open_statuses = ("next", "backlog", "blocked", "in_progress")
+    rows = items_svc.search_items(
+        db, args.get("query", ""), status=args.get("status"), project_id=pid,
+        tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
+        line_id=stored_line, scopes_union=scope, statuses=open_statuses,
+    )
+    if args.get("hold"):
+        # GRPH-2639. One context for the page, no brief. This is the read a
+        # --line cycle uses for stale review holds and line membership.
+        from app.services import prioritization
+
         block_scope = readable if pid in readable else [*readable, pid]
-        rows = []
-        for r in ranked:
-            row = {**shape(r["item"]), "ready": r["ready"],
-                   # A blocker in a project this key cannot read is listed as a placeholder, never
-                   # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
-                   "blocked_by": [items_svc.render_ref(db, d, block_scope) for d in r["blocked_by"]],
-                   # GRPH-1958. Why an item with no open dependency is still unready.
-                   "blocker": r["blocker"],
-                   "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
-            rows.append(_with_filed_from(row, r["item"]))
-        # The ranking fields are on every row whichever projection is in play, so they belong
-        # in the declaration too — a caller checking `fields` must see what it will actually
-        # get, not what the item shape alone carries. `filed_from` joins that list only when
-        # a row on this page was filed through a link.
-        return _paginate(rows, args, fields=_fields_with_filing(
-            (LEAN_FIELDS + ranking) if lean else None, rows))
-    if name == "get_item_details":
-        item = _scoped_item(db, args["id"], readable, key=key, tool="get_item_details")
-        # The item's own project is readable for this call, so its links render.
-        read_as = readable if item.project_id in readable else [*readable, item.project_id]
-        details = items_svc.get_item_details(db, args["id"], readable=read_as)
-        if details is None:
-            raise errors.NotFound(f"item not found: {args['id']}")
-        # PRD-35 D2: the delegation brief rides on the read a planner already makes.
-        # GRPH-2639. Time the phases. `include_brief: false` skips the build, including
-        # the tier decider. The default stays true: every spawn reads the brief, and a
-        # local stub does not show the decider dominating. `brief_ms` says whether it
-        # does on the server that was asked. Reply-only; not on the manifest.
-        if args.get("include_brief") is False:
-            details["brief_ms"] = {
-                "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
-        else:
-            phases = {"decider": 0.0, "measured": 0.0}
-            token = delegation_svc.brief_phases.set(phases)
-            started = time.perf_counter()
-            try:
-                details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
-            finally:
-                delegation_svc.brief_phases.reset(token)
-            total_ms = (time.perf_counter() - started) * 1000.0
-            decider_ms = phases["decider"] * 1000.0
-            measured_ms = phases["measured"] * 1000.0
-            details["brief_ms"] = {
-                "total": round(total_ms, 3),
-                "decider": round(decider_ms, 3),
-                "measured": round(measured_ms, 3),
-                "other": round(max(0.0, total_ms - decider_ms - measured_ms), 3),
-                "skipped": False,
-            }
-        # GRPH-2499. Whether a review seat on THIS credential would be refused the item as
-        # not independent of its builder. Only sent when it would: a drain reads it before
-        # it starts a reviewer that could only exit.
-        refused = fleet_svc.seat_review_refusal(db, item, getattr(key, "id", None))
-        if refused:
-            details["review_refused"] = refused
-        return details
-    if name == "suggest_next":
-        item = items_svc.suggest_next(db, project_id=pid)
-        # Stable shape whether or not the backlog has a candidate (parallels
-        # claim_next's {claimed, item}) — never a bare null (AL-47).
-        return {"item": _item_dict(item) if item else None}
-    if name == "related_work":
-        item = _scoped_item(db, args["id"], readable, key=key, tool="related_work")
-        rel = cluster_svc.related_items(db, item, item.project_id)
-        return {"results": [
-            {**_item_dict(r["item"]), "score": r["score"], "shared": r["shared"], "link_types": r["link_types"]}
-            for r in rel
-        ]}
-    if name == "next_cluster":
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        batch = cluster_svc.next_cluster(db, agent, project_id=pid, max_items=args.get("max_items", 3))
-        out = {"claimed": len(batch), "cluster": [
-            {**_item_dict(b["item"]), "seed": b["seed"], "shared": b["shared"], "link_types": b["link_types"]}
-            for b in batch
-        ]}
-        # GRPH-1647. The seed comes through `claim_next`, which skips a tier it is below.
-        # An empty batch must say so; a bare zero reads as an empty neighbourhood.
-        if not batch:
-            if blocked := items_svc.below_needs_tier(db, agent, project_id=pid):
-                out["needs_tier"] = blocked
-        return out
-    if name == "link_items":
-        cached = _idempotent_get(db, args, "link_items", Link)
-        if cached is not None:
-            # Rendered under THIS caller's read scope: idempotency keys are global, so a replay
-            # from a caller who cannot read the far project must get the placeholder, not the
-            # stored id the original caller was entitled to (GRPH-1063).
-            return {"id": cached.id, "a": items_svc.render_ref(db, cached.a, readable),
-                    "b": items_svc.render_ref(db, cached.b, readable), "type": cached.type}
-        # Both endpoints must exist, be readable and sit in one org; `a` must be writable
-        # (GRPH-1063). Also stops dangling links from poisoning get_backlog's blocked_by.
-        # A live outbound link makes the far project's items readable for this call
-        # only. `writable` stays the key's own projects, so the source must be ours.
-        reach = project_links_svc.reaches(db, key.project_id) if key.project_id else []
-        try:
-            ia, ib = links_svc.link_endpoints(
-                db, args["a"], args["b"],
-                readable=list(dict.fromkeys([*readable, *reach])), writable=allowed)
-        except authz.Forbidden as refusal:
-            # GRPH-2657: a dependency from our item onto one in a project with no link.
-            # The hint is added only when the owner can already write that project.
-            far = db.get(Item, keys.resolve_item(db, args["b"]) or args["b"])
-            near = db.get(Item, keys.resolve_item(db, args["a"]) or args["a"])
-            hint = (authz.missing_link_hint(db, key, "link_items", far.project_id,
-                                            link_type=args.get("type"))
-                    if far is not None and near is not None
-                    and near.project_id == key.project_id else None)
-            if hint:
-                refusal.hint = hint
-            raise
-        # Stored by RESOLVED id in the source's project — a cross-project edge belongs to the
-        # item it constrains, not to whichever project the key happened to default to.
-        type_ = args.get("type", "dependency")
-        if ib.project_id not in readable:
-            if type_ != "dependency" or ia.project_id != key.project_id:
-                raise errors.Refused(
-                    403,
-                    "a link allows a dependency from your own item onto an item "
-                    "in the linked project",
-                    rule_id=authz.LINK_REACH_RULE,
-                    hint="pass type=dependency with a as an item in the linking project",
-                )
-            if ib.filed_from_project_id == key.project_id and not ib.filed_waiting_item_id:
-                ib.filed_waiting_item_id = ia.id
-        if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
-                and ia.project_id == key.project_id):
-            _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
-            if _dep_link is not None and _dep_link.removed_at is None:
-                authz.refuse_if_narrowed(db, _dep_link, "dependency")
-        # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
-        # like a cycle. What could not be checked is said, not left to read as clean.
-        unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
-                      if type_ == "dependency" else [])
-        link = links_svc.create_link(
-            db, a=ia.id, b=ib.id, type_=type_,
-            reason=args.get("reason", ""), project_id=ia.project_id,
+        ctx = prioritization.context(db, pid) if rows else None
+        shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
+        return _paginate(shaped, args, fields=HOLD_FIELDS)
+    lean = not _full(args)
+    # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
+    # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
+    shape = _lean_item if lean else (lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
+    shaped = [_with_filed_from(shape(i), i) for i in rows]
+    # One context for the page, not one brief per row. `delegation.brief` is what
+    # made a drain's wait pass take ~7.5s times every open item (GRPH-2614).
+    if args.get("cross_project_waits") and rows:
+        from app.services import prioritization
+
+        ctx = prioritization.context(db, pid)
+        for shaped_row, item in zip(shaped, rows):
+            shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
+                ctx, item)
+    return _paginate(shaped, args, fields=_fields_with_filing(
+        LEAN_FIELDS if lean else None, shaped))
+
+
+def tool_add_memory(call: ToolCall) -> Any:
+    db, args, key, allowed, pid = call.db, call.args, call.key, call.allowed, call.pid
+    cached = _idempotent_get(db, args, "add_memory", MemoryShard)
+    if cached is not None:
+        return _shard_dict(cached)
+    if args.get("item_id"):
+        _scoped_item(db, args["item_id"], allowed)
+    quotas.enforce_shard_quota(db, quotas.org_id_for_project(db, pid))
+    # Agent-written memory enters as a CANDIDATE — it reaches the trusted
+    # retrieval path only after a human publishes it (AL-49).
+    shard = mem_svc.add_memory(
+        db,
+        text_body=args["text"],
+        scope=args.get("scope", "global"),
+        item_id=args.get("item_id"),
+        project_id=pid,
+        status="candidate",
+        origin=f"agent:{key.name or key.id}",
+        actor_user_id=key.user_id,
+        attributed_project_id=pid,
+    )
+    _idempotent_remember(db, args, "add_memory", shard.id)
+    return _shard_dict(shard)
+
+
+def _adjudicable_shard(call: ToolCall) -> MemoryShard:
+    """The candidate a key may publish or reject, or the refusal. Shared by both tools."""
+    db, args, allowed = call.db, call.args, call.allowed
+    shard = db.get(MemoryShard, args["shard_id"])
+    if shard is None or shard.project_id not in allowed:
+        # Same message either way: whether a shard exists in a project you can't
+        # write to is not something a key should be able to probe.
+        raise errors.NotFound(f"shard not found: {args['shard_id']}")
+    if not mem_svc.agent_adjudication_enabled(db, shard.project_id):
+        raise authz.Forbidden(
+            f"project {shard.project_id!r} does not allow agents to adjudicate memory; "
+            "a human publishes candidates from Memory review, or an owner can enable "
+            "agent adjudication in project settings"
         )
-        _idempotent_remember(db, args, "link_items", link.id)
-        return {"id": link.id, "a": _ref_key(db, link.a), "b": _ref_key(db, link.b),
-                "type": link.type, **({"unverified": unverified} if unverified else {})}
-    if name == "unlink_items":
-        # The same rule as link_items (GRPH-1063), so a key can't probe or mutate links that
-        # touch items outside its scope. Both endpoints are pinned, so the pair needs no
-        # further project filter — and a cross-project edge is not in the key's default one.
-        ia, ib = links_svc.link_endpoints(db, args["a"], args["b"],
-                                          readable=readable, writable=allowed)
-        removed = links_svc.delete_link(db, a=ia.id, b=ib.id, type_=args.get("type"))
-        return {"removed": removed}
-    if name == "claim_next":
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        # A caller already holding something gets a refusal it can act on rather than a second
-        # item to abandon (GRPH-504). Conflict, not internal: the call was well-formed and the
-        # remedy is a verb the agent already has.
-        held = items_svc.live_claim(
-            db, agent, lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS))
-        if held is not None:
-            raise errors.Conflict(
-                f"you already hold {held.key} — one worker, one worktree (PRD-17 D-g)",
-                hint=f"release_item({held.key}) if you are not working it, then claim again",
+    if shard.status != "candidate":
+        raise errors.Conflict(
+            f"shard {shard.id} is already {shard.status}; only a candidate is adjudicated"
+        )
+    return shard
+
+
+def tool_reject_memory(call: ToolCall) -> Any:
+    db, key = call.db, call.key
+    shard = _adjudicable_shard(call)
+    return _shard_dict(mem_svc.agent_reject(db, shard, origin=f"agent:{key.name or key.id}"))
+
+
+def tool_publish_memory(call: ToolCall) -> Any:
+    db, key = call.db, call.key
+    shard = _adjudicable_shard(call)
+    try:
+        shard, verdict = mem_svc.agent_publish(db, shard, origin=f"agent:{key.name or key.id}")
+    except mem_svc.AdjudicationUnavailable as e:
+        # Degrade to the human boundary; never fall through to publishing.
+        raise errors.Unavailable(
+            str(e),
+            hint="the shard is unchanged and still a candidate; ask an operator to "
+                 "configure a chat provider, or leave it for human review",
+        ) from e
+    return {
+        "shard": _shard_dict(shard),
+        "verdict": {"kept": shard.status == "published",
+                    "quality": verdict["quality"], "reason": verdict.get("reason", "")},
+    }
+
+
+def tool_search_memory(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    top_k = args.get("top_k", 5)
+    hits = mem_svc.search_memory(
+        db, args["query"], top_k=top_k, project_id=pid,
+        include_candidates=bool(args.get("include_candidates", False)),
+    )
+    results = [
+        {
+            "id": s.id, "text": s.text, "scope": s.scope, "score": round(score, 4),
+            "item_id": s.item_key, "source": s.source, "project_id": s.project_id,
+            "status": s.status,
+        }
+        for s, score in hits
+    ]
+    return {"results": results, "returned": len(results), "top_k": top_k}
+
+
+def tool_get_lessons(call: ToolCall) -> Any:
+    db, args, readable, pid = call.db, call.args, call.readable, call.pid
+    readable_ids = set(readable)
+    if args.get("shard_id"):
+        row = mem_svc.get_lesson(
+            db, args["shard_id"],
+            readable_project_ids=readable_ids,
+            viewer_project_id=pid,
+        )
+        if row is None:
+            raise errors.NotFound(f"lesson not found: {args['shard_id']}")
+        payload = {
+            "enums": mem_svc.lesson_enums(),
+            "results": [row],
+            "total": 1,
+            "limit": 1,
+            "offset": 0,
+            "has_more": False,
+        }
+    else:
+        payload = mem_svc.list_lessons(
+            db, pid,
+            readable_project_ids=readable_ids,
+            filters={
+                "trend": args.get("trend"),
+                "caught_state": args.get("caught_state"),
+                "eligibility": args.get("eligibility"),
+                "lesson_class": args.get("lesson_class"),
+            },
+            limit=int(args["limit"]) if args.get("limit") is not None else 50,
+            offset=int(args["offset"]) if args.get("offset") is not None else 0,
+        )
+    return json.loads(json.dumps(payload, default=str))
+
+
+def tool_get_backlog(call: ToolCall) -> Any:
+    db, args, readable, pid = call.db, call.args, call.readable, call.pid
+    # Resolved here, compared in the service: a key the project does not have is an
+    # error, not an empty page, and an empty page is only "this line has no open items".
+    ranked = prio_svc.prioritized(
+        db, pid, statuses=("backlog", "next"), include_blocked=True,
+        line_id=_backlog_line(db, pid, args.get("line_id")))
+    # The ranking signal (ready/blocked_by/unblocks/votes/score) is the reason to
+    # call get_backlog, so it stays; only the fat item fields are opt-in (AL-78).
+    lean = not _full(args)
+    shape = _lean_item if lean else _item_dict
+    ranking = ("ready", "blocked_by", "blocker", "unblocks", "votes", "score")
+    # Reading B through a link: B's own blockers are part of that read.
+    block_scope = readable if pid in readable else [*readable, pid]
+    rows = []
+    for r in ranked:
+        row = {**shape(r["item"]), "ready": r["ready"],
+               # A blocker in a project this key cannot read is listed as a placeholder, never
+               # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
+               "blocked_by": [items_svc.render_ref(db, d, block_scope) for d in r["blocked_by"]],
+               # GRPH-1958. Why an item with no open dependency is still unready.
+               "blocker": r["blocker"],
+               "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
+        rows.append(_with_filed_from(row, r["item"]))
+    # The ranking fields are on every row whichever projection is in play, so they belong
+    # in the declaration too — a caller checking `fields` must see what it will actually
+    # get, not what the item shape alone carries. `filed_from` joins that list only when
+    # a row on this page was filed through a link.
+    return _paginate(rows, args, fields=_fields_with_filing(
+        (LEAN_FIELDS + ranking) if lean else None, rows))
+
+
+def tool_get_item_details(call: ToolCall) -> Any:
+    db, args, key, readable = call.db, call.args, call.key, call.readable
+    item = _scoped_item(db, args["id"], readable, key=key, tool="get_item_details")
+    # The item's own project is readable for this call, so its links render.
+    read_as = readable if item.project_id in readable else [*readable, item.project_id]
+    details = items_svc.get_item_details(db, args["id"], readable=read_as)
+    if details is None:
+        raise errors.NotFound(f"item not found: {args['id']}")
+    # PRD-35 D2: the delegation brief rides on the read a planner already makes.
+    # GRPH-2639. Time the phases. `include_brief: false` skips the build, including
+    # the tier decider. The default stays true: every spawn reads the brief, and a
+    # local stub does not show the decider dominating. `brief_ms` says whether it
+    # does on the server that was asked. Reply-only; not on the manifest.
+    if args.get("include_brief") is False:
+        details["brief_ms"] = {
+            "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
+    else:
+        phases = {"decider": 0.0, "measured": 0.0}
+        token = delegation_svc.brief_phases.set(phases)
+        started = time.perf_counter()
+        try:
+            details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
+        finally:
+            delegation_svc.brief_phases.reset(token)
+        total_ms = (time.perf_counter() - started) * 1000.0
+        decider_ms = phases["decider"] * 1000.0
+        measured_ms = phases["measured"] * 1000.0
+        details["brief_ms"] = {
+            "total": round(total_ms, 3),
+            "decider": round(decider_ms, 3),
+            "measured": round(measured_ms, 3),
+            "other": round(max(0.0, total_ms - decider_ms - measured_ms), 3),
+            "skipped": False,
+        }
+    # GRPH-2499. Whether a review seat on THIS credential would be refused the item as
+    # not independent of its builder. Only sent when it would: a drain reads it before
+    # it starts a reviewer that could only exit.
+    refused = fleet_svc.seat_review_refusal(db, item, getattr(key, "id", None))
+    if refused:
+        details["review_refused"] = refused
+    return details
+
+
+def tool_suggest_next(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    item = items_svc.suggest_next(db, project_id=pid)
+    # Stable shape whether or not the backlog has a candidate (parallels
+    # claim_next's {claimed, item}) — never a bare null (AL-47).
+    return {"item": _item_dict(item) if item else None}
+
+
+def tool_related_work(call: ToolCall) -> Any:
+    db, args, key, readable = call.db, call.args, call.key, call.readable
+    item = _scoped_item(db, args["id"], readable, key=key, tool="related_work")
+    rel = cluster_svc.related_items(db, item, item.project_id)
+    return {"results": [
+        {**_item_dict(r["item"]), "score": r["score"], "shared": r["shared"], "link_types": r["link_types"]}
+        for r in rel
+    ]}
+
+
+def tool_next_cluster(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    batch = cluster_svc.next_cluster(db, agent, project_id=pid, max_items=args.get("max_items", 3))
+    out = {"claimed": len(batch), "cluster": [
+        {**_item_dict(b["item"]), "seed": b["seed"], "shared": b["shared"], "link_types": b["link_types"]}
+        for b in batch
+    ]}
+    # GRPH-1647. The seed comes through `claim_next`, which skips a tier it is below.
+    # An empty batch must say so; a bare zero reads as an empty neighbourhood.
+    if not batch:
+        if blocked := items_svc.below_needs_tier(db, agent, project_id=pid):
+            out["needs_tier"] = blocked
+    return out
+
+
+def tool_link_items(call: ToolCall) -> Any:
+    db, args, key, readable, allowed = call.db, call.args, call.key, call.readable, call.allowed
+    cached = _idempotent_get(db, args, "link_items", Link)
+    if cached is not None:
+        # Rendered under THIS caller's read scope: idempotency keys are global, so a replay
+        # from a caller who cannot read the far project must get the placeholder, not the
+        # stored id the original caller was entitled to (GRPH-1063).
+        return {"id": cached.id, "a": items_svc.render_ref(db, cached.a, readable),
+                "b": items_svc.render_ref(db, cached.b, readable), "type": cached.type}
+    # Both endpoints must exist, be readable and sit in one org; `a` must be writable
+    # (GRPH-1063). Also stops dangling links from poisoning get_backlog's blocked_by.
+    # A live outbound link makes the far project's items readable for this call
+    # only. `writable` stays the key's own projects, so the source must be ours.
+    reach = project_links_svc.reaches(db, key.project_id) if key.project_id else []
+    try:
+        ia, ib = links_svc.link_endpoints(
+            db, args["a"], args["b"],
+            readable=list(dict.fromkeys([*readable, *reach])), writable=allowed)
+    except authz.Forbidden as refusal:
+        # GRPH-2657: a dependency from our item onto one in a project with no link.
+        # The hint is added only when the owner can already write that project.
+        far = db.get(Item, keys.resolve_item(db, args["b"]) or args["b"])
+        near = db.get(Item, keys.resolve_item(db, args["a"]) or args["a"])
+        hint = (authz.missing_link_hint(db, key, "link_items", far.project_id,
+                                        link_type=args.get("type"))
+                if far is not None and near is not None
+                and near.project_id == key.project_id else None)
+        if hint:
+            refusal.hint = hint
+        raise
+    # Stored by RESOLVED id in the source's project — a cross-project edge belongs to the
+    # item it constrains, not to whichever project the key happened to default to.
+    type_ = args.get("type", "dependency")
+    if ib.project_id not in readable:
+        if type_ != "dependency" or ia.project_id != key.project_id:
+            raise errors.Refused(
+                403,
+                "a link allows a dependency from your own item onto an item "
+                "in the linked project",
+                rule_id=authz.LINK_REACH_RULE,
+                hint="pass type=dependency with a as an item in the linking project",
             )
-        item = fleet_svc.park(
-            db,
-            lambda s: items_svc.claim_next(
-                s, agent, project_id=pid,
-                lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS),
-                skip=args.get("skip")),
-            agent_id=args.get("agent_id"), wait_seconds=args.get("wait_seconds"),
+        if ib.filed_from_project_id == key.project_id and not ib.filed_waiting_item_id:
+            ib.filed_waiting_item_id = ia.id
+    if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
+            and ia.project_id == key.project_id):
+        _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
+        if _dep_link is not None and _dep_link.removed_at is None:
+            authz.refuse_if_narrowed(db, _dep_link, "dependency")
+    # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
+    # like a cycle. What could not be checked is said, not left to read as clean.
+    unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
+                  if type_ == "dependency" else [])
+    link = links_svc.create_link(
+        db, a=ia.id, b=ib.id, type_=type_,
+        reason=args.get("reason", ""), project_id=ia.project_id,
+    )
+    _idempotent_remember(db, args, "link_items", link.id)
+    return {"id": link.id, "a": _ref_key(db, link.a), "b": _ref_key(db, link.b),
+            "type": link.type, **({"unverified": unverified} if unverified else {})}
+
+
+def tool_unlink_items(call: ToolCall) -> Any:
+    db, args, readable, allowed = call.db, call.args, call.readable, call.allowed
+    # The same rule as link_items (GRPH-1063), so a key can't probe or mutate links that
+    # touch items outside its scope. Both endpoints are pinned, so the pair needs no
+    # further project filter — and a cross-project edge is not in the key's default one.
+    ia, ib = links_svc.link_endpoints(db, args["a"], args["b"],
+                                      readable=readable, writable=allowed)
+    removed = links_svc.delete_link(db, a=ia.id, b=ib.id, type_=args.get("type"))
+    return {"removed": removed}
+
+
+def tool_claim_next(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    # A caller already holding something gets a refusal it can act on rather than a second
+    # item to abandon (GRPH-504). Conflict, not internal: the call was well-formed and the
+    # remedy is a verb the agent already has.
+    held = items_svc.live_claim(
+        db, agent, lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS))
+    if held is not None:
+        raise errors.Conflict(
+            f"you already hold {held.key} — one worker, one worktree (PRD-17 D-g)",
+            hint=f"release_item({held.key}) if you are not working it, then claim again",
         )
-        out = {"claimed": item is not None, "item": _item_dict(item) if item else None}
-        if item is None:
-            # "Nothing for you" and "nothing at all" were the same response (GRPH-379). They
-            # call for opposite behaviour — wait and retry, or stop asking — so an agent that
-            # cannot tell them apart is guessing at the one decision this response drives.
-            if reserved := items_svc.reserved_elsewhere(db, agent, project_id=pid):
-                out["reserved"] = reserved
-            # GRPH-1647. Present only when the sweep skipped something for tier, same rule
-            # as `reserved`: an always-present key would make an empty board look held.
-            if blocked := items_svc.below_needs_tier(
-                    db, agent, project_id=pid,
-                    lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS)):
-                out["needs_tier"] = blocked
-        return out
-    if name == "propose_allocation":
-        return fleet_svc.propose_allocation(db, pid)
-    if name == "get_rule_toggles":
-        return {"library_loaded": rule_toggles_svc.library_loaded(),
-                "toggles": rule_toggles_svc.effective(db, pid)}
-    if name == "propose_rule":
-        # P91 D2: any agent on the project may SUGGEST; nothing here adopts (rules.person_adopts).
-        draft = args.get("draft") or {}  # {slug, primitive, title, why, params} or {rule_id, params}
-        who = fleet_svc.caller_identity(args.get("agent_id"), key)
-        if args.get("import_run") is not None:
-            # P92 D4 (GRPH-1952): the skill's findings land on the run the CLI opened, still
-            # filed as this agent, so every agent refusal applies unchanged.
-            return import_runs_svc.attach(
-                db, pid, args["import_run"], proposer=who, kind=args.get("kind"),
-                draft=draft, citations=args.get("citations"), quote=args.get("quote"),
-                sources_read=args.get("sources_read"))
-        if args.get("kind") == rule_proposals_svc.GUIDANCE_KIND:
-            # P91 D8: advisory text, cited; a person adopts it (rules.person_adopts).
-            g = rule_proposals_svc.file_guidance(
-                db, project_id=pid, proposer_kind="agent", proposer=who,
-                stage=draft.get("stage"), label=draft.get("label"), text=draft.get("text"),
-                citations=args.get("citations"))
-            return rule_proposals_svc.guidance_view(g)
-        row, folded = rule_proposals_svc.propose(
-            db, project_id=pid, proposer_kind="agent",
-            proposer=fleet_svc.caller_identity(args.get("agent_id"), key),
-            kind=args.get("kind") or "", citations=args.get("citations"),
-            rule_id=draft.get("rule_id"),
-            slug=draft.get("slug"), primitive=draft.get("primitive"), title=draft.get("title"),
-            why=draft.get("why"), params=draft.get("params"))
-        return rule_proposals_svc.view(row, folded=folded)
-    if name == "list_entitlements":
-        return {"entitlements": entitlements_svc.list_entitlements(
-            db, entitlements_svc.org_for_project(db, pid))}
-    if name == "tier_savings":
-        window = args.get("window_days")
-        if window is not None and (not isinstance(window, int) or isinstance(window, bool)
-                                   or window < 1 or window > 1000):
-            raise errors.Validation("window_days must be an integer between 1 and 1000")
-        return harness_svc.savings(db, pid, window_days=window)
-    if name == "report_entitlement_event":
-        me = _agent_for_call(db, key, args, session_id)
-        return headroom_svc.report(
-            db, entitlements_svc.org_for_project(db, pid), args["id"], args["event"],
-            agent_id=me, vendor_text=args.get("vendor_text") or "",
-            tokens=args.get("tokens"))
-    if name == "report_utilization":
-        me = _agent_for_call(db, key, args, session_id)
-        return headroom_svc.report_utilization(
-            db, entitlements_svc.org_for_project(db, pid), args["kind"],
-            count=args["count"], agent_id=me)
-    if name == "set_entitlement":
-        # Everything but routing goes to the service, unknown keys included: it refuses a
-        # field it does not know rather than this dispatcher dropping it, which would answer
-        # a request to store a credential with a success (PRD-62 D2).
-        fields = {k: v for k, v in args.items() if k not in ("id", "agent_id", "project_id")}
-        return entitlements_svc.set_entitlement(
-            db, entitlements_svc.org_for_project(db, pid), fields,
-            entitlement_id=args.get("id") or None, actor=getattr(key, "id", None))
-    if name == "delegate":
-        item = _scoped_item(db, args["id"], readable)
-        me = _agent_for_call(db, key, args, session_id)
-        if not me:
-            raise _unregistered_planner_call("delegate", item.project_id)
-        agent = db.get(Agent, me)
+    item = fleet_svc.park(
+        db,
+        lambda s: items_svc.claim_next(
+            s, agent, project_id=pid,
+            lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS),
+            skip=args.get("skip")),
+        agent_id=args.get("agent_id"), wait_seconds=args.get("wait_seconds"),
+    )
+    out = {"claimed": item is not None, "item": _item_dict(item) if item else None}
+    if item is None:
+        # "Nothing for you" and "nothing at all" were the same response (GRPH-379). They
+        # call for opposite behaviour — wait and retry, or stop asking — so an agent that
+        # cannot tell them apart is guessing at the one decision this response drives.
+        if reserved := items_svc.reserved_elsewhere(db, agent, project_id=pid):
+            out["reserved"] = reserved
+        # GRPH-1647. Present only when the sweep skipped something for tier, same rule
+        # as `reserved`: an always-present key would make an empty board look held.
+        if blocked := items_svc.below_needs_tier(
+                db, agent, project_id=pid,
+                lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS)):
+            out["needs_tier"] = blocked
+    return out
+
+
+def tool_propose_allocation(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    return fleet_svc.propose_allocation(db, pid)
+
+
+def tool_get_rule_toggles(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    return {"library_loaded": rule_toggles_svc.library_loaded(),
+            "toggles": rule_toggles_svc.effective(db, pid)}
+
+
+def tool_propose_rule(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    # P91 D2: any agent on the project may SUGGEST; nothing here adopts (rules.person_adopts).
+    draft = args.get("draft") or {}  # {slug, primitive, title, why, params} or {rule_id, params}
+    who = fleet_svc.caller_identity(args.get("agent_id"), key)
+    if args.get("import_run") is not None:
+        # P92 D4 (GRPH-1952): the skill's findings land on the run the CLI opened, still
+        # filed as this agent, so every agent refusal applies unchanged.
+        return import_runs_svc.attach(
+            db, pid, args["import_run"], proposer=who, kind=args.get("kind"),
+            draft=draft, citations=args.get("citations"), quote=args.get("quote"),
+            sources_read=args.get("sources_read"))
+    if args.get("kind") == rule_proposals_svc.GUIDANCE_KIND:
+        # P91 D8: advisory text, cited; a person adopts it (rules.person_adopts).
+        g = rule_proposals_svc.file_guidance(
+            db, project_id=pid, proposer_kind="agent", proposer=who,
+            stage=draft.get("stage"), label=draft.get("label"), text=draft.get("text"),
+            citations=args.get("citations"))
+        return rule_proposals_svc.guidance_view(g)
+    row, folded = rule_proposals_svc.propose(
+        db, project_id=pid, proposer_kind="agent",
+        proposer=fleet_svc.caller_identity(args.get("agent_id"), key),
+        kind=args.get("kind") or "", citations=args.get("citations"),
+        rule_id=draft.get("rule_id"),
+        slug=draft.get("slug"), primitive=draft.get("primitive"), title=draft.get("title"),
+        why=draft.get("why"), params=draft.get("params"))
+    return rule_proposals_svc.view(row, folded=folded)
+
+
+def tool_list_entitlements(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    return {"entitlements": entitlements_svc.list_entitlements(
+        db, entitlements_svc.org_for_project(db, pid))}
+
+
+def tool_tier_savings(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    window = args.get("window_days")
+    if window is not None and (not isinstance(window, int) or isinstance(window, bool)
+                               or window < 1 or window > 1000):
+        raise errors.Validation("window_days must be an integer between 1 and 1000")
+    return harness_svc.savings(db, pid, window_days=window)
+
+
+def tool_report_entitlement_event(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    me = _agent_for_call(db, key, args, session_id)
+    return headroom_svc.report(
+        db, entitlements_svc.org_for_project(db, pid), args["id"], args["event"],
+        agent_id=me, vendor_text=args.get("vendor_text") or "",
+        tokens=args.get("tokens"))
+
+
+def tool_report_utilization(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    me = _agent_for_call(db, key, args, session_id)
+    return headroom_svc.report_utilization(
+        db, entitlements_svc.org_for_project(db, pid), args["kind"],
+        count=args["count"], agent_id=me)
+
+
+def tool_set_entitlement(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    # Everything but routing goes to the service, unknown keys included: it refuses a
+    # field it does not know rather than this dispatcher dropping it, which would answer
+    # a request to store a credential with a success (PRD-62 D2).
+    fields = {k: v for k, v in args.items() if k not in ("id", "agent_id", "project_id")}
+    return entitlements_svc.set_entitlement(
+        db, entitlements_svc.org_for_project(db, pid), fields,
+        entitlement_id=args.get("id") or None, actor=getattr(key, "id", None))
+
+
+def tool_delegate(call: ToolCall) -> Any:
+    db, args, key, session_id, readable = call.db, call.args, call.key, call.session_id, call.readable
+    item = _scoped_item(db, args["id"], readable)
+    me = _agent_for_call(db, key, args, session_id)
+    if not me:
+        raise _unregistered_planner_call("delegate", item.project_id)
+    agent = db.get(Agent, me)
+    try:
+        if args.get("withdraw"):
+            # GRPH-1753. Close the row this caller just opened. Do not mint, and do not
+            # open a replacement — a replacement is what the next planner is refused for.
+            # The refusal shares the raise below: a second `errors.Conflict` is a bare
+            # 409, and the ratchet only goes down.
+            withdrew = delegation_svc.withdraw(db, agent=agent, item=item)
+            return {"delegation_id": withdrew or "",
+                    "state": "closed" if withdrew else "absent",
+                    "withdrew": withdrew, "enrolment_code": None, "bound_only": False,
+                    "brief": {}}
+        row, withdrew, code = delegation_svc.delegate(
+            db, agent=agent, item=item, lane=args["lane"], tier=args["tier"],
+            note=args.get("note", ""), lease_seconds=items_svc.DEFAULT_LEASE_SECONDS,
+            seat=bool(args.get("seat")), api_key=key, wave=args.get("wave"),
+            acknowledge_reach=bool(args.get("acknowledge_reach")),
+            bound_only=bool(args.get("bound_only")),
+            # GRPH-2495. Read off the seats by `independent`, never declared by the child.
+            batch_of=args.get("batch_of") or None,
+            # The ITEM's project, not the key's default: a scope has to belong to the
+            # same project as the work it bounds, and `_scoped_item` has already proved
+            # the caller may read this one.
+            scope=_scope_id(db, item.project_id, args.get("scope")))
+    except delegation_svc.DelegationRefused as e:
+        detail = "; ".join(f"{k}={v}" for k, v in e.detail.items())
+        msg = f"{e} ({detail})" if detail else str(e)
+        if e.code == "validation":
+            raise errors.Validation(msg, hint=e.hint)
+        raise errors.Conflict(msg, hint=e.hint)
+    return {"delegation_id": row.id, "state": delegation_svc.state(row),
+            "withdrew": withdrew, "enrolment_code": code,
+            # GRPH-1089. Always present, like review_only on a seat: a caller can tell
+            # "flag false" from "this server never heard of it". True only when the call
+            # asked for it — a true value with seat omitted is refused before this return.
+            "bound_only": bool(args.get("bound_only")),
+            # GRPH-1648: a seat minted on a key no supervisor of it could run on.
+            **({"warning": w} if code and (w := fleet_svc.seat_supervision_warning(key))
+               else {}),
+            "brief": delegation_svc.brief(db, item, user_id=key.user_id)}
+
+
+def tool_assign_role(call: ToolCall) -> Any:
+    db, args = call.db, call.args
+    try:
+        # `agent_id` is the CALLER everywhere on this surface — the role gate reads it to
+        # decide what the caller may do. Naming the target with the same key would have a
+        # planner judged by the role of the agent it is re-tasking, and refused for it.
+        agent = fleet_svc.assign_role(
+            db, agent_id=args["target_agent_id"], role=args["role"],
+            reason=args.get("reason", ""))
+    except ValueError as e:
+        raise errors.Validation(str(e))
+    return {"agent_id": agent.id, "active_role": agent.active_role,
+            # Issued, not yet collected. The Fleet view renders that distinction, and an
+            # agent that never polls again should look pending rather than done.
+            "pending": fleet_svc.pending_directive(agent) is not None}
+
+
+def tool_collision_clusters(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    from app.services import collision as collision_svc
+
+    # GRPH-2639. `line_id` is resolved the way `search_items` resolves it: a blank
+    # or unknown line is a validation error, not the whole project.
+    stored_line = None
+    if args.get("line_id") is not None:
+        stored_line = _backlog_line(db, pid, args.get("line_id"))
+    try:
+        # GRPH-2690. Blank is "no filter"; a malformed remote is a validation error,
+        # not the whole project.
+        want_repo = items_svc.normalize_item_repo(args.get("repo"))
+    except ValueError as exc:
+        raise errors.Validation(str(exc)) from exc
+    clusters = collision_svc.clusters_for_project(
+        db, pid, args.get("status"),
+        prd_id=_prd_ref(db, pid, args.get("prd_id")),
+        line_id=stored_line, repo=want_repo)
+    # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
+    # resolves them (PRD-13). The service layer works in stored ids because that is what
+    # is frozen; the boundary is where they become the tag-rendered form.
+    out = []
+    for c in clusters:
+        rows = [db.get(Item, i) for i in c.get("items") or []]
+        out.append({**c, "items": [r.key for r in rows if r is not None]})
+    reply = {"clusters": out, "total": len(out)}
+    if args.get("holds"):
+        # Only when asked. Every wave polls this tool once a second, and a reservation
+        # table on every reply would be paid for by every caller to answer a question
+        # almost none of them are asking.
+        reply["holds"] = collision_svc.holds(db, pid)
+    return reply
+
+
+def tool_claim_cluster(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    # The last refusal, kept so it can be RETURNED. The park needs a falsy answer to keep
+    # waiting, and translating the miss to None threw away the only thing the caller could
+    # act on — the service names who holds the areas and when they free, and this handler
+    # replaced all of it with a fixed string. Found by asserting through this surface
+    # rather than against the service, which is how the `update_item` gate hid too.
+    miss: dict = {}
+
+    def _attempt(s):
+        out = fleet_svc.claim_cluster(
+            s, agent_id=agent, project_id=pid, max_items=args.get("max_items", 3),
+            lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS),
+        )
+        if out["claimed"]:
+            return out
+        miss["last"] = out
+        return None
+
+    got = fleet_svc.park(db, _attempt, agent_id=args.get("agent_id"),
+                         wait_seconds=args.get("wait_seconds"))
+    reply = got or miss.get("last") or {
+        "claimed": False, "items": [], "areas": [], "predicted": False, "held_by": [],
+        "reason": "nothing ready to claim"}
+    if items_svc.seat_line(db, agent):
+        # GRPH-1685. Line seats only; an empty list means it looked and found none.
+        reply = {**reply, "unready": items_svc.unready_line_items(db, pid)}
+    return reply
+
+
+def tool_claim_review(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    item = fleet_svc.park(
+        db, lambda s: fleet_svc.claim_review(s, agent_id=agent, project_id=pid,
+                                             skip=args.get("skip")),
+        agent_id=args.get("agent_id"), wait_seconds=args.get("wait_seconds"))
+    if item is None:
+        # Not an error. With one agent in the fleet this is the CORRECT answer, and
+        # phrasing it as a failure would send a solo agent hunting for a bug.
+        # The reason matters more than the refusal: "nothing waiting" and "waiting, but
+        # you are not independent of it" send an operator to opposite places.
+        # GRPH-1652: and NAME what was withheld, by item and rule. An item in review that
+        # nobody is handed is otherwise indistinguishable from an empty queue.
+        return {"claimed": False, "item": None, "branch": "", "worker_agent": None,
+                "merge_commit": "",
+                "reason": fleet_svc.review_block_reason(
+                    db, agent_id=args.get("agent_id") or agent, project_id=pid),
+                "withheld": fleet_svc.review_withheld(
+                    db, agent_id=agent, project_id=pid, skip=args.get("skip"))}
+    # GRPH-1010: a branch gbfleet found gone is not the thing to read. Its merge commit
+    # is, and `sign_off` takes that commit — the reviewer is told which one. Left out of
+    # the declared outputSchema: the manifest is at its token ceiling, and every key
+    # would pay for a field only a post-merge review ever fills.
+    gone = fleet_svc.branch_gone(item)
+    return {"claimed": True, "item": _item_dict(item), "branch": item.branch or "",
+            "worker_agent": item.claimed_by, "reason": "", "withheld": [],
+            "merge_commit": gone[1] if gone else ""}
+
+
+def tool_sign_off(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    _scoped_item(db, args["id"], allowed, key=key, tool="sign_off")
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    _who = {"agent_id": args.get("agent_id")}
+    try:
+        item = fleet_svc.sign_off(
+            db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
+            agent_id=agent, evidence=args.get("evidence"), api_key=key,
+            commit=args.get("commit"), waive=args.get("waive"),
+            external_ci=args.get("external_ci"))
+    except fleet_svc.ExternalCIRefused as e:
+        # GRPH-1619. Validation: the citation does not match the item or the commit.
+        raise errors.Validation(str(e), hint=(
+            "external_ci is for an item tagged `repo:<owner/name>` whose repo's CI does "
+            "not report here: pass {repo, commit, run_url, conclusion: 'success'} with "
+            "commit equal to this sign_off's commit"))
+    except fleet_svc.WaiverShape as e:
+        # `validation`, not `conflict`: the state is fine and the argument is malformed,
+        # which is the one case here a caller fixes by changing its call rather than by
+        # finding another agent or waiting. Listed FIRST because it subclasses ValueError
+        # and a broader handler added later would otherwise swallow it (GRPH-1007).
+        raise errors.Validation(str(e), hint=(
+            'waive takes an object: waive={"commit_is_not_the_base": "<why>"}. A JSON '
+            "string of that object is accepted too; a list, a number or a bare string "
+            "names no predicate and no reason, so there is nothing to record"))
+    except fleet_svc.NotInReview as e:
+        # Conflict, not unauthorized, for the same reason the evidence gate below is: the
+        # caller is permitted to sign this off, the work simply has not been handed over.
+        raise errors.Conflict(str(e), hint=(
+            "wait for the agent working it to call update_item(status='review'), or take "
+            "other work with claim_review"))
+    except fleet_svc.SelfReview as e:
+        raise errors.Refused(
+            403, str(e), rule_id="review.not_own_work", meta=_who,
+            hint="another agent takes it from review; call fleet_status to see who") from e
+    # The gates below are typed refusals (GRPH-1158): each names its rule, and the
+    # dispatcher's refusal path records it once, as `refusal` on the item — audited on
+    # the refusal path because the dispatcher only audits successes, and a gate nobody
+    # can see being routed around is a gate on paper (GRPH-321, GRPH-970). They were
+    # `sign_off_refused`, which rows written before then are still keyed by. 409, not
+    # 403: the caller IS permitted to sign this off — the work simply is not accounted
+    # for yet, and `unauthorized` would send a worker hunting a permissions problem.
+    #
+    # GRPH-2370. The four library rules whose pass a sign-off records (`SIGN_OFF_RULES`)
+    # also send the work mark the rule read, receipts of this call included, so the
+    # refusal and the pass after it are marked on one basis (`fleet.refused_work`).
+    except fleet_svc.MissingAdversarialEvidence as e:
+        raise errors.Refused(
+            409, str(e), rule_id="review.adversarial_evidence", meta=_who, hint=(
+                "dispatch two opposing-lens critics, or run the passes yourself, and "
+                "record each as evidence {kind: sabotage, claim, mutation, tests_failed}"),
+        ) from e
+    except fleet_svc.SabotageRequired as e:
+        raise errors.Refused(
+            409, str(e), rule_id="review.sabotage_required",
+            meta={**_who, **fleet_svc.refused_work(e)}, hint=(
+                "run a sabotage yourself and pass it in this sign_off's evidence as "
+                "{kind: sabotage, claim, mutation, tests_failed} with tests_failed at or "
+                "above the rule's min_tests_failed"),
+        ) from e
+    except fleet_svc.GapUnlinked as e:
+        raise errors.Refused(
+            409, str(e), rule_id="review.gap_blocks_sign_off",
+            meta={**_who, **fleet_svc.refused_work(e)}, hint=(
+                "create a follow-up item for each gap and put its key in the note's `url` "
+                "(a note with done:false); the builder or you may re-send the note"),
+        ) from e
+    except fleet_svc.HumanClauseBlocked as e:
+        raise errors.Refused(
+            409, str(e), rule_id="accept.human_clause_blocks",
+            meta={**_who, **fleet_svc.refused_work(e)}, hint=(
+                "the item is blocked on a human-only clause; a person with "
+                "capabilities.human signs it off. Do not bounce it"),
+        ) from e
+    except fleet_svc.ReviewerPropertyRequired as e:
+        raise errors.Refused(
+            409, str(e), rule_id="review.distinct_vendor",
+            meta={**_who, **fleet_svc.refused_work(e)}, hint=(
+                "leave it for a reviewer of a different vendor than the builder, and make "
+                "sure both declared capabilities.vendor at register_agent"),
+        ) from e
+    except fleet_svc.AttestedTheBase as e:
+        # The caller may sign this off, but the revision it named is not the work.
+        raise errors.Refused(
+            409, str(e), rule_id="review.attest_the_head", meta=_who, hint=(
+                "attest the head of the branch you reviewed — `git rev-parse HEAD` in the "
+                "worktree — not the commit it was cut from; if `git log base..HEAD` is "
+                "empty there is nothing to review and this belongs in a bounce"),
+        ) from e
+    except fleet_svc.AttestedAnUnknownCommit as e:
+        # GRPH-1282: a commit the ledger has never seen for this item.
+        raise errors.Refused(
+            409, str(e), rule_id="review.attest_the_head", meta=_who, hint=(
+                "attest the head of the branch you reviewed — `git rev-parse HEAD` in the "
+                "worktree, the full SHA — not a commit typed from memory"),
+        ) from e
+    except fleet_svc.DependenciesOpen as e:
+        # GRPH-1292. The caller may sign this off once the blocker is done, or by
+        # recording why it is not. 409: this is unfinished work, not a permission.
+        raise errors.Refused(
+            409, str(e), rule_id="review.dependencies_done", meta=_who, hint=(
+                "finish the blocking item, or waive it on the record with "
+                'waive={"dependencies_done": "<why>"}'),
+        ) from e
+    except fleet_svc.UncomparedPredicate as e:
+        # The caller may sign this off, the receipt simply would not stand behind it.
+        raise errors.Refused(
+            409, str(e), rule_id="review.predicates_compared", meta=_who, hint=(
+                "a predicate that could not run is not a pass — give it something to "
+                "compare against, or waive it on the record with "
+                "waive={\"<predicate>\": \"<why>\"}"),
+        ) from e
+    except fleet_svc.ClauseCapability as e:
+        raise errors.Refused(
+            409, str(e), rule_id="review.clause_capability", meta=_who, hint=(
+                "this clause needs a reviewer who declared the capability — "
+                "capabilities.tools or capabilities.allows, and capabilities.human for a "
+                "human-only clause. Leave the item in review; do not bounce it"),
+        ) from e
+    except fleet_svc.MissingAcceptanceCoverage as e:
+        if isinstance(e, fleet_svc.UnreadableAcceptance):
+            raise errors.Refused(
+                409, str(e), rule_id="review.acceptance_covered", meta=_who, hint=(
+                    "bounce it, or update_item the description so each acceptance clause "
+                    "is a list item under ## Acceptance, then name each in a {kind: test} "
+                    "entry"),
+            ) from e
+        raise errors.Refused(
+            409, str(e), rule_id="review.acceptance_covered", meta=_who, hint=(
+                "pass, in this sign_off's evidence, a {kind: test} entry whose detail "
+                "names each acceptance clause from the item's ## Acceptance / ## Tests "
+                "section — a {kind: note} does not cover; a clause the evidence says was "
+                "not delivered needs a bounce, not a test; quoting the clause (including "
+                "its own 'not' / 'cannot') is not a denial, and 'N failed' on a "
+                "sabotage-style clause is the expected red run"),
+        ) from e
+    out = _item_dict(item)
+    if fleet_svc.is_credential(agent):
+        # Say it in the response, not only in the column. A caller that never registered
+        # has no way to notice that the verdict it just recorded is attributed to a key
+        # rather than to it — and four items were signed off that way before anybody did.
+        out["signed_by"] = agent
+        out["attribution"] = (
+            "recorded against this CREDENTIAL, not an agent — no agent id was passed. "
+            "Call register_agent and pass agent_id so the verdict names who made it")
+    return out
+
+
+def tool_bounce(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    _scoped_item(db, args["id"], allowed)
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    try:
+        item = fleet_svc.bounce(
+            db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
+            agent_id=agent, reason=args["reason"], needs_tier=args.get("needs_tier"),
+            kind=args.get("kind"))
+    except fleet_svc.NotInReview as e:
+        raise errors.Conflict(str(e), hint=(
+            "a bounce is a review verdict; an item still being worked on is released with "
+            "release_item, not bounced"))
+    except ValueError as e:
+        raise errors.Validation(str(e))
+    return _item_dict(item)
+
+
+def tool_register_agent(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    assigned: dict = {}
+    # PRD-62 S2: checked BEFORE the agent exists, so a refused declaration (unknown id, or
+    # an org off team/enterprise) mints no agent id. Absent and [] both declare nothing.
+    declared = (entitlements_svc.validate_declaration(db, pid, args["entitlements"])
+                if args.get("entitlements") else [])
+    try:
+        agent = fleet_svc.register_agent(
+            db, project_id=pid, api_key=key, label=args.get("label", ""),
+            capabilities=args.get("capabilities") or {}, worktree=args.get("worktree", ""),
+            branch=args.get("branch", ""), role_hint=args.get("role_hint"),
+            parent_agent_id=args.get("parent_agent_id"),
+            enrolment_code=args.get("enrolment_code"),
+            assigned_out=assigned,
+        )
+    except fleet_svc.EnrolmentError as e:
+        # `unauthorized`, not `validation`: the code was understood and refused. An agent
+        # that already branches on refusals needs no new case.
+        raise authz.Forbidden(str(e), hint="ask for a seat in the Fleet view, or register "
+                                           "without one to work as all-in-one")
+    # E9a: remember which connection this agent arrived on, so a later `tools/list` over
+    # the same one can be answered for THIS agent instead of for the shared credential.
+    # Written after the refusal path above, because an agent that was refused does not
+    # exist to bind.
+    if session_id:
+        agent.mcp_session_id = session_id
+        db.commit()
+    if declared:
+        agent.entitlement_ids = declared
+        headroom_svc.note_declared(db, agent, declared)
+        db.commit()
+    # §7.1 (PRD-39): a seat stored as a role the server no longer has says what was
+    # stored AND what it became, so the client is told rather than left to compare.
+    # Reply-only, deliberately: the manifest's outputSchema is footprint, and a field
+    # that appears on one registration in a hundred is not worth eight tokens on all.
+    stored = (agent.capabilities or {}).get("role_stored")
+    resolved = ({"role_resolved": {"stored": stored, "resolved": agent.active_role}}
+                if stored and stored != agent.active_role else {})
+    return {
+        "agent_id": agent.id, "key": agent.key, "active_role": agent.active_role,
+        **resolved,
+        "eligible_roles": list(fleet_svc.eligible_roles(key)),
+        # Stated rather than inferred from `active_role`: `all-in-one` is BOTH the granted
+        # seat role and what an un-enrolled agent gets, so a client cannot tell the
+        # deliberate case from the forgotten one without being told (PRD-19 A2).
+        "enrolled": agent.enrolment_id is not None,
+        # GRPH-988: the seat's KIND, stated by the authority that set it. Always present
+        # rather than conditional, so a child can tell "not review-only" from "this server
+        # has never heard of the flag" — the distinction `check_review_only_is_honoured`
+        # depends on. Advisory exactly like `tools_off_limits`, and for the same reason it
+        # cannot live there: that list is derived from the ROLE, and this is not a role.
+        # The gate in `claim_next`/`claim_item` is what enforces it.
+        "review_only": items_svc.review_only_seat(db, agent.id),
+        # GRPH-1089. Same shape as review_only: always present, reply-only, not in the
+        # outputSchema. The gate in claim_review/claim_next is what enforces it, and only
+        # once the bound item has left in_progress — this reports the flag itself.
+        "bound_only": items_svc.bound_only_seat(db, agent.id),
+        # The boundary, stated once, at the moment the role is granted. The MANIFEST cannot
+        # say this: `tools/list` is fetched at connect, before any role exists, so a fleet
+        # agent holds the full list all session and finds the edge by walking into it — and
+        # three refusals in a row is how `quarantine` decides an agent has stopped
+        # listening, so discovering it by trial is not free.
+        #
+        # Advisory, exactly like the trimmed manifest: the call-time gate is what enforces
+        # this, and an agent that ignores the list is no less constrained.
+        "tools_off_limits": fleet_svc.tools_off_limits(agent.active_role),
+        # The cadence travels with the identity: an agent that has to read a constant out
+        # of documentation to stay alive is one that eventually does not.
+        "heartbeat_interval_seconds": fleet_svc.heartbeat_interval_seconds(),
+        "presence_ttl_seconds": fleet_svc.presence_ttl_seconds(),
+        # PRD-36 D4: what a bound seat handed this agent. `none` on an unbound seat,
+        # never a missing key.
+        # GRPH-719: the project this agent was registered on. A spawned child holds a
+        # code and a credential and nothing else; on a key spanning projects it must pass
+        # this on every later call or its reads land on the credential's default.
+        "project_id": agent.project_id,
+        "assigned": assigned or {"item": None, "state": "none", "reason": None,
+                                 "held_by": None},
+        # Reply-only, and only when something was declared — same footprint argument as
+        # `role_resolved`. `verified` is always false: the server checked the ids exist,
+        # and cannot check the runner holds them (PRD-62 S2).
+        **({"entitlements": {"declared": declared, "verified": False,
+                             "note": entitlements_svc.DECLARATION_TRUST}}
+           if declared else {}),
+    }
+
+
+def tool_mint_enrolment(call: ToolCall) -> Any:
+    db, args, key, readable, pid = call.db, call.args, call.key, call.readable, call.pid
+    # GRPH-1089. `item` is the binding for a bound_only seat, and only for that. Opening
+    # it on its own would be a second way to bind a seat that skips delegate's checks
+    # for every ordinary bound seat; requiring the flag keeps that path on delegate.
+    bound_only = bool(args.get("bound_only"))
+    item_key = args.get("item") or None
+    if bound_only and not item_key:
+        raise errors.Validation(
+            "bound_only needs an item this seat is bound to: pass item")
+    if item_key and not bound_only:
+        raise errors.Validation(
+            "item on mint_enrolment binds a bound_only seat: pass bound_only=true, "
+            "or bind through delegate(seat=true)")
+    item_id = None
+    project_id = pid
+    item = None
+    if item_key:
+        item = _scoped_item(db, item_key, readable)
+        item_id = item.id
+        project_id = item.project_id
+    # GRPH-1039. Checked for EVERY mint, not only the bound one, and after the project is
+    # resolved so the refusal can name it. `mint_enrolment_as` records `minted_by` without
+    # ever resolving it, so an id naming no agent used to mint a real seat attributed to
+    # nothing — a live credential whose minter cannot be named later.
+    me = db.get(Agent, args.get("agent_id") or "")
+    if me is None:
+        raise _unregistered_planner_call("mint_enrolment", project_id)
+    if item is not None:
         try:
-            if args.get("withdraw"):
-                # GRPH-1753. Close the row this caller just opened. Do not mint, and do not
-                # open a replacement — a replacement is what the next planner is refused for.
-                # The refusal shares the raise below: a second `errors.Conflict` is a bare
-                # 409, and the ratchet only goes down.
-                withdrew = delegation_svc.withdraw(db, agent=agent, item=item)
-                return {"delegation_id": withdrew or "",
-                        "state": "closed" if withdrew else "absent",
-                        "withdrew": withdrew, "enrolment_code": None, "bound_only": False,
-                        "brief": {}}
-            row, withdrew, code = delegation_svc.delegate(
-                db, agent=agent, item=item, lane=args["lane"], tier=args["tier"],
-                note=args.get("note", ""), lease_seconds=items_svc.DEFAULT_LEASE_SECONDS,
-                seat=bool(args.get("seat")), api_key=key, wave=args.get("wave"),
-                acknowledge_reach=bool(args.get("acknowledge_reach")),
-                bound_only=bool(args.get("bound_only")),
-                # GRPH-2495. Read off the seats by `independent`, never declared by the child.
-                batch_of=args.get("batch_of") or None,
-                # The ITEM's project, not the key's default: a scope has to belong to the
-                # same project as the work it bounds, and `_scoped_item` has already proved
-                # the caller may read this one.
-                scope=_scope_id(db, item.project_id, args.get("scope")))
+            delegation_svc.refuse_bound_collision(db, agent=me, item=item)
         except delegation_svc.DelegationRefused as e:
             detail = "; ".join(f"{k}={v}" for k, v in e.detail.items())
             msg = f"{e} ({detail})" if detail else str(e)
-            if e.code == "validation":
-                raise errors.Validation(msg, hint=e.hint)
             raise errors.Conflict(msg, hint=e.hint)
-        return {"delegation_id": row.id, "state": delegation_svc.state(row),
-                "withdrew": withdrew, "enrolment_code": code,
-                # GRPH-1089. Always present, like review_only on a seat: a caller can tell
-                # "flag false" from "this server never heard of it". True only when the call
-                # asked for it — a true value with seat omitted is refused before this return.
-                "bound_only": bool(args.get("bound_only")),
-                # GRPH-1648: a seat minted on a key no supervisor of it could run on.
-                **({"warning": w} if code and (w := fleet_svc.seat_supervision_warning(key))
-                   else {}),
-                "brief": delegation_svc.brief(db, item, user_id=key.user_id)}
-    if name == "assign_role":
-        try:
-            # `agent_id` is the CALLER everywhere on this surface — the role gate reads it to
-            # decide what the caller may do. Naming the target with the same key would have a
-            # planner judged by the role of the agent it is re-tasking, and refused for it.
-            agent = fleet_svc.assign_role(
-                db, agent_id=args["target_agent_id"], role=args["role"],
-                reason=args.get("reason", ""))
-        except ValueError as e:
-            raise errors.Validation(str(e))
-        return {"agent_id": agent.id, "active_role": agent.active_role,
-                # Issued, not yet collected. The Fleet view renders that distinction, and an
-                # agent that never polls again should look pending rather than done.
-                "pending": fleet_svc.pending_directive(agent) is not None}
-    if name == "collision_clusters":
-        from app.services import collision as collision_svc
+    try:
+        row, code = fleet_svc.mint_enrolment_as(
+            db, minter_id=args["agent_id"], project_id=project_id, role=args["role"],
+            api_key=key, wave=args.get("wave"),
+            prd_id=_scope_id(db, project_id, args.get("scope")),
+            line_id=_seat_line_id(db, project_id, args.get("line")),
+            review_only=bool(args.get("review_only")),
+            item_id=item_id, bound_only=bound_only)
+    except ValueError as e:
+        raise errors.Validation(str(e))
+    # Returned ONCE, like every other credential-shaped thing here. `review_only` is
+    # echoed because it is the one property of the seat the minter cannot read back later:
+    # the code is gone, and a planner that cannot confirm what it just minted cannot tell
+    # a review-only wave from one that quietly is not (GRPH-988). `bound_only` is the
+    # same kind of echo (GRPH-1089).
+    warning = fleet_svc.seat_supervision_warning(key)
+    return {"enrolment_code": code, "role": row.role, "seat_id": row.id,
+            "review_only": bool(row.review_only),
+            "bound_only": bool(row.bound_only),
+            "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+            # GRPH-1648: only when no supervisor on this key could record the seat.
+            **({"warning": warning} if warning else {})}
 
-        # GRPH-2639. `line_id` is resolved the way `search_items` resolves it: a blank
-        # or unknown line is a validation error, not the whole project.
-        stored_line = None
-        if args.get("line_id") is not None:
-            stored_line = _backlog_line(db, pid, args.get("line_id"))
-        try:
-            # GRPH-2690. Blank is "no filter"; a malformed remote is a validation error,
-            # not the whole project.
-            want_repo = items_svc.normalize_item_repo(args.get("repo"))
-        except ValueError as exc:
-            raise errors.Validation(str(exc)) from exc
-        clusters = collision_svc.clusters_for_project(
-            db, pid, args.get("status"),
-            prd_id=_prd_ref(db, pid, args.get("prd_id")),
-            line_id=stored_line, repo=want_repo)
-        # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
-        # resolves them (PRD-13). The service layer works in stored ids because that is what
-        # is frozen; the boundary is where they become the tag-rendered form.
-        out = []
-        for c in clusters:
-            rows = [db.get(Item, i) for i in c.get("items") or []]
-            out.append({**c, "items": [r.key for r in rows if r is not None]})
-        reply = {"clusters": out, "total": len(out)}
-        if args.get("holds"):
-            # Only when asked. Every wave polls this tool once a second, and a reservation
-            # table on every reply would be paid for by every caller to answer a question
-            # almost none of them are asking.
-            reply["holds"] = collision_svc.holds(db, pid)
-        return reply
-    if name == "claim_cluster":
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        # The last refusal, kept so it can be RETURNED. The park needs a falsy answer to keep
-        # waiting, and translating the miss to None threw away the only thing the caller could
-        # act on — the service names who holds the areas and when they free, and this handler
-        # replaced all of it with a fixed string. Found by asserting through this surface
-        # rather than against the service, which is how the `update_item` gate hid too.
-        miss: dict = {}
 
-        def _attempt(s):
-            out = fleet_svc.claim_cluster(
-                s, agent_id=agent, project_id=pid, max_items=args.get("max_items", 3),
-                lease_seconds=args.get("lease_seconds", items_svc.DEFAULT_LEASE_SECONDS),
-            )
-            if out["claimed"]:
-                return out
-            miss["last"] = out
-            return None
+@contextmanager
+def _drain_refusals():
+    """The drain service's refusals as tool errors, for both drain tools."""
+    try:
+        yield
+    except drains_svc.DrainNotFound as e:
+        raise errors.NotFound(str(e), hint="fleet_status lists this project's drains")
+    except drains_svc.DrainRefused as e:
+        raise errors.Validation(str(e))
 
-        got = fleet_svc.park(db, _attempt, agent_id=args.get("agent_id"),
-                             wait_seconds=args.get("wait_seconds"))
-        reply = got or miss.get("last") or {
-            "claimed": False, "items": [], "areas": [], "predicted": False, "held_by": [],
-            "reason": "nothing ready to claim"}
-        if items_svc.seat_line(db, agent):
-            # GRPH-1685. Line seats only; an empty list means it looked and found none.
-            reply = {**reply, "unready": items_svc.unready_line_items(db, pid)}
-        return reply
-    if name == "claim_review":
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        item = fleet_svc.park(
-            db, lambda s: fleet_svc.claim_review(s, agent_id=agent, project_id=pid,
-                                                 skip=args.get("skip")),
-            agent_id=args.get("agent_id"), wait_seconds=args.get("wait_seconds"))
-        if item is None:
-            # Not an error. With one agent in the fleet this is the CORRECT answer, and
-            # phrasing it as a failure would send a solo agent hunting for a bug.
-            # The reason matters more than the refusal: "nothing waiting" and "waiting, but
-            # you are not independent of it" send an operator to opposite places.
-            # GRPH-1652: and NAME what was withheld, by item and rule. An item in review that
-            # nobody is handed is otherwise indistinguishable from an empty queue.
-            return {"claimed": False, "item": None, "branch": "", "worker_agent": None,
-                    "merge_commit": "",
-                    "reason": fleet_svc.review_block_reason(
-                        db, agent_id=args.get("agent_id") or agent, project_id=pid),
-                    "withheld": fleet_svc.review_withheld(
-                        db, agent_id=agent, project_id=pid, skip=args.get("skip"))}
-        # GRPH-1010: a branch gbfleet found gone is not the thing to read. Its merge commit
-        # is, and `sign_off` takes that commit — the reviewer is told which one. Left out of
-        # the declared outputSchema: the manifest is at its token ceiling, and every key
-        # would pay for a field only a post-merge review ever fills.
-        gone = fleet_svc.branch_gone(item)
-        return {"claimed": True, "item": _item_dict(item), "branch": item.branch or "",
-                "worker_agent": item.claimed_by, "reason": "", "withheld": [],
-                "merge_commit": gone[1] if gone else ""}
-    if name == "sign_off":
-        _scoped_item(db, args["id"], allowed, key=key, tool="sign_off")
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        _who = {"agent_id": args.get("agent_id")}
+
+def tool_add_to_drain(call: ToolCall) -> Any:
+    db, args, key, allowed, pid = call.db, call.args, call.key, call.allowed, call.pid
+    with _drain_refusals():
+        return drains_svc.add_to_drain(
+            db, project_id=pid, drain_ref=args["drain"], scope_ref=args["scope"],
+            settings=args.get("settings"), added_by=args.get("agent_id") or key.name,
+            # The projects this key may WRITE (`allowed`, for a mutating tool), not
+            # the ones it may read: a scope in the drain is one this key mints for.
+            allowed_project_ids=allowed)
+
+
+def tool_remove_from_drain(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    with _drain_refusals():
+        return drains_svc.remove_from_drain(db, project_id=pid, drain_ref=args["drain"],
+                                            scope_ref=args["scope"])
+
+
+def tool_fleet_status(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    minted_by = None
+    if args.get("agent_id"):
         try:
-            item = fleet_svc.sign_off(
-                db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
-                agent_id=agent, evidence=args.get("evidence"), api_key=key,
-                commit=args.get("commit"), waive=args.get("waive"),
-                external_ci=args.get("external_ci"))
-        except fleet_svc.ExternalCIRefused as e:
-            # GRPH-1619. Validation: the citation does not match the item or the commit.
-            raise errors.Validation(str(e), hint=(
-                "external_ci is for an item tagged `repo:<owner/name>` whose repo's CI does "
-                "not report here: pass {repo, commit, run_url, conclusion: 'success'} with "
-                "commit equal to this sign_off's commit"))
-        except fleet_svc.WaiverShape as e:
-            # `validation`, not `conflict`: the state is fine and the argument is malformed,
-            # which is the one case here a caller fixes by changing its call rather than by
-            # finding another agent or waiting. Listed FIRST because it subclasses ValueError
-            # and a broader handler added later would otherwise swallow it (GRPH-1007).
-            raise errors.Validation(str(e), hint=(
-                'waive takes an object: waive={"commit_is_not_the_base": "<why>"}. A JSON '
-                "string of that object is accepted too; a list, a number or a bare string "
-                "names no predicate and no reason, so there is nothing to record"))
-        except fleet_svc.NotInReview as e:
-            # Conflict, not unauthorized, for the same reason the evidence gate below is: the
-            # caller is permitted to sign this off, the work simply has not been handed over.
-            raise errors.Conflict(str(e), hint=(
-                "wait for the agent working it to call update_item(status='review'), or take "
-                "other work with claim_review"))
-        except fleet_svc.SelfReview as e:
-            raise errors.Refused(
-                403, str(e), rule_id="review.not_own_work", meta=_who,
-                hint="another agent takes it from review; call fleet_status to see who") from e
-        # The gates below are typed refusals (GRPH-1158): each names its rule, and the
-        # dispatcher's refusal path records it once, as `refusal` on the item — audited on
-        # the refusal path because the dispatcher only audits successes, and a gate nobody
-        # can see being routed around is a gate on paper (GRPH-321, GRPH-970). They were
-        # `sign_off_refused`, which rows written before then are still keyed by. 409, not
-        # 403: the caller IS permitted to sign this off — the work simply is not accounted
-        # for yet, and `unauthorized` would send a worker hunting a permissions problem.
-        #
-        # GRPH-2370. The four library rules whose pass a sign-off records (`SIGN_OFF_RULES`)
-        # also send the work mark the rule read, receipts of this call included, so the
-        # refusal and the pass after it are marked on one basis (`fleet.refused_work`).
-        except fleet_svc.MissingAdversarialEvidence as e:
-            raise errors.Refused(
-                409, str(e), rule_id="review.adversarial_evidence", meta=_who, hint=(
-                    "dispatch two opposing-lens critics, or run the passes yourself, and "
-                    "record each as evidence {kind: sabotage, claim, mutation, tests_failed}"),
-            ) from e
-        except fleet_svc.SabotageRequired as e:
-            raise errors.Refused(
-                409, str(e), rule_id="review.sabotage_required",
-                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
-                    "run a sabotage yourself and pass it in this sign_off's evidence as "
-                    "{kind: sabotage, claim, mutation, tests_failed} with tests_failed at or "
-                    "above the rule's min_tests_failed"),
-            ) from e
-        except fleet_svc.GapUnlinked as e:
-            raise errors.Refused(
-                409, str(e), rule_id="review.gap_blocks_sign_off",
-                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
-                    "create a follow-up item for each gap and put its key in the note's `url` "
-                    "(a note with done:false); the builder or you may re-send the note"),
-            ) from e
-        except fleet_svc.HumanClauseBlocked as e:
-            raise errors.Refused(
-                409, str(e), rule_id="accept.human_clause_blocks",
-                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
-                    "the item is blocked on a human-only clause; a person with "
-                    "capabilities.human signs it off. Do not bounce it"),
-            ) from e
-        except fleet_svc.ReviewerPropertyRequired as e:
-            raise errors.Refused(
-                409, str(e), rule_id="review.distinct_vendor",
-                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
-                    "leave it for a reviewer of a different vendor than the builder, and make "
-                    "sure both declared capabilities.vendor at register_agent"),
-            ) from e
-        except fleet_svc.AttestedTheBase as e:
-            # The caller may sign this off, but the revision it named is not the work.
-            raise errors.Refused(
-                409, str(e), rule_id="review.attest_the_head", meta=_who, hint=(
-                    "attest the head of the branch you reviewed — `git rev-parse HEAD` in the "
-                    "worktree — not the commit it was cut from; if `git log base..HEAD` is "
-                    "empty there is nothing to review and this belongs in a bounce"),
-            ) from e
-        except fleet_svc.AttestedAnUnknownCommit as e:
-            # GRPH-1282: a commit the ledger has never seen for this item.
-            raise errors.Refused(
-                409, str(e), rule_id="review.attest_the_head", meta=_who, hint=(
-                    "attest the head of the branch you reviewed — `git rev-parse HEAD` in the "
-                    "worktree, the full SHA — not a commit typed from memory"),
-            ) from e
-        except fleet_svc.DependenciesOpen as e:
-            # GRPH-1292. The caller may sign this off once the blocker is done, or by
-            # recording why it is not. 409: this is unfinished work, not a permission.
-            raise errors.Refused(
-                409, str(e), rule_id="review.dependencies_done", meta=_who, hint=(
-                    "finish the blocking item, or waive it on the record with "
-                    'waive={"dependencies_done": "<why>"}'),
-            ) from e
-        except fleet_svc.UncomparedPredicate as e:
-            # The caller may sign this off, the receipt simply would not stand behind it.
-            raise errors.Refused(
-                409, str(e), rule_id="review.predicates_compared", meta=_who, hint=(
-                    "a predicate that could not run is not a pass — give it something to "
-                    "compare against, or waive it on the record with "
-                    "waive={\"<predicate>\": \"<why>\"}"),
-            ) from e
-        except fleet_svc.ClauseCapability as e:
-            raise errors.Refused(
-                409, str(e), rule_id="review.clause_capability", meta=_who, hint=(
-                    "this clause needs a reviewer who declared the capability — "
-                    "capabilities.tools or capabilities.allows, and capabilities.human for a "
-                    "human-only clause. Leave the item in review; do not bounce it"),
-            ) from e
-        except fleet_svc.MissingAcceptanceCoverage as e:
-            if isinstance(e, fleet_svc.UnreadableAcceptance):
-                raise errors.Refused(
-                    409, str(e), rule_id="review.acceptance_covered", meta=_who, hint=(
-                        "bounce it, or update_item the description so each acceptance clause "
-                        "is a list item under ## Acceptance, then name each in a {kind: test} "
-                        "entry"),
-                ) from e
-            raise errors.Refused(
-                409, str(e), rule_id="review.acceptance_covered", meta=_who, hint=(
-                    "pass, in this sign_off's evidence, a {kind: test} entry whose detail "
-                    "names each acceptance clause from the item's ## Acceptance / ## Tests "
-                    "section — a {kind: note} does not cover; a clause the evidence says was "
-                    "not delivered needs a bounce, not a test; quoting the clause (including "
-                    "its own 'not' / 'cannot') is not a denial, and 'N failed' on a "
-                    "sabotage-style clause is the expected red run"),
-            ) from e
-        out = _item_dict(item)
-        if fleet_svc.is_credential(agent):
-            # Say it in the response, not only in the column. A caller that never registered
-            # has no way to notice that the verdict it just recorded is attributed to a key
-            # rather than to it — and four items were signed off that way before anybody did.
-            out["signed_by"] = agent
-            out["attribution"] = (
-                "recorded against this CREDENTIAL, not an agent — no agent id was passed. "
-                "Call register_agent and pass agent_id so the verdict names who made it")
-        return out
-    if name == "bounce":
-        _scoped_item(db, args["id"], allowed)
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        try:
-            item = fleet_svc.bounce(
-                db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
-                agent_id=agent, reason=args["reason"], needs_tier=args.get("needs_tier"),
-                kind=args.get("kind"))
-        except fleet_svc.NotInReview as e:
-            raise errors.Conflict(str(e), hint=(
-                "a bounce is a review verdict; an item still being worked on is released with "
-                "release_item, not bounced"))
-        except ValueError as e:
-            raise errors.Validation(str(e))
-        return _item_dict(item)
-    if name == "register_agent":
-        assigned: dict = {}
-        # PRD-62 S2: checked BEFORE the agent exists, so a refused declaration (unknown id, or
-        # an org off team/enterprise) mints no agent id. Absent and [] both declare nothing.
-        declared = (entitlements_svc.validate_declaration(db, pid, args["entitlements"])
-                    if args.get("entitlements") else [])
-        try:
-            agent = fleet_svc.register_agent(
-                db, project_id=pid, api_key=key, label=args.get("label", ""),
-                capabilities=args.get("capabilities") or {}, worktree=args.get("worktree", ""),
-                branch=args.get("branch", ""), role_hint=args.get("role_hint"),
-                parent_agent_id=args.get("parent_agent_id"),
-                enrolment_code=args.get("enrolment_code"),
-                assigned_out=assigned,
-            )
-        except fleet_svc.EnrolmentError as e:
-            # `unauthorized`, not `validation`: the code was understood and refused. An agent
-            # that already branches on refusals needs no new case.
-            raise authz.Forbidden(str(e), hint="ask for a seat in the Fleet view, or register "
-                                               "without one to work as all-in-one")
-        # E9a: remember which connection this agent arrived on, so a later `tools/list` over
-        # the same one can be answered for THIS agent instead of for the shared credential.
-        # Written after the refusal path above, because an agent that was refused does not
-        # exist to bind.
-        if session_id:
-            agent.mcp_session_id = session_id
-            db.commit()
-        if declared:
-            agent.entitlement_ids = declared
-            headroom_svc.note_declared(db, agent, declared)
-            db.commit()
-        # §7.1 (PRD-39): a seat stored as a role the server no longer has says what was
-        # stored AND what it became, so the client is told rather than left to compare.
-        # Reply-only, deliberately: the manifest's outputSchema is footprint, and a field
-        # that appears on one registration in a hundred is not worth eight tokens on all.
-        stored = (agent.capabilities or {}).get("role_stored")
-        resolved = ({"role_resolved": {"stored": stored, "resolved": agent.active_role}}
-                    if stored and stored != agent.active_role else {})
-        return {
-            "agent_id": agent.id, "key": agent.key, "active_role": agent.active_role,
-            **resolved,
-            "eligible_roles": list(fleet_svc.eligible_roles(key)),
-            # Stated rather than inferred from `active_role`: `all-in-one` is BOTH the granted
-            # seat role and what an un-enrolled agent gets, so a client cannot tell the
-            # deliberate case from the forgotten one without being told (PRD-19 A2).
-            "enrolled": agent.enrolment_id is not None,
-            # GRPH-988: the seat's KIND, stated by the authority that set it. Always present
-            # rather than conditional, so a child can tell "not review-only" from "this server
-            # has never heard of the flag" — the distinction `check_review_only_is_honoured`
-            # depends on. Advisory exactly like `tools_off_limits`, and for the same reason it
-            # cannot live there: that list is derived from the ROLE, and this is not a role.
-            # The gate in `claim_next`/`claim_item` is what enforces it.
-            "review_only": items_svc.review_only_seat(db, agent.id),
-            # GRPH-1089. Same shape as review_only: always present, reply-only, not in the
-            # outputSchema. The gate in claim_review/claim_next is what enforces it, and only
-            # once the bound item has left in_progress — this reports the flag itself.
-            "bound_only": items_svc.bound_only_seat(db, agent.id),
-            # The boundary, stated once, at the moment the role is granted. The MANIFEST cannot
-            # say this: `tools/list` is fetched at connect, before any role exists, so a fleet
-            # agent holds the full list all session and finds the edge by walking into it — and
-            # three refusals in a row is how `quarantine` decides an agent has stopped
-            # listening, so discovering it by trial is not free.
-            #
-            # Advisory, exactly like the trimmed manifest: the call-time gate is what enforces
-            # this, and an agent that ignores the list is no less constrained.
-            "tools_off_limits": fleet_svc.tools_off_limits(agent.active_role),
-            # The cadence travels with the identity: an agent that has to read a constant out
-            # of documentation to stay alive is one that eventually does not.
-            "heartbeat_interval_seconds": fleet_svc.heartbeat_interval_seconds(),
-            "presence_ttl_seconds": fleet_svc.presence_ttl_seconds(),
-            # PRD-36 D4: what a bound seat handed this agent. `none` on an unbound seat,
-            # never a missing key.
-            # GRPH-719: the project this agent was registered on. A spawned child holds a
-            # code and a credential and nothing else; on a key spanning projects it must pass
-            # this on every later call or its reads land on the credential's default.
-            "project_id": agent.project_id,
-            "assigned": assigned or {"item": None, "state": "none", "reason": None,
-                                     "held_by": None},
-            # Reply-only, and only when something was declared — same footprint argument as
-            # `role_resolved`. `verified` is always false: the server checked the ids exist,
-            # and cannot check the runner holds them (PRD-62 S2).
-            **({"entitlements": {"declared": declared, "verified": False,
-                                 "note": entitlements_svc.DECLARATION_TRUST}}
-               if declared else {}),
-        }
-    if name == "mint_enrolment":
-        # GRPH-1089. `item` is the binding for a bound_only seat, and only for that. Opening
-        # it on its own would be a second way to bind a seat that skips delegate's checks
-        # for every ordinary bound seat; requiring the flag keeps that path on delegate.
-        bound_only = bool(args.get("bound_only"))
-        item_key = args.get("item") or None
-        if bound_only and not item_key:
-            raise errors.Validation(
-                "bound_only needs an item this seat is bound to: pass item")
-        if item_key and not bound_only:
-            raise errors.Validation(
-                "item on mint_enrolment binds a bound_only seat: pass bound_only=true, "
-                "or bind through delegate(seat=true)")
-        item_id = None
-        project_id = pid
-        item = None
-        if item_key:
-            item = _scoped_item(db, item_key, readable)
-            item_id = item.id
-            project_id = item.project_id
-        # GRPH-1039. Checked for EVERY mint, not only the bound one, and after the project is
-        # resolved so the refusal can name it. `mint_enrolment_as` records `minted_by` without
-        # ever resolving it, so an id naming no agent used to mint a real seat attributed to
-        # nothing — a live credential whose minter cannot be named later.
-        me = db.get(Agent, args.get("agent_id") or "")
-        if me is None:
-            raise _unregistered_planner_call("mint_enrolment", project_id)
-        if item is not None:
-            try:
-                delegation_svc.refuse_bound_collision(db, agent=me, item=item)
-            except delegation_svc.DelegationRefused as e:
-                detail = "; ".join(f"{k}={v}" for k, v in e.detail.items())
-                msg = f"{e} ({detail})" if detail else str(e)
-                raise errors.Conflict(msg, hint=e.hint)
-        try:
-            row, code = fleet_svc.mint_enrolment_as(
-                db, minter_id=args["agent_id"], project_id=project_id, role=args["role"],
-                api_key=key, wave=args.get("wave"),
-                prd_id=_scope_id(db, project_id, args.get("scope")),
-                line_id=_seat_line_id(db, project_id, args.get("line")),
-                review_only=bool(args.get("review_only")),
-                item_id=item_id, bound_only=bound_only)
-        except ValueError as e:
-            raise errors.Validation(str(e))
-        # Returned ONCE, like every other credential-shaped thing here. `review_only` is
-        # echoed because it is the one property of the seat the minter cannot read back later:
-        # the code is gone, and a planner that cannot confirm what it just minted cannot tell
-        # a review-only wave from one that quietly is not (GRPH-988). `bound_only` is the
-        # same kind of echo (GRPH-1089).
-        warning = fleet_svc.seat_supervision_warning(key)
-        return {"enrolment_code": code, "role": row.role, "seat_id": row.id,
-                "review_only": bool(row.review_only),
-                "bound_only": bool(row.bound_only),
-                "expires_at": row.expires_at.isoformat() if row.expires_at else None,
-                # GRPH-1648: only when no supervisor on this key could record the seat.
-                **({"warning": warning} if warning else {})}
-    if name in ("add_to_drain", "remove_from_drain"):
-        try:
-            if name == "add_to_drain":
-                return drains_svc.add_to_drain(
-                    db, project_id=pid, drain_ref=args["drain"], scope_ref=args["scope"],
-                    settings=args.get("settings"), added_by=args.get("agent_id") or key.name,
-                    # The projects this key may WRITE (`allowed`, for a mutating tool), not
-                    # the ones it may read: a scope in the drain is one this key mints for.
-                    allowed_project_ids=allowed)
-            return drains_svc.remove_from_drain(db, project_id=pid, drain_ref=args["drain"],
-                                                scope_ref=args["scope"])
-        except drains_svc.DrainNotFound as e:
-            raise errors.NotFound(str(e), hint="fleet_status lists this project's drains")
-        except drains_svc.DrainRefused as e:
-            raise errors.Validation(str(e))
-    if name == "fleet_status":
-        minted_by = None
-        if args.get("agent_id"):
-            try:
-                minted_by = fleet_svc.minter_for(db, args["agent_id"], key)
-            except fleet_svc.NotYourAgent as e:
-                raise errors.Validation(str(e))
-        view = args.get("view") or "lean"
-        # GRPH-2301: `roster` never builds the measured matrix — the drain's worker-sizing
-        # poll reads the roster only, and that matrix was 371KB of a 382KB reply.
-        got = fleet_svc.fleet_status(db, pid, minted_by=minted_by, caller_user_id=key.user_id,
-                                     roster_only=view == "roster")
-        return fleet_svc.roster_view(got, view)
-    if name == "bench":
-        try:
-            if args.get("action") == "open_run":
-                return bench_svc.open_run(db, project_id=pid, user_id=key.user_id,
-                                          body=args.get("body") or {})
-            if args.get("action") == "post_result":
-                return bench_svc.post_result(db, project_id=pid, body=args.get("body") or {})
-            if args.get("action") == "get_suite":
-                return bench_svc.get_suite(db, pid)
-            if args.get("action") == "adopt_tasks":
-                return bench_svc.adopt_tasks(db, project_id=pid, body=args.get("body") or {})
-            if args.get("action") == "remove_tasks":
-                return bench_svc.remove_tasks(db, project_id=pid, body=args.get("body") or {})
-        except bench_svc.AttemptRefused as e:
-            raise errors.Validation(str(e))
-        raise errors.Validation(
-            "action must be open_run, post_result, get_suite, adopt_tasks or remove_tasks")
-    if name == "retire_wave":
-        try:
-            minter = fleet_svc.minter_for(db, args["agent_id"], key)
+            minted_by = fleet_svc.minter_for(db, args["agent_id"], key)
         except fleet_svc.NotYourAgent as e:
             raise errors.Validation(str(e))
-        return fleet_svc.retire_wave(db, minter_id=minter, project_id=pid,
-                                     wave=args.get("wave"))
-    if name == "heartbeat":
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        reports = "status" in args or "files" in args
-        if not args.get("id"):
-            # Presence only. The roster's question is "who is out there", and an agent between
-            # tasks is still out there — it just has no lease to extend.
-            #
-            # But "no lease" is not "no work": a REVIEW HOLD is a different column, so a
-            # reviewer heartbeats through here too and used to be filed as idle (GRPH-771).
-            # The server owns the truth about that hold, so it derives the state rather than
-            # taking the client's word or defaulting.
-            #
-            # STAMP PRESENCE BEFORE DERIVING THE STATE, not after (GRPH-991). A review claim
-            # now lapses when its holder stops heartbeating, and `presence_for_heartbeat`
-            # consults presence to decide whether the hold it reports is still live — so
-            # deriving from a stamp this same call was about to refresh let a reviewer coming
-            # back from one long round lapse its OWN hold and then report itself `idle`. The
-            # roster word is the cheap half of that: with the hold lapsed, `claim_review`
-            # offers the item to somebody else while its holder is on the phone to us.
-            # GRPH-932's principle is that this call IS the evidence the agent is alive; it has
-            # to be applied before the decision that reads it. Presence only — `touch` below
-            # still owns `state`, and a quarantined agent must not read its way back to healthy.
-            fleet_svc.seen(db, agent, api_key_id=key.id)
-            live = fleet_svc.touch(db, agent,
-                                   state=fleet_svc.presence_for_heartbeat(db, agent))
-            if live is None:
-                raise errors.Validation(
-                    f"no registered agent {agent!r}",
-                    hint="call register_agent first; heartbeat keeps an existing one alive")
-            if reports:
-                _report_status(db, live, args, scope_out)
-            return {"agent_id": live.id, "state": live.state,
-                    "heartbeat_interval_seconds": fleet_svc.heartbeat_interval_seconds(),
-                    "presence_ttl_seconds": fleet_svc.presence_ttl_seconds()}
-        _scoped_item(db, args["id"], allowed)  # raises the precise error first
-        # One call keeps BOTH alive (PRD-17 D1). An agent that heartbeats its item lease but
-        # not its presence would be declared dead while visibly working — and the roster
-        # would then be reporting the opposite of what is happening.
-        live = fleet_svc.touch(db, agent, state="working")
-        if reports:
-            if live is None:
-                # A credential-only caller has no row to hold a status (PRD-34 D5).
-                raise errors.Validation(
-                    f"no registered agent {agent!r} to report a status for",
-                    hint="call register_agent and pass agent_id; a credential holds no status")
-            _report_status(db, live, args, scope_out)
-        item = items_svc.heartbeat(db, args["id"], agent)
-        if item is None:
-            # GRPH-2497: name the holder, or say nobody holds it. "Another agent holds the
-            # lease" was the answer even with `claimed_by` empty.
-            message, hint = items_svc.heartbeat_refusal(db, args["id"])
-            raise errors.Conflict(message, hint=hint)
-        return _item_dict(item)
-    if name == "release_item":
-        _scoped_item(db, args["id"], allowed)
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        item = items_svc.release_item(db, args["id"], agent,
-                                      to_status=args.get("to_status", "next"),
-                                      reason=args.get("reason"))
-        if item is None:
-            # None is "not your hold": an empty lease, a missing agent row, or a holder the
-            # roster already calls offline. The sentence has to say which (GRPH-1057).
-            # "another agent holds it" was claiming a holder that was not there. The phrase
-            # `not the lease holder` stays — gbfleet classifies a moved lease by it.
-            message, hint = items_svc.release_refusal(db, args["id"])
-            raise errors.Conflict(message, hint=hint)
-        return _item_dict(item)
-    if name in _PRD_LINK_TOOLS:
-        return _prd_link_tool(db, name, args, key, session_id, readable)
-    if name == "answer_wait":
-        _scoped_item(db, args["wait"], allowed)
-        agent = fleet_svc.caller_identity(args.get("agent_id"), key)
-        user = db.get(User, key.user_id) if key.user_id else None
-        try:
-            return waits_svc.answer_wait(
-                db, args["wait"], choice=args.get("option"), text=args.get("answer"),
-                actor=user, surface="mcp", agent=agent, source=args.get("source"),
-                needs_person=bool(args.get("needs_person")))
-        except waits_svc.OwnWaitRefused as e:
-            raise errors.Refused(409, str(e), rule_id="decision.filer_cannot_answer") from e
-        except ValueError as e:
-            raise errors.Validation(str(e)) from e
-    if name == "extract_lessons":
-        _scoped_item(db, args["id"], allowed)
-        item_id = args["id"]
+    view = args.get("view") or "lean"
+    # GRPH-2301: `roster` never builds the measured matrix — the drain's worker-sizing
+    # poll reads the roster only, and that matrix was 371KB of a 382KB reply.
+    got = fleet_svc.fleet_status(db, pid, minted_by=minted_by, caller_user_id=key.user_id,
+                                 roster_only=view == "roster")
+    return fleet_svc.roster_view(got, view)
 
-        def _run_extract() -> None:
-            from app.db import SessionLocal
 
-            s = SessionLocal()
-            try:
-                insights_svc.extract_lessons(s, item_id)
-            finally:
-                s.close()
+def tool_bench(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    try:
+        if args.get("action") == "open_run":
+            return bench_svc.open_run(db, project_id=pid, user_id=key.user_id,
+                                      body=args.get("body") or {})
+        if args.get("action") == "post_result":
+            return bench_svc.post_result(db, project_id=pid, body=args.get("body") or {})
+        if args.get("action") == "get_suite":
+            return bench_svc.get_suite(db, pid)
+        if args.get("action") == "adopt_tasks":
+            return bench_svc.adopt_tasks(db, project_id=pid, body=args.get("body") or {})
+        if args.get("action") == "remove_tasks":
+            return bench_svc.remove_tasks(db, project_id=pid, body=args.get("body") or {})
+    except bench_svc.AttemptRefused as e:
+        raise errors.Validation(str(e))
+    raise errors.Validation(
+        "action must be open_run, post_result, get_suite, adopt_tasks or remove_tasks")
 
-        # Same defer path as completion enrichment (GRPH-399): the extractor is a model call
-        # bounded by `llm_timeout_seconds`, and nginx's `proxy_read_timeout` was 90s — equal
-        # values, so a slow distil returned 504 while the work was still running. Schedule
-        # here; shards land on the item whether the caller waits or not.
-        if defer:
-            defer(_run_extract)
-            return {"results": [], "scheduled": True, "item_id": item_id}
-        return {"results": insights_svc.extract_lessons(db, item_id)}
-    if name == "generate_digest":
-        return {"digest": insights_svc.generate_digest(db, project_id=pid)}
-    if name == "prd_coverage":
-        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
-        if prd is None:
-            raise errors.NotFound(f"prd not found: {args['prd_id']}")
-        if prd.project_id not in readable:
-            if authz.through_link(db, key, name, prd.project_id) != "read":
-                raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
-        return prd_svc.coverage(db, prd)
-    if name == "decompose_prd":
-        spec_pull_svc.refuse_if_remote(db, str(args["prd_id"]))
-        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
-        if prd is None:
-            raise errors.NotFound(f"prd not found: {args['prd_id']}")
-        if prd.project_id not in allowed:
-            # A live link does not admit this write. through_link names the tool;
-            # no row keeps today's sentence.
-            authz.through_link(db, key, name, prd.project_id)
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
-        # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
-        # same call sent again resumes it.
-        from app.services import decompose as decompose_svc
-        return decompose_svc.run(
-            db, prd,
-            create=bool(args.get("create", False)),
-            include_prose=bool(args.get("include_prose", False)),
-            touchpoints=args.get("touchpoints") or None,
-            splits=args.get("splits") if isinstance(args.get("splits"), dict) else None,
-            drop_links=args.get("drop_links"),
-            add_links=args.get("add_links"),
-        )
-    if name == "create_prd":
-        prd = prd_svc.create_prd(
-            db, title=args["title"], template=args.get("template", "standard"),
-            project_id=pid, body=args.get("body"),
-            created_by=_key_user_id(db, key),
-        )
-        return _prd_dict(prd)
-    if name == "create_line":
-        return lines_svc.line_dict(
-            lines_svc.create_line(db, pid, args.get("title"), created_by=_key_user_id(db, key)))
-    if name == "unscoped_fixes":
-        return lines_svc.unscoped_fixes(db, pid)
-    if name == "get_prd":
-        # The read that was missing (GRPH-519). `answer_grill` reports `body_absorbed: false`,
-        # and the only tool that could fix it replaces the body WHOLE — so without this an
-        # agent's sole route to absorbing its own answers was to rewrite the document from
-        # memory. That is the defect GRPH-515 fixed for `write_file`, and here no guard existed
-        # at all: it would have silently succeeded and dropped every unreproduced section.
-        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
-        if prd is None:
-            raise errors.NotFound(f"prd not found: {args['prd_id']}")
-        if prd.project_id not in allowed:
-            if authz.through_link(db, key, name, prd.project_id) != "read":
-                raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
-        return {
-            "id": prd.key,
-            "project_id": prd.project_id,
-            "title": prd.title,
-            "status": prd.status,
-            "version": prd.version,
-            # The token that makes a full-body replace safe (GRPH-357). NOT `version`, which
-            # only moves on an explicit snapshot and so cannot say whether the body changed.
-            "body_hash": prd_svc.body_hash(prd.body or ""),
-            "body": prd.body or "",
-            "watcher_opt_in": bool(prd.watcher_opt_in),
-            "watcher_merge": bool(prd.watcher_merge),
-            # Who set the opt-in last (GRPH-2406). Null means nobody has. The fleet
-            # watcher reads this key to tell "never opted in" from "a person turned
-            # it off" (GRPH-2585). Omitting it makes a missing answer look like the
-            # first, and `--include-unopted` then starts a drain a person refused.
-            "watcher_opt_in_source": prd.watcher_opt_in_source,
-            "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
-        }
 
-    if name == "update_prd":
-        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
-        if prd is None:
-            raise errors.NotFound(f"prd not found: {args['prd_id']}")
-        if prd.project_id not in allowed:
-            authz.through_link(db, key, name, prd.project_id)
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
-        # THE GUARD (GRPH-357). A full-body replace with no proof of a read is refused here
-        # rather than in the service, because the two callers are not alike: the REST caller
-        # is a human editing a textarea they are looking at, and demanding a token from them
-        # breaks the UI for no safety gain. An agent has no such guarantee — it may be forty
-        # turns deep in a compacted context — and this is the call that silently deletes
-        # every section it failed to reproduce.
+def tool_retire_wave(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    try:
+        minter = fleet_svc.minter_for(db, args["agent_id"], key)
+    except fleet_svc.NotYourAgent as e:
+        raise errors.Validation(str(e))
+    return fleet_svc.retire_wave(db, minter_id=minter, project_id=pid,
+                                 wave=args.get("wave"))
+
+
+def tool_heartbeat(call: ToolCall) -> Any:
+    db, args, key, scope_out, allowed = call.db, call.args, call.key, call.scope_out, call.allowed
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    reports = "status" in args or "files" in args
+    if not args.get("id"):
+        # Presence only. The roster's question is "who is out there", and an agent between
+        # tasks is still out there — it just has no lease to extend.
         #
-        # `section` is exempt on purpose: it cannot lose what it did not read, because it
-        # rewrites one span and splices the rest back byte for byte.
-        if args.get("body") is not None and args.get("section") is None \
-                and not args.get("base_hash"):
+        # But "no lease" is not "no work": a REVIEW HOLD is a different column, so a
+        # reviewer heartbeats through here too and used to be filed as idle (GRPH-771).
+        # The server owns the truth about that hold, so it derives the state rather than
+        # taking the client's word or defaulting.
+        #
+        # STAMP PRESENCE BEFORE DERIVING THE STATE, not after (GRPH-991). A review claim
+        # now lapses when its holder stops heartbeating, and `presence_for_heartbeat`
+        # consults presence to decide whether the hold it reports is still live — so
+        # deriving from a stamp this same call was about to refresh let a reviewer coming
+        # back from one long round lapse its OWN hold and then report itself `idle`. The
+        # roster word is the cheap half of that: with the hold lapsed, `claim_review`
+        # offers the item to somebody else while its holder is on the phone to us.
+        # GRPH-932's principle is that this call IS the evidence the agent is alive; it has
+        # to be applied before the decision that reads it. Presence only — `touch` below
+        # still owns `state`, and a quarantined agent must not read its way back to healthy.
+        fleet_svc.seen(db, agent, api_key_id=key.id)
+        live = fleet_svc.touch(db, agent,
+                               state=fleet_svc.presence_for_heartbeat(db, agent))
+        if live is None:
             raise errors.Validation(
-                "replacing a PRD body whole requires `base_hash` from get_prd — without it "
-                "an unread replace silently deletes every section you did not reproduce. "
-                "Call get_prd, or edit one section with `section` instead.")
+                f"no registered agent {agent!r}",
+                hint="call register_agent first; heartbeat keeps an existing one alive")
+        if reports:
+            _report_status(db, live, args, scope_out)
+        return {"agent_id": live.id, "state": live.state,
+                "heartbeat_interval_seconds": fleet_svc.heartbeat_interval_seconds(),
+                "presence_ttl_seconds": fleet_svc.presence_ttl_seconds()}
+    _scoped_item(db, args["id"], allowed)  # raises the precise error first
+    # One call keeps BOTH alive (PRD-17 D1). An agent that heartbeats its item lease but
+    # not its presence would be declared dead while visibly working — and the roster
+    # would then be reporting the opposite of what is happening.
+    live = fleet_svc.touch(db, agent, state="working")
+    if reports:
+        if live is None:
+            # A credential-only caller has no row to hold a status (PRD-34 D5).
+            raise errors.Validation(
+                f"no registered agent {agent!r} to report a status for",
+                hint="call register_agent and pass agent_id; a credential holds no status")
+        _report_status(db, live, args, scope_out)
+    item = items_svc.heartbeat(db, args["id"], agent)
+    if item is None:
+        # GRPH-2497: name the holder, or say nobody holds it. "Another agent holds the
+        # lease" was the answer even with `claimed_by` empty.
+        message, hint = items_svc.heartbeat_refusal(db, args["id"])
+        raise errors.Conflict(message, hint=hint)
+    return _item_dict(item)
+
+
+def tool_release_item(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    _scoped_item(db, args["id"], allowed)
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    item = items_svc.release_item(db, args["id"], agent,
+                                  to_status=args.get("to_status", "next"),
+                                  reason=args.get("reason"))
+    if item is None:
+        # None is "not your hold": an empty lease, a missing agent row, or a holder the
+        # roster already calls offline. The sentence has to say which (GRPH-1057).
+        # "another agent holds it" was claiming a holder that was not there. The phrase
+        # `not the lease holder` stays — gbfleet classifies a moved lease by it.
+        message, hint = items_svc.release_refusal(db, args["id"])
+        raise errors.Conflict(message, hint=hint)
+    return _item_dict(item)
+
+
+@contextmanager
+def _value_error_is_validation():
+    """A PRD-link service refuses with ValueError; the wire says validation."""
+    try:
+        yield
+    except ValueError as e:
+        raise errors.Validation(str(e)) from e
+
+
+def tool_request_prd_link(call: ToolCall) -> Any:
+    db, args, caller = call.db, call.args, _link_caller(call)
+    with _value_error_is_validation():
+        link = links_svc.request_prd_link(db, caller, args["prd"], args["other_prd"],
+                                          reason=args.get("reason", ""))
+        return links_svc.render_prd_link(db, caller, link)
+
+
+def tool_decide_prd_link(call: ToolCall) -> Any:
+    db, args, caller = call.db, call.args, _link_caller(call)
+    with _value_error_is_validation():
+        decision = args["decision"]
+        if decision == "accept":
+            link = links_svc.accept_prd_link(db, caller, args["link"])
+        elif decision == "decline":
+            link = links_svc.decline_prd_link(db, caller, args["link"],
+                                              reason=args.get("reason", ""))
+        elif decision == "unlink":
+            link = links_svc.unlink_prd_link(db, caller, args["link"])
+        else:
+            raise ValueError("decision is accept, decline or unlink")
+        return links_svc.render_prd_link(db, caller, link)
+
+
+def tool_post_comment(call: ToolCall) -> Any:
+    from app.services import suggestions as suggestions_svc
+
+    db, args, caller = call.db, call.args, _link_caller(call)
+    with _value_error_is_validation():
+        if args["kind"] == "suggested_item":
+            if not isinstance(args.get("item"), dict):
+                raise ValueError("a suggested_item carries `item` {title, ...}")
+            return suggestions_svc.suggest(db, caller, args["link"], args["item"],
+                                           reply_to=args.get("reply_to"))
+        return threads_svc.post(db, caller, args["link"], kind=args["kind"],
+                                body=args.get("body", ""), cites=args.get("cites"),
+                                reply_to=args.get("reply_to"))
+
+
+def tool_list_threads(call: ToolCall) -> Any:
+    db, args, caller = call.db, call.args, _link_caller(call)
+    with _value_error_is_validation():
+        if args.get("link"):
+            return threads_svc.read_thread(db, caller, args["link"],
+                                           after=int(args.get("after") or 0))
+        return {"links": [links_svc.render_prd_link(db, caller, link)
+                          for link in links_svc.list_prd_links(db, caller, args.get("prd"))]}
+
+
+def tool_file_suggested_item(call: ToolCall) -> Any:
+    from app.services import suggestions as suggestions_svc
+
+    db, args, caller = call.db, call.args, _link_caller(call)
+    with _value_error_is_validation():
+        if args["decision"] == "file":
+            return suggestions_svc.file_suggestion(db, caller, args["link"], int(args["message"]))
+        if args["decision"] == "decline":
+            return suggestions_svc.decline_suggestion(db, caller, args["link"],
+                                                      int(args["message"]),
+                                                      reason=args.get("reason", ""))
+        raise ValueError("decision is file or decline")
+
+
+def tool_answer_wait(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    _scoped_item(db, args["wait"], allowed)
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    user = db.get(User, key.user_id) if key.user_id else None
+    try:
+        return waits_svc.answer_wait(
+            db, args["wait"], choice=args.get("option"), text=args.get("answer"),
+            actor=user, surface="mcp", agent=agent, source=args.get("source"),
+            needs_person=bool(args.get("needs_person")))
+    except waits_svc.OwnWaitRefused as e:
+        raise errors.Refused(409, str(e), rule_id="decision.filer_cannot_answer") from e
+    except ValueError as e:
+        raise errors.Validation(str(e)) from e
+
+
+def tool_extract_lessons(call: ToolCall) -> Any:
+    db, args, defer, allowed = call.db, call.args, call.defer, call.allowed
+    _scoped_item(db, args["id"], allowed)
+    item_id = args["id"]
+
+    def _run_extract() -> None:
+        from app.db import SessionLocal
+
+        s = SessionLocal()
         try:
-            updated = prd_svc.update_prd(
-                db, args["prd_id"], row=prd,
-                title=args.get("title"), status=args.get("status"), body=args.get("body"),
-                section=args.get("section"), base_hash=args.get("base_hash"),
-            )
-        except prd_svc.StaleBody as e:
-            raise errors.Conflict(str(e)) from e
-        except (prd_svc.SectionNotFound, prd_svc.AmbiguousSection) as e:
-            raise errors.Validation(str(e)) from e
-        except prd_svc.RebaselineExpandsScope as e:
-            raise errors.Conflict(str(e)) from e
-        except prd_svc.PrdApproved as e:
-            # GRPH-2010: an approved body is its frozen baseline. Refused loudly, naming
-            # the status and request_rebaseline, instead of an edit outside the baseline.
-            raise errors.Refused(409, str(e), rule_id="gate.approved_body_is_baseline") from e
-        except prd_svc.ApprovalNotEarned as e:
-            # `conflict`, not `validation`: the call was well-formed and permitted, the
-            # PRD simply is not there yet. The message names what is still outstanding
-            # so the agent knows what to go ask about.
-            raise errors.Refused(409, str(e), rule_id="gate.approval_earned_by_grill") from e
-        return _prd_dict(updated)
-    if name == "answer_grill":
-        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
-        if prd is None:
-            raise errors.NotFound(f"prd not found: {args['prd_id']}")
-        if prd.project_id not in allowed:
-            authz.through_link(db, key, name, prd.project_id)
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's write scope")
-        answer = (args.get("answer") or "").strip()
-        if not answer:
-            raise errors.Validation("answer is empty; relay what the author actually said")
-        # Current interrogation only (GRPH-322): this is fed straight back into
-        # `record_grill_turns`, which appends whatever is past what it already holds.
-        history = prd_svc.grill_history(
-            db, prd.id, since=prd_svc.grill_window(db, prd.id, project_id=prd.project_id),
-            project_id=prd.project_id)
-        prd_svc.record_grill_turns(
-            db, prd.id, history + [{"role": "user", "text": answer}],
-            via="agent", actor=f"agent:{key.name or key.id}",
-            project_id=prd.project_id,
+            insights_svc.extract_lessons(s, item_id)
+        finally:
+            s.close()
+
+    # Same defer path as completion enrichment (GRPH-399): the extractor is a model call
+    # bounded by `llm_timeout_seconds`, and nginx's `proxy_read_timeout` was 90s — equal
+    # values, so a slow distil returned 504 while the work was still running. Schedule
+    # here; shards land on the item whether the caller waits or not.
+    if defer:
+        defer(_run_extract)
+        return {"results": [], "scheduled": True, "item_id": item_id}
+    return {"results": insights_svc.extract_lessons(db, item_id)}
+
+
+def tool_generate_digest(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    return {"digest": insights_svc.generate_digest(db, project_id=pid)}
+
+
+def tool_prd_coverage(call: ToolCall) -> Any:
+    db, name, args, key, readable = call.db, call.name, call.args, call.key, call.readable
+    prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
+    if prd is None:
+        raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    if prd.project_id not in readable:
+        if authz.through_link(db, key, name, prd.project_id) != "read":
+            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+    return prd_svc.coverage(db, prd)
+
+
+def tool_decompose_prd(call: ToolCall) -> Any:
+    db, name, args, key, allowed = call.db, call.name, call.args, call.key, call.allowed
+    spec_pull_svc.refuse_if_remote(db, str(args["prd_id"]))
+    prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
+    if prd is None:
+        raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    if prd.project_id not in allowed:
+        # A live link does not admit this write. through_link names the tool;
+        # no row keeps today's sentence.
+        authz.through_link(db, key, name, prd.project_id)
+        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+    # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
+    # same call sent again resumes it.
+    from app.services import decompose as decompose_svc
+    return decompose_svc.run(
+        db, prd,
+        create=bool(args.get("create", False)),
+        include_prose=bool(args.get("include_prose", False)),
+        touchpoints=args.get("touchpoints") or None,
+        splits=args.get("splits") if isinstance(args.get("splits"), dict) else None,
+        drop_links=args.get("drop_links"),
+        add_links=args.get("add_links"),
+    )
+
+
+def tool_create_prd(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    prd = prd_svc.create_prd(
+        db, title=args["title"], template=args.get("template", "standard"),
+        project_id=pid, body=args.get("body"),
+        created_by=_key_user_id(db, key),
+    )
+    return _prd_dict(prd)
+
+
+def tool_create_line(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    return lines_svc.line_dict(
+        lines_svc.create_line(db, pid, args.get("title"), created_by=_key_user_id(db, key)))
+
+
+def tool_unscoped_fixes(call: ToolCall) -> Any:
+    db, pid = call.db, call.pid
+    return lines_svc.unscoped_fixes(db, pid)
+
+
+def tool_get_prd(call: ToolCall) -> Any:
+    db, name, args, key, allowed = call.db, call.name, call.args, call.key, call.allowed
+    # The read that was missing (GRPH-519). `answer_grill` reports `body_absorbed: false`,
+    # and the only tool that could fix it replaces the body WHOLE — so without this an
+    # agent's sole route to absorbing its own answers was to rewrite the document from
+    # memory. That is the defect GRPH-515 fixed for `write_file`, and here no guard existed
+    # at all: it would have silently succeeded and dropped every unreproduced section.
+    prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
+    if prd is None:
+        raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    if prd.project_id not in allowed:
+        if authz.through_link(db, key, name, prd.project_id) != "read":
+            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+    return {
+        "id": prd.key,
+        "project_id": prd.project_id,
+        "title": prd.title,
+        "status": prd.status,
+        "version": prd.version,
+        # The token that makes a full-body replace safe (GRPH-357). NOT `version`, which
+        # only moves on an explicit snapshot and so cannot say whether the body changed.
+        "body_hash": prd_svc.body_hash(prd.body or ""),
+        "body": prd.body or "",
+        "watcher_opt_in": bool(prd.watcher_opt_in),
+        "watcher_merge": bool(prd.watcher_merge),
+        # Who set the opt-in last (GRPH-2406). Null means nobody has. The fleet
+        # watcher reads this key to tell "never opted in" from "a person turned
+        # it off" (GRPH-2585). Omitting it makes a missing answer look like the
+        # first, and `--include-unopted` then starts a drain a person refused.
+        "watcher_opt_in_source": prd.watcher_opt_in_source,
+        "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
+    }
+
+
+def tool_update_prd(call: ToolCall) -> Any:
+    db, name, args, key, allowed = call.db, call.name, call.args, call.key, call.allowed
+    prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
+    if prd is None:
+        raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    if prd.project_id not in allowed:
+        authz.through_link(db, key, name, prd.project_id)
+        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+    # THE GUARD (GRPH-357). A full-body replace with no proof of a read is refused here
+    # rather than in the service, because the two callers are not alike: the REST caller
+    # is a human editing a textarea they are looking at, and demanding a token from them
+    # breaks the UI for no safety gain. An agent has no such guarantee — it may be forty
+    # turns deep in a compacted context — and this is the call that silently deletes
+    # every section it failed to reproduce.
+    #
+    # `section` is exempt on purpose: it cannot lose what it did not read, because it
+    # rewrites one span and splices the rest back byte for byte.
+    if args.get("body") is not None and args.get("section") is None \
+            and not args.get("base_hash"):
+        raise errors.Validation(
+            "replacing a PRD body whole requires `base_hash` from get_prd — without it "
+            "an unread replace silently deletes every section you did not reproduce. "
+            "Call get_prd, or edit one section with `section` instead.")
+    try:
+        updated = prd_svc.update_prd(
+            db, args["prd_id"], row=prd,
+            title=args.get("title"), status=args.get("status"), body=args.get("body"),
+            section=args.get("section"), base_hash=args.get("base_hash"),
         )
-        done = prd_svc.classify_grill(db, prd)
-        # Told HERE, at the moment the gap opens, rather than left for somebody to discover
-        # downstream (GRPH-430). An answer is recorded against a body that does not yet say
-        # it, and the agent that just relayed it is the one positioned to fix that.
-        absorption = prd_svc.grill_absorption(db, prd.id, project_id=prd.project_id)
-        stalled = prd_svc.stall(db, prd.id, project_id=prd.project_id)
-        return {
-            "prd_id": prd.key,
-            "complete": done["complete"],
-            "outstanding": done["outstanding"],
-            "deferred": done["deferred"],
-            "answers": done["answers"],
-            # The latest grill_prd round's questions no answer has reached (GRPH-2184).
-            # Non-empty holds `complete` false whatever the dimensions say.
+    except prd_svc.StaleBody as e:
+        raise errors.Conflict(str(e)) from e
+    except (prd_svc.SectionNotFound, prd_svc.AmbiguousSection) as e:
+        raise errors.Validation(str(e)) from e
+    except prd_svc.RebaselineExpandsScope as e:
+        raise errors.Conflict(str(e)) from e
+    except prd_svc.PrdApproved as e:
+        # GRPH-2010: an approved body is its frozen baseline. Refused loudly, naming
+        # the status and request_rebaseline, instead of an edit outside the baseline.
+        raise errors.Refused(409, str(e), rule_id="gate.approved_body_is_baseline") from e
+    except prd_svc.ApprovalNotEarned as e:
+        # `conflict`, not `validation`: the call was well-formed and permitted, the
+        # PRD simply is not there yet. The message names what is still outstanding
+        # so the agent knows what to go ask about.
+        raise errors.Refused(409, str(e), rule_id="gate.approval_earned_by_grill") from e
+    return _prd_dict(updated)
+
+
+def tool_answer_grill(call: ToolCall) -> Any:
+    db, name, args, key, allowed = call.db, call.name, call.args, call.key, call.allowed
+    prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
+    if prd is None:
+        raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    if prd.project_id not in allowed:
+        authz.through_link(db, key, name, prd.project_id)
+        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's write scope")
+    answer = (args.get("answer") or "").strip()
+    if not answer:
+        raise errors.Validation("answer is empty; relay what the author actually said")
+    # Current interrogation only (GRPH-322): this is fed straight back into
+    # `record_grill_turns`, which appends whatever is past what it already holds.
+    history = prd_svc.grill_history(
+        db, prd.id, since=prd_svc.grill_window(db, prd.id, project_id=prd.project_id),
+        project_id=prd.project_id)
+    prd_svc.record_grill_turns(
+        db, prd.id, history + [{"role": "user", "text": answer}],
+        via="agent", actor=f"agent:{key.name or key.id}",
+        project_id=prd.project_id,
+    )
+    done = prd_svc.classify_grill(db, prd)
+    # Told HERE, at the moment the gap opens, rather than left for somebody to discover
+    # downstream (GRPH-430). An answer is recorded against a body that does not yet say
+    # it, and the agent that just relayed it is the one positioned to fix that.
+    absorption = prd_svc.grill_absorption(db, prd.id, project_id=prd.project_id)
+    stalled = prd_svc.stall(db, prd.id, project_id=prd.project_id)
+    return {
+        "prd_id": prd.key,
+        "complete": done["complete"],
+        "outstanding": done["outstanding"],
+        "deferred": done["deferred"],
+        "answers": done["answers"],
+        # The latest grill_prd round's questions no answer has reached (GRPH-2184).
+        # Non-empty holds `complete` false whatever the dimensions say.
+        "outstanding_questions": done["outstanding_questions"],
+        # Not `true` while an answer the exit needs word for word is paraphrased
+        # (GRPH-2802): the edit-ordering check alone said absorbed through 78 answers
+        # of a grill that could not complete. `unfolded_answers` names them.
+        "body_absorbed": absorption["absorbed"] and not done["unfolded_answers"],
+        "answers_body_has_not_absorbed": len(
+            set(absorption["behind_seqs"]) | {u["seq"] for u in done["unfolded_answers"]}),
+        "answers_not_in_body": done["answers_not_in_body"],
+        "unfolded_answers": done["unfolded_answers"],
+        # Declared in this tool's outputSchema and promised by its description since
+        # GRPH-485, and dropped here until the conformance ratchet (GRPH-495) noticed.
+        # Without them a relaying agent still cannot tell a grader outage from a thin
+        # answer — the incident GRPH-485 exists to end.
+        "graded": done["graded"],
+        "ungraded_reason": done["ungraded_reason"],
+        # Said HERE rather than left for the relaying agent to infer from outcomes
+        # that have not moved — the same reasoning as `graded` above, one loop out:
+        # `graded` distinguishes "not judged" from "judged and found wanting", and
+        # this distinguishes "judged and found wanting, repeatedly" from progress.
+        # Neither exit is this tool's to take, and there is deliberately no MCP
+        # tool that takes them: deferring is the author's decision (the route and
+        # the panel control are theirs), and a broken grader is the operator's to
+        # fix. A stalled agent's move is to SAY so, not to unblock itself.
+        "answers_since_progress": stalled["answers_since_progress"],
+        "stalled": stalled["stalled"],
+        # Which dimension, and the questions it last asked (GRPH-2131), so a planner
+        # can put them in front of the owner instead of a bare count.
+        "stalled_dimension": stalled["dimension"],
+        "stalled_questions": stalled["questions"],
+        # Why it completed when the folded-answers exit closed `open_decisions`
+        # (GRPH-2245), and the grader's further questions it kept optional.
+        "completed_because": done["completed_because"],
+        "optional_followups": done["optional_followups"],
+    }
+
+
+def tool_grill_prd(call: ToolCall) -> Any:
+    db, args, key, readable = call.db, call.args, call.key, call.readable
+    prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
+    if prd is None:
+        raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    if prd.project_id not in readable:
+        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+    # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
+    # and never reads the transcript, so a settled grill was asked a fresh list
+    # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
+    questions, retried = prd_svc.grill_questions(db, prd.id, project_id=prd.project_id)
+    # Remembered, not recorded as a turn (GRPH-2184): the round's questions hold the
+    # grill open until answers reach them. Only a key that may write this PRD does —
+    # a read-only caller asking questions must not hold somebody else's grill.
+    if prd.project_id in authz.key_writable_ids(db, key):
+        prd_svc.remember_grill_round(db, prd.id, questions, project_id=prd.project_id)
+    # `retried` is reported rather than logged only: a caller whose grill was slow can
+    # tell contention from a hung server without reading the server's logs (GRPH-505).
+    #
+    # THE GRILL STATE RIDES ALONG (GRPH-513). This tool generates questions and writes
+    # nothing — no turn, no dimension, no status move — while its description said
+    # "answer via update_prd", which is true about recording an answer and silent about
+    # what recording it that way achieves, which is nothing. Four rounds were run against
+    # GRPH-P25 exactly as instructed; it ended with 25,293 characters of worked-through
+    # document, 0 turns, 0 dimensions, and status `draft`. Nothing was broken and nothing
+    # said so.
+    #
+    # A credential can hold `grill_prd` without `answer_grill` — the manifest is trimmed
+    # by scope, and `answer_grill` is not role-gated, so this is a tool-list difference
+    # rather than a refusal an agent would notice. Carrying the counts makes "these
+    # answers are not counting" visible at the moment it becomes true rather than four
+    # rounds later, which is the move GRPH-485 made for the sibling case.
+    done = prd_svc.completion(db, prd.id, project_id=prd.project_id)
+    return {"prd_id": prd.key, "questions": questions, "retried": retried,
+            "turns_recorded": len(prd_svc.grill_turns(db, prd.id, project_id=prd.project_id)),
+            "dimensions_outstanding": done["outstanding"],
             "outstanding_questions": done["outstanding_questions"],
-            # Not `true` while an answer the exit needs word for word is paraphrased
-            # (GRPH-2802): the edit-ordering check alone said absorbed through 78 answers
-            # of a grill that could not complete. `unfolded_answers` names them.
-            "body_absorbed": absorption["absorbed"] and not done["unfolded_answers"],
-            "answers_body_has_not_absorbed": len(
-                set(absorption["behind_seqs"]) | {u["seq"] for u in done["unfolded_answers"]}),
-            "answers_not_in_body": done["answers_not_in_body"],
-            "unfolded_answers": done["unfolded_answers"],
-            # Declared in this tool's outputSchema and promised by its description since
-            # GRPH-485, and dropped here until the conformance ratchet (GRPH-495) noticed.
-            # Without them a relaying agent still cannot tell a grader outage from a thin
-            # answer — the incident GRPH-485 exists to end.
-            "graded": done["graded"],
-            "ungraded_reason": done["ungraded_reason"],
-            # Said HERE rather than left for the relaying agent to infer from outcomes
-            # that have not moved — the same reasoning as `graded` above, one loop out:
-            # `graded` distinguishes "not judged" from "judged and found wanting", and
-            # this distinguishes "judged and found wanting, repeatedly" from progress.
-            # Neither exit is this tool's to take, and there is deliberately no MCP
-            # tool that takes them: deferring is the author's decision (the route and
-            # the panel control are theirs), and a broken grader is the operator's to
-            # fix. A stalled agent's move is to SAY so, not to unblock itself.
-            "answers_since_progress": stalled["answers_since_progress"],
-            "stalled": stalled["stalled"],
-            # Which dimension, and the questions it last asked (GRPH-2131), so a planner
-            # can put them in front of the owner instead of a bare count.
-            "stalled_dimension": stalled["dimension"],
-            "stalled_questions": stalled["questions"],
-            # Why it completed when the folded-answers exit closed `open_decisions`
-            # (GRPH-2245), and the grader's further questions it kept optional.
+            "complete": done["complete"],
             "completed_because": done["completed_because"],
             "optional_followups": done["optional_followups"],
-        }
-    if name == "grill_prd":
-        prd = prd_svc.get_prd(db, args["prd_id"], project_ids=readable)
-        if prd is None:
-            raise errors.NotFound(f"prd not found: {args['prd_id']}")
-        if prd.project_id not in readable:
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
-        # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
-        # and never reads the transcript, so a settled grill was asked a fresh list
-        # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
-        questions, retried = prd_svc.grill_questions(db, prd.id, project_id=prd.project_id)
-        # Remembered, not recorded as a turn (GRPH-2184): the round's questions hold the
-        # grill open until answers reach them. Only a key that may write this PRD does —
-        # a read-only caller asking questions must not hold somebody else's grill.
-        if prd.project_id in authz.key_writable_ids(db, key):
-            prd_svc.remember_grill_round(db, prd.id, questions, project_id=prd.project_id)
-        # `retried` is reported rather than logged only: a caller whose grill was slow can
-        # tell contention from a hung server without reading the server's logs (GRPH-505).
-        #
-        # THE GRILL STATE RIDES ALONG (GRPH-513). This tool generates questions and writes
-        # nothing — no turn, no dimension, no status move — while its description said
-        # "answer via update_prd", which is true about recording an answer and silent about
-        # what recording it that way achieves, which is nothing. Four rounds were run against
-        # GRPH-P25 exactly as instructed; it ended with 25,293 characters of worked-through
-        # document, 0 turns, 0 dimensions, and status `draft`. Nothing was broken and nothing
-        # said so.
-        #
-        # A credential can hold `grill_prd` without `answer_grill` — the manifest is trimmed
-        # by scope, and `answer_grill` is not role-gated, so this is a tool-list difference
-        # rather than a refusal an agent would notice. Carrying the counts makes "these
-        # answers are not counting" visible at the moment it becomes true rather than four
-        # rounds later, which is the move GRPH-485 made for the sibling case.
-        done = prd_svc.completion(db, prd.id, project_id=prd.project_id)
-        return {"prd_id": prd.key, "questions": questions, "retried": retried,
-                "turns_recorded": len(prd_svc.grill_turns(db, prd.id, project_id=prd.project_id)),
-                "dimensions_outstanding": done["outstanding"],
-                "outstanding_questions": done["outstanding_questions"],
-                "complete": done["complete"],
-                "completed_because": done["completed_because"],
-                "optional_followups": done["optional_followups"],
-                # What holds the folded-answers exit shut, by answer (GRPH-2802).
-                "answers_not_in_body": done["answers_not_in_body"],
-                "unfolded_answers": done["unfolded_answers"],
-                "records_answers": False}
-    if name == "prd_acceptance":
-        prd = _readable_prd(db, args["prd_id"], readable, key=key, tool=name)
-        view = args["view"]
-        if view == "baseline":
-            base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
-            result = ({"governed": False} if base is None else
-                      {"governed": True, "version": base.version, "body": base.body,
-                       "grill_outcomes": base.grill_outcomes or {}})
-        else:
-            result = {
-                "completeness": prd_svc.completeness,
-                "drift": prd_svc.scope_drift,
-                "evidence": prd_svc.evidence_rollup,
-                "close_report": prd_svc.close_report,
-                "readiness": prd_svc.close_readiness,
-                "lineage": prd_svc.lineage,
-                "classifications": lambda d, p: {"classifications": prd_svc.classifications(d, p)},
-                "audit_brief": prd_svc.audit_brief,
-                "audit_coverage": prd_svc.audit_coverage,
-            }.get(view, lambda d, p: {"verdicts": _verdict_dicts(prd_svc.verdicts(d, p))})(db, prd)
-        return {"prd_id": prd.key, "view": view, "result": result}
-    if name == "request_rebaseline":
-        prd = _writable_prd(db, args["prd_id"], allowed)
-        try:
-            prd_svc.request_rebaseline(
-                db, prd, reason_type=args["reason_type"], reason=args["reason"],
-                requested_by=f"agent:{key.name or key.id}")
-        except prd_svc.PrdClosed as e:
-            raise errors.Conflict(str(e), hint="promote the intent into a successor PRD")
-        except ValueError as e:
-            raise errors.Validation(str(e))
-        return {"id": prd.key, "status": prd.status,
-                "pending_rebaseline": prd.pending_rebaseline or {}}
-    if name == "submit_verdict":
-        prd = _writable_prd(db, args["prd_id"], allowed)
-        try:
-            v = prd_svc.record_verdict(
-                db, prd, outcome=args["outcome"], citations=args["citations"],
-                reasoning=args.get("reasoning", ""), section=args.get("section"),
-                signed_by=f"agent:{key.name or key.id}", api_key_id=key.id)
-        except prd_svc.MalformedVerdict as e:
-            # Validation, not conflict: the verdict is malformed and a retry of the same
-            # payload fails identically. The message names which citation did not resolve.
-            raise errors.Validation(str(e))
-        return {"id": v.id, "outcome": v.outcome, "self_signed": v.self_signed,
-                "separation": v.separation, "self_signed_items": v.self_signed_items or [],
-                "baseline_version": v.baseline_version}
-    if name == "close_prd":
-        prd = _writable_prd(db, args["prd_id"], allowed)
-        try:
-            out = dict(prd_svc.close_prd(
-                db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
-                closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key)))
-            # The outputSchema says `disclosure` is a string, and a JUDGED close has no
-            # disclosure to make — the record keeps None so a mechanical close can never be
-            # read as judged, but the wire says "" or a strict client refuses a close that
-            # succeeded. Seen closing PRD-39: the server closed it, the client reported an
-            # error. Reply-side, not schema-side: the schema is manifest.
-            out["disclosure"] = out.get("disclosure") or ""
-            return out
-        except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
-            # Conflict, not validation: the request is well-formed and permitted — the PRD
-            # simply is not accounted for yet, and the message says what is outstanding.
-            raise errors.Conflict(str(e), hint="disposition the outstanding sections first")
-    if name == "learning_loop":
-        from app.routers.artifacts import _rec_dict
+            # What holds the folded-answers exit shut, by answer (GRPH-2802).
+            "answers_not_in_body": done["answers_not_in_body"],
+            "unfolded_answers": done["unfolded_answers"],
+            "records_answers": False}
 
-        view, pid_ = args["view"], args.get("project_id") or pid
-        if view == "artifact":
-            rec = db.get(ArtifactRecommendation, args.get("id") or 0)
-            if rec is None:
-                raise errors.NotFound(f"no such artifact: {args.get('id')}")
-            if rec.project_id not in readable and rec.project_id is not None:
-                raise authz.Forbidden("that artifact is outside this key's project scope")
-            try:
-                plan = art_svc.install_plan(db, rec)
-            except art_svc.InstallRefused as e:
-                plan = {"allowed": False, "reason": str(e), "contents": "", "path": ""}
-            result = _rec_dict(rec) | {"draft": rec.draft, "install": plan}
-        elif view == "usage":
-            result = art_svc.usage_report(db, pid_)
-        elif view == "stale":
-            result = {"stale": [_rec_dict(r) for r in art_svc.stale_artifacts(db, pid_)]}
-        else:
-            result = {"recommendations": [_rec_dict(r) for r in art_svc.pending(db, pid_)]}
-        return {"view": view, "result": result}
-    if name == "review_recommendation":
-        from app.routers.artifacts import _rec_dict
 
-        rec = db.get(ArtifactRecommendation, args["id"])
+def tool_prd_acceptance(call: ToolCall) -> Any:
+    db, name, args, key, readable = call.db, call.name, call.args, call.key, call.readable
+    prd = _readable_prd(db, args["prd_id"], readable, key=key, tool=name)
+    view = args["view"]
+    if view == "baseline":
+        base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
+        result = ({"governed": False} if base is None else
+                  {"governed": True, "version": base.version, "body": base.body,
+                   "grill_outcomes": base.grill_outcomes or {}})
+    else:
+        result = {
+            "completeness": prd_svc.completeness,
+            "drift": prd_svc.scope_drift,
+            "evidence": prd_svc.evidence_rollup,
+            "close_report": prd_svc.close_report,
+            "readiness": prd_svc.close_readiness,
+            "lineage": prd_svc.lineage,
+            "classifications": lambda d, p: {"classifications": prd_svc.classifications(d, p)},
+            "audit_brief": prd_svc.audit_brief,
+            "audit_coverage": prd_svc.audit_coverage,
+        }.get(view, lambda d, p: {"verdicts": _verdict_dicts(prd_svc.verdicts(d, p))})(db, prd)
+    return {"prd_id": prd.key, "view": view, "result": result}
+
+
+def tool_request_rebaseline(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    prd = _writable_prd(db, args["prd_id"], allowed)
+    try:
+        prd_svc.request_rebaseline(
+            db, prd, reason_type=args["reason_type"], reason=args["reason"],
+            requested_by=f"agent:{key.name or key.id}")
+    except prd_svc.PrdClosed as e:
+        raise errors.Conflict(str(e), hint="promote the intent into a successor PRD")
+    except ValueError as e:
+        raise errors.Validation(str(e))
+    return {"id": prd.key, "status": prd.status,
+            "pending_rebaseline": prd.pending_rebaseline or {}}
+
+
+def tool_submit_verdict(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    prd = _writable_prd(db, args["prd_id"], allowed)
+    try:
+        v = prd_svc.record_verdict(
+            db, prd, outcome=args["outcome"], citations=args["citations"],
+            reasoning=args.get("reasoning", ""), section=args.get("section"),
+            signed_by=f"agent:{key.name or key.id}", api_key_id=key.id)
+    except prd_svc.MalformedVerdict as e:
+        # Validation, not conflict: the verdict is malformed and a retry of the same
+        # payload fails identically. The message names which citation did not resolve.
+        raise errors.Validation(str(e))
+    return {"id": v.id, "outcome": v.outcome, "self_signed": v.self_signed,
+            "separation": v.separation, "self_signed_items": v.self_signed_items or [],
+            "baseline_version": v.baseline_version}
+
+
+def tool_close_prd(call: ToolCall) -> Any:
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    prd = _writable_prd(db, args["prd_id"], allowed)
+    try:
+        out = dict(prd_svc.close_prd(
+            db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
+            closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key)))
+        # The outputSchema says `disclosure` is a string, and a JUDGED close has no
+        # disclosure to make — the record keeps None so a mechanical close can never be
+        # read as judged, but the wire says "" or a strict client refuses a close that
+        # succeeded. Seen closing PRD-39: the server closed it, the client reported an
+        # error. Reply-side, not schema-side: the schema is manifest.
+        out["disclosure"] = out.get("disclosure") or ""
+        return out
+    except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
+        # Conflict, not validation: the request is well-formed and permitted — the PRD
+        # simply is not accounted for yet, and the message says what is outstanding.
+        raise errors.Conflict(str(e), hint="disposition the outstanding sections first")
+
+
+def tool_learning_loop(call: ToolCall) -> Any:
+    db, args, readable, pid = call.db, call.args, call.readable, call.pid
+    from app.routers.artifacts import _rec_dict
+
+    view, pid_ = args["view"], args.get("project_id") or pid
+    if view == "artifact":
+        rec = db.get(ArtifactRecommendation, args.get("id") or 0)
         if rec is None:
-            raise errors.NotFound(f"no such recommendation: {args['id']}")
-        if rec.project_id not in allowed and rec.project_id is not None:
-            raise authz.Forbidden("that recommendation is outside this key's write scope")
-        rec.status = "approved" if args["decision"] == "approve" else "rejected"
-        db.commit()
-        db.refresh(rec)
-        return _rec_dict(rec)
-    if name == "describe_code":
-        return code_svc.describe_code(
-            db, project_id=pid,
-            nodes=args.get("nodes", []),
-            edges=args.get("edges", []),
-            prune=bool(args.get("prune", False)),
-            revision=str(args.get("revision", "")),
-            stale=[str(x) for x in (args.get("stale") or [])],
-            producer=str(args.get("producer") or ""),
-            # Undeclared on purpose (GRPH-2177): the code map producer's one-call pin move.
-            # The manifest ceiling cannot carry it, and a write ignores unknown extras.
-            advance_from=str(args.get("advance_from") or ""),
-        )
-    if name == "get_code_map":
-        # Bounded BY DEFAULT (GRPH-146). An agent that omits `limit` gets a page rather than
-        # a project's entire graph, because the caller who does not know to ask is exactly
-        # the one who cannot afford the answer. `limit: 0` is the explicit opt-out.
-        limit = args.get("limit", code_svc.DEFAULT_MAP_NODES)
-        limit = None if isinstance(limit, int) and limit <= 0 else limit
-        return code_svc.get_code_map(db, pid, kind=args.get("kind"),
-                                     limit=limit, offset=args.get("offset") or 0)
-    if name == "code_neighbors":
-        return code_svc.neighbors(db, pid, args["path"])
-    if name == "graph_query":
-        q = args["query"]
-        types = args.get("edge_types") or None
-        if types:
-            unknown = sorted(t for t in types if t not in code_svc.EDGE_TYPES)
-            if unknown:
-                # Refuse rather than narrow silently: a filtered-to-nothing answer is
-                # indistinguishable from a real empty one.
-                raise ValueError(
-                    f"unknown edge type(s): {', '.join(unknown)}; valid: {', '.join(code_svc.EDGE_TYPES)}"
-                )
-        if q == "hubs":
-            rows = code_svc.hubs(db, pid, edge_types=types, limit=args.get("limit", 10))
-            return {"query": q, "results": rows, "returned": len(rows)}
-        if q == "components":
-            rows = code_svc.components(db, pid, edge_types=types)
-            return {"query": q, "results": rows, "returned": len(rows)}
-        if q == "path":
-            if not args.get("a") or not args.get("b"):
-                raise ValueError("path needs both `a` and `b`")
-            return {"query": q, **code_svc.path(db, pid, args["a"], args["b"], edge_types=types)}
-        raise ValueError(f"unknown query: {q}; valid: hubs, components, path")
-    if name == "search_code":
-        top_k = args.get("top_k", 5)
-        hits = code_svc.search_code(db, args["query"], project_id=pid, top_k=top_k)
-        results = [{**code_svc.node_dict(n), "score": round(score, 4)} for n, score in hits]
-        return {"results": results, "returned": len(results), "top_k": top_k}
-    if name == "link_code":
-        ref = code_svc.link_code(
-            db, project_id=pid, ref_id=args["ref_id"], path=args["path"],
-            relation=args.get("relation", "affects"), ref_type=args.get("ref_type"),
-        )
-        return code_svc.ref_dict(ref)
-    if name == "unlink_code":
-        removed = code_svc.unlink_code(
-            db, project_id=pid, ref_id=args["ref_id"], path=args["path"], relation=args.get("relation"),
-        )
-        return {"removed": removed}
-    if name == "put_document":
-        # A preamble is a person's. Resolve the caller the way the feed does — a named agent,
-        # else the session's single live agent — so a seat that leaves out `agent_id` is still
-        # a seat, and any `agent_id` at all is a seat's claim, never a person's.
-        seat = _agent_for_call(db, key, args, session_id) or str(args.get("agent_id") or "").strip()
-        is_reference = str(args["kind"]) == documents_svc.REFERENCE
-        if seat and not is_reference:
-            raise errors.Validation(
-                "preamble rows are written by a person, not an agent seat",
-                hint="call put_document with a human credential, outside a registered session")
-        return documents_svc.put_document(
-            db, project_id=pid, kind=str(args["kind"]), body=str(args["body"]),
-            prd_id=str(args.get("prd_id") or "") or None, title=str(args.get("title") or ""),
-            item_id=str(args.get("item_id") or "") or None,
-            created_by=fleet_svc.caller_identity(seat if is_reference else "", key),
-        )
-    if name == "put_preamble":
-        seat = _agent_for_call(db, key, args, session_id) or str(args.get("agent_id") or "").strip()
-        if seat:
-            raise errors.Validation(
-                "the preamble is written by a person, not an agent seat",
-                hint="call put_preamble with a human credential, outside a registered session")
-        return design_sets_svc.put_preamble(
-            db, pid, str(args["body"]), str(args.get("cites_prd_id") or "") or None,
-            created_by=fleet_svc.caller_identity("", key))
-    if name == "open_design":
-        return design_sets_svc.open_design(
-            db, pid, str(args["prd_id"]),
-            created_by=fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key))
-    if name == "put_set_constraints":
-        return design_sets_svc.put_set_constraints(
-            db, pid, str(args["design_set_id"]), str(args["body"]),
-            sections=args.get("sections"), screens=args.get("screens"))
-    if name == "confirm_tier":
-        return design_sets_svc.confirm_tier(
-            db, pid, str(args["design_set_id"]), str(args["screen"]), str(args["tier"]),
-            str(args["note"]), routes=args.get("routes"),
-            confirmed_by=fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key))
-    if name in ("compile_prompts", "put_canvas", "file_finding", "resolve_finding"):
-        actor = fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key)
-        sid = str(args.get("design_set_id") or "")
-        if name == "compile_prompts":
-            return design_sets_svc.compile_prompts(
-                db, pid, sid, screen=args.get("screen"), actor=actor)
-        if name == "put_canvas":
-            import base64
-            import binascii
-
-            try:
-                data = base64.b64decode(str(args["bytes_b64"]), validate=True)
-            except (binascii.Error, ValueError) as e:
-                raise errors.Validation("bytes_b64 is not valid base64") from e
-            return design_sets_svc.put_canvas(
-                db, pid, sid, str(args["screen"]), data, str(args["mime"]),
-                str(args["prompt_hash"]), actor=actor, root=str(args.get("root") or ""))
-        if name == "file_finding":
-            return design_sets_svc.file_finding(
-                db, pid, sid, str(args["screen"]), str(args["kind"]), str(args["text"]),
-                canvas_hash=str(args.get("canvas_hash") or ""),
-                winner=str(args.get("winner") or ""), actor=actor,
-                member=str(args.get("member") or ""),
-                canvas_check=args.get("canvas_check"),
-                cites_file=str(args.get("cites_file") or ""),
-                cites_symbol=str(args.get("cites_symbol") or ""))
-        return design_sets_svc.resolve_finding(
-            db, pid, str(args["finding_id"]), str(args["status"]),
-            str(args.get("reason") or ""), actor=actor)
-    if name == "get_design_set":
-        return design_sets_svc.get_design_set(db, pid, str(args["design_set_id"]))
-    if name == "get_document":
-        return documents_svc.get_document(db, pid, str(args["id"]))
-    if name == "search_docs":
-        return documents_svc.search_docs(
-            db, pid, str(args["query"]),
-            include_drafts=bool(args.get("include_drafts", False)),
-            include_design=bool(args.get("include_design", False)),
-            include_reference=bool(args.get("include_reference", False)),
-            top_k=int(args.get("top_k") or 10),
-        )
-    if name == "record_scan":
-        # Provenance comes from the caller, not a free-text field: a key-only call stamps
-        # `key:<name>` rather than an empty reported_by that reads as nobody (GRPH-1044).
-        reported = fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key)
-        return scans_svc.record_scan(
-            db, project_id=pid,
-            scanner_id=str(args["scanner_id"]),
-            scanner_version=str(args.get("scanner_version") or ""),
-            path=str(args["path"]),
-            scanned_sha=str(args["scanned_sha"]),
-            findings=list(args.get("findings") or []),
-            category=args.get("category"),
-            note=str(args.get("note") or ""),
-            reported_by=reported,
-            tests=args.get("tests"),
-            result=args.get("result"),
-        )
-    if name == "scan_status":
-        return scans_svc.scan_status(
-            db, pid,
-            path=args.get("path"),
-            scanner_id=args.get("scanner_id"),
-            head_sha=str(args.get("head_sha") or ""),
-        )
-    if name == "scans_due":
-        return scans_svc.scans_due(
-            db, pid, head_sha=str(args.get("head_sha") or ""),
-        )
-    if name == "report_graphban_issue":
+            raise errors.NotFound(f"no such artifact: {args.get('id')}")
+        if rec.project_id not in readable and rec.project_id is not None:
+            raise authz.Forbidden("that artifact is outside this key's project scope")
         try:
-            result = up_svc.submit_upstream(
-                type_=args.get("type", "feedback"), title=args["title"],
-                detail=args.get("detail", ""), source="mcp-agent",
+            plan = art_svc.install_plan(db, rec)
+        except art_svc.InstallRefused as e:
+            plan = {"allowed": False, "reason": str(e), "contents": "", "path": ""}
+        result = _rec_dict(rec) | {"draft": rec.draft, "install": plan}
+    elif view == "usage":
+        result = art_svc.usage_report(db, pid_)
+    elif view == "stale":
+        result = {"stale": [_rec_dict(r) for r in art_svc.stale_artifacts(db, pid_)]}
+    else:
+        result = {"recommendations": [_rec_dict(r) for r in art_svc.pending(db, pid_)]}
+    return {"view": view, "result": result}
+
+
+def tool_review_recommendation(call: ToolCall) -> Any:
+    db, args, allowed = call.db, call.args, call.allowed
+    from app.routers.artifacts import _rec_dict
+
+    rec = db.get(ArtifactRecommendation, args["id"])
+    if rec is None:
+        raise errors.NotFound(f"no such recommendation: {args['id']}")
+    if rec.project_id not in allowed and rec.project_id is not None:
+        raise authz.Forbidden("that recommendation is outside this key's write scope")
+    rec.status = "approved" if args["decision"] == "approve" else "rejected"
+    db.commit()
+    db.refresh(rec)
+    return _rec_dict(rec)
+
+
+def tool_describe_code(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return code_svc.describe_code(
+        db, project_id=pid,
+        nodes=args.get("nodes", []),
+        edges=args.get("edges", []),
+        prune=bool(args.get("prune", False)),
+        revision=str(args.get("revision", "")),
+        stale=[str(x) for x in (args.get("stale") or [])],
+        producer=str(args.get("producer") or ""),
+        # Undeclared on purpose (GRPH-2177): the code map producer's one-call pin move.
+        # The manifest ceiling cannot carry it, and a write ignores unknown extras.
+        advance_from=str(args.get("advance_from") or ""),
+    )
+
+
+def tool_get_code_map(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    # Bounded BY DEFAULT (GRPH-146). An agent that omits `limit` gets a page rather than
+    # a project's entire graph, because the caller who does not know to ask is exactly
+    # the one who cannot afford the answer. `limit: 0` is the explicit opt-out.
+    limit = args.get("limit", code_svc.DEFAULT_MAP_NODES)
+    limit = None if isinstance(limit, int) and limit <= 0 else limit
+    return code_svc.get_code_map(db, pid, kind=args.get("kind"),
+                                 limit=limit, offset=args.get("offset") or 0)
+
+
+def tool_code_neighbors(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return code_svc.neighbors(db, pid, args["path"])
+
+
+def tool_graph_query(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    q = args["query"]
+    types = args.get("edge_types") or None
+    if types:
+        unknown = sorted(t for t in types if t not in code_svc.EDGE_TYPES)
+        if unknown:
+            # Refuse rather than narrow silently: a filtered-to-nothing answer is
+            # indistinguishable from a real empty one.
+            raise ValueError(
+                f"unknown edge type(s): {', '.join(unknown)}; valid: {', '.join(code_svc.EDGE_TYPES)}"
             )
-        # HTTPStatusError first — it subclasses HTTPError, and conflating the two reported
-        # every permanent 4xx as "unreachable, retry later", which sends the next agent
-        # chasing dead hosts instead of reading its own config.
-        except httpx.HTTPStatusError as e:
-            code = e.response.status_code
-            if code == 404:
-                raise errors.Conflict(
-                    "upstream accepted the connection but could not resolve its project "
-                    f"(404). {up_svc.explain_upstream_404()}.",
-                    hint="configuration, not transient — retrying will not help",
-                )
+    if q == "hubs":
+        rows = code_svc.hubs(db, pid, edge_types=types, limit=args.get("limit", 10))
+        return {"query": q, "results": rows, "returned": len(rows)}
+    if q == "components":
+        rows = code_svc.components(db, pid, edge_types=types)
+        return {"query": q, "results": rows, "returned": len(rows)}
+    if q == "path":
+        if not args.get("a") or not args.get("b"):
+            raise ValueError("path needs both `a` and `b`")
+        return {"query": q, **code_svc.path(db, pid, args["a"], args["b"], edge_types=types)}
+    raise ValueError(f"unknown query: {q}; valid: hubs, components, path")
+
+
+def tool_search_code(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    top_k = args.get("top_k", 5)
+    hits = code_svc.search_code(db, args["query"], project_id=pid, top_k=top_k)
+    results = [{**code_svc.node_dict(n), "score": round(score, 4)} for n, score in hits]
+    return {"results": results, "returned": len(results), "top_k": top_k}
+
+
+def tool_link_code(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    ref = code_svc.link_code(
+        db, project_id=pid, ref_id=args["ref_id"], path=args["path"],
+        relation=args.get("relation", "affects"), ref_type=args.get("ref_type"),
+    )
+    return code_svc.ref_dict(ref)
+
+
+def tool_unlink_code(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    removed = code_svc.unlink_code(
+        db, project_id=pid, ref_id=args["ref_id"], path=args["path"], relation=args.get("relation"),
+    )
+    return {"removed": removed}
+
+
+def tool_put_document(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    # A preamble is a person's. Resolve the caller the way the feed does — a named agent,
+    # else the session's single live agent — so a seat that leaves out `agent_id` is still
+    # a seat, and any `agent_id` at all is a seat's claim, never a person's.
+    seat = _agent_for_call(db, key, args, session_id) or str(args.get("agent_id") or "").strip()
+    is_reference = str(args["kind"]) == documents_svc.REFERENCE
+    if seat and not is_reference:
+        raise errors.Validation(
+            "preamble rows are written by a person, not an agent seat",
+            hint="call put_document with a human credential, outside a registered session")
+    return documents_svc.put_document(
+        db, project_id=pid, kind=str(args["kind"]), body=str(args["body"]),
+        prd_id=str(args.get("prd_id") or "") or None, title=str(args.get("title") or ""),
+        item_id=str(args.get("item_id") or "") or None,
+        created_by=fleet_svc.caller_identity(seat if is_reference else "", key),
+    )
+
+
+def tool_put_preamble(call: ToolCall) -> Any:
+    db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
+    seat = _agent_for_call(db, key, args, session_id) or str(args.get("agent_id") or "").strip()
+    if seat:
+        raise errors.Validation(
+            "the preamble is written by a person, not an agent seat",
+            hint="call put_preamble with a human credential, outside a registered session")
+    return design_sets_svc.put_preamble(
+        db, pid, str(args["body"]), str(args.get("cites_prd_id") or "") or None,
+        created_by=fleet_svc.caller_identity("", key))
+
+
+def tool_open_design(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    return design_sets_svc.open_design(
+        db, pid, str(args["prd_id"]),
+        created_by=fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key))
+
+
+def tool_put_set_constraints(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return design_sets_svc.put_set_constraints(
+        db, pid, str(args["design_set_id"]), str(args["body"]),
+        sections=args.get("sections"), screens=args.get("screens"))
+
+
+def tool_confirm_tier(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    return design_sets_svc.confirm_tier(
+        db, pid, str(args["design_set_id"]), str(args["screen"]), str(args["tier"]),
+        str(args["note"]), routes=args.get("routes"),
+        confirmed_by=fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key))
+
+
+def _design_actor(call: ToolCall) -> str:
+    return fleet_svc.caller_identity(str(call.args.get("agent_id") or "").strip(), call.key)
+
+
+def tool_compile_prompts(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return design_sets_svc.compile_prompts(
+        db, pid, str(args.get("design_set_id") or ""), screen=args.get("screen"),
+        actor=_design_actor(call))
+
+
+def tool_put_canvas(call: ToolCall) -> Any:
+    import binascii
+
+    db, args, pid = call.db, call.args, call.pid
+    try:
+        data = base64.b64decode(str(args["bytes_b64"]), validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise errors.Validation("bytes_b64 is not valid base64") from e
+    return design_sets_svc.put_canvas(
+        db, pid, str(args.get("design_set_id") or ""), str(args["screen"]), data,
+        str(args["mime"]), str(args["prompt_hash"]), actor=_design_actor(call),
+        root=str(args.get("root") or ""))
+
+
+def tool_file_finding(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return design_sets_svc.file_finding(
+        db, pid, str(args.get("design_set_id") or ""), str(args["screen"]), str(args["kind"]),
+        str(args["text"]),
+        canvas_hash=str(args.get("canvas_hash") or ""),
+        winner=str(args.get("winner") or ""), actor=_design_actor(call),
+        member=str(args.get("member") or ""),
+        canvas_check=args.get("canvas_check"),
+        cites_file=str(args.get("cites_file") or ""),
+        cites_symbol=str(args.get("cites_symbol") or ""))
+
+
+def tool_resolve_finding(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return design_sets_svc.resolve_finding(
+        db, pid, str(args["finding_id"]), str(args["status"]),
+        str(args.get("reason") or ""), actor=_design_actor(call))
+
+
+def tool_get_design_set(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return design_sets_svc.get_design_set(db, pid, str(args["design_set_id"]))
+
+
+def tool_get_document(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return documents_svc.get_document(db, pid, str(args["id"]))
+
+
+def tool_search_docs(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return documents_svc.search_docs(
+        db, pid, str(args["query"]),
+        include_drafts=bool(args.get("include_drafts", False)),
+        include_design=bool(args.get("include_design", False)),
+        include_reference=bool(args.get("include_reference", False)),
+        top_k=int(args.get("top_k") or 10),
+    )
+
+
+def tool_record_scan(call: ToolCall) -> Any:
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    # Provenance comes from the caller, not a free-text field: a key-only call stamps
+    # `key:<name>` rather than an empty reported_by that reads as nobody (GRPH-1044).
+    reported = fleet_svc.caller_identity(str(args.get("agent_id") or "").strip(), key)
+    return scans_svc.record_scan(
+        db, project_id=pid,
+        scanner_id=str(args["scanner_id"]),
+        scanner_version=str(args.get("scanner_version") or ""),
+        path=str(args["path"]),
+        scanned_sha=str(args["scanned_sha"]),
+        findings=list(args.get("findings") or []),
+        category=args.get("category"),
+        note=str(args.get("note") or ""),
+        reported_by=reported,
+        tests=args.get("tests"),
+        result=args.get("result"),
+    )
+
+
+def tool_scan_status(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return scans_svc.scan_status(
+        db, pid,
+        path=args.get("path"),
+        scanner_id=args.get("scanner_id"),
+        head_sha=str(args.get("head_sha") or ""),
+    )
+
+
+def tool_scans_due(call: ToolCall) -> Any:
+    db, args, pid = call.db, call.args, call.pid
+    return scans_svc.scans_due(
+        db, pid, head_sha=str(args.get("head_sha") or ""),
+    )
+
+
+def tool_report_graphban_issue(call: ToolCall) -> Any:
+    args = call.args
+    try:
+        result = up_svc.submit_upstream(
+            type_=args.get("type", "feedback"), title=args["title"],
+            detail=args.get("detail", ""), source="mcp-agent",
+        )
+    # HTTPStatusError first — it subclasses HTTPError, and conflating the two reported
+    # every permanent 4xx as "unreachable, retry later", which sends the next agent
+    # chasing dead hosts instead of reading its own config.
+    except httpx.HTTPStatusError as e:
+        code = e.response.status_code
+        if code == 404:
             raise errors.Conflict(
-                f"upstream rejected the report: HTTP {code}",
-                hint=("configuration, not transient — retrying will not help"
-                      if code < 500 else "upstream server error — retry later"),
+                "upstream accepted the connection but could not resolve its project "
+                f"(404). {up_svc.explain_upstream_404()}.",
+                hint="configuration, not transient — retrying will not help",
             )
-        except httpx.HTTPError as e:
-            raise errors.Conflict(f"upstream unreachable: {e}", hint="retry later")
-        req = result.get("request", {})
-        return {
-            "ok": True, "request_id": req.get("id"),
-            "target": up_svc.target_host(), "duplicates": result.get("duplicates", []),
-        }
-    raise errors.Validation(f"unknown tool: {name}", hint="call tools/list for the available tools")
+        raise errors.Conflict(
+            f"upstream rejected the report: HTTP {code}",
+            hint=("configuration, not transient — retrying will not help"
+                  if code < 500 else "upstream server error — retry later"),
+        )
+    except httpx.HTTPError as e:
+        raise errors.Conflict(f"upstream unreachable: {e}", hint="retry later")
+    req = result.get("request", {})
+    return {
+        "ok": True, "request_id": req.get("id"),
+        "target": up_svc.target_host(), "duplicates": result.get("duplicates", []),
+    }
+
+
+# One entry per tool in TOOLS. A retired name is resolved to its tool before this is read.
+TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
+    "get_context": tool_get_context,
+    "create_project": tool_create_project,
+    "create_project_link": tool_create_project_link,
+    "remove_project_link": tool_remove_project_link,
+    "list_project_links": tool_list_project_links,
+    "put_contract": tool_put_contract,
+    "get_contract": tool_get_contract,
+    "setup_project": tool_setup_project,
+    "list_projects": tool_list_projects,
+    "create_item": tool_create_item,
+    "update_item": tool_update_item,
+    "search_items": tool_search_items,
+    "add_memory": tool_add_memory,
+    "reject_memory": tool_reject_memory,
+    "publish_memory": tool_publish_memory,
+    "search_memory": tool_search_memory,
+    "get_lessons": tool_get_lessons,
+    "get_backlog": tool_get_backlog,
+    "get_item_details": tool_get_item_details,
+    "suggest_next": tool_suggest_next,
+    "related_work": tool_related_work,
+    "next_cluster": tool_next_cluster,
+    "link_items": tool_link_items,
+    "unlink_items": tool_unlink_items,
+    "claim_next": tool_claim_next,
+    "propose_allocation": tool_propose_allocation,
+    "get_rule_toggles": tool_get_rule_toggles,
+    "propose_rule": tool_propose_rule,
+    "list_entitlements": tool_list_entitlements,
+    "tier_savings": tool_tier_savings,
+    "report_entitlement_event": tool_report_entitlement_event,
+    "report_utilization": tool_report_utilization,
+    "set_entitlement": tool_set_entitlement,
+    "delegate": tool_delegate,
+    "assign_role": tool_assign_role,
+    "collision_clusters": tool_collision_clusters,
+    "claim_cluster": tool_claim_cluster,
+    "claim_review": tool_claim_review,
+    "sign_off": tool_sign_off,
+    "bounce": tool_bounce,
+    "register_agent": tool_register_agent,
+    "mint_enrolment": tool_mint_enrolment,
+    "add_to_drain": tool_add_to_drain,
+    "remove_from_drain": tool_remove_from_drain,
+    "fleet_status": tool_fleet_status,
+    "bench": tool_bench,
+    "retire_wave": tool_retire_wave,
+    "heartbeat": tool_heartbeat,
+    "release_item": tool_release_item,
+    "request_prd_link": tool_request_prd_link,
+    "decide_prd_link": tool_decide_prd_link,
+    "post_comment": tool_post_comment,
+    "list_threads": tool_list_threads,
+    "file_suggested_item": tool_file_suggested_item,
+    "answer_wait": tool_answer_wait,
+    "extract_lessons": tool_extract_lessons,
+    "generate_digest": tool_generate_digest,
+    "prd_coverage": tool_prd_coverage,
+    "decompose_prd": tool_decompose_prd,
+    "create_prd": tool_create_prd,
+    "create_line": tool_create_line,
+    "unscoped_fixes": tool_unscoped_fixes,
+    "get_prd": tool_get_prd,
+    "update_prd": tool_update_prd,
+    "answer_grill": tool_answer_grill,
+    "grill_prd": tool_grill_prd,
+    "prd_acceptance": tool_prd_acceptance,
+    "request_rebaseline": tool_request_rebaseline,
+    "submit_verdict": tool_submit_verdict,
+    "close_prd": tool_close_prd,
+    "learning_loop": tool_learning_loop,
+    "review_recommendation": tool_review_recommendation,
+    "describe_code": tool_describe_code,
+    "get_code_map": tool_get_code_map,
+    "code_neighbors": tool_code_neighbors,
+    "graph_query": tool_graph_query,
+    "search_code": tool_search_code,
+    "link_code": tool_link_code,
+    "unlink_code": tool_unlink_code,
+    "put_document": tool_put_document,
+    "put_preamble": tool_put_preamble,
+    "open_design": tool_open_design,
+    "put_set_constraints": tool_put_set_constraints,
+    "confirm_tier": tool_confirm_tier,
+    "compile_prompts": tool_compile_prompts,
+    "put_canvas": tool_put_canvas,
+    "file_finding": tool_file_finding,
+    "resolve_finding": tool_resolve_finding,
+    "get_design_set": tool_get_design_set,
+    "get_document": tool_get_document,
+    "search_docs": tool_search_docs,
+    "record_scan": tool_record_scan,
+    "scan_status": tool_scan_status,
+    "scans_due": tool_scans_due,
+    "report_graphban_issue": tool_report_graphban_issue,
+}
 
 
 def _report_status(db: Session, agent: Any, args: dict, scope_out: dict | None) -> None:
