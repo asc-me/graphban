@@ -212,7 +212,11 @@ the tier that was asked, basis `previous`. The bounce class is the stored
 `failure_class` (`work` or `delivery`), not a match on the reason prose. `needs_tier`,
 the `tier:s` planner mark, and `stale_base` keep their earlier behaviour. An item with
 two finished `s` delegations, neither signed off, gets no third delegation: `delegate`
-refuses, names the cap and both attempts, and parks the item on a `wait:decision`.
+refuses, names the cap and both attempts, and parks the item on a `wait:decision` that
+lists them (tier, model, outcome, bounce reason). Answering that wait allows two more S
+attempts: the attempts it listed stop counting, the item returns to `next`, and the
+answer is in the brief's `answered_decisions`. An item somebody holds is refused as not
+ready and is not parked. A cap wait still open is reused, not filed twice.
 
 ### Brief → pstack template (PRD-44 D3)
 
@@ -319,7 +323,7 @@ A touchpoint may name one function or class as `path::name`, the code map's symb
 | `delegate` is not in the manifest | The credential lacks the `fleet` tool tier. That is advertisement, not permission — the call still works. Mint a planner or all-in-one key to see it. |
 | `mint_enrolment requires role 'planner'; <who> is registered as 'worker'` | The minting half is planner-gated even though `delegate` is not. |
 | `<item> is blocked: <blocker>` | Clear the blocker first. |
-| `<item> has reached the S attempt cap of 2` | Two finished S attempts, neither signed off. The item is blocked on a `wait:decision` that lists them. `gbfleet until` records this as a wait, not a spawn failure. Answer the wait before delegating again. |
+| `<item> has reached the S attempt cap of 2` | Two finished S attempts, neither signed off. The item is blocked on a `wait:decision` that lists them. `gbfleet until` records this as a wait, not a spawn failure. Answer the wait to allow two more S attempts, or close the item. |
 | `you hold <item>; release it or build it yourself` | A delegation is for work you are *not* holding. |
 | `<item> is not ready: status <s>` | Only a claimable item can be delegated. |
 | `<item> is pinned to its author after a bounce` | The author gets first retry. Wait for the pin to lapse. |

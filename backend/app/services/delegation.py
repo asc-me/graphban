@@ -82,6 +82,8 @@ FAILURE_CLASSES = (FAILURE_WORK, FAILURE_DELIVERY)
 S_ATTEMPT_CAP = 2
 #: Refusal detail key that `gbfleet until` matches as `s_attempt_cap=`.
 S_CAP_FIELD = "s_attempt_cap"
+#: The one option on the cap wait. Any answer lifts the cap for the attempts it listed.
+S_CAP_ALLOW = f"allow {S_ATTEMPT_CAP} more S attempts"
 #: GRPH-2778. The drain handed the child a base from before the dependency merged, and
 #: the child blocked asking for a re-cut. That is the drain's stale slot, not a failed
 #: attempt: it is recorded, and it does not escalate the next tier.
@@ -1585,15 +1587,38 @@ def withdraw(db: Session, *, agent: Agent, item: Item) -> str | None:
     return withdrew
 
 
+def _s_cap_waits(db: Session, item: Item) -> list[Item]:
+    """The S-cap waits this item depends on, oldest first. One is marked by the
+    `s_attempt_cap` payload `_file_s_cap_wait` writes on its decision, not by its title."""
+    from app.models import Link
+
+    waits = db.scalars(select(Item).join(Link, Link.b == Item.id).where(
+        Link.type == "dependency", Link.a == item.id,
+    ).order_by(Item.created_at, Item.id)).all()
+    return [w for w in waits if isinstance(w.decision, dict) and w.decision.get(S_CAP_FIELD)]
+
+
+def _s_cap_wait_open(wait: Item) -> bool:
+    return wait.status != "done" and not (wait.decision or {}).get("answer")
+
+
 def _unsigned_s_attempts(db: Session, item: Item) -> list[Delegation]:
-    """Finished S delegations on this item that were not signed off, oldest first."""
+    """Finished S delegations on this item that were not signed off, oldest first.
+
+    An attempt an ANSWERED cap wait listed is not counted again: a person read it and
+    allowed more, so the count restarts from that answer. Without this the answer
+    changes nothing, and the next `delegate` files the same wait again."""
+    allowed: set[str] = set()
+    for wait in _s_cap_waits(db, item):
+        if not _s_cap_wait_open(wait):
+            allowed.update(wait.decision[S_CAP_FIELD].get("attempts") or [])
     rows = db.scalars(select(Delegation).where(
         Delegation.item_id == item.id,
         Delegation.requested_tier == "s",
         Delegation.outcome.is_not(None),
         Delegation.outcome != "signed_off",
     ).order_by(Delegation.created_at, Delegation.id)).all()
-    return list(rows)
+    return [row for row in rows if row.id not in allowed]
 
 
 def _attempt_listing(row: Delegation) -> str:
@@ -1603,33 +1628,45 @@ def _attempt_listing(row: Delegation) -> str:
 
 
 def _file_s_cap_wait(db: Session, item: Item, attempts: list[Delegation]) -> Item:
-    """Park the item on a wait:decision that lists the unsigned S attempts."""
+    """Park the item on a wait:decision that lists the unsigned S attempts.
+
+    A cap wait that is still open is reused: an item moved out of `blocked` by hand, with
+    the question unanswered, is blocked on the same wait and no second one is filed."""
     from app.services import items as items_svc
     from app.services import links as links_svc
 
-    listing = "\n".join(f"- {_attempt_listing(row)}" for row in attempts)
-    wait = items_svc.create_item(
-        db,
-        title=f"{item.key}: S attempt cap",
-        description=(
-            f"{item.key} already has {len(attempts)} finished S delegations, "
-            f"neither signed off (cap {S_ATTEMPT_CAP}).\n\n"
-            f"Attempts (tier / model / outcome / bounce reason):\n{listing}"
-        ),
-        tags=["wait:decision"],
-        status="blocked",
-        project_id=item.project_id,
-        question=(f"{item.key} has used its {S_ATTEMPT_CAP} S attempts without a "
-                  "sign-off. Retry, change tier, or close?"),
-        options=["retry on S", "retry below S", "close the item"],
-        prd_id=item.prd_id,
-        commit=False,
-    )
-    links_svc.create_link(
-        db, a=item.id, b=wait.id, type_="dependency",
-        reason="wait:decision", project_id=item.project_id)
+    wait = next((w for w in _s_cap_waits(db, item) if _s_cap_wait_open(w)), None)
+    if wait is None:
+        listing = "\n".join(f"- {_attempt_listing(row)}" for row in attempts)
+        wait = items_svc.create_item(
+            db,
+            title=f"{item.key}: S attempt cap",
+            description=(
+                f"{item.key} has {len(attempts)} finished S delegations that were not "
+                f"signed off (cap {S_ATTEMPT_CAP}).\n\n"
+                f"Attempts (tier / model / outcome / bounce reason):\n{listing}\n\n"
+                f"Answering this allows {S_ATTEMPT_CAP} more S attempts: the attempts "
+                "listed here stop counting, and the item returns to `next`. The answer "
+                "is shown in the item's brief. To stop the work, close the item and "
+                "leave this unanswered."
+            ),
+            tags=["wait:decision"],
+            status="blocked",
+            project_id=item.project_id,
+            question=(f"{item.key} has used its {S_ATTEMPT_CAP} S attempts without a "
+                      f"sign-off. Allow {S_ATTEMPT_CAP} more?"),
+            options=[S_CAP_ALLOW],
+            prd_id=item.prd_id,
+            commit=False,
+        )
+        # Which attempts this wait covers, by id: an answer lifts the cap for exactly these.
+        wait.decision = {**(wait.decision or {}),
+                         S_CAP_FIELD: {"attempts": [row.id for row in attempts]}}
+        links_svc.create_link(
+            db, a=item.id, b=wait.id, type_="dependency",
+            reason="wait:decision", project_id=item.project_id)
     item.status = "blocked"
-    item.blocker = wait.key
+    item.blocker = wait.id  # the id, as `waits.attach_to_claim` stores it
     db.commit()
     db.refresh(wait)
     db.refresh(item)
@@ -1637,7 +1674,10 @@ def _file_s_cap_wait(db: Session, item: Item, attempts: list[Delegation]) -> Ite
 
 
 def _refuse_s_attempt_cap(db: Session, item: Item) -> None:
-    """Refuse a third S delegation and park the item on a wait (GRPH-2786)."""
+    """Refuse a delegation past the S cap and park the item on a wait (GRPH-2786).
+
+    Called once the item is known to be claimable: an item somebody holds, or one already
+    in review, is refused for that and is not moved to `blocked` under its holder."""
     attempts = _unsigned_s_attempts(db, item)
     if len(attempts) < S_ATTEMPT_CAP:
         return
@@ -1647,8 +1687,8 @@ def _refuse_s_attempt_cap(db: Session, item: Item) -> None:
         f"{item.key} has reached the S attempt cap of {S_ATTEMPT_CAP}: {named}",
         hint=(f"answer {wait.key} before delegating again; "
               "the item is blocked on that wait"),
-        detail={S_CAP_FIELD: S_ATTEMPT_CAP, "wait": wait.key,
-                "attempts": named},
+        # The attempts are in the message; repeating them here printed each one twice.
+        detail={S_CAP_FIELD: S_ATTEMPT_CAP, "wait": wait.key},
     )
 
 
@@ -1685,7 +1725,6 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             f"{item.key} is blocked"
             + (f": {item.blocker}" if item.blocker else " (status blocked)"),
             hint="clear the blocker before delegating")
-    _refuse_s_attempt_cap(db, item)
     _refuse_by_reach(item, acknowledge_reach)
     batch_seat = _batch_seat(db, agent=agent, item=item, batch_of=batch_of, seat=seat,
                              bound_only=bound_only) if batch_of else None
@@ -1703,6 +1742,8 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             f"{item.key} is not ready: status {item.status}"
             + (f", held by {item.claimed_by}" if item.claimed_by else ""),
             hint="only a claimable item can be delegated")
+    # Before the author's pin: a capped item is parked now, not after a lease of waiting.
+    _refuse_s_attempt_cap(db, item)
     holder = fleet_svc.bounce_pin_holder(item)
     if holder is not None and holder != agent.id:
         # GRPH-1332. A seat is minted NEW for this delegation, so it can never be the pin's

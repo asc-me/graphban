@@ -477,7 +477,7 @@ second host that is the unit you just installed.
   commits), and a stale-base block keep the tier that was asked. Two finished `s`
   attempts that were not signed off cap further delegation: the server refuses, parks
   the item on a `wait:decision`, and `until` exits `idle-with-waits` rather than
-  retrying the spawn.
+  retrying the spawn. Answering the wait allows two more S attempts.
 
 ## gbfleet bench
 
