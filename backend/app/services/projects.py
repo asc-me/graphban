@@ -1155,7 +1155,7 @@ def iso_utc(dt: datetime | None) -> str | None:
 
 
 #: What the page says once the org has answered that it cannot mint (GRPH-2846).
-ORG_SECRET_GONE = ("The org secret is gone. A person starts a new consent on the console; "
+ORG_SECRET_GONE = ("The org secret is gone. A person starts a new consent on the console; "  # nosec B105 — a message shown to a person, not a credential
                    "this box does not start it.")
 
 
