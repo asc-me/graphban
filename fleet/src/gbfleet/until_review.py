@@ -507,13 +507,16 @@ def review_held_for_ci(row: dict) -> bool:
 
 
 #: What a CI-wait hold's wait line carries (GRPH-2423), so a released one can be dropped.
-CI_HELD_MARK = "its NOT YETs only waited on CI"
+CI_HELD_MARK = "server review hold"
 
 
 def ci_held_line(row: dict) -> str:
-    """The wait line for a row held only on CI-wait NOT YETs, naming the head (GRPH-2423)."""
+    """Name a pending independent pass separately from a pair of CI-only NOT YETs."""
+    if row.get("review_wait"):
+        return f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}, {watcher_mod.review_hold(row)[1]})"
     head = watcher_mod.current_head(row)[:12] or "its head"
-    return (f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}; withheld from review "
+    return (f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}, its NOT YETs only waited on CI; "
+            "withheld from review "
             f"until suite_green lands on {head})")
 
 

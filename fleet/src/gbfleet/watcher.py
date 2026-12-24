@@ -617,6 +617,13 @@ def review_hold(row: dict) -> tuple[str, str]:
     that never ends.
     """
     why = str(row.get("review_needs_person") or "").strip()
+    # This comes from the server's revision check. A saved pass is neither a lease nor
+    # a NOT YET. Once green the original reviewer goes first while still eligible.
+    wait = row.get("review_wait")
+    if not why and isinstance(wait, dict) and wait.get("state") in ("waiting", "resume"):
+        return "ci", (f"{wait.get('reviewer')} passed {wait.get('head')}. "
+                      + ("Awaiting suite_green" if wait["state"] == "waiting"
+                         else "CI passed, awaiting the original reviewer's sign-off"))
     if not why:
         return "", ""
     if str(row.get("blocker") or "").strip():
@@ -2055,7 +2062,8 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             kind, why = review_hold(row)
             # GRPH-2423. The server withholds every held row from `claim_review`, so none gets
             # a seat; only a person's hold is logged as waiting on one.
-            waiting = {"ci": "waiting on CI (its NOT YETs only waited on suite_green)",
+            waiting = {"ci": ("review pass held" if row.get("review_wait")
+                              else "waiting on CI (its NOT YETs only waited on suite_green)"),
                        "stale": "its hold names an old head; waiting on the server to release it",
                        }.get(kind, "waiting on a person")
             log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")

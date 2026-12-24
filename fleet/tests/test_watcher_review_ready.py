@@ -259,6 +259,26 @@ def test_real_shape_needs_person_is_skipped(tmp_path):
     assert got == [] and any("waiting on a person" in line for line in logs)
 
 
+def test_a_saved_review_pass_waits_for_ci_then_the_original_reviewer(tmp_path):
+    from gbfleet import until_review
+
+    agents = [_agent("ag-builder", vendor="xai")]
+    wait = {"state": "waiting", "reviewer": "ag-review", "head": "f" * 40}
+    items = [_item("GRPH-1", review_wait=wait)]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any("ag-review" in line and "suite_green" in line for line in logs)
+    assert not any("waiting on a person" in line or "NOT YET" in line for line in logs)
+    assert until_review.review_hold_withheld(items[0])
+    line = until_review.ci_held_line(items[0])
+    assert until_review.CI_HELD_MARK in line and "suite_green" in line and "NOT YET" not in line
+    wait["state"] = "resume"
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any("original reviewer" in line for line in logs)
+    wait["state"] = "ready"  # original unavailable, server will accept a replacement
+    assert not until_review.review_hold_withheld(items[0])
+    assert _real(items, agents, tmp_path)[0] == ["GRPH-1"]
+
+
 def test_real_shape_lapsed_review_hold_is_taken(tmp_path):
     agents = [_agent("ag-builder", vendor="xai")]
     items = [_item("GRPH-1", review_claimed_by=None, review_claim_lapse="holder offline")]

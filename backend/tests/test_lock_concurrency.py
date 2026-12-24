@@ -37,6 +37,7 @@ RACED = {
     "services/headroom.py": "test_admission_locks_the_entitlement_it_counts",
     "services/waits.py": "test_hand_to_person_locks_the_wait_it_hands_off",
     "services/bench.py": "test_a_task_outcome_locks_the_request_it_settles",
+    "services/items.py": "test_sign_off_and_receipt_delivery_lock_the_same_review",
 }
 
 postgres_only = pytest.mark.skipif(
@@ -236,6 +237,33 @@ def test_string_id_get_locks_the_row_it_resolves(org):
         f"SELECT id FROM prds WHERE id = '{prd_id}' FOR NO KEY UPDATE",
         locked_get,
     ), "the string-id get never contended for the row — with_for_update is not forwarded"
+
+
+@postgres_only
+def test_sign_off_and_receipt_delivery_lock_the_same_review(org):
+    """The sign-off reads a held row before deciding. CI appends to that very same row.
+
+    KEY SHARE permits an ordinary non-key UPDATE. Only taking the explicit lock before
+    reading the persisted review can block either caller here.
+    """
+    from app.services import fleet, items
+
+    with SessionLocal() as db:
+        row = items.create_item(db, project_id=org["project"], title="review in flight")
+        row.status = "review"
+        row.built_by = "builder"
+        db.commit()
+        item_id = row.id
+    sql = f"SELECT id FROM items WHERE id = '{item_id}' FOR KEY SHARE"
+
+    def self_review(db):
+        # Exercise a read-only refusal, distinguishing the read lock from any final UPDATE.
+        with pytest.raises(fleet.SelfReview):
+            fleet.sign_off(db, item_id=item_id, agent_id="builder")
+
+    assert _blocks_while_row_is_locked(sql, self_review)
+    assert _blocks_while_row_is_locked(
+        sql, lambda db: items.update_item(db, item_id, evidence=[{"kind": "note", "detail": "CI"}]))
 
 
 @postgres_only

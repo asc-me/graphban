@@ -2616,7 +2616,7 @@ def _refuse_if_branch_has_no_pr(db, item, incoming_evidence, commit=None) -> Non
 
 
 def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
-                              commit: str | None = None) -> list[dict]:
+                              commit: str | None = None, review_wait: dict | None = None) -> list[dict]:
     """Raise PRCooldown when `done` is asked for too soon after a PR link (GRPH-567).
 
     One function, two writers. `update_item` is tested; `fleet.sign_off` is the other
@@ -2659,7 +2659,9 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
     # human closing something they already merged (GRPH-1030).
     if any(is_owner_close_merge(a) for a in valid_attestations(merged)):
         return []
-    commits = pr_commits(merged, commit, item.head_commit)
+    # A new independent pass at an exact head cannot borrow the earlier PR's merge
+    # receipt, a stale head column or a different PR's range.
+    commits = [review_wait["head"]] if review_wait else pr_commits(merged, commit, item.head_commit)
     if any(CI_PREDICATE in attested_predicates(merged, commit=c) for c in commits):
         return []
     # GRPH-1619: the PR is in another repo whose CI does not report here; a reviewer's cited
@@ -2705,7 +2707,7 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
     failed_at_head = [a for a in runs
                       if any(same_commit(str(a.get("commit") or ""), c) for c in commits)
                       and CI_PREDICATE not in attested_predicates([a])]
-    if not failed_at_head:
+    if not failed_at_head and not review_wait:
         # GRPH-1411: no answer of its own at the commit, so ask the runs on OTHER items whose
         # PR range covered it. Only after the item's own red check: a red run at its own
         # commit is the item's answer and a green run elsewhere does not overrule it. Among
@@ -2739,6 +2741,21 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
             + f" — {failed}. This is a BOUNCE, not a wait: CI has answered and the answer is "
             f"no, so bounce the item with this failure as the reason. Waiting will not change "
             f"it; the PR needs a fix and a CI run that attests {CI_PREDICATE} at its head")
+    # The checks above either answered or refused a real failure. Only silence reaches here.
+    # record_refusal COMMITS, so persist this server-generated review and release the lease
+    # together with that refusal. Nested evidence is not itself completion evidence. Incoming
+    # notes cannot manufacture this field: normalize_evidence takes only known fields.
+    if review_wait:
+        if item.pr_linked_at is None:
+            item.pr_linked_at = linked
+        detail = (f"Independent pass by {review_wait['reviewer']} on {review_wait['head']} "
+                  f"for {review_wait['pr']} awaits {CI_PREDICATE}. Review lease released. "
+                  "An eligible reviewer must sign off again after CI passes.")
+        item.evidence = [*(item.evidence or []),
+                         {"kind": "note", "detail": detail, "review_wait": review_wait}]
+        item.review_claimed_by = item.review_claimed_at = None
+        record_refusal(db, item, predicate="pr_cooldown", detail=f"{detail} {run}")
+        raise PRCooldown(f"{item.key} stays in review. {detail} {run}")
     if waited >= cooldown:
         # GRPH-1416: past the cooldown, but CI announced a run at the head and has not
         # answered. That is a wait, not the "needs an attestation or an owner" dead end below.
@@ -3307,6 +3324,16 @@ def withdraw_filed_item(db: Session, item: Item) -> bool:
     return True
 
 
+def lock_review_row(db: Session, item: Item) -> None:
+    """Refresh after acquiring the same row lock for CI delivery, leasing and sign-off."""
+    if item in db.dirty:
+        db.flush([item])
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores SELECT FOR UPDATE. Take its writer lock before reading the decision.
+        db.execute(update(Item).where(Item.id == item.id).values(review_takes=Item.review_takes))
+    db.refresh(item, with_for_update=True)
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
@@ -3319,6 +3346,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
         return None
+    if item.status == "review" and ("evidence" in fields or "head_commit" in fields):
+        lock_review_row(db, item)
     if "status" in fields and fields["status"] is not None:
         if fields["status"] not in STATUSES:
             raise ValueError(f"invalid status: {fields['status']}")
@@ -4233,10 +4262,13 @@ def item_dict(item: Item) -> dict:
     if item.status == "review":
         # GRPH-1830. Present only when set: the row waits on a person, and a supervisor must
         # start no reviewer for it. Reply-only, like `review_claim_lapse`.
-        from app.services.fleet import review_needs_person
+        from app.services.fleet import review_needs_person, review_wait
         why = review_needs_person(item)
         if why:
             out["review_needs_person"] = why
+        waiting = review_wait(item, public=True)
+        if waiting:
+            out["review_wait"] = waiting
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.

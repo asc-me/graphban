@@ -214,3 +214,96 @@ def test_a_failing_or_other_head_suite_green_does_not_release_it(client, key, pr
                        "predicates": [{"name": items_svc.CI_RUNNING_PREDICATE, "passed": True}]})
     assert fleet_svc.review_needs_person(_stored(db, item)) is not None
     assert _rules(db, r3, proj) == [(item, fleet_svc.WITHHELD_NOT_YET)]
+
+
+# GRPH-2954. Use real claims and calls. Each request gets a new session, including the first
+# read after the refused sign-off, so an in-memory decision cannot pass these checks.
+_PASS = [{"kind": "test", "detail": "test_post_release passed: a live check after the release"}]
+_BASE = "c" * 40
+
+
+def _pass_while_ci_runs(client, key, proj, db, monkeypatch, *, ordinary=False):
+    from app.config import settings
+
+    planner, item = _ready(client, key, db)
+    row = _stored(db, item)
+    row.evidence = items_svc.append_evidence(row.evidence, [
+        {"kind": "note", "detail": f"{items_svc.CUT_FROM_MARKER}{_BASE}"},
+        {"kind": "note", "detail": f"{items_svc.COMMITTED_MARKER}{HEAD}"},
+    ])
+    db.commit()
+    first = (_agent(client, key, "worker", role_hint="worker", capabilities={"vendor": "openai"})
+             if ordinary else _reviewer(client, key, proj, db, planner, "original"))
+    second = _reviewer(client, key, proj, db, planner, "replacement")
+    got = _ok(_mcp(client, key, "claim_review", {"agent_id": first}))
+    assert got["claimed"] and got["item"]["id"] == item, got
+    monkeypatch.setattr(settings, "pr_cooldown_seconds", 600)
+    pending = _mcp(client, key, "sign_off", {
+        "id": item, "agent_id": first, "commit": HEAD, "evidence": _PASS})
+    assert pending.get("isError") and "lease released" in str(pending), pending
+    return item, first, second
+
+
+def test_one_pending_pass_survives_restart_and_resumes_once(client, key, proj, db, monkeypatch):
+    item, first, second = _pass_while_ci_runs(client, key, proj, db, monkeypatch, ordinary=True)
+    db.close()
+    row = _stored(db, item)
+    assert row.status == "review" and row.reviewed_by is None and row.review_claimed_by is None
+    assert not items_svc.signed_off_at(row.evidence, HEAD)
+    assert not fleet_svc.review_needs_person(row)
+    assert not any("NOT YET" in e.get("detail", "") for e in row.evidence)
+    found = _ok(_mcp(client, key, "search_items", {"status": "review", "fields": "full"}))
+    wait = next(r for r in found["results"] if r["id"] == item)["review_wait"]
+    assert wait["state"] == "waiting" and wait["head"] == HEAD and wait["base"] == _BASE
+    assert wait["pr"].endswith("/pull/9") and wait["acceptance"] == fleet_svc.acceptance_hash(row)
+    assert wait["reviewer"] == first and wait["evidence"][0]["detail"] == _PASS[0]["detail"]
+    for who in (first, second):
+        claim = _ok(_mcp(client, key, "claim_review", {"agent_id": who}))
+        assert not claim["claimed"] and claim["withheld"][0]["rule"] == "review_wait", claim
+        assert "suite_green" in claim["withheld"][0]["reason"]
+    retry = {"id": item, "agent_id": first, "commit": HEAD}
+    assert _mcp(client, key, "sign_off", retry).get("isError")
+    assert _stored(db, item).review_takes == 1
+    for _ in range(2):
+        _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)]}))
+    assert _stored(db, item).status == "review"
+    assert not _ok(_mcp(client, key, "claim_review", {"agent_id": second}))["claimed"]
+    resumed = _ok(_mcp(client, key, "claim_review", {"agent_id": first}))
+    assert resumed["claimed"] and resumed["item"]["review_wait"]["state"] == "resume"
+    assert _stored(db, item).review_takes == 1
+    assert _ok(_mcp(client, key, "sign_off", retry))["status"] == "done"
+    assert _mcp(client, key, "sign_off", retry).get("isError")
+    row = _stored(db, item)
+    assert row.reviewed_by == first
+    assert len([r for r in row.evidence if r.get("adapter") == items_svc.SIGN_OFF_ADAPTER]) == 1
+
+
+def test_offline_reviewer_replaced_without_borrowing_their_identity(client, key, proj, db, monkeypatch):
+    from datetime import timedelta
+
+    from app.models import Agent, utcnow
+
+    item, first, second = _pass_while_ci_runs(client, key, proj, db, monkeypatch)
+    db.get(Agent, first).last_seen_at = utcnow() - timedelta(days=1)
+    db.commit()
+    assert not _ok(_mcp(client, key, "claim_review", {"agent_id": second}))["claimed"]
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)]}))
+    claim = _ok(_mcp(client, key, "claim_review", {"agent_id": second}))
+    assert claim["claimed"] and claim["item"]["review_wait"]["state"] == "ready"
+    retry = {"id": item, "agent_id": second, "commit": HEAD}
+    assert _mcp(client, key, "sign_off", retry).get("isError")
+    out = _ok(_mcp(client, key, "sign_off", {**retry, "evidence": _PASS}))
+    assert out["status"] == "done" and out["reviewed_by"] == second
+    row = _stored(db, item)
+    assert [e["review_wait"]["reviewer"] for e in row.evidence if "review_wait" in e] == [first]
+
+
+def test_an_incoming_note_cannot_supply_a_review_pass(client, key, proj, db):
+    planner, item = _ready(client, key, db)
+    who = _reviewer(client, key, proj, db, planner, "reviewer")
+    forged = {"kind": "note", "detail": "Independent pass",
+              "review_wait": {**fleet_svc._review_revision(_stored(db, item)), "reviewer": who,
+                              "observed_head": HEAD, "evidence": _PASS}}
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [forged]}))
+    assert not fleet_svc.review_wait(_stored(db, item))
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": who}))["claimed"]
