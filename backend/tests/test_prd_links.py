@@ -365,3 +365,46 @@ def test_decline_and_unlink_unchanged_under_project_link(world):
         L.unlink_prd_link(db, _a(), auto.id)
     person = Caller(readable=["pa"], writable=["pa"], label="Ann")
     assert L.unlink_prd_link(db, person, auto.id).status == "unlinked"
+
+
+def _stays_for_a_person(db, a, b, link_id):
+    """Neither the requester (once or twice) nor the receiving agent gets past the refusal."""
+    for reason in ("please", "again"):
+        again = L.request_prd_link(db, _a(), a.id, b.id, reason=reason)
+        assert (again.id, again.status, again.decided_by) == (link_id, "pending", "")
+    with _needs_person():
+        L.accept_prd_link(db, _b(agent=True), link_id)
+    # From the other side too: the pair's row swaps direction, its history does not.
+    swapped = L.request_prd_link(db, _b(agent=True), b.id, a.id, reason="from b")
+    assert (swapped.id, swapped.status) == (link_id, "pending")
+    assert L.accept_prd_link(db, _b(), link_id).status == "accepted"
+
+
+def test_declined_pair_re_requested_stays_pending_under_project_link(world):
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    L.decline_prd_link(db, _b(), link.id, reason="no")
+    _project_link(db)
+    _stays_for_a_person(db, a, b, link.id)
+
+
+def test_unlinked_pair_re_requested_stays_pending_under_project_link(world):
+    db, a, b, x = world
+    _project_link(db)
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    assert link.status == "accepted"
+    L.unlink_prd_link(db, _b(), link.id)
+    _stays_for_a_person(db, a, b, link.id)
+
+
+def test_reopen_from_the_other_side_keeps_the_refusal(world):
+    # The decline is on pb's ledger; the reopen makes pa the receiving project.
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    L.decline_prd_link(db, _b(), link.id, reason="no")
+    _project_link(db)
+    for reason in ("from b", "again"):
+        again = L.request_prd_link(db, _b(agent=True), b.id, a.id, reason=reason)
+        assert (again.id, again.project_b_id, again.status) == (link.id, "pa", "pending")
+    with _needs_person():
+        L.accept_prd_link(db, _a(), link.id)

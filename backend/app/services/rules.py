@@ -342,7 +342,8 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "lets a receiving agent; unlinking is always a person's (needs_person). While the two "
          "projects have an open project link (either direction), a PRD link between them is "
          "accepted on request, naming that project link, and a receiving agent may accept one "
-         "still pending; a removed project link does not count (GRPH-2805). The first decision "
+         "still pending; a removed project link does not count, and a pair that was ever declined "
+         "or unlinked waits for a person again (GRPH-2805). The first decision "
          "wins; a later one is refused already_decided.",
          "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org",
          risk="standard"),

@@ -9,7 +9,7 @@ from sqlalchemy import Select, delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Refused
-from app.models import Item, Link, Organization, Prd, PrdLink, Project, ProjectLink, utcnow
+from app.models import Event, Item, Link, Organization, Prd, PrdLink, Project, ProjectLink, utcnow
 from app.security.authz import Forbidden
 from app.services import events as events_svc
 from app.services import keys
@@ -438,6 +438,27 @@ def open_project_link(db: Session, x: str, y: str) -> ProjectLink | None:
     ).order_by(ProjectLink.created_at, ProjectLink.id).limit(1))
 
 
+def _was_refused(db: Session, link: PrdLink) -> bool:
+    """True when this pair was ever declined or unlinked (GRPH-2805).
+
+    A re-request reopens the row as pending and clears its decision, so the row alone forgets.
+    The audit ledger does not: the pair keeps one link id for life. Both projects are named
+    because a re-request from the other side swaps which one is `project_b`, the ledger's."""
+    if link.status in ("declined", "unlinked"):
+        return True
+    return db.scalar(select(Event.id).where(
+        Event.project_id.in_((link.project_a_id, link.project_b_id)),
+        Event.target_type == "prd_link", Event.target_id == link.id,
+        Event.action.in_(("prd_link_decline", "prd_link_unlink"))).limit(1)) is not None
+
+
+def _deciding_project_link(db: Session, link: PrdLink) -> ProjectLink | None:
+    """The open project link that may stand in for a person's decision on `link`, or None.
+    It never overrides a decline or an unlink: that pair waits for a person again."""
+    pjl = open_project_link(db, link.project_a_id, link.project_b_id)
+    return None if pjl is None or _was_refused(db, link) else pjl
+
+
 def accepted_by_project_link(link: PrdLink) -> str | None:
     """The project link id that accepted `link` automatically, or None."""
     if link.status == "accepted" and (link.decided_by or "").startswith(PROJECT_LINK_DECIDER):
@@ -471,7 +492,8 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
 
     GRPH-2805: when the two projects have an open project link (either direction), the link
     comes back already accepted, naming that project link — nobody on the receiving side has
-    to decide again. A still-pending pair is accepted the same way on a re-request."""
+    to decide again. A still-pending pair is accepted the same way on a re-request. A pair that
+    was ever declined or unlinked is not: its re-request waits for a person."""
     reason = (reason or "").strip()
     if not reason:
         raise ValueError("a link request needs a one-line reason")
@@ -490,12 +512,14 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
             "you can write", rule_id=PRD_LINK_WRITE_RULE,
             hint="request the link from a PRD in a project you can write")
     existing = _pair_link(db, pa.id, pb.id)
-    pjl = open_project_link(db, pa.project_id, pb.project_id)
-    if existing is not None and existing.status == "pending" and pjl is not None:
-        _accept_by_project_link(db, existing, pjl)
-        return existing
     if existing is not None and existing.status in ("pending", "accepted"):
+        pjl = _deciding_project_link(db, existing) if existing.status == "pending" else None
+        if pjl is not None:
+            _accept_by_project_link(db, existing, pjl)
         return existing
+    # Read before the reopen below clears the decision from the row.
+    pjl = (open_project_link(db, pa.project_id, pb.project_id) if existing is None
+           else _deciding_project_link(db, existing))
     if existing is not None:
         existing.prd_a_id, existing.prd_b_id = pa.id, pb.id
         existing.project_a_id, existing.project_b_id = pa.project_id, pb.project_id
@@ -552,7 +576,8 @@ def _decide_once(db: Session, link: PrdLink, **values) -> None:
 def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
     """Accept on B's side. By default only a person may; the org setting
     `prd_link_accept_agents` lets a receiving agent too, and so does an open project link
-    between the two projects (GRPH-2805: both sides agreed when they linked). An agent refused
+    between the two projects (GRPH-2805: both sides agreed when they linked), unless the pair was
+    ever declined or unlinked. An agent refused
     here gets `needs_person` and the link stays pending for a person."""
     link = _pending_for_decision(db, caller, link_id)
     pjl = None
@@ -560,11 +585,12 @@ def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
         allowed = db.scalar(select(Organization.prd_link_accept_agents).where(
             Organization.id == _org_of(db, link.project_b_id)))
         if not allowed:
-            pjl = open_project_link(db, link.project_a_id, link.project_b_id)
+            pjl = _deciding_project_link(db, link)
         if not allowed and pjl is None:
             _needs_person(f"link {link_id} is waiting for a person with write access to the "
                           "receiving project; this organization does not let an agent accept "
-                          "and the two projects have no open project link")
+                          "and no open project link between the two projects decides it (there "
+                          "is none, or this pair was declined or unlinked before)")
     _decide_once(db, link, status="accepted", decided_by=caller.who,
                  **({"decision_reason": f"accepted under open project link {pjl.id}"}
                     if pjl is not None else {}))
