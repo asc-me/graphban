@@ -965,3 +965,56 @@ def test_goals_and_non_goals_is_framing_not_a_proposal(client, auth):
         "Goals and non-goals",
     ]
     assert not any(p["title"] == "Implement: 2. Goals and non-goals" for p in dry["proposals"])
+
+
+def test_dependencies_and_pending_decisions_are_framing(client, auth):
+    """GRPH-2793: GBC-P28 and GBC-P29 were refused by `add_to_drain` for gaps on
+    `Dependencies` and `Decisions (proposed, to be settled in the grill)`. Neither is work.
+    Plain `Decisions` stays buildable — it may be design decisions that need building.
+    """
+    framing = {
+        "Dependencies": "a conventional framing heading",
+        "7. Dependencies": "a conventional framing heading",
+        "Depends on": "a conventional framing heading",
+        "Dependencies and risks": "framing headings joined by and or &: dependencies, risks",
+        "Decisions (proposed, to be settled in the grill)":
+            "decisions proposed for the grill, not yet settled",
+        "Decisions proposed": "decisions proposed for the grill, not yet settled",
+        "3. Decisions (pending grill)": "decisions proposed for the grill, not yet settled",
+        "Decisions to be settled": "decisions proposed for the grill, not yet settled",
+    }
+    for title, basis in framing.items():
+        assert prd_svc.classify_section(title, "prose") == (False, basis), title
+    buildable = "no framing marker and not a conventional framing heading"
+    for title in ("Decisions", "Decisions (v1)", "Decisions and data model",
+                  "Proposed decisions log"):
+        assert prd_svc.classify_section(title, "the schema") == (True, buildable), title
+    assert prd_svc.classify_section(
+        "Dependencies", "<!-- buildable -->\nvendor the client") == (
+        True, "marked <!-- buildable -->")
+
+    # Bodies shaped like GBC-P28 and GBC-P29: those headings are no gap.
+    p28 = (
+        "# P28\n\n## Problem\nWhy.\n\n## Build the thing\n- [ ] it works\n\n"
+        "## Dependencies\nNeeds GBC-P12's endpoint.\n"
+    )
+    p29 = (
+        "# P29\n\n## Problem\nWhy.\n\n## Build the other thing\n- [ ] it works\n\n"
+        "## Decisions (proposed, to be settled in the grill)\n- D1: use X.\n\n"
+        "## Dependencies\nNeeds P28.\n\n## Decisions\nThe cache key is the work.\n"
+    )
+    for body, expect_gaps in (
+        (p28, {"Build the thing"}),
+        (p29, {"Build the other thing", "Decisions"}),
+    ):
+        prd = client.post("/api/prds", json={"title": "Shaped", "body": body},
+                          headers=auth).json()
+        cov = client.get(f"/api/prds/{prd['id']}/coverage", headers=auth).json()
+        by = {s["section"]: s for s in cov["sections"]}
+        assert by["Dependencies"]["implementable"] is False
+        assert by["Dependencies"]["gap"] is False
+        assert set(cov["gaps"]) == expect_gaps
+        dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+        assert {p["section"] for p in dry["proposals"]} == expect_gaps
+    pending = by["Decisions (proposed, to be settled in the grill)"]
+    assert pending["implementable"] is False and pending["gap"] is False

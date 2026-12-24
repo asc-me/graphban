@@ -6811,10 +6811,73 @@ def release_reservations(db: Session, *, item_id: str | None = None,
 FLEET_KEY_DAYS = 1
 
 
+#: What an asking key with no owner is told. Names the way out, which is a session.
+MINT_NO_OWNER = "this credential has no owner; run `gban login` and mint from that session"
+
+_MINT_FROM_SESSION = "run `gban login` and mint from that session, or mint in the Fleet view"
+
+#: The rule a key's fleet mint is refused under (`services/rules.py`).
+FLEET_MINT_RULE = "keys.fleet_mint_within_asking_key"
+
+
+class FleetMintRefused(Exception):
+    """An API key asked the fleet mint for more than the key itself holds."""
+
+    hint = _MINT_FROM_SESSION
+
+
+def _fleet_mint_owner(asking_key) -> tuple[str, str, str | None]:
+    """`(owner_kind, owner_id, session_id)` copied from the key that asked (GRPH-2779).
+
+    A key from before owners has no `owner_kind`. Minting from it would create another
+    ownerless key, which P137 "Key owners" forbids, so it is refused with the way out.
+    """
+    kind, oid = asking_key.owner_kind, asking_key.owner_id
+    if kind == "session":
+        oid = oid or asking_key.session_id
+        if oid:
+            return "session", oid, asking_key.session_id or oid
+    elif kind in ("person", "org") and oid:
+        return kind, oid, None
+    raise ValueError(MINT_NO_OWNER)
+
+
+def _check_fleet_mint_within(asking_key, wanted: Sequence[str], scopes: Sequence[str]) -> None:
+    """Refuse a mint that would give the new key more than the key that asked holds.
+
+    A key never out-ranks its minter (`authz.key_writable_ids`). A session mint is a person
+    spending their own authority. A key mint is a credential spending its own, and the
+    route opened to keys by GRPH-2779 had no such bound: a worker-only wave key asked for
+    `all-in-one` and was handed a planner. Three bounds, each refused rather than narrowed,
+    because a key quietly minted with less than was asked is a credential that fails later
+    for a reason nobody was told.
+    """
+    if asking_key.origin == "fleet" or (asking_key.fleet_wave or "").strip():
+        # A wave key is what a mint hands OUT. One that could mint would renew itself past
+        # its one day and into a wave name End wave does not sweep.
+        raise FleetMintRefused("a fleet wave key cannot mint fleet keys")
+    held = eligible_roles(asking_key)
+    asked = ROLES if ALL_IN_ONE in wanted else tuple(dict.fromkeys(wanted))
+    over = [r for r in asked if r not in held]
+    if over:
+        raise FleetMintRefused(
+            f"the asking key is eligible for {', '.join(held)}; it cannot mint a key "
+            f"permitting {', '.join(over)}")
+    missing = [s for s in scopes if s not in (asking_key.scopes or [])]
+    if missing:
+        raise FleetMintRefused(
+            f"the asking key does not carry the {', '.join(missing)} scope the minted key "
+            f"would; a key never out-ranks the key that minted it")
+
+
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
-                   session_id: str | None = None) -> tuple:
+                   session_id: str | None = None, asking_key=None) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
+
+    `session_id` is the signed-in session that asked and becomes the key's owner.
+    `asking_key` is the API key that asked instead (GRPH-2779): the mint copies that key's
+    owner, and stays inside what that key itself holds (`_check_fleet_mint_within`).
 
     `roles` is the ceiling from D2, so an agent on this key cannot register into a role
     outside it however its client is configured. The wave tag is what lets "End wave" revoke
@@ -6885,11 +6948,27 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # which reads as them not existing rather than as a missing grant — the same argument the
     # single-role case makes, applied to the ceiling instead of to the role.
     tiers = ["fleet", "prd"] if any(r in ("planner", ALL_IN_ONE) for r in wanted) else []
-    owner_kind = "session" if session_id else None
+    if asking_key is not None:
+        # Every refusal comes before anything is minted. The owner first: a key from before
+        # owners is told to sign in whatever else it asked for.
+        owner_kind, owner_id, session_id = _fleet_mint_owner(asking_key)
+        _check_fleet_mint_within(asking_key, wanted, scopes)
+    else:
+        owner_kind, owner_id = ("session" if session_id else None), session_id
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
-        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet",
-        owner_kind=owner_kind, owner_id=session_id, session_id=session_id)
+        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet", commit=False,
+        owner_kind=owner_kind, owner_id=owner_id, session_id=session_id)
+    if asking_key is not None:
+        # The two bounds that are carried rather than refused, because carrying them still
+        # mints a key that does what was asked. A key limited to one PRD mints a key limited
+        # to the same PRD (GRPH-1973), and a key that ends sooner than a day mints one that
+        # ends with it.
+        row.prd_id = asking_key.prd_id
+        ends = asking_key.expires_at
+        if ends is not None:
+            ends = ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)
+            row.expires_at = min(row.expires_at, ends)
     # `all-in-one` mints an UNNARROWED credential — all three roles — which is what makes an
     # agent registering on it unrestricted. It is still wave-tagged, so "End wave" sweeps it
     # like any other: the posture differs, the lifecycle does not.

@@ -2382,7 +2382,7 @@ def value_of(args: list[str], flag: str) -> str | None:
     return _value_of(args, flag)
 
 
-def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
+def uninstall(name: str = DEFAULT_NAME, *, kind: str = "", keep_env: bool = False) -> list[str]:
     """Stop it and remove what was written. Returns what was actually removed.
 
     **The environment file goes too** — when this unit wrote it. It exists only to feed this
@@ -2391,6 +2391,11 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     another service's file, and deleting it would break that service: it is left alone, and
     so is any `<name>.env` the borrowing unit never wrote. On Windows the cmd runner that
     sources it is removed with it.
+
+    This deletes files only; it never asks the server anything. `uninstall_revoking` is the
+    command's path: it revokes the key this service was minted first (GRPH-2697), and passes
+    `keep_env=True` when that revoke did not happen, so the file is not deleted while the key
+    it holds is still live.
     """
     found = host()
     kind = kind or found.kind
@@ -2409,7 +2414,7 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
         _run(["schtasks", "/Delete", "/TN", task_name(name), "/F"])
     else:
         _run(["systemctl", "--user", "disable", "--now", unit_name(name)])
-    paths = [unit] if borrowed else [unit, env_path_for(name)]
+    paths = [unit] if borrowed or keep_env else [unit, env_path_for(name)]
     if kind == "schtasks":
         paths.append(runner_path_for(name))
     for path in paths:
@@ -2419,3 +2424,106 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     if kind == "systemd":
         _run(["systemctl", "--user", "daemon-reload"])
     return removed
+
+
+@dataclass
+class Uninstalled:
+    """What `uninstall_revoking` did. `lines` go to stdout, `problems` to stderr; any problem
+    means the service's own key is still live and the command exits non-zero."""
+
+    removed: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def uninstall_revoking(name: str = DEFAULT_NAME, *, kind: str = "") -> Uninstalled:
+    """`gbfleet service uninstall`: revoke the key minted for this service, then remove it.
+
+    GRPH-2697. Deleting `<name>.env` without asking the server left a credential with no
+    expiry valid for anyone holding a copy. So, before the file goes:
+
+    - **Only a key gbfleet minted for this service is revoked**, named by the id `drain
+      create` recorded beside it (`<name>.key-id`), through the same checks `drain remove`
+      uses (`drain.resolve_key_id`). A key from `$GBFLEET_API_KEY` has no record: it is the
+      person's own, and is never revoked. A borrowed credential (`--credential`) belongs to
+      another service and is neither revoked nor removed. A key another installed service's
+      env file also holds is not revoked: that would stop the other service.
+    - **Revoke, then delete.** When the revoke cannot happen — no server, no session, a
+      record that does not check out — the unit is still stopped and removed, but the env
+      file and its record are kept, the problem says the key is still live and how to revoke
+      it, and the caller exits non-zero. Running uninstall again retries.
+    """
+    found = host()
+    kind = kind or found.kind
+    if not kind:
+        raise Refused(found.why)
+    from . import client as client_mod
+    from . import drain as drain_mod
+
+    done = Uninstalled()
+    env = env_path_for(name)
+    # Read BEFORE the unit goes: the borrowing and the server both live in it.
+    borrowed = borrowed_credential(name, kind)
+    record = drain_mod.key_id_path(name)
+    recorded = "" if borrowed else drain_mod._recorded_key_id(name)
+    keep_env = False
+    if borrowed:
+        done.lines.append(f"key: borrowed from {borrowed!r}; not revoked, and its file is "
+                          "left alone")
+    elif not recorded:
+        if env.exists():
+            done.lines.append(f"key: not revoked: no {record.name} records a key gbfleet "
+                              "minted for this service, so the key in its file is yours "
+                              f"(from ${API_KEY_ENV}). Revoke it in Settings > API keys if "
+                              "nothing else uses it")
+    else:
+        key = drain_mod._read_key(env)
+        others = drain_mod.sharers(name, key, kind) if key else []
+        if others:
+            done.lines.append(f"key: {recorded} NOT revoked: the env file of "
+                              f"{', '.join(others)} holds the same key, and revoking it "
+                              "would stop them")
+        else:
+            args = until_args_of(name, kind) or []
+            server = value_of(args, "--server") or client_mod.gban_url()
+            why = _revoke_recorded(drain_mod, client_mod, server, name, key, kind, done)
+            if why:
+                keep_env = True
+                done.problems.append(
+                    f"key {recorded} was NOT revoked and is still LIVE: {why}. Revoke it in "
+                    f"Settings > API keys, or run `gbfleet service uninstall --name {name}` "
+                    f"again once that is fixed. {env} is kept until then")
+        key = ""
+    done.removed = uninstall(name, kind=kind, keep_env=keep_env)
+    if not keep_env and not borrowed:
+        try:
+            record.unlink()
+            done.removed.append(str(record))
+        except OSError:
+            pass
+    return done
+
+
+def _revoke_recorded(drain_mod, client_mod, server: str, name: str, key: str, kind: str,
+                     done: Uninstalled) -> str:
+    """Revoke `name`'s recorded key on `server`. "" when revoked, else why it was not."""
+    try:
+        ledger = drain_mod.open_ledger(server)
+    except client_mod.NoSession as exc:
+        return f"{exc}; run `gban --server {server} login` first"
+    except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+        return f"cannot reach the server: {exc}"
+    lookup = drain_mod.resolve_key_id(ledger, name, key, kind)
+    if not lookup.key_id:
+        return lookup.why
+    try:
+        ledger.revoke_key(lookup.key_id)  # type: ignore[attr-defined]
+    except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+        return f"the revoke failed: {exc}"
+    shown = f", prefix {lookup.prefix}" if lookup.prefix else ""
+    done.lines.append(f"key: revoked {lookup.key_id}{shown}")
+    return ""

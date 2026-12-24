@@ -4,13 +4,14 @@ One read that answers the view's whole question — who is out there, what is wa
 second pair of eyes, and which clusters are held back and why — plus the two writes that make
 a wave: mint a role-narrowed credential, and end the wave.
 
-Session-authenticated, unlike the MCP surface beside it. The caller here is a human deciding
-how to spend a fleet, not an agent working inside one.
+Most routes are session-authenticated, unlike the MCP surface beside it. The caller here is
+a human deciding how to spend a fleet. `POST /keys` also accepts an API key and copies that
+key's owner onto the mint (GRPH-2779).
 """
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
+from app.security.apikey import is_api_key
 from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
 from app.schemas import ReservationDiff
@@ -114,25 +116,70 @@ def fleet_presence(project_id: str | None = None, db: Session = Depends(get_db),
     return fleet_svc.held_areas(db, project_id)
 
 
+def _mint_caller(
+    request: Request,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> User | ApiKey:
+    """JWT session or API key. `get_user_or_agent_key` drops `request`, so a session
+    mint would lose `session_id` and write an ownerless key."""
+    raw = x_api_key
+    if not raw and authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization.split(" ", 1)[1]
+        if is_api_key(candidate):
+            raw = candidate
+    if raw:
+        return get_agent_key(request=request, authorization=authorization,
+                             x_api_key=x_api_key, db=db)
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
 @router.post("/keys", status_code=201)
 def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get_db),
-                   user: User = Depends(get_current_user)):
+                   caller: User | ApiKey = Depends(_mint_caller)):
     """A credential narrowed to a role — or, with `also`, to several — and tagged to this wave.
 
     Plaintext is returned ONCE, as everywhere else — keys are stored hashed and cannot be
     recovered, which is a property rather than an oversight.
+
+    A session mint records that session as owner. An API-key mint copies the asking key's
+    owner (session, person, or org) and is held inside what that key itself holds: its
+    roles, its scopes, its PRD and its expiry. A wave key cannot mint at all. A caller with
+    no owner is refused. The rules are `fleet_svc.mint_fleet_key`'s; this only maps them.
     """
-    authz.require_writable(db, user.id, body.project_id)
+    asking_key = caller if isinstance(caller, ApiKey) else None
+    session_id = None
+    if asking_key is not None:
+        if body.project_id not in authz.key_writable_ids(db, asking_key):
+            raise HTTPException(404, "project not found")
+        user_id = asking_key.user_id
+    else:
+        authz.require_writable(db, caller.id, body.project_id)
+        # A token from before sessions carries no `sid`. It used to mint an ownerless key
+        # here. `POST /api/api-keys` already refuses it for a session-owned origin, and
+        # this is the same answer (GRPH-2779).
+        session_id = getattr(request.state, "session_id", None)
+        if not session_id:
+            raise HTTPException(422, fleet_svc.MINT_NO_OWNER)
+        user_id = caller.id
     try:
         row, plaintext = fleet_svc.mint_fleet_key(
-            db, user_id=user.id, project_id=body.project_id, role=body.role,
+            db, user_id=user_id, project_id=body.project_id, role=body.role,
             wave=body.wave, label=body.label, also=body.also,
-            session_id=getattr(request.state, "session_id", None))
+            session_id=session_id, asking_key=asking_key)
     except ValueError as e:
         raise HTTPException(422, str(e))
-    events_svc.record_user(db, user, action="mint_fleet_key", target_type="apikey",
-                           target_id=row.id, project_id=body.project_id,
-                           meta={"role": body.role, "wave": body.wave})
+    except fleet_svc.FleetMintRefused as e:
+        # The one handler records the `Refused` event, so a key that asked for more than it
+        # holds leaves a row saying so.
+        from app.errors import Refused
+
+        raise Refused(403, str(e), rule_id=fleet_svc.FLEET_MINT_RULE, hint=e.hint)
+    record = events_svc.record_key if asking_key is not None else events_svc.record_user
+    record(db, caller, action="mint_fleet_key", target_type="apikey",
+           target_id=row.id, project_id=body.project_id,
+           meta={"role": body.role, "wave": body.wave})
     return {"id": row.id, "plaintext": plaintext, "role": body.role, "roles": row.roles or [],
             "wave": body.wave,
             "expires_at": row.expires_at, "prefix": row.prefix,

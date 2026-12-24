@@ -4840,6 +4840,10 @@ _PROSE_SECTIONS = {
     # and decompose routes its clauses onto them (GRPH-1688); read as work it was a gap
     # no item could close, and a section `close_prd` demanded a disposition for.
     "acceptance", "acceptancecriteria", "donecriteria",
+    # What the work needs from elsewhere, not work to build (GRPH-2793). GBC-P28 was
+    # refused by `add_to_drain` with "sections with no task: Dependencies", a gap no
+    # item could close. "Dependencies and risks" is framing through the "and" rule below.
+    "dependencies", "dependson",
 }
 # A heading that joins two or more of these keys with "and" or "&" is framing even
 # when the concatenated key is not listed. "Goals and non-goals" keys to
@@ -4895,6 +4899,25 @@ def _joined_framing_keys(title: str) -> list[str] | None:
     return keys
 
 
+def _is_pending_decisions_heading(title: str) -> bool:
+    """A decisions heading that says the decisions are proposed or await the grill.
+
+    "Decisions (proposed, to be settled in the grill)" is the pre-grill twin of
+    `## Decisions from grilling`, which is framing; GBC-P29 was kept off its drain because
+    this one read as a gap (GRPH-2793). `_section_key` drops parentheticals, so that
+    heading keys to plain `decisions` — which must stay buildable, since a section called
+    "Decisions" may be design decisions that need building. So this reads a key that KEEPS
+    the parenthetical, and only a heading that starts with "decisions" qualifies.
+    """
+    cleaned = _SECTION_NUMBER.sub("", title or "")
+    key = re.sub(r"[^a-z0-9]+", "", cleaned.lower())
+    if not key.startswith("decisions"):
+        return False
+    return (key.startswith("decisionsproposed")
+            or "tobesettled" in key or "pendinggrill" in key
+            or "pendingthegrill" in key)
+
+
 #: An explicit declaration a PRD author can put anywhere inside a section's body. It BEATS
 #: the name-based guess in both directions, which is the whole point — see
 #: `classify_section`.
@@ -4940,6 +4963,8 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
         return True, "marked <!-- buildable -->"
     if _section_key(title) in _PROSE_SECTIONS:
         return False, "a conventional framing heading"
+    if _is_pending_decisions_heading(title):
+        return False, "decisions proposed for the grill, not yet settled"
     joined = _joined_framing_keys(title)
     if joined:
         return False, "framing headings joined by and or &: " + ", ".join(joined)
