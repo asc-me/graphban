@@ -28,8 +28,15 @@ the env file (`<name>.key-id`, not a secret). **A key is revoked only by that re
 never by a guess**: a drain without the record (one `create` did not make, often holding the
 person's own `gban setup` key) has its key left alive, and both commands list the person's
 live keys by id and label and send them to Settings to revoke the right one. That case exits
-`EXIT_MANUAL_REVOKE` (3) and prints `manual_revoke_needed: <ids, comma-separated>`; every
+`EXIT_MANUAL_REVOKE` (4) and prints `manual_revoke_needed: <ids, comma-separated>`; every
 other success exits 0.
+`remove` asks the server the unit names, and revokes before it deletes (GRPH-2814). A revoke
+that fails still removes the unit but keeps the env file and `<name>.key-id`, saves the server
+in `<name>.revoke-server` and exits 1; running `remove` again retries. When the unit is gone
+(that, or a `service uninstall` whose revoke failed) it asks the saved server; with neither a
+unit nor that file it refuses and changes nothing, because the default login may be another
+server. A key listing the server does not answer also changes nothing. The saved server is
+deleted with `<name>.key-id`.
 A rekey whose restart and reload both fail exits 1 with no `manual_revoke_needed:` line
 (GRPH-1983): the running service still uses the old key, so the env file is put back on it
 and the unused new key is revoked (or named by id when that revoke fails).
@@ -765,6 +772,9 @@ class KeyLookup:
     #: The recorded key's display prefix as the listing shows it, when `key_id` is set. The
     #: server's own fragment, never read from the env file (GRPH-2697).
     prefix: str = ""
+    #: The listing itself failed, so nothing is known about the key: not "left alive for a
+    #: reason" but "the server was not heard". `remove` changes nothing on it (GRPH-2814).
+    unheard: bool = False
 
 
 def resolve_key_id(ledger: object, name: str, key: str, kind: str = "") -> KeyLookup:
@@ -782,7 +792,7 @@ def resolve_key_id(ledger: object, name: str, key: str, kind: str = "") -> KeyLo
     try:
         rows = ledger.list_keys()  # type: ignore[attr-defined]
     except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
-        return KeyLookup(why=f"cannot list your keys: {exc}")
+        return KeyLookup(why=f"cannot list your keys: {exc}", unheard=True)
     # A key another drain's record names is that drain's; it is never offered for revoking.
     records = {p.stem: _recorded_key_id(p.stem) for p in service.CONFIG_DIR.glob("*.key-id")
                if p.stem != name}
@@ -1436,8 +1446,31 @@ def _open(server: str, verb: str, err: TextIO) -> tuple[object | None, int]:
         return None, EXIT_REFUSED
 
 
+def _key_server(name: str, unit_args: list[str] | None) -> str:
+    """The server `name`'s key is on, or "" when nothing says (GRPH-2814).
+
+    The unit says, while it exists: its `--server`, else the default login it runs on. With
+    no unit (`unit_args` is None) only `<name>.revoke-server` says: a `service uninstall`
+    whose revoke failed removed the unit, kept the key, and wrote there what the unit named
+    (GRPH-2800, `service._revoke_server`). Read only; nothing is written here.
+    """
+    if unit_args is not None:
+        return service.value_of(unit_args, "--server") or client_mod.gban_url()
+    try:
+        return service.revoke_server_path(name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def remove(name: str, *, out: TextIO | None = None, err: TextIO | None = None) -> int:
-    """Uninstall, revoke, delete the env file, and delete the checkout only if it is safe."""
+    """Revoke, uninstall, delete the env file, and delete the checkout only if it is safe.
+
+    The key is revoked on the server the unit names. With no unit (an uninstall or a remove
+    whose revoke failed took it) that is the server in `<name>.revoke-server`; with neither,
+    this refuses before anything is changed rather than ask the default login (GRPH-2814).
+    A revoke that fails still removes the unit, and keeps the env file, `<name>.key-id` and
+    that server record, so running `remove` again retries it.
+    """
     out = out or sys.stdout
     err = err or sys.stderr
     try:
@@ -1452,25 +1485,55 @@ def remove(name: str, *, out: TextIO | None = None, err: TextIO | None = None) -
               file=err)
         return EXIT_REFUSED
     # Read before uninstall: it deletes the unit and the env file this reads from.
-    args = service.until_args_of(name, kind) or []
+    unit_args = service.until_args_of(name, kind)
+    args = unit_args or []
     repo = service.value_of(args, "--repo")
-    server = service.value_of(args, "--server") or client_mod.gban_url()
     key = _read_key(env)
     others = sharers(name, key, kind) if key else []
-    ledger, lookup = None, KeyLookup()
+    ledger, lookup, server = None, KeyLookup(), ""
     if key and not others:
+        server = _key_server(name, unit_args)
+        if not server:
+            # GRPH-2814. A failed `service uninstall` revoke leaves the env file with no unit.
+            # The default login is not an answer then: another server says "not one of your
+            # keys" about a live key, and the file and its record would be deleted over it.
+            recorded = _recorded_key_id(name)
+            which = f"key {recorded}" if recorded else f"the key in {env.name}"
+            kept = f"{env} and {key_id_path(name)}" if recorded else str(env)
+            print(f"gbfleet drain remove: {name!r} has no unit that says which server its "
+                  f"key is on, and no {service.revoke_server_path(name).name} records it, so "
+                  "no server was asked and nothing was changed. The key may be LIVE: revoke "
+                  f"{which} in Settings > API keys on the server this drain used, then "
+                  f"delete {kept}", file=err)
+            return EXIT_REFUSED
         ledger, code = _open(server, "remove", err)
         if ledger is None:
             return code
         lookup = resolve_key_id(ledger, name, key, kind)
+        if lookup.unheard:
+            # Nothing is known about the key, so nothing that names it is deleted.
+            print(f"gbfleet drain remove: {lookup.why}. Nothing was changed.", file=err)
+            return EXIT_REFUSED
     key = ""
 
     # GRPH-2395. Before the unit and env file go: the drain's own one-scope record is
     # released, so the PRD can be added to another drain with one `add_to_drain`.
     release_record(name, kind, out=out)
-    failed = manual = False
+    manual = False
+    # Revoke, then delete (GRPH-2814, as `service uninstall` does since GRPH-2697). A revoke
+    # that fails keeps the env file and its records, so running this again can retry it: the
+    # unit is gone by then, and the saved server is all that says where the key lives.
+    failed, why = False, ""
+    if lookup.key_id:
+        try:
+            ledger.revoke_key(lookup.key_id)  # type: ignore[union-attr]
+        except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+            failed, why = True, str(exc)
+            saved = service.revoke_server_path(name)
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved.write_text(f"{server}\n", encoding="utf-8")
     try:
-        removed = service.uninstall(name, kind=kind)
+        removed = service.uninstall(name, kind=kind, keep_env=failed)
     except service.Refused as exc:
         print(f"gbfleet drain remove: {exc}", file=err)
         return EXIT_REFUSED
@@ -1480,25 +1543,26 @@ def remove(name: str, *, out: TextIO | None = None, err: TextIO | None = None) -
     if others:
         print(f"key: NOT revoked: the env file of {', '.join(others)} holds the same key, and "
               "revoking it would stop them. Rekey them, then revoke it", file=out)
+    elif failed:
+        print(f"gbfleet drain remove: key {lookup.key_id} was NOT revoked and is still ALIVE "
+              f"on {server}: {why}. {env} and its record are kept: run `gbfleet drain "
+              f"remove {name}` again to retry, or revoke it in Settings > API keys and "
+              "delete them", file=err)
+    elif lookup.key_id:
+        print(f"key: revoked ({lookup.key_id})", file=out)
     elif ledger is not None:
-        if lookup.key_id:
-            try:
-                ledger.revoke_key(lookup.key_id)  # type: ignore[attr-defined]
-                print(f"key: revoked ({lookup.key_id})", file=out)
-            except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
-                failed = True
-                print(f"gbfleet drain remove: key {lookup.key_id} was NOT revoked and is "
-                      f"still ALIVE: {exc}. Revoke it in Settings", file=err)
-        else:
-            print_left_alive(lookup, out)
-            manual = True
+        print_left_alive(lookup, out)
+        manual = True
     else:
         print(f"key: {env} held no {service.API_KEY_ENV}, so there was none to revoke",
               file=out)
-    try:
-        key_id_path(name).unlink()
-    except OSError:
-        pass
+    if not failed:
+        # The record of which server the key is on goes with the record of which key it is.
+        for path in (key_id_path(name), service.revoke_server_path(name)):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     if not repo:
         print("checkout: none named in the unit; nothing to delete", file=out)

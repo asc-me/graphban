@@ -703,6 +703,180 @@ def test_a_failed_revoke_exits_1_and_names_the_key_still_alive(world, capsys, mo
     assert ledger.call(old)
 
 
+# ---- which server is asked: the unit's, or the one a failed uninstall saved (GRPH-2814) ----
+
+#: The `--server` `_install` writes into the unit, and a default login that is another server.
+UNIT_SERVER = "http://ledger.invalid:9"
+DEFAULT_SERVER = "http://default.invalid"
+
+
+def _failed_uninstall(world, capsys, monkeypatch, name: str) -> None:
+    """`service uninstall` whose revoke the server refuses: the unit goes, the key file, its
+    id and the server the unit named are kept (GRPH-2800). The ledger is the fake again after."""
+    ledger = world["ledger"]
+
+    def refusing(server: str) -> _ServerError:
+        ledger.opened.append(server)
+        return _ServerError(ledger)
+
+    monkeypatch.setattr(drain, "open_ledger", refusing)
+    assert main(["service", "uninstall", "--name", name]) == 1
+    capsys.readouterr()
+    monkeypatch.setattr(drain, "open_ledger", ledger.open)
+    assert not service.unit_path_for(name, world["kind"]).exists()
+    assert service.env_path_for(name).exists() and drain.key_id_path(name).exists()
+    ledger.opened.clear()
+    world["fake"].unloaded.clear()
+
+
+def test_remove_asks_the_server_the_unit_names_not_the_default_login(world, capsys, monkeypatch):
+    """Sabotage: make `drain._key_server` return `client_mod.gban_url()` and `opened` is the
+    default login, so this test fails."""
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    _install(world, "s1", key, marker="s1")
+    code, _out, err = _cli(capsys, "remove", "s1")
+    assert code == 0, err
+    assert world["ledger"].opened == [UNIT_SERVER], "remove asked another server than the unit's"
+    assert ("revoke", world["ledger"].id_of(key)) in world["ledger"].events
+
+
+def test_remove_after_a_failed_uninstall_revoke_asks_the_server_that_uninstall_saved(
+        world, capsys, monkeypatch):
+    """The unit is gone, so nothing but `<name>.revoke-server` says where the key lives.
+
+    Sabotage: read the server in `drain.remove` as `value_of(args, "--server") or gban_url()`
+    again and `opened` is the default login; keep `<name>.revoke-server` out of the unlink
+    loop and the last assertion fails."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    _install(world, "s2", key, marker="s2")
+    _failed_uninstall(world, capsys, monkeypatch, "s2")
+    saved = service.revoke_server_path("s2")
+    assert saved.read_text(encoding="utf-8").strip() == UNIT_SERVER
+    assert ledger.call(key), "the failed uninstall left the key alive"
+
+    code, out, err = _cli(capsys, "remove", "s2")
+    assert code == 0, (out, err)
+    assert ledger.opened == [UNIT_SERVER], "remove guessed the default login"
+    assert f"key: revoked ({ledger.id_of(key)})" in out
+    with pytest.raises(KeyRefused):
+        ledger.call(key)
+    assert not service.env_path_for("s2").exists()
+    assert not drain.key_id_path("s2").exists()
+    assert not saved.exists(), "the record of the server outlived the record of the key"
+
+
+def test_remove_with_no_unit_and_no_saved_server_asks_none_and_changes_nothing(
+        world, capsys, monkeypatch):
+    """A key file an earlier version kept: no unit, no `<name>.revoke-server`. The default
+    login may be another server, which calls a live key "not one of your keys".
+
+    Sabotage: return `client_mod.gban_url()` from `drain._key_server` when the file is missing
+    and a server is opened and the env file deleted, so this test fails."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    repo = _install(world, "s3", key, marker="s3")
+    service.unit_path_for("s3", world["kind"]).unlink()
+    env, record = service.env_path_for("s3"), drain.key_id_path("s3")
+
+    code, out, err = _cli(capsys, "remove", "s3")
+    assert code == drain.EXIT_REFUSED, (out, err)
+    assert ledger.opened == [], "a server was guessed"
+    assert world["fake"].unloaded == []
+    assert env.exists() and record.exists() and repo.exists()
+    assert ledger.call(key)
+    assert "nothing was changed" in err and "s3.revoke-server" in err
+    assert f"key {ledger.id_of(key)}" in err and str(env) in err and str(record) in err
+    assert key not in out + err
+
+
+def test_a_failed_revoke_keeps_the_key_file_and_a_second_remove_revokes_it(
+        world, capsys, monkeypatch):
+    """Revoke, then delete. The unit goes either way, so the server it named is saved for the
+    retry, which has no unit to read it from.
+
+    Sabotage: call `service.uninstall(name, kind=kind)` without `keep_env=failed` in
+    `drain.remove` and the env file is gone after the first run; drop the write of
+    `<name>.revoke-server` there and the second run refuses instead of revoking."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    key_id = ledger.id_of(key)
+    _install(world, "s4", key, marker="s4")
+    env, record = service.env_path_for("s4"), drain.key_id_path("s4")
+    monkeypatch.setattr(drain, "open_ledger", lambda server: _ServerError(ledger))
+
+    code, out, err = _cli(capsys, "remove", "s4")
+    assert code == 1, (out, err)
+    assert f"{key_id} was NOT revoked and is still ALIVE on {UNIT_SERVER}" in err
+    assert "gbfleet drain remove s4" in err, "the message does not say how to retry"
+    assert not service.unit_path_for("s4", world["kind"]).exists(), "the service still runs"
+    assert env.exists() and record.exists(), "the key file went while its key is alive"
+    assert service.revoke_server_path("s4").read_text(encoding="utf-8").strip() == UNIT_SERVER
+    assert ledger.call(key)
+    assert key not in out + err
+
+    monkeypatch.setattr(drain, "open_ledger", ledger.open)
+    code, out, err = _cli(capsys, "remove", "s4")
+    assert code == 0, (out, err)
+    assert ledger.opened == [UNIT_SERVER], "the retry asked another server"
+    assert f"key: revoked ({key_id})" in out
+    with pytest.raises(KeyRefused):
+        ledger.call(key)
+    assert not env.exists() and not record.exists()
+    assert not service.revoke_server_path("s4").exists()
+
+
+def test_a_failed_revoke_after_a_failed_uninstall_still_keeps_the_key_file(
+        world, capsys, monkeypatch):
+    """The unit is already gone: the second failure in a row loses nothing either."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    _install(world, "s5", key, marker="s5")
+    _failed_uninstall(world, capsys, monkeypatch, "s5")
+    monkeypatch.setattr(drain, "open_ledger", lambda server: _ServerError(ledger))
+
+    code, out, err = _cli(capsys, "remove", "s5")
+    assert code == 1, (out, err)
+    assert f"{ledger.id_of(key)} was NOT revoked and is still ALIVE on {UNIT_SERVER}" in err
+    assert service.env_path_for("s5").exists() and drain.key_id_path("s5").exists()
+    assert service.revoke_server_path("s5").read_text(encoding="utf-8").strip() == UNIT_SERVER
+    assert ledger.call(key)
+
+
+class _NoListing(_ServerError):
+    """A session that opens and then cannot list the person's keys."""
+
+    def list_keys(self) -> list[dict]:
+        raise client_mod.ServerUnreachable("could not reach the server: reset")
+
+
+def test_remove_changes_nothing_when_the_keys_cannot_be_listed(world, capsys, monkeypatch):
+    """The server was not heard, so nothing is known about the key. It used to read as "left
+    alive, revoke it by hand": the env file and the record of its id were deleted, and the
+    `manual_revoke_needed:` line named no key.
+
+    Sabotage: drop the `lookup.unheard` return in `drain.remove` and the unit and env file
+    are gone, so this test fails."""
+    ledger = world["ledger"]
+    key = _key(world)
+    repo = _install(world, "s6", key, marker="s6")
+    monkeypatch.setattr(drain, "open_ledger", lambda server: _NoListing(ledger))
+
+    code, out, err = _cli(capsys, "remove", "s6")
+    assert code == drain.EXIT_REFUSED, (out, err)
+    assert "cannot list your keys" in err and "Nothing was changed" in err
+    assert "manual_revoke_needed" not in out + err
+    assert world["fake"].unloaded == []
+    assert service.unit_path_for("s6", world["kind"]).exists()
+    assert service.env_path_for("s6").exists() and drain.key_id_path("s6").exists()
+    assert repo.exists() and ledger.call(key)
+
+
 # ---- clause 4: a copied shared key is revoked only when no other drain holds it -----------
 
 def test_rekey_of_a_shared_key_drain_leaves_the_others_running_and_names_them(world, capsys):
