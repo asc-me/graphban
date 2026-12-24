@@ -3346,7 +3346,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             if delegation_svc.stale_base_block(str(blocker_text))
             else "blocked"
         )
-        delegation_svc.on_outcome(db, item, outcome)
+        # GRPH-2824: a push hold is the drain's token, not the build. No outcome is written.
+        if not delegation_svc.push_hold_block(str(blocker_text)):
+            delegation_svc.on_outcome(db, item, outcome)
     # THE CALL (GRPH-636). Observe answers live on this write, not a helper the
     # handler might forget. Deleting this leaves PATCH 200 and siblings still waiting.
     from app.services import gitops as gitops_svc

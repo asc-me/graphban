@@ -1,6 +1,6 @@
 """Rules every decomposition keeps (GRPH-2769).
 
-Seven checks on a decompose dry-run, true for any PRD. Each check takes one
+Eight checks on a decompose dry-run, true for any PRD. Each check takes one
 proposal (rule 6 takes the cycle-cut report) and returns findings. ``check_rules``
 runs every check. The corpus test calls ``check_corpus_file``: it reads the PRD
 markdown and the exceptions listed beside it.
@@ -9,7 +9,7 @@ An empty finding list means every check ran and none fired. It does not mean the
 result was missing. A result with no ``proposals`` key, or a proposal with no
 ``acceptance`` or ``touchpoints``, is an ``unread`` finding.
 
-A listed exception is ``{section, rule, reason}``. ``rule`` is ``"1"`` … ``"7"``
+A listed exception is ``{section, rule, reason}``. ``rule`` is ``"1"`` … ``"8"``
 or the slug in ``RULE_NAMES``. ``check_rules`` skips findings that exception
 covers. An exception that covers nothing is a ``stale_exception`` finding, so
 CI fails until it is removed. A missing sidecar is an empty list that was
@@ -53,6 +53,7 @@ RULE_NAMES = {
     "5": "thin",
     "6": "cycle_cut",
     "7": "own_acceptance",
+    "8": "sibling_tests",
 }
 _SLUGS = {slug: number for number, slug in RULE_NAMES.items()}
 
@@ -83,7 +84,7 @@ _NEEDS_MARK = re.compile(r"^\[needs:[^\]]*\]\s*|\s*\{needs:[^}]*\}\s*$", re.IGNO
 
 @dataclass(frozen=True)
 class Finding:
-    """One rule that a proposal broke. ``rule`` is ``"1"`` … ``"7"``, ``unread`` or ``stale_exception``."""
+    """One rule that a proposal broke. ``rule`` is ``"1"`` … ``"8"``, ``unread`` or ``stale_exception``."""
 
     rule: str
     section: str
@@ -193,6 +194,7 @@ def check_rules(
         findings.extend(check_defined_name(proposal, body, expected_links=links))
         findings.extend(check_thin(proposal, result))
         findings.extend(check_own_acceptance(proposal, body))
+        findings.extend(check_sibling_tests(proposal))
     for link in links:
         if link["section"] not in seen:
             why = f" ({link['reason']})" if link["reason"] else ""
@@ -202,6 +204,23 @@ def check_rules(
             ))
     findings.extend(check_cycle_cut(result))
     return _apply_exceptions(findings, listed)
+
+
+_SIBLING_EVIDENCE = re.compile(r"^sibling test of `([^`]+)`")
+
+
+def check_sibling_tests(proposal: dict) -> list[Finding]:
+    """Rule 8 (GRPH-2815). One source file brings at most three backend sibling tests."""
+    brought: dict[str, set[str]] = {}
+    for entry in proposal.get("touchpoint_evidence") or []:
+        matched = _SIBLING_EVIDENCE.match(entry.get("evidence") or "")
+        if matched and entry["path"].startswith("backend/tests/"):
+            brought.setdefault(matched.group(1).split("::", 1)[0], set()).add(entry["path"])
+    return [
+        Finding("8", _section(proposal),
+                f"`{source}` brings {len(tests)} sibling tests, and three is the most")
+        for source, tests in sorted(brought.items()) if len(tests) > 3
+    ]
 
 
 def check_frontend_layer(proposal: dict, result: dict) -> list[Finding]:

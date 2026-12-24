@@ -354,6 +354,33 @@ def no_host_vendor_binaries(request):
 
 
 @pytest.fixture(autouse=True)
+def pr_reads_as_the_fakes_speak(request, monkeypatch):
+    """Keep a test's PR status reads on the `gh pr view` / `gh pr list --head` argv its fake answers.
+
+    GRPH-2828 moved those reads to REST (`gbfleet.github_pulls`) and reuses them within a
+    cycle. Hundreds of merge, review and propose tests fake `gh` at the `pr view` argv and
+    assert the exact call sequence; what they test is the decision made on the answer, not the
+    transport. They keep that argv here, without reuse. The transport — REST endpoints, the
+    reuse, the shapes, and that no GraphQL read is made — is pinned in
+    `tests/test_github_graphql_budget.py`, which opts out with `@pytest.mark.rest_pr_reads`.
+    """
+    if request.node.get_closest_marker("rest_pr_reads"):
+        return
+    from gbfleet import github_pulls
+
+    def view(repo, selector, fields, run, *, timeout=60.0):
+        extra = {} if timeout == 60.0 else {"timeout": timeout}
+        return run(repo, "pr", "view", selector, "--json", fields, **extra)
+
+    def list_head(repo, branch, fields, run, *, limit=20, timeout=60.0):
+        return run(repo, "pr", "list", "--head", branch, "--state", "all",
+                   "--json", fields, "--limit", str(limit))
+
+    monkeypatch.setattr(github_pulls, "view", view)
+    monkeypatch.setattr(github_pulls, "list_head", list_head)
+
+
+@pytest.fixture(autouse=True)
 def roomy_machine(request, monkeypatch):
     """Pin `hostos.available_memory` unless a test asks for the real one.
 

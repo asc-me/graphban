@@ -950,8 +950,61 @@ def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
     return True
 
 
+#: Tail of the blocker `block_unpushable` writes (GRPH-2824). The server reads it too
+#: (`delegation.PUSH_HOLD_MARK`): this block is about the drain's token, so it does not end
+#: the builder's attempt as a failure.
+PUSH_HOLD_MARK = "[gbfleet push hold]"
+
+#: What the server's `unpushed` note says (`fleet._observation_receipt`).
+_UNPUSHED_NOTE = "was never pushed and the push failed"
+
+
+def push_hold_text(detail: str, remedy: str) -> str:
+    """The blocker a person reads when the token may not push the branch."""
+    return f"needs a person: {detail}; {remedy} {PUSH_HOLD_MARK}"
+
+
+def block_unpushable(client, item: str, branch: str, reason: str, agent_id: str = "") -> bool:
+    """Block `item` when `reason` is a push refused for workflow scope (GRPH-2824).
+
+    True when the block landed. The token is refused the same way on every retry, so a PR
+    wait never ends and a bounce sends back work that is not at fault. False for any other
+    refusal, and when the write was refused: the caller then reports it as before.
+    """
+    from . import doctor
+    probe = doctor.explain_push(1, reason)
+    if probe.cause != doctor.PUSH_WORKFLOW_SCOPE or client is None or not item:
+        return False
+    args: dict = {
+        "id": item,
+        "status": "blocked",
+        "blocker": push_hold_text(probe.detail, probe.remedy),
+        "evidence": [{"kind": "note", "detail": (
+            f"gbfleet: blocked, `{branch}` could not be pushed ({probe.cause}): "
+            f"{probe.detail}; {probe.remedy}. Not returned to the author.")}],
+    }
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        client.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("push_refused_unrecorded", item=item, branch=branch,
+                     detail=f"{item}: {probe.detail}; block refused: {exc}")
+        return False
+    observe.emit("push_refused_blocked", item=item, branch=branch, cause=probe.cause,
+                 detail=f"{item}: {branch} not pushed: {probe.detail}; {probe.remedy}")
+    return True
+
+
+def _refused_before(row: dict, branch: str) -> bool:
+    """Whether the row carries an `unpushed` note for `branch`, from this drain or another."""
+    return any(f"`{branch}` {_UNPUSHED_NOTE}" in str(entry.get("detail") or "")
+               for entry in row.get("evidence") or [] if isinstance(entry, dict))
+
+
 def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planner,
-                           logged: set, rows_moved: dict | None = None) -> str:
+                           logged: set, rows_moved: dict | None = None,
+                           refused: bool = False) -> str:
     """Push `branch` when it exists only in this clone (GRPH-1891). "" when fine, else why not.
 
     `gh pr create` on an unpushed branch dies with `Head ref must be a branch`, and the
@@ -966,19 +1019,32 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
     A push the remote refuses because the name carries another item's commits (GRPH-2479)
     is moved to a free name, the item's branch is pointed there, and the new name is put
     in `rows_moved[item]` so the caller proposes it instead of the other item's ref.
+
+    `refused` says an earlier push of this branch was refused. Until the remote is seen to
+    have the branch, that stands: a remote that did not answer, or a clone without the
+    branch, is not a reason to run `gh pr create` on it (GRPH-2824).
     """
     if rows_moved is None:
         rows_moved = {}
+    attempt_key = ("push_refused", item, branch)
+    refused = refused or attempt_key in logged
+    standing = (f"branch {branch} is not known to be on the remote and its last push was "
+                "refused") if refused else ""
+    pushed = None
     try:
-        if not wt_mod.branch_exists(repo, branch):
+        here = wt_mod.branch_exists(repo, branch)
+        if not here and not refused:
             return ""
         remote = wt_mod.remote_name(repo, branch)
         if not remote.known:
-            return ""
+            return standing
+        if not here:
+            return "" if remote.exists else standing
         # GRPH-2479. A name on the remote is not the same as this branch on the remote:
         # `create` reserves the name at the base, and another clone may have pushed its
         # own item under it. Only a remote tip that IS this tip needs no push.
         if remote.exists and remote.sha == _tip(repo, branch):
+            logged.discard(attempt_key)
             return ""
         pushed = wt_mod.push_branch(repo, branch, base)
         if pushed.rejected and item:
@@ -988,10 +1054,16 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
                     _record_moved(planner, item, branch, moved, repo, logged)
                     rows_moved[item] = moved.branch
                 return ""
+            if wt_mod.needs_workflow_scope(moved.reason):
+                pushed = moved
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
-        return ""
+        # A push that was refused stays refused when the move to a free name raised.
+        if pushed is None:
+            return standing
     if pushed.ok or pushed.skipped:
+        logged.discard(attempt_key)
         return ""
+    logged.add(attempt_key)
     why = (pushed.reason or "").strip() or "the push failed"
     key = ("unpushed", item, branch)
     if planner is not None and item and key not in logged:
@@ -1052,8 +1124,12 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
             ready.append(row)
             continue
         moved: dict = {}
-        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved)
+        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved,
+                                          refused=_refused_before(row, branch))
         if unpushed:
+            # GRPH-2824. Out of `review`, so neither a wait nor a reviewer: a person acts.
+            if block_unpushable(planner, item, branch, unpushed, agent_id):
+                continue
             _note_pr_wait(logged, item, unpushed)
             waiting.append(row)
             continue
@@ -1679,7 +1755,7 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
             return []
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
@@ -1964,9 +2040,9 @@ def failed_test_summary(repo: Path, branch: str) -> str:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
-            return ("failing test names unavailable: gh pr view failed "
+            return ("failing test names unavailable: the PR's checks could not be read "
                     f"({(done.stderr or '').strip()[:200]})")
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
     except (OSError, subprocess.SubprocessError, ValueError) as exc:

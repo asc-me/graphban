@@ -137,6 +137,12 @@ gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphba
   running uninstall again retries. The retry asks the server the removed unit named, saved in
   `<name>.revoke-server`; with no unit and no such file (a key kept by an earlier version) it
   asks no server and says to revoke the key by hand (GRPH-2800).
+  `drain remove <name>` follows the same rule (GRPH-2814): it revokes before it deletes, and a
+  revoke that fails removes the unit, keeps the env file and `<name>.key-id`, saves the server
+  in `<name>.revoke-server` and exits 1, so running it again retries. With no unit it asks
+  that saved server (whichever command saved it); with no unit and no such file it refuses
+  (exit 2), asks no server and changes nothing. A key listing the server does not answer also
+  changes nothing. The saved server is deleted with `<name>.key-id`.
 - `service status` prints a `key:` line naming the file the unit loads and whose it is,
   never the key itself.
 

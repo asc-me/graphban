@@ -69,6 +69,7 @@ packages = ["src/gbfleet", "src/gbagent"]
 testpaths = ["tests"]
 markers = [
     "real_memory: read the host's actual free memory instead of the pinned test value",
+    "rest_pr_reads: PR status reads go over REST as in production (GRPH-2828), not the gh pr argv the suite's fakes answer",
 ]
 # A per-test ceiling (GRPH-1928), and a higher one than the backend's 300s because this
 # suite waits on real vendor binaries with patience of its own: `tests/test_grok_seat.py`

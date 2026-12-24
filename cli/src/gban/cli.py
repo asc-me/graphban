@@ -2574,6 +2574,10 @@ def _poll(args) -> None:
         # `gban mcp` is started by Grok/Codex in whatever repository they open (GRPH-2686):
         # the same rule, and a pack write there would land in every adopted checkout.
         return
+    if args.command == "prd":
+        # `prd export --corpus` writes one file (GRPH-2829). The pack would plant skills and the
+        # receipt in the target checkout, which `git add -A` then commits.
+        return
     if args.command == "clean" and not args.apply:
         return  # a dry run changes nothing, agent files included
     if getattr(args, "dry_run", False):

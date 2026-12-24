@@ -123,6 +123,14 @@ the cause (`read_only_deploy_key`, `no_credential` or `other`), raises a `stalle
 `gbfleet service install` and `gbfleet drain create` run the same check before installing and
 print `push check: ...`; a failure is printed again as a `WARNING`, and the install goes ahead.
 
+The check cannot see one refusal. GitHub refuses a branch that changes a file under
+`.github/workflows/` when the token has no `workflow` scope, and it says so only on the real
+push, never on a dry run. The drain then blocks that item with a `needs a person` blocker and
+logs `push_refused_blocked`; the item is not sent back to its builder. Give the token the scope
+(`gh auth refresh -s workflow` for a `gh` login, the token's settings page for a personal access
+token, the Workflows write permission for a GitHub App) and move the item back to `review`, or
+push the branch yourself.
+
 One GitHub deploy key cannot be attached to two repositories. Two clones on one host with two
 deploy keys need two SSH `Host` aliases in `~/.ssh/config` (each with `HostName github.com` and
 its own `IdentityFile`, plus `IdentitiesOnly yes`), and each clone's remote uses its alias;
