@@ -305,12 +305,10 @@ DECLARE = (
 #: review cycle and an attempt. The check runs here, while the child is alive, so it fixes them
 #: in the same pass; a gate after the child exits can only send the item back to `next`.
 PREREVIEW = (
-    "Before you move the item to review, run `gbfleet prereview` in your worktree. It fetches "
-    "the trunk, checks your branch merges into it, and runs the bandit scan CI runs on the "
-    "files you changed. Exit 1 names conflicted files, or findings as file:line rule: merge "
-    "the trunk in and resolve, or fix the finding, commit, and run it again — do NOT move to "
-    "review until it passes. Exit 2 means a check could not run: say which in the item's "
-    "evidence when you hand off.\n"
+    "Then run `gbfleet prereview` in your worktree: it checks your branch merges into the "
+    "fresh trunk and runs CI's bandit scan on the files you changed. Exit 1 names conflicted "
+    "files or findings: fix them, commit and rerun — do NOT move to review until it passes. "
+    "Exit 2 means a check could not run: say which in the item's evidence.\n"
 )
 
 

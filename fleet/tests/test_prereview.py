@@ -13,7 +13,9 @@ from pathlib import Path
 
 from gbfleet import cli
 from gbfleet import worktree as wt_mod
-from gbfleet.seat import BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION, INSTRUCTION, PREREVIEW
+from gbfleet.seat import (
+    BATCH_INSTRUCTION, BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION, INSTRUCTION, PREREVIEW,
+)
 
 _CFG = ["-c", "user.email=a@b.c", "-c", "user.name=t"]
 
@@ -143,5 +145,5 @@ def test_a_clean_branch_passes(tmp_path, capsys, monkeypatch):
 
 def test_every_worker_brief_tells_the_child_to_run_it_before_review():
     assert "gbfleet prereview" in PREREVIEW
-    for tmpl in (INSTRUCTION, BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION):
+    for tmpl in (INSTRUCTION, BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION, BATCH_INSTRUCTION):
         assert PREREVIEW in tmpl
