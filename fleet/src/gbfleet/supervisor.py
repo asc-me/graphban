@@ -3175,6 +3175,20 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         # The call. Returning empty here releases a builder that is waiting on CI
         # for the head it just pushed, and the drain starts another child.
         return _kept_for_own_ci(client, child)
+    problems = _prereview_problems(tree, child)
+    if problems:
+        # GRPH-2903: the child is told what to fix; the hand-off to review waits.
+        for item_id in child.held_items:
+            if _lease_holder(client, item_id) != child.agent_id:
+                continue
+            try:
+                client.call("update_item", id=item_id, agent_id=child.agent_id,
+                            evidence=[{"kind": "note", "detail":
+                                       f"gbfleet: not moved to review: {problems}"}])
+            except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                wave.failures.append(f"{child.branch}: note on {item_id} failed ({exc})")
+        wave.failures.append(f"{child.branch}: not handed to review: {problems}")
+        return moved
     for item_id in child.held_items:
         if _lease_holder(client, item_id) != child.agent_id:
             continue
@@ -3187,6 +3201,27 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             wave.failures.append(f"{child.branch}: move {item_id} to review failed ({exc})")
     return moved
+
+
+def _prereview_problems(tree: Worktree, child: Child) -> str:
+    """What the branch would fail on in review: a trunk conflict or a bandit finding (GRPH-2903).
+
+    Empty when clean. A check that cannot run is not a problem here; CI is the backstop.
+    """
+    parts: list[str] = []
+    try:
+        ref, files = wt_mod.prereview_conflicts(tree.repo, child.branch)
+        if files:
+            parts.append(f"{child.branch} conflicts with {ref} in {_shown(files)}; "
+                         "merge it in and resolve")
+        worktree = getattr(child, "worktree", None) or getattr(tree, "path", None)
+        base = getattr(child, "base", "")
+        found = wt_mod.bandit_findings(worktree, base) if worktree and base else []
+        if found:
+            parts.append("bandit: " + "; ".join(found[:5]))
+    except Exception:  # noqa: BLE001 — an unreadable check never blocks the hand-off
+        return ""
+    return " | ".join(parts)
 
 
 def _lease_holder(client: Graphban, item_id: str) -> str | None:

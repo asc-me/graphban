@@ -4141,3 +4141,75 @@ def _merged_into(repo: Path | str, wave: str, trunk: str) -> set[str]:
         # Unknown is not "in trunk": every branch then needs a PR head to go.
         return set()
     return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+# GRPH-2903: the two things a builder can see before review that cost a whole review cycle
+# when it does not — a branch that conflicts with the trunk, and a bandit finding CI would fail.
+
+def prereview_conflicts(repo: Path | str, branch: str, base_ref: str = "") -> tuple[str, list[str]]:
+    """Fetch the trunk, then name the files `branch` conflicts with there.
+
+    Returns (ref, files). Files are empty on a clean merge, and also when the check could
+    not be made: a handoff gate that refuses on "could not ask" would strand every item
+    whenever the remote is down, and CI's own merge check still stands behind it.
+    """
+    remote = remote_for(repo)
+    ref = base_ref or default_ref(repo, remote)
+    if not ref or not remote:
+        return "", []
+    refresh_ref(repo, remote, ref)
+    return ref, conflicted_paths(repo, ref, branch) or []
+
+
+def bandit_findings(worktree: Path | str, base: str) -> list[str]:
+    """Bandit findings on the python files changed since `base`, as `file:line RULE text`.
+
+    Runs at each component's own config (the nearest `pyproject.toml` with `[tool.bandit]`,
+    as `scripts/scan_ci.py` does) and skips the dirs that config excludes. No bandit on the
+    PATH, or output that cannot be read, is an empty list: not a finding.
+    """
+    import json
+    import shutil
+
+    if not shutil.which("bandit"):
+        return []
+    root = Path(worktree)
+    changed = changed_paths(root, base, "HEAD") or []
+    by_component: dict[Path, list[str]] = {}
+    for name in changed:
+        path = root / name
+        if not name.endswith(".py") or not path.is_file():
+            continue
+        comp = path.parent
+        while comp != root.parent:
+            cfg = comp / "pyproject.toml"
+            if cfg.is_file() and "[tool.bandit" in cfg.read_text(encoding="utf-8"):
+                break
+            if comp == root:
+                comp = root.parent
+                break
+            comp = comp.parent
+        else:
+            continue
+        if comp == root.parent:
+            continue
+        if Path(name).parts[len(comp.relative_to(root).parts):][:1] in (("tests",), (".venv",)):
+            continue
+        by_component.setdefault(comp, []).append(str(path))
+    found: list[str] = []
+    for comp, files in by_component.items():
+        proc = subprocess.run(
+            ["bandit", "-c", "pyproject.toml", "-f", "json", "-q", *files],
+            cwd=str(comp), capture_output=True, text=True,
+        )
+        try:
+            results = json.loads(proc.stdout).get("results") or []
+        except (ValueError, AttributeError):
+            continue
+        for r in results:
+            try:
+                shown = Path(r["filename"]).resolve().relative_to(root.resolve())
+            except (ValueError, KeyError):
+                shown = r.get("filename")
+            found.append(f"{shown}:{r.get('line_number')} {r.get('test_id')} {r.get('issue_text')}")
+    return found
