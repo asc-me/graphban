@@ -1204,28 +1204,6 @@ def update_config(db: Session, project_id: str, fields: dict) -> PlatformConfig:
     return cfg
 
 
-def connect_github(db: Session, project_id: str, *, account: str, repo: str) -> PlatformConfig:
-    cfg = get_config(db, project_id)
-    cfg.github_connected = True
-    cfg.github_account = account
-    cfg.github_repo = repo
-    cfg.github_scope = "repo · read/write"
-    db.commit()
-    db.refresh(cfg)
-    return cfg
-
-
-def disconnect_github(db: Session, project_id: str) -> PlatformConfig:
-    cfg = get_config(db, project_id)
-    cfg.github_connected = False
-    cfg.github_account = ""
-    cfg.github_repo = ""
-    cfg.github_scope = ""
-    db.commit()
-    db.refresh(cfg)
-    return cfg
-
-
 def connect_gdrive(db: Session, project_id: str, *, account: str, folder: str) -> PlatformConfig:
     cfg = get_config(db, project_id)
     cfg.gdrive_connected = True
