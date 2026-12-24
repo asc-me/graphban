@@ -6,7 +6,10 @@ and keeps the sibling's review state; a conflict pushes nothing and goes to a ch
 hunks and both items' acceptance; a live child, or a remote someone else moved, is left.
 
 Sabotage: make `rebase_branch` skip the push -> the clean test fails; drop the `_live_on`
-check -> the live-child test fails.
+check -> the live-child test fails; put the remote in front of the base again
+(`origin/origin/main`) -> the loop test and every test that rebases fail; mark a failed
+rebase as acted on, or drop its note -> the failed-rebase test fails; forget the head this
+run pushed -> the second-merge test fails.
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ from types import SimpleNamespace
 from gbfleet import until_review as ur
 
 _CFG = ["-c", "user.email=a@b.c", "-c", "user.name=t"]
+#: The trunk ref as `until._loop` holds it: `wave_base.ref`, already remote-qualified.
+BASE = "origin/main"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -106,7 +111,7 @@ def test_a_clean_rebase_is_pushed_and_keeps_the_review_state(tmp_path):
     sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[_row()])
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()])
 
     assert [g.outcome for g in got] == [ur.REBASE_CLEAN]
     assert got[0].shared == ("shared.txt",)
@@ -128,7 +133,7 @@ def test_a_sibling_that_shares_no_file_is_left_alone(tmp_path):
     sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[_row()])
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()])
 
     assert got == [] and planner.updates() == []
     assert _remote_tip(repo, "gb/sib") == old
@@ -142,7 +147,7 @@ def test_a_conflict_pushes_nothing_and_goes_to_a_child_with_the_hunks(tmp_path):
                                   "description": "x\n## Acceptance\n- merged keeps A\n"}})
     row = _row(desc="y\n## Acceptance\n- sibling keeps B\n\n---\ncontext")
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[row])
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[row])
 
     assert [g.outcome for g in got] == [ur.REBASE_CONFLICT]
     assert got[0].files == ("shared.txt",)
@@ -165,7 +170,7 @@ def test_a_conflict_already_handed_off_is_not_handed_off_again(tmp_path):
     row = _row(status="next", evidence=[{"kind": "note", "detail": said}])
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[row])
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[row])
 
     assert [g.outcome for g in got] == [ur.REBASE_HANDED]
     assert planner.updates() == []
@@ -179,7 +184,7 @@ def test_a_sibling_with_a_live_child_is_not_rebased(tmp_path):
                             process=SimpleNamespace(poll=lambda: None))
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha),
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha),
                              rows=[_row(status="in_progress")], live=[child])
 
     assert [g.outcome for g in got] == [ur.REBASE_LIVE]
@@ -198,7 +203,7 @@ def test_a_branch_someone_else_moved_is_named_and_left(tmp_path):
     row = _row(evidence=[{"kind": "note", "detail": f"gbfleet: head is {first}"}])
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[row])
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[row])
 
     assert [g.outcome for g in got] == [ur.REBASE_MOVED]
     assert "moved by someone else" in got[0].reason
@@ -226,10 +231,10 @@ def test_a_merge_is_acted_on_once(tmp_path):
     _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
     sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
     planner = _Planner()
-    done: set = set()
+    state = ur.RebaseState()
 
-    first = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[_row()], done=done)
-    again = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[_row()], done=done)
+    first = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+    again = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
 
     assert len(first) == 1 and again == [] and len(planner.updates()) == 1
 
@@ -240,7 +245,7 @@ def test_a_sibling_another_drain_owns_is_not_rebased(tmp_path):
     sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[_row()],
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()],
                              owns=lambda r: r.get("prd_id") == "OTHER")
 
     assert got == [] and _remote_tip(repo, "gb/sib") == old
@@ -251,7 +256,7 @@ def test_a_merge_that_did_not_land_moves_nothing(tmp_path):
     _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main",
+    got = ur.rebase_siblings(planner, repo, BASE,
                              {"MRG-1": SimpleNamespace(ok=False, commit="")}, rows=[_row()])
 
     assert got == [] and planner.calls == []
@@ -265,7 +270,7 @@ def test_a_sibling_in_review_under_a_live_reviewer_is_rebased(tmp_path):
                                process=SimpleNamespace(poll=lambda: None))
     planner = _Planner()
 
-    got = ur.rebase_siblings(planner, repo, "main", _merged(sha), rows=[_row()],
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()],
                              live=[reviewer])
 
     assert [g.outcome for g in got] == [ur.REBASE_CLEAN]
@@ -279,7 +284,319 @@ def test_an_exited_child_does_not_hold_the_rebase(tmp_path):
     gone = SimpleNamespace(branch="gb/sib", held_items=["SIB-1"],
                            process=SimpleNamespace(poll=lambda: 0))
 
-    got = ur.rebase_siblings(_Planner(), repo, "main", _merged(sha),
+    got = ur.rebase_siblings(_Planner(), repo, BASE, _merged(sha),
                              rows=[_row(status="in_progress")], live=[gone])
 
     assert [g.outcome for g in got] == [ur.REBASE_CLEAN]
+
+
+# ---- the wiring: `until._loop` calls it with the ref it holds -------------------------------
+
+def _loop_box(items, calls):
+    """The planner and supervisor of a `--line` run whose board holds `items` and nothing
+    to spawn."""
+    import json
+
+    import httpx
+
+    from gbfleet.client import ALLOWED_TOOLS, Graphban
+    from gbfleet.until import PLANNER_TOOLS
+    from tests.test_merge_after_sign_off import _stored
+    from tests.test_supervisor import KEY
+    from tests.test_until import _error, _mcp
+    from conftest import telemetry_ack
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/drain-host":
+            return httpx.Response(200, json={"accepted": True})
+        if request.url.path == "/api/fleet/merger-lease":
+            return httpx.Response(200, json={"held": True, "in_drain": False, "drain": None,
+                                             "holder": None, "expires_at": None,
+                                             "released": False})
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
+        body = json.loads(request.content)
+        tool = body["params"]["name"]
+        args = body["params"].get("arguments") or {}
+        rid = body["id"]
+        calls.append((tool, args))
+        if tool == "register_agent":
+            return _mcp({"agent_id": "GRPH-P1", "active_role": "planner",
+                         "eligible_roles": ["planner"], "tools_off_limits": []}, rid)
+        if tool == "get_item_details":
+            row = items.get(args.get("id"))
+            return _mcp(dict(row), rid) if row else _error("not_found", "no such item", rid)
+        if tool == "update_item":
+            it = items[args["id"]]
+            it.setdefault("evidence", []).extend(_stored(args.get("evidence")))
+            if args.get("status"):
+                it["status"] = args["status"]
+            return _mcp({"id": args["id"]}, rid)
+        if tool == "search_items":
+            rows = [dict(r) for r in items.values()
+                    if not args.get("status") or r["status"] == args["status"]]
+            if args.get("line_id"):
+                rows = [r for r in rows if r.get("line_id") == args["line_id"]]
+            if args.get("hold"):
+                rows = [{"id": r["id"], "status": r["status"], "line_id": r.get("line_id"),
+                         "review_claimed_by": "", "blocked_by": []} for r in rows]
+            return _mcp({"results": rows}, rid)
+        if tool == "collision_clusters":
+            return _mcp({"clusters": [], "total": 0}, rid)
+        if tool == "propose_allocation":
+            return _mcp({"workers": 0, "reviewers": 0, "mapping": [], "rationale": "f"}, rid)
+        if tool == "retire_wave":
+            return _mcp({"seats_revoked": 0, "agents": 0}, rid)
+        if tool == "get_context":
+            return _mcp({"maintenance_line": {"id": "L1", "key": "L1"},
+                         "gitops": {"merge_method": {"value": None, "source": "unmeasured"}}},
+                        rid)
+        if tool == "fleet_status":
+            return _mcp({"agents": [], "release_ref": {"ref": None, "source": "unmeasured"},
+                         "drains": []}, rid)
+        return _mcp({}, rid)
+
+    transport = httpx.MockTransport(handler)
+    return (Graphban("http://gb.invalid", KEY, allowed=PLANNER_TOOLS, transport=transport),
+            Graphban("http://gb.invalid", KEY, allowed=ALLOWED_TOOLS, transport=transport))
+
+
+def test_the_drain_loop_rebases_a_sibling_when_a_merge_lands(
+        tmp_path, scripts, state, monkeypatch):
+    """`until._loop` itself makes the call, with the base it holds: `wave_base.ref`, which
+    is `origin/main`. Putting the remote in front of that ref again resolves nothing, and
+    every sibling then comes back `failed` with nothing pushed."""
+    from gbfleet import propose as propose_mod
+    from gbfleet import supervisor as sup
+    from gbfleet import until as until_mod
+    from tests.test_supervisor import KEY, _factory
+
+    _, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+    items = {"SIB-1": dict(_row(status="next"), line_id="L1", touchpoints=["shared.txt"],
+                           pr=None)}
+    calls: list = []
+    planner, supervisor = _loop_box(items, calls)
+
+    def tick(self, wave, **kw):
+        """The merger landed MRG-1 this tick: `sha` is its merge commit on the trunk."""
+        if "MRG-1" in wave.merged:
+            return False
+        wave.merged["MRG-1"] = propose_mod.Merged(item="MRG-1", commit=sha, ok=True)
+        return True
+
+    monkeypatch.setattr(sup.Merger, "tick", tick)
+    monkeypatch.setattr(until_mod, "record_repo", lambda *a, **k: "")
+    monkeypatch.setattr(until_mod, "foreign_record", lambda *a, **k: None)
+    monkeypatch.setattr("gbfleet.worktree.gh_can_read_prs", lambda *a, **k: True)
+    polls = {"n": 0}
+
+    def sleep(_):
+        polls["n"] += 1
+        assert polls["n"] <= 40, "the loop did not finish after 40 polls"
+
+    until_mod.run(
+        repo, _factory(scripts, "works_then_exits"), planner, supervisor, api_key=KEY,
+        server="http://gb.invalid", adapter="fake", state=state, workspace=tmp_path / "ws",
+        poll=0, sleep=sleep, empty_ticks=3,
+        limits=sup.Limits(max_workers=1, max_children=3), merge=True, line="L1",
+        base_branch="main",
+    )
+
+    tip = _remote_tip(repo, "gb/sib")
+    assert tip != old, "the loop left the sibling branch where it was"
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", sha, tip],
+                          cwd=repo).returncode == 0
+    notes = [e["detail"] for e in items["SIB-1"]["evidence"]]
+    assert any(f"gbfleet: head is {tip}" in n and "onto origin/main" in n for n in notes)
+    assert not any("origin/origin" in n for n in notes)
+    assert items["SIB-1"]["status"] == "next"
+
+
+# ---- a rebase that could not be done, and a head this run moved ------------------------------
+
+def _refuse_pushes(remote: Path, branch: str) -> Path:
+    """The remote refuses every push to `branch`, the way a protected branch does."""
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nwhile read old new ref; do\n"
+                    f"  [ \"$ref\" = \"refs/heads/{branch}\" ] && exit 1\ndone\nexit 0\n")
+    hook.chmod(0o755)
+    return hook
+
+
+def test_a_failed_rebase_is_said_on_the_item_once_and_tried_again(tmp_path):
+    remote, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+    hook = _refuse_pushes(remote, "gb/sib")
+    planner, state = _Planner(), ur.RebaseState()
+
+    first = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+    again = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+
+    # A refusal is not somebody else's push: the branch is where the drain recorded it.
+    assert [g.outcome for g in first] == [ur.REBASE_FAILED]
+    assert [g.outcome for g in again] == [ur.REBASE_FAILED]
+    assert _remote_tip(repo, "gb/sib") == old
+    (update,) = planner.updates()
+    assert "status" not in update
+    note = update["evidence"][0]["detail"]
+    assert ur.REBASE_FAILED_MARK in note and "MRG-1 merged" in note and old[:12] in note
+    assert "push refused" in note
+
+    hook.unlink()
+    third = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+
+    assert [g.outcome for g in third] == [ur.REBASE_CLEAN]
+    assert _remote_tip(repo, "gb/sib") == third[0].head != old
+    fourth = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+    assert fourth == []
+
+
+def test_a_failure_a_restarted_drain_already_noted_is_not_noted_again(tmp_path):
+    remote, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+    _refuse_pushes(remote, "gb/sib")
+    said = f"{ur.REBASE_FAILED_MARK} after MRG-1 merged: gb/sib at {old[:12]} was not rebased"
+    planner = _Planner()
+
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha),
+                             rows=[_row(evidence=[{"kind": "note", "detail": said}])])
+
+    assert [g.outcome for g in got] == [ur.REBASE_FAILED] and planner.updates() == []
+
+
+def test_two_merges_in_one_tick_do_not_read_the_drains_own_push_as_moved(tmp_path):
+    """Both merges share a file with the sibling and the row is read once, so its
+    `gbfleet: head is` note is the head from before the first rebase."""
+    _, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    one = _merge_to_main(repo, "shared.txt", _edit({2: "first merge\n"}))
+    two = _merge_to_main(repo, "shared.txt", _edit({2: "first merge\n", 9: "second merge\n"}))
+    row = _row(evidence=[{"kind": "note", "detail": f"gbfleet: head is {old}"}])
+    planner = _Planner()
+
+    got = ur.rebase_siblings(planner, repo, BASE,
+                             {**_merged(one, "MRG-1"), **_merged(two, "MRG-2")}, rows=[row])
+
+    assert [g.outcome for g in got] == [ur.REBASE_CLEAN]
+    tip = _remote_tip(repo, "gb/sib")
+    for sha in (one, two):
+        assert subprocess.run(["git", "merge-base", "--is-ancestor", sha, tip],
+                              cwd=repo).returncode == 0
+    assert len(planner.updates()) == 1
+
+
+def test_a_second_merge_rebases_the_head_this_run_pushed(tmp_path):
+    """The row still carries the note from before the first rebase (a stale read, or a
+    note the server refused). The head on the remote is the one this run pushed."""
+    _, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    row = _row(evidence=[{"kind": "note", "detail": f"gbfleet: head is {old}"}])
+    planner, state = _Planner(), ur.RebaseState()
+    one = _merge_to_main(repo, "shared.txt", _edit({2: "first merge\n"}))
+    first = ur.rebase_siblings(planner, repo, BASE, _merged(one, "MRG-1"), rows=[row],
+                               state=state)
+    two = _merge_to_main(repo, "shared.txt", _edit({2: "first merge\n", 9: "second merge\n"}))
+
+    second = ur.rebase_siblings(planner, repo, BASE,
+                                {**_merged(one, "MRG-1"), **_merged(two, "MRG-2")},
+                                rows=[row], state=state)
+
+    assert [g.outcome for g in first] == [ur.REBASE_CLEAN]
+    assert [g.outcome for g in second] == [ur.REBASE_CLEAN]
+    assert second[0].old == first[0].head
+    assert _remote_tip(repo, "gb/sib") == second[0].head
+
+
+def test_a_base_that_does_not_resolve_is_said_and_asked_again(tmp_path, monkeypatch):
+    _, repo = _setup(tmp_path)
+    old = _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+    events: list = []
+    monkeypatch.setattr(ur.observe, "emit", lambda event, **kw: events.append((event, kw)))
+    planner, state = _Planner(), ur.RebaseState()
+
+    got = ur.rebase_siblings(planner, repo, "origin/origin/main", _merged(sha),
+                             rows=[_row()], state=state)
+
+    assert got == [] and _remote_tip(repo, "gb/sib") == old
+    (said,) = [kw["detail"] for event, kw in events if event == "sibling_rebase_unresolved"]
+    assert "origin/origin/main does not resolve" in said and "MRG-1" in said
+    # Not marked as looked at: the same merge is acted on once the ref is right.
+    later = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+    assert [g.outcome for g in later] == [ur.REBASE_CLEAN]
+
+
+def test_a_status_that_could_not_be_read_is_read_again(tmp_path):
+    """The `review` listing fails on the first pass. The merge is not marked as looked at,
+    so the sibling in review is rebased on the next one."""
+    from gbfleet.client import ServerUnreachable
+
+    _, repo = _setup(tmp_path)
+    _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+
+    class _Flaky(_Planner):
+        down = True
+
+        def call(self, name, **kw):
+            if name == "search_items":
+                if kw.get("status") == "review":
+                    if self.down:
+                        raise ServerUnreachable("no reply", tool="search_items")
+                    return {"results": [_row()]}
+                return {"results": []}
+            return super().call(name, **kw)
+
+    planner, state = _Flaky(), ur.RebaseState()
+    first = ur.rebase_siblings(planner, repo, BASE, _merged(sha), state=state)
+    planner.down = False
+    second = ur.rebase_siblings(planner, repo, BASE, _merged(sha), state=state)
+
+    assert first == []
+    assert [g.outcome for g in second] == [ur.REBASE_CLEAN]
+
+
+def test_a_failure_whose_note_was_refused_is_noted_on_the_next_pass(tmp_path):
+    from gbfleet.client import ServerUnreachable
+
+    remote, repo = _setup(tmp_path)
+    _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+    _refuse_pushes(remote, "gb/sib")
+
+    class _Down(_Planner):
+        down = True
+
+        def call(self, name, **kw):
+            if name == "update_item" and self.down:
+                raise ServerUnreachable("no reply", tool="update_item")
+            return super().call(name, **kw)
+
+    planner, state = _Down(), ur.RebaseState()
+    ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+    assert planner.updates() == []
+    planner.down = False
+    ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+
+    (update,) = planner.updates()
+    assert ur.REBASE_FAILED_MARK in update["evidence"][0]["detail"]
+
+
+def test_a_failed_sibling_that_left_the_board_is_not_tried_for_ever(tmp_path):
+    remote, repo = _setup(tmp_path)
+    _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "merged change\n"}))
+    _refuse_pushes(remote, "gb/sib")
+    planner, state = _Planner(), ur.RebaseState()
+
+    ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_row()], state=state)
+    assert state.retry == {("MRG-1", "SIB-1")}
+    gone = ur.rebase_siblings(planner, repo, BASE, _merged(sha),
+                              rows=[_row(status="done")], state=state)
+
+    assert gone == [] and state.retry == set()

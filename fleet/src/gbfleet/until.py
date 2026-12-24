@@ -110,7 +110,7 @@ from .until_review import (
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
-    forget_review_reads, REVIEW_REFUSED, rebase_siblings,
+    forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -1833,8 +1833,8 @@ def _loop(
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
-    #: GRPH-2842. (merged item, sibling) pairs whose rebase this run already acted on.
-    rebased: set = set()
+    #: GRPH-2842. The sibling rebases this run already made, and the ones to try again.
+    rebased = RebaseState()
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -2472,11 +2472,12 @@ def _loop(
             # GRPH-2842. Every open sibling that shares a file with what just merged is
             # rebased onto the new trunk before its next CI run. One with a live child is
             # left to that child; a conflict goes to a child with the hunks.
+            # `base` is the wave's ref as resolved, `origin/<branch>`, and is passed as is.
             rebase_siblings(
                 planner, repo, base, wave.merged, live=live, remote=remote,
                 owns=(drain.owns if drain is not None
                       else (lambda r: _in_wave_scope(r, prd, line))),
-                agent_id=agent_id, done=rebased)
+                agent_id=agent_id, state=rebased)
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
             # or holds it on whatever is still missing. A dependency that is not done

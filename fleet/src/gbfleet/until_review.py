@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from . import drain_outcome as outcome_mod
@@ -800,6 +800,30 @@ REBASE_FAILED = "failed"
 HUNK_CAP = 6000
 #: The marker a handoff note carries, so a later pass (or a restarted drain) sees it.
 REBASE_CONFLICT_MARK = "gbfleet: rebase conflict"
+#: The marker of the note a rebase that could not be attempted or pushed leaves on the item.
+REBASE_FAILED_MARK = "gbfleet: rebase not done"
+
+
+@dataclass
+class RebaseState:
+    """What one drain run remembers about the sibling rebases it has made.
+
+    Held by the loop across ticks. A row is read from the server once per pass and its notes
+    can be older than what this run did a moment ago, so what this run did is kept here.
+    """
+
+    #: Merged items whose siblings were all read. A branch cut later already carries the merge.
+    read: set = field(default_factory=set)
+    #: `(merged, sibling)` pairs that are settled: rebased, handed off, or left on purpose.
+    acted: set = field(default_factory=set)
+    #: `(merged, sibling)` pairs whose rebase failed. They are tried again on the next pass.
+    retry: set = field(default_factory=set)
+    #: `(merged, sibling, head)` failures already noted on the item, so a retry that fails
+    #: the same way does not write the note again.
+    noted: set = field(default_factory=set)
+    #: Branch to the head this run last pushed to it. A branch standing there was moved by
+    #: this drain, whatever the row's older `gbfleet: head is` note says.
+    pushed: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -941,7 +965,11 @@ def rebase_branch(repo: Path, branch: str, onto: str, lease: str, *,
                     f"{head}:{ref}")
         if pushed.returncode != 0:
             text = (pushed.stderr or pushed.stdout or "").strip()
-            if "stale info" in text or "rejected" in text or "fetch first" in text:
+            # Asked of the remote, not read off git's wording: a hook or a protected branch
+            # also says "rejected", and that is a refusal, not somebody else's push.
+            there = _g(repo, "ls-remote", remote, ref)
+            tip = (there.stdout or "").split()[0] if (there.stdout or "").strip() else ""
+            if there.returncode == 0 and not _same_head(tip, lease):
                 return (REBASE_MOVED, lease, (), "",
                         f"{remote}/{branch} is no longer at {lease[:12]}; moved by someone "
                         "else, not pushed")
@@ -1025,17 +1053,51 @@ def _note_clean(planner: Graphban, got: SiblingRebase, base: str, agent_id: str)
     return True
 
 
-def _sibling_rows(planner: Graphban) -> list[dict]:
-    """Open rows with a branch. A status whose read failed is left out, not read as empty."""
+def _failure_noted(row: dict, merged: str, head: str) -> bool:
+    """True when the item already carries the note for this failure at this head."""
+    want = f"{REBASE_FAILED_MARK} after {merged} merged"
+    for entry in row.get("evidence") or []:
+        detail = str(entry.get("detail") or "") if isinstance(entry, dict) else ""
+        if want in detail and head[:12] in detail:
+            return True
+    return False
+
+
+def _note_failed(planner: Graphban, got: SiblingRebase, base: str, agent_id: str) -> bool:
+    """Record a rebase that was not done, so the item says so and not only the drain log."""
+    detail = (f"{REBASE_FAILED_MARK} after {got.merged} merged: {got.branch} at "
+              f"{got.old[:12]} was not rebased onto {base}: {got.reason or 'no reason given'}. "
+              "The branch is unchanged and nothing was pushed. This drain tries again when "
+              "the next merge lands.")
+    args: dict = {"id": got.item, "evidence": [{"kind": "note", "detail": detail}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch,
+                     detail=f"{got.item}: rebase not done; note refused: {exc}")
+        return False
+    return True
+
+
+def _sibling_rows(planner: Graphban) -> tuple[list[dict], list[str]]:
+    """Open rows with a branch, and the statuses whose read failed.
+
+    A status that could not be read is named, not read as empty: the caller does not treat
+    the merge as looked at until every status answered.
+    """
     rows: list[dict] = []
+    unread: list[str] = []
     for status in SIBLING_STATUSES:
         try:
             got = planner.call("search_items", status=status, fields="full", limit=10_000)
         except (ToolFailed, NotPermitted, ServerUnreachable):
+            unread.append(status)
             continue
         rows.extend(r for r in (got or {}).get("results") or []
                     if isinstance(r, dict) and r.get("id") and r.get("branch"))
-    return rows
+    return rows, unread
 
 
 def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
@@ -1043,37 +1105,56 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
                     rows: list[dict] | None = None,
                     owns: Callable[[dict], bool] | None = None,
                     agent_id: str = "",
-                    done: set | None = None) -> list[SiblingRebase]:
+                    state: RebaseState | None = None) -> list[SiblingRebase]:
     """Rebase every open sibling branch that shares a file with an item that just merged.
 
-    `merged` is item id to its `Merged`; only an `ok` one with a merge commit counts. `owns`
-    is this drain's scope: a sibling another drain owns is that drain's to rebase. `done`
-    is the `(merged, sibling)` pairs already acted on this run, so one merge is acted on
-    once per sibling.
+    `base` is the trunk ref exactly as the loop holds it, `wave_base.ref`: already
+    remote-qualified (`origin/main`), the form `Merger` and `refresh_ref` take. It is used
+    as it is; the remote is not put in front of it again. `merged` is item id to its
+    `Merged`; only an `ok` one with a merge commit counts. `owns` is this drain's scope: a
+    sibling another drain owns is that drain's to rebase. `state` is what this run already
+    did, so one merge is acted on once per sibling and a failed rebase is tried again.
     """
     repo = Path(repo)
-    done = done if done is not None else set()
+    state = state if state is not None else RebaseState()
     out: list[SiblingRebase] = []
     landed = {k: got for k, got in (merged or {}).items()
               if getattr(got, "ok", False) and getattr(got, "commit", "")}
     if not landed or not base:
         return out
-    onto = f"{remote}/{base}"
-    for merged_id, got in landed.items():
-        if (merged_id, "*") in done:
-            continue
+    todo = [k for k in landed
+            if k not in state.read or any(pair[0] == k for pair in state.retry)]
+    if not todo:
+        return out
+    if not _sha(repo, base):
+        # Nothing is marked as looked at: the next pass asks again.
+        observe.emit("sibling_rebase_unresolved", merged=todo,
+                     detail=f"{base} does not resolve in {repo}; the siblings of "
+                            f"{', '.join(todo)} were not rebased")
+        return out
+    unread: list[str] = []
+    for merged_id in todo:
+        got = landed[merged_id]
         changed = set(merged_files(repo, got.commit))
         if not changed:
             continue
-        # A branch cut after this merge already carries it, so the merge is read once.
-        done.add((merged_id, "*"))
         if rows is None:
-            rows = _sibling_rows(planner)
+            rows, unread = _sibling_rows(planner)
+            if unread:
+                observe.emit("sibling_rebase_unread", merged=todo,
+                             detail=f"items in {', '.join(unread)} could not be read; their "
+                                    "branches are not known to be rebased and are read "
+                                    "again on the next pass")
+        seen = merged_id in state.read
+        failing: set = set()
         merged_row: dict | None = None
         for row in rows:
             item = str(row.get("id") or "")
             branch = str(row.get("branch") or "")
-            if not branch or item == merged_id or (merged_id, item) in done:
+            pair = (merged_id, item)
+            if not branch or item == merged_id or pair in state.acted:
+                continue
+            if seen and pair not in state.retry:
                 continue
             if str(row.get("status") or "") not in SIBLING_STATUSES:
                 continue
@@ -1084,11 +1165,18 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
             fetched = _sha(repo, f"{remote}/{branch}")
             if not fetched:
                 continue
+            if _g(repo, "merge-base", "--is-ancestor", got.commit, fetched).returncode == 0:
+                # Cut or rebased after this merge: it already carries it.
+                state.acted.add(pair)
+                state.retry.discard(pair)
+                continue
             shared = tuple(sorted(changed & set(branch_files(repo, fetched, f"{got.commit}^1"))))
             if not shared:
                 continue
-            done.add((merged_id, item))
             lease = recorded_head(row, fetched)
+            if state.pushed.get(branch) == fetched:
+                # This run pushed that head; the row's note is the older one.
+                lease = fetched
             known = dict(item=item, branch=branch, merged=merged_id, shared=shared)
             if _live_on(live or [], item, branch):
                 res = SiblingRebase(**known, outcome=REBASE_LIVE, old=lease,
@@ -1104,10 +1192,11 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
                                            "this head")
             else:
                 outcome, head, files, hunks, why = rebase_branch(
-                    repo, branch, onto, fetched, remote=remote)
+                    repo, branch, base, fetched, remote=remote)
                 res = SiblingRebase(**known, outcome=outcome, old=fetched, head=head,
                                     files=files, hunks=hunks, reason=why)
                 if outcome == REBASE_CLEAN:
+                    state.pushed[branch] = head
                     _note_clean(planner, res, base, agent_id)
                 elif outcome == REBASE_CONFLICT:
                     if merged_row is None:
@@ -1116,12 +1205,30 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
                         except (ToolFailed, NotPermitted, ServerUnreachable):
                             merged_row = {}
                     _hand_to_child(planner, row, merged_row, res, base, agent_id)
+            if res.outcome == REBASE_FAILED:
+                # Not settled: said on the item once, and tried again on the next pass.
+                failing.add(pair)
+                key = (merged_id, item, fetched)
+                if key not in state.noted and (
+                        _failure_noted(row, merged_id, fetched)
+                        or _note_failed(planner, res, base, agent_id)):
+                    state.noted.add(key)
+            else:
+                state.acted.add(pair)
+                state.retry.discard(pair)
             observe.emit("sibling_rebase", item=item, branch=branch, merged=merged_id,
                          outcome=res.outcome, commit=res.head, files=list(res.files),
                          detail=f"{item}: {res.outcome} after {merged_id} merged "
                                 f"(shares {', '.join(shared[:5])})"
                                 + (f"; {res.reason}" if res.reason else ""))
             out.append(res)
+        state.retry |= failing
+        if not unread:
+            # A branch cut after this merge already carries it, so the merge is read once.
+            state.read.add(merged_id)
+            # A failed sibling that is no longer an open row sharing a file has nothing
+            # left to try.
+            state.retry = {p for p in state.retry if p[0] != merged_id or p in failing}
     return out
 
 
