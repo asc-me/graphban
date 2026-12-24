@@ -4083,7 +4083,7 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
     # fails the approval that is already committed.
     from app.services import documents as documents_svc
 
-    documents_svc.index_prd_baseline(db, prd.id)
+    documents_svc.index_prd_baseline(db, prd)
     from app.services import design_sets as design_svc
 
     design_svc.refresh(db, prd.project_id, prd.id)
@@ -4121,7 +4121,7 @@ def invalidate_approval(db: Session, prd: Prd, *, reason: str) -> Prd:
     db.commit()
     from app.services import documents as documents_svc
 
-    documents_svc.drop_prd_chunks(db, prd.id)
+    documents_svc.drop_prd_chunks(db, prd)
     from app.services import design_sets as design_svc
 
     design_svc.refresh(db, prd.project_id, prd.id)
