@@ -339,8 +339,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "enforced", _src("app/services/links.py", "Refused"), "code", risk="standard"),
     Rule("prd_links.person_decides", "plan", "A person decides a PRD link by default",
          "Accepting or declining an incoming PRD link is a person's act unless the organization "
-         "lets a receiving agent; unlinking is always a person's (needs_person). The first decision wins; a later one is "
-         "refused already_decided.",
+         "lets a receiving agent; unlinking is always a person's (needs_person). While the two "
+         "projects have an open project link (either direction), a PRD link between them is "
+         "accepted on request, naming that project link, and a receiving agent may accept one "
+         "still pending; a removed project link does not count (GRPH-2805). The first decision "
+         "wins; a later one is refused already_decided.",
          "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org",
          risk="standard"),
     Rule("reach.deploy_not_delegable", "plan", "Deploy-reach work is not delegated",

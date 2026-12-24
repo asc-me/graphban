@@ -43,3 +43,14 @@ Each link has a `confidence` (0–1) and a human `reason`.
 
 Create links via the `link_items` MCP tool, or `create_link` in the service layer. (A
 dedicated REST create endpoint and embedding-based auto-suggestion are natural follow-ons.)
+
+## PRD links and project links
+
+`links.py` also holds PRD links (`request_prd_link` / `accept_prd_link`), which join two PRDs
+in different projects of one org. By default the receiving side's person decides. Once two
+projects have an **open project link** (either direction), both sides have already agreed:
+a PRD link between them is accepted on request, its `decided_by` is `project link <pjl_id>`
+and the rendered link carries `accepted_by_project_link`. A request still pending from
+before the project link existed can then be accepted by the receiving agent without the
+org's `prd_link_accept_agents` setting. A removed project link stops counting; links it
+already accepted stay accepted. Decline and unlink are unchanged (GRPH-2805).

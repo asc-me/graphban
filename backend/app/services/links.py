@@ -9,7 +9,7 @@ from sqlalchemy import Select, delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Refused
-from app.models import Item, Link, Organization, Prd, PrdLink, Project, utcnow
+from app.models import Item, Link, Organization, Prd, PrdLink, Project, ProjectLink, utcnow
 from app.security.authz import Forbidden
 from app.services import events as events_svc
 from app.services import keys
@@ -421,13 +421,57 @@ def _pair_link(db: Session, x: str, y: str) -> PrdLink | None:
             (PrdLink.prd_a_id == y) & (PrdLink.prd_b_id == x))))
 
 
+#: `decided_by` on a link a project link accepted (GRPH-2805); the id follows the prefix.
+PROJECT_LINK_DECIDER = "project link "
+
+
+def open_project_link(db: Session, x: str, y: str) -> ProjectLink | None:
+    """The open project link between projects `x` and `y`, in either direction (GRPH-2805).
+
+    Both sides agreed when the projects were first linked, so while that link is open a PRD
+    link between them needs no second decision. A removed link (`removed_at` set) does not
+    count. The oldest open direction is the one named."""
+    return db.scalar(select(ProjectLink).where(
+        ProjectLink.removed_at.is_(None),
+        or_((ProjectLink.from_project_id == x) & (ProjectLink.to_project_id == y),
+            (ProjectLink.from_project_id == y) & (ProjectLink.to_project_id == x)),
+    ).order_by(ProjectLink.created_at, ProjectLink.id).limit(1))
+
+
+def accepted_by_project_link(link: PrdLink) -> str | None:
+    """The project link id that accepted `link` automatically, or None."""
+    if link.status == "accepted" and (link.decided_by or "").startswith(PROJECT_LINK_DECIDER):
+        return link.decided_by[len(PROJECT_LINK_DECIDER):]
+    return None
+
+
+def _accept_by_project_link(db: Session, link: PrdLink, pjl: ProjectLink) -> None:
+    """Accept a pending `link` because `pjl` joins its two projects. Same first-decision-wins
+    write as a person's accept; a link someone decided meanwhile is left as they decided it."""
+    try:
+        _decide_once(db, link, status="accepted", decided_by=PROJECT_LINK_DECIDER + pjl.id,
+                     decision_reason=f"accepted automatically: project link {pjl.id} "
+                     f"({pjl.from_project_id} to {pjl.to_project_id}) is open")
+    except Refused:
+        return
+    # The project link decided, not the requester: audited as a system act naming it.
+    events_svc.record_prd_link(db, None, action="prd_link_accept", link=link,
+                               meta={"project_link": pjl.id, "automatic": True})
+    from app.services import oversight
+    oversight._clear_for_links(db, [link.id])
+
+
 def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str) -> PrdLink:
     """Request a link from PRD `a` (the caller's, writable) to PRD `b` (another project, same
     org, readable or not — a missing, unreadable or cross-org `b` all get the one refusal).
 
     One link per pair: a pending or accepted pair returns the existing link. A declined or
     unlinked one is reopened as pending under the same id, so its thread stays the pair's one
-    thread."""
+    thread.
+
+    GRPH-2805: when the two projects have an open project link (either direction), the link
+    comes back already accepted, naming that project link — nobody on the receiving side has
+    to decide again. A still-pending pair is accepted the same way on a re-request."""
     reason = (reason or "").strip()
     if not reason:
         raise ValueError("a link request needs a one-line reason")
@@ -446,6 +490,10 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
             "you can write", rule_id=PRD_LINK_WRITE_RULE,
             hint="request the link from a PRD in a project you can write")
     existing = _pair_link(db, pa.id, pb.id)
+    pjl = open_project_link(db, pa.project_id, pb.project_id)
+    if existing is not None and existing.status == "pending" and pjl is not None:
+        _accept_by_project_link(db, existing, pjl)
+        return existing
     if existing is not None and existing.status in ("pending", "accepted"):
         return existing
     if existing is not None:
@@ -465,6 +513,9 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
     db.refresh(link)
     events_svc.record_prd_link(db, caller, action="prd_link_request", link=link,
                                meta={"reason": reason})
+    if pjl is not None:
+        _accept_by_project_link(db, link, pjl)
+        return link
     # GRPH-2668: the receiving project hears about the request now — its Triage reads the
     # pending link directly, and its recipients get a bell notice before the stale sweep.
     from app.services import oversight
@@ -500,17 +551,25 @@ def _decide_once(db: Session, link: PrdLink, **values) -> None:
 
 def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
     """Accept on B's side. By default only a person may; the org setting
-    `prd_link_accept_agents` lets a receiving agent too. An agent refused here gets
-    `needs_person` and the link stays pending for a person."""
+    `prd_link_accept_agents` lets a receiving agent too, and so does an open project link
+    between the two projects (GRPH-2805: both sides agreed when they linked). An agent refused
+    here gets `needs_person` and the link stays pending for a person."""
     link = _pending_for_decision(db, caller, link_id)
+    pjl = None
     if caller.is_agent:
         allowed = db.scalar(select(Organization.prd_link_accept_agents).where(
             Organization.id == _org_of(db, link.project_b_id)))
         if not allowed:
+            pjl = open_project_link(db, link.project_a_id, link.project_b_id)
+        if not allowed and pjl is None:
             _needs_person(f"link {link_id} is waiting for a person with write access to the "
-                          "receiving project; this organization does not let an agent accept")
-    _decide_once(db, link, status="accepted", decided_by=caller.who)
-    events_svc.record_prd_link(db, caller, action="prd_link_accept", link=link)
+                          "receiving project; this organization does not let an agent accept "
+                          "and the two projects have no open project link")
+    _decide_once(db, link, status="accepted", decided_by=caller.who,
+                 **({"decision_reason": f"accepted under open project link {pjl.id}"}
+                    if pjl is not None else {}))
+    events_svc.record_prd_link(db, caller, action="prd_link_accept", link=link,
+                               meta={"project_link": pjl.id} if pjl is not None else None)
     from app.services import oversight
     oversight._clear_for_links(db, [link.id])
     return link
@@ -582,7 +641,9 @@ def render_prd_link(db: Session, caller: Caller, link: PrdLink) -> dict:
         return {"id": p.key}
     return {"id": link.id, "status": link.status, "reason": link.reason,
             "decision_reason": link.decision_reason, "requested_by": link.requested_by,
-            "decided_by": link.decided_by, "from": side(link.prd_a_id, link.project_a_id),
+            "decided_by": link.decided_by,
+            "accepted_by_project_link": accepted_by_project_link(link),
+            "from": side(link.prd_a_id, link.project_a_id),
             "to": side(link.prd_b_id, link.project_b_id),
             "created_at": link.created_at.isoformat() if link.created_at else None,
             "decided_at": link.decided_at.isoformat() if link.decided_at else None}
