@@ -508,3 +508,117 @@ def test_a_locked_done_update_still_reaches_done(client, auth, monkeypatch):
     done = client.post(url, headers=auth).json()
     assert done.get("pending") is not True, done
     assert done["job"] == job and not done.get("created")
+
+
+# ── GRPH-2894: a heading that is also an ordinary word ──────────────────────────────────
+#
+# GBC-P32 has a section headed `Consent`. "The sync contract" says consent as a common noun
+# and was made to wait on it, and "The marketplace" and "Consent" each said the other's
+# words, which made a cycle the decomposer then had to cut.
+
+_CONSENT_PRD = """\
+# Connectors
+
+## The sync contract
+A sync carries no consent of its own. {sync}
+
+## The marketplace
+A listing shows which consent a connector asks for.
+
+## Consent
+Consent is asked once per connector. A person opens the marketplace and grants it.
+
+## Acceptance
+### The sync contract
+- a sync without consent is refused
+### The marketplace
+- a listing is shown
+### Consent
+- a grant is stored
+"""
+
+
+def _consent_dry(client, auth, monkeypatch, sync=""):
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={
+        "title": "Connectors", "body": _CONSENT_PRD.format(sync=sync)}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return dry, {p["section"]: p["depends_on"] for p in dry["proposals"]}
+
+
+def test_a_heading_word_in_prose_is_not_a_dependency(client, auth, monkeypatch):
+    """Sabotage: pass ``prose=True`` to ``_heading_hits`` in ``propose_section_links``."""
+    dry, deps = _consent_dry(client, auth, monkeypatch)
+    assert deps == {"The sync contract": [], "The marketplace": [], "Consent": []}
+    assert dry["link_cycles"] == [] and dry["links_skipped"] == []
+
+
+def test_a_cited_heading_is_a_dependency_and_says_how_it_was_cited(client, auth, monkeypatch):
+    for sync, kind in (
+        ('It follows "Consent".', "quoted"),
+        ("It follows `Consent`.", "backticked"),
+        ("It follows [Consent](#consent).", "linked"),
+        ("It follows [what a person granted](#consent).", "linked"),
+        ("It reads the grant from the consent section.", "section"),
+        ("The grant is stored first (see Consent).", "see_or_in"),
+        ("It uses the grant stored in Consent.", "see_or_in"),
+        ("It runs after Consent has stored the grant.", "capitalised"),
+    ):
+        _dry, deps = _consent_dry(client, auth, monkeypatch, sync)
+        got = [(d["section"], d["reference"]) for d in deps["The sync contract"]]
+        assert got == [("Consent", kind)], (sync, deps)
+
+
+def _heading_edges(heading: str, text: str) -> list[str]:
+    edges, _ = prd_svc.propose_section_links(
+        [heading, "Use"], {heading: "Built here.", "Use": text}, {heading, "Use"})
+    return [e["reference"] for e in edges]
+
+
+def test_lowercase_or_sentence_opening_words_are_not_a_heading():
+    for heading, text in (
+        ("Consent", "It is described in consent forms; see consent law."),
+        ("Consent", "It stops. Consent is not asked again."),
+        ("Consent", "- Consent is not asked again."),
+        ("The sync contract", "It obeys the sync contract."),
+        ("Drain record", "It writes the drain record."),
+        ("Drain record", "Drain record writes are batched."),
+    ):
+        assert _heading_edges(heading, text) == [], (heading, text)
+    for heading, text, kind in (
+        ("The sync contract", "It obeys the sync contract section.", "section"),
+        ("The sync contract", 'It obeys the "sync contract".', "quoted"),
+        ("7. Drain record", "Depends on 7. Drain record.", "capitalised"),
+        ("Consent", "Depends on: Consent", "capitalised"),
+    ):
+        assert _heading_edges(heading, text) == [kind], (heading, text)
+
+
+def test_a_longer_heading_covers_a_shorter_one_however_it_is_written():
+    order = ["Auth", "Auth Tokens", "Use"]
+    bodies = {"Auth": "Who may enter.", "Auth Tokens": "Issue them.",
+              "Use": "The caller is described in Auth tokens."}
+    edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
+    assert edges == []
+
+
+def test_every_proposed_and_filed_link_carries_its_reference(client, auth, monkeypatch):
+    """A caller-added link, a record link and the filed rows all say what matched."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    monkeypatch.setattr(prd_svc, "_RESOLUTION_BY_PRD", {})
+    body = _CONSENT_PRD.format(sync="An import run is a record.").replace(
+        "A listing shows", "A listing reads the import run. It shows")
+    prd = client.post("/api/prds", json={"title": "Refs", "body": body}, headers=auth).json()
+    approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(
+            db, prd_svc.get_prd(db, prd["id"]), create=True,
+            add_links=[{"section": "Consent", "depends_on": "The sync contract"}])
+    finally:
+        db.close()
+    want = {("The marketplace", "The sync contract", "record"),
+            ("Consent", "The sync contract", "caller")}
+    assert {(r["section"], r["depends_on"], r["reference"]) for r in out["links"]} == want
+    assert {(p["section"], d["section"], d["reference"])
+            for p in out["proposals"] for d in p["depends_on"]} == want

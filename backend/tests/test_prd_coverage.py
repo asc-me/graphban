@@ -626,7 +626,7 @@ _LINE_PRD = (
     "## The line\n"
     "A rolling queue of fixes.\n\n"
     "## Draining the line\n"
-    "Walk the line and merge each fix; the line has to exist first.\n\n"
+    "Walk The line and merge each fix; it has to exist first.\n\n"
     "## Acceptance criteria\n"
     "### The line\n- a line can be opened\n"
     "### Draining the line\n- the drain merges each fix\n"
@@ -651,7 +651,8 @@ def test_decompose_proposes_depends_on_in_the_direction_the_body_says(client, au
     assert by["The line"]["depends_on"] == []
     only = by["Draining the line"]["depends_on"][0]
     assert only["why"] == 'body names the section heading "The line"'
-    assert only["matched"] == "the line"
+    assert only["matched"] == "The line"
+    assert only["reference"] == "capitalised"
     assert dry["link_cycles"] == [] and dry["links_skipped"] == []
     assert dry["links"] == []
 
