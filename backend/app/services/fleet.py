@@ -4777,6 +4777,99 @@ def _external_ci_receipt(db, item, agent_id: str, commit: str | None, cited) -> 
     }
 
 
+#: The sign-off predicate that says what a review of a rebased head covered (GRPH-2843).
+RECHECK_PREDICATE = "recheck_scope"
+
+
+def _signed_off_at(item: Item, commit: str | None) -> bool:
+    """Whether a `fleet.sign_off` attestation on this item names `commit`."""
+    return bool(commit) and any(
+        a.get("adapter") == items_svc.SIGN_OFF_ADAPTER
+        and items_svc.same_commit(str(a.get("commit") or ""), commit)
+        for a in items_svc.attestation_receipts(item.evidence))
+
+
+def recheck_brief(item: Item) -> dict | None:
+    """What a reviewer is told about the hunks a conflicted rebase changed, or None.
+
+    P143 "Re-review of conflicted hunks". The drain's `recheck` receipt is the contract:
+    the head it was computed on and `{path, start_line, end_line}` for each hunk the
+    resolution changed. This carries the same list, the receipt's own text (which holds the
+    resolution diff) and one sentence on what to do with them.
+
+    `recheck_only` is decided here, from this item's own record: it is true only when a
+    sign-off attestation names the head the rebase started from. The receipt cannot grant
+    it. With no such sign-off the head was never reviewed, and the hunks are where to look
+    first in a full review, not all of it. Nothing here changes what `sign_off` requires.
+    """
+    if item.status != "review":
+        return None
+    entry = items_svc.open_recheck(item.evidence)
+    if entry is None:
+        return None
+    commit = str(entry.get("commit") or "")
+    was = str(entry.get("from_commit") or "")
+    hunks = [dict(h) for h in entry.get("hunks") or []]
+    labels = [items_svc.hunk_label(h) for h in hunks]
+    recheck_only = _signed_off_at(item, was)
+    listed = ", ".join(labels) if labels else "none: the head is exactly what git replays"
+    if recheck_only:
+        text = (
+            f"Recheck, not a full review: a sign-off attests {was[:12]}, and a conflicted "
+            f"rebase moved the branch to {commit[:12]}. Recheck the {len(labels)} hunk(s) the "
+            f"resolution changed, read against {commit[:12]} and not a later head: {listed}. "
+            "Name each hunk you rechecked as `path:start-end` in your sign_off evidence. A "
+            f"sign-off that does not name them all is recorded as a full review of "
+            f"{commit[:12]}. What sign_off requires is unchanged: your own receipt for each "
+            f"acceptance clause, and suite_green on {commit[:12]}.")
+    else:
+        text = (
+            f"Full review: a conflicted rebase moved the branch to {commit[:12]}, and no "
+            f"sign-off attests the head it started from"
+            + (f" ({was[:12]})" if was else "")
+            + f". The resolution changed {len(labels)} hunk(s), read against {commit[:12]}: "
+            f"{listed}. Read them first; the rest of the item has not been reviewed either.")
+    return {"commit": commit, "from_commit": was, "recheck_only": recheck_only,
+            "hunks": hunks, "detail": str(entry.get("detail") or ""), "text": text}
+
+
+def _recheck_predicate(item: Item, commit: str, review_evidence: list) -> dict | None:
+    """The `recheck_scope` predicate of a sign-off at `commit`, or None with no open recheck.
+
+    Reports, never refuses: the review must not stall on the list (owner decision,
+    2026-12-23). A sign-off that names every hunk of the entry for this commit, on an item
+    whose pre-rebase head was signed off, is a recheck of those hunks. Anything else is a
+    full review of the head, and the predicate says which hunks went unnamed. A hunk is
+    named when this sign-off's own evidence carries its `path:start-end`.
+    """
+    entry = items_svc.open_recheck(item.evidence)
+    if entry is None:
+        return None
+    at = str(entry.get("commit") or "")
+    was = str(entry.get("from_commit") or "")
+    labels = [items_svc.hunk_label(h) for h in entry.get("hunks") or []]
+    said = "\n".join(str(e.get("detail") or "") for e in review_evidence
+                     if isinstance(e, dict))
+    unnamed = [label for label in labels
+               if not re.search(r"(?<![\w./-])" + re.escape(label) + r"(?!\d)", said)]
+    if not items_svc.same_commit(at, commit):
+        detail = (f"full review of {commit[:12]}: the recheck entry is for {at[:12]}, and its "
+                  "line ranges are read against that commit only")
+    elif not _signed_off_at(item, was):
+        detail = (f"full review of {commit[:12]}: no sign-off attests the pre-rebase head"
+                  + (f" {was[:12]}" if was else "")
+                  + f", so the {len(labels)} recheck hunk(s) are part of it, not all of it")
+    elif unnamed:
+        detail = (f"full review of {commit[:12]}: this sign-off did not name "
+                  f"{len(unnamed)} of {len(labels)} recheck hunk(s) ({', '.join(unnamed)})")
+    else:
+        detail = (f"recheck of {len(labels)} hunk(s) at {commit[:12]} after a conflicted "
+                  f"rebase from {was[:12]}: "
+                  + (", ".join(labels) if labels else "none differed from what git replays")
+                  + f". The sign-off at {was[:12]} covers the rest")
+    return {"name": RECHECK_PREDICATE, "passed": True, "detail": detail}
+
+
 def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None = None,
              api_key=None, commit: str | None = None,
              waive: dict | None = None, external_ci: dict | None = None) -> Item:
@@ -5145,6 +5238,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
                             else "description states no acceptance clauses; nothing to check")},
             ],
         }])
+        # GRPH-2843. A sign-off on a head a conflicted rebase produced says what it covered:
+        # the rechecked hunks, or the whole head when it does not name them. `fresh` still
+        # holds only what this call brought, which is what "the reviewer named it" means.
+        rechecked = _recheck_predicate(item, commit, items_svc.normalize_evidence(evidence or []))
+        if rechecked is not None:
+            attestation[0]["predicates"].append(rechecked)
         if open_deps:
             attestation[0]["predicates"].append({
                 "name": "dependencies_done",

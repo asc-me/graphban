@@ -111,6 +111,7 @@ from .until_review import (
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
+    record_rechecks, RecheckState,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -1835,6 +1836,8 @@ def _loop(
     held: dict[str, list[str]] = {}
     #: GRPH-2842. The sibling rebases this run already made, and the ones to try again.
     rebased = RebaseState()
+    #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
+    rechecks = RecheckState()
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -2319,6 +2322,11 @@ def _loop(
             # report it unreadable. Taken out of what can spawn a reviewer unless its merge
             # commit is in the base, in which case that commit is what gets reviewed.
             rows, gone_waits = _gone_branches(planner, rows, repo, base, gone_seen, agent_id)
+            # GRPH-2843. A row back from a conflicted rebase gets its `recheck` entry (the
+            # hunks the resolution changed) before a reviewer is started for it. No row is
+            # removed: a review never waits on this.
+            record_rechecks(planner, repo, base, rows, remote=remote, agent_id=agent_id,
+                            state=rechecks)
             # GRPH-1830. A blocker on a review row, or NOT YET twice on an unchanged head: the
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.

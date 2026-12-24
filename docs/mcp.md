@@ -481,7 +481,7 @@ In `agent_targeted`, a passing CI `suite_green` attestation at the item's curren
 the item is waiting for CI's Postgres run; an attestation at another commit, or a failing one,
 does not count. `agent_and_pr` keeps the local full receipt and requires CI at merge.
 `agent_full` still needs the local receipt to reach review, and at merge full local receipts on
-Postgres and SQLite stand in for a missing CI attestation (a failing CI still blocks). Two kinds are structured, and a
+Postgres and SQLite stand in for a missing CI attestation (a failing CI still blocks). Three kinds are structured, and a
 receipt that claims one without the required fields is **demoted to `note`, never
 dropped** — the claim stays readable even when it doesn't validate:
 
@@ -489,6 +489,7 @@ dropped** — the claim stays readable even when it doesn't validate:
 | --- | --- | --- |
 | `sabotage` | `claim`, `mutation`, `tests_failed` | `tests_failed: 0` means the test *cannot* fail — a finding, not a pass |
 | `attestation` | `adapter`, `commit`, `predicates` | Needs the `gate` scope. `predicates` is `[{name, passed, detail}]` — at least one, all `passed`, and `passed` must be a real boolean |
+| `recheck` | `commit`, `hunks` | Written by `gbfleet` when a rebase that conflicted comes back to review (GRPH-2843). `commit` is the head the line ranges are read against; `hunks` is `[{path, start_line, end_line}]` on that head, `[]` when nothing differs from what git replays. Optional `from_commit` is the head the rebase started from. The latest entry with no `fleet.sign_off` after it is the open one: `claim_review` returns it as `recheck` (also in `get_item_details.brief`), with `recheck_only: true` only when a sign-off on the item attests `from_commit`. A `sign_off` at that commit records a `recheck_scope` predicate: a recheck when its evidence names every hunk as `path:start-end`, otherwise a full review. It never refuses |
 
 An attestation binds to the commit it names, and that binding is now read. `head_commit`
 records what an adapter last **observed** — written whether its run passed or failed — and
