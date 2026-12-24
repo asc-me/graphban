@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import types
+from dataclasses import replace
 
 import pytest
 
-from gbfleet import adapters, observe, piece_report, pieces, supervisor
+from gbfleet import adapters, block, observe, piece_report, pieces, supervisor
 from gbfleet.client import ObservationRefused
 from gbfleet.pieces import Lane
 
@@ -193,3 +194,17 @@ def test_a_journal_line_cut_short_loses_that_line_only(git_repo):
     with open(state / pieces.JOURNAL, "a", encoding="utf-8") as out:
         out.write('[1]\n{"item": "GRPH-7", "id"')
     assert [a["piece"] for a in pieces.journalled(git_repo, ITEM)] == ["P2"]
+
+
+def test_a_piece_a_bounce_reopened_waits_until_it_is_built_again(git_repo, logged):
+    """GRPH-2839 reopens a piece with a commit; its first build is still in the log."""
+    child = _child(git_repo)
+    _commit(git_repo, "P1")
+    _commit(git_repo, "P2", text="y")
+    piece_report.final(_wave(), child, None)
+    assert block.reopen(git_repo, ITEM, replace(BLOCK, bounced=("P2",), bounce_key="k1")) == ""
+    piece_report.final(_wave(), child, None)
+    _commit(git_repo, "P2", text="z")
+    piece_report.final(_wave(), child, None)
+    first, reopened, again = logged()
+    assert "2 done (P1, P2)" in first and "1 done (P1)" in reopened and again == first

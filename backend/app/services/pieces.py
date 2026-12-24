@@ -18,8 +18,8 @@ An attempt is one dict in `BlockPiece.attempts`, oldest first:
 A finished attempt writes one `AttemptTelemetry` row, so the measured cells come from pieces:
 
 * `signed_off`: it finished the piece and the block was signed off.
-* `bounced`: it came back to the parent, or it finished the piece and a later attempt had to
-  finish it again.
+* `bounced`: it came back to the parent, or it finished the piece and a review sent that piece
+  back or a later attempt had to finish it again.
 * `released`: it came back for a reason that is not about its model (its parent stopped, or a
   file nobody can pin on one of several subagents changed). Kept for its tokens, in no cell.
 
@@ -192,7 +192,8 @@ def _merge(db: Session, item: Item, row: BlockPiece, got: dict) -> bool:
         return True
     row.attempts = attempts
     last = attempts[-1]
-    row.state = last["state"] if last["state"] in (RUNNING, DONE) else WAITING
+    reopened = last["state"] == DONE and last.get("outcome") == "bounced"
+    row.state = last["state"] if last["state"] in (RUNNING, DONE) and not reopened else WAITING
     row.tier, row.vendor, row.model = last.get("tier"), last.get("vendor"), last.get("model")
     # A block that was signed off and came back is open again, and so is its piece.
     row.outcome = row.closed_at = None
@@ -239,16 +240,18 @@ def _end(db: Session, item: Item, row: BlockPiece, attempt: dict, number: int, o
     db.add(tel)
 
 
-def on_block_outcome(db: Session, item: Item, outcome: str) -> None:
+def on_block_outcome(db: Session, item: Item, outcome: str, *, reason: str = "") -> None:
     """The block's attempt ended. Flushes; the caller's transaction commits.
 
     `signed_off` closes every piece with it. Any other ending leaves finished pieces done and
-    ends an attempt still marked running: its subagent died with the block parent.
+    ends an attempt still marked running: its subagent died with the block parent. A bounce
+    whose `reason` names pieces (GRPH-2839) takes those back to waiting, as the branch does.
     Swallows: a piece record must never fail the transition it describes.
     """
     try:
         if not blocks.is_block(item.description or ""):
             return
+        sent_back = blocks.bounced_pieces(item.description or "", reason)
         with db.begin_nested():
             for row in ensure(db, item).values():
                 attempts = [dict(a) for a in row.attempts or []]
@@ -261,6 +264,11 @@ def on_block_outcome(db: Session, item: Item, outcome: str) -> None:
                     elif (outcome == "signed_off" and one["state"] == DONE
                           and one.get("outcome") is None):
                         _end(db, item, row, one, number, "signed_off")
+                    elif (row.piece in sent_back and one["state"] == DONE
+                          and one.get("outcome") is None):
+                        _end(db, item, row, one, number, "bounced", reason)
+                if row.piece in sent_back:
+                    row.state, row.outcome, row.closed_at = WAITING, None, None
                 if attempts:
                     row.attempts = attempts
                 if outcome == "signed_off":

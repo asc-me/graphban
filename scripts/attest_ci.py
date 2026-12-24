@@ -183,8 +183,15 @@ def started_attestation(*, commit: str, branch: str, run_url: str = "", matched:
 
 
 #: A pytest short-summary line naming a failing test, e.g. `FAILED tests/x.py::test_y - msg`.
-FAILED_TEST = re.compile(r"^(?:FAILED|ERROR)\s+(\S+::\S+)", re.MULTILINE)
+#: Group 2 is the one-line error pytest prints after ` - ` (GRPH-2918); a line without one
+#: leaves it unmatched.
+FAILED_TEST = re.compile(r"^(?:FAILED|ERROR)\s+(\S+::\S+)(?:[ \t]+-[ \t]+([^\n]*))?",
+                         re.MULTILINE)
 MAX_TESTS = 5
+#: Longest error text the receipt carries per test. The receipt is a ledger row, not a log.
+MAX_MESSAGE = 200
+#: What the receipt says for a test whose summary line carried no error text.
+NO_MESSAGE = "(no error text on its pytest summary line)"
 
 
 def failing_jobs(needs_json: str) -> list[str]:
@@ -204,15 +211,30 @@ def failing_jobs(needs_json: str) -> list[str]:
                   if isinstance(v, dict) and v.get("result") not in ("success", "skipped"))
 
 
+def failing_test_report(log: str, limit: int = MAX_TESTS
+                        ) -> tuple[list[tuple[str, str]], int]:
+    """The first few distinct failing tests with their error text, and how many failed.
+
+    Returns `([(test_id, message), ...], total)`. `message` is the one-line error pytest
+    printed after the id, whitespace-collapsed and cut to `MAX_MESSAGE`, or "" when the
+    summary line had none — never invented. `total` counts every distinct failing id in
+    the log, so a receipt that names only `limit` of them can say how many it left out
+    (GRPH-2918: a fleet seat cannot run `gh`; the receipt is all it reads).
+    """
+    seen: dict[str, str] = {}
+    for m in FAILED_TEST.finditer(log or ""):
+        test, msg = m.group(1), " ".join((m.group(2) or "").split())
+        if len(msg) > MAX_MESSAGE:
+            msg = msg[:MAX_MESSAGE - 1].rstrip() + "…"
+        if test not in seen or (msg and not seen[test]):
+            seen[test] = msg
+    named = list(seen.items())[:limit]
+    return named, len(seen)
+
+
 def failing_tests(log: str, limit: int = MAX_TESTS) -> list[str]:
     """The first few distinct failing test ids found in a CI log."""
-    out: list[str] = []
-    for t in FAILED_TEST.findall(log or ""):
-        if t not in out:
-            out.append(t)
-        if len(out) >= limit:
-            break
-    return out
+    return [t for t, _ in failing_test_report(log, limit)[0]]
 
 
 #: What a job killed by its own `timeout-minutes` leaves in its log (GRPH-1968).
@@ -441,7 +463,9 @@ def killed_jobs(jobs_json: str, log: str = "",
 def failed_attestation(*, commit: str, branch: str, jobs: list[str], tests: list[str],
                        run_url: str = "", matched: str = "", run_attempt: str = "",
                        commits: list[str] | None = None,
-                       killed: list[str] | None = None) -> dict:
+                       killed: list[str] | None = None,
+                       errors: dict[str, str] | None = None,
+                       total: int | None = None) -> dict:
     """The receipt for a run that FAILED (GRPH-1410): `suite_green` with `passed: false`.
 
     Without it a red run and a run that never reported look the same to a reviewer — both
@@ -454,7 +478,15 @@ def failed_attestation(*, commit: str, branch: str, jobs: list[str], tests: list
     if killed:
         parts.append("timed out: " + "; ".join(killed))
     if tests:
+        # The id list stays exactly as it was: readers find the ids after this prefix.
         parts.append("first failing tests: " + ", ".join(tests))
+        if total is not None and total > len(tests):
+            parts.append(f"{total} tests failed in total, {len(tests)} named")
+        if errors is not None:
+            # GRPH-2918: each named test's own error line, so a reader who cannot open the
+            # run's log can still tell one cause from another.
+            parts.append("errors: " + " | ".join(
+                f"{t} — {errors.get(t) or NO_MESSAGE}" for t in tests))
     detail = (f"CI failed on {branch or 'an unnamed ref'} at {commit[:12]}"
               + (" — " + "; ".join(parts) if parts else ""))
     return receipt(commit=commit, branch=branch, run_url=run_url, matched=matched,
@@ -894,10 +926,11 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     log += "\n" + plain_log(text)
         killed = killed_jobs(jobs_json, log, job_logs)
+        named, total = failing_test_report(log)
         receipt = failed_attestation(
             commit=args.commit, branch=args.branch, jobs=failing_jobs(args.needs_json),
-            tests=failing_tests(log), run_url=args.run_url, run_attempt=args.run_attempt,
-            matched=matched, commits=commits, killed=killed)
+            tests=[t for t, _ in named], run_url=args.run_url, run_attempt=args.run_attempt,
+            matched=matched, commits=commits, killed=killed, errors=dict(named), total=total)
         summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
         if killed and summary:
             try:

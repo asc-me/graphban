@@ -112,6 +112,59 @@ def recorded_pieces(description: str) -> list[dict]:
     return _recorded(description)[1]
 
 
+#: The line of a bounce reason that names the pieces to rework. `gbfleet.block` reads the same
+#: line to reopen them. The two must agree.
+_BOUNCED = re.compile(r"^(?:needs_tier=[\w-]+:[ \t]*)?Pieces:[ \t]*(.+)$",
+                      re.MULTILINE | re.IGNORECASE)
+
+
+def piece_ids(description: str) -> list[str]:
+    """The ids of the pieces of the block recorded in `description`; [] for a plain item, for
+    a block of one piece, and for a record that cannot be read."""
+    if "```block" not in (description or ""):
+        return []
+    found = _RECORD.findall(description.replace("\r\n", "\n"))
+    if len(found) != 1:
+        return []
+    try:
+        raw = json.loads(found[0])
+    except ValueError:
+        return []
+    pieces = raw.get("pieces") if isinstance(raw, dict) else None
+    ids = [p["id"] for p in pieces if isinstance(p, dict) and isinstance(p.get("id"), str)
+           and p["id"]] if isinstance(pieces, list) else []
+    return ids if len(ids) > 1 else []
+
+
+def _said(reason: str) -> list[str]:
+    return [t.rstrip(".") for line in _BOUNCED.findall((reason or "").replace("\r\n", "\n"))
+            for t in re.split(r"[,\s]+", line) if t.rstrip(".")]
+
+
+def bounced_pieces(description: str, reason: str) -> list[str]:
+    """The pieces of the block a stored bounce reason sends back; [] when it names none."""
+    said = _said(reason)
+    return [i for i in piece_ids(description) if i in said]
+
+
+def bounce_refusal(description: str, reason: str) -> str:
+    """Why this bounce reason does not say which pieces of the block to rework, or ""
+    (GRPH-2839). Always "" for a plain item."""
+    ids = piece_ids(description)
+    if not ids:
+        return ""
+    how = (f"add a line `Pieces: {ids[0]}` to the reason, naming every piece to rework and "
+           f"no other (this block's are {', '.join(ids)})")
+    said = _said(reason)
+    if not said:
+        return f"this item is a block, and a bounce of a block names its pieces: {how}"
+    unknown = [t for t in said if t not in ids]
+    if unknown:
+        return (f"the `Pieces:` line holds piece ids only, and {', '.join(unknown[:5])} "
+                f"{'is' if len(unknown) == 1 else 'are'} not a piece of this block: {how}")
+    return ""
+
+
 def layer_of(path: str) -> str:
     """The one layer a file is in (P141, owner decision on layers)."""
     p = path.split("::", 1)[0]

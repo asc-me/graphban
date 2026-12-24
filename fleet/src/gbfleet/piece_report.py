@@ -90,9 +90,17 @@ def attempts(worktree: Path | str, item: str, *, ended: bool = False) -> list[di
     return [{k: v for k, v in one.items() if k != "started" and v is not None} for one in found]
 
 
-def standing(block: block_mod.Block, found: list[dict]) -> dict[str, list[str]]:
-    """Which pieces are done, running and waiting, in the block's order."""
+def standing(block: block_mod.Block, found: list[dict],
+             finished: tuple[str, ...] | None = None) -> dict[str, list[str]]:
+    """Which pieces are done, running and waiting, in the block's order.
+
+    `finished` is `block.done_pieces`: a piece built once and reopened by a bounce is not in
+    it, and waits. None when the branch did not say, and then the attempts decide alone.
+    """
     last = {one["piece"]: one["state"] for one in found}
+    if finished is not None:
+        last = {pid: state for pid, state in last.items()
+                if state != pieces_mod.DONE or pid in finished}
     out: dict[str, list[str]] = {"done": [], "running": [], "waiting": []}
     for piece in block.pieces:
         state = last.get(piece.id)
@@ -127,7 +135,8 @@ def _tell(wave, child, client, *, ended: bool) -> None:
     found = attempts(child.worktree, handout.item, ended=ended)
     if found is None:
         return
-    now = standing(handout.block, found)
+    now = standing(handout.block, found, block_mod.done_pieces(
+        child.worktree, handout.item, handout.block))
     if now != getattr(child, "pieces_logged", None):
         child.pieces_logged = now
         observe.emit("block_pieces", item=handout.item, branch=child.branch, **now,

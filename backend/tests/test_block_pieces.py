@@ -271,3 +271,32 @@ def test_the_drain_route_records_pieces_and_refuses_a_bad_report(client, key, db
     db.expire_all()
     assert _views(db, items_svc.get_item(db, ref))["P1"]["state"] == "done"
     assert post([{"piece": "P1"}]).status_code == 422
+
+
+@pytest.mark.parametrize("prefix", ["", "needs_tier=frontier: "])
+def test_a_bounce_takes_only_the_pieces_it_names_back_to_waiting(db, held, prefix):
+    """GRPH-2839 reopens the named pieces on the branch. The ledger says the same."""
+    item, _planner, _ref = held
+    done = [_sub("P1", "a1", commit="c1"), _sub("P2", "b1", commit="c2")]
+    psvc.report(db, item, done)
+    item.bounce_reason = f"{prefix}Pieces: P2\nthe field is missing"
+    _end(db, item, "bounced")
+    seen = _views(db, item)
+    assert [seen[p]["state"] for p in ("P1", "P2", "P3")] == ["done", "waiting", "waiting"]
+    assert [seen[p]["history"][0]["outcome"] for p in ("P1", "P2")] == [None, "bounced"]
+    # The drain posts the old attempt again with a fact it lacked: still not built again.
+    psvc.report(db, item, [{**done[1], "tokens_in": 5}])
+    assert _views(db, item)["P2"]["state"] == "waiting"
+    psvc.report(db, item, [_sub("P2", "b2", commit="c3")])
+    _end(db, item, "signed_off")
+    seen = _views(db, item)
+    assert [a["outcome"] for a in seen["P2"]["history"]] == ["bounced", "signed_off"]
+    assert [a["outcome"] for a in seen["P1"]["history"]] == ["signed_off"]
+
+
+def test_a_bounce_that_names_no_piece_leaves_them_done(db, held):
+    item, _planner, _ref = held
+    psvc.report(db, item, [_sub("P1", "a1", commit="c1")])
+    item.bounce_reason = "CI is red"
+    _end(db, item, "bounced")
+    assert _views(db, item)["P1"]["state"] == "done"

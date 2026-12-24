@@ -2019,7 +2019,9 @@ def on_outcome(db: Session, item: Item, outcome: str, *,
     # GRPH-2840. The one call every ending passes through: a block's pieces end with it.
     from app.services import pieces as pieces_svc
 
-    pieces_svc.on_block_outcome(db, item, outcome)
+    sent_back = bounce_reason if bounce_reason is not None else item.bounce_reason
+    pieces_svc.on_block_outcome(db, item, outcome,
+                                reason=(sent_back or "") if outcome == "bounced" else "")
 
 
 # ---- the board (D11, D19) ------------------------------------------------------------------

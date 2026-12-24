@@ -299,6 +299,16 @@ The commit that finishes a piece ends with `Block-Piece: <item>/<piece>`. A pare
 stopped is salvaged like any child, and the next one resumes the branch and is told which pieces
 those lines mark done. A `block` section that cannot be read is refused, not built as a plain item.
 
+A block gets one PR and one review, when every piece is done. A push before that opens no draft.
+A block moved to review with a piece unfinished goes back to `in_progress` with the pieces named
+(`block_held`). When the PR opens, the item and the PR body name the commits behind each piece.
+
+A reviewer's bounce of a block names the pieces to rework on a line of its reason, such as
+`Pieces: P2, P4`; the server refuses one that names none. Before the next parent starts, the
+supervisor puts an empty commit on the branch with a `Block-Reopen: <item>/<piece>` line for each,
+so those pieces read `to do` again and every other piece stays done. A send-back that names no
+piece (red CI, a conflict with the trunk) reopens none.
+
 #### Subagents
 
 The parent hands pieces out from its worktree with `gbfleet piece run [PIECE ...]`; `gbfleet
@@ -341,11 +351,12 @@ why. The supervisor reads that file and the `Block-Piece` commits once per lease
 last time before it reaps the parent. On a change it logs `block_pieces`, for example
 `GRPH-7: pieces 1 done (P1), 1 running (P3), 1 waiting (P2)`, and posts the attempts, which the
 item page and `get_item_details` show per piece. A piece the parent builds itself reads `waiting`
-until its commit lands, and has no token count of its own: its tokens are the parent's.
+until its commit lands, and has no token count of its own: its tokens are the parent's. A piece a
+bounce sends back reads `waiting` until it is built again.
 
 The tier scorer's measured cells come from these attempts, not from the block. An attempt counts
-as signed off when it finished its piece and the block is signed off, and as not when it came back
-or its piece was built again. One that ended for a reason not about its model (its parent stopped,
+as signed off when it finished its piece and the block is signed off, and as not when it came back,
+a bounce named its piece, or its piece was built again. One that ended for a reason not about its model (its parent stopped,
 several subagents were running when a stray file changed, git failed) is in no cell; its tokens
 still count as spend. An older server refuses the report: the drain says so once and carries on.
 

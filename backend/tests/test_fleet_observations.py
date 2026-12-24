@@ -1121,6 +1121,44 @@ def test_an_undeclared_hold_names_its_files_and_leaves_done_alone(client, auth, 
     assert db.get(Item, item).status == "done"
 
 
+def test_a_block_hold_returns_a_review_item_and_only_notes_any_other(client, auth, db):
+    """GRPH-2839. Sabotage: drop the `block_held` branch in `record_observation` and the item
+    stays in `review`; drop its status check and the second hold rewrites the reason."""
+    proj, hand, planner = _project(client, auth)
+    worker, item = _in_review(client, hand, planner, db)
+    _bind(db, proj, item, wave="wave-1")
+    why = "GRPH-1 is a block of 3 pieces and P3 is not finished on its branch."
+    got = _post(client, planner, item_id=item, kind="block_held", branch="gb/b", reason=why)
+    assert got.status_code == 200, got.text
+    db.expire_all()
+    row = db.get(Item, item)
+    assert row.status == "in_progress" and row.claimed_by == worker["agent_id"]
+    assert row.bounce_reason == why
+    beat = _ok(client, hand, "heartbeat", {"agent_id": worker["agent_id"], "id": item})
+    assert beat["directive"]["type"] == "block_gate" and "P3" in beat["directive"]["reason"]
+    assert "touchpoints" not in beat["directive"]["next"]
+
+    assert _post(client, planner, item_id=item, kind="block_held", branch="gb/b",
+                 reason="later").status_code == 200
+    db.expire_all()
+    assert db.get(Item, item).bounce_reason == why
+
+
+def test_a_blocks_pieces_are_a_note_and_move_nothing(client, auth, db):
+    proj, hand, planner = _project(client, auth)
+    _worker, item = _in_review(client, hand, planner, db)
+    _bind(db, proj, item, wave="wave-1")
+    assert _post(client, planner, item_id=item, kind="block_pieces",
+                 branch="gb/b").status_code == 422
+    got = _post(client, planner, item_id=item, kind="block_pieces", branch="gb/b",
+                reason="P1 (add the model): abc123")
+    assert got.status_code == 200, got.text
+    db.expire_all()
+    assert db.get(Item, item).status == "review"
+    assert any(n["detail"] == "gbfleet: `gb/b` block pieces — P1 (add the model): abc123"
+               for n in _notes(client, hand, item))
+
+
 # ---- GRPH-1648: the start-up seat check and the mint-time warning ---------------------------
 
 

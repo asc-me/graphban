@@ -5,7 +5,7 @@ Sabotage: make `_exit_to_review` ignore `ci_green` and the red/absent-CI tests f
 """
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -102,4 +102,7 @@ def test_every_builder_seat_is_told_to_keep_output_small(kind):
                  "rerun only the failing node ids", "`git log` with `-n`", "`git diff --stat`",
                  "by line range"):
         assert said in text, said
-    assert len(text) <= bound, len(text)
+    # A Windows path renders one character longer (`'\\\\w'`), so a text exactly at its bound
+    # passed here and failed only the windows-fleet job (GRPH-2839).
+    longest = max(len(text), len(instruction_for(seat, PureWindowsPath("/w"), "b")))
+    assert longest <= bound, longest
