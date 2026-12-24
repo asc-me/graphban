@@ -283,7 +283,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "removed link refuses a read or a filing with the gone sentence; an update after "
          "removal stays the scope sentence. An adopted link rule on the linking project "
          "narrows that reach and never widens it; an act outside the adopted allow list "
-         "is refused naming that rule (GRPH-2577, GRPH-2578, GRPH-2580).",
+         "is refused naming that rule. A fix can be filed in either direction: the linked "
+         "project may file a fix on the linking project, read back, edit, note or withdraw "
+         "it until that project claims it, and reach nothing else of it "
+         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806).",
          "enforced", _src("app/security/authz.py", "through_link"), "code",
          risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
