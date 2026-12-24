@@ -522,7 +522,7 @@ def holders(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
 
 
 def _prd_body(db: Session, prd: Prd) -> dict:
-    baseline = prds_svc.baseline_of(db, prd.id)
+    baseline = prds_svc.baseline_of(db, prd.id, project_id=prd.project_id)
     # None is "never baselined". An empty string would read as a hash of an
     # empty body, which is a different fact (a baseline that is empty).
     baseline_hash = prds_svc.body_hash(baseline.body) if baseline is not None else None
@@ -634,8 +634,9 @@ def _grill_state(db: Session, prd: Prd) -> dict:
     from sqlalchemy import func
 
     questions = db.scalar(select(func.count()).select_from(GrillTurn).where(
-        GrillTurn.prd_id == prd.id, GrillTurn.role == "agent")) or 0
-    done = prds_svc.completion(db, prd.id)
+        GrillTurn.project_id == prd.project_id, GrillTurn.prd_id == prd.id,
+        GrillTurn.role == "agent")) or 0
+    done = prds_svc.completion(db, prd.id, project_id=prd.project_id)
     dimensions = {
         name: {"outcome": row["outcome"]}
         for name, row in done["dimensions"].items()

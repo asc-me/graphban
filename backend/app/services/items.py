@@ -5651,9 +5651,14 @@ def stamp_baseline_at_start(db: Session, item: Item) -> None:
         return
     wrote = False
     if not item.baseline_at_claim and item.prd_id:
+        from app.models import Prd
         from app.services import prds as prd_svc  # local: prds imports this module
 
-        base = prd_svc.baseline_of(db, item.prd_id)
+        # The item's own project's PRD when it holds that stored id: by id alone this stamped
+        # the newest baseline of whichever project shares it (GRPH-2830).
+        own = db.get(Prd, (item.project_id, item.prd_id)) is not None
+        base = prd_svc.baseline_of(
+            db, item.prd_id, project_id=item.project_id if own else None)
         if base is not None:
             item.baseline_at_claim = base.version
             wrote = True
