@@ -112,6 +112,7 @@ from .until_review import (
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
     record_rechecks, RecheckState,
+    settle_owed,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -137,6 +138,7 @@ from .until_merge import (
     _BUILDER_CI_STATUSES, _BUILDER_CI_LIMIT, _BUILDER_CI_BLOCKER, _in_wave_scope, _has_wait_tag,
     is_builder_ci_blocker, _builder_ci_misblocked_rows, _apply_builder_ci_blockers,
 )
+from .pieces import lanes_for as piece_lanes
 from .until_delegate import (
     CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, block_lane, _effort_of, _fall_back,
     notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
@@ -1873,6 +1875,19 @@ def _loop(
                            **matrix_mod.cell_launch(res.winner.effort)),
                 (res.winner.harness, res.winner.model, res.winner.effort))
 
+    def piece_lane(tier: str):
+        """The matrix's `(adapter, model, effort)` for a piece's subagent at `tier`, or None
+        (GRPH-2838). Read with no item's capabilities: a piece has no brief of its own yet.
+        Nothing is logged or recorded as a resolution, because nothing is spawned here."""
+        if launch_for is None or matrix is None:
+            return None
+        res = matrix.resolve(tier=tier, profile=profile, policy=policy, measured=measured,
+                             installed=_skip_exhausted(wave, matrix_mod.installed_checker()),
+                             cap_measured=cap_measured)
+        if res.winner is None:
+            return None
+        return res.winner.harness, res.winner.model, res.winner.effort
+
     def _record_spawn_failed(seed: str, exc: BaseException) -> None:
         """One spawn exception, class and message, on the summary and the log."""
         text = str(exc).strip()
@@ -2476,7 +2491,14 @@ def _loop(
         if drain is not None:
             wave.capabilities = cap_cache.current(_offer_names(live))
         _declare_capabilities(live)
-        if merger.tick(wave):
+        landed = merger.tick(wave)
+        if rebased.owed and not landed:
+            # GRPH-2899. A handoff or a head note the server refused is written again on
+            # the next pass, not only when another merge lands. `rebase_siblings` does it
+            # itself on a pass that has one.
+            settle_owed(planner, repo, base, rebased, live=live, remote=remote,
+                        agent_id=agent_id)
+        if landed:
             # GRPH-2842. Every open sibling that shares a file with what just merged is
             # rebased onto the new trunk before its next CI run. One with a live child is
             # left to that child; a conflict goes to a child with the hunks.
@@ -2743,7 +2765,9 @@ def _loop(
                             role="worker",
                             item=seed, bound_only=bool(flags.get("bound_only")),
                             batch=tuple(tuple(pair) for pair in flags.get("batch") or ()),
-                            block=block)
+                            block=block,
+                            lanes=(piece_lanes(tiers, piece_lane) if block is not None
+                                   else ()))
                 minted += 1
                 factory = launch_factory
                 chosen = (adapter, "")

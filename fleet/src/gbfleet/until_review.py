@@ -827,6 +827,13 @@ class RebaseState:
     #: Branch to the head this run last pushed to it. A branch standing there was moved by
     #: this drain, whatever the row's older `gbfleet: head is` note says.
     pushed: dict = field(default_factory=dict)
+    #: `(merged, sibling)` to the `OwedWrite` the server did not take. Such a pair is not
+    #: settled: `settle_owed` makes the write again on every pass until it is taken, or
+    #: until the branch or the item has moved past it.
+    owed: dict = field(default_factory=dict)
+    #: `(item, detail)` refusals already in the drain log, so a write refused the same way
+    #: on every pass is logged once.
+    said: set = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -846,6 +853,16 @@ class SiblingRebase:
     files: tuple[str, ...] = ()
     hunks: str = ""
     reason: str = ""
+
+
+@dataclass(frozen=True)
+class OwedWrite:
+    """The item write a clean or conflicted rebase still owes, and the rows it is made from."""
+
+    got: SiblingRebase
+    row: dict
+    #: The merged item, or None when it could not be read either.
+    merged_row: dict | None = None
 
 
 def _g(cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -1019,8 +1036,18 @@ def conflict_handoff(row: dict, merged_row: dict | None, got: SiblingRebase,
     return "\n\n".join(lines)
 
 
+def _say_unrecorded(got: SiblingRebase, detail: str, said: set | None) -> None:
+    """Log a refused item write, once per distinct refusal when `said` is given."""
+    if said is not None:
+        if (got.item, detail) in said:
+            return
+        said.add((got.item, detail))
+    observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch, detail=detail)
+
+
 def _hand_to_child(planner: Graphban, row: dict, merged_row: dict | None,
-                   got: SiblingRebase, base: str, agent_id: str) -> bool:
+                   got: SiblingRebase, base: str, agent_id: str,
+                   said: set | None = None) -> bool:
     """Put the conflicted sibling in `next` with the handoff, for a child at its tier.
 
     `next` is what the drain spawns from, and the next build of this item is seated at the
@@ -1035,13 +1062,13 @@ def _hand_to_child(planner: Graphban, row: dict, merged_row: dict | None,
     try:
         planner.call("update_item", **args)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
-        observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch,
-                     detail=f"{got.item}: rebase conflict not handed off: {exc}")
+        _say_unrecorded(got, f"{got.item}: rebase conflict not handed off: {exc}", said)
         return False
     return True
 
 
-def _note_clean(planner: Graphban, got: SiblingRebase, base: str, agent_id: str) -> bool:
+def _note_clean(planner: Graphban, got: SiblingRebase, base: str, agent_id: str,
+                said: set | None = None) -> bool:
     """Record a clean rebase. Nothing else about the item changes: no status, no claim."""
     detail = (f"gbfleet: rebased {got.branch} onto {base} after {got.merged} merged; every "
               f"commit replayed with no conflict; was {got.old}; gbfleet: head is "
@@ -1052,8 +1079,8 @@ def _note_clean(planner: Graphban, got: SiblingRebase, base: str, agent_id: str)
     try:
         planner.call("update_item", **args)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
-        observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch,
-                     detail=f"{got.item}: rebased to {got.head[:12]}; note refused: {exc}")
+        _say_unrecorded(got, f"{got.item}: rebased to {got.head[:12]}; note refused: {exc}",
+                        said)
         return False
     return True
 
@@ -1084,6 +1111,61 @@ def _note_failed(planner: Graphban, got: SiblingRebase, base: str, agent_id: str
                      detail=f"{got.item}: rebase not done; note refused: {exc}")
         return False
     return True
+
+
+def _read_item(planner: Graphban, item: str) -> dict | None:
+    """The item as the server has it now, or None when it could not be read."""
+    try:
+        return planner.call("get_item_details", id=item) or {}
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+
+
+def settle_owed(planner: Graphban, repo: Path, base: str, state: RebaseState, *,
+                live: list | None = None, remote: str = "origin",
+                agent_id: str = "") -> None:
+    """Make again each item write a rebase owes because the server did not take it.
+
+    The rebase itself is not run again. The item and the remote branch are read first, so
+    nothing is written twice when only the reply was lost, and nothing out of date is
+    written: a branch that has left the head the write describes, a `done` item, and a
+    conflict whose item now has a live child all drop the write. An item or a remote that
+    could not be read leaves it owed.
+    """
+    for pair, owed in list(state.owed.items()):
+        got = owed.got
+        clean = got.outcome == REBASE_CLEAN
+        fresh = _read_item(planner, got.item)
+        if fresh is None:
+            continue
+        row = {**owed.row, **fresh}
+        status = str(row.get("status") or "")
+        head = got.head if clean else got.old
+        there = _g(Path(repo), "ls-remote", remote, f"refs/heads/{got.branch}")
+        if there.returncode != 0:
+            continue
+        tip = (there.stdout or "").split()[0] if (there.stdout or "").strip() else ""
+        if clean:
+            recorded = any(_same_head(h, head) for h in _noted_heads(row))
+        else:
+            recorded = _handed_off(row, got.merged, head)
+        past = (status == "done" or not _same_head(tip, head)
+                or (not clean and _live_on(live or [], got.item, got.branch)))
+        if not recorded and not past:
+            if clean:
+                if not _note_clean(planner, got, base, agent_id, state.said):
+                    continue
+            else:
+                if status not in SIBLING_STATUSES:
+                    # Held on something else (`blocked`): moving it to `next` would lift
+                    # that hold. Handed off once it is open again.
+                    continue
+                merged_row = owed.merged_row or _read_item(planner, got.merged)
+                if not _hand_to_child(planner, row, merged_row, got, base, agent_id,
+                                      state.said):
+                    continue
+        del state.owed[pair]
+        state.acted.add(pair)
 
 
 def _sibling_rows(planner: Graphban) -> tuple[list[dict], list[str]]:
@@ -1118,10 +1200,12 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
     as it is; the remote is not put in front of it again. `merged` is item id to its
     `Merged`; only an `ok` one with a merge commit counts. `owns` is this drain's scope: a
     sibling another drain owns is that drain's to rebase. `state` is what this run already
-    did, so one merge is acted on once per sibling and a failed rebase is tried again.
+    did, so one merge is acted on once per sibling, a failed rebase is tried again and an
+    item write the server refused is made again.
     """
     repo = Path(repo)
     state = state if state is not None else RebaseState()
+    settle_owed(planner, repo, base, state, live=live, remote=remote, agent_id=agent_id)
     out: list[SiblingRebase] = []
     landed = {k: got for k, got in (merged or {}).items()
               if getattr(got, "ok", False) and getattr(got, "commit", "")}
@@ -1158,6 +1242,9 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
             branch = str(row.get("branch") or "")
             pair = (merged_id, item)
             if not branch or item == merged_id or pair in state.acted:
+                continue
+            if pair in state.owed:
+                # Rebased already; only its write is missing, and `settle_owed` makes it.
                 continue
             if seen and pair not in state.retry:
                 continue
@@ -1202,14 +1289,14 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
                                     files=files, hunks=hunks, reason=why)
                 if outcome == REBASE_CLEAN:
                     state.pushed[branch] = head
-                    _note_clean(planner, res, base, agent_id)
+                    if not _note_clean(planner, res, base, agent_id, state.said):
+                        state.owed[pair] = OwedWrite(res, row)
                 elif outcome == REBASE_CONFLICT:
                     if merged_row is None:
-                        try:
-                            merged_row = planner.call("get_item_details", id=merged_id)
-                        except (ToolFailed, NotPermitted, ServerUnreachable):
-                            merged_row = {}
-                    _hand_to_child(planner, row, merged_row, res, base, agent_id)
+                        merged_row = _read_item(planner, merged_id) or {}
+                    if not _hand_to_child(planner, row, merged_row, res, base, agent_id,
+                                          state.said):
+                        state.owed[pair] = OwedWrite(res, row, merged_row or None)
             if res.outcome == REBASE_FAILED:
                 # Not settled: said on the item once, and tried again on the next pass.
                 failing.add(pair)
@@ -1219,7 +1306,8 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
                         or _note_failed(planner, res, base, agent_id)):
                     state.noted.add(key)
             else:
-                state.acted.add(pair)
+                if pair not in state.owed:
+                    state.acted.add(pair)
                 state.retry.discard(pair)
             observe.emit("sibling_rebase", item=item, branch=branch, merged=merged_id,
                          outcome=res.outcome, commit=res.head, files=list(res.files),

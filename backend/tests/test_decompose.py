@@ -13,6 +13,7 @@ import time
 from app.db import SessionLocal
 from app.services import code_graph
 from app.services import decompose as decompose_svc
+from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve_id
 
@@ -508,3 +509,236 @@ def test_a_locked_done_update_still_reaches_done(client, auth, monkeypatch):
     done = client.post(url, headers=auth).json()
     assert done.get("pending") is not True, done
     assert done["job"] == job and not done.get("created")
+
+
+def test_a_piece_with_a_path_nothing_explains_is_filed_blocked(client, auth, monkeypatch):
+    """GRPH-2886. A touchpoint with no evidence blocks its piece, naming the path.
+
+    The other pieces, whose paths are all explained, are not blocked for it. Sabotage:
+    drop the ``_unevidenced_blocker`` call from ``decompose`` and the piece is filed to
+    backlog with a file nobody can account for.
+
+    The create resolves its own touchpoints. An earlier test in this file dry-runs the
+    same body under the same PRD id, and create replays a dry run of the same text
+    (GRPH-2767), which would file that run's pieces and never ask the patched function.
+    """
+    monkeypatch.setattr(prd_svc, "_RESOLUTION_BY_PRD", {})
+    stray = "backend/app/services/stray.py"
+    real = prd_svc._piece_named_layers
+
+    def layers(db, prd, heading, body, clauses, evidence):
+        rows = real(db, prd, heading, body, clauses, evidence)
+        if heading.startswith("Piece 00"):
+            rows.append({"path": stray, "evidence": "", "create": False})
+        return rows
+
+    monkeypatch.setattr(prd_svc, "_piece_named_layers", layers)
+    prd = _prd(client, auth)
+    approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True)
+        subs = {s["heading"]: s for p in out["proposals"] for s in p["sub_items"]}
+        bad = next(s for h, s in subs.items() if h.startswith("Piece 00"))
+        assert stray in bad["touchpoints"]
+        assert stray not in [e["path"] for e in bad["touchpoint_evidence"]]
+        filed = {i.title: i for i in (db.get(prd_svc.Item, x) for x in out["created"])}
+        item = filed[bad["title"]]
+        assert item.status == "blocked"
+        assert "no evidence" in item.blocker and stray in item.blocker, item.blocker
+        good = [filed[s["title"]] for s in subs.values() if s is not bad]
+        assert len(good) == 13
+        assert not [i.title for i in good if "no evidence" in (i.blocker or "")]
+        assert any(i.status == "backlog" for i in good)
+    finally:
+        db.close()
+
+
+def test_the_bridge_files_follow_the_words_the_piece_uses(client, auth):
+    """GRPH-2886. A key, another product's API and a route path are not the machines API."""
+    prd = _prd(client, auth)
+    paths = ["backend/app/services/machines.py", "backend/app/services/harness.py",
+             "backend/alembic/versions/0191_machines.py"]
+    db = SessionLocal()
+    try:
+        code_graph.describe_code(db, project_id="core", nodes=[
+            {"path": p, "kind": "file", "summary": "machine and harness store"}
+            for p in paths])
+        db.commit()
+        row = prd_svc.get_prd(db, prd["id"])
+
+        def placed(text):
+            return [e["path"] for e in
+                    prd_svc._piece_named_layers(db, row, "part 1", text, [], [])]
+
+        for text in ("A user API key is refused at install.",
+                     "The machine API key is rotated.",
+                     "Drains on a machine call the Origin API for checks.",
+                     "Unlink leaves the rows, as `DELETE /api/linear/link` does.",
+                     "The API returns the row."):
+            assert placed(text) == [], text
+        assert placed("The machines API returns the state.") == [paths[0]]
+        assert sorted(placed("It runs on that machine through the harness bridge.")) == \
+            sorted(paths[:2])
+    finally:
+        db.close()
+
+
+# GRPH-2893. A project whose service lives under `server/src/`, with no `backend/`
+# and no `web/` tree. The literal fallbacks gave its API pieces `backend/app/` and its
+# page sections `web/src/features/`, directories that exist only in this repository.
+_SERVER_NODES = [
+    {"path": "server/src/routes/machines.ts", "kind": "file",
+     "summary": "Machine report routes."},
+    {"path": "server/src/services/reports.ts", "kind": "file",
+     "summary": "Reports stored and returned."},
+    {"path": "server/src/db/schema.ts", "kind": "file", "summary": "Tables."},
+    {"path": "cli/src/gban/machine.py", "kind": "file",
+     "summary": "Machine report. Detects harnesses."},
+    {"path": "cli/src/gban/harness.py", "kind": "file",
+     "summary": "gban harness serve, test, list"},
+]
+
+
+def _every_path(proposal) -> list[str]:
+    paths = list(proposal["touchpoints"])
+    for sub in proposal.get("sub_items") or []:
+        paths.extend(sub.get("touchpoints") or [])
+    return [p.split("::", 1)[0] for p in paths]
+
+
+def test_a_project_without_backend_or_web_is_not_given_those_directories(
+        client, auth, monkeypatch):
+    """No proposed path is a directory this product has and the project does not.
+
+    GRPH-P138 names the machines API, the harness bridge, a web Test button and a
+    settings page. Against a graph under `server/src/` and `cli/`, nothing may land
+    on `backend/app/` or `web/src/features/`, and every path is under a node.
+
+    Sabotage: restore either literal fallback in `_page_touchpoint` or
+    `_piece_named_layers`; this test fails.
+    """
+    from tests.test_decompose_p138 import _P138
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Harnesses", "body": _P138},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=_SERVER_NODES)
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert "Test" in by and "The web page" in by, list(by)
+    nodes = [n["path"] for n in _SERVER_NODES]
+    for section, proposal in by.items():
+        for path in _every_path(proposal):
+            assert not path.startswith(("backend/app", "web/src/features")), (
+                section, path)
+            assert _under_a_node(path, nodes), (section, path)
+    # The page is listed in `ui_items`, and that row is a second place a path is
+    # proposed. With no frontend file in the graph it carries none.
+    page = [u for u in dry["ui_items"] if u["section"] == "The web page"]
+    assert page and page[0]["same_item"] is True, dry["ui_items"]
+    for row in dry["ui_items"]:
+        assert row["touchpoints"] == [], row
+
+
+def _under_a_node(path: str, nodes: list[str]) -> bool:
+    bare = path.split("::", 1)[0]
+    return any(n == bare or n.startswith(bare.rstrip("/") + "/") for n in nodes)
+
+
+_DESIGNED = (
+    "# Line Spec\n\n## The line\nList unscoped fixes.\n\n"
+    "Design: https://claude.ai/artifact/abc\n"
+    "Pages: Fix Dialog\n\n"
+    "## Acceptance criteria\n### The line\n- unscoped fixes are listed\n"
+)
+
+
+def _designed_prd(client, auth, nodes):
+    prd = client.post("/api/prds", json={"title": "Line Spec", "body": _DESIGNED},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=nodes)
+    finally:
+        db.close()
+    return prd
+
+
+def test_a_ui_item_in_a_project_without_a_web_tree_reserves_no_directory(
+        client, auth, monkeypatch):
+    """A design section's UI item is filed with no path, blocked, not on `web/`.
+
+    The section names design pages, so decompose files a second item for the UI.
+    The graph is `server/src/` and `cli/`: no frontend file. `web/` was the
+    literal that item was created with.
+
+    Sabotage: put `or ["web/"]` back on the split row's touchpoints; this fails.
+    """
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = _designed_prd(client, auth, _SERVER_NODES)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert len(dry["ui_items"]) == 1, dry["ui_items"]
+    row = dry["ui_items"][0]
+    assert row["touchpoints"] == []
+    assert row["blocked"] is True and row["blocker"] == prd_svc._NO_TP_PROPOSED
+
+    approve_id(prd["id"])
+    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true",
+                       headers=auth).json()
+    db = SessionLocal()
+    try:
+        items = {it.title: it for it in
+                 (db.get(items_svc.Item, i) for i in made["created"])}
+        ui_item = items["Implement: The line UI"]
+        assert ui_item.touchpoints == []
+        assert ui_item.status == "blocked"
+        assert ui_item.blocker == prd_svc._NO_TP_PROPOSED
+    finally:
+        db.close()
+
+
+def test_a_ui_item_is_given_the_directory_the_projects_frontend_files_share(
+        client, auth, monkeypatch):
+    """With frontend files in the graph the UI item carries their directory, unblocked."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    nodes = [
+        *_SERVER_NODES,
+        {"path": "client/app/pages/Home.tsx", "kind": "file", "summary": "Home."},
+        {"path": "client/app/pages/settings/Panel.tsx", "kind": "file",
+         "summary": "Settings panel."},
+    ]
+    prd = _designed_prd(client, auth, nodes)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert len(dry["ui_items"]) == 1, dry["ui_items"]
+    row = dry["ui_items"][0]
+    assert row["touchpoints"] == ["client/app/pages/"]
+    assert row["blocked"] is False and row["blocker"] == ""
+
+
+def test_split_pieces_sharing_only_a_directory_are_not_ordered():
+    """A shared bare directory is where a file will go, not a file both pieces edit."""
+    assert prd_svc._split_file_deps([["server/src/"], ["server/src/"]]) == []
+    assert prd_svc._split_file_deps(
+        [["server/src/a.ts", "server/src/"], ["server/src/a.ts"]]) == [(1, 0)]
+
+
+class _N:
+    def __init__(self, path):
+        self.path = path
+
+
+def test_the_page_fallback_is_read_from_the_projects_own_frontend_files():
+    """No frontend file, no directory; otherwise the directory they all share."""
+    assert prd_svc._frontend_home([_N(n["path"]) for n in _SERVER_NODES]) == ""
+    assert prd_svc._frontend_home([
+        _N("client/app/pages/Home.tsx"), _N("client/app/pages/settings/Panel.tsx"),
+        _N("client/app/pages/Home.test.tsx"), _N("server/src/index.ts"),
+    ]) == "client/app/pages/"
+    assert prd_svc._frontend_home([_N("a/X.tsx"), _N("b/Y.vue")]) == ""
