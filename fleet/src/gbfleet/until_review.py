@@ -48,7 +48,52 @@ _stale_holds = _Repeats()
 _UNREAD_ROW = object()
 
 
-def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW) -> tuple[str, str]:
+class ReviewBlockers:
+    """`blocked_by` for the rows in review, read at most once and only if a row needs it.
+
+    `review_refusal` needs the unfinished dependencies of a row nobody is reviewing. They
+    used to come with the row's brief, which builds the whole measured matrix for one list
+    (GRPH-2791). One `search_items(hold=true)` page carries the same list for every review
+    row. A server that does not answer that page, or leaves a row out of it, is asked for
+    that row's brief: a list nobody read is not "no blockers", and reading it as that starts
+    a reviewer the server will refuse (GRPH-2426).
+    """
+
+    def __init__(self, planner: Graphban) -> None:
+        self._planner = planner
+        self._rows: dict[str, dict] | None = None
+
+    def _page(self) -> dict[str, dict]:
+        if self._rows is None:
+            try:
+                got = self._planner.call(
+                    "search_items", status="review", hold=True, limit=10_000)
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                got = None
+            self._rows = {
+                str(r["id"]): r for r in (got or {}).get("results") or []
+                if isinstance(r, dict) and r.get("id") and isinstance(r.get("blocked_by"), list)}
+        return self._rows
+
+    def onto(self, row: object) -> object:
+        """`row` with its `blocked_by`, or `row` itself when nothing would read the list."""
+        if not isinstance(row, dict) or str(row.get("status") or "") != "review" \
+                or review_held(row) or row.get("review_refused") \
+                or "blocked_by" in row or isinstance(row.get("brief"), dict):
+            return row
+        item = str(row.get("id") or "")
+        light = self._page().get(item)
+        if light is not None:
+            return {**row, "blocked_by": light["blocked_by"]}
+        try:
+            full = self._planner.call("get_item_details", id=item, include_brief=True)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return row
+        return full if isinstance(full, dict) and full.get("status") else row
+
+
+def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW,
+                       blockers: ReviewBlockers | None = None) -> tuple[str, str]:
     """(kind, why) for a review hold no live agent owns, or ("", "") when it is held (GRPH-1832).
 
     A hold the server names a live reviewer for is held. Otherwise the holding item is read
@@ -72,6 +117,7 @@ def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW)
             row = planner.call("get_item_details", id=item)
         except (ToolFailed, NotPermitted, ServerUnreachable):
             return "", ""
+        row = (blockers or ReviewBlockers(planner)).onto(row)
     if not isinstance(row, dict) or not row.get("status"):
         return "", ""
     status = str(row.get("status"))
@@ -112,6 +158,7 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
     out: list = []
     changed = False
     notes: list[str] = []
+    blockers = ReviewBlockers(planner)
     for cluster in got.get("clusters") or []:
         holders = cluster.get("held_by") if isinstance(cluster, dict) else None
         if not holders or set(holders) != {"review"}:
@@ -120,7 +167,7 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
         reviews = [h for h in cluster.get("held_because") or []
                    if isinstance(h, dict) and h.get("reserved") == "review"]
         if rows is None:
-            read = [_stale_review_hold(planner, h) for h in reviews]
+            read = [_stale_review_hold(planner, h, blockers=blockers) for h in reviews]
         else:
             # A missing id is None, not unread: the batch was the read. Do not call
             # get_item_details once per gap — that is the loop a --line cycle spent
@@ -582,8 +629,8 @@ def forget_review_reads(memo: dict) -> None:
 def review_refusal(details: dict) -> str:
     """Why `claim_review` withholds this in-review row from EVERY reviewer, or "" (GRPH-2426).
 
-    Read from the row's own `get_item_details`: `brief.blocked_by` is the server's
-    unfinished-dependency read, the same one `claim_review` withholds on
+    Read from the row's `blocked_by` (`ReviewBlockers.onto`), or `brief.blocked_by` on a
+    full `get_item_details`: the server's unfinished-dependency read, the same one `claim_review` withholds on
     (`dependencies_open`). On GBC-P24 the drain never asked: GBC-405 depended on GBC-485
     (`backlog`), every reviewer was answered `claimed=false`, and each pass spent all three
     slots on reviewers for it while nine ready items waited. A row somebody is reviewing,
@@ -643,6 +690,7 @@ def _review_refused_rows(planner: Graphban, rows: list[dict],
     out: dict[str, str] = {}
     t = now()
     present = set()
+    blockers = ReviewBlockers(planner)
     for row in rows:
         rid = str(row.get("id") or "")
         if not rid or review_held(row):
@@ -657,7 +705,7 @@ def _review_refused_rows(planner: Graphban, rows: list[dict],
             except (ToolFailed, NotPermitted, ServerUnreachable):
                 details = None
             if isinstance(details, dict):
-                why = review_refusal(details)
+                why = review_refusal(blockers.onto(details))
                 memo[rid] = (why, t)
             else:
                 why = known[0] if known is not None else ""

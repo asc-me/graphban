@@ -44,7 +44,7 @@ from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
-    ServerUnreachable, ToolFailed, current_key,
+    ServerUnreachable, ToolFailed, current_key, share_reads,
 )
 from .lock import hold
 from .state import repo_key, repo_root, state_root
@@ -185,16 +185,19 @@ def _claim_is_live(row: dict) -> bool:
     return (time.time() - float(raw)) < _LEASE_S
 
 
-def seed_awaits_own_ci(planner, seed: str) -> bool:
+def seed_awaits_own_ci(planner, seed: str, *, brief: bool = False) -> bool:
     """Whether spawning `seed` would be a second builder on its own unreported push (GRPH-2637).
 
     ``items.awaiting_own_ci`` is canonical; ``awaiting_own_ci`` is the fleet copy.
     Unreadable is not a wait: a row this client cannot fetch still spawns. A wait
     with no live claim does not hold either — the holder is gone, and CI that never
     reports must not keep the item out of the drain.
+
+    `brief` is set when this spawn goes on to resolve the matrix from the item's brief: one
+    read then answers both (GRPH-2791).
     """
     try:
-        row = planner.call("get_item_details", id=seed)
+        row = planner.call("get_item_details", id=seed, include_brief=brief)
     except Exception:  # noqa: BLE001 — unknown is not a hold; the spawn proceeds
         return False
     return isinstance(row, dict) and awaiting_own_ci(row) and _claim_is_live(row)
@@ -833,7 +836,12 @@ def run(
               nonlocal loop_minted, stall, mark, cycles
               from . import github_budget
               with github_budget.meter(repo):
-                return _one_cycle()
+                try:
+                  return _one_cycle()
+                finally:
+                  # However the cycle ended, what follows it (the hold, the exit) reads
+                  # the server and not the last tick's answers (GRPH-2791).
+                  share_reads(planner, supervisor).end()
 
             def _one_cycle() -> Report:
               nonlocal loop_minted, stall, mark, cycles
@@ -1168,7 +1176,9 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
     remote. Bounded by `watch_tick`, which stops a child past its wall-clock limit.
     """
     waited = sum(1 for c in children if c.running)
+    reads = share_reads(planner, supervisor)
     while any(c.running for c in children):
+        reads.begin()
         try:
             watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
                        base_branch=base)
@@ -1185,6 +1195,7 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
             persist()
         if any(c.running for c in children):
             sleep(poll)
+    reads.end()
     return waited
 
 
@@ -1558,7 +1569,12 @@ def _loop(
     # have it — that refusal now happens in `resolve_wave_base`, before the lock.
     base = wave_base.ref if wave_base is not None else ""
 
+    reads = share_reads(planner, supervisor)
+
     def _leave(reason: str, code: int, **kw) -> Report:
+        # GRPH-2791. The exit stops children by what they hold, so it asks the server and
+        # not this tick's earlier answer: a child may have claimed since.
+        reads.end()
         # GRPH-1401. The process is exiting, so a child that registered and holds
         # nothing must not be left for the next cycle to adopt. A child that holds
         # an item stays; its lease is the work.
@@ -2114,6 +2130,9 @@ def _loop(
         return sentence
     prune_state: dict = {}
     while True:
+        # GRPH-2791. One tick reads the roster once and each item once, whoever asks; what
+        # the last tick read is forgotten here.
+        reads.begin()
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
@@ -2644,7 +2663,10 @@ def _loop(
                 wd.progress("pinned")
                 sleep(poll)
                 continue
-            if seed is not None and seed_awaits_own_ci(planner, seed):
+            if seed is not None and seed_awaits_own_ci(
+                    planner, seed,
+                    brief=bool(want and want not in tiers.lanes
+                               and launch_for is not None and matrix is not None)):
                 # GRPH-2637. The server should already refuse the claim. This is the
                 # drain's own check: withdraw the seat and do not start the child.
                 observe.emit(

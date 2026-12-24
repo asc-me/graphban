@@ -14,11 +14,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from functools import partial
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Item, Request, utcnow
+from app.models import Item, Request, User, utcnow
 from app.services import collision as collision_svc
 from app.services import duplicates as dup_svc
 from app.services import items as items_svc
@@ -317,17 +318,24 @@ def _collision_rows(db: Session, project_id: str, now) -> list[dict]:
     return rows
 
 
-def _prd_link_rows(db: Session, project_id: str, now) -> list[dict]:
+def _prd_link_rows(db: Session, project_id: str, now, user: User | None = None) -> list[dict]:
     """Pending PRD-link requests addressed to this project (GRPH-2668): the receiving
     project's Triage is the inbox for a request, not only the org's Link oversight page.
     Read straight off the pending `PrdLink`, so accepting or declining it removes the row
-    with no second write to keep in step."""
-    from app.models import Prd, PrdLink
+    with no second write to keep in step.
 
+    `can_decide` is whether `user` may accept or decline: write access on the receiving
+    project, the test Link oversight and the decide routes use (GRPH-2810). No user, no."""
+    from app.models import Prd, PrdLink
+    from app.services import oversight as oversight_svc
+
+    links = db.scalars(select(PrdLink).where(
+        PrdLink.project_b_id == project_id, PrdLink.status == "pending")
+        .order_by(PrdLink.created_at, PrdLink.id)).all()
+    can_decide = bool(links) and user is not None \
+        and project_id in oversight_svc.caller_for(db, user).writable
     rows = []
-    for link in db.scalars(select(PrdLink).where(
-            PrdLink.project_b_id == project_id, PrdLink.status == "pending")
-            .order_by(PrdLink.created_at, PrdLink.id)):
+    for link in links:
         pa, pb = db.get(Prd, link.prd_a_id), db.get(Prd, link.prd_b_id)
         rows.append({
             "id": link.id, "kind": "prd_link",
@@ -339,6 +347,7 @@ def _prd_link_rows(db: Session, project_id: str, now) -> list[dict]:
             "from": {"id": pa.key if pa is not None else link.prd_a_id},
             "to": {"id": pb.key if pb is not None else link.prd_b_id,
                    "title": pb.title if pb is not None else None},
+            "can_decide": can_decide,
         })
     return rows
 
@@ -366,12 +375,13 @@ def _tab_of(row: dict) -> set[str]:
     return {"all"}  # feedback: in the inbox, in no typed tab
 
 
-def feed(db: Session, project_id: str) -> dict:
+def feed(db: Session, project_id: str, user: User | None = None) -> dict:
+    """Every source's rows, merged. `user` is the viewer, read only for what they may decide."""
     now = utcnow()
     rows: list[dict] = []
     failed: list[str] = []
     for name, fn in (("requests", _request_rows), ("blockers", _blocker_rows),
-                     ("collisions", _collision_rows), ("prd_links", _prd_link_rows),
+                     ("collisions", _collision_rows), ("prd_links", partial(_prd_link_rows, user=user)),
                      ("answered", _answered_rows)):
         try:
             rows.extend(fn(db, project_id, now))
