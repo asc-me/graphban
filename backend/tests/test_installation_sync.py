@@ -1,0 +1,578 @@
+"""The installations catalog pull and the token pull (GRPH-2846, GRPH-P136 "The installation").
+
+The wire is `docs/installations-contract.md`, and `Console` below answers as that file says.
+Organised by the claim each group defends:
+
+- `unknown` is not empty: a box that never pulled, and a box whose pull failed, say `unknown`
+  with a reason and still list what they had;
+- a snapshot is the catalog (an empty one is an empty shelf), a delta is only what changed (an
+  empty one changes nothing), and one uninstall is one id in `removed`;
+- `org_secret_missing` or `unknown_installation` on a token pull is the last token pull;
+- the Settings routes are what a person reads, so the claims are asserted there too.
+"""
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from app.config import settings
+from app.db import SessionLocal
+from app.models import Installation, InstallationCatalog, SyncLink, SyncProject
+from app.security import secrets
+from app.services import installation_sync as sync
+from app.services import projects as svc
+
+CONSOLE = "https://console.example"
+TOKEN = "gb_dep_INSTALLATIONS_TOKEN_MUST_NOT_LEAK_51c2"
+MINTED = "ghs_MINTED_TOKEN_MUST_NOT_LEAK_9d0e"
+PATH = "/api/sync/installations"
+BASE = "/api/settings/installations"
+
+
+class Console:
+    """The console's side of draft 1: a catalog with a revision, and what changed at each."""
+
+    def __init__(self):
+        self.revision = 0
+        self.rows: dict[str, dict] = {}
+        self.changes: list[tuple[int, str, str]] = []  # (revision, "set" | "del", id)
+        self.forgotten_before = 0
+        self.requests: list[dict] = []
+        self.answer = None  # one-shot: an exception to raise or a response to send
+        self.token_answer: tuple[int, dict] = (200, {
+            "token": MINTED, "expires_at": "2026-12-24T15:00:00Z", "forge": "github"})
+
+    def put(self, ins_id: str, **fields) -> dict:
+        self.revision += 1
+        row = {"id": ins_id, "shelf": "forge", "connector": "github", "account": "acme",
+               "permissions": ["contents:write"], "grants": [], "holder": "org",
+               "fingerprint": "SHA256:abc", "expiry": None, **fields,
+               "base_hash": f"hash-{self.revision}"}
+        self.rows[ins_id] = row
+        self.changes.append((self.revision, "set", ins_id))
+        return row
+
+    def delete(self, ins_id: str) -> None:
+        self.revision += 1
+        del self.rows[ins_id]
+        self.changes.append((self.revision, "del", ins_id))
+
+    def gets(self) -> list[dict]:
+        return [r for r in self.requests if r["method"] == "GET"]
+
+    def token_calls(self) -> list[dict]:
+        return [r for r in self.requests if r["path"].endswith("/token")]
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+    def install(self, monkeypatch) -> "Console":
+        """Route the service's own `httpx.Client` here, for a test that goes through a route."""
+        real = httpx.Client
+
+        def _client(*args, **kwargs):
+            kwargs["transport"] = self.transport()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(sync.httpx, "Client", _client)
+        return self
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append({
+            "method": request.method, "path": request.url.path,
+            "params": dict(request.url.params),
+            "headers": {k.lower(): v for k, v in request.headers.items()},
+            "body": json.loads(request.content) if request.content else None,
+        })
+        if self.answer is not None:
+            answer, self.answer = self.answer, None
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        if request.headers.get("authorization") != f"Bearer {TOKEN}":
+            return httpx.Response(401, json={"detail": "A sync credential is required."})
+        if request.url.path.endswith("/token") and request.method == "POST":
+            code, body = self.token_answer
+            return httpx.Response(code, json=body)
+        if request.url.path != PATH or request.method != "GET":
+            return httpx.Response(404, json={"detail": "Not Found"})
+        raw = request.url.params.get("since")
+        if raw is None:
+            return httpx.Response(200, json={"revision": self.revision, "mode": "snapshot",
+                                             "installations": list(self.rows.values())})
+        since = int(raw)
+        if since > self.revision or since < self.forgotten_before:
+            return httpx.Response(409, json={"detail": "unknown_revision",
+                                             "revision": self.revision})
+        after = [(kind, ins_id) for rev, kind, ins_id in self.changes if rev > since]
+        removed = sorted({i for kind, i in after if kind == "del" and i not in self.rows})
+        changed = sorted({i for kind, i in after if kind == "set" and i in self.rows})
+        return httpx.Response(200, json={"revision": self.revision, "mode": "delta",
+                                         "installations": [self.rows[i] for i in changed],
+                                         "removed": removed})
+
+
+@pytest.fixture()
+def db():
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+@pytest.fixture()
+def console():
+    return Console()
+
+
+@pytest.fixture()
+def linked(db):
+    db.add(SyncLink(id="instance", console_url=CONSOLE, cloud_url=CONSOLE,
+                    token_enc=secrets.encrypt(TOKEN), deployment_id="dep_this",
+                    instance_id="dep_this"))
+    db.commit()
+
+
+def _pull(db, console) -> dict:
+    out = sync.pull_catalog(db, transport=console.transport())
+    db.expire_all()
+    return out
+
+
+def _ids(view: dict, shelf: str = "forge") -> list[str]:
+    return sorted(row["id"] for row in view["shelves"][shelf])
+
+
+# ---- unknown is not empty -------------------------------------------------------------------
+
+
+def test_a_box_that_never_pulled_is_unknown_and_not_an_empty_catalog(db):
+    view = sync.catalog_view(db)
+    assert view["catalog"]["state"] == "unknown"
+    assert view["catalog"]["reason"] == sync.NEVER_PULLED
+    assert view["catalog"]["pulled_at"] is None
+    assert view["shelves"] == {"forge": [], "tracker": [], "destination": []}
+
+
+def test_a_box_that_is_not_linked_is_unknown_and_makes_no_call(db, console):
+    view = _pull(db, console)
+    assert view["catalog"]["state"] == "unknown"
+    assert "not linked" in view["catalog"]["reason"]
+    assert console.requests == []
+
+
+@pytest.mark.parametrize("answer,says", [
+    (httpx.ConnectTimeout("timed out"), "could not reach the console: ConnectTimeout"),
+    (httpx.Response(503, json={"detail": "The org was unreachable."}), "the console answered 503"),
+    (httpx.Response(404, json={"detail": "Not Found"}), sync.NOT_SERVED),
+    (httpx.Response(401, json={"detail": "token_revoked"}), "token_revoked"),
+    (httpx.Response(200, content=b"<html>gateway</html>"), "malformed"),
+    (httpx.Response(200, json={"revision": 9, "mode": "delta"}), "malformed"),
+])
+def test_a_failed_pull_is_unknown_names_why_and_keeps_the_last_catalog(
+        db, console, linked, answer, says):
+    console.put("ins_a")
+    console.put("ins_b", connector="gitlab")
+    assert _ids(_pull(db, console)) == ["ins_a", "ins_b"]
+
+    console.answer = answer
+    view = _pull(db, console)
+
+    assert view["catalog"]["state"] == "unknown"
+    assert says in view["catalog"]["reason"]
+    assert view["catalog"]["failed_at"] is not None
+    assert _ids(view) == ["ins_a", "ins_b"]  # not an empty shelf
+    assert TOKEN not in json.dumps(view)
+
+
+def test_a_pull_after_a_transport_failure_is_still_a_delta_and_known_again(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    console.answer = httpx.ReadTimeout("slow")
+    _pull(db, console)
+
+    view = _pull(db, console)
+
+    assert console.gets()[-1]["params"] == {"since": "1"}
+    assert view["catalog"] == {**view["catalog"], "state": "known", "reason": None,
+                               "failed_at": None, "revision": 1}
+
+
+# ---- snapshot and delta ---------------------------------------------------------------------
+
+
+def test_the_first_pull_sends_no_since_and_the_snapshot_becomes_the_cache(db, console, linked):
+    console.put("ins_a", grants=[{"project": "prj_1", "repo": "github.com/Acme/App",
+                                  "reach": "reachable"}])
+    view = _pull(db, console)
+
+    sent = console.gets()[0]
+    assert sent["params"] == {} and sent["headers"]["authorization"] == f"Bearer {TOKEN}"
+    assert view["catalog"]["state"] == "known" and view["catalog"]["revision"] == 1
+    row = view["shelves"]["forge"][0]
+    assert row["id"] == "ins_a" and row["account_label"] == "acme"
+    assert row["key_fingerprint"] == "SHA256:abc" and row["base_hash"] == "hash-1"
+    assert row["grants"] == [{"project_id": "prj_1", "repo_url": "github.com/acme/app",
+                              "reach": "reachable"}]
+
+
+def test_a_grant_names_this_boxes_project_when_the_console_project_is_mapped(
+        db, console, linked):
+    db.add(SyncProject(local_project_id="local-app", cloud_project_id="prj_1"))
+    db.commit()
+    console.put("ins_a", grants=[{"project": "prj_1", "repo": "github.com/acme/app"},
+                                 {"project": "prj_elsewhere", "repo": "github.com/acme/web"}])
+    view = _pull(db, console)
+
+    assert view["shelves"]["forge"][0]["grants"] == [
+        {"project_id": "local-app", "repo_url": "github.com/acme/app", "reach": "unknown"},
+        {"project_id": "prj_elsewhere", "repo_url": "github.com/acme/web", "reach": "unknown"}]
+
+
+def test_a_snapshot_with_no_installations_is_an_empty_shelf(db, console, linked):
+    """The cache held two rows; the org now has none. A snapshot says so and the shelf is
+    empty AND known — the answer a failed pull must never produce."""
+    console.put("ins_a")
+    console.put("ins_b")
+    _pull(db, console)
+    console.delete("ins_a")
+    console.delete("ins_b")
+    state = db.get(InstallationCatalog, sync.CATALOG_ID)
+    state.revision = None  # the next pull is a snapshot
+    db.commit()
+
+    view = _pull(db, console)
+
+    assert console.gets()[-1]["params"] == {}
+    assert view["catalog"]["state"] == "known" and view["catalog"]["revision"] == 4
+    assert view["shelves"]["forge"] == []
+    assert db.query(Installation).count() == 0
+
+
+def test_a_delta_at_the_current_revision_leaves_the_shelf_as_it_was(db, console, linked):
+    console.put("ins_a")
+    console.put("ins_b")
+    _pull(db, console)
+
+    view = _pull(db, console)
+
+    assert console.gets()[-1]["params"] == {"since": "2"}
+    assert view["catalog"]["state"] == "known" and view["catalog"]["revision"] == 2
+    assert _ids(view) == ["ins_a", "ins_b"]
+
+
+def test_one_uninstall_arrives_in_removed_and_the_rest_stay(db, console, linked):
+    console.put("ins_a")
+    console.put("ins_b")
+    console.put("ins_c", shelf="tracker", connector="linear")
+    _pull(db, console)
+    console.delete("ins_b")
+
+    view = _pull(db, console)
+
+    assert console.gets()[-1]["params"] == {"since": "3"}
+    assert _ids(view) == ["ins_a"] and _ids(view, "tracker") == ["ins_c"]
+    assert view["catalog"]["revision"] == 4
+
+
+def test_a_changed_row_arrives_whole_in_the_delta(db, console, linked):
+    console.put("ins_a")
+    console.put("ins_b")
+    _pull(db, console)
+    console.put("ins_a", account="acme-renamed")
+
+    view = _pull(db, console)
+
+    rows = {r["id"]: r for r in view["shelves"]["forge"]}
+    assert rows["ins_a"]["account_label"] == "acme-renamed"
+    assert rows["ins_a"]["base_hash"] == "hash-3" and rows["ins_b"]["base_hash"] == "hash-2"
+
+
+def test_an_unknown_revision_discards_since_and_snapshots_in_the_same_pull(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    console.put("ins_b")
+    console.delete("ins_a")
+    console.forgotten_before = 3  # the console no longer remembers revision 1
+
+    view = _pull(db, console)
+
+    assert [g["params"] for g in console.gets()[-2:]] == [{"since": "1"}, {}]
+    assert view["catalog"]["state"] == "known" and view["catalog"]["revision"] == 3
+    assert _ids(view) == ["ins_b"]
+
+
+def test_a_delta_that_moved_and_shows_nothing_is_not_applied_and_snapshots(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    console.put("ins_b")
+    console.answer = httpx.Response(200, json={"revision": 2, "mode": "delta",
+                                               "installations": [], "removed": []})
+
+    view = _pull(db, console)
+
+    assert [g["params"] for g in console.gets()[-2:]] == [{"since": "1"}, {}]
+    assert _ids(view) == ["ins_a", "ins_b"] and view["catalog"]["revision"] == 2
+
+
+@pytest.mark.parametrize("removed", [
+    pytest.param(..., id="absent"),
+    pytest.param(None, id="null"),
+    pytest.param("ins_a", id="not-a-list"),
+])
+def test_a_delta_without_removed_changes_nothing_and_the_next_pull_sends_no_since(
+        db, console, linked, removed):
+    console.put("ins_a")
+    _pull(db, console)
+    before = {(i.id, i.base_hash) for i in db.query(Installation)}
+    body = {"revision": 2, "mode": "delta",
+            "installations": [{"id": "ins_x", "connector": "github", "shelf": "forge"}]}
+    if removed is not ...:
+        body["removed"] = removed
+    console.answer = httpx.Response(200, json=body)
+
+    view = _pull(db, console)
+
+    # Not applied: the row it carried is not cached and the rows already cached are untouched.
+    assert view["catalog"]["state"] == "unknown"
+    assert "a delta without `removed`" in view["catalog"]["reason"]
+    assert _ids(view) == ["ins_a"]
+    assert db.get(Installation, "ins_x") is None
+    assert {(i.id, i.base_hash) for i in db.query(Installation)} == before
+    assert db.get(InstallationCatalog, sync.CATALOG_ID).revision is None
+    _pull(db, console)
+    assert console.gets()[-1]["params"] == {}
+
+
+@pytest.mark.parametrize("body,says", [
+    ({"revision": 3, "mode": "delta", "installations": [], "removed": []}, "`mode` 'delta'"),
+    ({"revision": 3, "mode": "snapshot", "installations": [{"connector": "github"}]},
+     "needs an id"),
+    ({"mode": "snapshot", "installations": []}, "no `revision`"),
+    ({"revision": 3, "mode": "snapshot"}, "no `installations` list"),
+])
+def test_a_snapshot_the_box_cannot_read_replaces_nothing(db, console, linked, body, says):
+    """Omitted is not empty. A body with no list, or with a row that names no installation,
+    would otherwise empty the shelf or lose a row without saying so."""
+    console.put("ins_a")
+    _pull(db, console)
+    state = db.get(InstallationCatalog, sync.CATALOG_ID)
+    state.revision = None
+    db.commit()
+    console.answer = httpx.Response(200, json=body)
+
+    view = _pull(db, console)
+
+    assert view["catalog"]["state"] == "unknown" and says in view["catalog"]["reason"]
+    assert _ids(view) == ["ins_a"]
+
+
+def test_a_pull_as_another_deployment_sends_no_since(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    link = db.get(SyncLink, "instance")
+    link.deployment_id = "dep_other"
+    db.commit()
+
+    _pull(db, console)
+
+    assert console.gets()[-1]["params"] == {}
+
+
+# ---- rows the catalog does not own ----------------------------------------------------------
+
+
+def test_a_row_saved_on_this_box_and_never_published_survives_a_snapshot(db, console, linked):
+    """Held by the org, so nothing but "the console holds no version of it" keeps the row: a
+    box-held one would also survive as a key this box holds, and hide a broken filter."""
+    local = svc.save_installation(db, connector="gitlab", shelf="forge", account_label="grp",
+                                  holder="org")
+    db.commit()
+    console.put("ins_a")
+
+    view = _pull(db, console)
+
+    assert _ids(view) == sorted(["ins_a", local.id])
+    assert {r["id"]: r["base_hash"] for r in view["shelves"]["forge"]}[local.id] is None
+
+
+def test_a_removed_row_whose_key_this_box_holds_stays_as_a_local_row(db, console, linked):
+    """Deleting the catalog row does not delete a key the box still holds."""
+    console.put("ins_mine", holder="box", holder_deployment="dep_this", fingerprint=None)
+    console.put("ins_copy", holder="org", local_copy=True)
+    console.put("ins_theirs", holder="box", holder_deployment="dep_far", fingerprint=None)
+    _pull(db, console)
+    for ins_id in ("ins_mine", "ins_copy", "ins_theirs"):
+        console.delete(ins_id)
+
+    view = _pull(db, console)
+
+    rows = {r["id"]: r for r in view["shelves"]["forge"]}
+    assert sorted(rows) == ["ins_copy", "ins_mine"]
+    assert rows["ins_mine"]["base_hash"] is None and rows["ins_mine"]["holder"] == "box"
+    # The org's secret went with its row: the copy kept here is the only key, on this box.
+    assert rows["ins_copy"]["holders"] == ["box"] and rows["ins_copy"]["local_copy"] is False
+    assert rows["ins_copy"]["holder_deployment_id"] == "dep_this"
+
+
+# ---- the token pull -------------------------------------------------------------------------
+
+
+def _token(db, console, ins_id="ins_a", repo="https://github.com/Acme/App.git"):
+    out = sync.installation_token(db, installation_id=ins_id, repo=repo,
+                                  transport=console.transport())
+    db.expire_all()
+    return out
+
+
+def test_a_token_pull_asks_the_org_for_one_repository(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+
+    out = _token(db, console)
+
+    call = console.token_calls()[0]
+    assert call["path"] == f"{PATH}/ins_a/token" and call["body"] == {"repo": "github.com/acme/app"}
+    assert out.status == "ok" and out.token == MINTED and out.forge == "github"
+    assert out.expires_at == "2026-12-24T15:00:00Z"
+    assert MINTED not in repr(out)
+
+
+def test_a_connector_this_box_does_not_know_makes_no_call(db, console, linked):
+    console.put("ins_j", connector="jira", shelf="tracker")
+    _pull(db, console)
+
+    out = _token(db, console, "ins_j")
+
+    assert out.status == "refused" and out.reason == "unsupported_connector"
+    assert "jira" in out.detail and console.token_calls() == []
+
+
+@pytest.mark.parametrize("code,detail", [(409, "org_secret_missing"),
+                                         (404, "unknown_installation")])
+def test_a_lost_org_secret_stops_further_pulls_and_says_so(db, console, linked, code, detail):
+    console.put("ins_a")
+    _pull(db, console)
+    console.token_answer = (code, {"detail": detail})
+
+    first = _token(db, console)
+    again = _token(db, console)
+
+    for out in (first, again):
+        assert out.status == "refused" and out.reason == detail and out.org_secret_gone
+        assert "The org secret is gone" in out.detail and "new consent" in out.detail
+    assert len(console.token_calls()) == 1  # the second refusal made no request
+    stop = sync.catalog_view(db)["shelves"]["forge"][0]["token_stop"]
+    assert stop["reason"] == detail and stop["at"]
+    assert stop["detail"] == svc.ORG_SECRET_GONE
+    assert all(r["method"] != "POST" or r["path"].endswith("/token")
+               for r in console.requests)  # nothing started a consent
+
+
+@pytest.mark.parametrize("code,body,status,reason", [
+    (404, {"detail": "Not Found"}, "refused", "Not Found"),
+    (403, {"detail": "holder_elsewhere", "holder": "dep_far"}, "refused", "holder_elsewhere"),
+    (403, {"detail": "repo_not_granted", "repo": "github.com/acme/app"}, "refused",
+     "repo_not_granted"),
+    (429, {"detail": "rate_limited", "reset_at": "2026-12-24T16:00:00Z"}, "refused",
+     "rate_limited"),
+    (503, {"detail": "org_secret_missing"}, "unknown", "the console answered 503"),
+    (200, {"expires_at": "2026-12-24T15:00:00Z"}, "unknown",
+     "the console answered without a token and its expiry"),
+])
+def test_any_other_answer_does_not_stop_token_pulls(
+        db, console, linked, code, body, status, reason):
+    console.put("ins_a")
+    _pull(db, console)
+    console.token_answer = (code, body)
+
+    out = _token(db, console)
+    _token(db, console)
+
+    assert (out.status, out.reason) == (status, reason) and not out.org_secret_gone
+    assert out.holder == body.get("holder") and out.reset_at == body.get("reset_at")
+    assert len(console.token_calls()) == 2
+    assert sync.catalog_view(db)["shelves"]["forge"][0]["token_stop"] is None
+
+
+def test_a_token_pull_that_gets_no_answer_is_unknown(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    console.answer = httpx.ConnectTimeout("timed out")
+
+    out = _token(db, console)
+
+    assert out.status == "unknown" and "ConnectTimeout" in out.reason
+    assert db.get(Installation, "ins_a").token_stop is None
+
+
+def test_the_stop_lifts_when_the_consoles_row_changes_and_not_before(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    console.token_answer = (409, {"detail": "org_secret_missing"})
+    _token(db, console)
+
+    _pull(db, console)  # an empty delta: the row did not change
+    state = db.get(InstallationCatalog, sync.CATALOG_ID)
+    state.revision = None
+    db.commit()
+    _pull(db, console)  # a snapshot carrying the same base_hash
+    assert db.get(Installation, "ins_a").token_stop == "org_secret_missing"
+
+    console.put("ins_a", fingerprint="SHA256:new")  # a person consented again on the console
+    console.token_answer = (200, {"token": MINTED, "expires_at": "2026-12-24T15:00:00Z",
+                                  "forge": "github"})
+    _pull(db, console)
+
+    assert db.get(Installation, "ins_a").token_stop is None
+    assert _token(db, console).status == "ok"
+
+
+# ---- the Settings routes --------------------------------------------------------------------
+
+
+def test_the_page_keeps_the_installations_after_a_failed_pull_and_says_why(
+        client, auth, db, console, linked, monkeypatch):
+    console.install(monkeypatch)
+    console.put("ins_a")
+    first = client.post(f"{BASE}/pull", headers=auth)
+    assert first.status_code == 200, first.text
+    assert first.json()["catalog"]["state"] == "known" and _ids(first.json()) == ["ins_a"]
+
+    console.answer = httpx.Response(502, json={})
+    failed = client.post(f"{BASE}/pull", headers=auth)
+
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["catalog"]["state"] == "unknown"
+    assert failed.json()["catalog"]["reason"] == "the console answered 502"
+    assert _ids(failed.json()) == ["ins_a"]
+    seen = len(console.requests)
+    read = client.get(BASE, headers=auth)
+    assert read.json() == failed.json()
+    assert len(console.requests) == seen  # the read is the cache, not a call
+
+
+def test_the_page_shows_an_empty_forge_shelf_only_after_a_snapshot_says_so(
+        client, auth, db, console, linked, monkeypatch):
+    console.install(monkeypatch)
+    before = client.get(BASE, headers=auth).json()
+    assert before["shelves"]["forge"] == [] and before["catalog"]["state"] == "unknown"
+
+    after = client.post(f"{BASE}/pull", headers=auth).json()
+
+    assert after["shelves"]["forge"] == [] and after["catalog"]["state"] == "known"
+    assert after["catalog"]["revision"] == 0
+
+
+@pytest.mark.parametrize("method,path", [("GET", ""), ("POST", "/pull")])
+def test_hosted_refuses_both_routes(client, auth, monkeypatch, method, path):
+    monkeypatch.setattr(settings, "hosted_mode", True)
+    assert client.request(method, f"{BASE}{path}", headers=auth).status_code == 403
+
+
+@pytest.mark.parametrize("method,path", [("GET", ""), ("POST", "/pull")])
+def test_the_routes_need_a_logged_in_person(client, method, path):
+    assert client.request(method, f"{BASE}{path}").status_code == 401

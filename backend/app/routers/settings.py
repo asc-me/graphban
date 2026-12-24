@@ -31,7 +31,7 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import github_app, logexport
+from app.services import github_app, installation_sync, logexport
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -292,3 +292,30 @@ def disconnect_github_app(db: Session = Depends(get_db), user: User = Depends(_o
                            target_id=github_app.SINGLETON_ID, meta={})
     db.commit()
     return github_app.view(db)
+
+
+# ---- installations (GRPH-2846 / GRPH-P136 "The installation") ------------------------------
+
+@router.get("/installations")
+def get_installations(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """The installations on this box by shelf, with what the box knows about the org's catalog.
+
+    Reads the cache; it does not call the console. `catalog.state` is `unknown` until a pull
+    succeeds and after one fails, with the reason, and the cached rows are still listed."""
+    del user
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/pull")
+def pull_installations(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Pull the org's catalog once.
+
+    Always 200 with the same view: a pull that failed is `unknown` with its reason and the
+    installations that were there before, never an error page and never an empty shelf."""
+    out = installation_sync.pull_catalog(db)
+    events_svc.record_user(db, user, action="installations_pulled", target_type="deployment",
+                           target_id=installation_sync.CATALOG_ID,
+                           meta={"state": out["catalog"]["state"],
+                                 "reason": out["catalog"]["reason"]})
+    db.commit()
+    return out
