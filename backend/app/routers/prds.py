@@ -166,7 +166,7 @@ def prd_grill_state(prd_id: str, db: Session = Depends(get_db), user: User = Dep
     This is the endpoint that proves the item: before it, "has this PRD been grilled?"
     was only answerable by whoever happened to be holding the conversation."""
     prd = _require_readable_prd(db, user, prd_id)
-    return prd_svc.grill_state(db, prd.id)
+    return prd_svc.grill_state(db, prd.id, project_id=prd.project_id)
 
 
 @router.post("/{prd_id}/grill/defer")
@@ -183,14 +183,14 @@ def prd_grill_defer(prd_id: str, body: GrillDeferIn, db: Session = Depends(get_d
     authz.require_writable(db, user.id, prd.project_id, "prd")
     try:
         prd_svc.set_dimension(db, prd.id, body.dimension, "deferred", note=body.reason,
-                              graded_by="author")
+                              graded_by="author", project_id=prd.project_id)
     except ValueError as e:
         raise HTTPException(422, str(e))
     prd_svc.sync_status(db, prd)  # a deferral can be what completes the grill
     events_svc.record_user(db, user, action="grill_defer", target_type="prd",
                            target_id=prd.id, project_id=prd.project_id,
                            meta={"dimension": body.dimension, "reason": body.reason})
-    return prd_svc.grill_state(db, prd.id)
+    return prd_svc.grill_state(db, prd.id, project_id=prd.project_id)
 
 
 def _load_writable_prd_and_item(db, user, prd_id: str, item_id: str):
@@ -482,7 +482,7 @@ def prd_baseline_chain(prd_id: str, db: Session = Depends(get_db),
     """The whole chain, oldest first — reading it is how you tell a spec that was
     corrected once from one that kept moving."""
     prd = _require_readable_prd(db, user, prd_id)
-    return prd_svc.baseline_chain(db, prd.id)
+    return prd_svc.baseline_chain(db, prd.id, project_id=prd.project_id)
 
 
 @router.post("/{prd_id}/decompose")
@@ -587,7 +587,7 @@ def prd_baseline(prd_id: str, db: Session = Depends(get_db), user: User = Depend
     Every PRD-12 judgement cites this — "measured against v1.0" is only meaningful if the
     thing measured against is fetchable and immutable."""
     prd = _require_readable_prd(db, user, prd_id)
-    return prd_svc.baseline_of(db, prd.id)
+    return prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
 
 
 @router.post("/{prd_id}/versions", response_model=PrdOut, status_code=201)
