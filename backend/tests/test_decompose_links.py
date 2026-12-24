@@ -522,7 +522,7 @@ _P2_LATER = ["Citations", "Rendering and failure states", "Editing as text",
 
 
 #: GRPH-2731. Approved specs names the three editors by role ("the text editor, the
-#: visual editor and an approved chat proposal", in its clause) and must depend on each,
+#: visual editor and an approved chat proposal", in its clause) and must wait on each,
 #: not only on Diagram blocks. Visual editor and Chat editing name "the text editor" /
 #: "the text diff" and depend on Editing as text.
 _P2_EXPECTED = {
@@ -533,13 +533,15 @@ _P2_EXPECTED = {
     "Editing as text": ["Diagram blocks", "Citations", "Rendering and failure states"],
     "Visual editor": ["Editing as text", "Diagram blocks"],
     "Chat editing": ["Editing as text", "Diagram blocks", "Visual editor"],
-    "Approved specs": ["Editing as text", "Visual editor", "Chat editing", "Diagram blocks"],
+    # GRPH-2894. "the visual editor" in lowercase prose is not a reference to the section,
+    # so Visual editor is waited on through Chat editing, which depends on it.
+    "Approved specs": ["Editing as text", "Chat editing", "Diagram blocks"],
 }
 
 
 def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypatch):
     """Replay GRPH-P2: each section acting on a diagram block depends on Diagram blocks,
-    and Approved specs also depends on the three editor sections it builds on.
+    and Approved specs also waits on the three editor sections it builds on.
     Sections that share a file and were otherwise unordered also wait on the earlier
     one (GRPH-2751)."""
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
@@ -555,9 +557,7 @@ def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypa
         blocks = next(d for d in deps if d["section"] == "Diagram blocks")
         assert "introduces" in blocks["why"], blocks
     approved = {d["section"]: d for d in by["Approved specs"]["depends_on"]}
-    assert {"Editing as text", "Visual editor", "Chat editing"} <= set(approved)
     assert "subject" in approved["Editing as text"]["why"]
-    assert "heading" in approved["Visual editor"]["why"]
     assert "subject" in approved["Chat editing"]["why"]
     assert dry["link_cycles"] == []
 
@@ -798,8 +798,9 @@ def test_p136_a_connector_named_in_passing_is_not_a_dependency(client, auth, mon
         named = {t for t, why in on.items() if t in connectors and "heading" in why}
         assert not named, (section, on)
     assert dry["link_cycles"] == []
-    # "This section seats that App on the installation record."
-    assert "The installation" in deps["GitHub"]
+    # "This section seats that App on the installation record" is lowercase prose, so it is
+    # not a reference to the section headed `The installation` either (GRPH-2894).
+    assert "The installation" not in deps["GitHub"]
 
 
 def test_p136_a_reference_to_the_connector_section_still_links(client, auth, monkeypatch):
@@ -834,8 +835,11 @@ def test_a_product_heading_links_only_where_the_section_is_cited():
 
 
 def test_a_one_word_heading_that_is_no_product_still_links_on_its_name():
-    texts = {"Rendering": "Draw it.", "Export": "Export runs after rendering."}
+    texts = {"Rendering": "Draw it.", "Export": "Export runs after Rendering."}
     assert ("Export", "Rendering") in _section_targets(texts)
+    # GRPH-2894. In lowercase it is the ordinary word.
+    texts["Export"] = "Export runs after rendering."
+    assert _section_targets(texts) == set()
 
 
 # GRPH-2811. From a dry run of GRPH-P142.
