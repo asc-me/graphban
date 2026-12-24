@@ -4114,11 +4114,10 @@ def test_p127_repos_section_on_a_file_only_graph_proposes_model_migration_and_se
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
                  "cli/src/gban/config.py"):
         assert path in repos["touchpoints"], repos["touchpoints"]
-    # The owns edge places `resolve_project` on setup.py: the touchpoint is the FILE,
-    # never a `file::name` end the PR gate cannot compare (GRPH-2671), and the name is
-    # not left unresolved.
-    assert "cli/src/gban/setup.py" in repos["touchpoints"], repos["touchpoints"]
-    assert not any("::" in t for t in repos["touchpoints"]), repos["touchpoints"]
+    # The owns edge places `resolve_project` in setup.py and in no other file, so the
+    # touchpoint is that symbol (GRPH-2922), and the name is not left unresolved.
+    assert "cli/src/gban/setup.py::resolve_project" in repos["touchpoints"], repos["touchpoints"]
+    assert "cli/src/gban/setup.py" not in repos["touchpoints"], repos["touchpoints"]
     assert "resolve_project" not in repos["unresolved_nouns"], repos["unresolved_nouns"]
 
 
@@ -4267,8 +4266,11 @@ _FULL_BOX_EDGES = [
 ]
 
 
-def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkeypatch):
-    """No touchpoint in any proposal, piece or filed plain item contains `::` (GRPH-2671).
+def test_p127_box_full_symbol_touchpoints_are_only_names_the_map_places(
+        client, auth, monkeypatch):
+    """Every `::` touchpoint in any proposal, piece or filed plain item is a name the code
+    map places in one file, beside no whole-file entry for that file (GRPH-2922), and the
+    plain words `graphban` and `fleet` are never one (GRPH-2671).
 
     The config section splits, so its pieces are proposed and filed too; the repos
     section's view home survives the symbol placements beside it.
@@ -4287,17 +4289,27 @@ def test_p127_box_full_files_no_symbol_touchpoints_anywhere(client, auth, monkey
     assert r.status_code == 200, r.text
     out = r.json()
     assert out["created"], out
+    placed = {e.dst for e in _FULL_BOX_EDGES if "::" in e.dst} - {
+        "fleet/src/gbfleet/client.py::graphban", "fleet/src/gbfleet/mcp.py::fleet"}
+
+    def only_placed(touchpoints, what):
+        whole = {t for t in touchpoints if "::" not in t}
+        for t in touchpoints:
+            if "::" in t:
+                assert t in placed, (what, t, touchpoints)
+                assert t.split("::", 1)[0] not in whole, (what, t, touchpoints)
+
     for proposal in out["proposals"]:
-        assert not any("::" in t for t in proposal["touchpoints"]), proposal
+        only_placed(proposal["touchpoints"], proposal["section"])
         for sub in proposal["sub_items"]:
-            assert not any("::" in t for t in sub["touchpoints"]), sub
+            only_placed(sub["touchpoints"], sub.get("title"))
     db = SessionLocal()
     try:
         for iid in out["created"]:
             row = db.get(items_svc.Item, iid)
             if "\n```block\n" in row.description:
                 continue  # a block's touchpoints are its pieces' symbols (GRPH-2887)
-            assert not any("::" in t for t in (row.touchpoints or [])), (row.key, row.touchpoints)
+            only_placed(row.touchpoints or [], row.key)
     finally:
         db.close()
     by = {p["section"]: p for p in out["proposals"]}
@@ -4380,6 +4392,115 @@ def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
     assert "web/src/features/settings/page.tsx" in serve["touchpoints"], serve["touchpoints"]
     ev = {e["path"]: e for e in serve["touchpoint_evidence"]}
     assert ev["cli/src/gban/mcp.py"]["create"] is True, ev["cli/src/gban/mcp.py"]
-    # The symbol placements are files too, and the cap still bounds the weak tier.
-    assert not any("::" in t for t in serve["touchpoints"]), serve["touchpoints"]
+    # The owns-edge names are symbols now (GRPH-2922), and the cap still bounds them.
+    assert "cli/src/gban/config.py::load_key" in serve["touchpoints"], serve["touchpoints"]
     assert len(serve["touchpoints"]) <= prd_svc._TP_MAX, serve["touchpoints"]
+
+
+# ── GRPH-2922: a name the code map places in one file is proposed as `file::name` ──
+
+_TWO_FN_NODES = [_ns("pkg/a.py", summary="Package a."), _ns("pkg/b.py", summary="Package b.")]
+_TWO_FN_EDGES = [_es("pkg/a.py", "pkg/a.py::foo", "owns"),
+                 _es("pkg/a.py", "pkg/a.py::bar", "owns")]
+_TWO_FN_BODY = """\
+# Two functions of one file
+
+## Problem
+Two functions return the wrong shape.
+
+## Foo returns a list
+`foo()` returns a list of rows instead of a tuple.
+
+## Bar returns a mapping
+`bar()` returns a mapping keyed by row id.
+
+## Acceptance
+- `foo()` returns a list of rows
+- `bar()` returns a mapping keyed by row id
+"""
+
+
+def _two_fn_prd(client, auth, body, nodes=_TWO_FN_NODES, edges=_TWO_FN_EDGES):
+    prd = client.post("/api/prds", json={"title": "Two functions", "body": body},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in nodes],
+              [dict(src=e.src, dst=e.dst, type=e.type) for e in edges])
+    return prd
+
+
+def test_two_sections_naming_two_functions_of_one_file_propose_two_symbols(
+        client, auth, monkeypatch):
+    """`foo()` and `bar()` are `owns` edges of `pkg/a.py` and of no other file: each section
+    proposes its symbol and not the file (GRPH-2922). Sabotage: restore GRPH-2671's file
+    rewrite for owns-edge placements and both sections propose plain `pkg/a.py`."""
+    _quiet_semantic(monkeypatch)
+    prd = _two_fn_prd(client, auth, _TWO_FN_BODY)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p["touchpoints"] for p in dry["proposals"]}
+    assert "pkg/a.py::foo" in by["Foo returns a list"], by
+    assert "pkg/a.py::bar" in by["Bar returns a mapping"], by
+    for touchpoints in by.values():
+        assert "pkg/a.py" not in touchpoints, by
+    assert dry["symbol_touchpoints"]["total"] == 2, dry["symbol_touchpoints"]
+    assert dry["symbol_touchpoints"]["per_proposal"]["Foo returns a list"] == 1, dry
+
+
+def test_filing_two_function_proposals_gives_two_collision_clusters(client, auth, monkeypatch):
+    """Filed, the two items share `pkg/a.py` and no symbol: the collision read keeps them in
+    two clusters, so both build at once (GRPH-2922)."""
+    from tests.prd_approve import approve_id
+
+    _quiet_semantic(monkeypatch)
+    prd = _two_fn_prd(client, auth, _TWO_FN_BODY)
+    approve_id(prd["id"])
+    out = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    assert len(out["created"]) == 2, out
+    from app.db import SessionLocal
+    from app.services import collision
+    from app.services import items as items_svc
+
+    db = SessionLocal()
+    try:
+        rows = [db.get(items_svc.Item, iid) for iid in out["created"]]
+        assert sorted(t for r in rows for t in r.touchpoints) == [
+            "pkg/a.py::bar", "pkg/a.py::foo"], [(r.key, r.touchpoints) for r in rows]
+        got = collision.collision_clusters(db, rows, _project_of(prd["id"]))
+    finally:
+        db.close()
+    assert len(got) == 2, got
+    assert all(len(c["items"]) == 1 and not c["collides"] for c in got), got
+
+
+def test_a_section_that_names_the_file_keeps_the_whole_file(client, auth, monkeypatch):
+    """`foo()` beside `pkg/a.py` written as a path: the whole file, and no `::` entry for it."""
+    _quiet_semantic(monkeypatch)
+    body = ("# One file\n\n## Foo and its file\n`foo()` returns a list, and `pkg/a.py` gains "
+            "a module docstring.\n\n## Acceptance\n- `foo()` returns a list\n")
+    prd = _two_fn_prd(client, auth, body)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    touchpoints = {p["section"]: p for p in dry["proposals"]}["Foo and its file"]["touchpoints"]
+    assert "pkg/a.py" in touchpoints, touchpoints
+    assert not any(t.startswith("pkg/a.py::") for t in touchpoints), touchpoints
+
+
+def test_a_name_two_files_define_proposes_no_symbol(client, auth, monkeypatch):
+    """`foo` has `owns` edges in `pkg/a.py` and `pkg/b.py`: no `::` entry is proposed."""
+    _quiet_semantic(monkeypatch)
+    edges = [*_TWO_FN_EDGES, _es("pkg/b.py", "pkg/b.py::foo", "owns")]
+    body = ("# One name\n\n## Foo returns a list\n`foo()` returns a list of rows.\n\n"
+            "## Acceptance\n- `foo()` returns a list of rows\n")
+    prd = _two_fn_prd(client, auth, body, edges=edges)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    touchpoints = {p["section"]: p for p in dry["proposals"]}["Foo returns a list"]["touchpoints"]
+    assert not any("::" in t for t in touchpoints), touchpoints
+    assert dry["symbol_touchpoints"]["total"] == 0, dry["symbol_touchpoints"]
+
+
+def test_symbol_touchpoints_is_zero_when_no_section_names_a_symbol(client, auth, monkeypatch):
+    """The dry run reports a measured 0, not a missing count (GRPH-2922)."""
+    _quiet_semantic(monkeypatch)
+    body = ("# Docs\n\n## Package docs\n`pkg/a.py` gains a module docstring.\n\n"
+            "## Acceptance\n- the module has a docstring\n")
+    prd = _two_fn_prd(client, auth, body)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert dry["symbol_touchpoints"] == {"total": 0, "per_proposal": {"Package docs": 0}}, dry
