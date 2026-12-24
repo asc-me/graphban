@@ -27,9 +27,9 @@ import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
-import { api } from "@/lib/api";
+import { api, type InstallationView } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useConfig, useMembers, useMintIngestToken, usePlatform, useUpdateProject } from "@/lib/queries";
+import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, usePlatform, usePullInstallations, useUpdateProject } from "@/lib/queries";
 import { adminPath, settingsPath } from "@/lib/routes";
 import type { PlatformConfig, Project } from "@/lib/types";
 import { Link, NavLink, Navigate, useLocation } from "react-router-dom";
@@ -136,7 +136,14 @@ function SelfHostPane({ pathname }: { pathname: string }) {
     );
   }
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
-  if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
+  if (pathname.startsWith(settingsPath("deployment/github"))) {
+    return (
+      <>
+        <GitHubAppPanel />
+        <InstallationsSection />
+      </>
+    );
+  }
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/log-export"))) return <LogExportPanel />;
   if (pathname.startsWith(settingsPath("deployment/registration"))) return <RegistrationStatusPanel />;
@@ -297,6 +304,59 @@ function Section({ title, desc, extra, children }: {
 
 function Label({ children }: { children: React.ReactNode }) {
   return <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">{children}</div>;
+}
+
+/** The installations on this box by shelf (GRPH-P136, GRPH-2848). A row whose connector this
+ *  version does not know is listed read-only with the server's label: no action is offered
+ *  for it, because the box never mints, calls or saves for it. */
+export function InstallationsSection() {
+  const { data, isLoading, error } = useInstallations();
+  const pull = usePullInstallations();
+  const rows: InstallationView[] = data
+    ? [...Object.values(data.shelves).flat(), ...data.other]
+    : [];
+  return (
+    <Section
+      title="Installations"
+      desc="Connectors installed for this box, from the org's catalog and saved here."
+      extra={
+        <Button size="sm" variant="outline" disabled={pull.isPending} onClick={() => pull.mutate()}>
+          <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+          {pull.isPending ? "Pulling…" : "Pull catalog"}
+        </Button>
+      }
+    >
+      {isLoading && <div className="text-body text-muted">Loading…</div>}
+      {error && <div className="text-body text-danger">Could not read the installations: {String(error)}</div>}
+      {data && data.catalog.state === "unknown" && (
+        <div className="mb-2 text-body text-muted" data-testid="installations-unknown">
+          Catalog unknown: {data.catalog.reason ?? "not pulled yet"}. The rows below are what this box last had.
+        </div>
+      )}
+      {data && rows.length === 0 && data.catalog.state === "known" && (
+        <div className="text-body text-muted">No installations.</div>
+      )}
+      <ul className="space-y-1.5">
+        {rows.map((r) => (
+          <li
+            key={r.id}
+            data-testid={`installation-${r.id}`}
+            data-read-only={r.read_only ? "true" : "false"}
+            className={cn("rounded border border-line px-3 py-2 text-body", r.read_only && "opacity-70")}
+          >
+            <span className="font-mono">{r.connector}</span>
+            <span className="text-muted"> · {r.shelf}</span>
+            {r.account_label && <span className="text-muted"> · {r.account_label}</span>}
+            <span className="text-faint"> · held by {r.holders.join(" and ")}</span>
+            {r.read_only && (
+              <div className="mt-0.5 text-faint">Read-only: {r.unsupported_label}.</div>
+            )}
+            {r.token_stop && <div className="mt-0.5 text-danger">{r.token_stop.detail}</div>}
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
 }
 
 function IntegrationsPanel() {

@@ -68,6 +68,8 @@ export const keys = {
   logExport: ["log-export"] as const,
   /** No project id: one GitHub App for the whole box (GRPH-2631). */
   githubApp: ["github-app"] as const,
+  /** No project id: the installations catalog is one per box (GRPH-P136). */
+  installations: ["installations"] as const,
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
@@ -1547,6 +1549,25 @@ export function useGitHubApp() {
     // installation was removed, is the lie this panel exists to prevent.
     staleTime: 0,
     retry: false,
+  });
+}
+
+/** The box's installations by shelf (GRPH-2848). Reads the cache; it never calls the console. */
+export function useInstallations() {
+  return useQuery({
+    queryKey: keys.installations,
+    queryFn: () => api.installations(),
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+/** Pull the org's catalog once. A failed pull still answers the page, as `unknown`. */
+export function usePullInstallations() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.installationsPull(),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
   });
 }
 

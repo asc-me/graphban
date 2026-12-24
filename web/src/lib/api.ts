@@ -249,6 +249,26 @@ export interface GitHubAppView {
   reach_checked_at: string | null;
   reach_problem: string;
 }
+/** One installation on this box (GRPH-P136 "The installation"). `supported` is worked out
+ *  from the box's known list when the row is shown, never stored. An unsupported row is
+ *  `read_only` and carries `unsupported_label`: the box shows it, and never mints, calls or
+ *  saves for it (GRPH-2848). */
+export interface InstallationGrant { project_id: string; repo_url: string; reach: string }
+export interface InstallationView {
+  id: string; shelf: string; connector: string; supported: boolean; read_only: boolean;
+  unsupported_label: string | null; account_label: string; permissions: string[];
+  key_fingerprint: string | null; holder: string; holder_deployment_id: string | null;
+  local_copy: boolean; holders: string[]; grants: InstallationGrant[]; base_hash: string | null;
+  token_stop: { reason: string; detail: string; at: string | null } | null;
+}
+/** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
+ *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
+export interface InstallationsPage {
+  catalog: { state: "known" | "unknown"; reason: string | null; revision: number | null;
+             pulled_at: string | null; failed_at: string | null };
+  shelves: Record<string, InstallationView[]>;
+  other: InstallationView[];
+}
 export interface GitHubAppManifest {
   url: string; manifest: Record<string, unknown>; state: string;
   redirect_url: string; expires_at: string;
@@ -886,6 +906,9 @@ export const api = {
   // The org's own GitHub App (GRPH-2631). One App for the whole box, so none of these takes a
   // project id. The private key is write-only: no method here reads one back.
   githubApp: () => request<GitHubAppView>("/settings/github-app"),
+  installations: () => request<InstallationsPage>("/settings/installations"),
+  installationsPull: () =>
+    request<InstallationsPage>("/settings/installations/pull", { method: "POST" }),
   githubAppManifest: (body: { org: string; name: string }) =>
     request<GitHubAppManifest>("/settings/github-app/manifest", {
       method: "POST",
