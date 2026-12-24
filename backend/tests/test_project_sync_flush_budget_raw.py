@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -125,3 +125,13 @@ def test_five_429s_in_a_row_are_reported_by_both_status_reads(client, auth, db):
     _drain(box, items)
     assert status()["held_by"] is None
     assert db.get(SyncProject, "core").rate_limit_count == 0
+
+
+def test_a_retry_after_is_reported_by_a_worker_that_did_not_flush(db):
+    box = _Box(db, FakeConsole())
+    _items(db, 1, 10)
+    box.fake.retry_after_once(600)
+    now = datetime.now(timezone.utc)
+    box.at(now)  # the hold lands in ``box.state``, not the process state status reads
+    assert flush.box_hold(now) is None
+    assert admin.project_view(db, "core")["held_by"] == "retry_after"

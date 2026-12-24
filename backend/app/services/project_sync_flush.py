@@ -24,7 +24,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -199,6 +199,18 @@ def _backoff(state: FlushState, now: datetime, retry_after: int | None, rng) -> 
     wait = _backoff_seconds(state.failures, retry_after, rng)
     state.failures += 1
     state.not_before = now + timedelta(seconds=wait)
+
+
+def _store_hold(mapping: SyncProject | None, state: FlushState) -> None:
+    if mapping is not None:
+        mapping.push_held_until = state.not_before
+
+
+def stored_hold(db: Session, now: datetime) -> bool:
+    """Whether any project's row records a wait still in the future. The wait is box-wide,
+    and only the leader worker holds it in memory, so the others read it here."""
+    until = db.scalar(select(func.max(SyncProject.push_held_until)))
+    return until is not None and _aware(now) < _aware(until)
 
 
 def _parked(db: Session) -> list[SyncOutbox]:
@@ -502,6 +514,7 @@ def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: 
             _note_attempts(held)
             _mark(mapping, result="unknown", reason=result.reason, now=now)
             _backoff(state, now, result.retry_after, rng)
+            _store_hold(mapping, state)
             db.commit()
             return sent, True
         if result.status == "refused" and result.reason == "contract":
@@ -620,6 +633,7 @@ def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, r
         _backoff(state, now, contract.retry_after, rng)
         for pid in owing:
             _mark(db.get(SyncProject, pid), result="unknown", reason=contract.reason, now=now)
+            _store_hold(db.get(SyncProject, pid), state)
         db.commit()
         return 0
 

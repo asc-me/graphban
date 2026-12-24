@@ -29,7 +29,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _held(project_id: str, queued: int, reasons: list[str],
+def _held(db: Session, queued: int, reasons: list[str],
           rate_limit: dict | None = None) -> str | None:
     """``rate_limit``, ``budget``, ``retry_after``, ``contract``, or ``None``.
 
@@ -43,7 +43,7 @@ def _held(project_id: str, queued: int, reasons: list[str],
     if rate_limit and queued:
         return "rate_limit"
     box = flush.box_hold(_now())
-    if box == "retry_after" and queued:
+    if queued and (box == "retry_after" or flush.stored_hold(db, _now())):
         return "retry_after"
     if box == "budget" and queued:
         return "budget"
@@ -110,7 +110,7 @@ def project_view(db: Session, project_id: str, *, backfill_now: dict | None = No
         "parked": {"count": queue["parked"], "reasons": queue["reasons"]},
         "backlog_bytes": queue["backlog_bytes"],
         "backlog_full": full,
-        "held_by": _held(project_id, queue["queued"], queue["reasons"], rate_limit),
+        "held_by": _held(db, queue["queued"], queue["reasons"], rate_limit),
         "rate_limit": rate_limit,
         "last_push_at": when,
         "last_push_result": _push_result(mapping),
