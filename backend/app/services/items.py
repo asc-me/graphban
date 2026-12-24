@@ -4287,16 +4287,11 @@ def render_ref(db: Session, stored_id: str, readable: list[str] | None = None) -
 HIDDEN_SHARD_STATUSES = ("retired", "rejected")
 
 
-def _far_meta(db: Session, link, self_id: str, readable: list[str] | None) -> dict:
+def _far_meta(ends, link, self_id: str) -> dict:
     """Title, status and project of a far endpoint that an accepted PRD link made visible
     (GRPH-1993). Metadata only — nothing from the body, evidence or comments."""
-    if readable is None:
-        return {}
-    far = db.get(Item, link.b if link.a == self_id else link.a)
-    if far is None or far.project_id in readable:
-        return {}
-    from app.services import links as links_svc
-    if not links_svc.prd_link_visible(db, far, readable):
+    far = ends.far(link.b if link.a == self_id else link.a)
+    if far is None:
         return {}
     return {"far": {"id": far.key, "title": far.title, "status": far.status,
                     "project": far.project_id}}
@@ -4321,6 +4316,11 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     reqs = db.scalars(select(Request).where(Request.linked_to == item.id)).all()
     links = db.scalars(select(Link).where(or_(Link.a == item.id, Link.b == item.id))
                        .order_by(Link.id)).all()
+    # Read together, not one `render_ref` per endpoint: 50 links cost 100 lookups (GRPH-2796).
+    # Before `item_dict`, and held: a blocked item's `question_state` gets its dependencies by
+    # id, and finds them in the identity map only while something here references them.
+    from app.services import links as links_svc
+    ends = links_svc.Endpoints(db, {end for link in links for end in (link.a, link.b)}, readable)
     # Built ON the shared renderer, not beside it. This read used to build its own dict, which
     # is how the intent hold, the bounce (GRPH-378/379), the branch (GRPH-752) and then the
     # project, touchpoints and PRD link (GRPH-821) each went missing from the read that calls
@@ -4340,10 +4340,9 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         # Every edge touching this item, both directions, endpoints rendered. The tool promises
         # "dependencies"; `brief.blocked_by` is one direction of one type, unfinished only.
         # A far endpoint the viewer cannot read stays in the list as `HIDDEN_REF` (GRPH-1063).
-        "links": [{"type": link.type, "a": render_ref(db, link.a, readable),
-                   "b": render_ref(db, link.b, readable),
+        "links": [{"type": link.type, "a": ends.ref(link.a), "b": ends.ref(link.b),
                    "reason": link.reason or "",
-                   **_far_meta(db, link, item.id, readable)} for link in links],
+                   **_far_meta(ends, link, item.id)} for link in links],
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })
