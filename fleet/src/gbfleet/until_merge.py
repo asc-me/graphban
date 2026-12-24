@@ -576,8 +576,20 @@ def _no_change_needed(row: dict) -> bool:
     return any(phrase in text for phrase in _NO_CHANGE_PHRASES)
 
 
+#: Phrases GitHub adds when it could not resolve the head ref at all (GRPH-2819). The
+#: same reply also says "No commits between", which is then not evidence of an empty
+#: branch: the push may not be visible yet. Such a failure is a PR wait, not a release.
+_UNRESOLVED_HEAD_PHRASES = (
+    "head sha can't be blank",
+    "head ref must be a branch",
+)
+
+
 def _no_commits_between(reason: str) -> bool:
-    return "no commits between" in (reason or "").lower()
+    text = (reason or "").lower()
+    if any(phrase in text for phrase in _UNRESOLVED_HEAD_PHRASES):
+        return False
+    return "no commits between" in text
 
 
 def _ref_readable(repo: Path, ref: str) -> bool:
