@@ -881,8 +881,13 @@ def await_registration(
             # GRPH-2118. No marker matched is not "said nothing": the last line it printed is
             # what an operator needs (a 403 on the model read as an empty `said` for 105 children).
             last = line or last_output_line(out, err)
+            # GRPH-2716. `ran_seconds` is spawn to the poll that saw the exit, so an upper
+            # bound within one poll. The three grok children behind a dead verdict each ran
+            # about 7s and exited 0, and the log could not say so: a slot's stdout is
+            # replaced by its next child, and this row carried the exit code alone.
             observe.emit("child_exit_unregistered", adapter=child.adapter, pid=child.pid,
                          exit_code=code, reason=why, said=last[:240],
+                         ran_seconds=round(max(0.0, time.monotonic() - child.started_at), 1),
                          seat_redeemable=True)
             if not said and why == VENDOR_QUOTA:
                 said = line

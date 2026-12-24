@@ -15,14 +15,22 @@ the drain quoted the prose as the death reason and `adapter_fallback` read
 `grok is dead this run (grok: I'll register on the bound seat, ...)`. The verdict (three
 unregistered exits) was right; the quoted cause was the child's own normal first line.
 
+The record and the stderr below are the surviving child logs of that shape, read on the box:
+`logs/watch-prd-approved-GRPH-P134-1` (`duration_ms` 7165) and
+`logs/watch-prd-approved-GRPH-P129-1` (`duration_ms` 6217), both grok 2.0.21, both
+`num_turns` 2. Stderr's first line is grok's hook notice, which is not the failure either.
+
 Sabotage: drop the `_VENDOR_PERMISSION_MARKS` loop from `unregistered_exit_reason` (so the
 exit falls back to `last_output_line`, i.e. the prose). The end-to-end and the fallback-detail
-tests go red: `said` becomes the prose and the detail quotes the first line again.
+tests go red: `said` becomes the prose and the detail quotes the first line again. Drop
+`line or` from the window branch of `await_registration` and the killed-at-its-window test
+goes red the same way.
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -31,7 +39,7 @@ from gbfleet import until_delegate
 from gbfleet.drain_outcome import ADAPTER_DEAD_AFTER, AdapterHealth
 from gbfleet.seat import Seat
 from gbfleet.spawn import (
-    VENDOR_PERMISSION, Launch, NeverRegistered, await_registration, spawn,
+    VENDOR_PERMISSION, Launch, NeverRegistered, Reason, await_registration, spawn, stop,
     unregistered_exit_reason,
 )
 from gbfleet.until import Wave
@@ -42,6 +50,8 @@ PROSE = ("I'll register on the bound seat, then read the item and the work alrea
          "branch before building.")
 PERMISSION = ("permission required: graphban__register_agent was not run, as a headless run "
               "cannot ask for approval")
+#: Printed on stderr by every measured grok 2.0.21 child, ahead of the refusal.
+HOOKS = "Hooks loaded with 4 errors. See /hooks or grok inspect."
 SEAT = Seat(code="WORKER-J3J4SS", server_url="https://gb.invalid", api_key="gbk_test")
 
 
@@ -85,9 +95,19 @@ def _blocked_body() -> str:
         "sys.stderr.reconfigure(encoding='utf-8')\n"
         f"print({PROSE!r})\n"
         f"print({_grok_error_record()!r})\n"
+        f"print({HOOKS!r}, file=sys.stderr)\n"
         f"print({PERMISSION!r}, file=sys.stderr)\n"
         "sys.exit(0)\n"
     )
+
+
+def _until_printed(child, name: str, text: str) -> None:
+    """Wait for the stand-in to have written `text` to its `name` log (it is still running)."""
+    for _ in range(400):
+        if text in child.tail(name, 200):
+            return
+        time.sleep(0.025)
+    raise AssertionError(f"the stand-in vendor never printed {text!r} to {name}")
 
 
 def _blocked_child_said(scripts, tmp_path: Path, log_dir: Path) -> str:
@@ -145,6 +165,40 @@ def test_a_grok_child_blocked_headless_reports_the_permission_line(
     assert rows and rows[0]["reason"] == VENDOR_PERMISSION
     assert rows[0]["said"] == PERMISSION
     assert rows[0]["exit_code"] == 0
+    # How long it ran is on the same row as the exit code: the dead verdict is three of
+    # these, and the child's own stdout is gone once the slot's next child starts.
+    ran = rows[0]["ran_seconds"]
+    assert isinstance(ran, float)
+    assert 0.0 <= ran <= time.monotonic() - child.started_at + 0.1
+
+
+def test_a_grok_child_killed_at_its_window_reports_the_permission_line(
+    scripts, tmp_path: Path, log_dir: Path,
+):
+    """The other way out of `await_registration`: the child printed the refusal and its
+    prose and is still running when the window ends. The kill is ours, the reason is still
+    the refusal. Sabotage: `said = refusal or last_output_line(out, err)` in that branch
+    and `said` is the prose again."""
+    body = (
+        "import sys, time\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        "sys.stderr.reconfigure(encoding='utf-8')\n"
+        f"print({PROSE!r}, flush=True)\n"
+        f"print({HOOKS!r}, file=sys.stderr, flush=True)\n"
+        f"print({PERMISSION!r}, file=sys.stderr, flush=True)\n"
+        "time.sleep(120)\n"
+    )
+    child = _child(scripts, tmp_path, log_dir, body)
+    _until_printed(child, "stdout.log", PROSE)
+    _until_printed(child, "stderr.log", PERMISSION)
+    assert child.running
+    spent = lambda: child.started_at + 10.0
+    with pytest.raises(NeverRegistered) as exc:
+        await_registration(child, lambda: {"agents": []}, window=0.5, poll=0.05,
+                           sleep=lambda _: None, clock=spent)
+    assert exc.value.said == PERMISSION
+    assert PROSE not in exc.value.said
+    assert not child.running
 
 
 # --- the dead reason and the adapter_fallback detail quote the failure ---------------------
@@ -226,3 +280,45 @@ def test_a_registered_grok_child_is_not_dead_and_does_not_fall_back(
         )[1] == ("grok", "grok-4.7")
         until_delegate._fall_back(wave, ("grok", "grok-4.7"), ("grok", "grok-4.7"), "GRPH-X")
     assert not [r for r in caplog.records if r.message == "adapter_fallback"]
+
+
+def test_a_grok_child_still_working_on_its_first_line_is_not_dead(
+    scripts, tmp_path: Path, log_dir: Path, caplog,
+):
+    """The opening prose alone is not a death. A grok child that has printed its first line
+    and is still running inside its window is polled, not judged; when it registers, the
+    adapter's streak is untouched and nothing falls back."""
+    body = (
+        "import sys, time\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        f"print({PROSE!r}, flush=True)\n"
+        "time.sleep(120)\n"
+    )
+    child = _child(scripts, tmp_path, log_dir, body)
+    _until_printed(child, "stdout.log", PROSE)
+    polls = []
+
+    def roster() -> dict:
+        polls.append(child.running)
+        if len(polls) < 3:
+            return {"agents": []}
+        return {"agents": [{"id": "GRPH-A2", "worktree": str(tmp_path)}]}
+
+    wave = Wave()
+    try:
+        with caplog.at_level(logging.INFO, logger="gbfleet"):
+            agent = await_registration(child, roster, window=60, poll=0.05,
+                                       sleep=lambda _: None)
+            wave.adapters.registered("grok")
+            until_delegate._fall_back(wave, ("grok", "grok-4.7"), ("grok", "grok-4.7"),
+                                      "GRPH-X")
+        assert agent["id"] == "GRPH-A2"
+        # It was running at every poll that did not find it, and is running still.
+        assert polls == [True, True, True] and child.running
+        assert not wave.adapters.is_dead("grok")
+        assert wave.adapters.streak.get("grok", 0) == 0
+        messages = [r.message for r in caplog.records]
+        assert "child_exit_unregistered" not in messages
+        assert "adapter_fallback" not in messages
+    finally:
+        stop(child, Reason.NEVER_REGISTERED)
