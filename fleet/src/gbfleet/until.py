@@ -110,6 +110,7 @@ from .until_review import (
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
+    _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
     settle_owed,
 )
@@ -2979,6 +2980,9 @@ def _loop(
         # the row (`pr_unlinked`) until the PR is linked, so the spawned seat cannot
         # take it; the skip on the seat names the same ids.
         if unheld_review and need <= 0:
+            unheld_review = _return_unfinished_blocks(
+                planner, unheld_review, repo, waits, agent_id)
+        if unheld_review and need <= 0:
             unheld_review, pr_waiting = _pr_opened(
                 unheld_review, repo, base, ci_logged, planner=planner,
                 agent_id=agent_id)
@@ -3312,6 +3316,16 @@ def _finish(
                 reason = outcome_mod.STUCK
                 exit_code = 1
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
+    if reason in ("idle", "idle-with-waits") and wave.touchpoints_missing:
+        # GRPH-2912. A ready item skipped because its touchpoints name no file in this
+        # repo is never built until someone edits it. On a `--line` or whole-board drain
+        # nothing above reads the items, so the pass ended `idle` and exit 0 over it: a
+        # healthy idle for an item that will never move. `stuck`, naming each one.
+        reason = outcome_mod.STUCK
+        exit_code = 1
+        stuck = [{"item": str(row.get("item") or ""),
+                  "reason": outcome_mod.touchpoints_name_no_file(list(row.get("paths") or []))}
+                 for row in wave.touchpoints_missing if row.get("item")]
     ledger = ledger_mod.of(wave)
     if ledger is not None and ledger.unread_rows() and (
             reason in ("idle", "idle-with-waits")
