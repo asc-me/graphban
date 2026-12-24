@@ -1,6 +1,6 @@
 """Shared fixtures.
 
-**The schema is built once per session. Each test is a snapshot restore, not a truncate.**
+**The schema is built once per session. Database tests restore a snapshot.**
 
 It used to be rebuilt per test — `drop_all` plus a dropped `alembic_version`, so the
 lifespan re-ran the entire migration chain for every test. Truncating instead cut that
@@ -175,6 +175,8 @@ def pytest_configure(config):
     # GRPH-2384: with GB_STACKDUMP_DIR set (CI's pytest steps), SIGUSR1 dumps every thread's
     # stack and the running test. A no-op otherwise. See tests/stackdump.py.
     config.pluginmanager.import_plugin("tests.stackdump")
+    config.addinivalue_line(
+        "markers", "pure: skip the per-test snapshot and refuse database connections")
     config.addinivalue_line(
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
 
@@ -566,7 +568,7 @@ def _schema():
 
 @pytest.fixture(autouse=True)
 def _clean_database(_schema, request):
-    """Every test starts against a known database — not only the ones asking for `client`.
+    """Every test with database access starts against a known database.
 
     Autouse because the alternative is an invariant held by convention. Before the schema
     was hoisted, a test that reached the database WITHOUT `client` found no tables at all
@@ -589,6 +591,27 @@ def _clean_database(_schema, request):
     """
     from app.db import engine
     from tests.dbnames import template_name
+
+    # GRPH-2951: only explicitly audited tests can skip the copy. Fixture names
+    # alone cannot tell us whether a test opens a session in its body. Block the
+    # pool (including reused connections) and direct calls to either driver for
+    # the whole test, including dependent fixtures and their teardown.
+    if request.node.get_closest_marker("pure"):
+        import sqlite3
+
+        import psycopg
+        from sqlalchemy.pool import Pool
+
+        def refuse(*args, **kwargs):
+            pytest.fail("Database access in a pure test. Remove @pytest.mark.pure to restore a snapshot.")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Pool, "connect", refuse)
+            patch.setattr(sqlite3, "connect", refuse)
+            patch.setattr(sqlite3.dbapi2, "connect", refuse)
+            patch.setattr(psycopg, "connect", refuse)
+            yield
+        return
 
     live = engine.url.database
     seeded = "client" in request.fixturenames
