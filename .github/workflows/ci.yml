@@ -220,6 +220,9 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # GRPH-2921: where the last step's look at the host's kernel log starts from.
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
       # GRPH-2823: the Actions cache is for GitHub-hosted runners only. Measured 2026-12-24
       # on the ms-s1-ubt self-hosted runners: this action's post step spent 459-587s
       # uploading the uv cache to the Actions cache in each successful backend job (runs
@@ -278,6 +281,13 @@ jobs:
           path: ${{ runner.temp }}/schema-probe
           if-no-files-found: error
           retention-days: 1
+      # GRPH-2921: the runners share hosts, and a neighbour's job can exhaust the memory. On
+      # run 51635571681 the kernel was OOM-killing another runner's pytest workers while five
+      # tests failed here, and nothing in this log said so. Prints the kernel's OOM lines
+      # since `oom_window`, and nothing when there were none (see scripts/host_oom.sh).
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
 
   # The every-tool ratchet (GRPH-495) needs the WHOLE suite's calls, which is why SQLite used
   # to stay unsharded. Its rule is a union — each declared key emitted by some call somewhere
@@ -366,6 +376,9 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # The host OOM window, as in backend-sqlite (GRPH-2921).
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@v5
         with:
           # Actions cache on GitHub-hosted runners only; uv's own directory on the
@@ -409,6 +422,10 @@ jobs:
           # The service's host port is assigned per job (see `ports` above), and the `job`
           # context is only readable at step level.
           DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.db.ports['5432'] }}/graphban_test
+      # The host's OOM kills during this job, as in backend-sqlite (GRPH-2921).
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
 
   backend-packaging:
     # The install backend/Dockerfile runs: `pip install --no-cache-dir .` —

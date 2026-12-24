@@ -24,6 +24,10 @@ CI runs on our own machines. Only three workflows still use GitHub-hosted runner
   libraries come from apt on ubuntu-srv (`npx playwright install-deps chromium`) and from
   pacman on rog-om-01 (Arch-based). That is why the bench step runs
   `playwright install chromium` without `--with-deps`.
+- **The runner's user can read the kernel log.** A failed backend test job prints the host's
+  OOM kills from its own window (`backend/scripts/host_oom.sh`). That needs membership of
+  `systemd-journal` (or `adm` / `wheel`, where the distribution grants them the journal). A
+  runner without it says `the kernel log … could not be read` in the failed job's log.
 
 ## Hosts
 

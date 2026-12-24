@@ -998,3 +998,90 @@ def test_the_exit_namer_claims_no_ctrl_c_it_cannot_see(tmp_path):
     assert "exited 4, not a code this step reads as the Ctrl-C exit" in error, error
     assert "ended the process" not in error and "does to every process" not in error, error
     assert "(none recorded in test-trail/)" in said, said
+
+
+# --- a red test on a host that ran out of memory (GRPH-2921) ---------------------------------
+
+_OOM_LINES = (
+    "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: python invoked oom-killer: gfp_mask=0x140cca\n"
+    "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: oom-kill:constraint=CONSTRAINT_NONE,task=python\n"
+    "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: Out of memory: Killed process 4242 (python)\n"
+)
+_QUIET_KERNEL = "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: eth0: link becomes ready\n"
+# What journalctl prints, with exit 0, for a user outside its groups (src/shared/journal-util.c).
+_NO_ACCESS = "Hint: You are currently not seeing messages from other users and the system.\n"
+
+
+def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", code: int = 0) -> str:
+    """Run `job`'s own window and OOM steps, with a journalctl that answers as given.
+
+    The stub refuses any call but the kernel log since the window the first step recorded,
+    so a step that asks for another window, or for the whole journal, is caught here.
+    """
+    steps = _workflow()["jobs"][job]["steps"]
+    window = next(s for s in steps if s.get("id") == "oom_window")
+    report = next(s for s in steps if "host_oom.sh" in str(s.get("run", "")))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "out").write_text(out)
+    (tmp_path / "err").write_text(err)
+    output = tmp_path / "github_output"
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+           "GITHUB_OUTPUT": str(output)}
+
+    def run(script: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", "-e", "-c", script], cwd=REPO / "backend", env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    assert run(window["run"]).returncode == 0
+    key, _, since = output.read_text().strip().partition("=")
+    assert key == "since" and since.isdigit(), output.read_text()
+    stub = bin_dir / "journalctl"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'case " $* " in *" -k "*" --since @{since} "*) ;; *) echo "asked: $*" >&2; exit 64;; esac\n'
+        f'cat "{tmp_path}/out"; cat "{tmp_path}/err" >&2; exit {code}\n')
+    stub.chmod(0o755)
+    done = run(report["run"].replace("${{ steps.oom_window.outputs.since }}", since))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stderr == "", done.stderr
+    return done.stdout
+
+
+@pytest.mark.parametrize("job", ["backend-sqlite", "backend-postgres"])
+def test_a_red_backend_shard_ends_by_looking_for_a_host_oom(job):
+    """The window opens before anything is installed or tested, and the look is the last
+    step, on failure only.
+
+    Sabotage: delete either step from a job, or drop `failure()`.
+    """
+    steps = _workflow()["jobs"][job]["steps"]
+    window = next(i for i, s in enumerate(steps) if s.get("id") == "oom_window")
+    assert str(steps[window - 1].get("uses", "")).startswith("actions/checkout@") and window == 1
+    last = steps[-1]
+    assert "scripts/host_oom.sh" in str(last.get("run", "")), last
+    assert last["if"] == "failure() && steps.oom_window.outcome == 'success'"
+
+
+@pytest.mark.parametrize("job", ["backend-sqlite", "backend-postgres"])
+def test_a_host_oom_during_a_red_job_is_printed_in_its_log(job, tmp_path):
+    """The kernel's own lines reach the log, and only the OOM ones, with the memory left."""
+    said = _run_oom_step(job, tmp_path, out=_QUIET_KERNEL + _OOM_LINES)
+    assert _OOM_LINES in said, said
+    assert "::warning title=Host out of memory::" in said, said
+    assert "MemAvailable:" in said, said
+    assert "eth0" not in said, said
+
+
+@pytest.mark.parametrize("out", [_QUIET_KERNEL, "-- No entries --\n"])
+def test_a_red_job_on_a_host_with_no_oom_prints_nothing_extra(out, tmp_path):
+    assert _run_oom_step("backend-postgres", tmp_path, out=out) == ""
+
+
+@pytest.mark.parametrize("err, code", [(_NO_ACCESS, 0), ("No journal files were opened.\n", 1)])
+def test_a_kernel_log_that_cannot_be_read_is_not_reported_as_no_oom(err, code, tmp_path):
+    """Exit 0 with a hint is how journalctl refuses a user outside its groups, so an empty
+    answer there is "nobody looked", not "no OOM"."""
+    said = _run_oom_step("backend-postgres", tmp_path, err=err, code=code)
+    assert "could not be read" in said and err.strip() in said, said
+    assert "::warning" not in said, said
