@@ -331,14 +331,12 @@ NOT_YET = (
 )
 
 #: GRPH-2839 (GRPH-P141 "Review and merge"). In every template that reviews: a block reaches
-#: whichever reviewer claims it. The server refuses a reviewer's bounce of a block that names
-#: no piece, so this saves the refused call.
+#: whichever reviewer claims it. Short, because every seat pays for it (GRPH-2906): the
+#: commits behind each piece are on the item's `block pieces` note, and the server's refusal
+#: of a bounce that names no piece lists the block's ids and the line to write.
 BLOCK_REVIEW = (
-    "If an item you review carries a fenced `block` section in its description, review the "
-    "whole block against its acceptance clauses. The item's latest `block pieces` note names "
-    "the commits that delivered each piece, so you can read it piece by piece. If you bounce "
-    "it, give the reason a line of its own that names only the pieces to rework, by id: "
-    "`Pieces: P2, P4`. The other pieces are left as they are.\n"
+    "Review an item with a `block` section against that block's clauses. Its bounce needs a "
+    "line like `Pieces: P2, P4`.\n"
 )
 
 

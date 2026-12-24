@@ -7,6 +7,7 @@ Sabotage, each run against this file:
 - `supervisor.propose_branch`: drop the `unfinished` refusal -> the reap test fails.
 - `supervisor._publish_in_review`: drop the `_held_for_block` call -> the review test fails.
 - `supervisor.start_one`: drop the `reopen` call -> the rework test fails.
+- `supervisor._exit_to_review`: drop the `block_unfinished` skip -> the exit test fails.
 - `until._loop`: drop `_return_unfinished_blocks` -> the drain test fails.
 - `until_delegate._block_ready`: return the block without `with_bounce` -> its test fails.
 """
@@ -127,6 +128,14 @@ def test_a_reopened_piece_may_go_to_a_subagent_again_and_a_finished_one_may_not(
     assert [p.id for p in pieces_mod.select(handout, done, [])[0]] == ["P2"]
     wanted, [refused] = pieces_mod.select(handout, done, ["P1"])
     assert wanted == [] and refused.piece == "P1"
+
+
+def test_a_bounce_on_a_fresh_branch_does_not_say_to_rework_only_its_pieces():
+    """A "start over" bounce is cut from the trunk, where no piece is finished."""
+    block = with_bounce(BLOCK, _bounced("Pieces: P2\nstart over"))
+    assert "Rework only those" not in block_mod.clause(block, ITEM, ())
+    assert "every piece below is yours to finish" in block_mod.clause(block, ITEM, ())
+    assert "Rework only those" in block_mod.clause(block, ITEM, ("P1", "P3"))
 
 
 def test_a_reopen_takes_nothing_the_index_holds_and_a_bounce_naming_none_reopens_none(git_repo):
@@ -302,6 +311,19 @@ def test_a_block_moved_to_review_too_early_is_sent_back_and_not_published(
     assert tree.branch in wave.published_in_review
     assert [p["kind"] for p in ledger.posted if p["kind"].startswith("block")] == [
         "block_held", "block_pieces"]
+
+
+@pytest.mark.parametrize("last, moved", [((), set()), (("P2",), {ITEM})])
+def test_a_half_reworked_block_with_green_ci_is_not_moved_to_review_at_exit(
+        pushed, monkeypatch, ledger, last, moved):  # noqa: F811
+    child, _bare, _head, tree = pushed
+    child.agent_id = "GRPH-A1"
+    ledger.details = {**DESCRIBED, "claimed_by": "GRPH-A1"}
+    monkeypatch.setattr(propose_mod, "ci_green", lambda *a: True)
+    _finish(tree.path, "P1", "P2", "P3")
+    reopen(tree.path, ITEM, with_bounce(BLOCK, _bounced("Pieces: P2")))
+    _finish(tree.path, *last)
+    assert sup._exit_to_review(Wave(), child, tree, ledger) == moved
 
 
 # ---- the drain's own look at a review row ------------------------------------------------

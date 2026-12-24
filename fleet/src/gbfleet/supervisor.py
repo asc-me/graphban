@@ -3233,6 +3233,13 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
     for item_id in child.held_items:
         if _lease_holder(client, item_id) != child.agent_id:
             continue
+        unfinished = block_unfinished(client, repo, child.branch, item_id)
+        if unfinished:
+            # GRPH-2839. Green CI on a half-reworked block is not a finished block: released,
+            # so the next parent carries on with the pieces that are left.
+            observe.emit("block_unfinished", item=item_id, branch=child.branch,
+                         detail=unfinished)
+            continue
         try:
             client.call("update_item", id=item_id, status="review", agent_id=child.agent_id,
                         evidence=[{"kind": "note", "detail":

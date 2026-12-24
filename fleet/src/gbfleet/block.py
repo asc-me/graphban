@@ -392,7 +392,10 @@ def clause(block: Block, item: str, done: tuple[str, ...] | None,
                  "as they are; rework one only when the item's bounce reason names it. A "
                  "piece still `to do` may be partly built in a salvage commit: read the "
                  "branch before you start it.\n")
-    if block.bounced:
+    if block.bounced and not done:
+        text += (f"The last bounce sent back {', '.join(block.bounced)}, and this branch "
+                 "records no finished piece, so every piece below is yours to finish.\n")
+    elif block.bounced:
         text += (f"The last bounce sent back {', '.join(block.bounced)}. Rework only those, "
                  "yourself or by handing them out again (put what the bounce says in the "
                  "subagent's `--note`), and finish each with its line as "
