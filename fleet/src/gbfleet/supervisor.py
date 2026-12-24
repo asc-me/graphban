@@ -41,7 +41,7 @@ from . import adapters
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
-                     ServerUnreachable, ToolFailed)
+                     ServerUnreachable, ToolFailed, forget_roster)
 from . import drain_outcome as outcome_mod
 from . import headroom as headroom_mod
 from gbagent.config import SetupFailed, prepare
@@ -610,13 +610,18 @@ class Wave:
 LaunchFactory = Callable[[Seat, Worktree, Path, "Path | None"], Launch]
 
 
-def _roster(client: Graphban, partition: Partition) -> dict | None:
+def _roster(client: Graphban, partition: Partition, *, fresh: bool = False) -> dict | None:
     """Read the roster, remembering what the server said about presence.
 
     Returns None when the server is unreachable. Every supervisor read of `fleet_status`
     goes through here so the ceiling and the moment of last contact are recorded
     wherever the call happens, rather than at one call site somebody remembers.
+
+    `fresh` asks the server even when this `until` tick already has a roster (GRPH-2791):
+    for the registration poll, which is waiting for the answer to change.
     """
+    if fresh:
+        forget_roster(client)
     try:
         payload = client.fleet_status()
     except ServerUnreachable:
@@ -1398,7 +1403,7 @@ def start_one(
     try:
         await_registration(
             child,
-            lambda: _roster(client, partition) or {},
+            lambda: _roster(client, partition, fresh=True) or {},
             window=registration_window(limits, launch),
         )
     except ToolFailed:
@@ -2708,7 +2713,8 @@ def _absorb_wait(client: Graphban, row: dict, status: str, item_id: str, *,
         return False
     else:
         try:
-            details = client.call("get_item_details", id=item_id) or {}
+            details = client.call(
+                "get_item_details", id=item_id, include_brief=True) or {}
         except (ToolFailed, NotPermitted, ServerUnreachable):
             return False
         if not isinstance(details, dict):
