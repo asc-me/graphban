@@ -1501,8 +1501,9 @@ def _harness_config_paths(repo: Path | None) -> list[Path]:
 
 def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
     """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
-    `*.env` files, and harness configs. Swapping only this service's env file would revoke
-    the key those still hold (GRPH-2722)."""
+    `*.env` files, and harness configs. Swapping only this service's env file would leave
+    those on a superseded key (GRPH-2722). Copies on OTHER machines are not visible from
+    here: the server keeps the old key valid while anything still calls with it (GRPH-2812)."""
     from .client import gban_home
 
     found: list[str] = []
@@ -1559,7 +1560,8 @@ def _adopt_service_key(args, api_key: str) -> str:
     The successor is written into that file only after its first successful call, and this
     run continues on it; a failed swap keeps the old key and is retried on the next start.
     A key that is also written into `supervisor.json`, another drain env, or a harness
-    config is not swapped: confirming would revoke the copies those callers still use.
+    config is not swapped: the copies would be left on a superseded key. One held by another
+    machine is safe to swap: the server revokes it only once it goes unused (GRPH-2812).
     Never fails the run."""
     name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
     server = (getattr(args, "server", "") or "").strip()

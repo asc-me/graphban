@@ -1348,8 +1348,8 @@ SESSION_RENEW_PATH = "/api/api-keys/renew"
 SESSION_PATHS: frozenset[str] = frozenset({
     SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_ADOPT_PATH,
     SESSION_ADOPT_FAILED_PATH, SESSION_RENEW_PATH})
-#: The successor's first call, made WITH the successor key (not the session). Answering it is
-#: what revokes the adopted key on the server.
+#: The successor's first call, made WITH the successor key (not the session). Once answered,
+#: the server revokes the adopted key when nothing has used it for the idle window (GRPH-2812).
 ADOPT_CONFIRM_PATH = "/api/api-keys/adopt/confirm"
 #: The one READ the session makes: a PRD's coverage (status and `shaped`), which
 #: `drain create` checks before it mints (GRPH-1975). A GET, so it cannot write.
@@ -1505,7 +1505,7 @@ class Adoption:
 
     `state`:
     - `adopted` — the successor answered its first call and was written where the old one was.
-    - `unsaved` — the successor answered (so the old key is now revoked) but writing it failed;
+    - `unsaved` — the successor answered but writing it failed, so the file keeps the old key;
       `key` is the successor, good for this run, and `detail` says what to do.
     - `failed` — the successor did not answer, or the server refused; the old key is still
       live and in use, and the failure was recorded on it where the server could be told.
@@ -1540,8 +1540,9 @@ def adopt_in_place(base_url: str, key: str, write, *,
     """Swap `key`, if it was minted before owners, for one owned by this machine's session.
 
     The order is the owner decision (2026-12-21): mint the successor, make its first call
-    (which revokes the old key on the server), and only then `write(new_key)` into the key
-    file — so until the swap is proven every call uses the old key. A failure is never a
+    (after which the server revokes the old key once it has gone unused for the idle window,
+    so another machine holding it keeps working — GRPH-2812), and only then `write(new_key)`
+    into the key file — so until the swap is proven every call uses the old key. A failure is never a
     retry loop and never blocks: the run keeps the old key, the server is told why, and the
     next run tries again (owner decision 2026-12-22). Never raises for a network problem.
     """
@@ -1578,8 +1579,8 @@ def adopt_in_place(base_url: str, key: str, write, *,
         write(successor)
     except OSError as exc:
         return Adoption("unsaved", successor,
-                        f"the old key is revoked but the new one could not be written ({exc}); "
-                        "this run uses the new key, and `gban setup` mints a fresh one")
+                        f"the new key could not be written ({exc}); this run uses it, the next "
+                        "start tries again, and `gban setup` mints a fresh one")
     return Adoption("adopted", successor, str(out.get("id") or ""))
 
 
