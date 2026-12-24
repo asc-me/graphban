@@ -490,3 +490,64 @@ def test_delegate_still_works_once_the_connection_has_registered(client, auth):
                  "agent_id": me["agent_id"]})["result"]
     assert res.get("isError") is not True, res
     assert res["structuredContent"]["brief"]
+
+
+# ---- a cross-project filing and its reads agree (GRPH-2896) ----
+
+def test_a_fix_filed_back_across_a_link_is_readable_and_its_duplicates_described(client, auth):
+    """A key scoped to B files a fix on A through the link A→B. The filing is allowed,
+    so the read of what it filed must be too, and a duplicate it is told to distinguish
+    must be described in the refusal. A read of another A item is refused without
+    claiming no link exists (sabotage: drop the reverse branch in `missing_link_hint`,
+    or `describe=` in `create_item`, and this fails)."""
+    from tests.test_project_link_reach import _back, _fix, _ok, world
+
+    w = world(client, auth, source="Dup Back Source", target="Dup Back Target")
+    key, _key_id, agent, line_id = _back(client, auth, w)
+    touch = "backend/app/security/authz.py"
+    theirs = _ok(client, w.worker_key, "create_item", {
+        "agent_id": w.worker, **_fix("Already on the linker's line", touch),
+    })
+    assert theirs["line_id"] == line_id
+
+    refused = _err(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent, **_fix("Same files", touch),
+    })
+    assert "possible duplicate" in refused["message"], refused
+    assert theirs["id"] in refused["message"]
+    assert "Already on the linker's line" in refused["message"]
+    assert touch in refused["message"]
+
+    # The read of the named duplicate is refused under the reverse reach, and the
+    # refusal names the link the filing went through, not a missing one.
+    read = _err(client, key, "get_item_details", {"id": theirs["id"], "agent_id": agent})
+    assert read["code"] == "unauthorized", read
+    hint = read.get("hint") or ""
+    assert "there is no project link" not in hint
+    assert f"the project link from {w.source} to {w.target}" in hint
+
+    filed = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("Same files", touch,
+               distinct_from=[{"id": theirs["id"], "reason": "a different gate"}]),
+    })
+    assert filed["project_id"] == w.source
+    back = _ok(client, key, "get_item_details", {"id": filed["id"], "agent_id": agent})
+    assert back["id"] == filed["id"]
+
+
+def test_a_same_project_duplicate_refusal_stays_a_list_of_keys(client, auth):
+    from tests.test_project_link_reach import _back, _fix, _ok, world
+
+    w = world(client, auth, source="Dup Home Source", target="Dup Home Target")
+    _back(client, auth, w)  # A's maintenance line
+    touch = "backend/app/services/items.py"
+    first = _ok(client, w.worker_key, "create_item", {
+        "agent_id": w.worker, **_fix("First on the line", touch),
+    })
+    refused = _err(client, w.worker_key, "create_item", {
+        "agent_id": w.worker, **_fix("Second on the line", touch),
+    })
+    assert "possible duplicate" in refused["message"], refused
+    assert first["id"] in refused["message"]
+    assert "First on the line" not in refused["message"]
